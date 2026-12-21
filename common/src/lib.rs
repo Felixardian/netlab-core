@@ -11,9 +11,10 @@ pub mod stream;
 pub mod time;
 
 pub use addr::{
-    build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_packet, build_icmp_unreachable,
-    build_udp_packet, is_ip, parse_socksaddr, socks_udp_decode, socks_udp_encode, socksaddr,
-    split_host_port, HostEnvironment, Target, TargetMeta, UdpAddr,
+    build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_fragment_time_exceeded,
+    build_icmp_info_reply, build_icmp_packet, build_icmp_protocol_unreachable,
+    build_icmp_unreachable, build_udp_packet, is_ip, parse_socksaddr, socks_udp_decode,
+    socks_udp_encode, socksaddr, split_host_port, HostEnvironment, Target, TargetMeta, UdpAddr,
 };
 pub use egress::{
     classify_egress, classify_in, egress_class_alive, egress_prefixes, egress_snapshot,
@@ -38,8 +39,8 @@ pub use platform::{
     RouteDialerOverride, SocketProtector,
 };
 pub use stream::{
-    box_stream_raw_fd, current_vision_splice, set_tcp_brutal, with_vision_splice,
-    without_vision_splice, BoxStream, Io, VisionSplice,
+    box_stream_raw_fd, current_vision_splice, preserve_raw_fd, set_tcp_brutal, tag_stream,
+    with_vision_splice, without_vision_splice, BoxStream, FdTaggedStream, Io, VisionSplice,
 };
 
 /// Standard base64 (RFC 4648, padded). Moved here from the

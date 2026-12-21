@@ -132,10 +132,19 @@
 //!   silently. UDP `default` answers ICMP port-unreachable,
 //!   `drop` discards. Non-tun inbounds just close, as upstream.
 //! - Fragmented IP packets are reassembled in a bounded cache
-//!   (sing-tun `flow_fragment.go`): IPv4 always, IPv6 when the
-//!   Fragment header directly follows the fixed header; other
-//!   IPv6 extension chains, overlaps and incomplete sets are
-//!   dropped and counted.
+//!   (sing-tun `flow_fragment.go`): IPv4 always, IPv6 with the
+//!   Fragment header anywhere in the extension chain (the
+//!   unfragmentable part — fixed header plus extension
+//!   headers before the Fragment header — is preserved and
+//!   its next-header relinked, RFC 8200 section 4.5).
+//!   Overlaps and incomplete sets are dropped and counted;
+//!   a set that times out with its first fragment held
+//!   answers ICMP time-exceeded (fragment reassembly).
+//!   Upper protocols the stack does not implement (not
+//!   TCP/UDP/ICMP) answer ICMP protocol-unreachable /
+//!   parameter-problem instead of a silent drop, and ICMP
+//!   timestamp/information requests to the tun itself are
+//!   answered locally (dispatcher local-stack verdict).
 //! - Ingress packets are validated before dispatch (IP total/
 //!   payload length and IPv4 header checksum, TCP data offset
 //!   and checksum, UDP length and checksum — zero checksum
@@ -155,7 +164,10 @@ use crate::inbound::tun_system::{
 use adapter::{
     DialContext, FlowAction, FlowJudgeRequest, FlowVerdict, PacketChannel, RouteDecision,
 };
-use common::{build_icmp_echo_reply, build_udp_packet, msg, CoreError, Target};
+use common::{
+    build_icmp_echo_reply, build_icmp_fragment_time_exceeded, build_icmp_protocol_unreachable,
+    build_udp_packet, msg, CoreError, Target,
+};
 use option::TunOptions;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1615,7 +1627,12 @@ async fn run_stack(
                         stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                fragments.sweep();
+                for first in fragments.sweep() {
+                    let reply = build_icmp_fragment_time_exceeded(&first);
+                    if !reply.is_empty() {
+                        send_egress(&host_txs, reply, &stats);
+                    }
+                }
                 dispatcher.sweep();
                 sweep_system(&stack_runtime, &mut flow_index, &stats);
                 if dispatcher.take_exhausted_log() {
@@ -1899,10 +1916,10 @@ fn validate_ingress_packet(
 }
 
 /// Bounded IP fragment reassembly (sing-tun
-/// `flow_fragment.go`). IPv4 fragments always; IPv6 only when
-/// the Fragment header directly follows the fixed header
-/// (other extension chains are dropped, counted by the
-/// caller). Overlap discards the whole set (RFC 8200 section
+/// `flow_fragment.go`). IPv4 fragments always; IPv6 with the
+/// Fragment header anywhere in the extension chain (the
+/// unfragmentable part is preserved, RFC 8200 section 4.5).
+/// Overlap discards the whole set (RFC 8200 section
 /// 4.5); incomplete sets expire after 30s (Linux
 /// ipfrag_time). Caps bound memory under fragment floods:
 /// 256 sets, 64KiB reassembled payload each.
@@ -1915,9 +1932,14 @@ type FragKey = (IpAddr, IpAddr, u32, u8);
 
 struct FragSet {
     created: Instant,
-    /// First fragment's IP header (v4) / fixed header (v6),
+    /// First fragment's IP header (v4) / unfragmentable part
+    /// (v6 fixed header + extension headers before the
+    /// Fragment header, next-header already relinked),
     /// patched on completion.
     header: Vec<u8>,
+    /// Whole offset-0 fragment packet, for the ICMP
+    /// time-exceeded quote when the set times out.
+    first_fragment: Option<Vec<u8>>,
     /// (offset, data) pieces, non-overlapping.
     pieces: Vec<(usize, Vec<u8>)>,
     total: Option<usize>,
@@ -1928,9 +1950,24 @@ const FRAG_MAX_SETS: usize = 256;
 const FRAG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl FragmentCache {
-    fn sweep(&mut self) {
-        self.sets
-            .retain(|_, set| set.created.elapsed() < FRAG_TIMEOUT);
+    /// Expire incomplete sets; returns the held first
+    /// fragments of expired sets so the caller can answer
+    /// ICMP time-exceeded (fragment reassembly, RFC 8200
+    /// section 4.5 / RFC 792 type 11 code 1). Sets without
+    /// their first fragment expire silently.
+    fn sweep(&mut self) -> Vec<Vec<u8>> {
+        let mut expired_first = Vec::new();
+        self.sets.retain(|_, set| {
+            if set.created.elapsed() < FRAG_TIMEOUT {
+                true
+            } else {
+                if let Some(first) = set.first_fragment.take() {
+                    expired_first.push(first);
+                }
+                false
+            }
+        });
+        expired_first
     }
 
     /// Feed one fragmented packet; `Some(packet)` when the set
@@ -1955,6 +1992,7 @@ impl FragmentCache {
         let set = self.sets.entry(key).or_insert_with(|| FragSet {
             created: Instant::now(),
             header: Vec::new(),
+            first_fragment: None,
             pieces: Vec::new(),
             total: None,
             bytes: 0,
@@ -1988,6 +2026,7 @@ impl FragmentCache {
         }
         if offset == 0 {
             set.header = header;
+            set.first_fragment = Some(packet.to_vec());
         }
         if !more {
             set.total = Some(end);
@@ -2036,7 +2075,7 @@ impl FragmentCache {
         let header_len = set.header.len();
         let length_fits = match key.0 {
             IpAddr::V4(_) => header_len.checked_add(total).is_some_and(|n| n <= 65535),
-            IpAddr::V6(_) => total <= 65535,
+            IpAddr::V6(_) => (header_len - 40) + total <= 65535,
         };
         if !length_fits {
             self.sets.remove(&key);
@@ -2061,8 +2100,12 @@ impl FragmentCache {
                 out[10..12].copy_from_slice(&sum.to_be_bytes());
             }
             IpAddr::V6(_) => {
-                out[4..6].copy_from_slice(&(total as u16).to_be_bytes());
-                out[6] = key.3;
+                // Payload length covers the unfragmentable
+                // extension headers kept in the template plus
+                // the reassembled fragmentable part; the
+                // next-header chain was relinked at parse time.
+                let payload_len = (out.len() - 40) + total;
+                out[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
             }
         }
         out.extend_from_slice(&payload);
@@ -2102,35 +2145,74 @@ fn parse_fragment(packet: &[u8]) -> Option<(FragKey, Vec<u8>, usize, bool, &[u8]
             ))
         }
         6 => {
-            // Only a Fragment header directly after the fixed
-            // header (next-header 44 at offset 40).
-            if packet.len() < 48 || packet[6] != 44 {
+            // Walk the extension chain to the Fragment header
+            // (RFC 8200 section 4.5): the unfragmentable part
+            // is the fixed header plus every extension header
+            // before it (Hop-by-Hop, Destination Options,
+            // Routing, AH); the fragmentable part follows the
+            // Fragment header. The header template keeps the
+            // unfragmentable part with the preceding
+            // next-header field relinked to the Fragment
+            // header's next-header, so reassembly is template
+            // + concatenated fragmentable parts.
+            if packet.len() < 48 {
                 return None;
             }
             let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
             let total = 40 + payload_len;
-            if total < 48 || total > packet.len() {
+            if total > packet.len() {
                 return None;
             }
-            let field = u16::from_be_bytes([packet[42], packet[43]]);
+            let mut protocol = packet[6];
+            let mut offset = 40usize;
+            // Offset of the next-header field naming `protocol`.
+            let mut next_header_field = 6usize;
+            let (frag_offset, frag_next) = loop {
+                if protocol == 44 {
+                    break (offset, *packet.get(offset)?);
+                }
+                let header_len = match protocol {
+                    0 | 43 | 60 => ((*packet.get(offset + 1)? as usize) + 1) * 8,
+                    51 => ((*packet.get(offset + 1)? as usize) + 2) * 4,
+                    _ => return None,
+                };
+                let next = *packet.get(offset)?;
+                next_header_field = offset;
+                offset = offset.checked_add(header_len)?;
+                if offset + 8 > total {
+                    return None;
+                }
+                protocol = next;
+            };
+            if frag_offset + 8 > total {
+                return None;
+            }
+            let field = u16::from_be_bytes([packet[frag_offset + 2], packet[frag_offset + 3]]);
             let more = field & 0x0001 != 0;
             let offset = ((field >> 3) & 0x1fff) as usize * 8;
             let mut src = [0u8; 16];
             let mut dst = [0u8; 16];
             src.copy_from_slice(&packet[8..24]);
             dst.copy_from_slice(&packet[24..40]);
-            let id = u32::from_be_bytes([packet[44], packet[45], packet[46], packet[47]]);
+            let id = u32::from_be_bytes([
+                packet[frag_offset + 4],
+                packet[frag_offset + 5],
+                packet[frag_offset + 6],
+                packet[frag_offset + 7],
+            ]);
+            let mut header = packet[..frag_offset].to_vec();
+            header[next_header_field] = frag_next;
             Some((
                 (
                     IpAddr::V6(Ipv6Addr::from(src)),
                     IpAddr::V6(Ipv6Addr::from(dst)),
                     id,
-                    packet[40],
+                    frag_next,
                 ),
-                packet[..40].to_vec(),
+                header,
                 offset,
                 more,
-                &packet[48..total],
+                &packet[frag_offset + 8..total],
             ))
         }
         _ => None,
@@ -2273,7 +2355,26 @@ async fn handle_packet(
             // drop it (processIPv4/6 default: no writeback;
             // non-echo ICMP is not answered).
             if stack_runtime.system.is_none() {
-                stack_ingress(tcp_engines, packet, now_ms, host_txs, stats);
+                // Upper protocol the stack does not implement
+                // (not TCP/UDP/ICMP): generate ICMP
+                // protocol-unreachable / parameter-problem
+                // like a host stack, instead of a silent
+                // drop. Short/malformed TCP/UDP/ICMP still
+                // goes to the stack path (PMTU handling).
+                let unknown_protocol = parse_ip(&packet).is_some_and(|parsed| {
+                    !matches!(
+                        parsed.protocol,
+                        PROTO_TCP | PROTO_UDP | PROTO_ICMPV4 | PROTO_ICMPV6
+                    )
+                });
+                if unknown_protocol {
+                    let reply = build_icmp_protocol_unreachable(&packet);
+                    if !reply.is_empty() {
+                        send_egress(host_txs, reply, stats);
+                    }
+                } else {
+                    stack_ingress(tcp_engines, packet, now_ms, host_txs, stats);
+                }
             }
         }
         Begin::Outputs(outputs) => execute_outputs(
@@ -2942,6 +3043,90 @@ mod dns_hijack_tests {
         assert!(cache
             .push(&ipv4_fragment(10, 24, false, &piece[..8]))
             .is_none());
+    }
+
+    /// IPv6 fragment behind Hop-by-Hop + Destination Options
+    /// extension headers (RFC 8200 section 4.5): the
+    /// unfragmentable part survives reassembly with its
+    /// next-header chain relinked past the Fragment header.
+    fn ipv6_ext_fragment(id: u32, offset_bytes: usize, more: bool, data: &[u8]) -> Vec<u8> {
+        // Fixed header: next = Hop-by-Hop (0).
+        let payload_len = 8 + 8 + 8 + data.len();
+        let mut packet = vec![0x60, 0, 0, 0];
+        packet.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 64]);
+        packet.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        packet.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        // Hop-by-Hop: next = Destination Options (60), len 0.
+        packet.extend_from_slice(&[60, 0, 1, 0, 0, 0, 0, 0]);
+        // Destination Options: next = Fragment (44), len 0.
+        packet.extend_from_slice(&[44, 0, 1, 0, 0, 0, 0, 0]);
+        // Fragment: next = UDP (17), offset/M, id.
+        let field = (((offset_bytes / 8) as u16) << 3) | u16::from(more);
+        packet.extend_from_slice(&[17, 0]);
+        packet.extend_from_slice(&field.to_be_bytes());
+        packet.extend_from_slice(&id.to_be_bytes());
+        packet.extend_from_slice(data);
+        packet
+    }
+
+    #[test]
+    fn fragment_reassembly_ipv6_extension_chain() {
+        let mut cache = FragmentCache::default();
+        let payload: Vec<u8> = (0..24u8).collect();
+        assert!(cache
+            .push(&ipv6_ext_fragment(7, 16, false, &payload[16..]))
+            .is_none());
+        let whole = cache
+            .push(&ipv6_ext_fragment(7, 0, true, &payload[..16]))
+            .expect("ext-chain set completes");
+        // Fixed + HBH + DestOpts kept, Fragment header gone:
+        // payload length = 16 ext + 24 data, chain 0 -> 60 -> 17.
+        assert_eq!(whole.len(), 40 + 16 + 24);
+        assert_eq!(u16::from_be_bytes([whole[4], whole[5]]) as usize, 16 + 24);
+        assert_eq!(whole[6], 0, "fixed next = hop-by-hop");
+        assert_eq!(whole[40], 60, "hbh next = dest-opts");
+        assert_eq!(whole[48], 17, "dest-opts next relinked to UDP");
+        assert_eq!(&whole[56..], &payload[..]);
+        // Plain Fragment-first chain still reassembles.
+        let plain = |offset: usize, more: bool, data: &[u8]| {
+            let mut packet = vec![0x60, 0, 0, 0];
+            packet.extend_from_slice(&((8 + data.len()) as u16).to_be_bytes());
+            packet.extend_from_slice(&[44, 64]);
+            packet.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            packet.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            let field = (((offset / 8) as u16) << 3) | u16::from(more);
+            packet.extend_from_slice(&[17, 0]);
+            packet.extend_from_slice(&field.to_be_bytes());
+            packet.extend_from_slice(&9u32.to_be_bytes());
+            packet.extend_from_slice(data);
+            packet
+        };
+        assert!(cache.push(&plain(0, true, &payload[..16])).is_none());
+        let whole = cache
+            .push(&plain(16, false, &payload[16..]))
+            .expect("plain set completes");
+        assert_eq!(whole[6], 17);
+        assert_eq!(&whole[40..], &payload[..]);
+        // Timeout sweep returns the held first fragment for
+        // the ICMP time-exceeded quote; sets without one
+        // expire silently.
+        let mut cache = FragmentCache::default();
+        assert!(cache
+            .push(&ipv6_ext_fragment(11, 0, true, &payload[..16]))
+            .is_none());
+        assert!(cache
+            .push(&ipv6_ext_fragment(12, 16, false, &payload[16..]))
+            .is_none());
+        for set in cache.sets.values_mut() {
+            set.created =
+                std::time::Instant::now() - super::FRAG_TIMEOUT - std::time::Duration::from_secs(1);
+        }
+        let expired = cache.sweep();
+        assert_eq!(expired.len(), 1, "only the set with a first fragment");
+        let reply = super::build_icmp_fragment_time_exceeded(&expired[0]);
+        assert_eq!((reply[40], reply[41]), (3, 1), "icmpv6 time exceeded");
+        assert!(cache.sets.is_empty());
     }
 
     fn query() -> Vec<u8> {

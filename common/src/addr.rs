@@ -559,6 +559,177 @@ pub fn build_icmp_unreachable(original: &[u8], port: bool) -> Vec<u8> {
     build_icmp_packet(dst, src, &message)
 }
 
+/// Generic ICMP error answering `original`, quoting it per
+/// RFC 792 (header + 64 bits) / RFC 4443 section 2.4 (as
+/// much as fits a 1280-byte MTU). `pointer` fills the
+/// parameter-problem pointer field (RFC 4443 section 3.4);
+/// other errors carry zero there. Empty when unparseable,
+/// when `original` is itself an ICMP error (RFC 1122
+/// section 3.2.2: never answer an error with an error), or
+/// when it is multicast/broadcast sourced.
+fn build_icmp_error(original: &[u8], v4: (u8, u8), v6: (u8, u8), pointer: u32) -> Vec<u8> {
+    let Some((src, dst, header_len)) = ip_endpoints(original) else {
+        return Vec::new();
+    };
+    if src.is_multicast() || dst.is_multicast() {
+        return Vec::new();
+    }
+    // Suppress errors about ICMP errors.
+    let payload = &original[header_len.min(original.len())..];
+    let upper_protocol = match dst {
+        IpAddr::V4(_) => original.get(9).copied(),
+        IpAddr::V6(_) => upper_protocol_v6(original),
+    };
+    if let Some(kind) = payload.first() {
+        let is_error = match (dst, upper_protocol) {
+            (IpAddr::V4(_), Some(1)) => matches!(kind, 3 | 4 | 5 | 11 | 12),
+            (IpAddr::V6(_), Some(58)) => matches!(kind, 1..=4),
+            _ => false,
+        };
+        if is_error {
+            return Vec::new();
+        }
+    }
+    let quote_len = match dst {
+        IpAddr::V4(_) => (header_len + 8).min(original.len()),
+        IpAddr::V6(_) => original.len().min(1280 - 40 - 8),
+    };
+    let (kind, code) = match dst {
+        IpAddr::V4(_) => v4,
+        IpAddr::V6(_) => v6,
+    };
+    let mut message = vec![kind, code, 0, 0];
+    message.extend_from_slice(&pointer.to_be_bytes());
+    message.extend_from_slice(&original[..quote_len]);
+    build_icmp_packet(dst, src, &message)
+}
+
+/// Upper-layer protocol of an IPv6 packet after walking the
+/// extension chain; None on a truncated/overlong chain.
+fn upper_protocol_v6(packet: &[u8]) -> Option<u8> {
+    let mut protocol = *packet.get(6)?;
+    let mut offset = 40usize;
+    for _ in 0..16 {
+        let header_len = match protocol {
+            0 | 43 | 60 => ((*packet.get(offset + 1)? as usize) + 1) * 8,
+            44 => 8,
+            51 => ((*packet.get(offset + 1)? as usize) + 2) * 4,
+            _ => return Some(protocol),
+        };
+        let next = *packet.get(offset)?;
+        offset = offset.checked_add(header_len)?;
+        if offset > packet.len() {
+            return None;
+        }
+        protocol = next;
+    }
+    None
+}
+
+/// ICMP protocol-unreachable (IPv4 type 3 code 2, RFC 792)
+/// / parameter-problem unrecognized-next-header (IPv6 type
+/// 4 code 1, RFC 4443 section 3.4, pointer at the offending
+/// next-header field) for a packet whose upper protocol the
+/// stack does not implement (anything but TCP/UDP/ICMP).
+/// This is the error a host stack (gVisor netstack, Linux)
+/// generates instead of silently dropping e.g. GRE/ESP/SCTP
+/// addressed through the tun/endpoint.
+pub fn build_icmp_protocol_unreachable(original: &[u8]) -> Vec<u8> {
+    // Pointer: offset of the next-header field naming the
+    // unrecognized protocol (fixed header, or the last
+    // extension header before it).
+    let mut pointer = 6u32;
+    if original.first().map(|b| b >> 4) == Some(6) {
+        let mut protocol = match original.get(6) {
+            Some(p) => *p,
+            None => return Vec::new(),
+        };
+        let mut offset = 40usize;
+        for _ in 0..16 {
+            let header_len = match protocol {
+                0 | 43 | 60 => match original.get(offset + 1) {
+                    Some(len) => ((*len as usize) + 1) * 8,
+                    None => return Vec::new(),
+                },
+                44 => 8,
+                51 => match original.get(offset + 1) {
+                    Some(len) => ((*len as usize) + 2) * 4,
+                    None => return Vec::new(),
+                },
+                _ => break,
+            };
+            let next = match original.get(offset) {
+                Some(n) => *n,
+                None => return Vec::new(),
+            };
+            pointer = offset as u32;
+            offset += header_len;
+            if offset > original.len() {
+                return Vec::new();
+            }
+            protocol = next;
+        }
+    }
+    build_icmp_error(original, (3, 2), (4, 1), pointer)
+}
+
+/// ICMP time-exceeded, fragment-reassembly-time-exceeded
+/// (IPv4 type 11 code 1, RFC 792; IPv6 type 3 code 1,
+/// RFC 4443 section 3.3) answering the first fragment of a
+/// reassembly set that timed out incomplete. Callers pass
+/// the offset-0 fragment; without one no error is generated
+/// (RFC 8200 section 4.5: only when the first fragment was
+/// received).
+pub fn build_icmp_fragment_time_exceeded(first_fragment: &[u8]) -> Vec<u8> {
+    build_icmp_error(first_fragment, (11, 1), (3, 1), 0)
+}
+
+/// ICMP informational reply answering a request addressed
+/// to the stack itself: timestamp request (13 -> 14,
+/// RFC 792; originate copied, receive/transmit stamped
+/// milliseconds since midnight UTC) and information
+/// request (15 -> 16). Address-mask (17) is not answered
+/// (Linux default `icmp_echo_ignore_broadcasts`-style
+/// posture: mask replies disabled) and ICMPv6 node-info
+/// (139) needs a node name the stack does not own; both
+/// return empty, as do non-requests.
+pub fn build_icmp_info_reply(original: &[u8]) -> Vec<u8> {
+    let Some((src, dst, header_len)) = ip_endpoints(original) else {
+        return Vec::new();
+    };
+    if !matches!(dst, IpAddr::V4(_)) {
+        return Vec::new();
+    }
+    let payload = &original[header_len.min(original.len())..];
+    if payload.len() < 8 || payload[1] != 0 {
+        return Vec::new();
+    }
+    let mut message = payload.to_vec();
+    match payload[0] {
+        13 => {
+            if payload.len() < 20 {
+                return Vec::new();
+            }
+            message.truncate(20);
+            message[0] = 14;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| (d.as_millis() % 86_400_000) as u32)
+                .unwrap_or(0);
+            // Originate timestamp (bytes 8..12) is copied
+            // from the request; receive/transmit are ours.
+            message[12..16].copy_from_slice(&now_ms.to_be_bytes());
+            message[16..20].copy_from_slice(&now_ms.to_be_bytes());
+        }
+        15 => {
+            message.truncate(8);
+            message[0] = 16;
+        }
+        _ => return Vec::new(),
+    }
+    build_icmp_packet(dst, src, &message)
+}
+
 /// ICMP echo reply answering an echo request packet (route reject
 /// method `reply`). Empty when not an echo request.
 pub fn build_icmp_echo_reply(original: &[u8]) -> Vec<u8> {
@@ -579,4 +750,89 @@ pub fn build_icmp_echo_reply(original: &[u8]) -> Vec<u8> {
     message[0] = reply_type;
     message[1] = 0;
     build_icmp_packet(dst, src, &message)
+}
+
+#[cfg(test)]
+mod icmp_generation_tests {
+    use super::*;
+
+    fn v4_packet(protocol: u8, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + payload.len();
+        let mut packet = vec![0x45, 0];
+        packet.extend_from_slice(&(total as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 1, 0x40, 0, 64, protocol, 0, 0]);
+        packet.extend_from_slice(&[10, 0, 0, 2]);
+        packet.extend_from_slice(&[93, 184, 216, 34]);
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn v6_packet(next_header: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x60, 0, 0, 0];
+        packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&[next_header, 64]);
+        packet.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        packet.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn protocol_unreachable_v4_and_v6_pointer() {
+        // GRE (47) through the stack: type 3 code 2, quoted.
+        let gre = v4_packet(47, &[0u8; 16]);
+        let reply = build_icmp_protocol_unreachable(&gre);
+        assert_eq!(&reply[12..16], &[93, 184, 216, 34], "src is original dst");
+        assert_eq!(&reply[16..20], &[10, 0, 0, 2]);
+        assert_eq!(reply[20], 3);
+        assert_eq!(reply[21], 2);
+        assert_eq!(&reply[28..28 + 28], &gre[..28], "header + 64 bits quoted");
+        // IPv6 SCTP (132) behind a Destination Options header:
+        // parameter problem, pointer at the ext header's
+        // next-header field (offset 40).
+        let mut payload = vec![132, 0]; // dest-opts: next=132, len 0 -> 8 bytes
+        payload.extend_from_slice(&[0u8; 6]);
+        payload.extend_from_slice(&[0u8; 12]);
+        let sctp = v6_packet(60, &payload);
+        let reply = build_icmp_protocol_unreachable(&sctp);
+        assert_eq!(reply[40], 4, "parameter problem");
+        assert_eq!(reply[41], 1, "unrecognized next header");
+        assert_eq!(
+            u32::from_be_bytes(reply[44..48].try_into().unwrap()),
+            40,
+            "pointer at dest-opts next-header field"
+        );
+        // No error about an ICMP error.
+        let error = v4_packet(1, &[3, 3, 0, 0, 0, 0, 0, 0]);
+        assert!(build_icmp_protocol_unreachable(&error).is_empty());
+    }
+
+    #[test]
+    fn fragment_time_exceeded_and_info_reply() {
+        let fragment = v4_packet(17, &[0u8; 16]);
+        let reply = build_icmp_fragment_time_exceeded(&fragment);
+        assert_eq!((reply[20], reply[21]), (11, 1));
+        let fragment6 = v6_packet(17, &[0u8; 16]);
+        let reply = build_icmp_fragment_time_exceeded(&fragment6);
+        assert_eq!((reply[40], reply[41]), (3, 1));
+        // Timestamp request: originate copied, receive and
+        // transmit stamped, id/sequence preserved.
+        let mut request = vec![13, 0, 0, 0, 0x12, 0x34, 0, 7];
+        request.extend_from_slice(&123_456u32.to_be_bytes());
+        request.extend_from_slice(&[0u8; 8]);
+        let reply = build_icmp_info_reply(&v4_packet(1, &request));
+        assert_eq!(reply[20], 14);
+        assert_eq!(&reply[24..28], &[0x12, 0x34, 0, 7]);
+        assert_eq!(
+            u32::from_be_bytes(reply[28..32].try_into().unwrap()),
+            123_456,
+            "originate copied"
+        );
+        assert_eq!(&reply[32..36], &reply[36..40], "receive == transmit stamp");
+        // Information request and non-answers.
+        let info = build_icmp_info_reply(&v4_packet(1, &[15, 0, 0, 0, 0, 1, 0, 2]));
+        assert_eq!(info[20], 16);
+        assert!(build_icmp_info_reply(&v4_packet(1, &[17, 0, 0, 0, 0, 1, 0, 2])).is_empty());
+        assert!(build_icmp_info_reply(&v4_packet(1, &[8, 0, 0, 0, 0, 1, 0, 2])).is_empty());
+    }
 }

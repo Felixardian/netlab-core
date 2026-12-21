@@ -1125,6 +1125,9 @@ async fn openvpn_tls_udp_real_chain() {
         "endpoints": [{
             "type": "openvpn-client", "tag": "ovpn",
             "server": "127.0.0.1", "server_port": server_port,
+            // Config credentials: without a username the
+            // client stays auth-pending (see tls-crypt-v2).
+            "username": "alice", "password": "secret",
             "tls": {"server_name": "localhost",
                     "certificate": [cert_pem],
                     "control_wrap": {"type": "tls_auth",
@@ -1247,6 +1250,11 @@ async fn openvpn_tls_crypt_v2_real_chain() {
             "type": "openvpn-client", "tag": "ovpn",
             "server": "127.0.0.1", "server_port": server_port,
             "network": "tcp",
+            // Config credentials: without a username the
+            // client stays auth-pending waiting for an
+            // interactive challenge response and never
+            // connects.
+            "username": "alice", "password": "secret",
             "tls": {"server_name": "localhost",
                     "certificate": [cert_pem],
                     "control_wrap": {"type": "tls_crypt_v2",

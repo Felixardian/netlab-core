@@ -415,10 +415,12 @@ async fn h2_bridge_streaming_body_and_no_upgrade_tunnel() {
 
 #[tokio::test]
 async fn api_endpoint_status_and_unary_errors() {
-    // OpenVPN client endpoint that fails to connect (no server
-    // listening): status stream reports it; challenge submit
-    // resolves the endpoint then reports no pending challenge;
-    // tailscale unary reports endpoint not found.
+    // OpenVPN client endpoint without credentials: async
+    // start publishes an auth-pending challenge before any
+    // connect attempt; status stream reports it; challenge
+    // submit without a challenge ID reports
+    // FailedPrecondition; tailscale unary reports endpoint
+    // not found.
     let config = r#"{
       "log": {"disabled": true},
       "outbounds": [{"type": "direct", "tag": "direct"}],
@@ -467,7 +469,10 @@ async fn api_endpoint_status_and_unary_errors() {
     let text = String::from_utf8_lossy(&raw).into_owned();
     assert!(text.contains("ovpn"), "{text}");
     assert!(
-        text.contains("connecting") || text.contains("error") || text.contains("connected"),
+        text.contains("connecting")
+            || text.contains("auth-pending")
+            || text.contains("error")
+            || text.contains("connected"),
         "{text}"
     );
     drop(stream);
@@ -481,7 +486,9 @@ async fn api_endpoint_status_and_unary_errors() {
     )
     .await;
     assert_eq!(status, 5);
-    // For the real endpoint: FailedPrecondition (9), no challenge.
+    // For the real endpoint: FailedPrecondition (9); the
+    // auth-pending challenge exists but the submission
+    // carries no matching challenge ID.
     let payload = proto_string(1, "ovpn");
     let (status, _) = grpc_web(
         addr,
@@ -490,14 +497,20 @@ async fn api_endpoint_status_and_unary_errors() {
     )
     .await;
     assert_eq!(status, 9);
-    // Wrong type: InvalidArgument (3).
+    // Legacy OpenConnect submit delegates to the generic
+    // VPNAuth dispatch with no per-protocol type check
+    // (daemon started_service_vpn.go): an OpenVPN endpoint
+    // is a VPNAuthEndpoint, so this is the same
+    // FailedPrecondition (9), not InvalidArgument. The
+    // InvalidArgument path is for non-VPN endpoints
+    // (covered by auth_dispatch_resolve_errors).
     let (status, _) = grpc_web(
         addr,
         "/daemon.StartedService/SubmitOpenConnectAuthResponse",
         &payload,
     )
     .await;
-    assert_eq!(status, 3);
+    assert_eq!(status, 9);
     // TailscaleLogout unknown endpoint: NotFound (5);
     // existing non-tailscale endpoint: InvalidArgument (3).
     let (status, _) = grpc_web(addr, "/daemon.StartedService/TailscaleLogout", &payload).await;

@@ -219,7 +219,15 @@ pub fn wrap_vless_response(
 /// Server side (sing-vmess vless/server.go): request header
 /// already consumed, response header written by the caller;
 /// padding data plane in both directions.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub fn wrap_vless_server(stream: BoxStream, uuid: [u8; 16]) -> BoxStream {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    common::preserve_raw_fd(wrap_vless_server_inner(stream, uuid), underlay_fd)
+}
+
+fn wrap_vless_server_inner(stream: BoxStream, uuid: [u8; 16]) -> BoxStream {
     wrap_vless(stream, Some(uuid), false, 0)
 }
 

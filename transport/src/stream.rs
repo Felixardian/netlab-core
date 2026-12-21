@@ -275,7 +275,33 @@ fn ws_bridge(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
 /// sent base64url in the early-data header (default
 /// Sec-WebSocket-Protocol), like official; the handshake therefore
 /// waits briefly for the first write.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn ws_wrap(
+    stream: BoxStream,
+    path: Option<&str>,
+    headers: &[(String, String)],
+    max_early_data: u32,
+    early_data_header_name: &str,
+    host: &str,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        ws_wrap_inner(
+            stream,
+            path,
+            headers,
+            max_early_data,
+            early_data_header_name,
+            host,
+        )
+        .await?,
+        underlay_fd,
+    ))
+}
+
+async fn ws_wrap_inner(
     stream: BoxStream,
     path: Option<&str>,
     headers: &[(String, String)],
@@ -409,7 +435,24 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
 }
 
 /// transport/v2rayhttpupgrade client.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn httpupgrade_wrap(
+    stream: BoxStream,
+    host: &str,
+    path: &str,
+    headers: &[(String, String)],
+    fallback_host: &str,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        httpupgrade_wrap_inner(stream, host, path, headers, fallback_host).await?,
+        underlay_fd,
+    ))
+}
+
+async fn httpupgrade_wrap_inner(
     mut stream: BoxStream,
     host: &str,
     path: &str,
@@ -692,7 +735,33 @@ pub(crate) async fn h2_client(
 
 /// transport/v2raygrpc client: POST /<service_name>/Tun
 /// (custom_name.go: empty service name defaults to GunService).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn grpc_wrap(
+    stream: BoxStream,
+    service_name: &str,
+    idle_timeout: &str,
+    ping_timeout: &str,
+    permit_without_stream: bool,
+    authority: &str,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        grpc_wrap_inner(
+            stream,
+            service_name,
+            idle_timeout,
+            ping_timeout,
+            permit_without_stream,
+            authority,
+        )
+        .await?,
+        underlay_fd,
+    ))
+}
+
+async fn grpc_wrap_inner(
     stream: BoxStream,
     service_name: &str,
     idle_timeout: &str,
@@ -764,7 +833,38 @@ pub fn sanitize_h2_headers(headers: &[(String, String)]) -> Vec<(String, String)
 
 /// transport/v2rayhttp client: HTTP/2 request, method default PUT.
 #[allow(clippy::too_many_arguments)]
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn http_wrap(
+    stream: BoxStream,
+    hosts: &[String],
+    path: &str,
+    method: &str,
+    headers: &[(String, String)],
+    idle_timeout: &str,
+    ping_timeout: &str,
+    authority: &str,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        http_wrap_inner(
+            stream,
+            hosts,
+            path,
+            method,
+            headers,
+            idle_timeout,
+            ping_timeout,
+            authority,
+        )
+        .await?,
+        underlay_fd,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn http_wrap_inner(
     stream: BoxStream,
     hosts: &[String],
     path: &str,
@@ -830,6 +930,7 @@ pub async fn grpc_serve(
     service_name: &str,
     handler: H2StreamHandler,
 ) -> Result<(), CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
     let service = if service_name.is_empty() {
         "GunService"
     } else {
@@ -860,6 +961,7 @@ pub async fn grpc_serve(
             .map_err(|e| msg(format!("grpc transport server response: {e}")))?;
         let bridged = h2_bridge_trailers(send_stream, request.into_body(), true, true);
         let handler = handler.clone();
+        let bridged = common::preserve_raw_fd(bridged, underlay_fd);
         common::spawn_scoped(async move { handler(bridged).await });
     }
     Ok(())
@@ -875,6 +977,7 @@ pub async fn http_serve(
     method: &str,
     handler: H2StreamHandler,
 ) -> Result<(), CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
     let expected_path = if path.is_empty() {
         "/".to_string()
     } else if path.starts_with('/') {
@@ -914,6 +1017,7 @@ pub async fn http_serve(
             .map_err(|e| msg(format!("http transport server response: {e}")))?;
         let bridged = h2_bridge(send_stream, request.into_body(), false);
         let handler = handler.clone();
+        let bridged = common::preserve_raw_fd(bridged, underlay_fd);
         common::spawn_scoped(async move { handler(bridged).await });
     }
     Ok(())
@@ -1009,7 +1113,23 @@ use std::sync::Arc;
 /// Layer tls + transport like official outbound constructors.
 /// QUIC transport cannot layer over a TCP stream; the engine
 /// intercepts it before dialing TCP.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn wrap_tls_transport(
+    stream: BoxStream,
+    tls: Option<&TlsOptions>,
+    transport: Option<&Transport>,
+    server: &str,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        wrap_tls_transport_inner(stream, tls, transport, server).await?,
+        underlay_fd,
+    ))
+}
+
+async fn wrap_tls_transport_inner(
     mut stream: BoxStream,
     tls: Option<&TlsOptions>,
     transport: Option<&Transport>,

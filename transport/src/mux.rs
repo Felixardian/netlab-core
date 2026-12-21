@@ -28,9 +28,12 @@
 //! underlying stream is a bare TCP socket. Client-side
 //! setsockopt failure is non-fatal exactly like official
 //! (debug log only there); server-side failure is returned
-//! in the exchange response like official. Protocol-wrapped
-//! underlyings expose no fd here (official walks Upstream()
-//! to the socket), so their local side stays un-brutaled.
+//! in the exchange response like official. The underlay fd
+//! is walked through protocol wrapping layers (TLS,
+//! transports, protocol bridges — common::preserve_raw_fd,
+//! official common.Cast Upstream() walk), so brutal applies
+//! over wrapped underlays too; only underlays with no TCP
+//! socket (QUIC, nested mux) report no fd.
 
 use common::{msg, BoxStream, CoreError, Target};
 use option::MultiplexOptions;
@@ -208,6 +211,7 @@ async fn serve_brutal_exchange(
 // ---- padding conn (sing-mux padding.go, first 16 frames) ----
 
 fn padding_wrap(stream: BoxStream) -> BoxStream {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let (mut rd, mut wr) = tokio::io::split(stream);
@@ -273,7 +277,7 @@ fn padding_wrap(stream: BoxStream) -> BoxStream {
         }
         let _ = app_wr.shutdown().await;
     });
-    Box::pin(app)
+    common::tag_stream(app, underlay_fd)
 }
 
 // ---- frame sessions (smux / yamux) ----
@@ -1344,6 +1348,84 @@ mod brutal_tests {
             let error = result.err().expect("brutal exchange must fail").to_string();
             assert!(error.contains(want), "{error} missing {want}");
             assert!(error.contains("brutal exchange"), "{error}");
+        }
+    }
+
+    /// Protocol-wrapped underlay (duplex bridge over a real
+    /// TCP socket, fd re-attached with preserve_raw_fd as
+    /// the TLS/transport/protocol layers do): brutal must
+    /// reach setsockopt on the socket instead of failing
+    /// the nested-multiplexing cast. Without the tcp-brutal
+    /// kernel module that surfaces as a setsockopt error;
+    /// with it, the exchange succeeds.
+    #[tokio::test]
+    async fn brutal_exchange_through_wrapped_underlay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server_tcp, _) = listener.accept().await.unwrap();
+        // Wrap each socket in a duplex bridge (the shape of
+        // every protocol layer) and re-attach the fd.
+        let wrap = |tcp: tokio::net::TcpStream| -> BoxStream {
+            let bare: BoxStream = Box::pin(tcp);
+            let fd = common::box_stream_raw_fd(&bare);
+            let (app, bridge) = tokio::io::duplex(64 * 1024);
+            common::spawn_scoped(async move {
+                let mut bridge = bridge;
+                let mut bare = bare;
+                let _ = tokio::io::copy_bidirectional(&mut bridge, &mut bare).await;
+            });
+            common::tag_stream(app, fd)
+        };
+        let handler: MuxHandler = std::sync::Arc::new(|_request, _stream| {
+            Box::pin(async {}) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        });
+        common::spawn_scoped(serve_mux_session(
+            wrap(server_tcp),
+            true,
+            Some(BrutalOptions {
+                up_mbps: 10,
+                down_mbps: 10,
+            }),
+            handler,
+        ));
+        let options = MultiplexOptions {
+            enabled: true,
+            protocol: "smux".into(),
+            padding: true,
+            brutal_enabled: true,
+            brutal_up_mbps: 10,
+            brutal_down_mbps: 10,
+            ..Default::default()
+        };
+        let client = MuxClient::new(options);
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        let mut client_side = Some(wrap(client_tcp));
+        let result = client
+            .dial(&target, || {
+                let stream = client_side.take().unwrap();
+                async move { Ok(stream) }
+            })
+            .await;
+        match result {
+            Ok(_stream) => {} // tcp-brutal module present
+            Err(error) => {
+                let error = error.to_string();
+                assert!(
+                    !error.contains("nested multiplexing"),
+                    "fd must walk the wrapping layers: {error}"
+                );
+                assert!(
+                    error.contains("setsockopt") || error.contains("TCP Brutal"),
+                    "{error}"
+                );
+            }
         }
     }
 }

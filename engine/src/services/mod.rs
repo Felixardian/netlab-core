@@ -22,11 +22,15 @@
 //!   option::service and rejected here at startup, all listed.
 //!
 //! Deviations:
-//! - Cache file is the official bbolt layout (crate::bbolt);
-//!   a cache.db written by the official kernel is readable
-//!   here and vice versa. Whole-tree rewrite through the
-//!   lifetime flock()ed file instead of in-place bbolt
-//!   transactions (see bbolt module docs). A pre-bbolt JSON cache.db
+//! - Cache file is the official bbolt layout (crate::bbolt,
+//!   inline buckets included); a cache.db written by the
+//!   official kernel is readable here and vice versa.
+//!   Commits are copy-on-write transactions through the
+//!   lifetime-locked handle (flock on unix, LockFileEx on
+//!   windows; mmap + msync ordering on unix), rewriting
+//!   the whole tree into freed/extended pages instead of
+//!   bbolt's dirty-path-only pages (see bbolt module
+//!   docs). A pre-bbolt JSON cache.db
 //!   from this kernel is migrated into the bucket shape.
 //!   store_rdrc is its own channel (rdrc2 bucket,
 //!   rdrc_timeout, deprecated warning); the only upstream
@@ -68,11 +72,19 @@
 //!   download keeps a 300s cap upstream does not have, so
 //!   a hung UI host cannot stall startup forever.
 //! - experimental.debug: listen serves /debug/gc,
-//!   /debug/memory and /debug/pprof (index + cmdline real;
-//!   profile/symbol/trace and named profiles answer 501 —
-//!   Go pprof formats have no Rust equivalent). The Go
-//!   runtime knobs are accepted and logged, not applied.
-//!   oom_killer presence fails startup (upstream text).
+//!   /debug/memory and /debug/pprof. pprof heap/allocs/
+//!   goroutine/threadcreate/block/mutex answer
+//!   approximations in pprof protobuf (debug=1: legacy
+//!   text) built from process figures — no allocation
+//!   sites or goroutine stacks exist in this Rust kernel,
+//!   and the profile comment says so; CPU profile and
+//!   trace answer 501 explicitly. The Go runtime knobs
+//!   get stated approximations (memory_limit/gc_percent:
+//!   RSS watchdog + malloc_trim; max_threads: watchdog
+//!   warning; max_stack: RLIMIT_STACK; panic_on_fault/
+//!   trace_back: panic hook + RUST_BACKTRACE), never
+//!   claimed equivalent. oom_killer presence fails
+//!   startup (upstream text).
 //! - experimental.observability: full HTTP surface under
 //!   clash_api /observability/v1. Memory/goroutine figures
 //!   are process equivalents (RSS, OS thread count), not Go

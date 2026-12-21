@@ -31,6 +31,7 @@ impl CacheFile {
             }
         }
         let mut root = crate::bbolt::Bucket::default();
+        let mut txid = 0u64;
         let mut lock_file: Option<std::fs::File> = None;
         let mut dirty = false;
         let mut last_written: Option<(u64, u64)> = None;
@@ -97,9 +98,10 @@ impl CacheFile {
                         }
                     }
                 } else {
-                    match crate::bbolt::parse(&bytes) {
-                        Ok(parsed) => {
+                    match crate::bbolt::parse_with_info(&bytes) {
+                        Ok((parsed, info)) => {
                             root = parsed;
+                            txid = info.txid;
                             last_written = Some(cache_fingerprint(&bytes));
                         }
                         Err(error) => {
@@ -158,7 +160,7 @@ impl CacheFile {
             flush_interval,
             state: Mutex::new(CacheState {
                 root,
-                txid: 0,
+                txid,
                 pending: PendingWrites::default(),
                 writing: None,
                 fakeip_range4: None,
@@ -264,31 +266,32 @@ impl CacheFile {
                 }
             }
         }
-        state.txid += 1;
-        let bytes = crate::bbolt::serialize(&state.root, state.txid);
-        // Write through the flock()ed handle: renaming a tmp
-        // file over the path would replace the locked inode
-        // and silently drop the lifetime lock. A crash
-        // mid-write leaves a corrupt file, which the next
-        // open (or the detection above) resets.
+        // Copy-on-write transaction (crate::bbolt
+        // plan_commit): new tree pages land only in pages
+        // the previous transaction freed or past its
+        // high-water mark, then the alternate meta page
+        // flips last. Applied through an mmap on unix
+        // (msync between data and meta, bbolt's ordering);
+        // positioned writes with the same ordering
+        // elsewhere. Renaming a tmp file over the path
+        // would replace the locked inode and silently drop
+        // the lifetime lock, so writes stay on this handle.
+        let previous = std::fs::read(&self.path).ok().filter(|b| !b.is_empty());
+        let plan = crate::bbolt::plan_commit(previous.as_deref(), &state.root);
         let result = match guard.as_mut() {
             Some(file) => {
-                use std::io::{Seek, SeekFrom, Write};
-                file.seek(SeekFrom::Start(0))
-                    .and_then(|_| file.write_all(&bytes))
-                    .and_then(|_| file.set_len(bytes.len() as u64))
-                    .and_then(|_| file.sync_all())
-                    .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
+                apply_commit(file, &plan).map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
             }
             None => {
                 let tmp = format!("{}.tmp", self.path);
-                std::fs::write(&tmp, &bytes)
+                std::fs::write(&tmp, &plan.image)
                     .and_then(|_| std::fs::rename(&tmp, &self.path))
                     .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
             }
         };
         if result.is_ok() {
-            state.last_written = Some(cache_fingerprint(&bytes));
+            state.txid = plan.txid;
+            state.last_written = Some(cache_fingerprint(&plan.image));
         }
         result
     }
@@ -419,4 +422,99 @@ pub(crate) fn cache_fingerprint(bytes: &[u8]) -> (u64, u64) {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     (bytes.len() as u64, hash)
+}
+
+/// Apply a bbolt commit plan to the locked handle: grow
+/// first (extra pages past the old high-water mark are
+/// ignored by the old meta), write data/freelist pages,
+/// sync, write the meta page, sync, then set the exact
+/// length (shrink only after the meta flip).
+fn apply_commit(file: &mut std::fs::File, plan: &crate::bbolt::CommitPlan) -> std::io::Result<()> {
+    let len = plan.image.len() as u64;
+    if file.metadata()?.len() < len {
+        file.set_len(len)?;
+    }
+    #[cfg(unix)]
+    if apply_commit_mmap(file, plan).is_ok() {
+        file.set_len(len)?;
+        return file.sync_all();
+    }
+    use std::io::{Seek, SeekFrom, Write};
+    for (offset, chunk) in &plan.writes {
+        file.seek(SeekFrom::Start(*offset))?;
+        file.write_all(chunk)?;
+    }
+    file.sync_all()?;
+    file.seek(SeekFrom::Start(plan.meta_write.0))?;
+    file.write_all(&plan.meta_write.1)?;
+    file.sync_all()?;
+    file.set_len(len)?;
+    file.sync_all()
+}
+
+/// mmap apply (unix): MAP_SHARED over the whole file,
+/// copy data pages, msync, copy the meta page, msync it,
+/// munmap. Any failure falls back to positioned writes in
+/// the caller (the plan is idempotent until the meta
+/// lands, and re-applying the same meta is harmless).
+#[cfg(unix)]
+fn apply_commit_mmap(
+    file: &mut std::fs::File,
+    plan: &crate::bbolt::CommitPlan,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_SHARED: i32 = 1;
+    #[cfg(target_os = "macos")]
+    const MS_SYNC: i32 = 0x10;
+    #[cfg(not(target_os = "macos"))]
+    const MS_SYNC: i32 = 4;
+    let len = plan.image.len();
+    // SAFETY: fd is owned by `file`; the mapping is
+    // unmapped before returning and never aliased by a
+    // Rust reference that outlives it. Writes stay inside
+    // the mapping (plan offsets are within the image).
+    unsafe {
+        let base = mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        if base.is_null() || base as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let result = (|| -> std::io::Result<()> {
+            for (offset, chunk) in &plan.writes {
+                std::ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    base.add(*offset as usize),
+                    chunk.len(),
+                );
+            }
+            if msync(base, len, MS_SYNC) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let (meta_offset, meta) = &plan.meta_write;
+            std::ptr::copy_nonoverlapping(
+                meta.as_ptr(),
+                base.add(*meta_offset as usize),
+                meta.len(),
+            );
+            if msync(base.add(*meta_offset as usize), meta.len(), MS_SYNC) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        munmap(base, len);
+        result
+    }
 }

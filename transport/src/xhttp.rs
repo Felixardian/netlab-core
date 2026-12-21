@@ -1144,7 +1144,23 @@ fn spawn_drain_h2(response: h2::client::ResponseFuture) {
 /// `version` is the effective version for this connection
 /// (decide_http_version + negotiated ALPN, resolved by the
 /// caller that dialed TLS).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn xhttp_wrap(
+    stream: BoxStream,
+    options: &XHttpOptions,
+    fallback_host: &str,
+    version: XHttpVersion,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        xhttp_wrap_inner(stream, options, fallback_host, version).await?,
+        underlay_fd,
+    ))
+}
+
+async fn xhttp_wrap_inner(
     mut stream: BoxStream,
     options: &XHttpOptions,
     fallback_host: &str,
@@ -2291,6 +2307,15 @@ pub async fn xhttp_serve(
     if options.download_settings.is_some() {
         return Err(msg("xhttp: download_settings is a client-only option"));
     }
+    // fd passthrough: handler streams report the underlay
+    // TCP fd (multiplex brutal Upstream() walk).
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    let handler: crate::stream::H2StreamHandler = std::sync::Arc::new(move |stream| {
+        let handler = handler.clone();
+        Box::pin(async move {
+            handler(common::preserve_raw_fd(stream, underlay_fd)).await;
+        })
+    });
     match negotiated_alpn {
         Some("h2") => xhttp_serve_h2(stream, options, handler).await,
         Some("http/1.1") => xhttp_serve_h1(stream, options, handler, Vec::new()).await,
