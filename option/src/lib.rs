@@ -1215,7 +1215,8 @@ pub(crate) fn get_str_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
             for item in a {
                 match item {
                     Value::String(s) => out.push(s.clone()),
-                    Value::Null => {}
+                    // Go []string/Listable: null element is "".
+                    Value::Null => out.push(String::new()),
                     other => record_type_error(key, "string or list of strings", other),
                 }
             }
@@ -1248,6 +1249,11 @@ pub(crate) fn parse_headers(
                 Value::String(v) => out.push((name.clone(), v.clone())),
                 Value::Array(values) => {
                     for v in values {
+                        // Go []string: null element is "".
+                        if v.is_null() {
+                            out.push((name.clone(), String::new()));
+                            continue;
+                        }
                         let v = v.as_str().ok_or_else(|| {
                             invalid(format!("{what}: headers.{name} must be strings"))
                         })?;
@@ -1968,11 +1974,16 @@ pub(crate) fn parse_transport_headers(
     if let Some(h) = obj.get("headers").filter(|v| !v.is_null()) {
         for (k, val) in obj_of(h, what)? {
             match val {
+                Value::Null => {}
                 Value::String(s) => headers.push((k.clone(), s.clone())),
                 Value::Array(a) => {
                     for item in a {
-                        if let Some(s) = item.as_str() {
+                        if item.is_null() {
+                            headers.push((k.clone(), String::new()));
+                        } else if let Some(s) = item.as_str() {
                             headers.push((k.clone(), s.to_string()));
+                        } else {
+                            return Err(invalid(format!("{what} must be strings")));
                         }
                     }
                 }
@@ -3820,6 +3831,37 @@ mod tests {
                             {"type":"trojan","tag":"t","server":"example.com",
                              "server_port":443,"password":"x",
                              "transport":{"type":"ws","headers":null}}]}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn option_review_166_null_array_elements_are_empty_strings() {
+        // Go []string / Listable[string]: null element decodes
+        // to "" and keeps its position, never dropped.
+        let obj: Map<String, Value> =
+            serde_json::from_str(r#"{"tags":["a",null,"b"],"headers":{"X":["a",null],"Y":null}}"#)
+                .unwrap();
+        assert_eq!(get_str_list(&obj, "tags"), vec!["a", "", "b"]);
+        assert_eq!(
+            parse_headers(&obj, "test").unwrap(),
+            vec![
+                ("X".to_string(), "a".to_string()),
+                ("X".to_string(), String::new())
+            ]
+        );
+        assert_eq!(
+            parse_transport_headers(&obj, "test").unwrap(),
+            vec![
+                ("X".to_string(), "a".to_string()),
+                ("X".to_string(), String::new())
+            ]
+        );
+        // ArrStr (tor extra_args) and StrList validation accept
+        // null elements end to end.
+        parse(
+            r#"{"outbounds":[{"type":"tor","tag":"tor","extra_args":[null,"--quiet"]},
+                             {"type":"direct","tag":"d"}]}"#,
         )
         .unwrap();
     }

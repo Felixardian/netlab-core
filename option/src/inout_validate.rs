@@ -753,9 +753,10 @@ fn check_kind(kind: Kind, value: &Value, path: &str, problems: &mut Vec<String>)
                     .as_array()
                     .is_some_and(|a| a.iter().all(|v| v.is_string() || v.is_null()))
         }
+        // Go []string: a null element decodes to "" and is kept.
         ArrStr => value
             .as_array()
-            .is_some_and(|a| a.iter().all(|v| v.is_string())),
+            .is_some_and(|a| a.iter().all(|v| v.is_string() || v.is_null())),
         ArrObj => value
             .as_array()
             .is_some_and(|a| a.iter().all(|v| v.is_object())),
@@ -776,8 +777,9 @@ fn check_kind(kind: Kind, value: &Value, path: &str, problems: &mut Vec<String>)
         Headers => value.as_object().is_some_and(|o| {
             o.values().all(|v| {
                 v.is_string()
+                    || v.is_null()
                     || v.as_array()
-                        .is_some_and(|a| a.iter().all(|x| x.is_string()))
+                        .is_some_and(|a| a.iter().all(|x| x.is_string() || x.is_null()))
             })
         }),
         IntOrIntList => is_int(value) || value.as_array().is_some_and(|a| a.iter().all(is_int)),

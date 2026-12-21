@@ -813,3 +813,7 @@ question echo are stricter than some lenient servers.
   cache_file.buffer_size, debug.memory_limit,
   transport and transport headers.
 - Test: `option_review_164_165_fwmark_and_126_null_expansion`.
+- 166 null array elements decode to "" and keep position
+  (Go []string/Listable): StrList/ArrStr/Headers
+  validation, get_str_list, parse_headers and transport
+  headers; a null header value remains an empty list.
