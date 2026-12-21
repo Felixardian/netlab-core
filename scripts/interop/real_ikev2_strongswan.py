@@ -366,6 +366,13 @@ charon {
 """)
     sudo(["install", "-m", "0644", str(logging_conf),
           "/etc/strongswan.d/charon-logging.conf"])
+    # The runner image may already run charon (apt postinst):
+    # a stale pid/vici socket makes our charon exit with
+    # "already running" while the socket file lingers.
+    sudo(["pkill", "-x", "charon"], check=False)
+    sudo(["rm", "-f", "/var/run/charon.pid",
+          "/var/run/charon.vici"], check=False)
+    time.sleep(1)
     charon_proc = Proc(
         "charon",
         ["sudo", "-n", charon],
