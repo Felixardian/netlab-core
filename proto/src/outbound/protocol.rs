@@ -2043,12 +2043,11 @@ async fn ss_chunk_decrypt(
     let len_pt = cipher.decrypt(&nonce(*counter, 12), &len_ct)?;
     *counter += 1;
     let len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
-    // SIP022/shadowaead chunk payload cap (same 0x3FFF the
-    // classic AEAD path enforces): reject before allocating
-    // or reading an oversized body.
-    if len > 0x3FFF {
-        return Err(msg("shadowsocks 2022: chunk too large"));
-    }
+    // SIP022 chunk length is a u16 with no 0x3FFF cap
+    // (that cap is classic shadowaead only; official
+    // SS2022 writers emit 16384-byte chunks, proven by
+    // interop). Allocation is therefore bounded by
+    // 65535+16 by construction; no extra check needed.
     let mut body_ct = vec![0u8; len + 16];
     rd.read_exact(&mut body_ct).await?;
     let body = cipher.decrypt(&nonce(*counter, 12), &body_ct)?;
@@ -3003,33 +3002,31 @@ mod ss_stream_tests {
             meta: Default::default(),
         };
         let flow = "x".repeat(254);
-        let err = vless_dial_inner(Box::pin(client), "uuid", Some(&flow), &target)
-            .await
-            .err()
-            .expect("oversized addons must error");
+        let err = match vless_dial_inner(Box::pin(client), "uuid", Some(&flow), &target).await {
+            Ok(_) => panic!("oversized addons must error"),
+            Err(e) => e,
+        };
         assert!(err.to_string().contains("addons too long"), "{err}");
     }
 
     #[tokio::test]
-    async fn ss2022_chunk_over_cap_rejected_before_body() {
-        // Length decrypts to 0x4000 (> 0x3FFF cap) and no
-        // body follows: must reject on length alone, not
-        // allocate/read the oversized body.
+    async fn ss2022_chunk_16384_accepted() {
+        // Official SS2022 writers emit 16384-byte chunks
+        // (classic AEAD's 0x3FFF cap does not apply to
+        // SIP022; interop echo closed at 16384 when a
+        // 0x3FFF cap was tried). Length is u16-bounded.
         let cipher = ss2022_cipher("2022-blake3-aes-128-gcm", &[0u8; 16]);
-        let len_ct = cipher.encrypt(&nonce(0, 12), &0x4000u16.to_be_bytes());
-        let (mut client, server) = tokio::io::duplex(1024);
-        client.write_all(&len_ct).await.unwrap();
+        let payload = vec![0xABu8; 16384];
+        let frame = ss_chunk_encrypt(&cipher, &mut 0, &payload);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        client.write_all(&frame).await.unwrap();
         let (mut rd, _wr) = tokio::io::split(Box::pin(server) as BoxStream);
         let mut counter = 0u64;
-        let err = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            ss_chunk_decrypt(&mut rd, &cipher, &mut counter),
-        )
-        .await
-        .expect("must not wait for oversized body")
-        .err()
-        .expect("oversized chunk must error");
-        assert!(err.to_string().contains("chunk too large"), "{err}");
+        let body = ss_chunk_decrypt(&mut rd, &cipher, &mut counter)
+            .await
+            .unwrap();
+        assert_eq!(body, payload);
+        assert_eq!(counter, 2);
     }
 
     #[tokio::test]
@@ -3050,15 +3047,17 @@ mod ss_stream_tests {
             .write_all(&enc.encrypt(&nonce(0, 12), &fixed))
             .await
             .unwrap();
-        let err = shadowsocks2022_accept_timeout(
+        let err = match shadowsocks2022_accept_timeout(
             Box::pin(server),
             "2022-blake3-aes-128-gcm",
             &[password],
             std::time::Duration::from_millis(200),
         )
         .await
-        .err()
-        .expect("stalled variable header must time out");
+        {
+            Ok(_) => panic!("stalled variable header must time out"),
+            Err(e) => e,
+        };
         assert!(err.to_string().contains("handshake timeout"), "{err}");
         drop(client);
     }
