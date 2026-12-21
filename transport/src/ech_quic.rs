@@ -40,7 +40,7 @@ use crate::ech_server::{
     build_server_flight, decrypt_ech, ech_config_list, ext_data, hello_sni, parse_ech_keys,
     parse_hello_body, verify_client_flight, EchKey, FlightError, ServerFlight, ServerMode,
 };
-use crate::tls13::{Reader, Suite};
+use crate::tls13::Suite;
 
 const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x39;
 const EXT_ECH: u16 = 0xfe0d;
@@ -244,7 +244,11 @@ impl EchQuicSession {
         messages: Vec<(u8, Vec<u8>)>,
     ) -> Result<(), TransportError> {
         let flight = self.flight.as_ref().expect("flight built");
-        verify_client_flight(
+        // Peer identity is exactly the chain
+        // verify_client_flight authenticated; never
+        // re-parse Certificate messages here (a second,
+        // post-Finished Certificate must not replace it).
+        let verified = verify_client_flight(
             &self.config.tls,
             flight.suite,
             &flight.transcript,
@@ -252,27 +256,12 @@ impl EchQuicSession {
             &messages,
         )
         .map_err(transport_error)?;
-        for (msg_type, body) in &messages {
-            if *msg_type == 11 {
-                let mut certs = Vec::new();
-                let mut r = Reader::new(body);
-                let _ = r.vec8();
-                if let Ok(list) = r.vec24() {
-                    let list = list.to_vec();
-                    let mut lr = Reader::new(&list);
-                    while lr.pos < list.len() {
-                        let Ok(cert) = lr.vec24() else { break };
-                        certs.push(rustls::pki_types::CertificateDer::from(cert.to_vec()));
-                        if lr.vec16().is_err() {
-                            break;
-                        }
-                    }
-                }
-                if !certs.is_empty() {
-                    self.peer_certs = Some(certs);
-                }
-            }
-        }
+        self.peer_certs = (!verified.is_empty()).then(|| {
+            verified
+                .into_iter()
+                .map(rustls::pki_types::CertificateDer::from)
+                .collect()
+        });
         self.state = State::Established;
         Ok(())
     }
@@ -377,9 +366,21 @@ impl Session for EchQuicSession {
                     }
                 }
                 State::Established => {
-                    // Post-handshake messages (e.g. KeyUpdate
-                    // is a QUIC frame, not TLS; NewSessionTicket
-                    // from a client is meaningless). Ignore.
+                    // 110: no TLS handshake message is legal
+                    // from a QUIC client after Finished
+                    // (KeyUpdate is a QUIC frame, tickets are
+                    // server-only); a complete message here
+                    // is a protocol violation, not ignored.
+                    // Fragmented messages only reach this
+                    // point once fully reassembled above.
+                    return Err(TransportError {
+                        code: TransportErrorCode::PROTOCOL_VIOLATION,
+                        frame: None,
+                        reason: format!(
+                            "tls ech quic: handshake message {} after Finished",
+                            message[0]
+                        ),
+                    });
                 }
             }
         }
@@ -1155,6 +1156,14 @@ mod tests {
         assert_eq!(client_export, server_export);
         // Key update derives fresh packet keys.
         assert!(server.next_1rtt_keys().is_some());
+        // 110: a further TLS handshake message after
+        // Finished is PROTOCOL_VIOLATION, even fragmented
+        // across CRYPTO chunks (partial fragment waits,
+        // completion rejects).
+        let extra = [11u8, 0, 0, 1, 0]; // Certificate, empty context only
+        server.read_handshake(&extra[..2]).unwrap();
+        let err = server.read_handshake(&extra[2..]).unwrap_err();
+        assert_eq!(err.code, TransportErrorCode::PROTOCOL_VIOLATION);
     }
 
     #[test]

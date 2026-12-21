@@ -1877,7 +1877,14 @@ pub fn tls_server_config(
         builder.with_client_cert_verifier(Arc::new(ClientPinVerifier {
             cert_pins: tls.client_certificate_sha256.clone(),
             spki_pins: tls.client_certificate_public_key_sha256.clone(),
-            optional: tls.client_authentication != "require-and-verify",
+            // Mode alone decides mandatory (official
+            // verify-if-given + pin + no cert succeeds;
+            // require-any + pin + no cert must fail):
+            // pins only verify a presented certificate.
+            optional: !matches!(
+                tls.client_authentication.as_str(),
+                "require-and-verify" | "require-any"
+            ),
         }))
     } else {
         match tls.client_authentication.as_str() {
@@ -2667,6 +2674,79 @@ mod dispatch_tests {
             );
         }
     }
+    #[tokio::test]
+    async fn client_pin_mode_semantics() {
+        // 107: mode alone decides mandatory; pins only
+        // verify a presented certificate (official
+        // verify-if-given + pin + no certificate succeeds,
+        // require-any + pin + no certificate fails).
+        use sha2::Digest as _;
+        let server_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let client_cert = rcgen::generate_simple_self_signed(vec!["client".into()]).unwrap();
+        let other_cert = rcgen::generate_simple_self_signed(vec!["other".into()]).unwrap();
+        let pin = format!(
+            "{:x}",
+            sha2::Sha256::digest(client_cert.cert.der().as_ref())
+        );
+        // (mode, pin, client cert: none/correct/other, ok)
+        let rows: [(&str, bool, u8, bool); 11] = [
+            ("request", true, 0, true),
+            ("request", true, 1, true),
+            ("request", true, 2, false),
+            ("verify-if-given", true, 0, true),
+            ("verify-if-given", true, 1, true),
+            ("verify-if-given", true, 2, false),
+            ("require-any", true, 0, false),
+            ("require-any", true, 1, true),
+            ("require-any", true, 2, false),
+            ("require-and-verify", true, 0, false),
+            ("require-and-verify", true, 1, true),
+        ];
+        for (mode, use_pin, which, expect_ok) in rows {
+            let server_tls = option::InboundTlsOptions {
+                enabled: true,
+                certificate: vec![server_cert.cert.pem()],
+                key: vec![server_cert.key_pair.serialize_pem()],
+                client_authentication: mode.into(),
+                client_certificate_sha256: if use_pin { vec![pin.clone()] } else { vec![] },
+                ..Default::default()
+            };
+            let server_config = tls_server_config(&server_tls, &["h2"]).unwrap();
+            let (cert_pem, key_pem) = match which {
+                1 => (
+                    vec![client_cert.cert.pem()],
+                    vec![client_cert.key_pair.serialize_pem()],
+                ),
+                2 => (
+                    vec![other_cert.cert.pem()],
+                    vec![other_cert.key_pair.serialize_pem()],
+                ),
+                _ => (vec![], vec![]),
+            };
+            let client_tls = TlsOptions {
+                enabled: true,
+                insecure: true,
+                client_certificate: cert_pem,
+                client_key: key_pem,
+                ..Default::default()
+            };
+            let client_config = tls_client_config(&client_tls, "localhost", None).unwrap();
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let (client_result, server_result) = tokio::join!(
+                connector.connect(name, client_io),
+                acceptor.accept(server_io)
+            );
+            assert_eq!(
+                client_result.is_ok() && server_result.is_ok(),
+                expect_ok,
+                "mode={mode} pin={use_pin} cert={which}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn server_cipher_suites_keep_tls13_enabled() {
         // Go semantics: cipher_suites selects TLS <=1.2 suites

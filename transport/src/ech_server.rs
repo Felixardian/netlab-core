@@ -1104,29 +1104,83 @@ pub(crate) fn build_server_flight(
 /// CertificateVerify,] Finished) against the configured
 /// client authentication (std_server.go ClientAuth mapping,
 /// same modes as tls_server_config; pins replace chain
-/// verification like ClientPinVerifier there).
+/// verification like ClientPinVerifier there). Returns the
+/// verified client certificate chain (empty when the client
+/// presented none and the mode allows that); callers must
+/// use this chain as the peer identity instead of
+/// re-parsing Certificate messages themselves.
+///
+/// Official semantics (sing-box std_server.go over Go
+/// crypto/tls, pinned_certificate_test.go): the
+/// client_authentication mode alone decides whether a
+/// certificate is required (require-any /
+/// require-and-verify); pins only verify a presented
+/// certificate and never make it mandatory
+/// (verify-if-given + pin + no certificate succeeds).
 pub(crate) fn verify_client_flight(
     tls: &option::InboundTlsOptions,
     suite: Suite,
     transcript_through_server_finished: &[u8],
     client_hs: &[u8],
     messages: &[(u8, Vec<u8>)],
-) -> Result<(), FlightError> {
+) -> Result<Vec<Vec<u8>>, FlightError> {
     let mut transcript = transcript_through_server_finished.to_vec();
     let mut client_certs: Vec<Vec<u8>> = Vec::new();
     let mut saw_certificate = false;
     let mut saw_verify = false;
     let mut saw_finished = false;
     for (msg_type, body) in messages {
+        // Finished terminates the client flight: anything
+        // after it (a second Certificate above all) is a
+        // protocol violation, never a new identity.
+        if saw_finished {
+            return Err(FlightError::new(
+                10, // unexpected_message
+                format!("tls: client handshake message {msg_type} after Finished"),
+            ));
+        }
         let mut raw = vec![*msg_type];
         raw.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
         raw.extend_from_slice(body);
         match msg_type {
             11 => {
+                if saw_certificate {
+                    return Err(FlightError::new(
+                        10,
+                        "tls: duplicate client Certificate message",
+                    ));
+                }
+                if saw_verify {
+                    return Err(FlightError::new(
+                        10,
+                        "tls: client Certificate after CertificateVerify",
+                    ));
+                }
+                if !client_auth_requested(tls) {
+                    return Err(FlightError::new(
+                        10,
+                        "tls: unsolicited client Certificate message",
+                    ));
+                }
                 saw_certificate = true;
                 let mut r = Reader::new(body);
-                r.vec8()?;
+                // RFC 8446 4.4.2: the context must echo the
+                // CertificateRequest context; ours is empty
+                // (certificate_request_body), so a non-empty
+                // context is illegal_parameter.
+                if !r.vec8()?.is_empty() {
+                    return Err(FlightError::new(
+                        47, // illegal_parameter
+                        "tls: client Certificate request context mismatch",
+                    ));
+                }
                 let list = r.vec24()?.to_vec();
+                if r.pos != body.len() {
+                    return Err(FlightError::new(
+                        50, // decode_error
+                        "tls: trailing bytes in client Certificate",
+                    ));
+                }
                 let mut lr = Reader::new(&list);
                 while lr.pos < list.len() {
                     client_certs.push(lr.vec24()?.to_vec());
@@ -1135,6 +1189,12 @@ pub(crate) fn verify_client_flight(
                 transcript.extend_from_slice(&raw);
             }
             15 => {
+                if saw_verify {
+                    return Err(FlightError::new(
+                        10,
+                        "tls: duplicate client CertificateVerify message",
+                    ));
+                }
                 saw_verify = true;
                 if client_certs.is_empty() {
                     return Err(FlightError::new(
@@ -1151,6 +1211,12 @@ pub(crate) fn verify_client_flight(
                     ));
                 }
                 let signature = r.vec16()?.to_vec();
+                if r.pos != body.len() {
+                    return Err(FlightError::new(
+                        50,
+                        "tls: trailing bytes in client CertificateVerify",
+                    ));
+                }
                 crate::tls13::verify_cv_signature(
                     &client_certs,
                     scheme,
@@ -1189,12 +1255,14 @@ pub(crate) fn verify_client_flight(
         return Err(msg("tls: client flight missing Finished").into());
     }
     if !client_auth_requested(tls) {
-        return Ok(());
+        return Ok(client_certs);
     }
     let has_pins = !tls.client_certificate_sha256.is_empty()
         || !tls.client_certificate_public_key_sha256.is_empty();
     let mode = tls.client_authentication.as_str();
-    let cert_required = has_pins || matches!(mode, "require-and-verify" | "require-any");
+    // Mode alone decides mandatory (107): pins verify a
+    // presented certificate, they do not require one.
+    let cert_required = matches!(mode, "require-and-verify" | "require-any");
     if cert_required && client_certs.is_empty() {
         return Err(FlightError::new(
             116, // certificate_required
@@ -1207,9 +1275,8 @@ pub(crate) fn verify_client_flight(
             "tls: client certificate without CertificateVerify",
         ));
     }
-    let _ = saw_certificate;
     if client_certs.is_empty() {
-        return Ok(());
+        return Ok(client_certs);
     }
     if has_pins {
         let cert_pins = crate::tls13::decode_pins(&tls.client_certificate_sha256)?;
@@ -1220,7 +1287,7 @@ pub(crate) fn verify_client_flight(
                 error: e,
             }
         })?;
-        return Ok(());
+        return Ok(client_certs);
     }
     if matches!(mode, "require-and-verify" | "verify-if-given") {
         let roots = client_roots_der(tls)?;
@@ -1252,7 +1319,7 @@ pub(crate) fn verify_client_flight(
     // request / require-any: CertificateVerify (checked
     // above) is the only proof, matching Go
     // RequestClientCert / RequireAnyClientCert.
-    Ok(())
+    Ok(client_certs)
 }
 
 /// TLS 1.3 server handshake over TCP for a classified
@@ -1354,6 +1421,9 @@ async fn tls13_server_accept(
             _ => return Err(msg("tls: unexpected record before client Finished")),
         }
     }
+    // The verified chain is the peer identity; the TCP
+    // path does not surface it, but verification (incl.
+    // message order/context) is identical to QUIC.
     if let Err(e) =
         verify_client_flight(tls, suite, &flight.transcript, &flight.client_hs, &messages)
     {
@@ -1912,5 +1982,177 @@ mod tests {
         // rejects the handshake (certificate_required).
         let result = echo_round_trip(server_tls, ech_client_tls(config_pem)).await;
         assert!(result.is_err(), "missing client cert must fail: {result:?}");
+    }
+
+    // 107/108/109: client flight state machine + pin/mode
+    // semantics, exercised directly on verify_client_flight
+    // (shared by TCP and QUIC, so both inherit it).
+    #[test]
+    fn client_flight_pin_mode_and_ordering() {
+        use sha2::Digest as _;
+        let suite = Suite::Aes128Sha256;
+        let transcript0: &[u8] = b"server-flight";
+        let client_hs = [7u8; 32];
+        let cert = rcgen::generate_simple_self_signed(vec!["client".into()]).unwrap();
+        let cert_der = cert.cert.der().to_vec();
+        let pin = b64_encode(&sha2::Sha256::digest(&cert_der));
+        let wrong_pin = b64_encode(&sha2::Sha256::digest(b"other"));
+
+        let raw = |t: u8, body: &[u8]| {
+            let mut m = vec![t];
+            m.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+            m.extend_from_slice(body);
+            m
+        };
+        let cert_msg = |context: &[u8], der: Option<&[u8]>| {
+            let mut list = Vec::new();
+            if let Some(der) = der {
+                list.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
+                list.extend_from_slice(der);
+                list.extend_from_slice(&0u16.to_be_bytes());
+            }
+            let mut body = vec![context.len() as u8];
+            body.extend_from_slice(context);
+            body.extend_from_slice(&(list.len() as u32).to_be_bytes()[1..]);
+            body.extend_from_slice(&list);
+            (11u8, body)
+        };
+        let cv_msg = |transcript: &[u8]| {
+            let key_der = cert.key_pair.serialize_der();
+            let key = rustls::pki_types::PrivateKeyDer::try_from(key_der).unwrap();
+            let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+            let signer = signing
+                .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+                .unwrap();
+            let mut signed = vec![0x20u8; 64];
+            signed.extend_from_slice(b"TLS 1.3, client CertificateVerify");
+            signed.push(0);
+            signed.extend_from_slice(&suite.hash(transcript));
+            let signature = signer.sign(&signed).unwrap();
+            let mut body = 0x0403u16.to_be_bytes().to_vec();
+            body.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+            body.extend_from_slice(&signature);
+            (15u8, body)
+        };
+        let fin_msg = |transcript: &[u8]| {
+            let key = suite.expand_label(&client_hs, "finished", &[], suite.hash_len());
+            (20u8, suite.hmac(&key, &suite.hash(transcript)))
+        };
+        // Flight with a real certificate + verify + finished.
+        let good_flight = |context: &[u8]| {
+            let c = cert_msg(context, Some(&cert_der));
+            let mut t = transcript0.to_vec();
+            t.extend_from_slice(&raw(c.0, &c.1));
+            let cv = cv_msg(&t);
+            t.extend_from_slice(&raw(cv.0, &cv.1));
+            let f = fin_msg(&t);
+            vec![c, cv, f]
+        };
+        let empty_flight = || {
+            let c = cert_msg(&[], None);
+            let mut t = transcript0.to_vec();
+            t.extend_from_slice(&raw(c.0, &c.1));
+            vec![c, fin_msg(&t)]
+        };
+        let tls_for = |mode: &str, pin: Option<&str>| option::InboundTlsOptions {
+            client_authentication: mode.into(),
+            client_certificate_sha256: pin.map(|p| vec![p.to_string()]).unwrap_or_default(),
+            ..Default::default()
+        };
+        let run = |tls: &option::InboundTlsOptions, msgs: &[(u8, Vec<u8>)]| {
+            verify_client_flight(tls, suite, transcript0, &client_hs, msgs)
+        };
+
+        // 107: mode alone decides mandatory; pin never does.
+        for mode in ["", "no", "request", "verify-if-given"] {
+            for pin in [None, Some(pin.as_str())] {
+                // No mode + no pin: no CertificateRequest is
+                // sent, so the client sends Finished only.
+                let flight = if pin.is_none() && matches!(mode, "" | "no") {
+                    vec![fin_msg(transcript0)]
+                } else {
+                    empty_flight()
+                };
+                let chain = run(&tls_for(mode, pin), &flight).unwrap_or_else(|e| {
+                    panic!("{mode} pin={} no-cert: {}", pin.is_some(), e.error)
+                });
+                assert!(chain.is_empty(), "{mode}");
+            }
+        }
+        for mode in ["require-any", "require-and-verify"] {
+            for pin in [None, Some(pin.as_str())] {
+                assert!(
+                    run(&tls_for(mode, pin), &empty_flight()).is_err(),
+                    "{mode} pin={} no-cert must fail",
+                    pin.is_some()
+                );
+            }
+        }
+        // Presented certificate: pin verifies it in every
+        // mode that requested it; returned chain is the
+        // verified identity.
+        for mode in [
+            "request",
+            "verify-if-given",
+            "require-any",
+            "require-and-verify",
+        ] {
+            let chain = run(&tls_for(mode, Some(&pin)), &good_flight(&[]))
+                .unwrap_or_else(|e| panic!("{mode} correct pin: {}", e.error));
+            assert_eq!(chain, vec![cert_der.clone()], "{mode}");
+            assert!(
+                run(&tls_for(mode, Some(&wrong_pin)), &good_flight(&[])).is_err(),
+                "{mode} wrong pin must fail"
+            );
+        }
+        // 108: non-empty request context (server sent empty).
+        assert!(run(&tls_for("verify-if-given", Some(&pin)), &good_flight(b"x")).is_err());
+        // 109: extra Certificate after Finished, duplicate
+        // Certificate, duplicate CertificateVerify.
+        let mut after = good_flight(&[]);
+        after.push(cert_msg(&[], Some(&cert_der)));
+        assert!(run(&tls_for("verify-if-given", Some(&pin)), &after).is_err());
+        let mut dup = good_flight(&[]);
+        dup.insert(1, cert_msg(&[], Some(&cert_der)));
+        assert!(run(&tls_for("verify-if-given", Some(&pin)), &dup).is_err());
+        let mut dup_cv = good_flight(&[]);
+        let cv = dup_cv[1].clone();
+        dup_cv.insert(2, cv);
+        assert!(run(&tls_for("verify-if-given", Some(&pin)), &dup_cv).is_err());
+        // 111: unsolicited Certificate/CertificateVerify
+        // when client authentication was not requested
+        // (empty certificate and verify-only included);
+        // peer identity is only ever the chain returned
+        // after successful policy verification.
+        assert!(run(&tls_for("no", None), &good_flight(&[])).is_err());
+        assert!(run(&tls_for("", None), &empty_flight()).is_err());
+        let cv_only = {
+            let cv = cv_msg(transcript0);
+            let mut t = transcript0.to_vec();
+            t.extend_from_slice(&raw(cv.0, &cv.1));
+            vec![cv, fin_msg(&t)]
+        };
+        assert!(run(&tls_for("no", None), &cv_only).is_err());
+    }
+
+    #[tokio::test]
+    async fn ech_pin_mode_semantics() {
+        use sha2::Digest as _;
+        let (key_pem, config_pem, _) = ech_key_material();
+        let leaf = rcgen::generate_simple_self_signed(vec!["client".into()]).unwrap();
+        let pin = b64_encode(&sha2::Sha256::digest(leaf.cert.der().as_ref()));
+        // verify-if-given + pin + no client certificate: ok
+        // (official pinned_certificate_test.go).
+        let mut server_tls = ech_server_tls(key_pem.clone());
+        server_tls.client_authentication = "verify-if-given".into();
+        server_tls.client_certificate_sha256 = vec![pin.clone()];
+        echo_round_trip(server_tls.clone(), ech_client_tls(config_pem.clone()))
+            .await
+            .unwrap();
+        // require-any + pin + no client certificate: fail.
+        server_tls.client_authentication = "require-any".into();
+        assert!(echo_round_trip(server_tls, ech_client_tls(config_pem))
+            .await
+            .is_err());
     }
 }
