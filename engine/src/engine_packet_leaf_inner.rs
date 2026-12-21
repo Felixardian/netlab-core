@@ -323,6 +323,7 @@ impl Engine {
                                 read: tokio::sync::Mutex::new(read),
                                 destination: dst.clone(),
                                 first: std::sync::atomic::AtomicBool::new(true),
+                                last_dst: tokio::sync::Mutex::new(None),
                             }),
                         )))
                     }
@@ -586,6 +587,7 @@ impl Engine {
                                     read: tokio::sync::Mutex::new(proto_udp::XudpChannelRead {
                                         rx,
                                         buf: Vec::new(),
+                                        last_dst: None,
                                     }),
                                     destination: dst.clone(),
                                     first: std::sync::atomic::AtomicBool::new(true),

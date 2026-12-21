@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 const CMD_WASTE: u8 = 0;
 const CMD_SYN: u8 = 1;
@@ -65,6 +65,27 @@ const CMD_HEART_RESP: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 const FRAME_OVERHEAD: usize = 7;
 const MAX_FRAME: usize = 0xFFFF;
+/// Per-stream receive queue bound (frames). Together with the
+/// session byte budget below this caps how much a peer can make
+/// us buffer for a consumer that stopped reading: read_loop
+/// blocks on send/acquire, which backpressures the underlying
+/// connection instead of growing memory without bound.
+const STREAM_QUEUE_FRAMES: usize = 16;
+/// Session-wide queued receive budget in KiB (4 MiB), shared
+/// across streams so many slow streams cannot each fill their
+/// own queue to the frame bound.
+const SESSION_RECV_BUDGET_KIB: usize = 4096;
+/// How long dial waits for a stream-open ack (SYNACK empty /
+/// first PSH = accepted, SYNACK payload / FIN / close =
+/// refused) before returning the stream optimistically.
+/// Real v2 servers never send a success SYNACK and PSH only
+/// follows app data, so waiting indefinitely would deadlock
+/// every dial; a refusal frame, when the peer sends one,
+/// arrives promptly. Timeout therefore means "no refusal
+/// seen", not failure (explicit deviation from a strict
+/// ack-wait; official sing-anytls returns the stream without
+/// waiting at all and surfaces refusal as stream EOF).
+const ACK_WAIT_MS: u64 = 300;
 
 const DEFAULT_SCHEME: &str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
 
@@ -183,6 +204,7 @@ pub struct AnyTlsClient {
     pub params: AnyTlsParams,
     padding: Arc<Mutex<PaddingFactory>>,
     idle: Mutex<Vec<(Instant, Arc<Session>)>>,
+    ack_wait_ms: AtomicU64,
 }
 
 impl AnyTlsClient {
@@ -193,6 +215,7 @@ impl AnyTlsClient {
                 PaddingFactory::new(DEFAULT_SCHEME.as_bytes()).unwrap(),
             )),
             idle: Mutex::new(Vec::new()),
+            ack_wait_ms: AtomicU64::new(ACK_WAIT_MS),
         }
     }
 
@@ -297,6 +320,7 @@ impl AnyTlsClient {
             open_watchdog_armed: AtomicBool::new(false),
             heart_interval_ms: AtomicU64::new(self.params.idle_check_interval.as_millis() as u64),
             heart_deadline_ms: AtomicU64::new(5_000),
+            recv_budget: Arc::new(Semaphore::new(SESSION_RECV_BUDGET_KIB)),
         });
         let reader_session = session.clone();
         let reader_task = common::spawn_scoped(async move {
@@ -346,7 +370,16 @@ impl AnyTlsClient {
                 session.close();
             } else {
                 match session.open_stream(target).await {
-                    Ok((stream, _ack)) if !session.is_closed() => return Ok(stream),
+                    Ok((stream, ack)) if !session.is_closed() => {
+                        match self.wait_open_ack(&session, stream, ack).await {
+                            Ok(stream) => return Ok(stream),
+                            // Refused on a pooled session: isolate
+                            // it and fall through to a fresh dial
+                            // instead of handing the caller a
+                            // stream that only EOFs.
+                            Err(_) => session.close(),
+                        }
+                    }
                     _ => session.close(),
                 }
             }
@@ -355,8 +388,45 @@ impl AnyTlsClient {
         stream.write_all(&self.auth_header()).await?;
         stream.flush().await?;
         let session = self.new_session(stream);
-        let (stream, _ack) = session.open_stream(target).await?;
-        Ok(stream)
+        let (stream, ack) = session.open_stream(target).await?;
+        self.wait_open_ack(&session, stream, ack).await
+    }
+
+    /// Wait briefly for the stream-open ack so a peer refusal
+    /// (SYNACK with payload, FIN, session close) fails the dial
+    /// instead of surfacing as a later EOF on an apparently
+    /// established stream. Success is an empty SYNACK or the
+    /// first PSH. Timeout returns the stream optimistically:
+    /// real v2 servers never send a success SYNACK and PSH
+    /// only follows app data the caller has not sent yet, so
+    /// silence cannot mean failure. A known v1 peer never
+    /// SYNACKs at all, so it skips the wait entirely.
+    async fn wait_open_ack(
+        &self,
+        session: &Arc<Session>,
+        stream: BoxStream,
+        ack: oneshot::Receiver<Result<(), CoreError>>,
+    ) -> Result<BoxStream, CoreError> {
+        if session.peer_version.load(Ordering::SeqCst) == 1 {
+            return Ok(stream);
+        }
+        let wait = Duration::from_millis(self.ack_wait_ms.load(Ordering::SeqCst));
+        match tokio::time::timeout(wait, ack).await {
+            Ok(Ok(Ok(()))) => Ok(stream),
+            Ok(Ok(Err(e))) => {
+                session.close();
+                drop(stream);
+                Err(e)
+            }
+            // Sender dropped without resolving (entry removed):
+            // treat as refusal, not success.
+            Ok(Err(_)) => {
+                session.close();
+                drop(stream);
+                Err(msg("anytls: stream open aborted"))
+            }
+            Err(_) => Ok(stream),
+        }
     }
 }
 
@@ -367,11 +437,30 @@ fn frame_header(cmd: u8, stream_id: u32, len: usize) -> Vec<u8> {
     out
 }
 
+/// One queued receive item. The semaphore permit travels with
+/// the payload and is released when the bridge task consumes
+/// (or drops) it, charging queued bytes against the session
+/// budget for exactly as long as they sit in memory.
+struct StreamMsg {
+    data: Option<Vec<u8>>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl StreamMsg {
+    fn eof() -> Self {
+        Self {
+            data: None,
+            _permit: None,
+        }
+    }
+}
+
 struct StreamEntry {
-    tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
-    /// Stream-open proof for pooled-session reuse: resolved Ok
-    /// on SYNACK (empty) or first PSH, Err on SYNACK refusal /
-    /// FIN / session close. Taken on first resolution.
+    tx: mpsc::Sender<StreamMsg>,
+    /// Stream-open proof: resolved Ok on SYNACK (empty) or
+    /// first PSH, Err on SYNACK refusal / FIN / session close.
+    /// Taken on first resolution; dial waits on it briefly
+    /// (see `wait_open_ack`).
     ack: Option<oneshot::Sender<Result<(), CoreError>>>,
 }
 
@@ -414,6 +503,8 @@ pub struct Session {
     open_watchdog_armed: AtomicBool,
     heart_interval_ms: AtomicU64,
     heart_deadline_ms: AtomicU64,
+    /// Session-wide queued-receive byte budget (KiB permits).
+    recv_budget: Arc<Semaphore>,
 }
 
 impl Session {
@@ -473,7 +564,11 @@ impl Session {
         let streams: Vec<_> = self.streams.lock().unwrap().drain().collect();
         for (_, mut entry) in streams {
             entry.resolve_ack(Err(msg("anytls: session closed")));
-            let _ = entry.tx.send(None);
+            // try_send: a full queue already holds the data the
+            // consumer must drain first; dropping the sender
+            // right after closes the channel, so EOF still
+            // follows the queued payload.
+            let _ = entry.tx.try_send(StreamMsg::eof());
         }
         if let Some(task) = self.reader_task.lock().unwrap().take() {
             task.abort();
@@ -614,7 +709,7 @@ impl Session {
             return Err(msg("anytls: session closed"));
         }
         let stream_id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+        let (tx, mut rx) = mpsc::channel::<StreamMsg>(STREAM_QUEUE_FRAMES);
         let (ack_tx, ack_rx) = oneshot::channel();
         {
             // Recheck closed under the streams lock: close()
@@ -687,10 +782,13 @@ impl Session {
             }
         });
         common::spawn_scoped(async move {
-            while let Some(Some(data)) = rx.recv().await {
+            while let Some(msg) = rx.recv().await {
+                let Some(data) = msg.data else { break };
                 if app_wr.write_all(&data).await.is_err() {
                     break;
                 }
+                // msg (and its budget permit) drops here, after
+                // the payload reached the app duplex.
             }
             let _ = app_wr.shutdown().await;
         });
@@ -739,13 +837,32 @@ impl Session {
                         })
                     };
                     if let Some(tx) = tx {
-                        let _ = tx.send(Some(payload));
+                        // Charge the payload against the session
+                        // budget before queueing; acquiring (and
+                        // the bounded send) blocks read_loop when
+                        // consumers stall, backpressuring the
+                        // connection instead of buffering without
+                        // bound. A dead consumer drops rx, queued
+                        // permits release, and the send then
+                        // fails and is discarded.
+                        let kib = payload.len().div_ceil(1024).max(1) as u32;
+                        match self.recv_budget.clone().acquire_many_owned(kib).await {
+                            Ok(permit) => {
+                                let _ = tx
+                                    .send(StreamMsg {
+                                        data: Some(payload),
+                                        _permit: Some(permit),
+                                    })
+                                    .await;
+                            }
+                            Err(_) => return Err(msg("anytls: recv budget closed")),
+                        }
                     }
                 }
                 CMD_FIN => {
                     if let Some(mut entry) = self.streams.lock().unwrap().remove(&stream_id) {
                         entry.resolve_ack(Err(msg("anytls: stream finished by peer")));
-                        let _ = entry.tx.send(None);
+                        let _ = entry.tx.try_send(StreamMsg::eof());
                     }
                     self.client.release(self.clone());
                 }
@@ -760,7 +877,7 @@ impl Session {
                                 "anytls: dial refused by peer: {}",
                                 String::from_utf8_lossy(&payload)
                             ))));
-                            let _ = entry.tx.send(None);
+                            let _ = entry.tx.try_send(StreamMsg::eof());
                         }
                     } else if let Some(entry) = self.streams.lock().unwrap().get_mut(&stream_id) {
                         entry.resolve_ack(Ok(()));
@@ -1196,5 +1313,124 @@ mod tests {
         drop(stream);
         assert!(!session.is_closed());
         session.close();
+    }
+    #[tokio::test]
+    async fn dial_fresh_refusal_fails_dial() {
+        // SYNACK with payload = refusal: dial must surface it,
+        // not return a stream that only EOFs later.
+        let client = client();
+        client.ack_wait_ms.store(2_000, Ordering::SeqCst);
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        common::spawn_scoped(async move {
+            let mut buf = [0u8; 4096];
+            let _ = server_side.read(&mut buf).await;
+            let payload = b"refused";
+            let mut frame = frame_header(CMD_SYNACK, 1, payload.len());
+            frame.extend_from_slice(payload);
+            let _ = server_side.write_all(&frame).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+        let fresh = std::sync::Mutex::new(Some(client_side));
+        let err = match client
+            .dial(&target(), move || {
+                let fresh = fresh.lock().unwrap().take().unwrap();
+                async move { Ok(Box::pin(fresh) as BoxStream) }
+            })
+            .await
+        {
+            Ok(_) => panic!("refused dial must fail"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("refused"), "err: {err}");
+    }
+
+    #[tokio::test]
+    async fn dial_pooled_refusal_redials_fresh() {
+        let client = client();
+        client.ack_wait_ms.store(100, Ordering::SeqCst);
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        session.peer_version.store(2, Ordering::SeqCst);
+        session.ever_received.store(true, Ordering::SeqCst);
+        client.release(session.clone());
+        common::spawn_scoped(async move {
+            let mut buf = [0u8; 4096];
+            let _ = server_side.read(&mut buf).await;
+            let payload = b"no";
+            let mut frame = frame_header(CMD_SYNACK, 1, payload.len());
+            frame.extend_from_slice(payload);
+            let _ = server_side.write_all(&frame).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+        let (fresh_client, _fresh_peer) = tokio::io::duplex(64 * 1024);
+        let fresh = std::sync::Mutex::new(Some(fresh_client));
+        // Fresh peer stays silent: ack wait times out and the
+        // stream is returned optimistically (no success SYNACK
+        // is normal for real v2 servers).
+        let stream = client
+            .dial(&target(), move || {
+                let fresh = fresh.lock().unwrap().take().unwrap();
+                async move { Ok(Box::pin(fresh) as BoxStream) }
+            })
+            .await
+            .unwrap();
+        drop(stream);
+        assert!(session.is_closed(), "refusing pooled session isolated");
+    }
+
+    #[tokio::test]
+    async fn dial_psh_without_synack_accepted() {
+        let client = client();
+        client.ack_wait_ms.store(2_000, Ordering::SeqCst);
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        common::spawn_scoped(async move {
+            let mut buf = [0u8; 4096];
+            let _ = server_side.read(&mut buf).await;
+            let mut frame = frame_header(CMD_PSH, 1, 2);
+            frame.extend_from_slice(b"hi");
+            let _ = server_side.write_all(&frame).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+        let fresh = std::sync::Mutex::new(Some(client_side));
+        let mut stream = client
+            .dial(&target(), move || {
+                let fresh = fresh.lock().unwrap().take().unwrap();
+                async move { Ok(Box::pin(fresh) as BoxStream) }
+            })
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+    }
+
+    #[tokio::test]
+    async fn recv_queue_backpressures_slow_consumer() {
+        // Peer floods PSH while the app never reads: bounded
+        // queue + session budget must stop read_loop consuming
+        // (server write blocks) instead of buffering unbounded.
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        let (mut app, _ack) = session.open_stream(&target()).await.unwrap();
+        let flood = common::spawn_scoped(async move {
+            let payload = vec![7u8; 60 * 1024];
+            for _ in 0..200 {
+                let mut frame = frame_header(CMD_PSH, 1, payload.len());
+                frame.extend_from_slice(&payload);
+                if server_side.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!flood.is_finished(), "flood must backpressure, not buffer");
+        assert!(!session.is_closed());
+        // Draining the app side releases budget and data flows.
+        let mut buf = [0u8; 1024];
+        app.read_exact(&mut buf).await.unwrap();
+        assert!(buf.iter().all(|b| *b == 7));
+        session.close();
+        flood.abort();
     }
 }

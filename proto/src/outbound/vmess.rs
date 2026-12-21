@@ -41,6 +41,8 @@ const OPT_CHUNK_STREAM: u8 = 1;
 const OPT_CHUNK_MASKING: u8 = 4;
 const OPT_GLOBAL_PADDING: u8 = 8;
 const OPT_AUTH_LENGTH: u8 = 16;
+const OPT_KNOWN_MASK: u8 =
+    OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING | OPT_AUTH_LENGTH;
 
 pub struct VmessParams {
     pub uuid: String,
@@ -674,7 +676,7 @@ pub async fn vmess_open(
                     }
                     inner[4..].to_vec()
                 }
-                _ => {
+                SEC_AES | SEC_CHACHA => {
                     let kind = if sec == SEC_AES {
                         AeadKind::Aes
                     } else {
@@ -701,6 +703,7 @@ pub async fn vmess_open(
                         Err(_) => break,
                     }
                 }
+                _ => unreachable!("vmess client security from fixed set"),
             };
             if in_tx.send(plain).await.is_err() {
                 break;
@@ -871,6 +874,46 @@ struct VmessHeader {
     dst: common::UdpAddr,
 }
 
+/// Strict server-side field validation (sing-vmess protocol.go
+/// security/command/option constants): an unknown security must
+/// be rejected, not silently treated as ChaCha; command is
+/// checked here so no data-plane task is created for an
+/// unsupported command; option bits outside the known mask and
+/// combinations the data plane cannot honor (masking/padding/
+/// auth-length on none/legacy, legacy without chunk-stream)
+/// are rejected instead of misparsed.
+fn validate_vmess_fields(sec: u8, command: u8, option: u8) -> Result<(), CoreError> {
+    match sec {
+        SEC_LEGACY | SEC_AES | SEC_CHACHA | SEC_NONE => {}
+        other => return Err(msg(format!("vmess: unsupported security {other}"))),
+    }
+    match command {
+        COMMAND_TCP | COMMAND_UDP | COMMAND_MUX => {}
+        other => return Err(msg(format!("vmess: unknown command {other}"))),
+    }
+    if option & !OPT_KNOWN_MASK != 0 {
+        return Err(msg(format!("vmess: unknown option bits {option:#04x}")));
+    }
+    match sec {
+        SEC_NONE => {
+            if option & !OPT_CHUNK_STREAM != 0 {
+                return Err(msg(format!(
+                    "vmess: unsupported option {option:#04x} for security none"
+                )));
+            }
+        }
+        SEC_LEGACY => {
+            if option != OPT_CHUNK_STREAM {
+                return Err(msg(format!(
+                    "vmess: unsupported option {option:#04x} for security aes-128-cfb"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_vmess_header(header: &[u8]) -> Result<VmessHeader, CoreError> {
     if header.len() < 42 || header[0] != 1 {
         return Err(msg("vmess: bad header"));
@@ -927,6 +970,7 @@ fn parse_vmess_header(header: &[u8]) -> Result<VmessHeader, CoreError> {
     if fnv1a(&header[..used + padding_len]) != fnv {
         return Err(msg("vmess: header checksum mismatch"));
     }
+    validate_vmess_fields(sec, command, option)?;
     Ok(VmessHeader {
         request_nonce,
         request_key,
@@ -1061,6 +1105,16 @@ pub async fn vmess_accept(
                     let leftover = plain[header_len..].to_vec();
                     stream = crate::inbound::server::prefixed(leftover, stream);
                     break header;
+                }
+                // Field-validation failures on a checksum-valid
+                // header are final; only short/checksum errors
+                // can mean "header not fully arrived yet".
+                Err(e)
+                    if e.to_string().contains("unsupported security")
+                        || e.to_string().contains("unknown command")
+                        || e.to_string().contains("option") =>
+                {
+                    return Err(e)
                 }
                 Err(_) if plain.len() < 1024 => continue,
                 Err(e) => return Err(e),
@@ -1227,7 +1281,7 @@ fn vmess_server_tasks(
                     state.apply(&mut framed);
                     framed
                 }
-                _ => {
+                SEC_AES | SEC_CHACHA => {
                     let kind = if sec == SEC_AES {
                         AeadKind::Aes
                     } else {
@@ -1245,6 +1299,9 @@ fn vmess_server_tasks(
                         ct,
                     )
                 }
+                // validate_vmess_fields rejects other securities
+                // before any task is created.
+                _ => unreachable!("vmess security validated in parse_vmess_header"),
             };
             if wr.write_all(&frame).await.is_err() {
                 break;
@@ -1321,7 +1378,7 @@ fn vmess_server_tasks(
                     }
                     inner[4..].to_vec()
                 }
-                _ => {
+                SEC_AES | SEC_CHACHA => {
                     let kind = if sec == SEC_AES {
                         AeadKind::Aes
                     } else {
@@ -1348,6 +1405,7 @@ fn vmess_server_tasks(
                         Err(_) => break,
                     }
                 }
+                _ => unreachable!("vmess security validated in parse_vmess_header"),
             };
             if in_tx.send(plain).await.is_err() {
                 break;
@@ -1355,4 +1413,87 @@ fn vmess_server_tasks(
         }
     });
     Ok((out_tx, in_rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(sec: u8, command: u8, option: u8) -> Vec<u8> {
+        let mut h = vec![1u8];
+        h.extend_from_slice(&[0u8; 16]); // request nonce
+        h.extend_from_slice(&[0u8; 16]); // request key
+        h.push(0); // response header
+        h.push(option);
+        h.push(sec); // padding_len 0 in high nibble
+        h.push(0); // reserved
+        h.push(command);
+        h.extend_from_slice(&443u16.to_be_bytes());
+        h.push(1); // ipv4
+        h.extend_from_slice(&[127, 0, 0, 1]);
+        let fnv = fnv1a(&h);
+        h.extend_from_slice(&fnv.to_be_bytes());
+        h
+    }
+
+    #[test]
+    fn valid_headers_parse() {
+        for (sec, option) in [
+            (SEC_NONE, 0),
+            (SEC_NONE, OPT_CHUNK_STREAM),
+            (SEC_LEGACY, OPT_CHUNK_STREAM),
+            (SEC_AES, OPT_CHUNK_STREAM | OPT_CHUNK_MASKING),
+            (
+                SEC_CHACHA,
+                OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING | OPT_AUTH_LENGTH,
+            ),
+        ] {
+            for command in [COMMAND_TCP, COMMAND_UDP, COMMAND_MUX] {
+                let parsed = parse_vmess_header(&header(sec, command, option)).unwrap();
+                assert_eq!(parsed.sec, sec);
+                assert_eq!(parsed.command, command);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_security_rejected_not_chacha() {
+        for sec in [0u8, 2, 6, 15] {
+            let err = parse_vmess_header(&header(sec, COMMAND_TCP, OPT_CHUNK_STREAM))
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("unsupported security"), "{err}");
+        }
+    }
+
+    #[test]
+    fn invalid_command_rejected_in_parse() {
+        for command in [0u8, 4, 255] {
+            let err = parse_vmess_header(&header(SEC_AES, command, OPT_CHUNK_STREAM))
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("unknown command"), "{err}");
+        }
+    }
+
+    #[test]
+    fn invalid_option_rejected() {
+        // Unknown bit.
+        let err = parse_vmess_header(&header(SEC_AES, COMMAND_TCP, 0x02))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("unknown option"), "{err}");
+        // Masking/padding/auth-length on none and legacy.
+        for (sec, option) in [
+            (SEC_NONE, OPT_CHUNK_MASKING),
+            (SEC_NONE, OPT_GLOBAL_PADDING),
+            (SEC_LEGACY, OPT_CHUNK_STREAM | OPT_AUTH_LENGTH),
+            (SEC_LEGACY, 0),
+        ] {
+            let err = parse_vmess_header(&header(sec, COMMAND_TCP, option))
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("unsupported option"), "{err}");
+        }
+    }
 }

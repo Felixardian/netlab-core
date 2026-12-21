@@ -182,6 +182,125 @@ pub fn xudp_encode(first: bool, dst: &UdpAddr, payload: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// One parsed XUDP (Mux.Cool session 0) frame. Shared by the
+/// VLESS and VMess server paths so both enforce identical
+/// frame consistency (Xray common/xudp + common/mux semantics):
+/// [meta length][id 0][status][option][meta][data length][data].
+/// Status: 1=New, 2=Keep, 3=End, 4=KeepAlive. Option bit 0 =
+/// data present, bit 1 = remote closed with error.
+pub enum XudpFrame {
+    Packet {
+        dst: UdpAddr,
+        payload: Vec<u8>,
+        /// 1=New, 2=Keep. Direction-specific state rules are
+        /// the caller's: servers accept both, clients reject
+        /// a New frame from the server.
+        status: u8,
+    },
+    KeepAlive,
+    End,
+}
+
+pub fn parse_xudp_frame(
+    packet: &[u8],
+    last_dst: &mut Option<UdpAddr>,
+) -> Result<XudpFrame, CoreError> {
+    if packet.len() < 6 {
+        return Err(msg("xudp: short frame"));
+    }
+    let length = u16::from_be_bytes([packet[0], packet[1]]) as usize;
+    if !(4..=512).contains(&length) {
+        return Err(msg(format!("xudp: invalid frame length {length}")));
+    }
+    if packet.len() < 2 + length {
+        return Err(msg("xudp: truncated frame meta"));
+    }
+    if packet[2] != 0 || packet[3] != 0 {
+        // General Mux.Cool sub-connections are not implemented;
+        // fail explicitly instead of misrouting them as XUDP.
+        return Err(msg(
+            "vless mux: general mux sub-connections unimplemented (only XUDP session 0)",
+        ));
+    }
+    let status = packet[4];
+    let option = packet[5];
+    if option & !0b11 != 0 {
+        return Err(msg(format!("xudp: unknown frame option {option}")));
+    }
+    let meta = &packet[6..2 + length];
+    let mut packet_dst: Option<UdpAddr> = None;
+    match status {
+        1 | 2 => {
+            if !meta.is_empty() {
+                if meta[0] != 2 {
+                    return Err(msg(format!(
+                        "vless mux: network {} unimplemented (only XUDP/UDP)",
+                        meta[0]
+                    )));
+                }
+                let (dst, used) = parse_vmess_addrport(&meta[1..])?;
+                // Trailing bytes after the addrport are only the
+                // 8-byte GlobalID a New frame may carry.
+                let trailing = meta.len() - 1 - used;
+                if trailing != 0 && trailing != 8 {
+                    return Err(msg(format!(
+                        "xudp: invalid meta trailing length {trailing}"
+                    )));
+                }
+                *last_dst = Some(dst.clone());
+                packet_dst = Some(dst);
+            } else if status == 1 {
+                return Err(msg("xudp: New frame without destination"));
+            } else {
+                packet_dst = Some(
+                    last_dst
+                        .clone()
+                        .ok_or_else(|| msg("xudp: Keep frame before any destination"))?,
+                );
+            }
+        }
+        3 | 4 => {
+            if !meta.is_empty() {
+                return Err(msg("xudp: End/KeepAlive frame with meta"));
+            }
+        }
+        other => return Err(msg(format!("xudp: unknown frame status {other}"))),
+    }
+    let rest = &packet[2 + length..];
+    if option & 1 == 0 {
+        if !rest.is_empty() {
+            return Err(msg("xudp: trailing bytes without data option"));
+        }
+        return Ok(if status == 3 {
+            XudpFrame::End
+        } else {
+            XudpFrame::KeepAlive
+        });
+    }
+    if rest.len() < 2 {
+        return Err(msg("xudp: truncated data length"));
+    }
+    let data_len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+    if rest.len() != 2 + data_len {
+        return Err(msg(format!(
+            "xudp: data length mismatch (declared {data_len}, frame carries {})",
+            rest.len() - 2
+        )));
+    }
+    if option & 2 == 2 {
+        return Err(msg("xudp: remote closed with error"));
+    }
+    match status {
+        4 => Ok(XudpFrame::KeepAlive),
+        3 => Ok(XudpFrame::End),
+        _ => Ok(XudpFrame::Packet {
+            dst: packet_dst.expect("New/Keep resolves a destination"),
+            payload: rest[2..].to_vec(),
+            status,
+        }),
+    }
+}
+
 /// Parse vmess addrport (port first, family 1=ipv4 2=domain 3=ipv6;
 /// sing-vmess AddressSerializer).
 fn parse_vmess_addrport(buf: &[u8]) -> Result<(UdpAddr, usize), CoreError> {
@@ -212,11 +331,15 @@ fn parse_vmess_addrport(buf: &[u8]) -> Result<(UdpAddr, usize), CoreError> {
                 return Err(msg("vmess addrport: short domain"));
             }
             let len = buf[3] as usize;
-            if buf.len() < 4 + len {
+            if len == 0 || buf.len() < 4 + len {
                 return Err(msg("vmess addrport: short domain"));
             }
             (
-                String::from_utf8_lossy(&buf[4..4 + len]).into_owned(),
+                // Domains on the wire are ASCII/punycode; invalid
+                // UTF-8 is rejected instead of lossy-replaced
+                // into a different name.
+                String::from_utf8(buf[4..4 + len].to_vec())
+                    .map_err(|_| msg("vmess addrport: domain not utf-8"))?,
                 4 + len,
             )
         }
@@ -768,6 +891,9 @@ pub struct XudpPacket {
     pub read: tokio::sync::Mutex<tokio::io::ReadHalf<BoxStream>>,
     pub destination: UdpAddr,
     pub first: AtomicBool,
+    /// Last source seen in a Keep frame meta; a Keep frame
+    /// without meta reuses it (initially the bound destination).
+    pub last_dst: tokio::sync::Mutex<Option<UdpAddr>>,
 }
 
 pub struct TrojanPacket {
@@ -889,6 +1015,7 @@ pub struct XudpChannel {
 pub struct XudpChannelRead {
     pub rx: mpsc::Receiver<Vec<u8>>,
     pub buf: Vec<u8>,
+    pub last_dst: Option<UdpAddr>,
 }
 
 /// A UDP packet connection through one outbound (official
@@ -1071,7 +1198,11 @@ impl PacketConnKind {
             }
             PacketConnKind::Xudp(xudp) => {
                 let mut read = xudp.read.lock().await;
-                xudp_read(&mut read, &xudp.destination).await
+                let mut last_dst = xudp.last_dst.lock().await;
+                if last_dst.is_none() {
+                    *last_dst = Some(xudp.destination.clone());
+                }
+                xudp_read(&mut read, &mut last_dst).await
             }
             PacketConnKind::Trojan(trojan) => {
                 // transport/trojan/protocol.go ReadPacket.
@@ -1081,6 +1212,9 @@ impl PacketConnKind {
                 read.read_exact(&mut len).await?;
                 let mut crlf = [0u8; 2];
                 read.read_exact(&mut crlf).await?;
+                if &crlf != b"\r\n" {
+                    return Err(msg("trojan: bad udp frame terminator"));
+                }
                 let mut payload = vec![0u8; u16::from_be_bytes(len) as usize];
                 read.read_exact(&mut payload).await?;
                 Ok((dst, payload))
@@ -1106,7 +1240,13 @@ impl PacketConnKind {
             PacketConnKind::XudpChannel(xudp) => {
                 let mut read = xudp.read.lock().await;
                 loop {
-                    match xudp_parse(&read.buf, &xudp.destination)? {
+                    if read.last_dst.is_none() {
+                        read.last_dst = Some(xudp.destination.clone());
+                    }
+                    let mut last_dst = read.last_dst.take();
+                    let parsed = xudp_parse(&read.buf, &mut last_dst);
+                    read.last_dst = last_dst;
+                    match parsed? {
                         XudpParse::NeedMore => {
                             let chunk = read
                                 .rx
@@ -1236,53 +1376,48 @@ impl PacketConnKind {
     }
 }
 
-/// XUDP frame reader (sing-vmess xudp.go ReadPacket).
+/// XUDP frame reader (sing-vmess xudp.go ReadPacket), client
+/// direction: assemble one frame and validate it with the
+/// shared parser. Status state machine: Keep carries a packet
+/// (meta optional once a source is known), KeepAlive is
+/// skipped, End is a remote close, New from a server is a
+/// protocol error.
 async fn xudp_read(
     read: &mut tokio::io::ReadHalf<BoxStream>,
-    bound: &UdpAddr,
+    last_dst: &mut Option<UdpAddr>,
 ) -> Result<(UdpAddr, Vec<u8>), CoreError> {
     loop {
         let mut header = [0u8; 6];
         read.read_exact(&mut header).await?;
         let length = u16::from_be_bytes([header[0], header[1]]) as usize;
-        if length < 4 {
-            return Err(msg(format!("xudp: invalid frame length: {length}")));
+        if !(4..=512).contains(&length) {
+            return Err(msg(format!("xudp: invalid frame length {length}")));
         }
-        let status = header[4];
-        let option = header[5];
-        let mut destination = bound.clone();
-        match status {
-            1 => return Err(msg("xudp: unexpected frame new")),
-            2 => {
-                if length > 4 {
-                    let mut meta = vec![0u8; length - 4];
-                    read.read_exact(&mut meta).await?;
-                    // meta[0] is the network byte.
-                    destination = parse_vmess_addrport(&meta[1..])?.0;
-                }
-            }
-            3 => return Err(msg("xudp: remote closed (status end)")),
-            4 => {
-                if length > 4 {
-                    let mut skip = vec![0u8; length - 4];
-                    read.read_exact(&mut skip).await?;
-                }
-            }
-            other => return Err(msg(format!("xudp: unexpected frame: {other}"))),
-        }
-        if option & 2 == 2 {
-            return Err(msg("xudp: remote closed"));
-        }
-        if option & 1 == 1 {
+        let mut frame = header.to_vec();
+        frame.resize(2 + length, 0);
+        read.read_exact(&mut frame[6..]).await?;
+        if header[5] & 1 == 1 {
             let mut len = [0u8; 2];
             read.read_exact(&mut len).await?;
             let data_len = u16::from_be_bytes(len) as usize;
-            let mut payload = vec![0u8; data_len];
-            read.read_exact(&mut payload).await?;
-            if status == 4 {
-                continue; // keepalive with data: discard, next frame
+            frame.extend_from_slice(&len);
+            let at = frame.len();
+            frame.resize(at + data_len, 0);
+            read.read_exact(&mut frame[at..]).await?;
+        }
+        match parse_xudp_frame(&frame, last_dst)? {
+            XudpFrame::Packet {
+                dst,
+                payload,
+                status,
+            } => {
+                if status == 1 {
+                    return Err(msg("xudp: unexpected frame new"));
+                }
+                return Ok((dst, payload));
             }
-            return Ok((destination, payload));
+            XudpFrame::KeepAlive => continue,
+            XudpFrame::End => return Err(msg("xudp: remote closed (status end)")),
         }
     }
 }
@@ -1364,9 +1499,17 @@ async fn read_uot_addr_stream(
         0x02 => {
             let mut len = [0u8; 1];
             read.read_exact(&mut len).await?;
+            if len[0] == 0 {
+                return Err(msg("uot: empty domain"));
+            }
             let mut name = vec![0u8; len[0] as usize];
             read.read_exact(&mut name).await?;
-            String::from_utf8_lossy(&name).into_owned()
+            // Official sing common/uot AddrParser takes the raw
+            // bytes as a Go string without UTF-8 validation;
+            // a non-UTF-8 name can never resolve, so reject it
+            // explicitly instead of lossy-replacing it into a
+            // different name (explicit deviation, stricter).
+            String::from_utf8(name).map_err(|_| msg("uot: domain not utf-8"))?
         }
         other => return Err(msg(format!("uot: unknown address family {other}"))),
     };
@@ -1384,57 +1527,48 @@ enum XudpParse {
     Packet(usize, UdpAddr, Vec<u8>),
 }
 
-/// Buffered XUDP frame parse (sing-vmess xudp.go ReadPacket, same
-/// semantics as `xudp_read` over a stream).
-fn xudp_parse(buf: &[u8], bound: &UdpAddr) -> Result<XudpParse, CoreError> {
+/// Buffered XUDP frame parse (client direction, chunk
+/// boundaries need not align): determine the exact frame
+/// length, then validate the slice with the shared parser.
+/// Same status state machine as `xudp_read`.
+fn xudp_parse(buf: &[u8], last_dst: &mut Option<UdpAddr>) -> Result<XudpParse, CoreError> {
     if buf.len() < 6 {
         return Ok(XudpParse::NeedMore);
     }
     let length = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-    if length < 4 {
-        return Err(msg(format!("xudp: invalid frame length: {length}")));
+    if !(4..=512).contains(&length) {
+        return Err(msg(format!("xudp: invalid frame length {length}")));
     }
-    let status = buf[4];
-    let option = buf[5];
-    let meta_len = length - 4;
-    if buf.len() < 6 + meta_len {
+    if buf.len() < 2 + length {
         return Ok(XudpParse::NeedMore);
     }
-    let meta = &buf[6..6 + meta_len];
-    let mut destination = bound.clone();
-    match status {
-        1 => return Err(msg("xudp: unexpected frame new")),
-        2 => {
-            if meta_len > 0 {
-                destination = parse_vmess_addrport(&meta[1..])?.0;
-            }
-        }
-        3 => return Err(msg("xudp: remote closed (status end)")),
-        4 => {}
-        other => return Err(msg(format!("xudp: unexpected frame: {other}"))),
-    }
-    if option & 2 == 2 {
-        return Err(msg("xudp: remote closed"));
-    }
-    if option & 1 == 1 {
-        if buf.len() < 6 + meta_len + 2 {
+    let total = if buf[5] & 1 == 1 {
+        if buf.len() < 2 + length + 2 {
             return Ok(XudpParse::NeedMore);
         }
-        let data_len = u16::from_be_bytes([buf[6 + meta_len], buf[6 + meta_len + 1]]) as usize;
-        let total = 6 + meta_len + 2 + data_len;
+        let data_len = u16::from_be_bytes([buf[2 + length], buf[3 + length]]) as usize;
+        let total = 2 + length + 2 + data_len;
         if buf.len() < total {
             return Ok(XudpParse::NeedMore);
         }
-        if status == 4 {
-            return Ok(XudpParse::Skip(total));
+        total
+    } else {
+        2 + length
+    };
+    match parse_xudp_frame(&buf[..total], last_dst)? {
+        XudpFrame::Packet {
+            dst,
+            payload,
+            status,
+        } => {
+            if status == 1 {
+                return Err(msg("xudp: unexpected frame new"));
+            }
+            Ok(XudpParse::Packet(total, dst, payload))
         }
-        return Ok(XudpParse::Packet(
-            total,
-            destination,
-            buf[6 + meta_len + 2..total].to_vec(),
-        ));
+        XudpFrame::KeepAlive => Ok(XudpParse::Skip(total)),
+        XudpFrame::End => Err(msg("xudp: remote closed (status end)")),
     }
-    Ok(XudpParse::Skip(6 + meta_len))
 }
 
 // ---- NAT / session table ----
@@ -1575,6 +1709,107 @@ mod tests {
             let (src, payload) = client.decode(&reply).unwrap();
             assert_eq!(src, UdpAddr::new("127.0.0.1", 45165), "{method}");
             assert_eq!(payload, b"udp-hello", "{method}");
+        }
+    }
+    #[test]
+    fn xudp_frame_parse_shared_validation() {
+        let dst = UdpAddr::new("127.0.0.1", 53);
+        let mut last = None;
+        // New frame from our own encoder round-trips.
+        let frame = xudp_encode(true, &dst, b"hello").unwrap();
+        match parse_xudp_frame(&frame, &mut last).unwrap() {
+            XudpFrame::Packet {
+                dst: got, payload, ..
+            } => {
+                assert_eq!(got, dst);
+                assert_eq!(payload, b"hello");
+            }
+            _ => panic!("expected packet"),
+        }
+        // Keep without destination reuses the last one.
+        let keep = [0u8, 4, 0, 0, 2, 1, 0, 3, b'a', b'b', b'c'];
+        match parse_xudp_frame(&keep, &mut last).unwrap() {
+            XudpFrame::Packet {
+                dst: got, payload, ..
+            } => {
+                assert_eq!(got, dst);
+                assert_eq!(payload, b"abc");
+            }
+            _ => panic!("expected packet"),
+        }
+        // New with an 8-byte GlobalID after the addrport.
+        let mut new_gid = xudp_encode(true, &dst, b"x").unwrap();
+        let meta_len = u16::from_be_bytes([new_gid[0], new_gid[1]]) as usize + 8;
+        new_gid[0..2].copy_from_slice(&(meta_len as u16).to_be_bytes());
+        let data_at = new_gid.len() - 3;
+        let tail: Vec<u8> = new_gid.drain(data_at..).collect();
+        new_gid.extend_from_slice(&[9u8; 8]);
+        new_gid.extend_from_slice(&tail);
+        assert!(matches!(
+            parse_xudp_frame(&new_gid, &mut last).unwrap(),
+            XudpFrame::Packet { .. }
+        ));
+        // End / KeepAlive.
+        assert!(matches!(
+            parse_xudp_frame(&[0, 4, 0, 0, 3, 0], &mut last).unwrap(),
+            XudpFrame::End
+        ));
+        assert!(matches!(
+            parse_xudp_frame(&[0, 4, 0, 0, 4, 0], &mut last).unwrap(),
+            XudpFrame::KeepAlive
+        ));
+        // Inconsistent frames are rejected, not misrouted.
+        let mut none = None;
+        for bad in [
+            vec![0, 4, 0, 1, 2, 1, 0, 0],    // nonzero session id
+            vec![0, 4, 0, 0, 9, 1, 0, 0],    // unknown status
+            vec![0, 4, 0, 0, 2, 0x40],       // unknown option bit
+            vec![0, 3, 0, 0, 2, 1],          // length below minimum
+            vec![0, 4, 0, 0, 1, 1, 0, 0],    // New without destination
+            vec![0, 4, 0, 0, 2, 1, 0, 5, 1], // data length mismatch
+            vec![0, 4, 0, 0, 3, 0, 7],       // trailing without data
+            vec![0, 5, 0, 0, 3, 0, 7],       // End with meta
+        ] {
+            assert!(parse_xudp_frame(&bad, &mut none).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn packetaddr_boundary_and_fuzz_no_panic() {
+        // Exact v4/v6 frames, empty payload allowed.
+        let dst = UdpAddr::new("127.0.0.1", 53);
+        let frame = packetaddr_encode(&dst, b"").unwrap();
+        assert_eq!(packetaddr_decode(&frame).unwrap(), (dst, Vec::new()));
+        let dst6 = UdpAddr::new("::1", 53);
+        let frame = packetaddr_encode(&dst6, b"x").unwrap();
+        assert_eq!(packetaddr_decode(&frame).unwrap().0, dst6);
+        // Truncations and unknown family rejected.
+        for bad in [
+            vec![],
+            vec![0x01],
+            vec![0x01, 127, 0, 0, 1, 0],     // missing port byte
+            vec![0x04, 0, 0, 0],             // short v6
+            vec![0x03, 1, 2, 3, 4, 5, 6, 7], // unknown family
+            vec![0x00, 1, 2, 3, 4, 5, 6],    // unknown family
+        ] {
+            assert!(packetaddr_decode(&bad).is_err(), "{bad:?}");
+        }
+        // Deterministic fuzz: parsers must never panic on
+        // arbitrary bytes (error or value, both fine).
+        let mut state = 0x2545F491u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..20000 {
+            let len = (next() % 80) as usize;
+            let buf: Vec<u8> = (0..len).map(|_| (next() & 0xff) as u8).collect();
+            let _ = packetaddr_decode(&buf);
+            let mut last = None;
+            let _ = parse_xudp_frame(&buf, &mut last);
+            let mut last = Some(UdpAddr::new("127.0.0.1", 53));
+            let _ = xudp_parse(&buf, &mut last);
         }
     }
 }

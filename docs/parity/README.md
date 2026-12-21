@@ -477,3 +477,40 @@ crypto binding, MS-CHAPv2/EAP required for strict peers).
 JNI service handle registry: destroy removes handle first
 and waits in-flight calls; callbacks object freed only
 after service destroy + in-flight drain.
+Addendum 2026-12-22 (external review AnyTLS/VMess/server/XUDP):
+AnyTLS client dial now waits a bounded 300ms grace for the
+open_stream ack: SYNACK-with-payload/FIN refusal fails the dial
+(pooled session isolated and redialed fresh); timeout returns
+the stream optimistically because real v2 servers never send a
+success SYNACK and answer with PSH only after app data (official
+sing-anytls returns without waiting; the grace adds up to 300ms
+dial latency on silent servers, explicit trade-off). Client and
+server per-stream queues are bounded (16 frames) with a 4MiB
+session-wide queued-bytes budget; a stalled consumer
+backpressures the session read loop (head-of-line trade-off)
+instead of unbounded memory growth. Server caps 256 streams,
+rejects duplicate SYN and over-cap SYN with SYNACK-payload
+refusal (old stream kept), reaps SYN-without-first-PSH after
+30s, removes finished stream entries, clears all streams at
+session end, caps UoT buffered parsing at 256KiB. VMess server
+parse_vmess_header strictly validates security/command/option
+before any data-plane task is created; illegal security no
+longer falls into ChaCha. Trojan UDP frame CRLF validated on
+server and client. SS UDP codecs preserve original user index
+(all three sites) so a dropped invalid password cannot shift
+reply encoding or user attribution. XUDP: one shared
+parse_xudp_frame for server VLESS (streaming), server VMess
+(buffered chunk), client streaming and client buffered paths;
+exact meta/data length match, session id 0 only, unknown
+option bits rejected, network byte must be UDP, addrport
+length/trailing (0 or 8-byte GlobalID) validated, status state
+machine explicit per direction (server: New/Keep packet,
+KeepAlive skip, End close; client: Keep packet, KeepAlive
+skip, End remote-close error, New protocol error). PacketAddr
+boundary tests and deterministic fuzz (20k buffers) over
+packetaddr/XUDP parsers added. UoT/vmess-addrport domains:
+official Go takes raw bytes as string (sing common/uot
+AddrParser, sing-vmess AddressSerializer); non-UTF-8 or empty
+domains are now rejected explicitly instead of lossy-replaced
+into a different name (stricter deviation; valid domains are
+ASCII/punycode). Real-device unverified.

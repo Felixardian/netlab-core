@@ -1925,6 +1925,25 @@ pub async fn handle_shadowsocks_destinations(
     Ok(())
 }
 
+/// Build SS UDP codecs keeping each codec's ORIGINAL user /
+/// destination index. A password that fails codec construction
+/// (e.g. wrong 2022 key length) must not shift the indices of
+/// the users after it, or replies get encoded with the wrong
+/// password and traffic is attributed to the wrong user.
+fn ss_udp_codecs<'a>(
+    method: &str,
+    passwords: impl Iterator<Item = &'a str>,
+) -> Vec<(usize, Arc<crate::outbound::udp::SsUdpCodec>)> {
+    passwords
+        .enumerate()
+        .filter_map(|(index, password)| {
+            crate::outbound::udp::SsUdpCodec::new(method, password)
+                .ok()
+                .map(|codec| (index, Arc::new(codec)))
+        })
+        .collect()
+}
+
 /// UDP side of the EIH relay: decode with the destination
 /// password, re-encode to the destination server, relay
 /// replies back with the client session id.
@@ -1937,11 +1956,8 @@ pub async fn serve_shadowsocks_udp_destinations(
     destinations: Vec<option::SsDestination>,
     timeout: std::time::Duration,
 ) {
-    let codecs: Vec<crate::outbound::udp::SsUdpCodec> = destinations
-        .iter()
-        .filter_map(|d| crate::outbound::udp::SsUdpCodec::new(&method, &d.password).ok())
-        .collect();
-    if codecs.len() != destinations.len() {
+    let codecs = ss_udp_codecs(&method, destinations.iter().map(|d| d.password.as_str()));
+    if codecs.is_empty() {
         return;
     }
     let codecs = Arc::new(codecs);
@@ -1958,21 +1974,26 @@ pub async fn serve_shadowsocks_udp_destinations(
             return;
         };
         let packet = buf[..n].to_vec();
-        let mut decoded: Option<(usize, u64, UdpAddr, Vec<u8>)> = None;
-        for (index, codec) in codecs.iter().enumerate() {
+        let mut decoded: Option<(
+            usize,
+            Arc<crate::outbound::udp::SsUdpCodec>,
+            u64,
+            UdpAddr,
+            Vec<u8>,
+        )> = None;
+        for (index, codec) in codecs.iter() {
             if let Ok((session, dst, payload)) = codec.decode_client(&packet) {
-                decoded = Some((index, session, dst, payload));
+                decoded = Some((*index, codec.clone(), session, dst, payload));
                 break;
             }
         }
-        let Some((index, session, dst, payload)) = decoded else {
+        let Some((index, codec, session, dst, payload)) = decoded else {
             continue;
         };
         let destination = destinations[index].clone();
         let engine = engine.clone();
         let tag = tag.clone();
         let socket = socket.clone();
-        let codecs = codecs.clone();
         let sessions = sessions.clone();
         common::spawn_scoped(async move {
             let relay = {
@@ -1996,7 +2017,7 @@ pub async fn serve_shadowsocks_udp_destinations(
                     // Reply pump for this session.
                     let relay_rx = relay.clone();
                     let socket = socket.clone();
-                    let codecs = codecs.clone();
+                    let codec = codec.clone();
                     common::spawn_scoped(async move {
                         let mut buf = vec![0u8; 65_536];
                         loop {
@@ -2010,10 +2031,8 @@ pub async fn serve_shadowsocks_udp_destinations(
                             else {
                                 return;
                             };
-                            if let Ok((src, data)) = codecs[index].decode(&buf[..n]) {
-                                if let Ok(encoded) =
-                                    codecs[index].encode_server(session, &src, &data)
-                                {
+                            if let Ok((src, data)) = codec.decode(&buf[..n]) {
+                                if let Ok(encoded) = codec.encode_server(session, &src, &data) {
                                     let _ = socket.send_to(&encoded, source).await;
                                 }
                             }
@@ -2035,7 +2054,7 @@ pub async fn serve_shadowsocks_udp_destinations(
             };
             let Some(ip) = ips.first() else { return };
             let server_addr = SocketAddr::new(*ip, destination.server_port);
-            if let Ok(encoded) = codecs[index].encode(&dst, &payload) {
+            if let Ok(encoded) = codec.encode(&dst, &payload) {
                 let _ = relay.send_to(&encoded, server_addr).await;
             }
         });
@@ -2068,10 +2087,7 @@ pub async fn serve_shadowsocks_udp(
         names.push(None);
     }
     let names = Arc::new(names);
-    let codecs: Vec<crate::outbound::udp::SsUdpCodec> = passwords
-        .iter()
-        .filter_map(|pw| crate::outbound::udp::SsUdpCodec::new(&method, pw).ok())
-        .collect();
+    let codecs = ss_udp_codecs(&method, passwords.iter().map(|pw| pw.as_str()));
     if codecs.is_empty() {
         return;
     }
@@ -2082,23 +2098,28 @@ pub async fn serve_shadowsocks_udp(
             return;
         };
         let packet = buf[..n].to_vec();
-        let mut decoded: Option<(usize, u64, UdpAddr, Vec<u8>)> = None;
-        for (index, codec) in codecs.iter().enumerate() {
+        let mut decoded: Option<(
+            usize,
+            Arc<crate::outbound::udp::SsUdpCodec>,
+            u64,
+            UdpAddr,
+            Vec<u8>,
+        )> = None;
+        for (index, codec) in codecs.iter() {
             if let Ok((session, dst, payload)) = codec.decode_client(&packet) {
-                decoded = Some((index, session, dst, payload));
+                decoded = Some((*index, codec.clone(), session, dst, payload));
                 break;
             }
         }
-        let Some((index, session, dst, payload)) = decoded else {
+        let Some((index, codec, session, dst, payload)) = decoded else {
             continue;
         };
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
         {
             let socket = socket.clone();
-            let codecs = codecs.clone();
             common::spawn_scoped(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
-                    if let Ok(encoded) = codecs[index].encode_server(session, &src, &data) {
+                    if let Ok(encoded) = codec.encode_server(session, &src, &data) {
                         let _ = socket.send_to(&encoded, source).await;
                     }
                 }
@@ -2145,18 +2166,21 @@ pub async fn serve_shadowsocks_udp_dynamic(
         };
         let packet = buf[..n].to_vec();
         let users = users_fn();
-        let codecs: Vec<crate::outbound::udp::SsUdpCodec> = users
-            .iter()
-            .filter_map(|u| crate::outbound::udp::SsUdpCodec::new(&method, &u.password).ok())
-            .collect();
-        let mut decoded: Option<(usize, u64, UdpAddr, Vec<u8>)> = None;
-        for (index, codec) in codecs.iter().enumerate() {
+        let codecs = ss_udp_codecs(&method, users.iter().map(|u| u.password.as_str()));
+        let mut decoded: Option<(
+            usize,
+            Arc<crate::outbound::udp::SsUdpCodec>,
+            u64,
+            UdpAddr,
+            Vec<u8>,
+        )> = None;
+        for (index, codec) in codecs.iter() {
             if let Ok((session, dst, payload)) = codec.decode_client(&packet) {
-                decoded = Some((index, session, dst, payload));
+                decoded = Some((*index, codec.clone(), session, dst, payload));
                 break;
             }
         }
-        let Some((index, session, dst, payload)) = decoded else {
+        let Some((index, codec, session, dst, payload)) = decoded else {
             continue;
         };
         let user_name = users.get(index).map(|u| u.name.clone()).unwrap_or_default();
@@ -2174,11 +2198,9 @@ pub async fn serve_shadowsocks_udp_dynamic(
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
         {
             let socket = socket.clone();
-            let codec = crate::outbound::udp::SsUdpCodec::new(&method, &users[index].password).ok();
             let tracker = tracker.clone();
             let user_name = user_name.clone();
             common::spawn_scoped(async move {
-                let Some(codec) = codec else { return };
                 while let Some((src, data)) = reply_rx.recv().await {
                     if let Some(tracker) = &tracker {
                         tracker.count_udp(&user_name, false, data.len());
@@ -2396,14 +2418,10 @@ async fn vless_udp_read_loop(
         let packet: Vec<u8>;
         let mut packet_dst = bound.clone();
         if xudp {
-            // XUDP is Mux.Cool with session ID 0 (Xray
-            // common/xudp + common/mux frame semantics):
-            // [meta length][id 0][status][option] then, for
-            // New and for Keep carrying a destination,
-            // [network 2=UDP][addrport] and, on New, an
-            // 8-byte GlobalID after the addrport; option
-            // bit 0 (data) appends [data length][data].
-            // Status: 1=New, 2=Keep, 3=End, 4=KeepAlive.
+            // Assemble the whole frame, then validate it with
+            // the parser shared with the VMess path
+            // (parse_xudp_frame): identical consistency rules
+            // for id/status/option/meta/data lengths.
             let mut head = [0u8; 6];
             if rd.read_exact(&mut head).await.is_err() {
                 return Ok(());
@@ -2412,66 +2430,25 @@ async fn vless_udp_read_loop(
             if !(4..=512).contains(&length) {
                 return Err(msg(format!("xudp: invalid frame length {length}")));
             }
-            if head[2] != 0 || head[3] != 0 {
-                // General Mux.Cool sub-connections are not
-                // implemented; fail explicitly instead of
-                // misrouting them as XUDP.
-                return Err(msg(
-                    "vless mux: general mux sub-connections unimplemented (only XUDP session 0)",
-                ));
-            }
-            let status = head[4];
-            let option = head[5];
-            let meta_len = length - 4;
-            let mut meta = vec![0u8; meta_len];
-            rd.read_exact(&mut meta).await?;
-            match status {
-                1 | 2 => {
-                    if meta_len > 0 {
-                        if meta[0] != 2 {
-                            return Err(msg(format!(
-                                "vless mux: network {} unimplemented (only XUDP/UDP)",
-                                meta[0]
-                            )));
-                        }
-                        // meta: [network][addrport][GlobalID?];
-                        // the addrport parser stops before the
-                        // trailing GlobalID/padding.
-                        let mut cursor =
-                            Box::pin(std::io::Cursor::new(meta[1..].to_vec())) as BoxStream;
-                        packet_dst = read_vmess_addrport(&mut cursor).await?;
-                        last_dst = Some(packet_dst.clone());
-                    } else if let Some(dst) = &last_dst {
-                        packet_dst = dst.clone();
-                    } else if status == 1 {
-                        return Err(msg("xudp: New frame without destination"));
-                    } else {
-                        return Err(msg("xudp: Keep frame before any destination"));
-                    }
-                }
-                3 | 4 => {}
-                other => return Err(msg(format!("xudp: unknown frame status {other}"))),
-            }
-            if option & 1 == 1 {
+            let mut frame = head.to_vec();
+            frame.resize(2 + length, 0);
+            rd.read_exact(&mut frame[6..]).await?;
+            if head[5] & 1 == 1 {
                 let mut len = [0u8; 2];
                 rd.read_exact(&mut len).await?;
                 let data_len = u16::from_be_bytes(len) as usize;
-                let mut data = vec![0u8; data_len];
-                rd.read_exact(&mut data).await?;
-                if status == 4 {
-                    continue; // keepalive payload is discarded
+                frame.extend_from_slice(&len);
+                let at = frame.len();
+                frame.resize(at + data_len, 0);
+                rd.read_exact(&mut frame[at..]).await?;
+            }
+            match crate::outbound::udp::parse_xudp_frame(&frame, &mut last_dst)? {
+                crate::outbound::udp::XudpFrame::Packet { dst, payload, .. } => {
+                    packet_dst = dst;
+                    packet = payload;
                 }
-                if status == 3 {
-                    return Ok(()); // End: session closed
-                }
-                if option & 2 == 2 {
-                    return Err(msg("xudp: remote closed with error"));
-                }
-                packet = data;
-            } else if status == 3 {
-                return Ok(());
-            } else {
-                continue;
+                crate::outbound::udp::XudpFrame::KeepAlive => continue,
+                crate::outbound::udp::XudpFrame::End => return Ok(()),
             }
         } else {
             let mut len = [0u8; 2];
@@ -2625,6 +2602,9 @@ async fn trojan_udp_loop(
         stream.read_exact(&mut len).await?;
         let mut crlf = [0u8; 2];
         stream.read_exact(&mut crlf).await?;
+        if &crlf != b"\r\n" {
+            return Err(msg("trojan: bad udp frame terminator"));
+        }
         let data_len = u16::from_be_bytes(len) as usize;
         let mut data = vec![0u8; data_len];
         stream.read_exact(&mut data).await?;
@@ -2689,37 +2669,20 @@ pub async fn handle_vmess(
                     }
                 }
             });
+            let mut last_dst: Option<UdpAddr> = None;
             while let Some(packet) = rx.recv().await {
                 let (packet_dst, payload) = if magic {
                     packetaddr_decode(&packet)?
                 } else if xudp {
-                    // XUDP frame in one chunk: reuse vless parser
-                    // shape [len][id][status][option][meta][datalen][data]
-                    if packet.len() < 6 {
-                        continue;
+                    // XUDP frame in one chunk, validated by the
+                    // parser shared with the VLESS path.
+                    match crate::outbound::udp::parse_xudp_frame(&packet, &mut last_dst)? {
+                        crate::outbound::udp::XudpFrame::Packet { dst, payload, .. } => {
+                            (dst, payload)
+                        }
+                        crate::outbound::udp::XudpFrame::KeepAlive => continue,
+                        crate::outbound::udp::XudpFrame::End => return Ok(()),
                     }
-                    let length = u16::from_be_bytes([packet[0], packet[1]]) as usize;
-                    let status = packet[4];
-                    let option = packet[5];
-                    let meta_len = length.saturating_sub(4);
-                    let mut packet_dst = dst.clone();
-                    if status == 2 && meta_len > 1 {
-                        let mut cursor =
-                            Box::pin(std::io::Cursor::new(packet[6 + 1..6 + meta_len].to_vec()))
-                                as BoxStream;
-                        packet_dst = read_vmess_addrport(&mut cursor).await?;
-                    }
-                    if option & 1 != 1 || packet.len() < 6 + meta_len + 2 {
-                        continue;
-                    }
-                    let data_len =
-                        u16::from_be_bytes([packet[6 + meta_len], packet[6 + meta_len + 1]])
-                            as usize;
-                    let start = 6 + meta_len + 2;
-                    if packet.len() < start + data_len {
-                        continue;
-                    }
-                    (packet_dst, packet[start..start + data_len].to_vec())
                 } else {
                     (dst.clone(), packet)
                 };
@@ -2751,6 +2714,30 @@ const ANYTLS_ALERT: u8 = 5;
 const ANYTLS_SYNACK: u8 = 7;
 const ANYTLS_HEART_REQ: u8 = 8;
 const ANYTLS_HEART_RESP: u8 = 9;
+/// Server session bounds (mirror the client): per-stream
+/// queue frames, session-wide queued KiB budget, and stream
+/// count cap, so one authenticated client cannot grow server
+/// memory without bound or pin unbounded stream tasks.
+const ANYTLS_STREAM_QUEUE_FRAMES: usize = 16;
+const ANYTLS_SESSION_RECV_BUDGET_KIB: usize = 4096;
+const ANYTLS_MAX_STREAMS: usize = 256;
+
+struct AnyTlsStreamMsg {
+    data: Option<Vec<u8>>,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl AnyTlsStreamMsg {
+    fn eof() -> Self {
+        Self {
+            data: None,
+            _permit: None,
+        }
+    }
+}
+
+type AnyTlsStreamTx = tokio::sync::mpsc::Sender<AnyTlsStreamMsg>;
+type AnyTlsStreamRx = tokio::sync::mpsc::Receiver<AnyTlsStreamMsg>;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_anytls(
@@ -2809,71 +2796,125 @@ pub async fn handle_anytls(
     }
     let (mut rd, wr) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(wr));
-    // stream_id -> (target, app writer, first PSH consumed flag)
-    #[allow(clippy::type_complexity)]
-    let streams: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>>,
-        >,
-    > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    loop {
-        let mut header = [0u8; 7];
-        if rd.read_exact(&mut header).await.is_err() {
-            return Ok(());
-        }
-        let cmd = header[0];
-        let stream_id = u32::from_be_bytes(header[1..5].try_into().unwrap());
-        let length = u16::from_be_bytes(header[5..7].try_into().unwrap()) as usize;
-        let mut payload = vec![0u8; length];
-        if length > 0 {
-            rd.read_exact(&mut payload).await?;
-        }
-        match cmd {
-            ANYTLS_WASTE | ANYTLS_SETTINGS | ANYTLS_SYNACK | ANYTLS_HEART_RESP => {}
-            ANYTLS_HEART_REQ => {
-                write_anytls_frame(&writer, ANYTLS_HEART_RESP, stream_id, &[]).await?;
+    let streams: Arc<std::sync::Mutex<std::collections::HashMap<u32, AnyTlsStreamTx>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let recv_budget = Arc::new(tokio::sync::Semaphore::new(ANYTLS_SESSION_RECV_BUDGET_KIB));
+    let result: Result<(), CoreError> = async {
+        loop {
+            let mut header = [0u8; 7];
+            if rd.read_exact(&mut header).await.is_err() {
+                return Ok(());
             }
-            ANYTLS_SYN => {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
-                streams.lock().unwrap().insert(stream_id, tx);
-                let engine = engine.clone();
-                let writer = writer.clone();
-                let tag = tag.to_string();
-                let auth_user = auth_user.clone();
-                common::spawn_scoped(async move {
-                    let _ = anytls_stream(
-                        engine,
-                        writer,
-                        stream_id,
-                        rx,
-                        &tag,
-                        source,
-                        auth_user,
-                        udp_timeout,
-                    )
-                    .await;
-                });
+            let cmd = header[0];
+            let stream_id = u32::from_be_bytes(header[1..5].try_into().unwrap());
+            let length = u16::from_be_bytes(header[5..7].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; length];
+            if length > 0 {
+                rd.read_exact(&mut payload).await?;
             }
-            ANYTLS_PSH => {
-                let tx = streams.lock().unwrap().get(&stream_id).cloned();
-                if let Some(tx) = tx {
-                    let _ = tx.send(Some(payload));
+            match cmd {
+                ANYTLS_WASTE | ANYTLS_SETTINGS | ANYTLS_SYNACK | ANYTLS_HEART_RESP => {}
+                ANYTLS_HEART_REQ => {
+                    write_anytls_frame(&writer, ANYTLS_HEART_RESP, stream_id, &[]).await?;
                 }
-            }
-            ANYTLS_FIN => {
-                if let Some(tx) = streams.lock().unwrap().remove(&stream_id) {
-                    let _ = tx.send(None);
+                ANYTLS_SYN => {
+                    // Duplicate SYN must not overwrite (and leak)
+                    // the live stream; over-cap SYN likewise.
+                    // Both are refused with a SYNACK payload,
+                    // which the client surfaces as a dial error.
+                    let refusal = {
+                        let map = streams.lock().unwrap();
+                        if map.contains_key(&stream_id) {
+                            Some("duplicate stream id")
+                        } else if map.len() >= ANYTLS_MAX_STREAMS {
+                            Some("too many streams")
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(reason) = refusal {
+                        write_anytls_frame(&writer, ANYTLS_SYNACK, stream_id, reason.as_bytes())
+                            .await?;
+                        continue;
+                    }
+                    let (tx, rx) =
+                        tokio::sync::mpsc::channel::<AnyTlsStreamMsg>(ANYTLS_STREAM_QUEUE_FRAMES);
+                    streams.lock().unwrap().insert(stream_id, tx.clone());
+                    let engine = engine.clone();
+                    let writer = writer.clone();
+                    let tag = tag.to_string();
+                    let auth_user = auth_user.clone();
+                    let streams = streams.clone();
+                    common::spawn_scoped(async move {
+                        let _ = anytls_stream(
+                            engine,
+                            writer,
+                            stream_id,
+                            rx,
+                            &tag,
+                            source,
+                            auth_user,
+                            udp_timeout,
+                        )
+                        .await;
+                        // Idle/finished cleanup: drop our map
+                        // entry (only if it is still ours) so
+                        // stream ids and slots are reclaimed
+                        // even when the client never sends FIN.
+                        let mut map = streams.lock().unwrap();
+                        if map.get(&stream_id).is_some_and(|cur| cur.same_channel(&tx)) {
+                            map.remove(&stream_id);
+                        }
+                    });
                 }
+                ANYTLS_PSH => {
+                    let tx = streams.lock().unwrap().get(&stream_id).cloned();
+                    if let Some(tx) = tx {
+                        // Bounded queue + session byte budget:
+                        // a stalled stream task backpressures
+                        // the session read loop instead of
+                        // buffering without bound.
+                        let kib = payload.len().div_ceil(1024).max(1) as u32;
+                        let permit = recv_budget
+                            .clone()
+                            .acquire_many_owned(kib)
+                            .await
+                            .map_err(|_| msg("anytls: recv budget closed"))?;
+                        if tx
+                            .send(AnyTlsStreamMsg {
+                                data: Some(payload),
+                                _permit: Some(permit),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            let mut map = streams.lock().unwrap();
+                            if map.get(&stream_id).is_some_and(|cur| cur.same_channel(&tx)) {
+                                map.remove(&stream_id);
+                            }
+                        }
+                    }
+                }
+                ANYTLS_FIN => {
+                    if let Some(tx) = streams.lock().unwrap().remove(&stream_id) {
+                        let _ = tx.try_send(AnyTlsStreamMsg::eof());
+                    }
+                }
+                ANYTLS_ALERT => {
+                    return Err(msg(format!(
+                        "anytls: alert from client: {}",
+                        String::from_utf8_lossy(&payload)
+                    )));
+                }
+                _ => {}
             }
-            ANYTLS_ALERT => {
-                return Err(msg(format!(
-                    "anytls: alert from client: {}",
-                    String::from_utf8_lossy(&payload)
-                )));
-            }
-            _ => {}
         }
     }
+    .await;
+    // Session over: closing every stream sender ends the
+    // stream tasks instead of leaving them pinned on rx.
+    streams.lock().unwrap().clear();
+    result
 }
 
 async fn write_anytls_frame(
@@ -2895,17 +2936,22 @@ async fn anytls_stream(
     engine: Arc<dyn DialContext>,
     writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>>,
     stream_id: u32,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+    mut rx: AnyTlsStreamRx,
     tag: &str,
     source: SocketAddr,
     auth_user: Option<String>,
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
     // First PSH carries the socksaddr request (stream.go).
+    // A SYN that never sends it is reaped instead of pinning
+    // the stream slot forever.
     let first = loop {
-        match rx.recv().await {
-            Some(Some(data)) if !data.is_empty() => break data,
-            Some(Some(_)) => continue,
+        match tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await {
+            Ok(Some(item)) => match item.data {
+                Some(data) if !data.is_empty() => break data,
+                Some(_) => continue,
+                None => return Ok(()),
+            },
             _ => return Ok(()),
         }
     };
@@ -2934,7 +2980,8 @@ async fn anytls_stream(
         if !leftover.is_empty() && app_wr.write_all(&leftover).await.is_err() {
             return;
         }
-        while let Some(Some(data)) = rx.recv().await {
+        while let Some(item) = rx.recv().await {
+            let Some(data) = item.data else { break };
             if app_wr.write_all(&data).await.is_err() {
                 break;
             }
@@ -2972,7 +3019,7 @@ async fn anytls_uot(
     engine: Arc<dyn DialContext>,
     writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>>,
     stream_id: u32,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+    mut rx: AnyTlsStreamRx,
     tag: &str,
     source: SocketAddr,
     leftover: Vec<u8>,
@@ -2985,7 +3032,12 @@ async fn anytls_uot(
     let mut buffered = leftover;
     while buffered.len() < 2 {
         match rx.recv().await {
-            Some(Some(data)) => buffered.extend_from_slice(&data),
+            Some(item) if item.data.is_some() => {
+                buffered.extend_from_slice(&item.data.unwrap());
+                if buffered.len() > 256 * 1024 {
+                    return Err(msg("anytls: uot frame too large"));
+                }
+            }
             _ => return Ok(()),
         }
     }
@@ -2997,7 +3049,12 @@ async fn anytls_uot(
                 break dst;
             }
             Err(_) => match rx.recv().await {
-                Some(Some(data)) => buffered.extend_from_slice(&data),
+                Some(item) if item.data.is_some() => {
+                    buffered.extend_from_slice(&item.data.unwrap());
+                    if buffered.len() > 256 * 1024 {
+                        return Err(msg("anytls: uot frame too large"));
+                    }
+                }
                 _ => return Ok(()),
             },
         }
@@ -3037,10 +3094,15 @@ async fn anytls_uot(
             (dst.clone(), 0)
         } else {
             loop {
-                match parse_uot_addr(&buffered) {
+                match parse_uot_addr(&buffered)? {
                     Some((dst, used)) => break (dst, used),
                     None => match rx.recv().await {
-                        Some(Some(data)) => buffered.extend_from_slice(&data),
+                        Some(item) if item.data.is_some() => {
+                            buffered.extend_from_slice(&item.data.unwrap());
+                            if buffered.len() > 256 * 1024 {
+                                return Err(msg("anytls: uot frame too large"));
+                            }
+                        }
                         _ => return Ok(()),
                     },
                 }
@@ -3048,7 +3110,12 @@ async fn anytls_uot(
         };
         while buffered.len() < header_len + 2 {
             match rx.recv().await {
-                Some(Some(data)) => buffered.extend_from_slice(&data),
+                Some(item) if item.data.is_some() => {
+                    buffered.extend_from_slice(&item.data.unwrap());
+                    if buffered.len() > 256 * 1024 {
+                        return Err(msg("anytls: uot frame too large"));
+                    }
+                }
                 _ => return Ok(()),
             }
         }
@@ -3056,7 +3123,12 @@ async fn anytls_uot(
             u16::from_be_bytes([buffered[header_len], buffered[header_len + 1]]) as usize;
         while buffered.len() < header_len + 2 + frame_len {
             match rx.recv().await {
-                Some(Some(data)) => buffered.extend_from_slice(&data),
+                Some(item) if item.data.is_some() => {
+                    buffered.extend_from_slice(&item.data.unwrap());
+                    if buffered.len() > 256 * 1024 {
+                        return Err(msg("anytls: uot frame too large"));
+                    }
+                }
                 _ => return Ok(()),
             }
         }
@@ -3078,12 +3150,20 @@ async fn anytls_uot(
     }
 }
 
-fn parse_uot_addr(buf: &[u8]) -> Option<(UdpAddr, usize)> {
-    let family = *buf.first()?;
+/// UoT AddrParser address (sing common/uot protocol.go:
+/// family 0=ipv4, 1=ipv6, 2=fqdn). Ok(None) = need more
+/// bytes; unknown family and non-UTF-8/empty domains are
+/// errors, not "need more" (official Go takes raw bytes as a
+/// string; a non-UTF-8 name can never resolve, so this is an
+/// explicit stricter deviation instead of lossy replacement).
+fn parse_uot_addr(buf: &[u8]) -> Result<Option<(UdpAddr, usize)>, CoreError> {
+    let Some(&family) = buf.first() else {
+        return Ok(None);
+    };
     let (host, used) = match family {
         0 => {
             if buf.len() < 5 {
-                return None;
+                return Ok(None);
             }
             (
                 std::net::Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]).to_string(),
@@ -3092,7 +3172,7 @@ fn parse_uot_addr(buf: &[u8]) -> Option<(UdpAddr, usize)> {
         }
         1 => {
             if buf.len() < 17 {
-                return None;
+                return Ok(None);
             }
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&buf[1..17]);
@@ -3100,29 +3180,33 @@ fn parse_uot_addr(buf: &[u8]) -> Option<(UdpAddr, usize)> {
         }
         2 => {
             if buf.len() < 2 {
-                return None;
+                return Ok(None);
             }
             let len = buf[1] as usize;
+            if len == 0 {
+                return Err(msg("uot: empty domain"));
+            }
             if buf.len() < 2 + len {
-                return None;
+                return Ok(None);
             }
             (
-                String::from_utf8_lossy(&buf[2..2 + len]).into_owned(),
+                String::from_utf8(buf[2..2 + len].to_vec())
+                    .map_err(|_| msg("uot: domain not utf-8"))?,
                 2 + len,
             )
         }
-        _ => return None,
+        other => return Err(msg(format!("uot: unknown address family {other}"))),
     };
     if buf.len() < used + 2 {
-        return None;
+        return Ok(None);
     }
-    Some((
+    Ok(Some((
         UdpAddr {
             host,
             port: u16::from_be_bytes([buf[used], buf[used + 1]]),
         },
         used + 2,
-    ))
+    )))
 }
 
 // ---- shadowtls inbound (sing-shadowtls server) ----
@@ -3471,4 +3555,33 @@ fn parse_cns_target(text: &str) -> Result<(String, u16), CoreError> {
         return Err(msg("cns inbound: invalid target"));
     }
     Ok((host, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ss_udp_codecs_preserve_original_index() {
+        // Middle password is not a valid 2022 key: it is
+        // dropped without shifting the third user's index.
+        let key = "AAAAAAAAAAAAAAAAAAAAAA=="; // 16 zero bytes
+        let codecs = ss_udp_codecs(
+            "2022-blake3-aes-128-gcm",
+            [key, "not-a-key", key].into_iter(),
+        );
+        let indices: Vec<usize> = codecs.iter().map(|(index, _)| *index).collect();
+        assert_eq!(indices, vec![0, 2]);
+    }
+
+    #[test]
+    fn uot_addr_strict_domain() {
+        assert!(parse_uot_addr(&[2, 0, 0, 53]).is_err()); // empty
+        assert!(parse_uot_addr(&[2, 2, 0xff, 0xfe, 0, 53]).is_err()); // non-utf8
+        assert!(parse_uot_addr(&[9, 1, 2]).is_err()); // family
+        assert!(parse_uot_addr(&[2, 3, b'a']).unwrap().is_none()); // need more
+        let (dst, used) = parse_uot_addr(&[2, 1, b'a', 0, 53]).unwrap().unwrap();
+        assert_eq!(dst, UdpAddr::new("a", 53));
+        assert_eq!(used, 5);
+    }
 }
