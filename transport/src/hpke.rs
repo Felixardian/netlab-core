@@ -230,10 +230,16 @@ fn dh(kem_id: u16, sk: &[u8], pk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         .try_into()
         .map_err(|_| rustls::Error::General("hpke: bad public key".into()))?;
     let secret = x25519_dalek::StaticSecret::from(sk);
-    Ok(secret
-        .diffie_hellman(&x25519_dalek::PublicKey::from(pk))
-        .as_bytes()
-        .to_vec())
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(pk));
+    // 117: reject all-zero shared secret (low-order peer
+    // public key, RFC 9180 7.1.2 / RFC 7748 6.1).
+    // was_contributory() is the constant-time check.
+    if !shared.was_contributory() {
+        return Err(rustls::Error::General(
+            "hpke: x25519 low-order public key".into(),
+        ));
+    }
+    Ok(shared.as_bytes().to_vec())
 }
 
 pub(crate) fn public_from_secret(kem_id: u16, sk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
@@ -716,5 +722,37 @@ mod tests {
         assert!(hpke_open(0x0012, 1, 1, &[], &[], &[], &[], &[1u8; 32]).is_err());
         assert!(hpke_open(KEM_X25519, 0x0003, 1, &[], &[], &[], &[], &[1u8; 32]).is_err());
         assert!(hpke_open(KEM_X25519, 1, 0x0004, &[], &[], &[], &[], &[1u8; 32]).is_err());
+    }
+
+    #[test]
+    fn x25519_low_order_public_key_rejected() {
+        // 117: known low-order points produce all-zero
+        // shared secret and must reject; normal peer ok.
+        let sk = [9u8; 32];
+        let low_order: [[u8; 32]; 4] = [
+            [0; 32],
+            {
+                let mut p = [0u8; 32];
+                p[0] = 1;
+                p
+            },
+            // 2^255 - 19 (p)
+            [
+                0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            // p + 1
+            [
+                0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+        ];
+        for pk in low_order {
+            assert!(dh(KEM_X25519, &sk, &pk).is_err(), "pk {pk:02x?}");
+        }
+        let peer = public_from_secret(KEM_X25519, &[3u8; 32]).unwrap();
+        assert!(dh(KEM_X25519, &sk, &peer).is_ok());
     }
 }
