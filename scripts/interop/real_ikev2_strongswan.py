@@ -437,6 +437,18 @@ def main():
     # ESP itself is still kernel XFRM end to end.
     sudo(["ip", "route", "replace", POOL, "via", "127.0.0.1",
           "dev", "lo"])
+    # Disable TX checksum offload on lo: replies generated
+    # locally carry a partial (placeholder) TCP checksum
+    # that XFRM tunnel encapsulation encrypts as-is on this
+    # kernel/runner combination, so the client stack drops
+    # every SYN-ACK for bad checksum (tcpdump evidence in
+    # dispatch 50878132189: SYN cksum correct, SYN-ACK
+    # cksum incorrect, no ACK). Forcing software checksum
+    # completion makes the inner packet valid before ESP.
+    proc = sudo(["ethtool", "-K", "lo", "tx", "off"],
+                check=False)
+    log(f"ethtool -K lo tx off rc={proc.returncode} "
+        f"{proc.stderr.strip()}")
     pki = make_pki(work / "pki")
     echo = EchoServers()
 

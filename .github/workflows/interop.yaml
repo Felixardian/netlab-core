@@ -201,7 +201,7 @@ jobs:
               strongswan strongswan-swanctl strongswan-pki
               libstrongswan-standard-plugins
               libstrongswan-extra-plugins
-              libcharon-extra-plugins iproute2 openssl tcpdump
+              libcharon-extra-plugins iproute2 openssl tcpdump ethtool
             args: ""
           - name: openconnect-ocserv
             script: real_openconnect_ocserv.py
