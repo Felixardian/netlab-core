@@ -795,6 +795,12 @@ pub(crate) fn parse_certificate_provider(
         }
         _ => unreachable!("provider type checked above"),
     }
+    if matches!(provider_type.as_str(), "acme" | "cloudflare-origin-ca") && out.domain.is_empty() {
+        return Err(invalid(format!(
+            "certificate provider {}: missing domain",
+            out.tag
+        )));
+    }
     if let Some(http_client) = obj.get("http_client").filter(|v| !v.is_null()) {
         out.http_client = parse_http_client_ref(http_client, "certificate_providers[]")?;
     }
