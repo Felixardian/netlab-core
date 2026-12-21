@@ -2138,8 +2138,12 @@ mod dispatch_tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&"304402201446994e0f1b54e06e04df2ca965e0481b9cc3836267458eefbb602a2d80fa8502200a8ce2b6fb5db63474d380714574ac668ed99a3001064ab1b4a4d03069251c8c"[i..i + 2], 16).unwrap())
             .collect();
-        let dss =
-            rustls::DigitallySignedStruct::new(rustls::SignatureScheme::ECDSA_NISTP521_SHA512, sig);
-        verify_signature_with_webpki(b"cross-curve-test-message", &cert, &dss).unwrap();
+        verify_signature_scheme(
+            b"cross-curve-test-message",
+            &cert,
+            rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
+            &sig,
+        )
+        .unwrap();
     }
 }
