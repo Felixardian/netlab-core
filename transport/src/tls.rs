@@ -2111,12 +2111,14 @@ mod dispatch_tests {
                 true,
                 Some(crate::tls_dispatch::TlsVersion::V12),
             ),
-            // min is a floor: 1.0/1.3 negotiates 1.3.
+            // Explicit legacy bound: routes to the OpenSSL
+            // backend and negotiates 1.3 there; without the
+            // feature it errors pre-handshake naming it.
             (
                 "1.0",
                 "1.3",
                 "1.3",
-                true,
+                cfg!(feature = "legacy-tls"),
                 Some(crate::tls_dispatch::TlsVersion::V13),
             ),
         ];

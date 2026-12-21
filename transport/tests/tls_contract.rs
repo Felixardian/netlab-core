@@ -57,44 +57,88 @@ fn negotiated(version: TlsVersion) -> NegotiatedTls {
     }
 }
 
-/// Six-case version matrix, both the rustls entry and the
+/// Six-case version matrix, both the plain entry and the
 /// hand-written TLS 1.3 (uTLS) entry. min is a floor, max is
 /// a ceiling: max=1.2 must never negotiate 1.3, min>max is a
-/// config-stage error, a low floor is satisfied by 1.3.
+/// config-stage error, and an explicit 1.0/1.1 bound in
+/// either position routes the plain entry to the OpenSSL
+/// legacy backend (feature `legacy-tls`; without it the
+/// resolver errors naming the feature) while the uTLS entry
+/// rejects it as a legacy conflict. Empty bounds never
+/// trigger legacy and a failed handshake never downgrades.
 #[test]
 fn version_matrix_six_cases() {
-    // (min, max, rustls offered or None=error, tls13 ok?)
-    let cases: [(&str, &str, Option<&[TlsVersion]>, bool); 6] = [
+    // (min, max, plain backend+offered or None=error, tls13 ok?)
+    let legacy = |offered: &'static [TlsVersion]| {
+        if cfg!(feature = "legacy-tls") {
+            Some((TlsBackend::OpenSslLegacy, offered))
+        } else {
+            None
+        }
+    };
+    type Case = (
+        &'static str,
+        &'static str,
+        Option<(TlsBackend, &'static [TlsVersion])>,
+        bool,
+    );
+    let cases: [Case; 6] = [
         (
             "1.2",
             "1.3",
-            Some(&[TlsVersion::V13, TlsVersion::V12]),
+            Some((TlsBackend::Rustls, &[TlsVersion::V13, TlsVersion::V12])),
             true,
         ),
-        ("1.3", "1.3", Some(&[TlsVersion::V13]), true),
-        ("1.2", "1.2", Some(&[TlsVersion::V12]), false),
-        ("1.0", "1.2", Some(&[TlsVersion::V12]), false),
+        (
+            "1.3",
+            "1.3",
+            Some((TlsBackend::Rustls, &[TlsVersion::V13])),
+            true,
+        ),
+        (
+            "1.2",
+            "1.2",
+            Some((TlsBackend::Rustls, &[TlsVersion::V12])),
+            false,
+        ),
+        (
+            "1.0",
+            "1.2",
+            legacy(&[TlsVersion::V12, TlsVersion::V11, TlsVersion::V10]),
+            false,
+        ),
         ("1.3", "1.2", None, false),
         (
             "1.0",
             "1.3",
-            Some(&[TlsVersion::V13, TlsVersion::V12]),
-            true,
+            legacy(&[
+                TlsVersion::V13,
+                TlsVersion::V12,
+                TlsVersion::V11,
+                TlsVersion::V10,
+            ]),
+            false,
         ),
     ];
-    for (min, max, rustls_offered, tls13_ok) in cases {
-        match rustls_offered {
-            Some(offered) => {
+    for (min, max, plain, tls13_ok) in cases {
+        match plain {
+            Some((backend, offered)) => {
                 let resolved =
-                    tcp(&tls(min, max)).unwrap_or_else(|e| panic!("rustls {min}/{max}: {e}"));
-                assert_eq!(resolved.backend, TlsBackend::Rustls, "{min}/{max}");
+                    tcp(&tls(min, max)).unwrap_or_else(|e| panic!("plain {min}/{max}: {e}"));
+                assert_eq!(resolved.backend, backend, "{min}/{max}");
                 // Offered set never escapes the configured bounds.
                 for version in &resolved.offered_versions {
                     assert!(resolved.versions.contains(*version), "{min}/{max}");
                 }
                 assert_eq!(resolved.offered_versions, offered, "{min}/{max}");
             }
-            None => assert!(tcp(&tls(min, max)).is_err(), "rustls {min}/{max}"),
+            None => {
+                let err = tcp(&tls(min, max)).unwrap_err().to_string();
+                if min == "1.0" {
+                    // Feature-less legacy error names the feature.
+                    assert!(err.contains("legacy-tls"), "{min}/{max}: {err}");
+                }
+            }
         }
         let mut fingerprinted = utls("firefox");
         fingerprinted.min_version = min.into();
@@ -224,13 +268,29 @@ fn handshake_validator_contract() {
 }
 
 /// Capability errors are explicit, never silent ignores:
-/// legacy ceiling hits the unenabled slot, unknown versions
+/// an explicit legacy bound hits the OpenSSL backend (or
+/// errors naming the `legacy-tls` feature), unknown versions
 /// and ignored-field combinations error, disable_sni keeps
 /// the verification name.
 #[test]
 fn capability_errors_are_explicit() {
-    let legacy = tcp(&tls("", "1.1")).unwrap_err().to_string();
-    assert!(legacy.contains("openssl-legacy"), "{legacy}");
+    if cfg!(feature = "legacy-tls") {
+        let resolved = tcp(&tls("", "1.1")).unwrap();
+        assert_eq!(resolved.backend, TlsBackend::OpenSslLegacy);
+        assert_eq!(
+            resolved.offered_versions,
+            [TlsVersion::V11, TlsVersion::V10]
+        );
+    } else {
+        let legacy = tcp(&tls("", "1.1")).unwrap_err().to_string();
+        assert!(legacy.contains("openssl-legacy"), "{legacy}");
+        assert!(legacy.contains("legacy-tls"), "{legacy}");
+    }
+    // Legacy never combines with a fingerprint.
+    let mut legacy_utls = utls("chrome");
+    legacy_utls.min_version = "1.0".into();
+    let err = tcp(&legacy_utls).unwrap_err().to_string();
+    assert!(err.contains("utls cannot be combined"), "{err}");
     assert!(tcp(&tls("9.9", "")).is_err());
     assert!(tcp(&tls("", "1.4")).is_err());
 
