@@ -416,8 +416,10 @@ def main():
     logging_conf.write_text("""
 charon {
     pid_file = /var/run/charon-interop.pid
-    vici {
-        socket = unix:///var/run/charon-interop.vici
+    plugins {
+        vici {
+            socket = unix:///var/run/charon-interop.vici
+        }
     }
     filelog {
         stderr {
