@@ -472,6 +472,7 @@ def main():
     logging_conf = work / "charon-logging.conf"
     logging_conf.write_text("""
 charon {
+    install_routes = no
     filelog {
         stderr {
             time_format = %b %e %T
