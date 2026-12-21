@@ -1,0 +1,99 @@
+name: Parity Smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "common/**"
+      - "option/**"
+      - "adapter/**"
+      - "transport/**"
+      - "proto/**"
+      - "endpoint/**"
+      - "engine/**"
+      - "box/**"
+      - "ffi/**"
+      - "scripts/difftest/**"
+      - ".github/workflows/parity-smoke.yaml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "common/**"
+      - "option/**"
+      - "adapter/**"
+      - "transport/**"
+      - "proto/**"
+      - "endpoint/**"
+      - "engine/**"
+      - "box/**"
+      - "ffi/**"
+      - "scripts/difftest/**"
+      - ".github/workflows/parity-smoke.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parity-smoke-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  parity-smoke:
+    name: 41-case config parity (check-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: parity-smoke
+          cache-targets: true
+
+      - name: Build Rust implementation
+        run: cargo build -p sing-box-box --bin sing-box --release -j2
+
+      - name: Download official sing-box baseline
+        run: |
+          set -euo pipefail
+          version="$OFFICIAL_SINGBOX_VERSION"
+          archive="sing-box-${version}-linux-amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/SagerNet/sing-box/releases/download/v${version}/${archive}"
+          mkdir -p official-singbox
+          tar -xzf "$archive" -C official-singbox
+          official_bin="$(find official-singbox -type f -name sing-box -print -quit)"
+          test -n "$official_bin"
+          chmod +x "$official_bin"
+          echo "OFFICIAL_BIN=$PWD/$official_bin" >> "$GITHUB_ENV"
+          "$official_bin" version
+
+      - name: Run all 41 configuration differential cases
+        run: |
+          mkdir -p parity-smoke-results
+          python3 scripts/difftest/run_difftest.py \
+            --rust-bin "$PWD/target/release/sing-box" \
+            --official-bin "$OFFICIAL_BIN" \
+            --out "$PWD/parity-smoke-results/difftest-results.md" \
+            --no-start
+          cat parity-smoke-results/difftest-results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload parity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-smoke-${{ github.sha }}
+          path: parity-smoke-results/
+          if-no-files-found: warn
+          retention-days: 14

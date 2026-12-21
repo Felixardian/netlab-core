@@ -1,6 +1,8 @@
 name: build-binary
 on:
   workflow_dispatch:
+permissions:
+  contents: read
 concurrency:
   group: build-binary-${{ github.ref }}
   cancel-in-progress: true

@@ -14,6 +14,8 @@ on:
       - "scripts/interop/**"
       - "scripts/difftest/**"
       - ".github/workflows/interop.yaml"
+permissions:
+  contents: read
 env:
   OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.1"
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -30,7 +32,7 @@ jobs:
           path: |
             /home/runner/.cargo/registry
             /home/runner/.cargo/git
-            /home/runner/work/sing-box-rust/sing-box-rust/target
+            target
           key: cargo-interop-matrix-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-interop-matrix-
       - name: Build sing-box-rust
@@ -44,7 +46,7 @@ jobs:
         id: official-cache
         uses: actions/cache/restore@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/official-singbox
+          path: official-singbox
           key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
       - name: Download official sing-box
         if: steps.official-cache.outputs.cache-hit != 'true'
@@ -58,7 +60,7 @@ jobs:
         if: steps.official-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/official-singbox
+          path: official-singbox
           key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
       - name: Locate official sing-box
         run: |
@@ -104,7 +106,7 @@ jobs:
           path: |
             /home/runner/.cargo/registry
             /home/runner/.cargo/git
-            /home/runner/work/sing-box-rust/sing-box-rust/target
+            target
           key: cargo-interop-docker-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-interop-docker-
       # Peer images cached as save/load tars keyed by image tag.
@@ -115,7 +117,7 @@ jobs:
         id: peer-images-cache
         uses: actions/cache/restore@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
+          path: docker-images
           key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
       - name: Load peer images
         if: steps.peer-images-cache.outputs.cache-hit == 'true'
@@ -140,7 +142,7 @@ jobs:
         if: steps.peer-images-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
+          path: docker-images
           key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
       - name: Run docker peer interop tests
         run: cargo test -p sing-box-box --test interop -j2 -- --ignored --nocapture --test-threads=1
@@ -159,7 +161,7 @@ jobs:
           path: |
             /home/runner/.cargo/registry
             /home/runner/.cargo/git
-            /home/runner/work/sing-box-rust/sing-box-rust/target
+            target
           key: cargo-interop-tor-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-interop-tor-
       - name: Build sing-box-rust
@@ -214,7 +216,7 @@ jobs:
           path: |
             /home/runner/.cargo/registry
             /home/runner/.cargo/git
-            /home/runner/work/sing-box-rust/sing-box-rust/target
+            target
           key: cargo-interop-realservers-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-interop-realservers-${{ matrix.name }}-
@@ -230,7 +232,7 @@ jobs:
         id: apt-cache
         uses: actions/cache/restore@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/apt-cache
+          path: apt-cache
           key: apt-realservers-${{ matrix.name }}-ubuntu2404-v1
       - name: Install real server packages
         run: |
@@ -244,7 +246,7 @@ jobs:
         if: always() && steps.apt-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/apt-cache
+          path: apt-cache
           key: apt-realservers-${{ matrix.name }}-ubuntu2404-v1
       # Pinned Xray-core release, cached like the official
       # sing-box binary above (restore/save split so a red
@@ -254,7 +256,7 @@ jobs:
         id: xray-cache
         uses: actions/cache/restore@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/xray
+          path: xray
           key: xray-core-v${{ env.XRAY_VERSION }}-linux-64
       - name: Download Xray-core
         if: >-
@@ -272,7 +274,7 @@ jobs:
           steps.xray-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/xray
+          path: xray
           key: xray-core-v${{ env.XRAY_VERSION }}-linux-64
       - name: Run real-server interop (${{ matrix.name }})
         timeout-minutes: 15

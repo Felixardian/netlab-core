@@ -1,0 +1,66 @@
+name: Compatibility gap
+description: Record a difference from the pinned reF1nd sing-box baseline.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for behavior/configuration differences, not general feature requests. Do not include credentials or private node details.
+  - type: input
+    id: parity-id
+    attributes:
+      label: Parity ID
+      description: Existing ID (for example D13, IN-36) or "new".
+    validations:
+      required: true
+  - type: input
+    id: baseline
+    attributes:
+      label: Baseline (reF1nd)
+      description: Repository, branch/tag, and commit.
+      value: "reF1nd/sing-box reF1nd-testing @33ab127"
+    validations:
+      required: true
+  - type: input
+    id: rust-commit
+    attributes:
+      label: Rust implementation commit
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Evidence status
+      options:
+        - CONFIRMED
+        - NEEDS_REPRODUCTION
+        - INTENTIONAL
+        - OUT_OF_SCOPE
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Baseline expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Rust actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Redacted config, command, and environment.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Source and test evidence
+      description: Baseline source path/symbol, Rust path/symbol, test result, CI or interop run.
+    validations:
+      required: true
