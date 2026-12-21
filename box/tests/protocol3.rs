@@ -556,6 +556,45 @@ async fn shadowtls_v3_server_tls(password: &'static str, tls12_only: bool) -> u1
                     if conn.read_tls(&mut cursor).is_err() || conn.process_new_packets().is_err() {
                         return;
                     }
+                    // Forward the server's answering flight
+                    // (TLS 1.2: [NewSessionTicket], CCS, encrypted
+                    // Finished; TLS 1.3: tickets, disabled above)
+                    // with the same re-wrap as the first flight.
+                    // Without this the client waits for the TLS
+                    // 1.2 Finished while this mock waits for
+                    // verifiedConn data: handshake-timeout
+                    // deadlock.
+                    let mut out = Vec::new();
+                    while conn.wants_write() {
+                        if conn.write_tls(&mut out).is_err() {
+                            return;
+                        }
+                    }
+                    let mut pos = 0;
+                    while pos + 5 <= out.len() {
+                        let len = u16::from_be_bytes([out[pos + 3], out[pos + 4]]) as usize;
+                        let record = &out[pos..pos + 5 + len];
+                        if record[0] == 23 {
+                            let xored: Vec<u8> = record[5..]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, b)| b ^ xor_key[i % xor_key.len()])
+                                .collect();
+                            let chain = read_chain.as_mut().unwrap();
+                            chain.write(&xored);
+                            let sum = chain.sum();
+                            let mut frame = vec![23, 3, 3];
+                            frame.extend_from_slice(&((4 + xored.len()) as u16).to_be_bytes());
+                            frame.extend_from_slice(&sum[..4]);
+                            frame.extend_from_slice(&xored);
+                            if raw.write_all(&frame).await.is_err() {
+                                return;
+                            }
+                        } else if raw.write_all(record).await.is_err() {
+                            return;
+                        }
+                        pos += 5 + len;
+                    }
                     if is_app && !conn.is_handshaking() {
                         break;
                     }

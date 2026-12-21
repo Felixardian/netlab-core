@@ -23,8 +23,14 @@
 //! is the same verifiedConn). TLS 1.2 subset: ECDHE+AEAD suites
 //! (AES-GCM/ChaCha20-Poly1305, the Go client default set),
 //! x25519/P-256/P-384 groups, EMS, webpki chain + ServerKeyExchange
-//! signature verification unless insecure. Remaining deviations:
-//! HelloRetryRequest is rejected explicitly; no utls fingerprint
+//! signature verification unless insecure. The hello carries a
+//! key_share for every supported group, so a camouflage server
+//! never needs HelloRetryRequest for group selection (its group
+//! preference may differ from ours — the rustls/aws-lc-rs
+//! camouflage in tests does not pick our first-listed x25519);
+//! an HRR for any other
+//! reason (cookie) is rejected explicitly. Remaining deviations:
+//! no utls fingerprint
 //! mimicry (the hello shape is ours, handshake semantics are
 //! honored); ECH (official: v2 only), reality, client
 //! certificates, fragment/record_fragment, spoof and kernel TLS
@@ -76,7 +82,11 @@ pub(super) fn parse_server_hello(frame: &[u8]) -> Option<([u8; 32], bool)> {
         return None;
     }
     let rec_len = u16::from_be_bytes([frame[3], frame[4]]) as usize;
-    let record = frame.get(TLS_HEADER..TLS_HEADER + rec_len)?;
+    // Clamp to the bytes actually present: a frame truncated
+    // after the server random still yields it (official
+    // parseServerHello semantics below), instead of failing the
+    // whole record slice.
+    let record = frame.get(TLS_HEADER..(TLS_HEADER + rec_len).min(frame.len()))?;
     if record.first() != Some(&2) || record.len() < 4 {
         return None;
     }
@@ -238,7 +248,7 @@ struct HelloParams {
     offer13: bool,
     offer12: bool,
     /// Named groups in preference order (29 x25519, 23 P-256,
-    /// 24 P-384); the TLS 1.3 key_share uses the first.
+    /// 24 P-384); TLS 1.3 sends a key_share for each.
     groups: Vec<u16>,
     suites12: Vec<u16>,
     handshake_timeout: std::time::Duration,
@@ -342,11 +352,21 @@ fn validate_tls_fields(tls: &TlsOptions) -> Result<HelloParams, CoreError> {
         let mut groups = Vec::new();
         let mut unsupported = Vec::new();
         for curve in &tls.curve_preferences {
-            match curve.to_ascii_uppercase().as_str() {
-                "X25519" => groups.push(29),
-                "P256" => groups.push(23),
-                "P384" => groups.push(24),
-                other => unsupported.push(other.to_string()),
+            let group = match curve.to_ascii_uppercase().as_str() {
+                "X25519" => Some(29),
+                "P256" => Some(23),
+                "P384" => Some(24),
+                other => {
+                    unsupported.push(other.to_string());
+                    None
+                }
+            };
+            // Duplicate key_share entries for one group are a
+            // protocol error; keep first occurrence order.
+            if let Some(group) = group {
+                if !groups.contains(&group) {
+                    groups.push(group);
+                }
             }
         }
         if !unsupported.is_empty() {
@@ -579,7 +599,7 @@ fn build_client_hello(
     server: &str,
     password: &str,
     params: &HelloParams,
-    share: Option<&Ephemeral>,
+    shares: &[Ephemeral],
 ) -> Result<(Vec<u8>, [u8; 32]), CoreError> {
     let mut client_random = [0u8; 32];
     client_random.copy_from_slice(&rand_bytes(32));
@@ -667,16 +687,22 @@ fn build_client_hello(
         let mut data = vec![versions.len() as u8];
         data.extend_from_slice(&versions);
         ext(&mut extensions, 43, &data);
-        // key_share for the most preferred group (deviation: no
-        // HelloRetryRequest handling for other groups)
-        let share = share.ok_or_else(|| msg("tls13: missing key share"))?;
-        let mut entry = Vec::new();
-        entry.extend_from_slice(&share.group.to_be_bytes());
-        entry.extend_from_slice(&(share.public.len() as u16).to_be_bytes());
-        entry.extend_from_slice(&share.public);
+        // One key_share per supported group: the server picks
+        // by its own preference, and a share for only our first
+        // group makes servers preferring another group (the
+        // rustls camouflage in tests) answer HelloRetryRequest.
+        if shares.is_empty() {
+            return Err(msg("tls13: missing key share"));
+        }
+        let mut entries = Vec::new();
+        for share in shares {
+            entries.extend_from_slice(&share.group.to_be_bytes());
+            entries.extend_from_slice(&(share.public.len() as u16).to_be_bytes());
+            entries.extend_from_slice(&share.public);
+        }
         let mut ks_data = Vec::new();
-        ks_data.extend_from_slice(&(entry.len() as u16).to_be_bytes());
-        ks_data.extend_from_slice(&entry);
+        ks_data.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        ks_data.extend_from_slice(&entries);
         ext(&mut extensions, 51, &ks_data);
     }
 
@@ -1619,13 +1645,13 @@ async fn dial_v3_inner(
     server: &str,
     params: &HelloParams,
 ) -> Result<BoxStream, CoreError> {
-    let share = if params.offer13 {
-        Some(ephemeral(params.groups[0])?)
-    } else {
-        None
-    };
-    let (client_hello, client_random) =
-        build_client_hello(tls, server, password, params, share.as_ref())?;
+    let mut shares: Vec<Ephemeral> = Vec::new();
+    if params.offer13 {
+        for group in &params.groups {
+            shares.push(ephemeral(*group)?);
+        }
+    }
+    let (client_hello, client_random) = build_client_hello(tls, server, password, params, &shares)?;
     let mut record = vec![HANDSHAKE, 0x03, 0x01];
     record.extend_from_slice(&(client_hello.len() as u16).to_be_bytes());
     record.extend_from_slice(&client_hello);
@@ -1662,7 +1688,9 @@ async fn dial_v3_inner(
         .await;
     }
     let mut transcript = transcript;
-    let share = share.ok_or_else(|| msg("tls13: server negotiated TLS 1.3 not offered"))?;
+    if shares.is_empty() {
+        return Err(msg("tls13: server negotiated TLS 1.3 not offered"));
+    }
     let mut reader = Reader {
         data: &server_hello,
         pos: 0,
@@ -1678,7 +1706,9 @@ async fn dial_v3_inner(
     sh.take(2)?;
     let random = sh.take(32)?.to_vec();
     if random == HRR_RANDOM {
-        return Err(msg("tls13: HelloRetryRequest unimplemented (x25519 only)"));
+        // Every supported group carried a key_share, so this
+        // can only be a cookie/other-reason retry.
+        return Err(msg("tls13: HelloRetryRequest unimplemented"));
     }
     sh.vec8()?; // session id echo
     let suite_id = sh.u16()?;
@@ -1686,7 +1716,7 @@ async fn dial_v3_inner(
         .ok_or_else(|| msg(format!("tls13: unsupported cipher suite {suite_id:#06x}")))?;
     sh.u8()?; // compression
     let extensions = sh.vec16()?.to_vec();
-    let mut server_share: Option<Vec<u8>> = None;
+    let mut server_share: Option<(u16, Vec<u8>)> = None;
     let mut ext_reader = Reader {
         data: &extensions,
         pos: 0,
@@ -1700,18 +1730,23 @@ async fn dial_v3_inner(
                 pos: 0,
             };
             let group = ks.u16()?;
-            if group != share.group {
+            if !params.groups.contains(&group) {
                 return Err(msg(format!(
-                    "tls13: unsupported key share group {group} (HelloRetryRequest unimplemented)"
+                    "tls13: server selected unoffered key share group {group}"
                 )));
             }
-            server_share = Some(ks.vec16()?.to_vec());
+            server_share = Some((group, ks.vec16()?.to_vec()));
         }
     }
-    let server_share = server_share.ok_or_else(|| msg("tls13: missing key_share"))?;
+    let (server_group, server_share) =
+        server_share.ok_or_else(|| msg("tls13: missing key_share"))?;
     transcript.extend_from_slice(&server_hello);
 
-    let shared = share.agree(&server_share)?;
+    let share_pos = shares
+        .iter()
+        .position(|share| share.group == server_group)
+        .ok_or_else(|| msg("tls13: missing key share for selected group"))?;
+    let shared = shares.swap_remove(share_pos).agree(&server_share)?;
 
     let zeros = vec![0u8; suite.hash_len()];
     let early = suite.hkdf_extract(&zeros, &zeros);
@@ -2094,9 +2129,9 @@ mod tests {
             ..Default::default()
         };
         let params = validate_tls_fields(&tls).unwrap();
-        let share = ephemeral(29).unwrap();
+        let shares = vec![ephemeral(29).unwrap()];
         let (hello, _) =
-            build_client_hello(&tls, "example.com", "secret", &params, Some(&share)).unwrap();
+            build_client_hello(&tls, "example.com", "secret", &params, &shares).unwrap();
         assert_eq!(hello[38], 32);
         let mut zeroed = hello.clone();
         zeroed[39 + 28..39 + 32].fill(0);
@@ -2105,7 +2140,8 @@ mod tests {
         assert_eq!(&hello[39 + 28..39 + 32], &hmac.sum()[..4]);
     }
 
-    fn hello_suites_and_ext_types(hello: &[u8]) -> (Vec<u16>, Vec<u16>) {
+    /// (cipher suites, extension types, key_share groups)
+    fn hello_suites_and_ext_types(hello: &[u8]) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
         let mut r = Reader {
             data: &hello[4..],
             pos: 0,
@@ -2125,11 +2161,28 @@ mod tests {
             pos: 0,
         };
         let mut types = Vec::new();
+        let mut share_groups = Vec::new();
         while er.pos < exts.len() {
-            types.push(er.u16().unwrap());
-            er.vec16().unwrap();
+            let ext_type = er.u16().unwrap();
+            types.push(ext_type);
+            let data = er.vec16().unwrap().to_vec();
+            if ext_type == 51 {
+                let mut kr = Reader {
+                    data: &data,
+                    pos: 0,
+                };
+                let entries = kr.vec16().unwrap().to_vec();
+                let mut entry_reader = Reader {
+                    data: &entries,
+                    pos: 0,
+                };
+                while entry_reader.pos < entries.len() {
+                    share_groups.push(entry_reader.u16().unwrap());
+                    entry_reader.vec16().unwrap();
+                }
+            }
         }
-        (suites, types)
+        (suites, types, share_groups)
     }
 
     #[test]
@@ -2137,12 +2190,18 @@ mod tests {
         let tls = TlsOptions::default();
         let params = validate_tls_fields(&tls).unwrap();
         assert!(params.offer13 && params.offer12);
-        let share = ephemeral(params.groups[0]).unwrap();
-        let (hello, _) =
-            build_client_hello(&tls, "127.0.0.1", "pw", &params, Some(&share)).unwrap();
-        let (suites, exts) = hello_suites_and_ext_types(&hello);
+        let shares: Vec<Ephemeral> = params
+            .groups
+            .iter()
+            .map(|group| ephemeral(*group).unwrap())
+            .collect();
+        let (hello, _) = build_client_hello(&tls, "127.0.0.1", "pw", &params, &shares).unwrap();
+        let (suites, exts, share_groups) = hello_suites_and_ext_types(&hello);
         assert!(suites.contains(&0x1301) && suites.contains(&0xc02f));
         assert!(exts.contains(&43) && exts.contains(&51) && exts.contains(&23));
+        // A key_share for every supported group, so a server
+        // preferring another group never answers HelloRetryRequest.
+        assert_eq!(share_groups, params.groups);
 
         // max_version 1.2: no 1.3 suites, no supported_versions /
         // key_share (Go MaxVersion=TLS1.2 shape).
@@ -2151,8 +2210,8 @@ mod tests {
             ..Default::default()
         };
         let params = validate_tls_fields(&tls).unwrap();
-        let (hello, _) = build_client_hello(&tls, "127.0.0.1", "pw", &params, None).unwrap();
-        let (suites, exts) = hello_suites_and_ext_types(&hello);
+        let (hello, _) = build_client_hello(&tls, "127.0.0.1", "pw", &params, &[]).unwrap();
+        let (suites, exts, _) = hello_suites_and_ext_types(&hello);
         assert!(!suites.contains(&0x1301) && suites.contains(&0xc02f));
         assert!(!exts.contains(&43) && !exts.contains(&51));
 
@@ -2162,10 +2221,13 @@ mod tests {
             ..Default::default()
         };
         let params = validate_tls_fields(&tls).unwrap();
-        let share = ephemeral(params.groups[0]).unwrap();
-        let (hello, _) =
-            build_client_hello(&tls, "127.0.0.1", "pw", &params, Some(&share)).unwrap();
-        let (suites, exts) = hello_suites_and_ext_types(&hello);
+        let shares: Vec<Ephemeral> = params
+            .groups
+            .iter()
+            .map(|group| ephemeral(*group).unwrap())
+            .collect();
+        let (hello, _) = build_client_hello(&tls, "127.0.0.1", "pw", &params, &shares).unwrap();
+        let (suites, exts, _) = hello_suites_and_ext_types(&hello);
         assert!(suites.contains(&0x1301) && !suites.contains(&0xc02f));
         assert!(!exts.contains(&23));
     }
