@@ -475,6 +475,17 @@ charon {
         "charon",
         ["sudo", "-n", charon],
         work / "charon-stdout.log")
+    # Packet capture for data-plane diagnosis: inner tunnel
+    # packets appear on lo after XFRM decapsulation, so this
+    # shows whether SYNs reach the echo server and whether
+    # replies leave (checksums included with -v).
+    tcpdump_proc = None
+    if Path("/usr/bin/tcpdump").exists():
+        tcpdump_proc = Proc(
+            "tcpdump",
+            ["sudo", "-n", "tcpdump", "-i", "lo", "-nn", "-v",
+             "-l", "host 10.10.0.1 or host 10.99.0.1"],
+            work / "tcpdump.log")
     try:
         # Wait for the vici socket swanctl talks to.
         deadline = time.time() + 30
@@ -500,6 +511,9 @@ charon {
              check=False)
         sudo(["pkill", "-x", "charon"], check=False)
         charon_proc.stop(timeout=5)
+        if tcpdump_proc is not None:
+            sudo(["pkill", "-x", "tcpdump"], check=False)
+            tcpdump_proc.stop(timeout=5)
         echo.close()
     log("strongSwan IKEv2 interop: all cases pass")
     return 0
