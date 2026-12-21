@@ -732,7 +732,7 @@ sniff_wireguard_and_tailscale_disco, local fmt/clippy;
 CI + Interop on the pushed HEAD (see report). No
 real-device claim.
 
-## External review 130-162 (2026-12-22)
+## External review 130-163 (2026-12-22)
 
 Classification: all items below 属实 and fixed; item 142
 (Direct UDP address-family NAT reuse) was revoked by the
@@ -786,6 +786,8 @@ Numbering collisions recorded as 140b/141b/142b/143b.
   (512 default/clamp, +1 truncation probe); oversize
   marks TC for TCP fallback (direct/detour/endpoint;
   tailscale resolver path returns TC to caller).
+- 163 DHCP option 119 split segments concatenated before
+  parsing; pointer offsets relative to joined block.
 
 Evidence: unit tests review_* in engine dns/reference,
 local fmt/clippy; CI + Interop on pushed HEAD (see

@@ -103,7 +103,7 @@ pub(crate) fn parse_dhcp_offer(packet: &[u8], xid: u32, mac: [u8; 6]) -> DhcpPar
     let mut message_type = None;
     let mut servers = Vec::new();
     let mut domain_name = String::new();
-    let mut search: Vec<String> = Vec::new();
+    let mut search_raw: Vec<u8> = Vec::new(); // 163: split 119 segments concatenated
     let mut pos = 240;
     while pos < packet.len() {
         let code = packet[pos];
@@ -131,7 +131,7 @@ pub(crate) fn parse_dhcp_offer(packet: &[u8], xid: u32, mac: [u8; 6]) -> DhcpPar
                 }
             }
             15 => domain_name = String::from_utf8_lossy(value).trim().to_string(),
-            119 => search = decode_domain_search_list(packet, pos, len),
+            119 => search_raw.extend_from_slice(value),
             _ => {}
         }
         pos += len;
@@ -139,6 +139,7 @@ pub(crate) fn parse_dhcp_offer(packet: &[u8], xid: u32, mac: [u8; 6]) -> DhcpPar
     if message_type != Some(2) {
         return DhcpParse::Ignore; // expected OFFER
     }
+    let search = decode_domain_search_list(&search_raw, 0, search_raw.len());
     let search: Vec<String> = if !search.is_empty() {
         search
             .into_iter()
@@ -153,8 +154,9 @@ pub(crate) fn parse_dhcp_offer(packet: &[u8], xid: u32, mac: [u8; 6]) -> DhcpPar
     DhcpParse::Offer { servers, search }
 }
 
-/// RFC 3397 domain search list: concatenated compressed domain
-/// names inside the option value (pointers are packet offsets).
+/// RFC 3397 domain search list over the concatenated option
+/// 119 block (163: split segments joined first; compression
+/// pointer offsets are relative to the block start).
 pub(crate) fn decode_domain_search_list(packet: &[u8], start: usize, len: usize) -> Vec<String> {
     let mut names = Vec::new();
     let mut pos = start;

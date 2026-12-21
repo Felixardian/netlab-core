@@ -890,3 +890,44 @@ fn review_162_udp_recv_size() {
     mark_tc_if_oversize(&plain, 512, &mut resp);
     assert!(resp.flags & 0x0200 == 0);
 }
+
+#[test]
+fn review_163_dhcp_option119_split() {
+    let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let build = |segments: &[&[u8]]| {
+        let mut offer = vec![0u8; 236];
+        offer[0] = 2;
+        offer[1] = 1;
+        offer[2] = 6;
+        offer[4..8].copy_from_slice(&0xdeadbeefu32.to_be_bytes());
+        offer[28..34].copy_from_slice(&mac);
+        offer.extend_from_slice(&[99, 130, 83, 99]);
+        offer.extend_from_slice(&[53, 1, 2]);
+        for segment in segments {
+            offer.push(119);
+            offer.push(segment.len() as u8);
+            offer.extend_from_slice(segment);
+        }
+        offer.push(255);
+        offer
+    };
+    // Name split across segments + pointer relative to
+    // concatenated block start (offset 5 = "example").
+    let mut block = Vec::new();
+    encode_name(&mut block, "corp.example");
+    block.extend_from_slice(&[3]);
+    block.extend_from_slice(b"lan");
+    block.extend_from_slice(&[0xc0, 5]);
+    let (first, second) = block.split_at(8);
+    match parse_dhcp_offer(&build(&[first, second]), 0xdeadbeef, mac) {
+        DhcpParse::Offer { search, .. } => {
+            assert_eq!(search, vec!["corp.example", "lan.example"]);
+        }
+        _ => panic!("expected offer"),
+    }
+    // Illegal pointer beyond block: no names, no panic.
+    match parse_dhcp_offer(&build(&[&[0xc0, 0x7f]]), 0xdeadbeef, mac) {
+        DhcpParse::Offer { search, .. } => assert!(search.is_empty()),
+        _ => panic!("expected offer"),
+    }
+}
