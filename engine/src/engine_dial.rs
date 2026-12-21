@@ -233,7 +233,7 @@ impl Engine {
             error
         })?;
         let conn = if target.meta.udp_connect {
-            adapter::ConnectedPacket::new(conn, dst)
+            adapter::ConnectedPacket::wrap(conn, dst)
         } else {
             conn
         };
