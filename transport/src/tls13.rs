@@ -3120,6 +3120,11 @@ mod grease_tests {
                     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
                     let mut record = vec![0u8; len];
                     server_io.read_exact(&mut record).await.unwrap();
+                    if header[0] != HANDSHAKE {
+                        // ChangeCipherSpec etc.: not part of
+                        // the ClientHello message.
+                        continue;
+                    }
                     payload.extend_from_slice(&record);
                     if payload.len() >= 4 {
                         let body_len =
@@ -3165,7 +3170,13 @@ mod grease_tests {
             Ok(_) => panic!("second HRR must abort"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains("second HelloRetryRequest"), "{err}");
+        // Hand-written backend names it; BoringSSL aborts
+        // with UNEXPECTED_MESSAGE. Either way it must abort,
+        // not loop or time out.
+        assert!(
+            err.contains("second HelloRetryRequest") || err.contains("UNEXPECTED_MESSAGE"),
+            "{err}"
+        );
         server.await.unwrap();
     }
 }
