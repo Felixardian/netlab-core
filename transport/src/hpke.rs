@@ -18,28 +18,49 @@ const KEM_P384: u16 = 0x0011;
 const KDF_SHA256: u16 = 0x0001;
 const KDF_SHA384: u16 = 0x0002;
 
-/// KDF bound to a KEM (RFC 9180 Table 2).
-fn kem_kdf(kem_id: u16) -> u16 {
-    if kem_id == KEM_P384 {
-        KDF_SHA384
-    } else {
-        KDF_SHA256
+fn unsupported(what: &str, id: u16) -> rustls::Error {
+    rustls::Error::General(format!("hpke: unsupported {what} {id:#06x}"))
+}
+
+/// KDF bound to a KEM (RFC 9180 Table 2). Unknown KEM is an
+/// explicit error (116), never a silent X25519/SHA256 default.
+fn kem_kdf(kem_id: u16) -> Result<u16, rustls::Error> {
+    match kem_id {
+        KEM_X25519 | KEM_P256 => Ok(KDF_SHA256),
+        KEM_P384 => Ok(KDF_SHA384),
+        other => Err(unsupported("kem", other)),
     }
 }
 
+fn check_kdf(kdf_id: u16) -> Result<(), rustls::Error> {
+    match kdf_id {
+        KDF_SHA256 | KDF_SHA384 => Ok(()),
+        other => Err(unsupported("kdf", other)),
+    }
+}
+
+fn check_aead(aead_id: u16) -> Result<(), rustls::Error> {
+    match aead_id {
+        0x0001..=0x0003 => Ok(()),
+        other => Err(unsupported("aead", other)),
+    }
+}
+
+// Callers validate kdf via check_kdf/kem_kdf first; the
+// match is exhaustive over supported ids with no default.
 fn hash_len(kdf_id: u16) -> usize {
-    if kdf_id == KDF_SHA384 {
-        48
-    } else {
-        32
+    match kdf_id {
+        KDF_SHA384 => 48,
+        KDF_SHA256 => 32,
+        other => unreachable!("unvalidated hpke kdf {other:#06x}"),
     }
 }
 
 fn hmac(kdf_id: u16, key: &[u8], data: &[u8]) -> Vec<u8> {
-    if kdf_id == KDF_SHA384 {
-        crate::tls13::hmac::<sha2::Sha384>(key, data, 128)
-    } else {
-        crate::tls13::hmac::<sha2::Sha256>(key, data, 64)
+    match kdf_id {
+        KDF_SHA384 => crate::tls13::hmac::<sha2::Sha384>(key, data, 128),
+        KDF_SHA256 => crate::tls13::hmac::<sha2::Sha256>(key, data, 64),
+        other => unreachable!("unvalidated hpke kdf {other:#06x}"),
     }
 }
 
@@ -106,23 +127,27 @@ fn labeled_expand(
 }
 
 /// DHKEM ExtractAndExpand (RFC 9180 §4.1).
-fn extract_and_expand(kem_id: u16, dh: &[u8], kem_context: &[u8]) -> Vec<u8> {
-    let kdf_id = kem_kdf(kem_id);
+fn extract_and_expand(
+    kem_id: u16,
+    dh: &[u8],
+    kem_context: &[u8],
+) -> Result<Vec<u8>, rustls::Error> {
+    let kdf_id = kem_kdf(kem_id)?;
     let suite_id = suite_id_kem(kem_id);
     let eae_prk = labeled_extract(kdf_id, &suite_id, &[], "eae_prk", dh);
     // Nsecret = hash length for all three KEMs.
-    labeled_expand(
+    Ok(labeled_expand(
         kdf_id,
         &suite_id,
         &eae_prk,
         "shared_secret",
         kem_context,
         hash_len(kdf_id),
-    )
+    ))
 }
 
-fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let kdf_id = kem_kdf(kem_id);
+fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> Result<(Vec<u8>, Vec<u8>), rustls::Error> {
+    let kdf_id = kem_kdf(kem_id)?;
     let suite_id = suite_id_kem(kem_id);
     let dkp_prk = labeled_extract(kdf_id, &suite_id, &[], "dkp_prk", ikm);
     if kem_id == KEM_P384 {
@@ -142,7 +167,7 @@ fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> (Vec<u8>, Vec<u8>) {
             let secret = p384::SecretKey::from_slice(&candidate).expect("valid scalar");
             use p384::elliptic_curve::sec1::ToEncodedPoint;
             let pk = secret.public_key().to_encoded_point(false);
-            return (candidate, pk.as_bytes().to_vec());
+            return Ok((candidate, pk.as_bytes().to_vec()));
         }
         unreachable!("P-384 DeriveKeyPair counter exhausted");
     }
@@ -163,16 +188,19 @@ fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> (Vec<u8>, Vec<u8>) {
             let secret = p256::SecretKey::from_slice(&candidate).expect("valid scalar");
             use p256::elliptic_curve::sec1::ToEncodedPoint;
             let pk = secret.public_key().to_encoded_point(false);
-            return (candidate, pk.as_bytes().to_vec());
+            return Ok((candidate, pk.as_bytes().to_vec()));
         }
         unreachable!("P-256 DeriveKeyPair counter exhausted");
+    }
+    if kem_id != KEM_X25519 {
+        return Err(unsupported("kem", kem_id));
     }
     // RFC 9180 §7.1.2 DeriveKeyPair for X25519.
     let sk = labeled_expand(kdf_id, &suite_id, &dkp_prk, "sk", &[], 32);
     let secret =
         x25519_dalek::StaticSecret::from(<[u8; 32]>::try_from(sk.as_slice()).expect("32 bytes"));
     let pk = x25519_dalek::PublicKey::from(&secret);
-    (sk, pk.to_bytes().to_vec())
+    Ok((sk, pk.to_bytes().to_vec()))
 }
 
 fn dh(kem_id: u16, sk: &[u8], pk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
@@ -192,6 +220,9 @@ fn dh(kem_id: u16, sk: &[u8], pk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
         return Ok(shared.raw_secret_bytes().as_slice().to_vec());
     }
+    if kem_id != KEM_X25519 {
+        return Err(unsupported("kem", kem_id));
+    }
     let sk: [u8; 32] = sk
         .try_into()
         .map_err(|_| rustls::Error::General("hpke: bad secret key".into()))?;
@@ -205,7 +236,7 @@ fn dh(kem_id: u16, sk: &[u8], pk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         .to_vec())
 }
 
-fn public_from_secret(kem_id: u16, sk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+pub(crate) fn public_from_secret(kem_id: u16, sk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
     if kem_id == KEM_P384 {
         let secret = p384::SecretKey::from_slice(sk)
             .map_err(|_| rustls::Error::General("hpke: bad secret key".into()))?;
@@ -225,6 +256,9 @@ fn public_from_secret(kem_id: u16, sk: &[u8]) -> Result<Vec<u8>, rustls::Error> 
             .to_encoded_point(false)
             .as_bytes()
             .to_vec());
+    }
+    if kem_id != KEM_X25519 {
+        return Err(unsupported("kem", kem_id));
     }
     let sk: [u8; 32] = sk
         .try_into()
@@ -316,7 +350,10 @@ fn key_schedule(
     aead_id: u16,
     shared_secret: &[u8],
     info: &[u8],
-) -> Context {
+) -> Result<Context, rustls::Error> {
+    kem_kdf(kem_id)?;
+    check_kdf(kdf_id)?;
+    check_aead(aead_id)?;
     let suite_id = suite_id_hpke(kem_id, kdf_id, aead_id);
     let psk_id_hash = labeled_extract(kdf_id, &suite_id, &[], "psk_id_hash", &[]);
     let info_hash = labeled_extract(kdf_id, &suite_id, &[], "info_hash", info);
@@ -324,15 +361,19 @@ fn key_schedule(
     context.extend_from_slice(&psk_id_hash);
     context.extend_from_slice(&info_hash);
     let secret = labeled_extract(kdf_id, &suite_id, shared_secret, "secret", &[]);
-    let key_len = if aead_id == 0x0001 { 16 } else { 32 };
+    let key_len = match aead_id {
+        0x0001 => 16,
+        0x0002 | 0x0003 => 32,
+        other => return Err(unsupported("aead", other)),
+    };
     let key = labeled_expand(kdf_id, &suite_id, &secret, "key", &context, key_len);
     let base_nonce = labeled_expand(kdf_id, &suite_id, &secret, "base_nonce", &context, 12);
-    Context {
+    Ok(Context {
         aead_id,
         key,
         base_nonce,
         seq: 0,
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -407,17 +448,17 @@ impl HpkeImpl {
     ) -> Result<(Vec<u8>, Vec<u8>), rustls::Error> {
         let pk_r = pub_key.0.as_slice();
         let (sk_e, pk_e) = match ephemeral_ikm {
-            Some(ikm) => derive_key_pair(self.kem_id, ikm),
+            Some(ikm) => derive_key_pair(self.kem_id, ikm)?,
             None => {
                 let mut ikm = vec![0u8; 32];
                 getrandom::fill(&mut ikm).expect("getrandom");
-                derive_key_pair(self.kem_id, &ikm)
+                derive_key_pair(self.kem_id, &ikm)?
             }
         };
         let dh = dh(self.kem_id, &sk_e, pk_r)?;
         let mut kem_context = pk_e.clone();
         kem_context.extend_from_slice(pk_r);
-        let shared = extract_and_expand(self.kem_id, &dh, &kem_context);
+        let shared = extract_and_expand(self.kem_id, &dh, &kem_context)?;
         Ok((pk_e, shared))
     }
 
@@ -432,7 +473,7 @@ impl HpkeImpl {
         let dh = dh(self.kem_id, sk_r, pk_e)?;
         let mut kem_context = pk_e.to_vec();
         kem_context.extend_from_slice(&pk_r);
-        Ok(extract_and_expand(self.kem_id, &dh, &kem_context))
+        extract_and_expand(self.kem_id, &dh, &kem_context)
     }
 }
 
@@ -463,7 +504,7 @@ impl Hpke for HpkeImpl {
                 self.aead_id,
                 &shared,
                 info,
-            )),
+            )?),
         ))
     }
 
@@ -492,33 +533,37 @@ impl Hpke for HpkeImpl {
             self.aead_id,
             &shared,
             info,
-        )))
+        )?))
     }
 
     fn generate_key_pair(&self) -> Result<(HpkePublicKey, HpkePrivateKey), rustls::Error> {
         let mut ikm = vec![0u8; 32];
         getrandom::fill(&mut ikm).expect("getrandom");
-        let (sk, pk) = derive_key_pair(self.kem_id, &ikm);
+        let (sk, pk) = derive_key_pair(self.kem_id, &ikm)?;
         Ok((HpkePublicKey(pk), HpkePrivateKey::from(sk)))
     }
 
     fn suite(&self) -> HpkeSuite {
         HpkeSuite {
+            // Statics only: ids are the supported set,
+            // no default mapping for unknown ids (116).
             kem: match self.kem_id {
                 KEM_P256 => HpkeKem::DHKEM_P256_HKDF_SHA256,
                 KEM_P384 => HpkeKem::DHKEM_P384_HKDF_SHA384,
-                _ => HpkeKem::DHKEM_X25519_HKDF_SHA256,
+                KEM_X25519 => HpkeKem::DHKEM_X25519_HKDF_SHA256,
+                other => unreachable!("unsupported hpke kem {other:#06x}"),
             },
             sym: HpkeSymmetricCipherSuite {
-                kdf_id: if self.kdf_id == KDF_SHA384 {
-                    HpkeKdf::HKDF_SHA384
-                } else {
-                    HpkeKdf::HKDF_SHA256
+                kdf_id: match self.kdf_id {
+                    KDF_SHA384 => HpkeKdf::HKDF_SHA384,
+                    KDF_SHA256 => HpkeKdf::HKDF_SHA256,
+                    other => unreachable!("unsupported hpke kdf {other:#06x}"),
                 },
                 aead_id: match self.aead_id {
                     0x0001 => HpkeAead::AES_128_GCM,
                     0x0002 => HpkeAead::AES_256_GCM,
-                    _ => HpkeAead::CHACHA20_POLY_1305,
+                    0x0003 => HpkeAead::CHACHA20_POLY_1305,
+                    other => unreachable!("unsupported hpke aead {other:#06x}"),
                 },
             },
         }
@@ -538,6 +583,9 @@ pub fn hpke_open(
     ciphertext: &[u8],
     secret_key: &[u8],
 ) -> Result<Vec<u8>, common::CoreError> {
+    kem_kdf(kem_id).map_err(|e| common::msg(format!("hpke open: {e}")))?;
+    check_kdf(kdf_id).map_err(|e| common::msg(format!("hpke open: {e}")))?;
+    check_aead(aead_id).map_err(|e| common::msg(format!("hpke open: {e}")))?;
     let suite = HpkeImpl {
         kem_id,
         kdf_id,
@@ -584,7 +632,7 @@ mod tests {
             shared,
             hex("fe0e18c9f024ce43799ae393c7e8fe8fce9d218875e8227b0187c04e7d2ea1fc")
         );
-        let context = key_schedule(KEM_X25519, KDF_SHA256, 0x0001, &shared, &info);
+        let context = key_schedule(KEM_X25519, KDF_SHA256, 0x0001, &shared, &info).unwrap();
         assert_eq!(context.key, hex("4531685d41d65f03dc48f6b8302c05b0"));
         assert_eq!(context.base_nonce, hex("56d890e5accaaf011cff4b7d"));
         // Recipient side derives the same context and opens.
@@ -622,7 +670,7 @@ mod tests {
             shared,
             hex("c0d26aeab536609a572b07695d933b589dcf363ff9d93c93adea537aeabb8cb8")
         );
-        let context = key_schedule(KEM_P256, KDF_SHA256, 0x0001, &shared, &info);
+        let context = key_schedule(KEM_P256, KDF_SHA256, 0x0001, &shared, &info).unwrap();
         assert_eq!(context.key, hex("868c066ef58aae6dc589b6cfdd18f97e"));
         assert_eq!(context.base_nonce, hex("4e0bc5018beba4bf004cca59"));
         // Recipient opens with skRm.
@@ -653,5 +701,20 @@ mod tests {
             .open(&enc, info, b"aad", &ciphertext, &sk_r)
             .unwrap();
         assert_eq!(opened, b"hello p384 ech");
+    }
+
+    #[test]
+    fn unknown_kem_kdf_aead_explicit_error() {
+        // 116: no silent X25519/SHA256/AES defaults.
+        assert!(kem_kdf(0x0012).is_err());
+        assert!(derive_key_pair(0x0012, &[1u8; 32]).is_err());
+        assert!(dh(0x0012, &[1u8; 32], &[2u8; 32]).is_err());
+        assert!(public_from_secret(0x0012, &[1u8; 32]).is_err());
+        assert!(extract_and_expand(0x0012, &[1u8; 32], &[]).is_err());
+        assert!(key_schedule(KEM_X25519, 0x0003, 0x0001, &[1u8; 32], &[]).is_err());
+        assert!(key_schedule(KEM_X25519, KDF_SHA256, 0x0004, &[1u8; 32], &[]).is_err());
+        assert!(hpke_open(0x0012, 1, 1, &[], &[], &[], &[], &[1u8; 32]).is_err());
+        assert!(hpke_open(KEM_X25519, 0x0003, 1, &[], &[], &[], &[], &[1u8; 32]).is_err());
+        assert!(hpke_open(KEM_X25519, 1, 0x0004, &[], &[], &[], &[], &[1u8; 32]).is_err());
     }
 }

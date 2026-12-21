@@ -110,7 +110,10 @@ pub(crate) fn parse_ech_keys(tls: &option::InboundTlsOptions) -> Result<Vec<EchK
         let mut cr = Reader::new(&contents);
         let config_id = cr.u8().map_err(|_| msg("tls ech: parse config"))?;
         let kem_id = cr.u16().map_err(|_| msg("tls ech: parse config"))?;
-        let _public_key = cr.vec16().map_err(|_| msg("tls ech: parse config"))?;
+        let public_key = cr
+            .vec16()
+            .map_err(|_| msg("tls ech: parse config"))?
+            .to_vec();
         let cipher_suites = cr
             .vec16()
             .map_err(|_| msg("tls ech: parse config"))?
@@ -129,6 +132,18 @@ pub(crate) fn parse_ech_keys(tls: &option::InboundTlsOptions) -> Result<Vec<EchK
                 )
             })
             .collect();
+        // 115/116: unknown KEM errors at load, and the
+        // config public key must match the private key;
+        // a mismatch otherwise only surfaces as every
+        // ECH offer silently failing to decrypt.
+        let derived = crate::hpke::public_from_secret(kem_id, &private_key).map_err(|e| {
+            msg(format!(
+                "tls ech: unsupported kem {kem_id:#06x} or bad private key: {e}"
+            ))
+        })?;
+        if derived != public_key {
+            return Err(msg("tls ech: config public key does not match private key"));
+        }
         keys.push(EchKey {
             private_key,
             config,
@@ -218,12 +233,26 @@ pub(crate) fn parse_hello_body(body: &[u8]) -> Result<HelloParts, CoreError> {
         .collect();
     r.vec8()?; // compression methods
     let extensions_raw = r.vec16()?.to_vec();
+    // 113: no trailing bytes after the hello body, and no
+    // duplicate extension types (RFC 8446 4.2: clients MUST
+    // NOT offer multiple extensions of the same type).
+    if r.pos != body.len() {
+        return Err(msg("tls: trailing bytes in ClientHello"));
+    }
     let mut extensions = Vec::new();
     let mut er = Reader::new(&extensions_raw);
     while er.pos < extensions_raw.len() {
         let start = er.pos;
         let ext_type = er.u16()?;
         let data = er.vec16()?.to_vec();
+        if extensions
+            .iter()
+            .any(|e: &Extension| e.ext_type == ext_type)
+        {
+            return Err(msg(format!(
+                "tls: duplicate ClientHello extension {ext_type:#06x}"
+            )));
+        }
         extensions.push(Extension {
             ext_type,
             data,
@@ -273,10 +302,27 @@ fn reconstruct_inner(
     let mut extensions = Vec::new();
     let mut er = Reader::new(&extensions_raw);
     let mut saw_inner_ech = false;
+    let mut saw_outer_extensions = false;
     while er.pos < extensions_raw.len() {
         let start = er.pos;
         let ext_type = er.u16()?;
         let data = er.vec16()?.to_vec();
+        // 113: duplicates in the encoded inner hello,
+        // including a second ech_outer_extensions (which
+        // expansion would otherwise erase).
+        if ext_type == EXT_ECH_OUTER_EXTENSIONS {
+            if saw_outer_extensions {
+                return Err(msg("tls ech: duplicate outer_extensions extension"));
+            }
+            saw_outer_extensions = true;
+        } else if extensions
+            .iter()
+            .any(|e: &Extension| e.ext_type == ext_type)
+        {
+            return Err(msg(format!(
+                "tls ech: duplicate inner extension {ext_type:#06x}"
+            )));
+        }
         if ext_type == EXT_ECH_OUTER_EXTENSIONS {
             // ExtensionType OuterExtensions<2..254>: a u8-length
             // prefixed list of extension types copied from the
@@ -294,6 +340,16 @@ fn reconstruct_inner(
                     .iter()
                     .find(|e| e.ext_type == copied_type)
                     .ok_or_else(|| msg("tls ech: outer_extensions references missing extension"))?;
+                // 113: expansion must not create a duplicate
+                // (listed twice, or also present in inner).
+                if extensions
+                    .iter()
+                    .any(|e: &Extension| e.ext_type == copied_type)
+                {
+                    return Err(msg(format!(
+                        "tls ech: duplicate expanded extension {copied_type:#06x}"
+                    )));
+                }
                 extensions.push(Extension {
                     ext_type: copied.ext_type,
                     data: copied.data.clone(),
@@ -341,43 +397,64 @@ fn reconstruct_inner(
 }
 
 /// Try to decrypt the ECH offer in the outer hello. Ok(None)
-/// means reject (no offer, GREASE, unknown config, or decrypt
-/// failure): the caller replays the outer hello into rustls.
+/// means ECH rejected (no offer, GREASE, unknown config, or
+/// decrypt failure): the caller continues with the outer
+/// hello + retry_configs. Err means the payload decrypted
+/// but the inner hello is malformed (e.g. duplicate
+/// extensions, 113): hard reject, not an ECH rejection.
 pub(crate) fn decrypt_ech(
     outer_message: &[u8],
     outer: &HelloParts,
     keys: &[EchKey],
-) -> Option<(Vec<u8>, HelloParts)> {
-    let ech = outer.extensions.iter().find(|e| e.ext_type == EXT_ECH)?;
+) -> Result<Option<(Vec<u8>, HelloParts)>, CoreError> {
+    let Some(ech) = outer.extensions.iter().find(|e| e.ext_type == EXT_ECH) else {
+        return Ok(None);
+    };
     let mut r = Reader::new(&ech.data);
-    if r.u8().ok()? != 0 {
-        return None; // inner variant sent in the clear: reject
+    if r.u8().ok() != Some(0) {
+        return Ok(None); // inner variant sent in the clear: reject
     }
-    let kdf_id = r.u16().ok()?;
-    let aead_id = r.u16().ok()?;
-    let config_id = r.u8().ok()?;
-    let enc = r.vec16().ok()?.to_vec();
+    let Some(kdf_id) = r.u16().ok() else {
+        return Ok(None);
+    };
+    let Some(aead_id) = r.u16().ok() else {
+        return Ok(None);
+    };
+    let Some(config_id) = r.u8().ok() else {
+        return Ok(None);
+    };
+    let Some(enc) = r.vec16().ok().map(|v| v.to_vec()) else {
+        return Ok(None);
+    };
     let payload_offset_in_ext = r.pos + 2; // skip payload length
-    let payload = r.vec16().ok()?.to_vec();
-    let key = keys
+    let Some(payload) = r.vec16().ok().map(|v| v.to_vec()) else {
+        return Ok(None);
+    };
+    let Some(key) = keys
         .iter()
-        .find(|k| k.config_id == config_id && k.suites.contains(&(kdf_id, aead_id)))?;
+        .find(|k| k.config_id == config_id && k.suites.contains(&(kdf_id, aead_id)))
+    else {
+        return Ok(None);
+    };
     // AAD: ClientHelloOuterAAD (§5.2): the serialized
     // ClientHello structure with the payload zeroed, WITHOUT
     // the four-byte Handshake header (Go crypto/tls ech.go
     // decryptECHPayload: hello[4:]).
     // Locate the payload inside the handshake message: the
     // extension raw bytes appear verbatim in the message.
-    let ext_pos = outer_message
+    let Some(ext_pos) = outer_message
         .windows(ech.raw.len())
-        .position(|w| w == ech.raw.as_slice())?;
+        .position(|w| w == ech.raw.as_slice())
+    else {
+        return Ok(None);
+    };
     let payload_pos = ext_pos + 4 + payload_offset_in_ext;
     let mut aad = outer_message[4..].to_vec();
     aad[payload_pos - 4..payload_pos - 4 + payload.len()].fill(0);
     // HPKE info: "tls ech" || 0x00 || ECHConfig (§6.1).
     let mut info = b"tls ech\0".to_vec();
     info.extend_from_slice(&key.config);
-    let encoded = crate::hpke::hpke_open(
+    let Ok(encoded) = crate::hpke::hpke_open(
         key.kem_id,
         kdf_id,
         aead_id,
@@ -386,88 +463,120 @@ pub(crate) fn decrypt_ech(
         &aad,
         &payload,
         &key.private_key,
-    )
-    .ok()?;
-    reconstruct_inner(&encoded, outer).ok()
+    ) else {
+        return Ok(None);
+    };
+    reconstruct_inner(&encoded, outer).map(Some)
 }
 
-pub(crate) fn hello_sni(hello: &HelloParts) -> String {
+// 114: extension parsers are strict and return
+// decode_error (50) on malformed input instead of
+// degrading to empty values: a present-but-malformed
+// SNI/ALPN/u16-list/key_share must reject the hello,
+// never silently change routing/negotiation. Absent
+// extension stays Ok(empty). Every parser fully
+// consumes its extension body.
+fn decode_err(what: &str) -> FlightError {
+    FlightError::new(50, format!("tls: malformed {what} extension"))
+}
+
+pub(crate) fn hello_sni(hello: &HelloParts) -> Result<String, FlightError> {
     let Some(data) = ext_data(hello, 0) else {
-        return String::new();
+        return Ok(String::new());
     };
     let mut r = Reader::new(data);
-    let Ok(list) = r.vec16() else {
-        return String::new();
-    };
-    let mut lr = Reader::new(list);
+    let list = r.vec16().map_err(|_| decode_err("server_name"))?.to_vec();
+    if r.pos != data.len() || list.is_empty() {
+        return Err(decode_err("server_name"));
+    }
+    let mut lr = Reader::new(&list);
+    let mut found: Option<String> = None;
     while lr.pos < list.len() {
-        let Ok(name_type) = lr.u8() else { break };
-        let Ok(name) = lr.vec16() else { break };
+        let name_type = lr.u8().map_err(|_| decode_err("server_name"))?;
+        let name = lr.vec16().map_err(|_| decode_err("server_name"))?;
         if name_type == 0 {
-            return String::from_utf8_lossy(name).into_owned();
+            if found.is_some() || name.is_empty() {
+                return Err(decode_err("server_name"));
+            }
+            found = Some(
+                std::str::from_utf8(name)
+                    .map_err(|_| decode_err("server_name"))?
+                    .to_string(),
+            );
         }
     }
-    String::new()
+    Ok(found.unwrap_or_default())
 }
 
-pub(crate) fn hello_alpn(hello: &HelloParts) -> Vec<String> {
+pub(crate) fn hello_alpn(hello: &HelloParts) -> Result<Vec<String>, FlightError> {
     let Some(data) = ext_data(hello, 16) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut r = Reader::new(data);
-    let Ok(list) = r.vec16() else {
-        return Vec::new();
-    };
-    let mut lr = Reader::new(list);
+    let list = r.vec16().map_err(|_| decode_err("alpn"))?.to_vec();
+    if r.pos != data.len() || list.is_empty() {
+        return Err(decode_err("alpn"));
+    }
+    let mut lr = Reader::new(&list);
     let mut out = Vec::new();
     while lr.pos < list.len() {
-        match lr.vec8() {
-            Ok(name) => out.push(String::from_utf8_lossy(name).into_owned()),
-            Err(_) => break,
+        let name = lr.vec8().map_err(|_| decode_err("alpn"))?;
+        if name.is_empty() {
+            return Err(decode_err("alpn"));
         }
+        out.push(
+            std::str::from_utf8(name)
+                .map_err(|_| decode_err("alpn"))?
+                .to_string(),
+        );
     }
-    out
+    Ok(out)
 }
 
-pub(crate) fn hello_u16_list(hello: &HelloParts, ext_type: u16) -> Vec<u16> {
+pub(crate) fn hello_u16_list(hello: &HelloParts, ext_type: u16) -> Result<Vec<u16>, FlightError> {
     // supported_versions (43, u8-length list), supported_groups
     // (10) and signature_algorithms (13) use u16-length lists.
     let Some(data) = ext_data(hello, ext_type) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut r = Reader::new(data);
     let list = if ext_type == 43 {
         r.vec8().map(|v| v.to_vec())
     } else {
         r.vec16().map(|v| v.to_vec())
-    };
-    let Ok(list) = list else {
-        return Vec::new();
-    };
-    list.as_chunks::<2>()
+    }
+    .map_err(|_| decode_err("u16 list"))?;
+    if r.pos != data.len() || list.is_empty() || list.len() % 2 != 0 {
+        return Err(decode_err("u16 list"));
+    }
+    Ok(list
+        .as_chunks::<2>()
         .0
         .iter()
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
-        .collect()
+        .collect())
 }
 
-pub(crate) fn hello_key_shares(hello: &HelloParts) -> Vec<(u16, Vec<u8>)> {
+pub(crate) fn hello_key_shares(hello: &HelloParts) -> Result<Vec<(u16, Vec<u8>)>, FlightError> {
     let Some(data) = ext_data(hello, 51) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut r = Reader::new(data);
-    let Ok(list) = r.vec16() else {
-        return Vec::new();
-    };
-    let list = list.to_vec();
+    let list = r.vec16().map_err(|_| decode_err("key_share"))?.to_vec();
+    if r.pos != data.len() || list.is_empty() {
+        return Err(decode_err("key_share"));
+    }
     let mut lr = Reader::new(&list);
-    let mut out = Vec::new();
+    let mut out: Vec<(u16, Vec<u8>)> = Vec::new();
     while lr.pos < list.len() {
-        let Ok(group) = lr.u16() else { break };
-        let Ok(share) = lr.vec16() else { break };
+        let group = lr.u16().map_err(|_| decode_err("key_share"))?;
+        let share = lr.vec16().map_err(|_| decode_err("key_share"))?;
+        if share.is_empty() || out.iter().any(|(g, _)| *g == group) {
+            return Err(decode_err("key_share"));
+        }
         out.push((group, share.to_vec()));
     }
-    out
+    Ok(out)
 }
 
 /// Server key share + shared secret for the selected group
@@ -588,6 +697,7 @@ pub(crate) enum ServerMode {
 
 /// Handshake failure with the TLS alert to send first
 /// (TCP path; QUIC maps it to a CRYPTO_ERROR instead).
+#[derive(Debug)]
 pub(crate) struct FlightError {
     pub(crate) alert: Option<u8>,
     pub(crate) error: CoreError,
@@ -808,14 +918,14 @@ pub(crate) fn build_server_flight(
     extra_ee: &[(u16, Vec<u8>)],
     alpn_required: bool,
 ) -> Result<ServerFlight, FlightError> {
-    if !hello_u16_list(hello, 43).contains(&0x0304) {
+    if !hello_u16_list(hello, 43)?.contains(&0x0304) {
         return Err(FlightError::new(
             70, // protocol_version
             "tls: client hello does not offer TLS 1.3",
         ));
     }
     // SNI policy on the (inner, when ECH accepted) name.
-    let sni = hello_sni(hello);
+    let sni = hello_sni(hello)?;
     if tls.reject_unknown_sni {
         let mut names = tls.server_names.clone();
         if let Some(name) = &tls.server_name {
@@ -858,7 +968,7 @@ pub(crate) fn build_server_flight(
     };
     // Key share: prefer x25519, then X25519MLKEM768, P-256,
     // P-384, P-521, honoring curve_preferences names.
-    let shares = hello_key_shares(hello);
+    let shares = hello_key_shares(hello)?;
     let curve_allowed = |group: u16| {
         tls.curve_preferences.is_empty()
             || tls.curve_preferences.iter().any(|name| {
@@ -892,7 +1002,7 @@ pub(crate) fn build_server_flight(
     // ALPN: configured list wins, else caller default. A
     // pure acme-tls/1 offer to a provider inbound selects
     // the challenge protocol (std_server.go).
-    let client_alpn = hello_alpn(hello);
+    let client_alpn = hello_alpn(hello)?;
     let acme_offer = client_alpn == ["acme-tls/1"]
         && crate::cert_provider::tls_provider_key(tls)
             .and_then(|key| crate::cert_provider::lookup(&key))
@@ -927,7 +1037,7 @@ pub(crate) fn build_server_flight(
             }
         }
     };
-    let offered_schemes: Vec<rustls::SignatureScheme> = hello_u16_list(hello, 13)
+    let offered_schemes: Vec<rustls::SignatureScheme> = hello_u16_list(hello, 13)?
         .into_iter()
         .map(rustls::SignatureScheme::from)
         .collect();
@@ -1633,7 +1743,7 @@ async fn tls13_accept_outer(
             .await;
     };
     if tls.ech_enabled {
-        if let Some((inner_message, inner)) = decrypt_ech(&message, &outer, &keys) {
+        if let Some((inner_message, inner)) = decrypt_ech(&message, &outer, &keys)? {
             return tls13_server_accept(
                 stream,
                 tls,
@@ -1645,7 +1755,11 @@ async fn tls13_accept_outer(
             .await;
         }
         let offered_ech = outer.extensions.iter().any(|e| e.ext_type == EXT_ECH);
-        if offered_ech && hello_u16_list(&outer, 43).contains(&0x0304) {
+        if offered_ech
+            && hello_u16_list(&outer, 43)
+                .map_err(|e| e.error)?
+                .contains(&0x0304)
+        {
             // ECH rejected (GREASE, unknown config, or
             // undecryptable): outer hello authenticated for
             // the public name, retry_configs in
@@ -2154,5 +2268,223 @@ mod tests {
         assert!(echo_round_trip(server_tls, ech_client_tls(config_pem))
             .await
             .is_err());
+    }
+
+    #[test]
+    fn hello_duplicate_extensions_and_trailing_rejected() {
+        // 113: outer hello duplicate extension + trailing
+        // body bytes; encoded inner duplicates (direct,
+        // second outer_extensions, expanded collision).
+        let ext = |t: u16, data: &[u8]| {
+            let mut e = t.to_be_bytes().to_vec();
+            e.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            e.extend_from_slice(data);
+            e
+        };
+        let body = |exts: &[u8]| {
+            let mut b = vec![0x03, 0x03];
+            b.extend_from_slice(&[1u8; 32]);
+            b.push(0); // session id
+            b.extend_from_slice(&2u16.to_be_bytes());
+            b.extend_from_slice(&0x1301u16.to_be_bytes());
+            b.extend_from_slice(&[1, 0]); // compression
+            b.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            b.extend_from_slice(exts);
+            b
+        };
+        let one = ext(43, &[2, 0x03, 0x04]);
+        assert!(parse_hello_body(&body(&one)).is_ok());
+        let mut dup = one.clone();
+        dup.extend_from_slice(&one);
+        assert!(parse_hello_body(&body(&dup)).is_err());
+        let mut trailing = body(&one);
+        trailing.push(0);
+        assert!(parse_hello_body(&trailing).is_err());
+
+        // Encoded inner: inner ECH ext is mandatory.
+        let inner_ech = ext(EXT_ECH, &[1]);
+        let outer = parse_hello_body(&body(&one)).unwrap();
+        let encoded = |exts: &[u8]| body(exts);
+        let mut ok_exts = inner_ech.clone();
+        ok_exts.extend_from_slice(&one);
+        assert!(reconstruct_inner(&encoded(&ok_exts), &outer).is_ok());
+        // Duplicate inner extension.
+        let mut dup_inner = ok_exts.clone();
+        dup_inner.extend_from_slice(&one);
+        assert!(reconstruct_inner(&encoded(&dup_inner), &outer).is_err());
+        // outer_extensions listing 43 while inner also has 43:
+        // expansion collision.
+        let outer_exts = ext(EXT_ECH_OUTER_EXTENSIONS, &[2, 0, 43]);
+        let mut collision = inner_ech.clone();
+        collision.extend_from_slice(&one);
+        collision.extend_from_slice(&outer_exts);
+        assert!(reconstruct_inner(&encoded(&collision), &outer).is_err());
+        // outer_extensions listing 43 twice.
+        let outer_exts_twice = ext(EXT_ECH_OUTER_EXTENSIONS, &[4, 0, 43, 0, 43]);
+        let mut twice = inner_ech.clone();
+        twice.extend_from_slice(&outer_exts_twice);
+        assert!(reconstruct_inner(&encoded(&twice), &outer).is_err());
+        // Two outer_extensions extensions.
+        let mut two = inner_ech.clone();
+        two.extend_from_slice(&outer_exts);
+        two.extend_from_slice(&ext(EXT_ECH_OUTER_EXTENSIONS, &[0]));
+        assert!(reconstruct_inner(&encoded(&two), &outer).is_err());
+        // Non-zero trailing padding in encoded inner.
+        let mut padded = encoded(&ok_exts);
+        padded.push(1);
+        assert!(reconstruct_inner(&padded, &outer).is_err());
+    }
+
+    #[test]
+    fn hello_extension_parsers_strict() {
+        // 114: malformed present extensions reject
+        // decode_error; absent stays empty; full consume.
+        let hello_with = |exts: &[(u16, Vec<u8>)]| {
+            let mut raw = Vec::new();
+            for (t, d) in exts {
+                raw.extend_from_slice(&t.to_be_bytes());
+                raw.extend_from_slice(&(d.len() as u16).to_be_bytes());
+                raw.extend_from_slice(d);
+            }
+            let mut b = vec![0x03, 0x03];
+            b.extend_from_slice(&[1u8; 32]);
+            b.push(0);
+            b.extend_from_slice(&2u16.to_be_bytes());
+            b.extend_from_slice(&0x1301u16.to_be_bytes());
+            b.extend_from_slice(&[1, 0]);
+            b.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+            b.extend_from_slice(&raw);
+            parse_hello_body(&b).unwrap()
+        };
+        let empty = hello_with(&[]);
+        assert_eq!(hello_sni(&empty).unwrap(), "");
+        assert!(hello_alpn(&empty).unwrap().is_empty());
+        assert!(hello_u16_list(&empty, 43).unwrap().is_empty());
+        assert!(hello_key_shares(&empty).unwrap().is_empty());
+        // SNI good / trailing / truncated / empty name / dup host
+        let sni = |entries: &[u8]| {
+            let mut d = (entries.len() as u16).to_be_bytes().to_vec();
+            d.extend_from_slice(entries);
+            d
+        };
+        let host = |name: &[u8]| {
+            let mut e = vec![0u8];
+            e.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            e.extend_from_slice(name);
+            e
+        };
+        assert_eq!(
+            hello_sni(&hello_with(&[(0, sni(&host(b"a.com")))])).unwrap(),
+            "a.com"
+        );
+        let mut trailing = sni(&host(b"a.com"));
+        trailing.push(0);
+        assert_eq!(
+            hello_sni(&hello_with(&[(0, trailing)])).unwrap_err().alert,
+            Some(50)
+        );
+        assert!(hello_sni(&hello_with(&[(0, vec![0, 5, 0])])).is_err());
+        assert!(hello_sni(&hello_with(&[(0, sni(&host(b"")))])).is_err());
+        let mut two = host(b"a.com");
+        two.extend_from_slice(&host(b"b.com"));
+        assert!(hello_sni(&hello_with(&[(0, sni(&two))])).is_err());
+        // ALPN good / empty entry / trailing
+        assert_eq!(
+            hello_alpn(&hello_with(&[(16, vec![0, 3, 2, b'h', b'2'])])).unwrap(),
+            vec!["h2".to_string()]
+        );
+        assert!(hello_alpn(&hello_with(&[(16, vec![0, 1, 0])])).is_err());
+        assert!(hello_alpn(&hello_with(&[(16, vec![0, 2, 2, b'h', 0])])).is_err());
+        // u16 lists: supported_versions u8 list odd/trailing
+        assert_eq!(
+            hello_u16_list(&hello_with(&[(43, vec![2, 0x03, 0x04])]), 43).unwrap(),
+            vec![0x0304]
+        );
+        assert!(hello_u16_list(&hello_with(&[(43, vec![3, 0x03, 0x04, 0x03])]), 43).is_err());
+        assert!(hello_u16_list(&hello_with(&[(43, vec![2, 0x03, 0x04, 0])]), 43).is_err());
+        assert!(hello_u16_list(&hello_with(&[(13, vec![0, 3, 0x04, 0x03, 0x08])]), 13).is_err());
+        // key_share good / dup group / empty share / truncated
+        let share = |group: u16, data: &[u8]| {
+            let mut e = group.to_be_bytes().to_vec();
+            e.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            e.extend_from_slice(data);
+            e
+        };
+        let ks = |entries: &[u8]| {
+            let mut d = (entries.len() as u16).to_be_bytes().to_vec();
+            d.extend_from_slice(entries);
+            d
+        };
+        assert_eq!(
+            hello_key_shares(&hello_with(&[(51, ks(&share(29, &[1; 32])))]))
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut dup = share(29, &[1; 32]);
+        dup.extend_from_slice(&share(29, &[2; 32]));
+        assert!(hello_key_shares(&hello_with(&[(51, ks(&dup))])).is_err());
+        assert!(hello_key_shares(&hello_with(&[(51, ks(&share(29, &[])))])).is_err());
+        assert!(hello_key_shares(&hello_with(&[(51, vec![0, 4, 0, 29, 0, 32])])).is_err());
+    }
+
+    #[test]
+    fn ech_keys_keypair_match_validated_at_load() {
+        // 115: X25519/P-256/P-384 matching pair loads,
+        // mismatched public key and unknown KEM reject.
+        let build = |kem_id: u16, private: &[u8], public: &[u8]| {
+            let mut contents = vec![0u8];
+            contents.extend_from_slice(&kem_id.to_be_bytes());
+            contents.extend_from_slice(&(public.len() as u16).to_be_bytes());
+            contents.extend_from_slice(public);
+            contents.extend_from_slice(&4u16.to_be_bytes());
+            contents.extend_from_slice(&1u16.to_be_bytes());
+            contents.extend_from_slice(&1u16.to_be_bytes());
+            contents.push(0);
+            contents.push(11);
+            contents.extend_from_slice(b"example.com");
+            contents.extend_from_slice(&0u16.to_be_bytes());
+            let mut config = vec![0xfe, 0x0d];
+            config.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+            config.extend_from_slice(&contents);
+            let mut key_bytes = (private.len() as u16).to_be_bytes().to_vec();
+            key_bytes.extend_from_slice(private);
+            key_bytes.extend_from_slice(&(config.len() as u16).to_be_bytes());
+            key_bytes.extend_from_slice(&config);
+            let pem = format!(
+                "-----BEGIN ECH KEYS-----\n{}\n-----END ECH KEYS-----",
+                b64_encode(&key_bytes)
+            );
+            option::InboundTlsOptions {
+                ech_enabled: true,
+                ech_key: vec![pem],
+                ..Default::default()
+            }
+        };
+        for kem_id in [0x0020u16, 0x0010, 0x0011] {
+            let len = if kem_id == 0x0011 { 48 } else { 32 };
+            let mut private = vec![7u8; len];
+            private[len - 1] = 9;
+            let public = crate::hpke::public_from_secret(kem_id, &private).unwrap();
+            assert!(
+                parse_ech_keys(&build(kem_id, &private, &public)).is_ok(),
+                "kem {kem_id:#06x} matching pair"
+            );
+            let mut wrong = public.clone();
+            wrong[0] ^= 1;
+            if kem_id != 0x0020 {
+                // keep SEC1 uncompressed marker; flip a
+                // coordinate byte instead
+                wrong = public.clone();
+                let last = wrong.len() - 1;
+                wrong[last] ^= 1;
+            }
+            assert!(
+                parse_ech_keys(&build(kem_id, &private, &wrong)).is_err(),
+                "kem {kem_id:#06x} mismatched pair"
+            );
+        }
+        // Unknown KEM: explicit load error (116).
+        assert!(parse_ech_keys(&build(0x0012, &[7u8; 32], &[1u8; 32])).is_err());
     }
 }

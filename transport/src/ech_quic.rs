@@ -173,7 +173,13 @@ impl EchQuicSession {
             })
         })?;
         // Classify ECH exactly like the TCP path.
-        let (hello_message, hello, mode) = match decrypt_ech(&message, &outer, &self.config.keys) {
+        let decrypted = decrypt_ech(&message, &outer, &self.config.keys).map_err(|e| {
+            transport_error(FlightError {
+                alert: Some(50),
+                error: e,
+            })
+        })?;
+        let (hello_message, hello, mode) = match decrypted {
             Some((inner_message, inner)) => (inner_message, inner, ServerMode::EchAccepted),
             None => {
                 let offered_ech = outer.extensions.iter().any(|e| e.ext_type == EXT_ECH);
@@ -203,7 +209,7 @@ impl EchQuicSession {
         let peer_params =
             TransportParameters::read(Side::Server, &mut std::io::Cursor::new(params_data))
                 .map_err(TransportError::from)?;
-        let sni = hello_sni(&hello);
+        let sni = hello_sni(&hello).map_err(transport_error)?;
         let default_alpn: Vec<&str> = self
             .config
             .default_alpn
