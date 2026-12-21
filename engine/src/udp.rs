@@ -592,12 +592,16 @@ impl UdpSessions {
                 // RAII: dropping (including future cancellation
                 // while waiting or creating) releases the map
                 // entry when this was the last holder.
-                let _lock_guard = CreateLockGuard {
+                // The guard owns the only local Arc clone:
+                // keeping a second clone in this frame would
+                // inflate the strong count at guard drop and
+                // the entry would never be removed.
+                let lock_guard = CreateLockGuard {
                     sessions: self.clone(),
                     key: key.clone(),
-                    lock: create_lock.clone(),
+                    lock: create_lock,
                 };
-                let guard = create_lock.lock().await;
+                let guard = lock_guard.lock.lock().await;
                 let existing = {
                     let map = self.map.lock().unwrap();
                     map.get(&key).cloned().filter(|s| !s.expired())
