@@ -197,8 +197,24 @@ def require_algorithms():
 
 
 def list_sas():
-    return sudo(["swanctl", "--list-sas"], timeout=30,
-                check=False).stdout
+    # Dispatch 50863498736: data checks passed with the SA
+    # ESTABLISHED in the charon log, but --list-sas returned
+    # empty instantly and charon never saw a vici connection
+    # for it; stderr/rc were discarded, so the cause was
+    # invisible. Surface diagnostics and retry briefly; the
+    # callers' ESTABLISHED/INSTALLED assertions are unchanged.
+    last = ""
+    for attempt in range(10):
+        proc = sudo(["swanctl", "--list-sas"], timeout=30,
+                    check=False)
+        if proc.stdout.strip():
+            return proc.stdout
+        last = (f"rc={proc.returncode} "
+                f"stderr={proc.stderr.strip()!r}")
+        if attempt < 9:
+            time.sleep(1)
+    log(f"swanctl --list-sas empty after retries: {last}")
+    return ""
 
 
 def wait_sas_empty(timeout=20):
