@@ -296,7 +296,24 @@ def run_auth_case(rust_bin, work, pki, echo, auth,
     client = start_rust_client(rust_bin, config, work,
                                f"ike-client-{auth}")
     try:
-        data_checks(mixed_port, echo, auth)
+        try:
+            data_checks(mixed_port, echo, auth)
+        except Exception:
+            # Capture XFRM counters while the SA is still
+            # installed: inbound packets=0 means client ESP
+            # never decapsulated, outbound=0 means the return
+            # path (policy/route) dropped it, both >0 points
+            # at client decrypt/inner stack. The main_guard
+            # dump runs after teardown and shows nothing.
+            for cmd in (["ip", "-s", "xfrm", "state"],
+                        ["ip", "xfrm", "policy"],
+                        ["ip", "route"]):
+                proc = sudo(cmd, check=False)
+                log(f"data-check failure dump $ {' '.join(cmd)}:\n"
+                    f"{proc.stdout[-3000:]}{proc.stderr[-500:]}")
+            log("data-check failure list-sas:\n"
+                + list_sas().strip())
+            raise
         sas = list_sas()
         log(f"swanctl --list-sas ({auth}):\n{sas.strip()}")
         require("ESTABLISHED" in sas,
