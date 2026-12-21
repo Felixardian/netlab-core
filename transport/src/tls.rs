@@ -1785,11 +1785,18 @@ pub fn tls_server_config(
             .collect();
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !tls.cipher_suites.is_empty() {
-        // Go cipher suite names -> rustls suites (TLS1.3 suites
-        // are not selectable in Go either). Every configured
+        // Go cipher suite names -> rustls suites. Go's
+        // CipherSuites field only selects TLS <=1.2 suites;
+        // TLS 1.3 suites are not selectable and stay enabled
+        // (same rule as the client path). Every configured
         // name must map: a mixed list must not silently narrow
-        // to the supported subset (same rule as the client).
-        let mut suites = Vec::new();
+        // to the supported subset.
+        let mut suites: Vec<rustls::SupportedCipherSuite> = provider
+            .cipher_suites
+            .iter()
+            .filter(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_)))
+            .copied()
+            .collect();
         let mut unsupported = Vec::new();
         for name in &tls.cipher_suites {
             let suite = match name.to_ascii_uppercase().as_str() {
@@ -2629,6 +2636,93 @@ mod dispatch_tests {
                 Some(group),
                 "{curve} TLS {max_version}"
             );
+        }
+    }
+    #[tokio::test]
+    async fn server_cipher_suites_keep_tls13_enabled() {
+        // Go semantics: cipher_suites selects TLS <=1.2 suites
+        // only; TLS 1.3 suites are not configurable and must
+        // stay enabled on the server just like the client.
+        // Regression: the server replaced the whole provider
+        // suite list, so configuring one TLS 1.2 suite broke
+        // every TLS 1.3 handshake.
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let allowed = "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256";
+        let server_tls = option::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.cert.pem()],
+            key: vec![cert.key_pair.serialize_pem()],
+            cipher_suites: vec![allowed.into()],
+            ..Default::default()
+        };
+        // (client max_version, client cipher_suites, expect_ok,
+        // negotiated version)
+        let rows: [(&str, Vec<String>, bool, Option<rustls::ProtocolVersion>); 3] = [
+            // TLS 1.3 client still connects despite the single
+            // configured TLS 1.2 suite.
+            (
+                "1.3",
+                Vec::new(),
+                true,
+                Some(rustls::ProtocolVersion::TLSv1_3),
+            ),
+            // TLS 1.2 client negotiates the allowed suite.
+            (
+                "1.2",
+                vec![allowed.into()],
+                true,
+                Some(rustls::ProtocolVersion::TLSv1_2),
+            ),
+            // TLS 1.2 client offering only a different suite is
+            // rejected: the restriction still applies to 1.2.
+            (
+                "1.2",
+                vec!["TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".into()],
+                false,
+                None,
+            ),
+        ];
+        for (max_version, client_suites, expect_ok, version) in rows {
+            let server_config = tls_server_config(&server_tls, &["h2"]).unwrap();
+            let client_tls = TlsOptions {
+                enabled: true,
+                insecure: true,
+                max_version: max_version.into(),
+                cipher_suites: client_suites,
+                ..Default::default()
+            };
+            let client_config = tls_client_config(&client_tls, "localhost", None).unwrap();
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let (client_result, server_result) = tokio::join!(
+                connector.connect(name, client_io),
+                acceptor.accept(server_io)
+            );
+            assert_eq!(
+                client_result.is_ok() && server_result.is_ok(),
+                expect_ok,
+                "max_version={max_version}"
+            );
+            if expect_ok {
+                let (_client, client_session) = client_result.unwrap().into_inner();
+                let (_server, server_session) = server_result.unwrap().into_inner();
+                assert_eq!(client_session.protocol_version(), version);
+                assert_eq!(server_session.protocol_version(), version);
+                let suite = server_session.negotiated_cipher_suite().unwrap();
+                if version == Some(rustls::ProtocolVersion::TLSv1_3) {
+                    assert!(
+                        matches!(suite, rustls::SupportedCipherSuite::Tls13(_)),
+                        "TLS 1.3 handshake must negotiate a TLS 1.3 suite: {suite:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        suite.suite(),
+                        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    );
+                }
+            }
         }
     }
     #[tokio::test]

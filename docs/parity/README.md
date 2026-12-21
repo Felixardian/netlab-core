@@ -640,3 +640,14 @@ with negative tests (90).
   on top of the Weak<Engine> references. Tailscale table
   replacement is item 73, already done; EngineScope
   registry isolation retained as implemented.
+
+- 105 server cipher_suites: confirmed. Go CipherSuites
+  selects TLS <=1.2 suites only; TLS 1.3 suites are not
+  configurable and stay enabled. The rustls server path
+  replaced the whole provider list (client path already
+  retained TLS 1.3), so one configured TLS 1.2 suite
+  broke TLS 1.3 handshakes. Server now retains provider
+  TLS 1.3 suites and appends configured TLS 1.2 suites;
+  live handshake test covers TLS 1.3 connect, TLS 1.2
+  allowed-suite negotiation, and TLS 1.2 disallowed-suite
+  rejection under a single configured suite.
