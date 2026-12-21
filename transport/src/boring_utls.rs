@@ -2,7 +2,7 @@
 //! fingerprints only (feature `boring-utls`, default off;
 //! boring/tokio-boring/boring-sys pinned `=5.6.1`).
 //!
-//! Dispatch lives in `tls::select_client_path` and is explicit:
+//! Dispatch lives in `tls_dispatch::resolve` and is explicit:
 //! this path is taken only for utls enabled + fingerprint
 //! exactly `chrome` or `edge` + no Vision splice + no REALITY +
 //! no ECH + no custom roots/pins/client-cert/cipher_suites/
@@ -258,13 +258,15 @@ fn build_connector(
 }
 
 /// BoringSSL uTLS dial over an already-connected stream.
-/// Caller (`tls::select_client_path`) guarantees the Phase0
-/// eligibility conditions documented at the top of this module.
+/// Caller (`tls_dispatch::resolve`) guarantees the Phase0
+/// eligibility conditions documented at the top of this module
+/// and checks the returned negotiated version/ALPN/cipher
+/// against the resolved config.
 pub async fn dial_boring(
     stream: BoxStream,
     tls: &TlsOptions,
     server: &str,
-) -> Result<(BoxStream, Option<String>), CoreError> {
+) -> Result<(BoxStream, crate::tls_dispatch::NegotiatedTls), CoreError> {
     let fingerprint = tls
         .utls
         .as_ref()
@@ -306,17 +308,37 @@ pub async fn dial_boring(
     let tls_stream = tokio_boring::connect(config, name, stream)
         .await
         .map_err(|e| msg(format!("boring utls handshake: {e}")))?;
-    let alpn = tls_stream
-        .ssl()
-        .selected_alpn_protocol()
-        .map(|proto| String::from_utf8_lossy(proto).into_owned());
+    let negotiated = crate::tls_dispatch::NegotiatedTls {
+        version: match tls_stream.ssl().version_str() {
+            "TLSv1.3" => crate::tls_dispatch::TlsVersion::V13,
+            "TLSv1.2" => crate::tls_dispatch::TlsVersion::V12,
+            other => {
+                return Err(msg(format!(
+                    "boring utls: negotiated unsupported version {other}"
+                )))
+            }
+        },
+        cipher: tls_stream
+            .ssl()
+            .current_cipher()
+            .map(|cipher| cipher.name().to_string()),
+        alpn: tls_stream
+            .ssl()
+            .selected_alpn_protocol()
+            .map(|proto| String::from_utf8_lossy(proto).into_owned()),
+        verification: if tls.insecure {
+            crate::tls_dispatch::VerificationOutcome::InsecureSkipped
+        } else {
+            crate::tls_dispatch::VerificationOutcome::Verified
+        },
+    };
     Ok((
         Box::pin(BoringStream {
             inner: Box::pin(tls_stream),
             _hello: hello,
             _secrets: secrets,
         }),
-        alpn,
+        negotiated,
     ))
 }
 

@@ -58,6 +58,53 @@ nginx:stable, plus locally built openvpn/openconnect images.
   (tag verified present 2026-12-17). Official binary and peer
   images are actions/cache-cached (restore-hit verified).
 
+- Real third-party servers (workflow job `real-servers`,
+  schedule/dispatch only, ubuntu-24.04 pinned, scripts in
+  `scripts/interop/real_*.py` + `real_common.py`; missing
+  tools/versions/privileges fail loudly, no silent skips).
+  Added 2026-12-21, **pending first green CI run** — not yet
+  evidence until a dispatch/schedule run passes:
+  - `ikev2-strongswan`: strongSwan charon (apt, version
+    asserted 5.9/6.x, kernel XFRM) vs Rust ikev2-client:
+    PSK / X.509 cert / EAP-TLS auth, CFG pool address
+    allocation (echo source in pool), TCP small + 256 KiB +
+    UDP, peer-initiated Child (30s) + IKE (60s) rekey with
+    DPD idle, Delete on shutdown, reconnect, wrong-PSK
+    explicit failure. Suite pinned to the client's only
+    offer (AES-GCM-256/PRF-SHA256/curve25519+ecp256, ESP
+    UDP-encapsulated).
+  - `openconnect-ocserv`: ocserv (apt, version asserted
+    1.2/1.3, kernel tun) vs Rust openconnect: plain auth,
+    CSTP, DTLS 1.2 PSK with `dtls-legacy=false`, fallback
+    to CSTP when DTLS-PSK is not offered and when UDP is
+    firewalled, IPv4 pool allocation, 70s idle across
+    DPD/keepalive=30s on the DTLS channel, `no_udp`,
+    wrong-password explicit failure.
+  - `xray-vless-decryption`: Xray-core v25.9.11 (pinned
+    release zip, cached) client with `xray vlessenc` pair
+    vs Rust VLESS `decryption` inbound (SBR extension;
+    official sing-box has no such field): TCP small +
+    256 KiB + UDP, second connection (0-RTT ticket when
+    offered), xorpub/random modes, forced 1-RTT,
+    single-relay X25519-only / ML-KEM-768-only variants
+    when vlessenc emits both relays, tampered-key failure.
+  - `shadowtls-tls12`: openssl s_server `-tls1_2 -www`
+    (ECDHE+AEAD only) as ShadowTLS v3 camouflage site:
+    legit v3 client (ss2022 detour) TCP small + 256 KiB,
+    plain TLS1.2 and TLS1.3-capable fallback clients get
+    the real s_server page at negotiated TLSv1.2,
+    wrong-password client gets no proxy service,
+    strict_mode rejects plain TLS while legit still works.
+  Not covered by these jobs: IKEv2 MOBIKE/transport-mode/
+  AH/ESN/CBC/TCP encapsulation/post-quantum and locally
+  initiated rekey (explicit errors/deviations in
+  endpoint/src/ikev2.rs), OpenConnect non-anyconnect
+  flavors and legacy DTLS (explicit deviation), VLESS
+  decryption multi-relay chains beyond vlessenc's pair and
+  vision flow over encryption, ShadowTLS UDP and
+  handshake_for_server_name/wildcard_sni against a real
+  site.
+
 ## Known interop failures found, not hidden
 
 - snell v6 timeout root-caused 2026-12-17 in two layers:
@@ -95,7 +142,7 @@ nginx:stable, plus locally built openvpn/openconnect images.
 | http_udp_test.go | 6 | http udp | not covered |
 | hysteria2_test.go | 4 | hy2 self/in/out, salamander, port hopping | matrix hy2 + salamander; port hopping not covered |
 | hysteria_test.go | 3 | hy1 | matrix hysteria + hysteria-xplus (both directions) |
-| ikev2_test.go | 7 | ikev2 endpoint | not covered |
+| ikev2_test.go | 7 | ikev2 endpoint | real strongSwan CI (below), pending first green run |
 | inbound_detour_test.go | 1 | inbound detour | partial (self e2e) |
 | ktls_test.go | 3 | kTLS | not covered (explicit error) |
 | masque_test.go | 8 | masque endpoint | not covered (cf-connect-ip/http2/warp implemented, unverified vs Cloudflare) |
@@ -103,12 +150,12 @@ nginx:stable, plus locally built openvpn/openconnect images.
 | mux_test.go | 4 | mux | partial (self e2e) |
 | naive_self_test.go | 5 | naive self | matrix naive both directions |
 | naive_test.go | 3 | naive docker peer | matrix vs official binary instead |
-| openconnect_test.go | 1 | openconnect endpoint | not covered |
+| openconnect_test.go | 1 | openconnect endpoint | real ocserv CI (below), pending first green run |
 | openvpn_test.go | 11 | openvpn endpoint | not covered |
 | reality_test.go | 1 | reality | matrix vless-reality both directions (CI dest) + xray docker peer |
 | shadowsocks_legacy_test.go | 1 | ss legacy stream | client stream ciphers implemented (known-vector unit tests); official inbound rejects legacy methods, no matrix case |
 | shadowsocks_test.go | 5 | ss classic/2022/EIH/mux/UoT | matrix ss aes128/aes256/chacha + 2022 aes128/aes256/chacha; EIH/mux/UoT not covered |
-| shadowtls_test.go | 7 | shadowtls | matrix shadowtls both directions |
+| shadowtls_test.go | 7 | shadowtls | matrix shadowtls both directions + TLS1.2 camo CI (below) |
 | socks_test.go | 2 | socks | covered (matrix both directions) |
 | ss_plugin_test.go | 1 | ss plugin | obfs http/tls + v2ray ws/mux e2e vs fake plugin servers (box/tests/plugin.rs) |
 | tailcat_test.go | 1 | tailcat | platform item |

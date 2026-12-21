@@ -1368,12 +1368,12 @@ async fn inline_provider_conflict_is_per_node() {
     assert!(err.contains("conflicts with existing outbound"), "{err}");
 }
 
-/// prism.15: two providers sharing one subscription URL (one
-/// with override_dialer) must both load, and a manual update
-/// issued while another update is in flight must wait and
-/// succeed instead of failing "provider is updating".
+/// Two providers sharing one subscription URL (one with
+/// override_dialer) both load; reF1nd remote.go Update: a
+/// manual update colliding with an in-flight fetch errors
+/// immediately with "provider is updating".
 #[tokio::test]
-async fn remote_providers_same_url_both_load_and_manual_update_coalesces() {
+async fn remote_providers_same_url_both_load_manual_collision_errors() {
     let upstream = upstream_socks().await;
     let subscription = format!(
         r#"{{"outbounds":[{{"type":"socks","tag":"node","server":"127.0.0.1","server_port":{}}}]}}"#,
@@ -1408,9 +1408,13 @@ async fn remote_providers_same_url_both_load_and_manual_update_coalesces() {
     // Update after success works again for both.
     engine.refresh_provider("p2").await.unwrap();
     engine.refresh_provider("p3").await.unwrap();
-    // Concurrent manual updates of the same provider coalesce.
+    // Concurrent manual updates: exactly one wins, the other
+    // gets "provider is updating" (reF1nd semantics).
     let (a, b) = tokio::join!(engine.refresh_provider("p2"), engine.refresh_provider("p2"));
-    a.unwrap();
-    b.unwrap();
+    let err = match (a, b) {
+        (Ok(()), Err(e)) | (Err(e), Ok(())) => e.to_string(),
+        other => panic!("expected one ok one updating error: {other:?}"),
+    };
+    assert!(err.contains("provider is updating"), "{err}");
     assert_eq!(engine.provider_nodes("p2"), ["p2/node"]);
 }

@@ -786,6 +786,8 @@ pub struct IkeV2ClientOptions {
     pub ike_proposals: Vec<String>,
     pub esp_proposals: Vec<String>,
     pub dpd_interval: Option<String>,
+    pub ike_lifetime: Option<String>,
+    pub child_lifetime: Option<String>,
     pub transport: String,
     pub nat_traversal_port: u16,
     pub local_id: String,
@@ -830,6 +832,8 @@ pub struct IkeV2ServerOptions {
     pub ike_proposals: Vec<String>,
     pub esp_proposals: Vec<String>,
     pub dpd_interval: Option<String>,
+    pub ike_lifetime: Option<String>,
+    pub child_lifetime: Option<String>,
     pub nat_traversal_port: u16,
     pub local_id: String,
     pub certificate: Vec<String>,
@@ -2480,13 +2484,7 @@ pub(crate) fn parse_ikev2_client(
         obj,
         what,
         &allowed,
-        &[
-            "post_quantum",
-            "ike_lifetime",
-            "child_lifetime",
-            "tcp_fallback",
-            "tcp_fallback_port",
-        ],
+        &["post_quantum", "tcp_fallback", "tcp_fallback_port"],
     );
     let (ike_proposals, esp_proposals) = parse_ike_proposals(obj, what, &mut problems);
     let mut out = IkeV2ClientOptions {
@@ -2512,6 +2510,8 @@ pub(crate) fn parse_ikev2_client(
         ..Default::default()
     };
     out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
+    out.ike_lifetime = vpn_duration(obj, &mut problems, what, "ike_lifetime");
+    out.child_lifetime = vpn_duration(obj, &mut problems, what, "child_lifetime");
     vpn_enum(
         &mut problems,
         what,
@@ -2577,8 +2577,6 @@ pub(crate) fn parse_ikev2_server(
         &allowed,
         &[
             "post_quantum",
-            "ike_lifetime",
-            "child_lifetime",
             "tcp_encapsulation",
             "tcp_port",
             "certificate_provider",
@@ -2607,6 +2605,8 @@ pub(crate) fn parse_ikev2_server(
         ..Default::default()
     };
     out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
+    out.ike_lifetime = vpn_duration(obj, &mut problems, what, "ike_lifetime");
+    out.child_lifetime = vpn_duration(obj, &mut problems, what, "child_lifetime");
     vpn_enum(
         &mut problems,
         what,

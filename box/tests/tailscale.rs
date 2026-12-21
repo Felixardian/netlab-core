@@ -44,32 +44,30 @@ async fn spawn_tcp_echo() -> u16 {
 async fn tailscale_mock_endpoint_dns_and_cert() {
     mock_gate();
     let echo_port = spawn_tcp_echo().await;
-    let config = format!(
-        r#"{{
-          "log": {{"disabled": true}},
-          "dns": {{
+    let config = r#"{
+          "log": {"disabled": true},
+          "dns": {
             "servers": [
-              {{"type": "tailscale", "tag": "ts-dns", "endpoint": "ts",
-                "accept_search_domain": true}}
+              {"type": "tailscale", "tag": "ts-dns", "endpoint": "ts",
+                "accept_search_domain": true}
             ],
             "final": "ts-dns"
-          }},
+          },
           "certificate_providers": [
-            {{"type": "tailscale", "tag": "ts-cert", "endpoint": "ts"}}
+            {"type": "tailscale", "tag": "ts-cert", "endpoint": "ts"}
           ],
           "inbounds": [
-            {{"type": "mixed", "tag": "mixed-in",
-              "listen": "127.0.0.1", "listen_port": 0}}
+            {"type": "mixed", "tag": "mixed-in",
+              "listen": "127.0.0.1", "listen_port": 0}
           ],
           "endpoints": [
-            {{"type": "tailscale", "tag": "ts", "hostname": "mock",
-              "state_directory": "/tmp/sb-tsnet-mock-state"}}
+            {"type": "tailscale", "tag": "ts", "hostname": "mock",
+              "state_directory": "/tmp/sb-tsnet-mock-state"}
           ],
-          "outbounds": [{{"type": "direct", "tag": "direct"}}],
-          "route": {{"final": "ts"}}
-        }}"#
-    );
-    let engine = Engine::new(option::parse(&config).unwrap());
+          "outbounds": [{"type": "direct", "tag": "direct"}],
+          "route": {"final": "ts"}
+        }"#;
+    let engine = Engine::new(option::parse(config).unwrap());
     engine.start_services().await.unwrap();
     engine.start_endpoints().await.unwrap();
     let addrs = engine.start_inbounds().await.unwrap();

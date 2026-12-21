@@ -14,6 +14,8 @@ on:
       - "scripts/interop/**"
       - "scripts/difftest/**"
       - ".github/workflows/interop.yaml"
+permissions:
+  contents: read
 env:
   OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.1"
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -30,7 +32,7 @@ jobs:
           path: |
             /home/runner/.cargo/registry
             /home/runner/.cargo/git
-            /home/runner/work/sing-box-rust/sing-box-rust/target
+            target
           key: cargo-interop-matrix-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-interop-matrix-
       - name: Build sing-box-rust
@@ -44,7 +46,7 @@ jobs:
         id: official-cache
         uses: actions/cache/restore@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/official-singbox
+          path: official-singbox
           key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
       - name: Download official sing-box
         if: steps.official-cache.outputs.cache-hit != 'true'
@@ -58,7 +60,7 @@ jobs:
         if: steps.official-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/official-singbox
+          path: official-singbox
           key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
       - name: Locate official sing-box
         run: |
@@ -104,7 +106,7 @@ jobs:
           path: |
             /home/runner/.cargo/registry
             /home/runner/.cargo/git
-            /home/runner/work/sing-box-rust/sing-box-rust/target
+            target
           key: cargo-interop-docker-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-interop-docker-
       # Peer images cached as save/load tars keyed by image tag.
@@ -115,7 +117,7 @@ jobs:
         id: peer-images-cache
         uses: actions/cache/restore@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
+          path: docker-images
           key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
       - name: Load peer images
         if: steps.peer-images-cache.outputs.cache-hit == 'true'
@@ -140,7 +142,7 @@ jobs:
         if: steps.peer-images-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
+          path: docker-images
           key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
       - name: Run docker peer interop tests
         run: cargo test -p sing-box-box --test interop -j2 -- --ignored --nocapture --test-threads=1
@@ -159,7 +161,7 @@ jobs:
           path: |
             /home/runner/.cargo/registry
             /home/runner/.cargo/git
-            /home/runner/work/sing-box-rust/sing-box-rust/target
+            target
           key: cargo-interop-tor-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-interop-tor-
       - name: Build sing-box-rust
@@ -168,3 +170,125 @@ jobs:
         run: |
           python3 scripts/interop/tor_bootstrap.py \
             --rust-bin "$PWD/target/release/sing-box" --timeout 300
+
+  real-servers:
+    # Real third-party server interop (strongSwan charon,
+    # ocserv, Xray-core, openssl s_server TLS1.2 camouflage).
+    # Heavier and privileged (XFRM/tun/iptables via sudo);
+    # schedule/dispatch only like docker-peers. Every script
+    # fails loudly on missing tools, unexpected server
+    # versions or missing privileges: no silent skips.
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ikev2-strongswan
+            script: real_ikev2_strongswan.py
+            apt: >-
+              strongswan strongswan-swanctl strongswan-pki
+              libstrongswan-extra-plugins
+              libcharon-extra-plugins iproute2 openssl
+            args: ""
+          - name: openconnect-ocserv
+            script: real_openconnect_ocserv.py
+            apt: ocserv iproute2 iptables openssl
+            args: ""
+          - name: xray-vless-decryption
+            script: real_xray_vless_decryption.py
+            apt: openssl unzip
+            args: >-
+              --xray-bin "$PWD/xray/xray"
+              --xray-version "$XRAY_VERSION"
+          - name: shadowtls-tls12
+            script: real_shadowtls_tls12.py
+            apt: openssl
+            args: ""
+    env:
+      XRAY_VERSION: "25.9.11"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            target
+          key: cargo-interop-realservers-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-interop-realservers-${{ matrix.name }}-
+            cargo-interop-realservers-
+      - name: Build sing-box-rust
+        run: cargo build -p sing-box-box --bin sing-box --release -j2
+      # apt .deb cache keyed by the exact package set; apt
+      # still verifies versions against fresh lists and
+      # re-downloads anything stale. Server versions are
+      # asserted in the scripts (ubuntu-24.04 pins the
+      # archive), so a version drift fails explicitly.
+      - name: Restore apt cache
+        id: apt-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: apt-cache
+          key: apt-realservers-${{ matrix.name }}-ubuntu2404-v1
+      - name: Install real server packages
+        run: |
+          mkdir -p apt-cache/partial
+          sudo chown -R _apt apt-cache
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="$PWD/apt-cache" \
+            install -y --no-install-recommends ${{ matrix.apt }}
+          ls apt-cache/*.deb 2>/dev/null | wc -l
+      - name: Save apt cache
+        if: always() && steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: apt-cache
+          key: apt-realservers-${{ matrix.name }}-ubuntu2404-v1
+      # Pinned Xray-core release, cached like the official
+      # sing-box binary above (restore/save split so a red
+      # run still populates the cache).
+      - name: Restore Xray cache
+        if: matrix.name == 'xray-vless-decryption'
+        id: xray-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: xray
+          key: xray-core-v${{ env.XRAY_VERSION }}-linux-64
+      - name: Download Xray-core
+        if: >-
+          matrix.name == 'xray-vless-decryption' &&
+          steps.xray-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o xray.zip \
+            "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip"
+          mkdir -p xray
+          unzip -o xray.zip -d xray
+          chmod +x xray/xray
+      - name: Save Xray cache
+        if: >-
+          matrix.name == 'xray-vless-decryption' &&
+          steps.xray-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: xray
+          key: xray-core-v${{ env.XRAY_VERSION }}-linux-64
+      - name: Run real-server interop (${{ matrix.name }})
+        timeout-minutes: 15
+        run: |
+          mkdir -p "interop-logs/${{ matrix.name }}"
+          python3 "scripts/interop/${{ matrix.script }}" \
+            --rust-bin "$PWD/target/release/sing-box" \
+            --work-dir "$PWD/interop-logs/${{ matrix.name }}" \
+            --timeout 600 \
+            ${{ matrix.args }}
+      - name: Upload real-server logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-real-${{ matrix.name }}
+          path: interop-logs/${{ matrix.name }}
+          retention-days: 14

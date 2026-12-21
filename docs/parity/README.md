@@ -181,7 +181,7 @@ counted in the 34). D5 DNS-server tls sub-fields;
 D27 endpoint-class DNS servers; EP1 endpoint
 `tcp_congestion_control=bbr` / `gso` off-system;
 EP2 endpoint `system` (and on_demand at start);
-EP7 IKEv2 local-rekey-initiation/MOBIKE/transport-mode/AH/ESN/CBC/TCP/
+EP7 IKEv2 transport-mode/AH/ESN/CBC/TCP/
 post_quantum; EP8 OpenConnect non-anyconnect flavors,
 mobile/csd/hip/tncc/fortinet/token, compression frames;
 EP9 OpenVPN renegotiation, route_no_pull, push
@@ -336,3 +336,31 @@ Addendum 2026-12-21 (reF1nd batch 6): L5 per-instance
 log tags, D12 legacy DNS exact, C2 cert store
 per-engine, N4 NTP offset per-engine, EP5 WG workers.
 Residual 59 -> 54 (23/15/16/0) pending CI. NOT zero.
+Addendum 2026-12-21 (real-server interop CI): EP7/EP8
+C-class evidence gap now has CI jobs (interop.yaml
+real-servers matrix: strongSwan IKEv2 PSK/cert/EAP-TLS +
+rekey/DPD/Delete lifecycle, ocserv OpenConnect
+CSTP/DTLS-PSK/fallback/address-pool/long-lived, Xray-core
+v25.9.11 client vs VLESS decryption inbound incl.
+modes/0-RTT/single-relay variants, openssl s_server
+TLS1.2-only ShadowTLS v3 camouflage + fallback +
+strict_mode; scripts/interop/real_*.py, versions asserted,
+no silent skips). Schedule/dispatch only, pending first
+green run; residual total unchanged **59** (28/15/16/0)
+until that evidence exists. NOT zero.
+Addendum 2026-12-21 (EP7 local rekey + MOBIKE): local
+Child/IKE rekey initiation (ike_lifetime/child_lifetime,
+jitter, PFS, seq threshold, collision nonce rule,
+failure recovery keeping the old SA) and MOBIKE
+(MOBIKE_SUPPORTED, UPDATE_SA_ADDRESSES, COOKIE2
+return-routability probe, additional-address
+announcements, NAT-mapping detection) implemented in a
+shared IkeSession core; EP7 stays counted in B for
+transport-mode/AH/ESN/CBC/TCP/post_quantum only, so the
+residual total is unchanged **59** (28/15/16/0). Evidence: loopback unit
+tests (local rekey data plane + old-SPI expiry,
+simultaneous-rekey convergence, MOBIKE move); real
+strongSwan/official interop and CI pending integration.
+Limits: address-change detection is route-probe polling
+(no interface-change callback; detour does not initiate
+MOBIKE moves), no additional host addresses announced.

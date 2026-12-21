@@ -1241,6 +1241,10 @@ async fn accept_reality(
     tls: &option::InboundTlsOptions,
 ) -> Result<BoxStream, CoreError> {
     let reality = tls.reality.as_ref().unwrap();
+    // REALITY server is TLS-1.3-only: inbound min/max bounds
+    // are pre-checked before dialing the handshake dest
+    // (previously they were ignored on this entry).
+    transport::tls_dispatch::resolve_reality_server_versions(&tls.min_version, &tls.max_version)?;
     let private_key = transport::tls::base64_decode_url(reality.private_key.trim())
         .filter(|k| k.len() == 32)
         .ok_or_else(|| msg("reality: invalid private_key"))?;

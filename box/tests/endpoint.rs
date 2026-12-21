@@ -751,6 +751,7 @@ async fn ikev2_real_chain_tcp_and_udp_echo() {
             "type": "ikev2-server", "tag": "ike-in",
             "listen": "127.0.0.1", "listen_port": {server_port},
             "pre_shared_key": "shared-secret",
+            "ike_lifetime": "5s", "child_lifetime": "3s",
             "local_id": "vpn.example.com",
             "address": ["10.10.0.1/24"],
             "advertise_routes": ["0.0.0.0/0"],
@@ -772,6 +773,7 @@ async fn ikev2_real_chain_tcp_and_udp_echo() {
             "server": "127.0.0.1", "server_port": {server_port},
             "transport": "udp_encapsulation",
             "pre_shared_key": "shared-secret",
+            "ike_lifetime": "6s", "child_lifetime": "4s",
             "local_id": "client.example.com",
             "remote_id": "vpn.example.com"
           }}],
@@ -784,6 +786,12 @@ async fn ikev2_real_chain_tcp_and_udp_echo() {
     let mixed = addrs["mixed-in"];
     socks_echo(mixed, [127, 0, 0, 1], echo_tcp, b"hello ikev2").await;
     udp_echo(&client, "127.0.0.1", echo_udp, b"ikev2-udp").await;
+    // Both ends locally initiate Child (3s/4s) and IKE
+    // (5s/6s) rekeys; MOBIKE is negotiated in IKE_AUTH.
+    // Data plane must survive the rekey rounds.
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    socks_echo(mixed, [127, 0, 0, 1], echo_tcp, b"hello after rekey").await;
+    udp_echo(&client, "127.0.0.1", echo_udp, b"ikev2-after-rekey").await;
 }
 
 #[tokio::test]

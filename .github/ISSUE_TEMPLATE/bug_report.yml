@@ -1,0 +1,50 @@
+name: Bug report
+description: Report a reproducible bug in netlab-core.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before submitting, remove subscription URLs, UUIDs, passwords, private keys, and other secrets from logs/configuration.
+  - type: input
+    id: commit
+    attributes:
+      label: Commit / version
+      description: Exact Git commit or release identifier.
+      placeholder: "149c893"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS, version, architecture, device/VM if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Include the smallest relevant configuration and protocol path.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs and test evidence
+      description: Attach redacted logs, test output, and screenshots where useful.
+      render: text
+    validations:
+      required: false
