@@ -99,6 +99,11 @@ impl TimeOffsetState {
 struct EngineScopeInner {
     time: TimeOffsetState,
     cert_store: RwLock<Option<Arc<dyn CertRootsProvider>>>,
+    /// Task registry + cancellation for the current engine
+    /// generation; replaced on restart after a close.
+    tasks: RwLock<Arc<crate::tasks::TaskTracker>>,
+    /// Engine-global UDP dispatch concurrency gate.
+    udp_global: Arc<crate::tasks::UdpGate>,
 }
 
 /// Per-engine context scope (see module docs). Cheap to
@@ -134,6 +139,8 @@ impl EngineScope {
             inner: Arc::new(EngineScopeInner {
                 time: TimeOffsetState::new(),
                 cert_store: RwLock::new(None),
+                tasks: RwLock::new(Arc::new(crate::tasks::TaskTracker::new())),
+                udp_global: Arc::new(crate::tasks::UdpGate::new(1024)),
             }),
         }
     }
@@ -167,6 +174,53 @@ impl EngineScope {
 
     pub fn unix_now_nanos(&self) -> u128 {
         self.inner.time.unix_now_nanos()
+    }
+
+    /// Current generation's task tracker.
+    pub fn task_tracker(&self) -> Arc<crate::tasks::TaskTracker> {
+        self.inner.tasks.read().unwrap().clone()
+    }
+
+    /// Generation cancellation token (cooperative stop).
+    pub fn cancellation_token(&self) -> crate::tasks::CancellationToken {
+        self.task_tracker().token()
+    }
+
+    pub fn tasks_closed(&self) -> bool {
+        self.task_tracker().is_closed()
+    }
+
+    pub fn task_count(&self) -> usize {
+        self.task_tracker().task_count()
+    }
+
+    /// Begin stop for this generation: reject new spawns,
+    /// cancel the token, abort registered tasks. Callers
+    /// then `wait_tasks` bounded before runtime shutdown.
+    pub fn close_tasks(&self) {
+        self.task_tracker().close();
+    }
+
+    /// Bounded wait for registered tasks to drain; false on
+    /// timeout (tasks still registered).
+    pub async fn wait_tasks(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.task_tracker().wait())
+            .await
+            .is_ok()
+    }
+
+    /// Restart after a close: install a fresh generation so
+    /// new spawns are admitted again. No-op while the current
+    /// generation is still open.
+    pub fn reset_tasks(&self) {
+        let mut tasks = self.inner.tasks.write().unwrap();
+        if tasks.is_closed() {
+            *tasks = Arc::new(crate::tasks::TaskTracker::new());
+        }
+    }
+
+    pub(crate) fn udp_global_gate(&self) -> Arc<crate::tasks::UdpGate> {
+        self.inner.udp_global.clone()
     }
 
     /// Run a synchronous closure with this scope installed
@@ -226,7 +280,27 @@ where
     F::Output: 'static,
 {
     let scope = current_engine_scope();
-    tokio::task::spawn_local(CURRENT_SCOPE.scope(scope, future))
+    match scope.as_ref().and_then(|scope| {
+        let tracker = scope.task_tracker();
+        tracker.register().map(|guard| (tracker, guard))
+    }) {
+        Some((tracker, guard)) => {
+            let id = guard.id();
+            let handle = tokio::task::spawn_local(CURRENT_SCOPE.scope(scope, async move {
+                let _guard = guard;
+                future.await
+            }));
+            tracker.attach(id, handle.abort_handle());
+            handle
+        }
+        None if scope.as_ref().is_some_and(|scope| scope.tasks_closed()) => {
+            // Stop begun: reject new work without polling it.
+            let handle = tokio::task::spawn_local(std::future::pending());
+            handle.abort();
+            handle
+        }
+        None => tokio::task::spawn_local(CURRENT_SCOPE.scope(scope, future)),
+    }
 }
 
 /// `tokio::spawn` that propagates the current engine scope
@@ -239,7 +313,27 @@ where
     F::Output: Send + 'static,
 {
     let scope = current_engine_scope();
-    tokio::spawn(CURRENT_SCOPE.scope(scope, future))
+    match scope.as_ref().and_then(|scope| {
+        let tracker = scope.task_tracker();
+        tracker.register().map(|guard| (tracker, guard))
+    }) {
+        Some((tracker, guard)) => {
+            let id = guard.id();
+            let handle = tokio::spawn(CURRENT_SCOPE.scope(scope, async move {
+                let _guard = guard;
+                future.await
+            }));
+            tracker.attach(id, handle.abort_handle());
+            handle
+        }
+        None if scope.as_ref().is_some_and(|scope| scope.tasks_closed()) => {
+            // Stop begun: reject new work without polling it.
+            let handle = tokio::spawn(std::future::pending());
+            handle.abort();
+            handle
+        }
+        None => tokio::spawn(CURRENT_SCOPE.scope(scope, future)),
+    }
 }
 
 pub fn apply_offset(now: SystemTime, offset_nanos: i64) -> SystemTime {

@@ -83,6 +83,10 @@ impl Engine {
         // host platform (protect callback / default-interface
         // binding, common::platform). Set before any service or
         // provider dial.
+        // Fresh task generation when restarting after a stop
+        // closed the previous one (new spawns rejected while
+        // closed).
+        self.scope.reset_tasks();
         common::set_auto_detect_interface(self.options.route.auto_detect_interface);
         common::set_bind_interface(self.options.route.default_interface.clone());
         common::set_default_mark(self.options.route.default_mark);

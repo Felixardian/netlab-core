@@ -167,6 +167,37 @@ impl Engine {
         self.providers_initial_loaded.store(false, Ordering::SeqCst);
     }
 
+    /// close_providers plus a join barrier: cancel (the
+    /// mechanism above, unchanged), then wait bounded for
+    /// every registered provider loop to actually exit,
+    /// aborting stragglers. Stop/reload must not proceed
+    /// while an old loop could still write nodes/cache.
+    /// Returns true when all loops joined within `timeout`.
+    pub async fn close_providers_joined(&self, timeout: Duration) -> bool {
+        self.close_providers();
+        let handles: Vec<tokio::task::JoinHandle<()>> =
+            std::mem::take(&mut *self.provider_tasks.lock().unwrap());
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut joined = true;
+        for mut handle in handles {
+            if tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                joined = false;
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        joined
+    }
+
+    fn register_provider_task(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.provider_tasks.lock().unwrap();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
+
     /// Whether start_providers has finished its initial load
     /// for the current generation (inline nodes load at
     /// construction; local/remote nodes only exist after
@@ -1081,7 +1112,7 @@ impl Engine {
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
         let reset = self.provider_ticker_reset(&tag);
-        common::spawn_scoped(async move {
+        self.register_provider_task(common::spawn_scoped(async move {
             // remote.go loopUpdate: wait only the remaining
             // interval since lastUpdated; overdue (or never
             // updated) fetches immediately, then ticks.
@@ -1118,7 +1149,7 @@ impl Engine {
                     );
                 }
             }
-        });
+        }));
     }
 
     fn spawn_local_watcher(
@@ -1132,7 +1163,7 @@ impl Engine {
         }
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
-        common::spawn_scoped(async move {
+        self.register_provider_task(common::spawn_scoped(async move {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
@@ -1147,7 +1178,7 @@ impl Engine {
                 // ReloadFileIfChanged; errors keep old nodes.
                 let _ = engine.load_local_provider(&tag, &path, &overrides, true);
             }
-        });
+        }));
     }
 
     fn spawn_health_loop(self: &Arc<Self>, tag: String, health_check: HealthCheck) {
@@ -1157,7 +1188,7 @@ impl Engine {
         let interval = health_interval(&health_check);
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
-        common::spawn_scoped(async move {
+        self.register_provider_task(common::spawn_scoped(async move {
             loop {
                 let Some(engine) = weak.upgrade() else {
                     return;
@@ -1172,7 +1203,7 @@ impl Engine {
                     _ = tokio::time::sleep(interval) => {}
                 }
             }
-        });
+        }));
     }
 
     /// Manual refresh (remote.go Update / local ReloadFile).

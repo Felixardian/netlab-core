@@ -112,17 +112,61 @@ impl Engine {
             }
             *started = true;
         }
+        // New lifecycle generation for background loops.
+        {
+            let mut generation = self.rule_sets_generation.lock().unwrap();
+            *generation += 1;
+            *self.rule_sets_cancel.lock().unwrap() =
+                std::sync::Arc::new(tokio::sync::Notify::new());
+            self.rule_set_loops.lock().unwrap().clear();
+        }
         let result = self.start_rule_sets_inner().await;
         if result.is_err() {
             // A failed start must not latch: retrying the same
             // engine otherwise silently skips rule-sets forever
-            // (providers_started already resets this way).
+            // (providers_started already resets this way). It
+            // also must not leave the updaters/watchers it
+            // already spawned running: cancel the generation
+            // (loops select on the notify) and clear the
+            // per-tag registry so the retry spawns exactly one
+            // loop per tag.
             *self.rule_sets_started.lock().unwrap() = false;
+            self.rule_sets_cancel.lock().unwrap().notify_waiters();
+            self.rule_set_loops.lock().unwrap().clear();
         }
         result
     }
 
     async fn start_rule_sets_inner(self: &Arc<Self>) -> Result<(), CoreError> {
+        // Precheck every entry before spawning any background
+        // loop or installing anything: a config error in a
+        // later entry (mutually exclusive path/initial_path,
+        // initial_path without cache_file, unreadable local
+        // file) must fail the start without leaving earlier
+        // entries' updaters/watchers running.
+        for set in &self.options.route.rule_sets {
+            match &set.kind {
+                RuleSetKind::Remote {
+                    path, initial_path, ..
+                } => {
+                    if path.is_some() && initial_path.is_some() {
+                        return Err(msg("rule-set path and initial_path are mutually exclusive"));
+                    }
+                    if initial_path.is_some() && self.cache_file().is_none() {
+                        return Err(msg("rule-set initial_path requires cache_file"));
+                    }
+                }
+                RuleSetKind::Local { path, format } => {
+                    for tag in &set.tags {
+                        let path = path.replace("{tag}", tag);
+                        let content = std::fs::read(&path)
+                            .map_err(|e| msg(format!("load rule-set {tag} from {path}: {e}")))?;
+                        Self::parse_rule_set_content(format, &content)?;
+                    }
+                }
+                RuleSetKind::Inline { .. } => {}
+            }
+        }
         // All remote initial loads run concurrently across
         // entries, not just within one entry's tags: configs
         // list each remote set as its own entry, so per-entry
@@ -212,12 +256,32 @@ impl Engine {
         )
     }
 
+    /// Claim the single background loop slot for `tag` in the
+    /// current generation. Returns the generation + cancel
+    /// notify, or None when a loop for this tag already runs
+    /// in this generation (duplicate spawn suppressed).
+    fn claim_rule_set_loop(&self, tag: &str) -> Option<(u64, std::sync::Arc<tokio::sync::Notify>)> {
+        let generation = *self.rule_sets_generation.lock().unwrap();
+        let mut loops = self.rule_set_loops.lock().unwrap();
+        if loops.get(tag) == Some(&generation) {
+            return None;
+        }
+        loops.insert(tag.to_string(), generation);
+        Some((generation, self.rule_sets_cancel.lock().unwrap().clone()))
+    }
+
     fn spawn_local_rule_set_watcher(self: &Arc<Self>, tag: String) {
+        let Some((_generation, cancel)) = self.claim_rule_set_loop(&tag) else {
+            return;
+        };
         let weak = Arc::downgrade(self);
         common::spawn_scoped(async move {
             let mut last: Option<std::time::SystemTime> = None;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::select! {
+                    _ = cancel.notified() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
                 let Some(engine) = weak.upgrade() else {
                     return;
                 };
@@ -490,10 +554,16 @@ impl Engine {
         let interval = update_interval
             .filter(|d| !d.is_zero())
             .unwrap_or(std::time::Duration::from_secs(24 * 3600));
+        let Some((_generation, cancel)) = self.claim_rule_set_loop(&tag) else {
+            return;
+        };
         let weak = Arc::downgrade(self);
         common::spawn_scoped(async move {
             loop {
-                tokio::time::sleep(interval).await;
+                tokio::select! {
+                    _ = cancel.notified() => return,
+                    _ = tokio::time::sleep(interval) => {}
+                }
                 let Some(engine) = weak.upgrade() else {
                     return;
                 };
@@ -611,12 +681,35 @@ impl Engine {
         self.validate_rule_set_metadata_update(tag, RuleSetMetadata::of_rules(&rules))?;
         if let Some(cache) = &path {
             let cache = cache.replace("{tag}", tag);
-            if let Some(parent) = std::path::Path::new(&cache).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&cache, &response.body);
-            if !response.etag.is_empty() {
-                let _ = std::fs::write(format!("{cache}.etag"), &response.etag);
+            // Atomic cache write (temp + rename in the same
+            // directory): a crash mid-write must not leave a
+            // truncated cache the next start seeds from.
+            // Failures are logged, not swallowed.
+            let write_atomic = |target: &str, bytes: &[u8]| -> std::io::Result<()> {
+                if let Some(parent) = std::path::Path::new(target).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                let tmp = format!("{target}.tmp-{}", std::process::id());
+                std::fs::write(&tmp, bytes)?;
+                std::fs::rename(&tmp, target)
+            };
+            if let Err(error) = write_atomic(&cache, &response.body) {
+                self.log_tagged(
+                    common::LogLevel::Warn,
+                    "router",
+                    format!("rule-set {tag} cache write failed: {error}"),
+                );
+            } else if !response.etag.is_empty() {
+                if let Err(error) = write_atomic(&format!("{cache}.etag"), response.etag.as_bytes())
+                {
+                    self.log_tagged(
+                        common::LogLevel::Warn,
+                        "router",
+                        format!("rule-set {tag} etag cache write failed: {error}"),
+                    );
+                }
             }
         }
         if let Some(cache) = self.cache_file() {

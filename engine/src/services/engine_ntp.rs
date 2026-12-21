@@ -115,8 +115,25 @@ impl Engine {
         waits(self, detour, &mut Vec::new())
     }
 
+    /// One sync raced against close: first sync and periodic
+    /// sync share this, so close during either aborts promptly
+    /// instead of waiting out the exchange deadline. `None`
+    /// when closed mid-sync (caller exits silently).
+    async fn ntp_update_cancellable(
+        self: &Arc<Self>,
+        close: &Arc<NtpClose>,
+    ) -> Option<Result<NtpStatus, CoreError>> {
+        tokio::select! {
+            _ = close.closed_wait() => None,
+            result = self.ntp_update() => Some(result),
+        }
+    }
+
     async fn ntp_first_sync_and_ticker(self: &Arc<Self>, close: Arc<NtpClose>) {
-        match self.ntp_update().await {
+        let Some(first) = self.ntp_update_cancellable(&close).await else {
+            return;
+        };
+        match first {
             Ok(_) => self.log_tagged(
                 LogLevel::Info,
                 "ntp",
@@ -168,10 +185,9 @@ impl Engine {
                 };
                 // Close also aborts an in-flight periodic
                 // sync instead of letting it run to its 5s
-                // exchange deadline.
-                let update = tokio::select! {
-                    _ = close.closed_wait() => return,
-                    result = engine.ntp_update() => result,
+                // exchange deadline (shared with first sync).
+                let Some(update) = engine.ntp_update_cancellable(&close).await else {
+                    return;
                 };
                 match update {
                     Ok(_) => engine.log_tagged(
@@ -277,6 +293,25 @@ impl Engine {
     /// detour outbound UDP, or direct UDP with dialer socket
     /// options. Returns the clock offset in nanoseconds.
     pub(crate) async fn ntp_exchange(
+        self: &Arc<Self>,
+        server: &str,
+        port: u16,
+    ) -> Result<i64, CoreError> {
+        // Total bound covering DNS resolution and dialing as
+        // well as the 5s write+read exchange deadline below:
+        // resolution alone can spend the full DNS timeout
+        // (10s default) and a detour dial its own connect
+        // timeout, so without an outer bound first sync could
+        // block startup far past the exchange deadline.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.ntp_exchange_inner(server, port),
+        )
+        .await
+        .map_err(|_| msg("ntp: sync timeout"))?
+    }
+
+    async fn ntp_exchange_inner(
         self: &Arc<Self>,
         server: &str,
         port: u16,

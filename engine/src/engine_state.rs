@@ -195,8 +195,19 @@ pub struct Engine {
     /// update resets the remote update ticker (remote.go
     /// Update -> ticker.Reset).
     pub(crate) provider_ticker_resets: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Join handles of provider background loops (update /
+    /// watcher / health / initial retry), so close can join
+    /// them instead of only cancelling and hoping.
+    pub(crate) provider_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub(crate) rule_sets_state: ruleset::RuleSetsState,
     pub(crate) rule_sets_started: Mutex<bool>,
+    /// Rule-set background lifecycle: one updater/watcher per
+    /// tag per generation. A failed start cancels the
+    /// generation (loops exit on the notify) and clears the
+    /// registry, so a retry cannot stack duplicate updaters.
+    pub(crate) rule_sets_generation: Mutex<u64>,
+    pub(crate) rule_set_loops: Mutex<HashMap<String, u64>>,
+    pub(crate) rule_sets_cancel: Mutex<Arc<tokio::sync::Notify>>,
     /// Per-tag fetch gate (official rule_set_remote.go
     /// fetchGate): concurrent refreshes queue, not reject.
     pub(crate) rule_sets_fetch_locks:

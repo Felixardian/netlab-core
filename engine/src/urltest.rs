@@ -310,17 +310,23 @@ impl Engine {
         if state.loop_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let engine = self.clone();
+        // Weak: the loop must not keep the engine alive
+        // (strong Arc here formed an engine<->loop cycle that
+        // only idle_timeout eventually broke).
+        let weak = Arc::downgrade(self);
         common::spawn_scoped(async move {
             let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart: initial check, then ticker every interval;
             // stop when idle beyond idle_timeout (loopCheck).
+            let Some(engine) = weak.upgrade() else { return };
             let _ = engine.urltest_run(&tag, &state).await;
+            drop(engine);
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
                     return;
                 }
+                let Some(engine) = weak.upgrade() else { return };
                 let _ = engine.urltest_run(&tag, &state).await;
             }
         });
@@ -920,17 +926,21 @@ impl Engine {
         if state.loop_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let engine = self.clone();
+        let weak = Arc::downgrade(self);
         common::spawn_scoped(async move {
             let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart initial check, Touch ticker every interval,
-            // stop when idle beyond idle_timeout.
+            // stop when idle beyond idle_timeout. Weak like
+            // urltest: no engine<->loop strong cycle.
+            let Some(engine) = weak.upgrade() else { return };
             let _ = engine.loadbalance_run(&tag, &state).await;
+            drop(engine);
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
                     return;
                 }
+                let Some(engine) = weak.upgrade() else { return };
                 let _ = engine.loadbalance_run(&tag, &state).await;
             }
         });

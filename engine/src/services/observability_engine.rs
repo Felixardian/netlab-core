@@ -90,7 +90,7 @@ impl Engine {
         };
         let (head, body) = match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/debug/gc") => {
-                tokio::task::spawn_blocking(free_os_memory);
+                spawn_free_os_memory();
                 respond(204, "text/plain", Vec::new())
             }
             ("GET", "/debug/memory") => {
@@ -203,7 +203,7 @@ fn apply_debug_knobs(engine: &Arc<Engine>, debug: &option::DebugOptions) -> Vec<
                 if over_limit || over_growth {
                     // debug.FreeOSMemory analogue: the only
                     // lever a Rust allocator exposes.
-                    tokio::task::spawn_blocking(free_os_memory);
+                    spawn_free_os_memory();
                     baseline = process_memory_bytes();
                     if last_warn.elapsed() >= Duration::from_secs(60) {
                         last_warn = Instant::now();

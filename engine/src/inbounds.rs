@@ -792,6 +792,10 @@ impl Engine {
         let tag = inbound.tag.clone();
         let udp_timeout = listen.udp_timeout_duration();
         let listen_dialer = listen.dialer.clone();
+        // Unified UDP dispatch gate: per-inbound + global
+        // caps, excess drops counted (no unbounded per-packet
+        // tasks).
+        let gate = Arc::new(common::UdpGate::new(256));
         common::spawn_scoped(async move {
             let mut buf = vec![0u8; 65536];
             loop {
@@ -806,11 +810,15 @@ impl Engine {
                         continue;
                     }
                 };
+                let Some(permit) = common::udp_dispatch_permit(&gate) else {
+                    continue;
+                };
                 let payload = buf[..n].to_vec();
                 let engine = engine.clone();
                 let tag = tag.clone();
                 let listen_dialer = listen_dialer.clone();
                 common::spawn_scoped(async move {
+                    let _permit = permit;
                     let (reply_tx, mut reply_rx) =
                         tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(64);
                     // Write-back from each reply's actual source:
@@ -950,11 +958,18 @@ impl Engine {
         let override_address = override_address.clone();
         let override_port = *override_port;
         let udp_timeout = listen.udp_timeout_duration();
+        let gate = Arc::new(common::UdpGate::new(256));
         common::spawn_scoped(async move {
             let mut buf = vec![0u8; 65536];
             loop {
                 let Ok((n, source)) = socket.recv_from(&mut buf).await else {
                     break;
+                };
+                // Bounded concurrency (was serial: one slow
+                // forward stalled every later packet) under
+                // the same unified gate as tproxy/SS-dynamic.
+                let Some(permit) = common::udp_dispatch_permit(&gate) else {
+                    continue;
                 };
                 let payload = buf[..n].to_vec();
                 let dst = common::UdpAddr {
@@ -977,17 +992,22 @@ impl Engine {
                         }
                     });
                 }
-                let _ = server::forward_udp(
-                    &engine,
-                    &tag,
-                    source,
-                    &dst,
-                    &payload,
-                    udp_timeout,
-                    adapter::ReplySink::Channel(reply_tx),
-                    None,
-                )
-                .await;
+                let engine = engine.clone();
+                let tag = tag.clone();
+                common::spawn_scoped(async move {
+                    let _permit = permit;
+                    let _ = server::forward_udp(
+                        &engine,
+                        &tag,
+                        source,
+                        &dst,
+                        &payload,
+                        udp_timeout,
+                        adapter::ReplySink::Channel(reply_tx),
+                        None,
+                    )
+                    .await;
+                });
             }
         });
         Ok(addr)

@@ -137,8 +137,12 @@ impl Engine {
             providers_initial_notify: tokio::sync::Notify::new(),
             providers_cancel: Mutex::new(Arc::new(provider::ProviderCancel::new())),
             provider_ticker_resets: Mutex::new(HashMap::new()),
+            provider_tasks: Mutex::new(Vec::new()),
             rule_sets_state: Mutex::new(HashMap::new()),
             rule_sets_started: Mutex::new(false),
+            rule_sets_generation: Mutex::new(0),
+            rule_set_loops: Mutex::new(HashMap::new()),
+            rule_sets_cancel: Mutex::new(Arc::new(tokio::sync::Notify::new())),
             rule_sets_fetch_locks: Mutex::new(HashMap::new()),
             host_environment: Mutex::new(common::HostEnvironment::default()),
             reject_triggers: Mutex::new(HashMap::new()),
@@ -219,6 +223,29 @@ impl Engine {
     /// through here (or is spawned from scoped work via
     /// `common::spawn_scoped`), so consumers always see
     /// this engine's store/offset — never another engine's.
+    /// Engine task lifecycle (TaskTracker + CancellationToken
+    /// in the engine scope): every spawn_scoped task of this
+    /// engine — inbound listeners, connections, UDP workers,
+    /// background services — is registered. Stop order: close
+    /// entrances/services first (close_providers/close_ntp/
+    /// close_endpoints/TUN shutdown), then close_tasks +
+    /// bounded wait_tasks, then runtime shutdown.
+    pub fn close_tasks(&self) {
+        self.scope.close_tasks();
+    }
+
+    pub async fn wait_tasks(&self, timeout: std::time::Duration) -> bool {
+        self.scope.wait_tasks(timeout).await
+    }
+
+    pub fn task_count(&self) -> usize {
+        self.scope.task_count()
+    }
+
+    pub fn cancellation_token(&self) -> common::CancellationToken {
+        self.scope.cancellation_token()
+    }
+
     pub(crate) async fn scoped<T>(
         &self,
         future: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>,

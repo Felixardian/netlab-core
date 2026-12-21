@@ -791,15 +791,25 @@ where
     }
     if let Some((server, strategy)) = target.meta.domain_resolver.clone() {
         if target.host.parse::<std::net::IpAddr>().is_err() {
-            let ips = engine
-                .resolve_domain(
+            // Outer unified deadline: each DNS exchange has
+            // its own total deadline internally, but CNAME
+            // chasing starts a fresh exchange per hop, so
+            // without a relay-level bound a long chain stacks
+            // per-hop timeouts. dns_hijack_timeout() is the
+            // configured worst-case exchange bound (same one
+            // the TUN hijack outer timeout uses).
+            let ips = tokio::time::timeout(
+                engine.dns_hijack_timeout(),
+                engine.resolve_domain(
                     &target.host,
                     server.as_deref(),
                     strategy.as_deref(),
                     &target.inbound,
                     true,
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
             if let Some(ip) = ips.first() {
                 if target.meta.sniffed_domain.is_none() {
                     target.meta.sniffed_domain = Some(target.host.clone());
@@ -1037,7 +1047,20 @@ async fn handle_mux_stream_inner(
         )
         .await;
     }
-    writer.abort();
+    // Close our reply sender, give the writer a bounded
+    // grace to flush queued replies, then abort if the NAT
+    // session still holds a sink clone keeping the channel
+    // open; always join so teardown has a completion
+    // barrier instead of a fire-and-forget abort.
+    drop(sink);
+    let mut writer = writer;
+    if tokio::time::timeout(std::time::Duration::from_millis(500), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+        let _ = writer.await;
+    }
 }
 
 /// UoT server session (sing common/uot server.go + conn.go):
@@ -1059,89 +1082,122 @@ pub async fn handle_uot_server(
     let bound = is_connect || version == 1;
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
-    common::spawn_scoped(async move {
-        while let Some((src, data)) = reply_rx.recv().await {
-            if data.len() > u16::MAX as usize {
-                continue;
-            }
-            let mut frame = Vec::new();
-            if !bound {
-                match crate::outbound::udp::uot_addr_encode(&src) {
-                    Ok(addr) => frame.extend_from_slice(&addr),
-                    Err(_) => continue,
+    // Session supervisor: both helper tasks are registered
+    // in one JoinSet and reaped when the main loop exits,
+    // instead of relying on channel/duplex closure alone.
+    // with_engine_scope_opt keeps the scope propagation
+    // spawn_scoped would have provided.
+    let mut supervisor = tokio::task::JoinSet::new();
+    let scope = common::current_engine_scope();
+    supervisor.spawn(common::with_engine_scope_opt(
+        scope.clone(),
+        Box::pin(async move {
+            while let Some((src, data)) = reply_rx.recv().await {
+                if data.len() > u16::MAX as usize {
+                    continue;
+                }
+                let mut frame = Vec::new();
+                if !bound {
+                    match crate::outbound::udp::uot_addr_encode(&src) {
+                        Ok(addr) => frame.extend_from_slice(&addr),
+                        Err(_) => continue,
+                    }
+                }
+                frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&data);
+                if wr.write_all(&frame).await.is_err() {
+                    break;
                 }
             }
-            frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            frame.extend_from_slice(&data);
-            if wr.write_all(&frame).await.is_err() {
-                break;
-            }
-        }
-        let _ = wr.shutdown().await;
-    });
+            let _ = wr.shutdown().await;
+        }),
+    ));
     // ReadHalf is not a BoxStream; bridge for addr parsing.
     let (mut app, bridge) = tokio::io::duplex(64 * 1024);
-    common::spawn_scoped(async move {
-        let _ = tokio::io::copy(&mut rd, &mut app).await;
-        let _ = app.shutdown().await;
-    });
+    supervisor.spawn(common::with_engine_scope_opt(
+        scope,
+        Box::pin(async move {
+            let _ = tokio::io::copy(&mut rd, &mut app).await;
+            let _ = app.shutdown().await;
+        }),
+    ));
     let mut stream: BoxStream = Box::pin(bridge);
-    loop {
-        let (dst, payload) = if bound {
-            let mut len = [0u8; 2];
-            if stream.read_exact(&mut len).await.is_err() {
-                return Ok(());
-            }
-            let payload = read_exact_vec(&mut stream, u16::from_be_bytes(len) as usize).await?;
-            (destination.clone(), payload)
-        } else {
-            // AddrParser address: family 0=v4, 1=v6, 2=domain.
-            let family = match read_exact_vec(&mut stream, 1).await {
-                Ok(bytes) => bytes[0],
-                Err(_) => return Ok(()),
-            };
-            let host = match family {
-                0 => {
-                    let b = read_exact_vec(&mut stream, 4).await?;
-                    std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()
+    let result: Result<(), CoreError> = async {
+        loop {
+            let (dst, payload) = if bound {
+                let mut len = [0u8; 2];
+                if stream.read_exact(&mut len).await.is_err() {
+                    break Ok(());
                 }
-                1 => {
-                    let b = read_exact_vec(&mut stream, 16).await?;
-                    let mut octets = [0u8; 16];
-                    octets.copy_from_slice(&b);
-                    std::net::Ipv6Addr::from(octets).to_string()
-                }
-                2 => {
-                    let len = read_exact_vec(&mut stream, 1).await?[0] as usize;
-                    String::from_utf8_lossy(&read_exact_vec(&mut stream, len).await?).into_owned()
-                }
-                other => return Err(msg(format!("uot: unknown address family {other}"))),
+                let payload = read_exact_vec(&mut stream, u16::from_be_bytes(len) as usize).await?;
+                (destination.clone(), payload)
+            } else {
+                // AddrParser address: family 0=v4, 1=v6, 2=domain.
+                let family = match read_exact_vec(&mut stream, 1).await {
+                    Ok(bytes) => bytes[0],
+                    Err(_) => return Ok(()),
+                };
+                let host = match family {
+                    0 => {
+                        let b = read_exact_vec(&mut stream, 4).await?;
+                        std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()
+                    }
+                    1 => {
+                        let b = read_exact_vec(&mut stream, 16).await?;
+                        let mut octets = [0u8; 16];
+                        octets.copy_from_slice(&b);
+                        std::net::Ipv6Addr::from(octets).to_string()
+                    }
+                    2 => {
+                        let len = read_exact_vec(&mut stream, 1).await?[0] as usize;
+                        String::from_utf8_lossy(&read_exact_vec(&mut stream, len).await?)
+                            .into_owned()
+                    }
+                    other => break Err(msg(format!("uot: unknown address family {other}"))),
+                };
+                let port_bytes = read_exact_vec(&mut stream, 2).await?;
+                let dst = UdpAddr {
+                    host,
+                    port: u16::from_be_bytes([port_bytes[0], port_bytes[1]]),
+                };
+                let len_bytes = read_exact_vec(&mut stream, 2).await?;
+                let payload = read_exact_vec(
+                    &mut stream,
+                    u16::from_be_bytes(len_bytes.try_into().unwrap()) as usize,
+                )
+                .await?;
+                (dst, payload)
             };
-            let port_bytes = read_exact_vec(&mut stream, 2).await?;
-            let dst = UdpAddr {
-                host,
-                port: u16::from_be_bytes([port_bytes[0], port_bytes[1]]),
-            };
-            let len_bytes = read_exact_vec(&mut stream, 2).await?;
-            let payload = read_exact_vec(
-                &mut stream,
-                u16::from_be_bytes(len_bytes.try_into().unwrap()) as usize,
+            forward_udp(
+                &engine,
+                tag,
+                source,
+                &dst,
+                &payload,
+                std::time::Duration::from_secs(300),
+                ReplySink::Channel(reply_tx.clone()),
+                user.as_deref(),
             )
             .await?;
-            (dst, payload)
-        };
-        forward_udp(
-            &engine,
-            tag,
-            source,
-            &dst,
-            &payload,
-            std::time::Duration::from_secs(300),
-            ReplySink::Channel(reply_tx.clone()),
-            user.as_deref(),
-        )
-        .await?;
+        }
     }
+    .await;
+    // Reap helpers: closing our reply sender and the bridge
+    // lets both tasks exit on their own in the common case;
+    // a NAT-held sink clone or an idle client read half can
+    // keep one alive, so bound the grace then abort_all and
+    // drain — session teardown always joins its tasks.
+    drop(reply_tx);
+    drop(stream);
+    let reap = async { while supervisor.join_next().await.is_some() {} };
+    if tokio::time::timeout(std::time::Duration::from_millis(500), reap)
+        .await
+        .is_err()
+    {
+        supervisor.abort_all();
+        while supervisor.join_next().await.is_some() {}
+    }
+    result
 }
 
 /// UDP forward helper for server inbounds: one packet in,
@@ -2154,6 +2210,10 @@ pub async fn serve_shadowsocks_udp_dynamic(
     timeout: std::time::Duration,
 ) {
     let mut buf = vec![0u8; 65_536];
+    // Unified UDP dispatch gate (per-inbound + global caps,
+    // counted drops): per-packet tasks are bounded here as
+    // at the tproxy/direct entrances.
+    let gate = Arc::new(common::UdpGate::new(256));
     let mut sessions: std::collections::HashMap<SocketAddr, std::time::Instant> =
         std::collections::HashMap::new();
     loop {
@@ -2185,6 +2245,9 @@ pub async fn serve_shadowsocks_udp_dynamic(
             sessions.insert(source, now);
             tracker.count_udp(&user_name, true, payload.len());
         }
+        let Some(permit) = common::udp_dispatch_permit(&gate) else {
+            continue;
+        };
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
         {
             let socket = socket.clone();
@@ -2205,6 +2268,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
         let tag = tag.clone();
         let user = (!user_name.is_empty()).then(|| user_name.clone());
         common::spawn_scoped(async move {
+            let _permit = permit;
             let _ = forward_udp(
                 &engine,
                 &tag,

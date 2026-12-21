@@ -514,3 +514,26 @@ AddrParser, sing-vmess AddressSerializer); non-UTF-8 or empty
 domains are now rejected explicitly instead of lossy-replaced
 into a different name (stricter deviation; valid domains are
 ASCII/punycode). Real-device unverified.
+
+Addendum 2026-12-22 (external review TCP/UDP lifecycle):
+engine-scope TaskTracker+CancellationToken registers every
+spawn_scoped task (listeners/connections/UDP workers/
+services); stop closes entrances, joins provider loops,
+cancels+drain bounded, runtime shutdown last; spawns after
+close rejected. Unified UDP dispatch gate (per-inbound 256
++ global 1024, counted drops) at tproxy/direct/SS-dynamic;
+direct UDP bounded-concurrent instead of serial.
+domain_resolver pre-resolve bounded by dns_hijack_timeout
+(each exchange already had an internal deadline; CNAME
+chasing stacked per-hop deadlines). Mux UDP writer and UoT
+helpers join with bounded grace. Provider close gains a
+join barrier (cancel mechanism unchanged). NTP first sync
+races close like periodic sync; exchange total bound covers
+DNS/dial. Rule-set start prechecks before spawning loops,
+one loop per tag per generation, failed start cancels the
+generation, cache writes atomic with logged errors.
+URLTest/LoadBalance loops hold Weak engine. spawn_blocking
+audit: mptcp poll owns a dup fd, local-DNS platform
+exchanges capped in-flight, free_os_memory single-flight;
+tailscale sidecar blocking calls hold Arc<Sidecar> and are
+awaited, concurrent close-vs-call thread-safety unverified.

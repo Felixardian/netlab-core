@@ -207,6 +207,21 @@ pub(crate) fn process_thread_count() -> u64 {
 
 /// debug.FreeOSMemory equivalent: return free heap pages to
 /// the OS where the allocator supports it.
+/// Fire-and-forget spawn_blocking(free_os_memory) with an
+/// in-flight guard: the watchdog ticks every second and
+/// /debug/gc is unauthenticated-rate, so without this a
+/// slow trim stacks blocking tasks.
+pub(crate) fn spawn_free_os_memory() {
+    static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tokio::task::spawn_blocking(|| {
+        free_os_memory();
+        IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
 pub(crate) fn free_os_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {

@@ -8,6 +8,7 @@ pub mod local_dns;
 pub mod log;
 pub mod platform;
 pub mod stream;
+pub mod tasks;
 pub mod time;
 
 pub use addr::{
@@ -71,6 +72,7 @@ pub fn base64_encode(data: &[u8]) -> String {
     }
     out
 }
+pub use tasks::{udp_dispatch_permit, CancellationToken, TaskTracker, UdpGate, UdpPermit};
 pub use time::{
     current_engine_scope, spawn_local_scoped, spawn_scoped, time_now, time_offset_nanos,
     unix_now_nanos, unix_now_secs, with_engine_scope, with_engine_scope_opt,

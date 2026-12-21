@@ -129,6 +129,50 @@ async fn close_hook_stops_ticker_loop() {
     server_task.abort();
 }
 
+#[tokio::test]
+async fn close_during_first_sync_aborts_promptly() {
+    // First sync against a silent server would otherwise sit
+    // in the exchange until its deadline; close_ntp during
+    // it must return start_ntp promptly and not spawn the
+    // ticker.
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicU64::new(0));
+    let counter = requests.clone();
+    let server_task = common::spawn_scoped(async move {
+        let mut buf = [0u8; 512];
+        while server.recv_from(&mut buf).await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // Never reply.
+        }
+    });
+    let options = option::parse(&format!(
+        r#"{{"ntp":{{"enabled":true,"server":"127.0.0.1",
+            "server_port":{port},"interval":"200ms"}}}}"#
+    ))
+    .unwrap();
+    let engine = Arc::new(Engine::new(options));
+    let starter = {
+        let engine = engine.clone();
+        common::spawn_scoped(async move { engine.start_ntp().await })
+    };
+    for _ in 0..50 {
+        if requests.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "first sync in flight");
+    engine.close_ntp();
+    tokio::time::timeout(Duration::from_secs(2), starter)
+        .await
+        .expect("start_ntp returns promptly after close")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "no ticker after close");
+    server_task.abort();
+}
+
 #[test]
 fn detour_provider_dependency_detection() {
     // N3: first sync defers only when the detour can resolve

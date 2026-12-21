@@ -323,8 +323,15 @@ impl ServiceInner {
                 // start attempt fails Address already in use
                 // against this half-started instance.
                 let held: Vec<std::net::SocketAddr> = engine.clash_api_addr().into_iter().collect();
-                engine.close_providers();
                 engine.close_ntp();
+                runtime.block_on(async {
+                    // Join provider loops, then cancel + drain
+                    // every registered task before the runtime
+                    // goes away.
+                    engine.close_providers_joined(Duration::from_secs(2)).await;
+                    engine.close_tasks();
+                    engine.wait_tasks(Duration::from_secs(2)).await;
+                });
                 runtime.shutdown_timeout(Duration::from_secs(3));
                 wait_listen_ports_free(&held, Duration::from_secs(2));
                 // A failed start leaves a half-started engine;
@@ -373,10 +380,18 @@ impl ServiceInner {
         // cache over the next instance's) while the runtime
         // drains.
         if let Some(engine) = &self.engine {
-            engine.close_providers();
             engine.close_ntp();
         }
         if let Some(runtime) = self.runtime.take() {
+            // Close entrances/services first, join provider
+            // loops, then cancel the task generation and wait
+            // bounded for it to drain; runtime shutdown last.
+            if let Some(engine) = &self.engine {
+                let engine = engine.clone();
+                runtime.block_on(async move {
+                    engine.close_providers_joined(Duration::from_secs(2)).await;
+                });
+            }
             // Graceful endpoint teardown (IKEv2 Delete on
             // the current SA) before the runtime drains, so
             // the peer drops the SA now instead of at DPD
@@ -397,6 +412,13 @@ impl ServiceInner {
                         }
                     })
                     .await;
+                });
+            }
+            if let Some(engine) = &self.engine {
+                let engine = engine.clone();
+                runtime.block_on(async move {
+                    engine.close_tasks();
+                    engine.wait_tasks(Duration::from_secs(2)).await;
                 });
             }
             runtime.shutdown_timeout(Duration::from_secs(2));

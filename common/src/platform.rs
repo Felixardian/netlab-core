@@ -1628,14 +1628,19 @@ async fn connect_mptcp(
     match connect_result {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            let fd = stream.as_raw_fd();
+            // Own a dup in the blocking task: capturing the raw
+            // fd would dangle (and possibly alias a reused fd)
+            // if this future is cancelled and `stream` dropped
+            // while poll is still running.
+            let poll_stream = stream.try_clone()?;
             tokio::task::spawn_blocking(move || {
+                let fd = poll_stream.as_raw_fd();
                 let mut pfd = libc::pollfd {
                     fd,
                     events: libc::POLLOUT,
                     revents: 0,
                 };
-                // SAFETY: poll on owned fd; stream kept alive by caller scope below.
+                // SAFETY: poll on the dup owned by this task.
                 let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
                 if rc <= 0 {
                     return Err(io::Error::new(

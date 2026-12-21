@@ -387,7 +387,11 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
         for (_, handle) in tun_handles {
             handle.shutdown().await;
         }
-        engine.close_providers();
+        engine
+            .close_providers_joined(std::time::Duration::from_secs(2))
+            .await;
+        engine.close_tasks();
+        engine.wait_tasks(std::time::Duration::from_secs(2)).await;
         engine.shutdown_bridges();
         Ok::<_, String>(signal)
     });
