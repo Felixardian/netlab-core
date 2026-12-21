@@ -1019,7 +1019,10 @@ async fn remote_provider_initial_stall_fatal_without_cache() {
     // No cache + stalled endpoint: startup fails (fatal).
     let engine = Engine::new(option::parse(&json).unwrap());
     let err = engine.start_providers().await.unwrap_err();
-    assert!(err.to_string().contains("initial outbound provider"), "{err}");
+    assert!(
+        err.to_string().contains("initial outbound provider"),
+        "{err}"
+    );
     drop(engine);
     // Endpoint recovers: fresh start fetches + writes cache.
     state.lock().unwrap().status = 200;

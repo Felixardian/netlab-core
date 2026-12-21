@@ -1719,6 +1719,7 @@ mod tests {
                 Some("direct"),
                 &None,
                 &cancel,
+                false,
             )
             .await
             .unwrap_err()
