@@ -217,4 +217,4 @@
 | 差异及影响 | 合法配置下载全挂且无明确报错，长期误诊为 DNS/detour 问题，P1 |
 | 测试/复现方法 | `box/tests/http_client.rs` `http2_zero_windows_mean_unset`：本地 TLS h2 服务端，version:2 与 version 缺省各带双窗口 0 拉 provider body（证据层级：本地 h2 服务端互操作，非真机） |
 | 是否确认偏差 | 已真机+源码验证 |
-| 修复优先级/处理决定 | P1 + 修复中（解析层 0→未设置 + 全部未过滤消费者防御过滤；待 CI 双绿后标 Resolved，真机原配置复验待用户） |
+| 修复优先级/处理决定 | P1 + Resolved（解析层 0→未设置 + 全部未过滤消费者防御过滤；`b2eed62` CI+Interop+Parity Smoke+TLS Contract 四绿，回归测试 PASS；真机原配置复验待用户） |
