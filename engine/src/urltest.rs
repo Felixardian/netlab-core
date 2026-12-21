@@ -747,37 +747,46 @@ impl Engine {
             let url = url.to_string();
             let semaphore = semaphore.clone();
             let detour_gate = self.probe_detour_gate(member.as_str());
-            set.spawn(async move {
-                // Detour gate first (2 per front proxy): a
-                // member queued on its front must not hold an
-                // engine-wide slot and starve other members.
-                // Queueing happens before probe_timeout, so
-                // the per-probe budget is not burned waiting.
-                let _detour_permit = match &detour_gate {
-                    Some(gate) => gate.clone().acquire_owned().await.ok(),
-                    None => None,
-                };
-                let _permit = semaphore.acquire_owned().await.ok();
-                // Log the failure reason: silently dropping it
-                // made "many nodes cannot be speed-tested"
-                // undiagnosable from the device log (DNS,
-                // connect, TLS and handshake failures all
-                // looked identical — no delay).
-                let (delay, failure) = match engine.probe_timeout(&member, &url, timeout).await {
-                    Ok(delay) => (Some(delay), None),
-                    Err(error) => {
-                        let descriptor = member_descriptor(&engine, &member);
-                        let summary = probe_error_summary(&error.to_string());
-                        engine.log_tagged(
-                            common::LogLevel::Warn,
-                            &engine.outbound_log_tag(&member),
-                            format!("urltest probe failed {descriptor} {summary}"),
-                        );
-                        (None, Some(summary))
-                    }
-                };
-                (member, delay, failure)
-            });
+            // JoinSet::spawn drops the engine scope task-local:
+            // the probe's inner TLS then misses the configured
+            // certificate pool (custom CA) and time offset.
+            // Capture and reinstall it per probe.
+            let scope = common::current_engine_scope();
+            set.spawn(common::with_engine_scope_opt(
+                scope,
+                Box::pin(async move {
+                    // Detour gate first (2 per front proxy): a
+                    // member queued on its front must not hold an
+                    // engine-wide slot and starve other members.
+                    // Queueing happens before probe_timeout, so
+                    // the per-probe budget is not burned waiting.
+                    let _detour_permit = match &detour_gate {
+                        Some(gate) => gate.clone().acquire_owned().await.ok(),
+                        None => None,
+                    };
+                    let _permit = semaphore.acquire_owned().await.ok();
+                    // Log the failure reason: silently dropping it
+                    // made "many nodes cannot be speed-tested"
+                    // undiagnosable from the device log (DNS,
+                    // connect, TLS and handshake failures all
+                    // looked identical — no delay).
+                    let (delay, failure) = match engine.probe_timeout(&member, &url, timeout).await
+                    {
+                        Ok(delay) => (Some(delay), None),
+                        Err(error) => {
+                            let descriptor = member_descriptor(&engine, &member);
+                            let summary = probe_error_summary(&error.to_string());
+                            engine.log_tagged(
+                                common::LogLevel::Warn,
+                                &engine.outbound_log_tag(&member),
+                                format!("urltest probe failed {descriptor} {summary}"),
+                            );
+                            (None, Some(summary))
+                        }
+                    };
+                    (member, delay, failure)
+                }),
+            ));
         }
         let mut results: HashMap<String, Option<u16>> = HashMap::new();
         let mut failures: HashMap<String, usize> = HashMap::new();

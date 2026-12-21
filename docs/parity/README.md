@@ -661,3 +661,23 @@ with negative tests (90).
   106 (86 supplement): static rustls inbound and ECH
   load_server_signer verify cert/key pairing via
   CertifiedKey::keys_match, mismatched-pair tests both.
+
+Addendum 2026-12-22 (Vision detour urltest): device evidence
+showed domestic HTTP/VMess members through the same HTTP
+detour front probe fine while VLESS Vision/REALITY members
+mostly fail urltest with phase=head tls-decrypt yet carry
+real traffic. Root cause: the probe's inner TLS Finished
+record alone is the first application-data chunk, so it
+became the padding-direct block and the queued HEAD record
+followed raw after the 5ms pause; a detour front / cellular
+uplink buffering longer than the pause coalesces direct
+record + raw HEAD into one segment at the server splice
+switch. Fix: a small first application-data chunk merges
+the next queued chunk into the direct block (20ms window),
+so no raw bytes follow until the peer answers; regression
+test `uplink_direct_merges_queued_head_record`. Also
+probe batch tasks now reinstall the engine scope (JoinSet
+spawn dropped it, so probe inner TLS missed the configured
+certificate pool). Evidence: unit regression + CI/Interop;
+real-device detour batch retest still pending, not claimed
+closed on device.

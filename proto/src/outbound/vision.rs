@@ -288,13 +288,12 @@ fn wrap_vless(
                     break;
                 }
                 Ok(n) => {
-                    let mut owned: Vec<u8>;
-                    let data: &[u8] = if pending_prefix.is_empty() {
-                        &buf[..n]
+                    let mut data: Vec<u8> = if pending_prefix.is_empty() {
+                        buf[..n].to_vec()
                     } else {
-                        owned = std::mem::take(&mut pending_prefix);
+                        let mut owned = std::mem::take(&mut pending_prefix);
                         owned.extend_from_slice(&buf[..n]);
-                        &owned
+                        owned
                     };
                     if is_padding
                         && data.len() <= 6
@@ -305,14 +304,14 @@ fn wrap_vless(
                         continue;
                     }
                     if !is_padding {
-                        if wr.write_all(data).await.is_err() {
+                        if wr.write_all(&data).await.is_err() {
                             break;
                         }
                         continue;
                     }
                     let (is_tls, is_tls12, enable_xtls, packets_left) = {
                         let mut f = write_filter.lock().unwrap();
-                        f.filter_write(data);
+                        f.filter_write(&data);
                         (
                             f.is_tls,
                             f.is_tls12_or_above,
@@ -334,7 +333,7 @@ fn wrap_vless(
                     // needs the splice handover; without it
                     // (server side, transports) end padding
                     // inside the outer TLS instead.
-                    let is_app_data = starts_app_data(data);
+                    let is_app_data = starts_app_data(&data);
                     let command = if is_tls && is_app_data {
                         if enable_xtls && splice_write.as_ref().is_some_and(|s| s.bridge_armed()) {
                             COMMAND_DIRECT
@@ -360,7 +359,41 @@ fn wrap_vless(
                     // follows it in the same write; raw bytes
                     // only start with the next chunk, after
                     // the barrier below.
-                    let block = padding_block(write_uuid.as_ref(), command, data, is_tls);
+                    //
+                    // Probe-shaped traffic breaks that shape:
+                    // the inner TLS Finished record alone is
+                    // the first application-data chunk, and
+                    // the HEAD record is already queued behind
+                    // it. Sending Finished as the direct block
+                    // puts HEAD on the wire raw 5ms later; a
+                    // detour front proxy / cellular uplink
+                    // that buffers longer than the pause then
+                    // coalesces direct record + raw HEAD into
+                    // one segment, and the server's TLS
+                    // read-ahead strands the raw record across
+                    // its splice switch (device: urltest
+                    // phase=head tls-decrypt en masse via
+                    // detour, real traffic fine). Merge any
+                    // chunk that arrives within a short window
+                    // into the direct block itself, so no raw
+                    // bytes follow it until the peer answers.
+                    // Only for a small first chunk (Finished-
+                    // sized); a large first write goes direct
+                    // immediately.
+                    if command == COMMAND_DIRECT && data.len() < 512 {
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(20);
+                        let mut more = [0u8; CHUNK];
+                        let want = (CHUNK - data.len()).min(more.len());
+                        if let Ok(Ok(m)) =
+                            tokio::time::timeout_at(deadline, app_rd.read(&mut more[..want])).await
+                        {
+                            // One merged record is enough: the
+                            // queued HEAD is in.
+                            data.extend_from_slice(&more[..m]);
+                        }
+                    }
+                    let block = padding_block(write_uuid.as_ref(), command, &data, is_tls);
                     write_uuid = None;
                     if wr.write_all(&block).await.is_err() {
                         break;
@@ -857,6 +890,77 @@ mod tests {
         let mut raw = [0u8; 10];
         server.read_exact(&mut raw).await.unwrap();
         assert_eq!(&raw, b"raw-uplink");
+    }
+
+    #[tokio::test]
+    async fn uplink_direct_merges_queued_head_record() {
+        // Probe shape: inner Finished record alone is the
+        // first application-data chunk, HEAD record queued
+        // right behind it. The direct block must carry
+        // both; HEAD raw behind the direct record races a
+        // detour front that coalesces the two into one
+        // segment at the server splice switch.
+        let uuid = [13u8; 16];
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let splice = common::VisionSplice::new();
+        splice.set_bridge_armed();
+        let mut stream = common::with_vision_splice(splice.clone(), async move {
+            wrap_vless_response(Box::pin(client), Some(uuid), 0)
+        })
+        .await;
+        let mut hello = vec![22u8, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3];
+        hello.resize(43, 0);
+        hello.push(32);
+        hello.resize(43 + 1 + 32, 0);
+        hello.extend_from_slice(&[0x13, 0x01]);
+        hello.push(0);
+        hello.extend_from_slice(&6u16.to_be_bytes());
+        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        let record_len = (hello.len() - 5) as u16;
+        hello[3..5].copy_from_slice(&record_len.to_be_bytes());
+        let hs_len = (hello.len() - 9) as u32;
+        hello[6..9].copy_from_slice(&hs_len.to_be_bytes()[1..]);
+        let mut wire = vec![0u8, 0];
+        wire.extend_from_slice(&uuid);
+        wire.push(COMMAND_CONTINUE);
+        wire.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&hello);
+        server.write_all(&wire).await.unwrap();
+        let mut got = vec![0u8; hello.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        // ClientHello uplink (continue), then Finished and
+        // HEAD as separate writes back to back.
+        let mut client_hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
+        client_hello.resize(64, 0);
+        stream.write_all(&client_hello).await.unwrap();
+        let finished = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
+        let head = [23u8, 3, 3, 0, 4, 5, 6, 7, 8];
+        stream.write_all(&finished).await.unwrap();
+        stream.write_all(&head).await.unwrap();
+        // First block: ClientHello continue.
+        let mut block_head = [0u8; 21];
+        server.read_exact(&mut block_head).await.unwrap();
+        assert_eq!(block_head[16], COMMAND_CONTINUE);
+        let content = u16::from_be_bytes([block_head[17], block_head[18]]) as usize;
+        let padding = u16::from_be_bytes([block_head[19], block_head[20]]) as usize;
+        let mut rest = vec![0u8; content + padding];
+        server.read_exact(&mut rest).await.unwrap();
+        // Second block: direct carrying Finished+HEAD merged.
+        let mut direct_head = [0u8; 5];
+        server.read_exact(&mut direct_head).await.unwrap();
+        assert_eq!(direct_head[0], COMMAND_DIRECT);
+        let content = u16::from_be_bytes([direct_head[1], direct_head[2]]) as usize;
+        let padding = u16::from_be_bytes([direct_head[3], direct_head[4]]) as usize;
+        assert_eq!(
+            content,
+            finished.len() + head.len(),
+            "queued HEAD must merge into the direct block"
+        );
+        let mut rest = vec![0u8; content + padding];
+        server.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest[..finished.len()], &finished);
+        assert_eq!(&rest[finished.len()..content], &head);
     }
 
     #[test]
