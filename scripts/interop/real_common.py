@@ -418,7 +418,11 @@ def setup_vpn_host_network(echo_ip="10.99.0.1"):
 def dump_diagnostics():
     for cmd in (["ip", "addr"], ["ip", "route"],
                 ["ip", "xfrm", "state"], ["ip", "xfrm", "policy"]):
-        proc = run(cmd, check=False)
+        # xfrm dumps need privilege ("Operation not
+        # permitted" unprivileged); sudo is passwordless in
+        # the privileged real-servers job and check=False
+        # keeps this best-effort elsewhere.
+        proc = sudo(cmd, check=False)
         log(f"$ {' '.join(cmd)}\n{proc.stdout[-3000:]}"
             f"{proc.stderr[-500:]}")
 
