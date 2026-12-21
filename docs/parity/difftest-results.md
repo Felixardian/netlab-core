@@ -22,9 +22,9 @@ wording recorded). Regenerate in CI; do not hand-edit rows.
 | route-final-ok | 0 | 0 | agree | yes | start official=up rust=up |
 | dns-final-dangling | 1 | 1 | agree | no |  |
 | dns-rule-dangling-server | 1 | 1 | agree | no |  |
-| selector-default-not-member | 0 | 1 | DIVERGE | no |  |
+| selector-default-not-member | 0 | 1 | known-diff | no | check-vs-start timing: official selector checkDefault runs at Start, so `check` accepts; Rust validates at parse and rejects earlier (same error at start) |
 | rule-outbound-dangling | 1 | 1 | agree | no |  |
-| rule-set-dangling | 0 | 1 | DIVERGE | no |  |
+| rule-set-dangling | 0 | 1 | known-diff | no | check-vs-start timing: official rule-set reference resolves at router start, so `check` accepts; Rust validates at parse and rejects earlier |
 | mixed-inbound | 0 | 0 | agree | yes |  |
 | socks-outbound | 0 | 0 | agree | yes |  |
 | http-outbound | 0 | 0 | agree | yes |  |
@@ -37,7 +37,7 @@ wording recorded). Regenerate in CI; do not hand-edit rows.
 | tls-min-version-1.0 | 0 | 0 | agree | yes | X4: official accepts TLS 1.0 enum; Rust check may accept (parse) and fail at dial, or reject — record actual |
 | tls-curve-p521 | 0 | 0 | agree | yes | X5: official accepts P521; Rust client path errors at dial time, check may still accept |
 | dns-hosts-predefined | 0 | 0 | agree | yes |  |
-| dns-fakeip | 1 | 0 | DIVERGE | no |  |
+| dns-fakeip | 1 | 1 | agree | no |  |
 | certificate-store-none | 0 | 0 | agree | yes |  |
 | certificate-store-bogus | 1 | 1 | agree | no |  |
 | acme-provider-missing-domain | 1 | 1 | agree | no |  |
@@ -45,52 +45,61 @@ wording recorded). Regenerate in CI; do not hand-edit rows.
 | unknown-field-in-outbound | 1 | 1 | agree | no |  |
 | route-rule-domain-suffix | 0 | 0 | agree | yes |  |
 | experimental-cache-file | 0 | 0 | agree | yes |  |
+| removed-mitm-scripts-modules | 1 | 1 | agree | no | removed 2026-12-20: official base rejects unknown experimental fields; Rust rejects explicitly naming the removed fields — both reject, wording differs |
+| removed-fields-inert | 1 | 0 | known-diff | no | removed 2026-12-20: Rust accepts empty/disabled remnants for stored-profile compat; official base rejects unknown fields |
+| removed-ebpf-inbound | 1 | 1 | agree | no | removed 2026-12-20: Rust rejects explicitly; official base behaviour depends on with_ebpf build tag |
 
 ## Error wording (diverging cases)
 
 - `log-level-invalid` official: create log factory: parse log level: unknown log level: verbose
-  rust: decode config at /tmp/difftest-vp4hgjye/log-level-invalid.json: unknown log level: verbose
-- `unknown-top-key` official: decode config at /tmp/difftest-vp4hgjye/unknown-top-key.json: nosuch: json: unknown field "nosuch"
-  rust: decode config at /tmp/difftest-vp4hgjye/unknown-top-key.json: unknown top-level field: nosuch
-- `unknown-outbound-type` official: decode config at /tmp/difftest-vp4hgjye/unknown-outbound-type.json: outbounds[0]: unknown outbound type: nosuchtype
-  rust: decode config at /tmp/difftest-vp4hgjye/unknown-outbound-type.json: unknown outbound type: nosuchtype
-- `duplicate-outbound-tag` official: decode config at /tmp/difftest-vp4hgjye/duplicate-outbound-tag.json: duplicate outbound/endpoint tag: a
-  rust: decode config at /tmp/difftest-vp4hgjye/duplicate-outbound-tag.json: duplicate outbound tag: a
-- `unknown-inbound-type` official: decode config at /tmp/difftest-vp4hgjye/unknown-inbound-type.json: inbounds[0]: unknown inbound type: nosuchtype
-  rust: decode config at /tmp/difftest-vp4hgjye/unknown-inbound-type.json: unknown inbound type: nosuchtype
-- `listen-port-overflow` official: decode config at /tmp/difftest-vp4hgjye/listen-port-overflow.json: inbounds[0].listen_port: json: cannot unmarshal number 70000 into Go struct field HTTPMixedInboundOptions.ListenOptions.listen_port of type uint16
-  rust: decode config at /tmp/difftest-vp4hgjye/listen-port-overflow.json: inbound mixed.listen_port: wrong type number (official decode error)
+  rust: decode config at /tmp/difftest-6gamptmf/log-level-invalid.json: unknown log level: verbose
+- `unknown-top-key` official: decode config at /tmp/difftest-6gamptmf/unknown-top-key.json: nosuch: json: unknown field "nosuch"
+  rust: decode config at /tmp/difftest-6gamptmf/unknown-top-key.json: unknown top-level field: nosuch
+- `unknown-outbound-type` official: decode config at /tmp/difftest-6gamptmf/unknown-outbound-type.json: outbounds[0]: unknown outbound type: nosuchtype
+  rust: decode config at /tmp/difftest-6gamptmf/unknown-outbound-type.json: unknown outbound type: nosuchtype
+- `duplicate-outbound-tag` official: decode config at /tmp/difftest-6gamptmf/duplicate-outbound-tag.json: duplicate outbound/endpoint tag: a
+  rust: decode config at /tmp/difftest-6gamptmf/duplicate-outbound-tag.json: duplicate outbound tag: a
+- `unknown-inbound-type` official: decode config at /tmp/difftest-6gamptmf/unknown-inbound-type.json: inbounds[0]: unknown inbound type: nosuchtype
+  rust: decode config at /tmp/difftest-6gamptmf/unknown-inbound-type.json: unknown inbound type: nosuchtype
+- `listen-port-overflow` official: decode config at /tmp/difftest-6gamptmf/listen-port-overflow.json: inbounds[0].listen_port: json: cannot unmarshal number 70000 into Go struct field HTTPMixedInboundOptions.ListenOptions.listen_port of type uint16
+  rust: decode config at /tmp/difftest-6gamptmf/listen-port-overflow.json: inbound mixed.listen_port: wrong type number (official decode error); listen_port: wrong type number (expected unsigned 16-bit integer; official decode error)
 - `route-final-dangling` official: default outbound not found: nope
-  rust: decode config at /tmp/difftest-vp4hgjye/route-final-dangling.json: default outbound not found: nope
+  rust: decode config at /tmp/difftest-6gamptmf/route-final-dangling.json: default outbound not found: nope
 - `dns-final-dangling` official: default DNS server not found: nope
-  rust: decode config at /tmp/difftest-vp4hgjye/dns-final-dangling.json: dns final references unknown dns server: nope
+  rust: decode config at /tmp/difftest-6gamptmf/dns-final-dangling.json: dns final references unknown dns server: nope
 - `dns-rule-dangling-server` official: initialize dns router: dns rule[0]: server not found: nope
-  rust: decode config at /tmp/difftest-vp4hgjye/dns-rule-dangling-server.json: dns rule references unknown dns server: nope
+  rust: decode config at /tmp/difftest-6gamptmf/dns-rule-dangling-server.json: dns rule references unknown dns server: nope
 - `selector-default-not-member` official: (none)
-  rust: decode config at /tmp/difftest-vp4hgjye/selector-default-not-member.json: default outbound not found: nope
+  rust: decode config at /tmp/difftest-6gamptmf/selector-default-not-member.json: default outbound not found: nope
 - `rule-outbound-dangling` official: initialize router: rule[0]: outbound not found: nope
-  rust: decode config at /tmp/difftest-vp4hgjye/rule-outbound-dangling.json: rule outbound references unknown outbound: nope
+  rust: decode config at /tmp/difftest-6gamptmf/rule-outbound-dangling.json: rule outbound references unknown outbound: nope
 - `rule-set-dangling` official: (none)
-  rust: decode config at /tmp/difftest-vp4hgjye/rule-set-dangling.json: rule references unknown rule-set: nope (defined rule-sets: none in route.rule_set)
+  rust: decode config at /tmp/difftest-6gamptmf/rule-set-dangling.json: rule references unknown rule-set: nope (defined rule-sets: none in route.rule_set)
 - `shadowsocks-bad-method` official: initialize outbound[0]: unknown method: nosuch
-  rust: decode config at /tmp/difftest-vp4hgjye/shadowsocks-bad-method.json: unknown shadowsocks method: nosuch
+  rust: decode config at /tmp/difftest-6gamptmf/shadowsocks-bad-method.json: unknown shadowsocks method: nosuch
 - `dns-fakeip` official: initialize DNS server[0]: default server cannot be fakeip
-  rust: (none)
+  rust: default server cannot be fakeip
 - `certificate-store-bogus` official: unknown certificate store: bogus
-  rust: decode config at /tmp/difftest-vp4hgjye/certificate-store-bogus.json: unknown certificate store: bogus
+  rust: decode config at /tmp/difftest-6gamptmf/certificate-store-bogus.json: unknown certificate store: bogus
 - `acme-provider-missing-domain` official: initialize certificate provider[0]: missing domain
-  rust: decode config at /tmp/difftest-vp4hgjye/acme-provider-missing-domain.json: missing domain
-- `unknown-field-in-outbound` official: decode config at /tmp/difftest-vp4hgjye/unknown-field-in-outbound.json: outbounds[0].nosuchfield: json: unknown field "nosuchfield"
-  rust: decode config at /tmp/difftest-vp4hgjye/unknown-field-in-outbound.json: direct outbound: unknown/unimplemented fields: nosuchfield
+  rust: decode config at /tmp/difftest-6gamptmf/acme-provider-missing-domain.json: missing domain
+- `unknown-field-in-outbound` official: decode config at /tmp/difftest-6gamptmf/unknown-field-in-outbound.json: outbounds[0].nosuchfield: json: unknown field "nosuchfield"
+  rust: decode config at /tmp/difftest-6gamptmf/unknown-field-in-outbound.json: direct outbound: unknown/unimplemented fields: nosuchfield
+- `removed-mitm-scripts-modules` official: decode config at /tmp/difftest-6gamptmf/removed-mitm-scripts-modules.json: experimental.mitm: json: unknown field "mitm"
+  rust: decode config at /tmp/difftest-6gamptmf/removed-mitm-scripts-modules.json: experimental.mitm, experimental.scripts, experimental.modules: MitM/http_rewrite/scripts/modules were removed from this kernel and are not supported (official sing-box has no such fields); remove them from the configuration
+- `removed-fields-inert` official: decode config at /tmp/difftest-6gamptmf/removed-fields-inert.json: experimental.mitm: json: unknown field "mitm"
+  rust: (none)
+- `removed-ebpf-inbound` official: decode config at /tmp/difftest-6gamptmf/removed-ebpf-inbound.json: inbounds[0]: unknown inbound type: ebpf
+  rust: decode config at /tmp/difftest-6gamptmf/removed-ebpf-inbound.json: ebpf inbound was removed from this kernel and is not supported; remove it from the configuration
 
-## First real run (fc65a22, Interop 50614540091)
+## Rerun 2026-12-21 (41 cases, Interop 50759426515, main 52a0c26)
 
-38 cases: 35 agree, 3 divergences. `dns-fakeip` (official
-rejects a fakeip default server at box.New, Rust `check`
-accepted) was a real gap — fixed by running
-`validate_dns_startup` in `check`. `selector-default-not-member`
-and `rule-set-dangling` are check-vs-start timing: official
-validates at Start so `check` accepts, Rust validates at parse
-and rejects earlier; recorded as known_diff in the corpus.
-Corpus then grew to 41 cases (removed mitm/scripts/modules,
-inert remnants, removed ebpf inbound).
+41 cases: 38 agree, 3 known-diff, 0 diverge. The earlier
+38-case table (35 agree / 3 diverge) is superseded:
+`dns-fakeip` now agrees (both reject, `validate_dns_startup`
+in `check`); `selector-default-not-member` and
+`rule-set-dangling` remain check-vs-start timing known-diffs;
+`removed-fields-inert` is the deliberate stored-profile
+compat difference (Rust accepts empty/disabled remnants of
+removed MitM/modules/scripts, official base rejects unknown
+fields). Check-level agreement is not runtime compatibility.

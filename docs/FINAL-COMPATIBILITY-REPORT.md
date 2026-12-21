@@ -140,7 +140,7 @@ corpus 已扩 41 项，结果文件仍 38 项快照，引用前须 CI 重生成�
 基本关闭 X12 predefined（DS/DNSKEY 等仍报错）；已对齐 X7/X13；
 moot X10。剩余显式报错真缺口 5：X2 REALITY HRR、X3 ShadowTLS
 TLS1.2、X4 TLS 1.0/1.1、X8 vless decryption、X9 v2ray-plugin
-quic；partial 2：X5 curve P521/MLKEM、X6 QUIC disable_sni
+quic；partial 1：X5 curve P521/MLKEM（X6 QUIC disable_sni 已于 2026-12-21 Resolved，ECH 组合限制见台账）
 无 insecure。均明示、无静默。
 
 2026-12-21 外部审查四条（TUN 分片越界、TProxy UDP 回复源、

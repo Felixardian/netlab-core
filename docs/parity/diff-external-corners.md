@@ -76,18 +76,24 @@ for its P-256/P-384 choice.
 Impact: P521/MLKEM-only preference lists fail on the client;
 mixed server lists negotiate a narrower set than configured.
 
-## X6 disable_sni — partial
+## X6 disable_sni — Resolved 2026-12-21
 
 Official: `disable_sni` omits SNI while verification still uses the
 server name (`common/tls/std_client.go` DisableSNI +
 VerifyConnection).
 Rust: implemented on rustls, boring uTLS and ShadowTLS paths
-(SNI omitted, verification name retained). QUIC outbound without
-`insecure` errors explicitly
-(`tls disable_sni without insecure is unimplemented`,
-`proto/src/outbound/quic.rs`).
-Impact: QUIC-based outbounds (hy2/tuic) with disable_sni and
-certificate verification cannot run.
+(SNI omitted, verification name retained). QUIC resolved
+2026-12-21 (f64a07a): rustls `enable_sni=false` in
+`transport/src/tls.rs` tls_client_config, real server_name
+passed through `quic_server_name` in
+`proto/src/outbound/quic.rs` (hy2/tuic + realm); unit test
+`quic_disable_sni_keeps_verify_name`; Interop
+hysteria2-disable-sni rust_to_go + go_to_rust pass
+(50760671438), CI 50760671389 green.
+Limit: ECH+disable_sni over QUIC stays explicit error
+(inner-hello SNI semantics vs official unverified); matrix
+cert is self-signed so insecure stays on there, verify-name
+path is unit-covered, not official-interop covered.
 
 ## X7 SSH host_key_algorithms — aligned (naming edge)
 
@@ -192,7 +198,7 @@ TLS/REALITY handshakes, unlike official.
 | Class | Items |
 |---|---|
 | True gap | X1 QPACK dynamic, X2 REALITY HRR, X3 ShadowTLS 1.2 fallback, X4 TLS 1.0/1.1, X8 vless decryption, X9 v2ray-plugin quic, X14 N4 consumers |
-| Partial | X5 curve_preferences, X6 disable_sni (QUIC), X11 vmess link (provider), X12 predefined record types |
+| Partial | X5 curve_preferences, X11 vmess link (provider), X12 predefined record types |
 | Aligned | X7 SSH host_key_algorithms, X13 fakeip +2 |
 | Official-unsupported | X10 script gRPC streaming |
 
@@ -257,7 +263,7 @@ stated deviation, never a silent drop.
 | X3 ShadowTLS v3 TLS 1.2 fallback | explicit error | v3 requires TLS 1.3 camouflage; v1 forcing aligned |
 | X4 TLS 1.0/1.1 | explicit error | rustls minimum 1.2; parse accepts the enum |
 | X5 curve_preferences | partial, no silent narrowing | P521/MLKEM explicit error client+server (mixed lists too) |
-| X6 disable_sni | partial | rustls/boring/ShadowTLS aligned; QUIC without insecure explicit error |
+| X6 disable_sni | **Resolved 2026-12-21** | QUIC enable_sni=false; ECH+disable_sni QUIC explicit error (limit) |
 | X7 SSH host_key_algorithms | aligned | error timing/text only |
 | X8 vless decryption (server) | explicit error | SBR extension; outbound encryption exists |
 | X9 v2ray-plugin mode=quic | explicit error | websocket mode aligned |
@@ -268,7 +274,7 @@ stated deviation, never a silent drop.
 | X14 N4 NTP consumers | closed with stated deviation | process-global seam vs per-box TimeService |
 
 Remaining true gaps (X2/X3/X4/X8/X9) and partials
-(X5/X6, X12 residual) are deliberate explicit-error
+(X5, X12 residual) are deliberate explicit-error
 deviations, not silent acceptance. Closing any of them
 needs the named implementation work (uTLS-fork HRR
 semantics, TLS 1.2 ShadowTLS path, pre-1.2 TLS stack,

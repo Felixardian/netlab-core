@@ -171,13 +171,13 @@ EP2 on-demand endpoint controller exists, no reference
 manager drives it; S3 resolved SetLink bind interface
 name unmodeled.
 
-### B — explicit error (35)
+### B — explicit error (34)
 
 User-decision group (8): tailscale endpoint, tailcat
 (inbound/outbound/service refs), cloudflared, ebpf
 inbound (removed), experimental.mitm, http_rewrite,
 scripts, modules — plus SSTP pending decision (9th,
-counted in the 35). D5 DNS-server tls sub-fields;
+counted in the 34). D5 DNS-server tls sub-fields;
 D27 endpoint-class DNS servers; EP1 endpoint
 `tcp_congestion_control=bbr` / `gso` off-system;
 EP2 endpoint `system` (and on_demand at start);
@@ -198,7 +198,7 @@ S4 derp verify against real tailscale/tailcat;
 X2 REALITY HelloRetryRequest; X3 ShadowTLS v3 TLS 1.2
 fallback; X4 TLS 1.0/1.1; X5 curve_preferences
 P521/X25519MLKEM768 (mixed lists error naming them);
-X6 QUIC `disable_sni` without insecure; X9 v2ray-plugin
+X9 v2ray-plugin
 `mode=quic`; GEN-01 official fields Rust does not model
 (unknown/unimplemented, never silent); NN7 TUN inbound
 netns; IN-32 TUN platform surface off Linux
@@ -248,6 +248,11 @@ Addendum 2026-12-21: full function-level audit found one
 ledger-external residual, IN-36 hysteria2 inbound
 masquerade proxy form errors at start (B class);
 residual total **91** (40/35/16/0).
+Addendum 2026-12-21 (X6): QUIC `disable_sni` without insecure
+resolved (f64a07a, CI 50760671389 / Interop 50760671438 green,
+hysteria2-disable-sni both directions pass); residual total
+**90** (40/34/16/0). Limit kept in X6 entry: ECH+disable_sni
+over QUIC explicit error, not a separate counted sub-item.
 Evidence for the D fixes: local fmt+clippy clean;
 CI + Interop run ids recorded in the commit/PR thread
 for this change (not claimed here until green).
