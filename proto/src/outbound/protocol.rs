@@ -45,7 +45,23 @@ use common::{msg, socksaddr, BoxStream, CoreError, Target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use transport::stream::{base64_encode, random_bytes};
 
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn vless_dial(
+    mut stream: BoxStream,
+    uuid: &str,
+    flow: Option<&str>,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        vless_dial_inner(stream, uuid, flow, target).await?,
+        underlay_fd,
+    ))
+}
+
+async fn vless_dial_inner(
     mut stream: BoxStream,
     uuid: &str,
     flow: Option<&str>,
@@ -1264,7 +1280,22 @@ pub fn trojan_key_hex(password: &str) -> String {
     hex_encode(&sha2::Sha224::digest(password.as_bytes()))
 }
 
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn trojan_dial(
+    mut stream: BoxStream,
+    password: &str,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        trojan_dial_inner(stream, password, target).await?,
+        underlay_fd,
+    ))
+}
+
+async fn trojan_dial_inner(
     mut stream: BoxStream,
     password: &str,
     target: &Target,
@@ -1724,7 +1755,23 @@ async fn shadowsocks_stream_dial(
     Ok(Box::pin(app))
 }
 
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn shadowsocks_dial(
+    mut stream: BoxStream,
+    method: &str,
+    password: &str,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        shadowsocks_dial_inner(stream, method, password, target).await?,
+        underlay_fd,
+    ))
+}
+
+async fn shadowsocks_dial_inner(
     mut stream: BoxStream,
     method: &str,
     password: &str,
@@ -2204,7 +2251,20 @@ pub async fn vless_packet_request(
 /// Returns the plaintext stream (leftover included), target and
 /// matched password index. Wrong password = decrypt failure for
 /// every candidate, connection dropped (official behavior).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn shadowsocks_accept(
+    mut stream: BoxStream,
+    method: &str,
+    passwords: &[String],
+) -> Result<(BoxStream, common::UdpAddr, usize), CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    let (stream, addr, used) = shadowsocks_accept_inner(stream, method, passwords).await?;
+    Ok((common::preserve_raw_fd(stream, underlay_fd), addr, used))
+}
+
+async fn shadowsocks_accept_inner(
     mut stream: BoxStream,
     method: &str,
     passwords: &[String],
