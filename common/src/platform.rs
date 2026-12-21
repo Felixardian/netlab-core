@@ -52,11 +52,29 @@
 //! monitor in this kernel, so auto-detect with neither protector
 //! nor pushed interface is a no-op (stated deviation: upstream
 //! desktop builds watch the OS default route themselves).
+//!
+//! VPN lifecycle fail-closed (R5, intentional safety deviation
+//! from upstream, user-confirmed 2026-12-22): once the host
+//! reports a lifecycle via [`set_vpn_lifecycle`], every egress
+//! socket is gated in [`protect_fd`] *before* connect/send,
+//! independently per socket (no cached verdict):
+//! `Running` requires the protector to succeed (`false`/error
+//! or a missing protector aborts the dial, never a direct
+//! fallback); `Stopping` refuses new dials outright;
+//! `Stopped`/`Revoked` allow direct egress only after the host
+//! confirms the VPN routes are withdrawn; `Starting` with
+//! routes already capturing egress (reload over a live TUN)
+//! requires protect success, waiting boundedly through a
+//! transient protect failure (establish race) before erroring,
+//! while `Starting` with routes confirmed absent (first start,
+//! providers download before the TUN stage) may dial direct.
+//! Hosts that never report a lifecycle keep the legacy
+//! behaviour above (desktop / old hosts unchanged).
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Host callback: protect one egress socket fd. `Err` aborts the dial
@@ -92,6 +110,89 @@ pub fn clear_socket_protector_if(protector: &SocketProtector) -> bool {
 
 pub fn socket_protector() -> Option<SocketProtector> {
     protector_slot().lock().unwrap().clone()
+}
+
+/// Host-reported VPN lifecycle (R5 fail-closed gate, see module
+/// docs). `Unmanaged` is the default: no host has reported a
+/// lifecycle, legacy protector behaviour applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VpnLifecycle {
+    Unmanaged,
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    Revoked,
+}
+
+impl VpnLifecycle {
+    /// Wire code for the ffi/JNI host surface
+    /// (`sbffi_set_vpn_lifecycle`): 0 unmanaged, 1 starting,
+    /// 2 running, 3 stopping, 4 stopped, 5 revoked.
+    pub fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Unmanaged,
+            1 => Self::Starting,
+            2 => Self::Running,
+            3 => Self::Stopping,
+            4 => Self::Stopped,
+            5 => Self::Revoked,
+            _ => return None,
+        })
+    }
+}
+
+/// Lifecycle plus whether the host has confirmed the VPN
+/// routes no longer capture egress (`routes_withdrawn`).
+/// Direct egress in `Stopped`/`Revoked`/`Starting` is allowed
+/// only with that confirmation; without it the gate fails
+/// closed instead of leaking into a possibly-live TUN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VpnProtectState {
+    pub lifecycle: VpnLifecycle,
+    pub routes_withdrawn: bool,
+}
+
+impl Default for VpnProtectState {
+    fn default() -> Self {
+        Self {
+            lifecycle: VpnLifecycle::Unmanaged,
+            routes_withdrawn: false,
+        }
+    }
+}
+
+fn vpn_state_slot() -> &'static (Mutex<VpnProtectState>, Condvar) {
+    static SLOT: OnceLock<(Mutex<VpnProtectState>, Condvar)> = OnceLock::new();
+    SLOT.get_or_init(|| (Mutex::new(VpnProtectState::default()), Condvar::new()))
+}
+
+/// Report a lifecycle transition. Wakes dials waiting in
+/// `Starting`. Callable from any host thread, including inside
+/// platform callbacks: it takes no service/engine lock.
+pub fn set_vpn_lifecycle(state: VpnProtectState) {
+    let (lock, wake) = vpn_state_slot();
+    *lock.lock().unwrap() = state;
+    wake.notify_all();
+}
+
+pub fn vpn_lifecycle() -> VpnProtectState {
+    *vpn_state_slot().0.lock().unwrap()
+}
+
+fn starting_wait_slot() -> &'static Mutex<Duration> {
+    static SLOT: OnceLock<Mutex<Duration>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(Duration::from_secs(3)))
+}
+
+/// Bound for the `Starting` transient-failure wait. Kept below
+/// the default 5s connect timeout, which wraps the gate.
+pub fn set_vpn_starting_wait_timeout(timeout: Duration) {
+    *starting_wait_slot().lock().unwrap() = timeout;
+}
+
+fn vpn_starting_wait_timeout() -> Duration {
+    *starting_wait_slot().lock().unwrap()
 }
 
 fn auto_detect_slot() -> &'static AtomicBool {
@@ -944,11 +1045,48 @@ fn with_netns<T: Send>(
 /// `auto_detect_interface` flag), and default-interface binding
 /// when `route.auto_detect_interface` is on and no protector is
 /// registered. An error aborts the dial, as upstream.
+///
+/// With a host-reported VPN lifecycle (R5) the gate is
+/// fail-closed per socket, before connect/send: see module
+/// docs. The protector verdict is never cached across sockets.
 pub fn protect_fd(fd: i32) -> io::Result<()> {
     set_socket_mark(fd, default_mark())?;
     if let Some(name) = bind_interface() {
         bind_to_interface(fd, &name)?;
     }
+    let state = vpn_lifecycle();
+    match state.lifecycle {
+        VpnLifecycle::Unmanaged => protect_fd_legacy(fd),
+        VpnLifecycle::Running => protect_fd_required(fd),
+        VpnLifecycle::Starting if state.routes_withdrawn => {
+            // No VPN routes capture egress yet (first start:
+            // providers/rule-sets download before the TUN stage
+            // establishes the interface). Direct is safe; do not
+            // call protect, which may legitimately fail before
+            // establish and must not block startup downloads.
+            Ok(())
+        }
+        VpnLifecycle::Starting => protect_fd_starting(fd),
+        VpnLifecycle::Stopping => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "egress blocked: VPN is stopping (no new dials)",
+        )),
+        VpnLifecycle::Stopped | VpnLifecycle::Revoked if state.routes_withdrawn => {
+            // Host confirmed the VPN routes are gone: direct
+            // egress cannot loop into a TUN that no longer
+            // captures it. Protector is not consulted.
+            Ok(())
+        }
+        VpnLifecycle::Stopped | VpnLifecycle::Revoked => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "egress blocked: VPN stopped/revoked but routes not confirmed withdrawn",
+        )),
+    }
+}
+
+/// Legacy gate (no lifecycle reported): registered protector
+/// always applies; otherwise auto-detect interface binding.
+fn protect_fd_legacy(fd: i32) -> io::Result<()> {
     if let Some(protector) = socket_protector() {
         return protector(fd);
     }
@@ -967,6 +1105,73 @@ pub fn protect_fd(fd: i32) -> io::Result<()> {
     match detect_default_interface() {
         Some(name) => bind_to_interface(fd, &name),
         None => Ok(()),
+    }
+}
+
+/// `Running` (or capture-active `Starting`): the protector
+/// must exist and succeed for this socket. `false`/error or a
+/// missing protector aborts the dial; there is no direct
+/// fallback while VPN routes capture egress.
+fn protect_fd_required(fd: i32) -> io::Result<()> {
+    match socket_protector() {
+        Some(protector) => protector(fd).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("egress blocked: host protect failed for fd {fd}: {error}"),
+            )
+        }),
+        None => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "egress blocked: VPN running but no host protect callback registered",
+        )),
+    }
+}
+
+/// `Starting` with routes already capturing egress (reload
+/// over a live TUN, or an establish race): protect must
+/// succeed. A transient failure waits boundedly for the host
+/// to report `Running` (or another state) and retries this
+/// socket's protect; on timeout the dial errors instead of
+/// leaking unprotected. State changes to `Stopping` /
+/// unconfirmed `Stopped`/`Revoked` abort immediately.
+fn protect_fd_starting(fd: i32) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + vpn_starting_wait_timeout();
+    loop {
+        match protect_fd_required(fd) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "egress blocked: VPN starting, protect did not succeed within {:?}: {error}",
+                            vpn_starting_wait_timeout()
+                        ),
+                    ));
+                }
+                let (lock, wake) = vpn_state_slot();
+                let guard = lock.lock().unwrap();
+                // Re-check under the lock so a transition that
+                // raced the protect attempt is not slept through.
+                let current = *guard;
+                if current.lifecycle != VpnLifecycle::Starting || current.routes_withdrawn {
+                    drop(guard);
+                    return protect_fd(fd);
+                }
+                let poll = remaining.min(Duration::from_millis(100));
+                let (guard, _) = wake.wait_timeout(guard, poll).unwrap();
+                let current = *guard;
+                drop(guard);
+                if current.lifecycle != VpnLifecycle::Starting || current.routes_withdrawn {
+                    return protect_fd(fd);
+                }
+                // Still Starting: loop and retry protect until
+                // the deadline (host may have established the
+                // interface without a state change reaching us
+                // as Running yet).
+            }
+        }
     }
 }
 

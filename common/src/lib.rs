@@ -33,10 +33,11 @@ pub use platform::{
     format_os_error, host_interfaces, original_destination, protect_fd, protect_std_udp,
     recv_tproxy_udp, resolve_netns, resolve_netns_path, send_udp_batch, set_auto_detect_interface,
     set_bind_interface, set_default_interface, set_default_mark, set_host_interfaces,
-    set_network_namespace_paths, set_socket_protector, socket_protector, udp_gso_disabled,
-    udp_gso_groups, update_network_namespace_path, with_dialer_options, with_route_dialer_override,
+    set_network_namespace_paths, set_socket_protector, set_vpn_lifecycle,
+    set_vpn_starting_wait_timeout, socket_protector, udp_gso_disabled, udp_gso_groups,
+    update_network_namespace_path, vpn_lifecycle, with_dialer_options, with_route_dialer_override,
     with_udp_connect, ConnectionOwner, DefaultInterface, DialerOptions, HostInterface,
-    RouteDialerOverride, SocketProtector,
+    RouteDialerOverride, SocketProtector, VpnLifecycle, VpnProtectState,
 };
 pub use stream::{
     box_stream_raw_fd, current_vision_splice, preserve_raw_fd, set_tcp_brutal, tag_stream,
