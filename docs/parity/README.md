@@ -332,3 +332,15 @@ Cloudflared inbound pure Rust QUIC+HTTP/2, token,
 edge discovery, ingress; mock edge evidence, real
 edge unverified (no token). Residual 63 -> 59
 (28/15/16/0) pending CI. NOT zero.
+Addendum 2026-12-21 (real-server interop CI): EP7/EP8
+C-class evidence gap now has CI jobs (interop.yaml
+real-servers matrix: strongSwan IKEv2 PSK/cert/EAP-TLS +
+rekey/DPD/Delete lifecycle, ocserv OpenConnect
+CSTP/DTLS-PSK/fallback/address-pool/long-lived, Xray-core
+v25.9.11 client vs VLESS decryption inbound incl.
+modes/0-RTT/single-relay variants, openssl s_server
+TLS1.2-only ShadowTLS v3 camouflage + fallback +
+strict_mode; scripts/interop/real_*.py, versions asserted,
+no silent skips). Schedule/dispatch only, pending first
+green run; residual total unchanged **59** (28/15/16/0)
+until that evidence exists. NOT zero.

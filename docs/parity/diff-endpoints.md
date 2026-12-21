@@ -84,7 +84,7 @@
 |差异及影响|证书/EAP 型 IKEv2 服务不可连；长会话无 rekey 可能被对端断开；TCP 封装网络不可用|
 |测试/复现方法|`{"endpoints":[{"type":"ikev2-client","server":"example.com","username":"u","password":"p","eap_tls":{}}]}` 预期官方接受、基线 unimplemented field 报错|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P1；已修复部分（74e8589：detour 实现、post_quantum 先校验枚举再报 unimplemented、server_port 0 走 500）；证书/EAP 已落地；2026-12-21 对端发起 Child/IKE rekey 已实现（CREATE_CHILD_SA 双角色、PFS KE、旧 Child 保留至 Delete、重传缓存；官方依据 sing-box protocol/ikev2 委托 sing-ikev2 session_rekey.go，RFC 7296 §1.3.2/§1.3.3/§2.17/§2.18；单测 child_rekey_no_pfs_keymat_agrees/child_rekey_with_pfs_and_errors/ike_rekey_keys_agree）；本地发起 rekey、MOBIKE/transport mode/AH/ESN/CBC/TCP 显式报错或未发起、ESP 恒 UDP 为残留暂缓；真服务端（strongSwan）互通未验|
+|修复优先级/处理决定|P1；已修复部分（74e8589：detour 实现、post_quantum 先校验枚举再报 unimplemented、server_port 0 走 500）；证书/EAP 已落地；2026-12-21 对端发起 Child/IKE rekey 已实现（CREATE_CHILD_SA 双角色、PFS KE、旧 Child 保留至 Delete、重传缓存；官方依据 sing-box protocol/ikev2 委托 sing-ikev2 session_rekey.go，RFC 7296 §1.3.2/§1.3.3/§2.17/§2.18；单测 child_rekey_no_pfs_keymat_agrees/child_rekey_with_pfs_and_errors/ike_rekey_keys_agree）；本地发起 rekey、MOBIKE/transport mode/AH/ESN/CBC/TCP 显式报错或未发起、ESP 恒 UDP 为残留暂缓；真服务端（strongSwan）互通未验；2026-12-21 真实服务器互通 CI 已加（interop.yaml real-servers/ikev2-strongswan + scripts/interop/real_ikev2_strongswan.py：strongSwan charon PSK/证书/EAP-TLS、CFG 地址分配、TCP/UDP 数据、Child/IKE rekey+DPD+Delete+重连、错 PSK 显式失败），待首个 dispatch/schedule 运行绿后才算 EP7 真服务端证据，残留计数不变|
 
 ### EP8 OpenConnect 仅 anyconnect、DTLS 静默 CSTP-only、多字段报错、mtu1400 vs 1500
 |字段|内容|
@@ -96,7 +96,7 @@
 |差异及影响|非 anyconnect 网关不可连；DTLS 静默降级导致性能/连通性问题难定位；MTU 偏小|
 |测试/复现方法|`{"endpoints":[{"type":"openconnect","server":"vpn.example.com","flavor":"gp"}]}` 预期官方接受、基线报错；anyconnect 不设 no_udp 时基线无 DTLS 且无 warn|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P1；已修复部分（74e8589：默认 MTU 1500，no_udp=false 启动 warn 明说 CSTP-only，compression 校验/存储且压缩帧显式报错，mobile/csd/hip/tncc/fortinet/token 设置时启动显式报错）；DTLS 未实现暂缓|
+|修复优先级/处理决定|P1；已修复部分（74e8589：默认 MTU 1500，no_udp=false 启动 warn 明说 CSTP-only，compression 校验/存储且压缩帧显式报错，mobile/csd/hip/tncc/fortinet/token 设置时启动显式报错）；DTLS 未实现暂缓；后续 DTLS 1.2 PSK 已落地（endpoint/src/openconnect.rs + dtls.rs，失败回退 CSTP 有 warn）；2026-12-21 真实服务器互通 CI 已加（interop.yaml real-servers/openconnect-ocserv + scripts/interop/real_openconnect_ocserv.py：ocserv 密码认证、CSTP、DTLS-PSK（dtls-legacy=false）、无 DTLS offer 与 UDP 被墙两种回退、IPv4 池地址分配、70s 长连跨 DPD/keepalive、错密码显式失败），待首个 dispatch/schedule 运行绿后才算 EP8 真服务端证据，残留计数不变|
 
 ### EP9 OpenVPN servers[] 等多字段报错、renegotiation 结束会话
 |字段|内容|
