@@ -76,7 +76,13 @@ fn version_matrix_six_cases() {
             None
         }
     };
-    let cases: [(&str, &str, Option<(TlsBackend, &[TlsVersion])>, bool); 6] = [
+    type Case = (
+        &'static str,
+        &'static str,
+        Option<(TlsBackend, &'static [TlsVersion])>,
+        bool,
+    );
+    let cases: [Case; 6] = [
         (
             "1.2",
             "1.3",
