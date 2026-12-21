@@ -936,7 +936,7 @@ fn judge_hold_pressure_per_flow_and_global_caps() {
         let _ = d.begin(first.clone());
     }
     let stats = d.stats();
-    assert_eq!(stats.held, 128, "per-flow hold cap");
+    assert_eq!(stats.held, 127, "per-flow hold cap (first packet held uncounted)");
     assert!(
         stats.held_dropped >= 300 - 127,
         "excess counted: {}",
