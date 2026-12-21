@@ -94,6 +94,7 @@ impl Engine {
         let engine = self.clone();
         let inbound = ctx.inbound.to_string();
         let strategy = ctx.strategy.clone();
+        let response_checker = ctx.response_checker.clone();
         let client_subnet = ctx.client_subnet.clone();
         let remove_client_subnet = ctx.remove_client_subnet;
         let rewrite_ttl = ctx.rewrite_ttl;
@@ -130,7 +131,7 @@ impl Engine {
                     lookup: false,
                     used_strategy: None,
                     strategy,
-                    response_checker: None,
+                    response_checker,
                 };
                 let deadline = tokio::time::Instant::now() + timeout;
                 if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()

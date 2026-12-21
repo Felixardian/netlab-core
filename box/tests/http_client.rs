@@ -116,20 +116,20 @@ fn http_client_parse_alignment() {
               "http_client":{"version":0}}]}"#,
     )
     .unwrap();
-    // An unreferenced client with a dangling detour does not
-    // block parsing (lazy manager); the default (first) does.
+    // Lazy manager (H5): even the default (first) client
+    // with a dangling detour parses; it is validated at
+    // engine startup (start_http_client_manager), covered
+    // by engine http_client tests.
     option::parse(
         r#"{"outbounds":[{"type":"direct","tag":"direct"}],
             "http_clients":[{"tag":"used"},{"tag":"unused","detour":"missing"}]}"#,
     )
     .unwrap();
-    let err = option::parse(
+    option::parse(
         r#"{"outbounds":[{"type":"direct","tag":"direct"}],
             "http_clients":[{"tag":"first","detour":"missing"}]}"#,
     )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("missing"), "{err}");
+    .unwrap();
 }
 
 #[tokio::test]
