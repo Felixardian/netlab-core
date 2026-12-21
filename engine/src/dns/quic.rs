@@ -4,6 +4,18 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// One-shot DNS QUIC connection: close on drop so exchange
+/// end, timeout, and outer cancellation all terminate the
+/// connection (and with it the endpoint keepalive and h3
+/// driver tasks) instead of waiting for idle timeout.
+struct CloseConnOnDrop(quinn::Connection);
+
+impl Drop for CloseConnOnDrop {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"dns exchange done");
+    }
+}
+
 impl Engine {
     /// DNS over QUIC (dns/transport/quic/quic.go): ALPN "doq",
     /// port 853, length-prefixed message on a bi stream.
@@ -15,6 +27,7 @@ impl Engine {
     ) -> Result<Message, CoreError> {
         let timeout = self.ctx_remaining(ctx);
         let conn = self.quic_connect(remote, 853, &["doq"], false, ctx).await?;
+        let _close = CloseConnOnDrop(conn.clone());
         let exchange = async {
             let (mut send, mut recv) = conn
                 .open_bi()
@@ -55,6 +68,7 @@ impl Engine {
     ) -> Result<Message, CoreError> {
         let timeout = self.ctx_remaining(ctx);
         let conn = self.quic_connect(remote, 443, &["h3"], true, ctx).await?;
+        let _close = CloseConnOnDrop(conn.clone());
         let path = path.filter(|p| !p.is_empty()).unwrap_or("/dns-query");
         let method = method.filter(|m| !m.is_empty()).unwrap_or("POST");
         // https.go NewHTTPS / http3.go NewHTTP3: a Host
@@ -78,7 +92,7 @@ impl Engine {
             let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
                 .await
                 .map_err(|e| msg(format!("dns h3: {e}")))?;
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
             });
             let uri = if method == "GET" {
@@ -262,13 +276,77 @@ impl Engine {
             .await
             .map_err(|_| msg("dns: quic connect timeout"))?
             .map_err(|e| msg(format!("dns quic: {e}")))?;
-        // Keep the endpoint alive for the connection lifetime by
-        // leaking it into a background task tied to conn close.
+        // Keep the endpoint alive for the connection lifetime:
+        // registered with the engine TaskTracker so stop can
+        // abort it; normally ends when the exchange closes
+        // the connection (CloseConnOnDrop).
         let conn_clone = conn.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let _ = endpoint;
             conn_clone.closed().await;
         });
         Ok(conn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CloseConnOnDrop;
+    use std::sync::Arc;
+
+    /// Guard drop (exchange end / timeout / cancellation)
+    /// closes the QUIC connection promptly instead of
+    /// waiting for idle timeout.
+    #[tokio::test]
+    async fn close_conn_on_drop_closes_connection() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"doq".to_vec()];
+        let server_crypto =
+            quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(server_tls)).unwrap();
+        let server = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(server_crypto)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let incoming = server.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            conn.closed().await
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"doq".to_vec()];
+        let client_crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
+        let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
+        assert!(conn.close_reason().is_none());
+        drop(CloseConnOnDrop(conn.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed())
+            .await
+            .expect("connection closes on guard drop");
+        assert!(conn.close_reason().is_some());
+        tokio::time::timeout(std::time::Duration::from_secs(5), accept)
+            .await
+            .expect("server sees close")
+            .unwrap();
     }
 }
