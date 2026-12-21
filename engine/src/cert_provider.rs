@@ -3683,7 +3683,7 @@ mod tests {
             r#"{"certificate_providers":[
                 {"type":"tailscale","tag":"ts","endpoint":"ts-ep"},
                 {"type":"acme","tag":"bad","domain":["example.com"],
-                 "http_client":{"tag":"missing-client"}}],
+                 "http_client":"missing-client"}],
                 "outbounds":[{"type":"direct","tag":"direct"}]}"#,
         )
         .unwrap();
