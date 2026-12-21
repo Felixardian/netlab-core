@@ -155,7 +155,7 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 | masque-client / masque-server | done | CONNECT-IP over H3/H2/H1 (versions 3/2/1) |
 | openvpn-client / openvpn-server | done | static_key + TLS, tls-auth/tls-crypt/tls-crypt-v2; renegotiation/compression error |
 | openconnect | done | anyconnect CSTP + DTLS 1.2 PSK data channel with CSTP fallback; legacy DTLS session-resumption, DTLS rekey, other flavors, token/CSD/HIP error |
-| ikev2-client / ikev2-server | done | PSK + X.509 cert AUTH + EAP-MSCHAPv2/EAP-TLS, AES-GCM-256, Curve25519/P-256/MODP2048/3072 DH; MOBIKE/fragmentation/ADDKE/rekey-initiation error or not initiated (see endpoint doc) |
+| ikev2-client / ikev2-server | done | PSK + X.509 cert AUTH + EAP-MSCHAPv2/EAP-TLS, AES-GCM-256, Curve25519/P-256/MODP2048/3072 DH; peer-initiated Child/IKE rekey handled; MOBIKE/fragmentation/ADDKE error, local rekey not initiated (see endpoint doc) |
 | tailscale | decision | modeled; startup error (official embeds Go tsnet, no Rust equivalent) |
 
 ### Services

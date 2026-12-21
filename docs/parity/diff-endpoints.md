@@ -84,7 +84,7 @@
 |差异及影响|证书/EAP 型 IKEv2 服务不可连；长会话无 rekey 可能被对端断开；TCP 封装网络不可用|
 |测试/复现方法|`{"endpoints":[{"type":"ikev2-client","server":"example.com","username":"u","password":"p","eap_tls":{}}]}` 预期官方接受、基线 unimplemented field 报错|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P1；已修复部分（74e8589：detour 实现、post_quantum 先校验枚举再报 unimplemented、server_port 0 走 500）；证书/EAP/rekey/MOBIKE/transport mode/AH/ESN/CBC/TCP 显式报错、ESP 恒 UDP 为残留暂缓|
+|修复优先级/处理决定|P1；已修复部分（74e8589：detour 实现、post_quantum 先校验枚举再报 unimplemented、server_port 0 走 500）；证书/EAP 已落地；2026-12-21 对端发起 Child/IKE rekey 已实现（CREATE_CHILD_SA 双角色、PFS KE、旧 Child 保留至 Delete、重传缓存；官方依据 sing-box protocol/ikev2 委托 sing-ikev2 session_rekey.go，RFC 7296 §1.3.2/§1.3.3/§2.17/§2.18；单测 child_rekey_no_pfs_keymat_agrees/child_rekey_with_pfs_and_errors/ike_rekey_keys_agree）；本地发起 rekey、MOBIKE/transport mode/AH/ESN/CBC/TCP 显式报错或未发起、ESP 恒 UDP 为残留暂缓；真服务端（strongSwan）互通未验|
 
 ### EP8 OpenConnect 仅 anyconnect、DTLS 静默 CSTP-only、多字段报错、mtu1400 vs 1500
 |字段|内容|
