@@ -83,7 +83,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 // Payload types (RFC 7296 §3.2).
 const PL_SA: u8 = 33;
@@ -2830,6 +2830,11 @@ enum PendingKind {
         old_sk_d: Vec<u8>,
     },
     DeleteChild,
+    /// Delete of the current IKE SA itself (shutdown,
+    /// RFC 7296 §1.4): sent on the current SA with the next
+    /// message ID of its (post-rekey) ID space; the ack
+    /// closes the session.
+    DeleteCurrentIke,
     /// Delete of a retained old IKE SA, sent on the current SA.
     DeleteOldIke {
         retained_spi_i: u64,
@@ -3030,6 +3035,10 @@ struct IkeSession {
     last_nat_dst_hash: Option<Vec<u8>>,
     last_create_child: Option<(u64, u64, u32, Vec<u8>)>,
     last_informational: Option<(u64, u64, u32, SocketAddr, Vec<u8>)>,
+    /// Shutdown Delete sent (or being sent): no new locally
+    /// initiated exchanges; peer requests are still answered
+    /// until the Delete ack closes the session.
+    closing: bool,
     closed: bool,
 }
 
@@ -3085,6 +3094,7 @@ impl IkeSession {
             last_nat_dst_hash: None,
             last_create_child: None,
             last_informational: None,
+            closing: false,
             closed: false,
         }
     }
@@ -3186,6 +3196,12 @@ impl IkeSession {
     }
 
     fn enqueue(&mut self, queued: Queued, now: Instant, out: &mut Vec<Outgoing>) {
+        if self.closing || self.closed {
+            // Shutdown in progress: no new locally initiated
+            // exchanges (rekey/DPD/MOBIKE/DeleteChild) may
+            // race the Delete of the current SA.
+            return;
+        }
         if self.pending.is_none() && self.queue.is_empty() {
             if let Some(outgoing) = self.start_queued(queued, now) {
                 out.push(outgoing);
@@ -3195,7 +3211,60 @@ impl IkeSession {
         self.queue.push_back(queued);
     }
 
+    /// Begin graceful shutdown: INFORMATIONAL Delete
+    /// (protocol 1, no SPIs) for the *current* IKE SA --
+    /// after a peer IKE rekey that is the rekeyed SA (its
+    /// SPIs, keys, initiator role and restarted message-ID
+    /// space), never the retained replaced SA, whose Delete
+    /// is the rekey initiator's job. Any queued exchange is
+    /// dropped and an unacked pending request is abandoned
+    /// (the caller first drains briefly so a pending
+    /// response / peer request can complete; window size 1
+    /// means the Delete takes the next message ID either
+    /// way). Retransmission rides `tick`; the ack (or
+    /// retransmission exhaustion) sets `closed`.
+    fn begin_shutdown(&mut self, now: Instant) -> Vec<Outgoing> {
+        if self.closed || self.closing {
+            return Vec::new();
+        }
+        self.closing = true;
+        self.queue.clear();
+        self.collision = None;
+        self.pending = None;
+        let inner = vec![delete_payload(1, &[])];
+        let keys = self.keys.clone();
+        let (message_id, wire) = self.request_wire(
+            EX_INFORMATIONAL,
+            &inner,
+            self.spi_i,
+            self.spi_r,
+            &keys,
+            self.is_initiator,
+        );
+        self.pending = Some(Pending {
+            kind: PendingKind::DeleteCurrentIke,
+            exchange: EX_INFORMATIONAL,
+            message_id,
+            spi_i: self.spi_i,
+            spi_r: self.spi_r,
+            dest: self.peer,
+            wire: wire.clone(),
+            retries: 0,
+            // Faster than the normal 1s first retransmit:
+            // shutdown budgets are seconds, and a lost
+            // Delete otherwise leaves the SA to DPD.
+            next_retry: now + Duration::from_millis(500),
+        });
+        vec![Outgoing {
+            dest: self.peer,
+            wire,
+        }]
+    }
+
     fn start_next(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
+        if self.closing || self.closed {
+            return;
+        }
         while self.pending.is_none() {
             let Some(queued) = self.queue.pop_front() else {
                 break;
@@ -3587,6 +3656,10 @@ impl IkeSession {
             }
             return out;
         }
+        if self.closing {
+            // Only the shutdown Delete retransmission above.
+            return out;
+        }
         self.start_next(now, &mut out);
         if self.pending.is_some() {
             return out;
@@ -3695,6 +3768,12 @@ impl IkeSession {
             }
             PendingKind::DeleteChild => {
                 // Old Child SA still expires by grace.
+            }
+            PendingKind::DeleteCurrentIke => {
+                // Peer never acked the shutdown Delete; the
+                // SA is left to its DPD timeout, but locally
+                // the session is over either way.
+                self.closed = true;
             }
             PendingKind::DeleteOldIke { retained_spi_i } => {
                 self.retained_ike.retain(|r| r.spi_i != retained_spi_i);
@@ -4224,6 +4303,11 @@ impl IkeSession {
             } => self.complete_ike_rekey(&inner, nonce_i, new_spi_i, dh, group, old_sk_d, now, out),
             PendingKind::DeleteChild => {
                 self.start_next(now, out);
+            }
+            PendingKind::DeleteCurrentIke => {
+                // Shutdown Delete acked: peer has dropped
+                // the current IKE SA (and its Child SAs).
+                self.closed = true;
             }
             PendingKind::DeleteOldIke { retained_spi_i } => {
                 self.retained_ike.retain(|r| r.spi_i != retained_spi_i);
@@ -5670,12 +5754,36 @@ pub async fn start_client(
     );
     session.peer_additional = peer_additional;
     session.last_nat_dst_hash = nat_dst_hash;
+    // Graceful shutdown (adapter::Endpoint::close): the
+    // hook signals the pump, which sends an INFORMATIONAL
+    // Delete for the current IKE SA and waits briefly for
+    // the ack before exiting. Without it the peer held the
+    // SA until DPD timeout after every client stop
+    // (strongSwan interop dispatch 50884595665: rekeyed SA
+    // still ESTABLISHED 25s after shutdown).
+    let (close_tx, close_rx) = oneshot::channel::<oneshot::Sender<()>>();
+    let close_tx = Arc::new(Mutex::new(Some(close_tx)));
+    handle.set_close_hook(Arc::new(move || {
+        let close_tx = close_tx.clone();
+        Box::pin(async move {
+            let sender = close_tx.lock().await.take();
+            if let Some(sender) = sender {
+                let (done_tx, done_rx) = oneshot::channel::<()>();
+                if sender.send(done_tx).is_ok() {
+                    // Pump budget is ~2.5s; bound the wait so
+                    // a wedged pump cannot hold shutdown.
+                    let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+                }
+            }
+        })
+    }));
     common::spawn_scoped(client_pump(
         socket,
         session,
         direct_socket,
         inner_tx,
         packet_out_rx,
+        close_rx,
     ));
     Ok(handle)
 }
@@ -5742,6 +5850,7 @@ async fn client_pump(
     direct_socket: bool,
     inner_tx: mpsc::Sender<Vec<u8>>,
     mut packet_out: mpsc::Receiver<Vec<u8>>,
+    mut close_rx: oneshot::Receiver<oneshot::Sender<()>>,
 ) {
     let mut buf = vec![0u8; 65536];
     let mut keepalive = tokio::time::interval(Duration::from_secs(20));
@@ -5750,6 +5859,15 @@ async fn client_pump(
     probe.tick().await;
     'pump: loop {
         tokio::select! {
+            close = &mut close_rx => {
+                // Engine shutdown: Delete the current IKE
+                // SA and wait briefly for the ack.
+                shutdown_session(&socket, &mut session, &mut buf).await;
+                if let Ok(done) = close {
+                    let _ = done.send(());
+                }
+                break 'pump;
+            }
             recv = socket.recv(&mut buf) => {
                 let Ok((n, src)) = recv else { break };
                 let data = buf[..n].to_vec();
@@ -5773,7 +5891,8 @@ async fn client_pump(
                         session.peer = src;
                     }
                     if inner_tx.send(packet).await.is_err() {
-                        break;
+                        shutdown_session(&socket, &mut session, &mut buf).await;
+                        break 'pump;
                     }
                 }
             }
@@ -5785,7 +5904,12 @@ async fn client_pump(
                             let _ = socket.send(dest, &encrypted).await;
                         }
                     }
-                    None => break,
+                    None => {
+                        // Inner stack gone: same graceful
+                        // Delete as engine shutdown.
+                        shutdown_session(&socket, &mut session, &mut buf).await;
+                        break 'pump;
+                    }
                 }
             }
             _ = keepalive.tick() => {
@@ -5811,6 +5935,95 @@ async fn client_pump(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Graceful client teardown: briefly drain first --
+/// answer any peer request already in flight (e.g. a
+/// CREATE_CHILD_SA rekey charon started on the rekeyed SA
+/// just before shutdown; leaving it unanswered makes
+/// charon queue task initiation behind that exchange) and
+/// let an unacked local request complete -- then send the
+/// INFORMATIONAL Delete for the current IKE SA and wait
+/// for its ack, retransmitting via `tick`. Total budget
+/// ~2.5s; on expiry the SA is left to peer DPD, but the
+/// Delete has still been sent (and retransmitted).
+async fn shutdown_session(socket: &IkeTransport, session: &mut IkeSession, buf: &mut [u8]) {
+    if session.closed {
+        return;
+    }
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while session.pending.is_some() && !session.closed {
+        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, socket.recv(buf)).await {
+            Ok(Ok((n, src))) => {
+                let data = buf[..n].to_vec();
+                if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
+                    let src = src.unwrap_or(session.peer);
+                    for outgoing in session.handle_ike(&data[4..], src, Instant::now()) {
+                        let _ = socket.send(outgoing.dest, &outgoing.wire).await;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    // Even with nothing pending locally, a peer request may
+    // already be queued in the socket; answer what is
+    // immediately available without blocking shutdown.
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_millis(50), socket.recv(buf)).await {
+            Ok(Ok((n, src))) => {
+                let data = buf[..n].to_vec();
+                if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
+                    let src = src.unwrap_or(session.peer);
+                    for outgoing in session.handle_ike(&data[4..], src, Instant::now()) {
+                        let _ = socket.send(outgoing.dest, &outgoing.wire).await;
+                    }
+                    if session.closed {
+                        return;
+                    }
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    if session.closed {
+        return;
+    }
+    for outgoing in session.begin_shutdown(Instant::now()) {
+        let _ = socket.send(outgoing.dest, &outgoing.wire).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    while !session.closed {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::select! {
+            recv = socket.recv(buf) => {
+                let Ok((n, src)) = recv else { break };
+                let data = buf[..n].to_vec();
+                if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
+                    let src = src.unwrap_or(session.peer);
+                    for outgoing in session.handle_ike(&data[4..], src, Instant::now()) {
+                        let _ = socket.send(outgoing.dest, &outgoing.wire).await;
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                for outgoing in session.tick(Instant::now()) {
+                    let _ = socket.send(outgoing.dest, &outgoing.wire).await;
+                }
+            }
+            _ = tokio::time::sleep(remaining) => break,
         }
     }
 }
@@ -7930,6 +8143,69 @@ mod tests {
         assert_eq!((a.spi_i, a.spi_r), (b.spi_i, b.spi_r));
         let (_, wire) = b.esp_encrypt(&packet);
         assert_eq!(a.esp_decrypt(&wire, b_addr).await.unwrap(), packet);
+    }
+
+    #[tokio::test]
+    async fn shutdown_delete_targets_current_sa_after_peer_ike_rekey() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        let now = Instant::now();
+        // Peer-initiated IKE rekey (strongSwan lifecycle
+        // case): roles flip, current SA is the rekeyed one.
+        let outgoing = b
+            .start_queued(
+                Queued::IkeRekey {
+                    group: DH_CURVE25519,
+                },
+                now,
+            )
+            .expect("peer ike rekey starts");
+        shuttle(&mut a, &mut b, a_addr, b_addr, vec![(false, outgoing)], now);
+        assert!(b.is_initiator && !a.is_initiator);
+        assert_ne!((a.spi_i, a.spi_r), (111, 222));
+        assert!(!a.closed && !b.closed);
+        // Shutdown: Delete must ride the current (rekeyed)
+        // SA -- its SPIs and restarted message-ID space --
+        // not the retained replaced SA. The peer closes on
+        // receipt and the ack closes us.
+        let out = a.begin_shutdown(now);
+        assert_eq!(out.len(), 1);
+        let message = parse_message(&out[0].wire[4..]).expect("delete parses");
+        assert_eq!(message.exchange, EX_INFORMATIONAL);
+        assert_eq!((message.spi_i, message.spi_r), (a.spi_i, a.spi_r));
+        assert_eq!(message.message_id, a.next_message_id - 1);
+        assert_eq!(message.flags & 0x08, 0, "responder role on rekeyed SA");
+        shuttle(
+            &mut a,
+            &mut b,
+            a_addr,
+            b_addr,
+            out.into_iter().map(|o| (true, o)).collect(),
+            now,
+        );
+        assert!(b.closed, "peer drops SA on shutdown Delete");
+        assert!(a.closed, "ack closes local session");
+        // Idempotent: a second shutdown sends nothing.
+        assert!(a.begin_shutdown(now).is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_delete_without_rekey_closes_both_sides() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        let now = Instant::now();
+        let out = a.begin_shutdown(now);
+        assert_eq!(out.len(), 1);
+        let message = parse_message(&out[0].wire[4..]).expect("delete parses");
+        assert_eq!((message.spi_i, message.spi_r), (111, 222));
+        assert_eq!(message.flags & 0x08, 0x08, "initiator role");
+        shuttle(
+            &mut a,
+            &mut b,
+            a_addr,
+            b_addr,
+            out.into_iter().map(|o| (true, o)).collect(),
+            now,
+        );
+        assert!(a.closed && b.closed);
     }
 
     #[tokio::test]

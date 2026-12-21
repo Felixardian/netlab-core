@@ -111,4 +111,14 @@ pub trait Endpoint: Send + Sync {
     fn wait_ready<'a>(&'a self) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async { Ok(()) })
     }
+    /// Graceful protocol teardown on engine shutdown
+    /// (official endpoint Close): e.g. the IKEv2 client
+    /// sends an INFORMATIONAL Delete for the current IKE SA
+    /// and waits briefly for the ack, so the peer drops the
+    /// SA immediately instead of at DPD timeout. Bounded
+    /// internally; default is a no-op for endpoints with no
+    /// session to terminate.
+    fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }

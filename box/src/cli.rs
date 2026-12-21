@@ -373,6 +373,11 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
             .await
             .map_err(|e| format!("start service: {e}"))?;
         let signal = wait_signal(&engine, &global_owned, &reload_stash).await;
+        // Graceful endpoint teardown first (IKEv2 Delete on
+        // the current SA): the runtime drop below would
+        // otherwise kill the client pump mid-session and the
+        // peer would hold the SA until DPD timeout.
+        engine.close_endpoints().await;
         // IN-17: restore set_system_proxy before teardown.
         engine.stop_system_proxies();
         // Shut TUN stacks down explicitly: dropping the handles

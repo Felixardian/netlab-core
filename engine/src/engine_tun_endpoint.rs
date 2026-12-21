@@ -81,9 +81,38 @@ impl adapter::Endpoint for AsyncVpnEndpoint {
     fn wait_ready<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move { self.wait_node().await.map(|_| ()) })
     }
+    fn close<'a>(&'a self) -> adapter::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(node) = self.ready_node() {
+                node.close().await;
+            }
+        })
+    }
 }
 
 impl Engine {
+    /// Graceful endpoint teardown on shutdown (official
+    /// endpoint Close): every started endpoint gets its
+    /// protocol close (IKEv2 Delete on the current SA),
+    /// concurrently and individually bounded so one stuck
+    /// peer cannot hold shutdown. Endpoints never started
+    /// (lazy registry) have no session to terminate.
+    pub async fn close_endpoints(&self) {
+        let nodes: Vec<Arc<dyn adapter::Endpoint>> = {
+            let clients = self.wg_clients.lock().await;
+            clients.values().cloned().collect()
+        };
+        let mut tasks = Vec::new();
+        for node in nodes {
+            tasks.push(common::spawn_scoped(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(4), node.close()).await;
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
     pub(crate) fn arc_self(&self) -> Result<Arc<Engine>, CoreError> {
         self.weak
             .lock()

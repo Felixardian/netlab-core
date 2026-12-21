@@ -377,6 +377,17 @@ impl ServiceInner {
             engine.close_ntp();
         }
         if let Some(runtime) = self.runtime.take() {
+            // Graceful endpoint teardown (IKEv2 Delete on
+            // the current SA) before the runtime drains, so
+            // the peer drops the SA now instead of at DPD
+            // timeout. Bounded like the tun shutdown below.
+            if let Some(engine) = &self.engine {
+                let engine = engine.clone();
+                runtime.block_on(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), engine.close_endpoints())
+                        .await;
+                });
+            }
             let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();
             if !handles.is_empty() {
                 runtime.block_on(async move {

@@ -249,6 +249,9 @@ impl FlowPort for EndpointFlowPort {
     }
 }
 
+/// Graceful protocol teardown hook (adapter::Endpoint::close).
+pub type CloseHook = Arc<dyn Fn() -> adapter::BoxFuture<'static, ()> + Send + Sync>;
+
 /// Endpoint node handle: dial/listen_packet over the inner stack.
 pub struct StackHandle {
     tag: String,
@@ -259,6 +262,11 @@ pub struct StackHandle {
     flow_port: Arc<EndpointFlowPort>,
     on_demand: Arc<OnDemandController>,
     dns_config: Mutex<Option<EndpointDnsConfig>>,
+    /// Graceful protocol teardown registered by the endpoint
+    /// implementation (adapter::Endpoint::close), e.g. the
+    /// IKEv2 client Delete exchange. Taken on first close so
+    /// a repeated close is a no-op.
+    close_hook: Mutex<Option<CloseHook>>,
 }
 
 impl StackHandle {
@@ -281,6 +289,12 @@ impl StackHandle {
     /// `adapter::Endpoint::dns_config`).
     pub fn set_dns_config(&self, config: EndpointDnsConfig) {
         *self.dns_config.lock().unwrap() = Some(config);
+    }
+
+    /// Register the graceful teardown run by
+    /// `adapter::Endpoint::close` on engine shutdown.
+    pub fn set_close_hook(&self, hook: CloseHook) {
+        *self.close_hook.lock().unwrap() = Some(hook);
     }
 
     pub fn on_demand_suspended(&self) -> bool {
@@ -390,6 +404,14 @@ impl adapter::Endpoint for StackHandle {
     fn set_keep_idle_connections(&self, keep: bool) {
         self.on_demand.set_keep_idle_connections(keep);
     }
+    fn close<'a>(&'a self) -> adapter::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let hook = self.close_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        })
+    }
 }
 
 /// Forwarder for server endpoints: accepted inner flows go to the
@@ -480,6 +502,7 @@ pub fn start_stack(
         flow_port: flow_port.clone(),
         on_demand,
         dns_config: Mutex::new(None),
+        close_hook: Mutex::new(None),
     });
     // Dedicated stack thread: carry the starting engine's
     // scope across so forwarder dials and inner-stack work
