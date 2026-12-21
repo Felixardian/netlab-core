@@ -137,7 +137,14 @@ impl Engine {
                         .await
                         .map_err(|_| msg("dns: https h2 handshake timeout"))?
                         .map_err(|e| msg(format!("dns: https h2 handshake: {e}")))?;
-                        let task = tokio::spawn(async move {
+                        // Registered with the engine
+                        // TaskTracker (102 pattern): the pooled
+                        // driver outlives this exchange, so stop
+                        // must abort it instead of relying on
+                        // runtime shutdown. DohConn::drop still
+                        // aborts it when the pooled connection
+                        // is discarded or expires.
+                        let task = common::spawn_scoped(async move {
                             let _ = connection.await;
                         })
                         .abort_handle();

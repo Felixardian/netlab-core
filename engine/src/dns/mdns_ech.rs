@@ -4,6 +4,20 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Aborts the wrapped tasks when dropped: outer
+/// cancellation of the mDNS exchange must not detach the
+/// per-target tasks. Aborting an already-finished task is
+/// a no-op, so the normal completion path is unaffected.
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 impl Engine {
     // ---- mdns (dns/transport/mdns) ----
 
@@ -128,10 +142,18 @@ impl Engine {
             let target = target.clone();
             let raw = raw.clone();
             let question = question.clone();
-            handles.push(tokio::spawn(async move {
+            // Registered with the engine TaskTracker (102
+            // pattern) so stop aborts in-flight targets;
+            // the guard below also aborts them if this
+            // exchange future itself is cancelled (timeout /
+            // caller drop) instead of detaching them for up
+            // to MDNS_TIMEOUT.
+            handles.push(common::spawn_scoped(async move {
                 mdns_exchange_target(&target, &raw, &question).await
             }));
         }
+        let _abort_on_drop =
+            AbortOnDrop(handles.iter().map(|handle| handle.abort_handle()).collect());
         let mut response = mdns_new_response(query);
         let mut seen: std::collections::HashSet<String> = Default::default();
         let mut completed = 0usize;
@@ -283,5 +305,19 @@ impl Engine {
                     .await
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod abort_on_drop_tests {
+    use super::AbortOnDrop;
+
+    #[tokio::test]
+    async fn drop_aborts_pending_task() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let guard = AbortOnDrop(vec![handle.abort_handle()]);
+        drop(guard);
+        let error = handle.await.unwrap_err();
+        assert!(error.is_cancelled());
     }
 }
