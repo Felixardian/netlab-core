@@ -62,17 +62,17 @@
 |是否确认偏差|已源码验证|
 |修复优先级/处理决定|P1；已销项（c1c7c28+9d39a20+155a7ef 双绿：obfs_mode/obfs_host + simple-obfs http/tls 服务端解包）|
 
-### IN-06 vless decryption 缺失
+### IN-06 vless decryption 缺失（SBR 扩展，非官方）
 |字段|内容|
 |---|---|
-|官方源码位置|`option/vless.go:6` Decryption 字段；`protocol/vless/inbound.go:75` encryption.NewServer(options.Decryption)、:180 Handshake|
+|官方源码位置|官方 1.15.0-beta.1 无此字段；SBR 扩展树 `option/vless.go` Decryption、`protocol/vless/inbound.go` encryption.NewServer/Handshake（源头 Xray mlkem768x25519plus）|
 |Rust源码位置|`option/src/inbound.rs:970` vless 分支 check_keys 仅 users/tls/multiplex/transport，decryption 报 unknown field|
 |官方实际行为|VLESS encryption 服务端解密握手（decryption 配置串）|
 |Rust实际行为（基线07bf3de）|decryption 字段缺失，设值报错|
 |差异及影响|启用 VLESS encryption 的服务端配置不可用|
-|测试/复现方法|`{"inbounds":[{"type":"vless","listen_port":443,"users":[{"uuid":"<uuid>"}],"decryption":"mlkem768x25519plus.native.0rtt.<key>"}]}` 预期官方接受、基线 unknown field|
+|测试/复现方法|`decryption":"mlkem768x25519plus.native.<ticket秒数>.<私钥>"`（服务端第三段是秒数非 0rtt）预期 SBR/Xray 接受、Rust 显式报错|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P1；已销项（c1c7c28+9d39a20+155a7ef 双绿：decryption 建模，非空非 none 显式报错，服务端解密为残留）|
+|修复优先级/处理决定|P1 残留（建模+显式报错已双绿，服务端解密未实现）；2026-12-21 核查：复用 outbound encryption.rs 约半数、新增约 350-450 行，动手前须核 SBR/Xray server.go 五点语义（秒数语法/ticket 重放/relay 顺序/失败行为/padding 时序），验收以 Xray 客户端互通为准|
 
 ### IN-07 http h3/QUIC 字段缺失
 |字段|内容|

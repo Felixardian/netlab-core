@@ -23,18 +23,27 @@ decoding on the inbound h3 path.
 Fix path: stage-5 misc line (`wt-s5-misc`) carries a full dynamic
 table codec (`transport/src/qpack.rs`); recover and wire it.
 
-## X2 REALITY HelloRetryRequest — true gap (unverified official depth)
+## X2 REALITY HelloRetryRequest — outcome-aligned explicit error (verified 2026-12-21)
 
-Official: REALITY client is uTLS-based (`common/tls/reality_client.go`,
-`with_utls`); HRR handling lives in the external utls fork, not in
-this checkout, so official HRR-under-REALITY behaviour could not be
-source-verified here.
+Official (verified 2026-12-21 against uTLS/XTLS-REALITY
+sources): uTLS HRR handling keeps random/sessionId and does not
+re-run the REALITY SessionIDGenerator; uTLS aborts HRR selecting
+X25519MLKEM768; XTLS REALITY server cannot relay HRR (its
+ServerHello mirror requires an X25519/MLKEM share, HRR carries
+none) and falls back to the dest, so the official client fails
+verification. Official outcome under HRR is handshake failure.
 Rust: `transport/src/tls13.rs` implements one HRR round for plain
 TLS 1.3 (groups 4588/29/23/24, cookie, message_hash transcript) but
 returns `reality: HelloRetryRequest unsupported` when REALITY auth
 is bound to the first ClientHello.
-Impact: a REALITY cover/target that answers HRR (group mismatch)
-fails the handshake instead of retrying.
+Impact: same failure outcome as official, earlier and with a
+clearer error; not a success-rate gap. Unverified corner:
+sing-box's own REALITY inbound self-generating HRR after auth.
+Plain (non-REALITY) HRR hazards found in the same audit, no HRR
+tests exist: CH2 re-randomizes GREASE/extension order (Go
+servers may reject illegalClientHelloChange), cookie-only HRR
+unsupported, second HRR round not aborted. Tracked here as
+plain-path potential bugs, not counted separately.
 
 ## X3 ShadowTLS TLS 1.2 fallback — true gap (v3 non-strict)
 
@@ -46,7 +55,14 @@ v3 (`shadowtls_v3.rs`) offers TLS 1.3 only and errors
 `camouflage server did not negotiate TLS 1.3 (TLS 1.2 fallback
 unimplemented)`.
 Impact: v3 against a TLS 1.2-only camouflage server fails where
-official non-strict succeeds.
+official non-strict succeeds. Audit 2026-12-21: wrapper
+tolerance already matches official; missing piece is a
+hand-written TLS 1.2 client branch in shadowtls_v3.rs (rustls
+cannot inject the v3 session ID), ~1 week incl. inbound
+accept_v3 switch-point fix (TLS 1.2 camouflage never triggers
+the appdata-based data-plane switch; strict_mode semantics
+also differ). dial_v3 silently ignores several tls fields —
+close that in the same batch.
 
 ## X4 TLS 1.0/1.1 — true gap (explicit error)
 
@@ -259,7 +275,7 @@ stated deviation, never a silent drop.
 | Item | Status | Note |
 |---|---|---|
 | X1 QPACK dynamic | closed | dynamic-table codec + h3 wiring (s5-misc) |
-| X2 REALITY HRR | explicit error | `reality: HelloRetryRequest unsupported`; plain TLS 1.3 HRR works |
+| X2 REALITY HRR | outcome-aligned explicit error | official also fails HRR under REALITY; plain HRR hazards noted in X2 |
 | X3 ShadowTLS v3 TLS 1.2 fallback | explicit error | v3 requires TLS 1.3 camouflage; v1 forcing aligned |
 | X4 TLS 1.0/1.1 | explicit error | rustls minimum 1.2; parse accepts the enum |
 | X5 curve_preferences | partial, no silent narrowing | P521/MLKEM explicit error client+server (mixed lists too) |
