@@ -1804,76 +1804,94 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     bad.join(", ")
                 )));
             }
-            // option/snell.go multi-user validation (presence
-            // of psk/userkey per user matters).
+            // option/snell.go SnellInboundOptions.UnmarshalJSON
+            // multi-user validation: field *presence* matters,
+            // not just non-empty values ("psk":"" at top level
+            // is still configured, a null/empty userkey in psk
+            // mode is still present; snell_test.go
+            // TestSnellInboundMultiUserAuthentication).
             let mua = get_str(obj, "multi_user_authentication").unwrap_or_default();
-            if !matches!(mua.as_str(), "" | "userkey" | "psk") {
-                return Err(invalid(format!(
-                    "snell: unknown multi_user_authentication: {mua}"
-                )));
-            }
-            let raw_users: Vec<&Map<String, Value>> = obj
-                .get("users")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_object).collect())
-                .unwrap_or_default();
+            let mua_configured = obj.contains_key("multi_user_authentication");
+            let raw_users: Vec<&Map<String, Value>> = match obj.get("users") {
+                None => Vec::new(),
+                Some(Value::Array(users)) => {
+                    let mut out = Vec::with_capacity(users.len());
+                    for user in users {
+                        out.push(obj_of(user, "snell inbound user")?);
+                    }
+                    out
+                }
+                Some(_) => return Err(invalid("snell inbound users must be an array")),
+            };
             let top_psk = get_str(obj, "psk").unwrap_or_default();
-            let configured =
+            let top_psk_configured = obj.contains_key("psk");
+            let non_empty =
                 |u: &Map<String, Value>, key: &str| get_str(u, key).is_some_and(|v| !v.is_empty());
             if raw_users.is_empty() {
-                if !mua.is_empty() {
+                if mua_configured {
                     return Err(invalid("snell: multi_user_authentication requires users"));
                 }
-                if top_psk.is_empty() {
+                if !top_psk_configured || top_psk.is_empty() {
                     return Err(invalid("snell: psk is required"));
                 }
-            } else if mua == "psk" {
-                // Runtime limitation stated at parse time, not
-                // first connection: per-user shaped profiles
-                // place the salt block/header at user-dependent
-                // offsets, so psk trial decryption cannot peek
-                // a fixed window (unsafe-raw has no header to
-                // trial-decrypt either). Unshaped and userkey
-                // authentication work.
-                if version == 6 && mode != "unshaped" {
-                    return Err(invalid(format!(
-                        "snell: psk multi-user authentication with {} mode unimplemented; use unshaped or userkey authentication",
-                        if mode == "unsafe-raw" { "unsafe-raw" } else { "shaped (default)" }
-                    )));
-                }
-                if !top_psk.is_empty() {
-                    return Err(invalid(
-                        "snell: psk must not be configured with psk multi-user authentication",
-                    ));
-                }
-                for user in &raw_users {
-                    if configured(user, "userkey") {
-                        return Err(invalid(
-                            "snell: userkey must not be configured with psk multi-user authentication",
-                        ));
-                    }
-                    if !configured(user, "psk") {
-                        return Err(invalid(
-                            "snell: user psk is required with psk multi-user authentication",
-                        ));
-                    }
-                }
             } else {
-                if top_psk.is_empty() {
-                    return Err(invalid(
-                        "snell: psk is required with userkey multi-user authentication",
-                    ));
-                }
-                for user in &raw_users {
-                    if configured(user, "psk") {
-                        return Err(invalid(
-                            "snell: user psk must not be configured with userkey multi-user authentication",
-                        ));
+                // Empty mua defaults to userkey upstream.
+                match mua.as_str() {
+                    "" | "userkey" => {
+                        if !top_psk_configured || top_psk.is_empty() {
+                            return Err(invalid(
+                                "snell: psk is required with userkey multi-user authentication",
+                            ));
+                        }
+                        for (index, user) in raw_users.iter().enumerate() {
+                            if user.contains_key("psk") {
+                                return Err(invalid(format!(
+                                    "snell: users[{index}].psk is not allowed with userkey authentication"
+                                )));
+                            }
+                            if !user.contains_key("userkey") || !non_empty(user, "userkey") {
+                                return Err(invalid(format!(
+                                    "snell: users[{index}].userkey is required"
+                                )));
+                            }
+                        }
                     }
-                    if !configured(user, "userkey") {
-                        return Err(invalid(
-                            "snell: userkey is required with userkey multi-user authentication",
-                        ));
+                    "psk" => {
+                        // Runtime limitation stated at parse
+                        // time, not first connection:
+                        // unsafe-raw carries no encryption, so
+                        // there is no per-user PSK material on
+                        // the wire to identify a user by.
+                        // Shaped (default) and unshaped identify
+                        // the user by trial decryption
+                        // (proto snell handle_snell_server).
+                        if version == 6 && mode == "unsafe-raw" {
+                            return Err(invalid(
+                                "snell: psk multi-user authentication with unsafe-raw mode unimplemented; use default/unshaped or userkey authentication",
+                            ));
+                        }
+                        if top_psk_configured {
+                            return Err(invalid(
+                                "snell: top-level psk is not allowed with psk multi-user authentication",
+                            ));
+                        }
+                        for (index, user) in raw_users.iter().enumerate() {
+                            if user.contains_key("userkey") {
+                                return Err(invalid(format!(
+                                    "snell: users[{index}].userkey is not allowed with psk authentication"
+                                )));
+                            }
+                            if !user.contains_key("psk") || !non_empty(user, "psk") {
+                                return Err(invalid(format!(
+                                    "snell: users[{index}].psk is required"
+                                )));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(format!(
+                            "snell: unknown multi_user_authentication: {mua}"
+                        )))
                     }
                 }
             }

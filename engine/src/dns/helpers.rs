@@ -97,87 +97,49 @@ where
     .map_err(|_| msg("dns: tcp timeout"))?
 }
 
-#[allow(deprecated)]
-pub(crate) async fn tls_connect(
-    stream: crate::BoxStream,
-    remote: &RemoteDns,
-    alpn_protocols: &[&[u8]],
-) -> Result<tokio_rustls::client::TlsStream<crate::BoxStream>, CoreError> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = if remote.tls_insecure {
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| msg(format!("dns: tls config: {e}")))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
-            .with_no_client_auth()
-    } else {
-        let roots =
-            transport::cert_store::root_cert_store(&transport::cert_store::default_roots()?);
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| msg(format!("dns: tls config: {e}")))?
-            .with_root_certificates(roots)
-            .with_no_client_auth()
-    };
-    // dns/transport/tls.go sets no ALPN for DoT (only a
-    // user-configured tls.alpn, not yet modeled — stage-1 D5
-    // residual); DoH passes h2+http/1.1 (https.go default).
-    config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let server_name = remote
-        .tls_server_name
-        .clone()
-        .unwrap_or_else(|| remote.server.clone());
-    let name = rustls::pki_types::ServerName::try_from(server_name.as_str())
-        .map_err(|_| msg(format!("dns: invalid tls server_name {server_name}")))?
-        .to_owned();
-    connector
-        .connect(name, stream)
+impl Engine {
+    /// ECH DNS-HTTPS query handler bound to a DNS server's
+    /// own domain_resolver (dns/transport/tls.go NewTLS etc.
+    /// pass DomainResolver + DirectResolver to
+    /// tls.NewClientWithOptions, common/tls/ech.go).
+    pub(crate) fn dns_ech_query_handler(
+        self: &Arc<Self>,
+        remote: &RemoteDns,
+    ) -> transport::tls::EchConfigQuery {
+        let engine = self.clone();
+        let resolver = remote.domain_resolver.clone();
+        Arc::new(move |query_name: String| {
+            let engine = engine.clone();
+            let resolver = resolver.clone();
+            Box::pin(async move {
+                engine
+                    .fetch_ech_config_list(&query_name, resolver.as_ref(), "")
+                    .await
+            })
+        })
+    }
+
+    /// TLS handshake for the tls/https DNS transports (D5):
+    /// the full OutboundTLSOptions through the shared
+    /// transport client (alpn/min/max version/cipher/curve/
+    /// certificate*/client cert/pin/ech/utls/reality/
+    /// fragment/handshake_timeout; engine/spoof/kernel_*
+    /// error explicitly there). `default_alpn` applies only
+    /// when the user configured no ALPN (DoT: none,
+    /// DoH: h2+http/1.1). Returns the stream and the
+    /// negotiated ALPN.
+    pub(crate) async fn dns_tls_connect(
+        self: &Arc<Self>,
+        stream: crate::BoxStream,
+        remote: &RemoteDns,
+        default_alpn: &[&str],
+    ) -> Result<(crate::BoxStream, Option<String>), CoreError> {
+        let tls = remote.effective_tls(default_alpn, false);
+        transport::tls::with_ech_config_query(
+            self.dns_ech_query_handler(remote),
+            Box::pin(transport::tls::tls_wrap_alpn(stream, &tls, &remote.server)),
+        )
         .await
         .map_err(|e| msg(format!("dns: tls handshake: {e}")))
-}
-
-#[derive(Debug)]
-pub(crate) struct InsecureVerifier;
-impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA512,
-        ]
     }
 }

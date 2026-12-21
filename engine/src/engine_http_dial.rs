@@ -58,6 +58,7 @@ impl Engine {
             headers,
             version,
             disable_version_fallback,
+            udp_fast_open,
             del_host,
             h3_congestion_control,
             quic: quic_options,
@@ -80,6 +81,7 @@ impl Engine {
             headers: headers.clone(),
             version: *version,
             disable_version_fallback: *disable_version_fallback,
+            udp_fast_open: *udp_fast_open,
             del_host: *del_host,
             authority,
             tls_enabled: tls.as_ref().is_some_and(|t| t.enabled),
@@ -219,13 +221,14 @@ impl Engine {
     ) -> impl Fn(
         http::Request<()>,
         bool,
+        bool,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<BoxStream, quic::Http3OpenError>> + Send>,
     > {
         let engine = self.clone();
         let cache = self.quic_cache(tag);
         let parts = parts.clone();
-        move |request, extended_connect| {
+        move |request, extended_connect, fast_open| {
             let engine = engine.clone();
             let cache = cache.clone();
             let parts = parts.clone();
@@ -253,6 +256,7 @@ impl Engine {
                     &inbound,
                     request,
                     extended_connect,
+                    fast_open,
                 )
                 .await
             });

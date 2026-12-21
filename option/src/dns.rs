@@ -150,9 +150,48 @@ pub struct RemoteDns {
     pub server_port: Option<u16>,
     pub detour: Option<String>,
     pub domain_resolver: Option<DomainResolver>,
-    pub tls_server_name: Option<String>,
-    pub tls_insecure: bool,
+    /// Full option.OutboundTLSOptions (option/dns.go
+    /// RemoteTLSDNSServerOptions embeds
+    /// OutboundTLSOptionsContainer; D5). Only the
+    /// tls/https/quic/h3 transports carry it; udp/tcp have
+    /// no `tls` field upstream and reject it at parse.
+    pub tls: Option<TlsOptions>,
     pub dialer: common::DialerOptions,
+}
+
+impl RemoteDns {
+    /// Configured `tls.server_name`, if non-empty (the DoH
+    /// Host fallback in dns/transport/https.go NewHTTPS /
+    /// quic/http3.go NewHTTP3 uses the TLS server name, not
+    /// certificate_server_name).
+    pub fn tls_server_name(&self) -> Option<&str> {
+        self.tls
+            .as_ref()
+            .and_then(|tls| tls.server_name.as_deref())
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Effective client TLS options for one DNS transport
+    /// (dns/transport/tls.go NewTLS, https.go NewHTTPS,
+    /// quic/quic.go NewQUIC, quic/http3.go NewHTTP3):
+    /// `enabled` is forced true even when the config omits
+    /// `tls` or sets `enabled:false`; ALPN defaults apply
+    /// only when the user configured none (https:
+    /// h2+http/1.1, quic: doq, tls: none), except h3 which
+    /// forces `h3` over any user ALPN (`force_alpn`).
+    pub fn effective_tls(&self, default_alpn: &[&str], force_alpn: bool) -> TlsOptions {
+        let mut tls = self.tls.clone().unwrap_or_default();
+        tls.enabled = true;
+        // common/tls std_client.go: empty server_name falls
+        // back to the server address.
+        if tls.server_name.as_deref() == Some("") {
+            tls.server_name = None;
+        }
+        if force_alpn || tls.alpn.is_empty() {
+            tls.alpn = default_alpn.iter().map(|proto| proto.to_string()).collect();
+        }
+        tls
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -599,25 +638,15 @@ pub(crate) fn parse_remote_dns(
     obj: &Map<String, Value>,
     what: &str,
 ) -> Result<RemoteDns, ConfigError> {
-    let (mut tls_server_name, mut tls_insecure) = (None, false);
-    if let Some(tls) = obj.get("tls") {
-        let tls = obj_of(tls, "dns server tls")?;
-        // RESIDUAL (stage-1 D5): official tls/https/quic/h3
-        // servers take the full option.OutboundTLSOptions
-        // (alpn, certificate*, ech, utls, reality, ...); only
-        // enabled/server_name/insecure are modeled here, every
-        // other sub-field errors explicitly instead of being
-        // silently dropped. Full TLS sub-field support is a
-        // later batch.
-        check_keys(
-            tls,
-            &["enabled", "server_name", "insecure"],
-            "dns server tls",
-        )
-        .map_err(|e| invalid(format!("{what}: {e}")))?;
-        tls_server_name = get_str(tls, "server_name").filter(|s| !s.is_empty());
-        tls_insecure = get_bool(tls, "insecure");
-    }
+    // D5: tls/https/quic/h3 servers take the full
+    // option.OutboundTLSOptions (alpn, certificate*, ech,
+    // utls, reality, fragment, ...), parsed and validated by
+    // the same parse_tls as outbounds; `enabled` is forced
+    // true by the transports (RemoteDns::effective_tls).
+    // udp/tcp reject the `tls` key in check_keys below
+    // (option/dns.go RemoteDNSServerOptions has no TLS
+    // container), so parse_tls never sees it for them.
+    let tls = parse_tls(obj, what)?;
     collect_unimpl(obj, what, &[])?;
     Ok(RemoteDns {
         // Official transports reject an empty server address at
@@ -630,8 +659,7 @@ pub(crate) fn parse_remote_dns(
         server_port: get_u16(obj, "server_port").filter(|port| *port != 0),
         detour: get_str(obj, "detour"),
         domain_resolver: opt_resolver(obj)?,
-        tls_server_name,
-        tls_insecure,
+        tls,
         dialer: parse_dialer_options(obj, what)?,
     })
 }
@@ -745,9 +773,15 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
         "server_port",
         "detour",
         "domain_resolver",
-        "tls",
     ];
     remote_keys.extend(DIALER_EXTRA_KEYS);
+    // option/dns.go: only RemoteTLSDNSServerOptions
+    // (tls/quic) and RemoteHTTPSDNSServerOptions
+    // (https/h3) embed OutboundTLSOptionsContainer; the
+    // udp/tcp RemoteDNSServerOptions has no `tls` field,
+    // so it is an unknown-field decode error there.
+    let mut remote_tls_keys = remote_keys.clone();
+    remote_tls_keys.push("tls");
     let kind = match ty.as_str() {
         "" | "legacy" => {
             return Err(invalid(
@@ -763,11 +797,11 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             DnsServerKind::Tcp(parse_remote_dns(obj, "tcp dns server")?)
         }
         "tls" => {
-            check_keys(obj, &remote_keys, "tls dns server")?;
+            check_keys(obj, &remote_tls_keys, "tls dns server")?;
             DnsServerKind::Tls(parse_remote_dns(obj, "tls dns server")?)
         }
         "https" => {
-            let mut keys = remote_keys.to_vec();
+            let mut keys = remote_tls_keys.clone();
             keys.extend(["path", "method", "headers"]);
             check_keys(obj, &keys, "https dns server")?;
             // Empty method/path are unset: POST and /dns-query
@@ -803,11 +837,11 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             }
         }
         "quic" => {
-            check_keys(obj, &remote_keys, "quic dns server")?;
+            check_keys(obj, &remote_tls_keys, "quic dns server")?;
             DnsServerKind::Quic(parse_remote_dns(obj, "quic dns server")?)
         }
         "h3" => {
-            let mut keys = remote_keys.to_vec();
+            let mut keys = remote_tls_keys.clone();
             keys.extend(["path", "method", "headers"]);
             check_keys(obj, &keys, "h3 dns server")?;
             // Empty method/path are unset: POST and /dns-query
@@ -1468,6 +1502,131 @@ mod tests {
 
     fn dns_of(config: &str) -> crate::DnsOptions {
         parse(config).unwrap().dns
+    }
+
+    #[test]
+    fn dns_server_tls_full_subfields_and_alpn_defaults() {
+        // D5 (option/dns.go RemoteTLSDNSServerOptions /
+        // RemoteHTTPSDNSServerOptions + dns/transport
+        // tls.go/https.go/quic/quic.go/quic/http3.go): the
+        // full OutboundTLSOptions parses on tls/https/quic/
+        // h3, enabled is forced true, ALPN defaults apply
+        // only when unset (DoT none, https h2+http/1.1,
+        // quic doq) except h3 forcing h3.
+        let tls_json = r#""tls":{"enabled":false,"server_name":"dns.example",
+            "certificate_server_name":"cert.example","insecure":true,
+            "alpn":["dot"],"min_version":"1.3","max_version":"1.3",
+            "cipher_suites":["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+            "curve_preferences":["X25519"],"certificate_path":"/tmp/ca.pem",
+            "client_certificate_path":"/tmp/client.pem",
+            "client_key_path":"/tmp/client.key","fragment":"segment",
+            "fragment_fallback_delay":"300ms","handshake_timeout":"5s",
+            "ech":{"enabled":true,"query_server_name":"ech.example"},
+            "utls":{"enabled":true,"fingerprint":"chrome"}}"#;
+        for ty in ["tls", "https", "quic", "h3"] {
+            let dns = dns_of(&format!(
+                r#"{{"dns":{{"servers":[{{"type":"{ty}","tag":"a",
+                    "server":"1.1.1.1",{tls_json}}}]}}}}"#
+            ));
+            let remote = match &dns.servers[0].kind {
+                DnsServerKind::Tls(remote)
+                | DnsServerKind::Https { remote, .. }
+                | DnsServerKind::Quic(remote)
+                | DnsServerKind::H3 { remote, .. } => remote,
+                other => panic!("unexpected kind {other:?}"),
+            };
+            let tls = remote.tls.as_ref().expect("tls modeled");
+            assert!(!tls.enabled, "{ty}: raw enabled kept at parse");
+            assert_eq!(tls.server_name.as_deref(), Some("dns.example"));
+            assert_eq!(tls.certificate_server_name, "cert.example");
+            assert!(tls.insecure && tls.fragment && !tls.record_fragment);
+            assert_eq!(tls.alpn, ["dot"]);
+            assert_eq!(remote.tls_server_name(), Some("dns.example"));
+            // User ALPN wins for tls/https/quic; h3 forces.
+            let (default, force) = match ty {
+                "tls" => (&[][..], false),
+                "https" => (&["h2", "http/1.1"][..], false),
+                "quic" => (&["doq"][..], false),
+                _ => (&["h3"][..], true),
+            };
+            let effective = remote.effective_tls(default, force);
+            assert!(effective.enabled, "{ty}: enabled forced");
+            assert_eq!(
+                effective.alpn,
+                if ty == "h3" { vec!["h3"] } else { vec!["dot"] },
+                "{ty} alpn"
+            );
+        }
+        // No tls block at all: defaults per transport.
+        for (ty, default, force, want) in [
+            ("tls", &[][..], false, Vec::<&str>::new()),
+            (
+                "https",
+                &["h2", "http/1.1"][..],
+                false,
+                vec!["h2", "http/1.1"],
+            ),
+            ("quic", &["doq"][..], false, vec!["doq"]),
+            ("h3", &["h3"][..], true, vec!["h3"]),
+        ] {
+            let dns = dns_of(&format!(
+                r#"{{"dns":{{"servers":[{{"type":"{ty}","tag":"a","server":"1.1.1.1"}}]}}}}"#
+            ));
+            let remote = match &dns.servers[0].kind {
+                DnsServerKind::Tls(remote)
+                | DnsServerKind::Https { remote, .. }
+                | DnsServerKind::Quic(remote)
+                | DnsServerKind::H3 { remote, .. } => remote,
+                other => panic!("unexpected kind {other:?}"),
+            };
+            assert!(remote.tls.is_none());
+            let effective = remote.effective_tls(default, force);
+            assert!(effective.enabled, "{ty}");
+            assert_eq!(effective.alpn, want, "{ty} default alpn");
+        }
+        // udp/tcp have no tls field upstream: explicit
+        // unknown-field error, never silently dropped.
+        for ty in ["udp", "tcp"] {
+            let err = parse(&format!(
+                r#"{{"dns":{{"servers":[{{"type":"{ty}","tag":"a","server":"1.1.1.1",
+                    "tls":{{"insecure":true}}}}]}}}}"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("tls"), "{ty}: {err}");
+        }
+        // Invalid sub-fields error through the shared
+        // parse_tls validation (unknown fragment method,
+        // fragment+record_fragment mutual exclusion,
+        // disorder unimplemented, bad fingerprint).
+        for tls in [
+            r#"{"fragment":"bogus"}"#,
+            r#"{"fragment":"segment","record_fragment":true}"#,
+            r#"{"fragment":"disorder"}"#,
+            r#"{"utls":{"enabled":true,"fingerprint":"bogus"}}"#,
+            r#"{"min_version":"9.9"}"#,
+        ] {
+            assert!(
+                parse(&format!(
+                    r#"{{"dns":{{"servers":[{{"type":"tls","tag":"a",
+                        "server":"1.1.1.1","tls":{tls}}}]}}}}"#
+                ))
+                .is_err(),
+                "must reject tls {tls}"
+            );
+        }
+        // fragment record form maps to record_fragment.
+        let dns = dns_of(
+            r#"{"dns":{"servers":[{"type":"https","tag":"a","server":"1.1.1.1",
+                "tls":{"fragment":"record"}}]}}"#,
+        );
+        match &dns.servers[0].kind {
+            DnsServerKind::Https { remote, .. } => {
+                let tls = remote.tls.as_ref().unwrap();
+                assert!(tls.record_fragment && !tls.fragment);
+            }
+            other => panic!("unexpected kind {other:?}"),
+        }
     }
 
     #[test]

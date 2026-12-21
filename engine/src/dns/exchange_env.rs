@@ -363,19 +363,24 @@ impl Engine {
                         server_port: Some(*port),
                         detour: None,
                         domain_resolver: None,
-                        tls_server_name: Some(server_name.clone()),
-                        tls_insecure: false,
+                        tls: Some(option::TlsOptions {
+                            enabled: true,
+                            server_name: Some(server_name.clone()),
+                            ..Default::default()
+                        }),
                         dialer: dialer.clone(),
                     };
                     match self.dial_remote(&remote, 853, ctx).await {
                         Ok(stream) => {
                             match tokio::time::timeout(
                                 timeout.saturating_sub(Duration::from_millis(50)),
-                                tls_connect(stream, &remote, &[]),
+                                self.dns_tls_connect(stream, &remote, &[]),
                             )
                             .await
                             {
-                                Ok(Ok(mut tls)) => tcp_exchange(&mut tls, query, timeout).await,
+                                Ok(Ok((mut tls, _alpn))) => {
+                                    tcp_exchange(&mut tls, query, timeout).await
+                                }
                                 Ok(Err(e)) => Err(e),
                                 Err(_) => Err(msg("dns: tls handshake timeout")),
                             }

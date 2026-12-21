@@ -643,6 +643,13 @@ pub struct OpenVpnClientOptions {
     pub data_ciphers: Vec<String>,
     pub auth: String,
     pub ping_interval: Option<String>,
+    /// option/openvpn.go renegotiate_* (soft-reset rekey):
+    /// interval 0/unset = OpenVPN default, disabled turns it
+    /// off, bytes/packets trigger on data-channel counters.
+    pub renegotiate_interval: Option<String>,
+    pub renegotiate_disabled: bool,
+    pub renegotiate_bytes: u64,
+    pub renegotiate_packets: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -694,9 +701,13 @@ pub struct OpenVpnServerOptions {
     pub push_dns: Vec<String>,
     pub push_dns_servers: Vec<OpenVpnPushDnsServer>,
     pub push_search_domains: Vec<String>,
+    pub renegotiate_interval: Option<String>,
+    pub renegotiate_disabled: bool,
+    pub renegotiate_bytes: u64,
+    pub renegotiate_packets: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct OpenVpnPushDnsServer {
     pub priority: i64,
     pub addresses: Vec<String>,
@@ -1692,10 +1703,6 @@ pub(crate) fn parse_openvpn_client(
             "block_ipv6",
             "ping_restart",
             "ping_restart_disabled",
-            "renegotiate_interval",
-            "renegotiate_disabled",
-            "renegotiate_bytes",
-            "renegotiate_packets",
             "tls_timeout",
             "handshake_window",
             "explicit_exit_notify",
@@ -1722,6 +1729,16 @@ pub(crate) fn parse_openvpn_client(
         ..Default::default()
     };
     out.ping_interval = vpn_duration(obj, &mut problems, what, "ping_interval");
+    out.renegotiate_interval = vpn_duration(obj, &mut problems, what, "renegotiate_interval");
+    out.renegotiate_disabled = get_bool(obj, "renegotiate_disabled");
+    out.renegotiate_bytes = obj
+        .get("renegotiate_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    out.renegotiate_packets = obj
+        .get("renegotiate_packets")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     out.tls = parse_openvpn_tls(obj, what, false, &mut problems);
     // servers[] remotes (option/openvpn.go OpenVPNRemoteOptions:
     // ServerOptions + network). The top-level server/server_port
@@ -1865,10 +1882,6 @@ pub(crate) fn parse_openvpn_server(
             "replay_window_time",
             "ping_interval",
             "ping_restart",
-            "renegotiate_interval",
-            "renegotiate_disabled",
-            "renegotiate_bytes",
-            "renegotiate_packets",
             "handshake_window",
         ],
     );
@@ -1891,6 +1904,16 @@ pub(crate) fn parse_openvpn_server(
         Ok(listen) => out.listen = listen,
         Err(e) => problems.push(e.to_string()),
     }
+    out.renegotiate_interval = vpn_duration(obj, &mut problems, what, "renegotiate_interval");
+    out.renegotiate_disabled = get_bool(obj, "renegotiate_disabled");
+    out.renegotiate_bytes = obj
+        .get("renegotiate_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    out.renegotiate_packets = obj
+        .get("renegotiate_packets")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     out.tls = parse_openvpn_tls(obj, what, true, &mut problems);
     if let Some(push) = obj.get("push") {
         match push.as_object() {
@@ -1926,49 +1949,79 @@ pub(crate) fn parse_openvpn_server(
                 out.push_routes = get_str_list(push, "routes");
                 out.push_dns = get_str_list(push, "dns");
                 out.push_search_domains = get_str_list(push, "search_domains");
-                if let Some(servers) = push.get("dns_servers").and_then(Value::as_array) {
-                    for server in servers {
-                        if let Some(server) = server.as_object() {
-                            check_keys(
-                                server,
-                                &[
-                                    "priority",
-                                    "addresses",
-                                    "resolve_domains",
-                                    "dnssec",
-                                    "transport",
-                                    "sni",
-                                ],
-                                "openvpn-server.push.dns_servers",
-                            )?;
-                            let entry = OpenVpnPushDnsServer {
-                                priority: server
-                                    .get("priority")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0),
-                                addresses: get_str_list(server, "addresses"),
-                                resolve_domains: get_str_list(server, "resolve_domains"),
-                                dnssec: get_str(server, "dnssec").unwrap_or_default(),
-                                transport: get_str(server, "transport").unwrap_or_default(),
-                                sni: get_str(server, "sni").unwrap_or_default(),
-                            };
-                            // Only plain addresses can be pushed
-                            // (dhcp-option DNS); resolver metadata
-                            // would be silently lost otherwise.
-                            for (key, value) in [
-                                ("resolve_domains", !entry.resolve_domains.is_empty()),
-                                ("dnssec", !entry.dnssec.is_empty()),
-                                ("transport", !entry.transport.is_empty()),
-                                ("sni", !entry.sni.is_empty()),
-                            ] {
-                                if value {
+                if let Some(servers) = push.get("dns_servers") {
+                    match servers.as_array() {
+                        None => problems.push(format!(
+                            "{what} endpoint: push.dns_servers must be an array"
+                        )),
+                        Some(servers) => {
+                            for (i, server) in servers.iter().enumerate() {
+                                let Some(server) = server.as_object() else {
                                     problems.push(format!(
-                                        "{what} endpoint: unimplemented field: push.dns_servers.{key}"
+                                        "{what} endpoint: push.dns_servers[{i}] must be an object"
+                                    ));
+                                    continue;
+                                };
+                                check_keys(
+                                    server,
+                                    &[
+                                        "priority",
+                                        "addresses",
+                                        "resolve_domains",
+                                        "dnssec",
+                                        "transport",
+                                        "sni",
+                                    ],
+                                    "openvpn-server.push.dns_servers",
+                                )?;
+                                let entry = OpenVpnPushDnsServer {
+                                    priority: server
+                                        .get("priority")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(0),
+                                    addresses: get_str_list(server, "addresses"),
+                                    resolve_domains: get_str_list(server, "resolve_domains"),
+                                    dnssec: get_str(server, "dnssec").unwrap_or_default(),
+                                    transport: get_str(server, "transport").unwrap_or_default(),
+                                    sni: get_str(server, "sni").unwrap_or_default(),
+                                };
+                                // option/openvpn.go
+                                // OpenVPNPushDNSServerOptions enums;
+                                // protocol/openvpn/server.go address
+                                // validation (IP, or IP:port with a
+                                // non-zero port).
+                                vpn_enum(
+                                    &mut problems,
+                                    what,
+                                    "push.dns_servers.dnssec",
+                                    &entry.dnssec,
+                                    &["", "yes", "optional", "no"],
+                                );
+                                vpn_enum(
+                                    &mut problems,
+                                    what,
+                                    "push.dns_servers.transport",
+                                    &entry.transport,
+                                    &["", "plain", "dot", "doh"],
+                                );
+                                if entry.addresses.is_empty() {
+                                    problems.push(format!(
+                                        "{what} endpoint: push.dns_servers[{i}].addresses is required"
                                     ));
                                 }
+                                for (j, address) in entry.addresses.iter().enumerate() {
+                                    let valid = address.parse::<std::net::IpAddr>().is_ok()
+                                        || address
+                                            .parse::<std::net::SocketAddr>()
+                                            .is_ok_and(|addr| addr.port() != 0);
+                                    if !valid {
+                                        problems.push(format!(
+                                            "{what} endpoint: invalid push.dns_servers[{i}].addresses[{j}]: {address}"
+                                        ));
+                                    }
+                                }
+                                out.push_dns_servers.push(entry);
                             }
-                            out.push_dns.extend(entry.addresses.iter().cloned());
-                            out.push_dns_servers.push(entry);
                         }
                     }
                 }

@@ -51,10 +51,12 @@ impl Engine {
             }
             DnsServerKind::Tls(remote) => {
                 let stream = self.dial_remote(remote, 853, ctx).await?;
-                let mut tls = tokio::time::timeout(
+                // dns/transport/tls.go: no default ALPN; a
+                // user-configured tls.alpn is sent as-is (D5).
+                let (mut tls, _alpn) = tokio::time::timeout(
                     self.ctx_remaining(ctx)
                         .saturating_sub(Duration::from_millis(50)),
-                    tls_connect(stream, remote, &[]),
+                    self.dns_tls_connect(stream, remote, &[]),
                 )
                 .await
                 .map_err(|_| msg("dns: tls handshake timeout"))??;

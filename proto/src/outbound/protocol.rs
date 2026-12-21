@@ -314,6 +314,12 @@ pub struct HttpClientParams {
     pub headers: Vec<(String, String)>,
     pub version: i64,
     pub disable_version_fallback: bool,
+    /// option/simple.go udp_fast_open (transport/http
+    /// tunnel_client.go fastOpen): CONNECT-UDP returns once the
+    /// request is sent; writes go out immediately, the response
+    /// is verified asynchronously (handshake timeout) and any
+    /// failure surfaces on the first read.
+    pub udp_fast_open: bool,
     pub del_host: bool,
     /// Proxy server authority (for extended CONNECT URI).
     pub authority: String,
@@ -384,7 +390,7 @@ struct HttpFlags {
 pub struct HttpClient {
     params: HttpClientParams,
     h2: tokio::sync::Mutex<Option<h2::client::SendRequest<bytes::Bytes>>>,
-    flags: std::sync::Mutex<HttpFlags>,
+    flags: std::sync::Arc<std::sync::Mutex<HttpFlags>>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -433,7 +439,7 @@ impl HttpClient {
         Self {
             params,
             h2: tokio::sync::Mutex::new(None),
-            flags: std::sync::Mutex::new(HttpFlags::default()),
+            flags: std::sync::Arc::new(std::sync::Mutex::new(HttpFlags::default())),
         }
     }
 
@@ -446,7 +452,7 @@ impl HttpClient {
     where
         F: Fn(HttpAlpn) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Result<BoxStream, CoreError>> + Send,
-        H: Fn(http::Request<()>, bool) -> HFut + Send + Sync,
+        H: Fn(http::Request<()>, bool, bool) -> HFut + Send + Sync,
         HFut: std::future::Future<Output = Result<BoxStream, crate::outbound::quic::Http3OpenError>>
             + Send,
     {
@@ -463,7 +469,7 @@ impl HttpClient {
     where
         F: Fn(HttpAlpn) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Result<BoxStream, CoreError>> + Send,
-        H: Fn(http::Request<()>, bool) -> HFut + Send + Sync,
+        H: Fn(http::Request<()>, bool, bool) -> HFut + Send + Sync,
         HFut: std::future::Future<Output = Result<BoxStream, crate::outbound::quic::Http3OpenError>>
             + Send,
     {
@@ -516,12 +522,15 @@ impl HttpClient {
     where
         F: Fn(HttpAlpn) -> Fut + Send + Sync,
         Fut: std::future::Future<Output = Result<BoxStream, CoreError>> + Send,
-        H: Fn(http::Request<()>, bool) -> HFut + Send + Sync,
+        H: Fn(http::Request<()>, bool, bool) -> HFut + Send + Sync,
         HFut: std::future::Future<Output = Result<BoxStream, crate::outbound::quic::Http3OpenError>>
             + Send,
     {
         let resolved = self.params.resolved_version();
         let fallback = !self.params.disable_version_fallback;
+        // udp_fast_open applies to CONNECT-UDP only
+        // (transport/http/client.go listenPacket).
+        let fast_open = self.params.udp_fast_open && matches!(kind, HttpOpenKind::Udp(_));
         // HTTP/3 first when version 3 (client_h3.go); broken
         // marking with 5s -> 5m backoff, extended-connect
         // unsupported remembered, both fall back unless
@@ -547,7 +556,7 @@ impl HttpClient {
                 }
             } else {
                 let (request, extended) = self.request_for(&kind)?;
-                match http3(request, extended).await {
+                match http3(request, extended, fast_open).await {
                     Ok(stream) => return Ok(stream),
                     Err(crate::outbound::quic::Http3OpenError::Unavailable(e)) => {
                         let mut flags = self.flags.lock().unwrap();
@@ -590,7 +599,7 @@ impl HttpClient {
                     }));
                 }
             } else {
-                match self.open_h2(&kind, connect).await {
+                match self.open_h2(&kind, connect, fast_open).await {
                     Ok(stream) => return Ok(stream),
                     Err(H2OpenError::Unsupported) => {
                         self.flags.lock().unwrap().h2_unsupported = true;
@@ -615,13 +624,14 @@ impl HttpClient {
         }
         // HTTP/1 (client.go connect / tunnel_client.go upgrade).
         let stream = connect(HttpAlpn::H1Only).await?;
-        self.open_h1(stream, &kind).await
+        self.open_h1(stream, &kind, fast_open).await
     }
 
     async fn open_h2<F, Fut>(
         &self,
         kind: &HttpOpenKind,
         connect: &F,
+        fast_open: bool,
     ) -> Result<BoxStream, H2OpenError>
     where
         F: Fn(HttpAlpn) -> Fut + Send + Sync,
@@ -634,7 +644,7 @@ impl HttpClient {
                 Ok(pair) => pair,
                 Err(e) => return Err(e),
             };
-            match self.h2_round_trip(&mut send_request, kind).await {
+            match self.h2_round_trip(&mut send_request, kind, fast_open).await {
                 Ok(stream) => {
                     self.flags.lock().unwrap().h2_verified = true;
                     return Ok(stream);
@@ -725,6 +735,7 @@ impl HttpClient {
         &self,
         send_request: &mut h2::client::SendRequest<bytes::Bytes>,
         kind: &HttpOpenKind,
+        fast_open: bool,
     ) -> Result<BoxStream, H2OpenError> {
         let (mut request, extended) = self.request_for(kind).map_err(H2OpenError::Other)?;
         if extended {
@@ -748,6 +759,31 @@ impl HttpClient {
         let (response, send_stream) = ready
             .send_request(request, false)
             .map_err(|e| H2OpenError::Other(msg(format!("HTTP/2 CONNECT: {e}"))))?;
+        if fast_open {
+            // Request HEADERS are on the wire: return the stream
+            // now (client_h2.go roundTripHTTP2FastOpen); capsule
+            // writes flow through the bridge immediately, the
+            // response status is verified in the background and
+            // a rejection/timeout surfaces on the first read.
+            let (app, peer) = tokio::io::duplex(64 * 1024);
+            let (app_read, app_write) = tokio::io::split(Box::pin(app) as BoxStream);
+            let (peer_read, peer_write) = tokio::io::split(peer);
+            spawn_h2_writer(send_stream, peer_read);
+            let flags = self.flags.clone();
+            let handshake = async move {
+                let response = tokio::time::timeout(HTTP_DIAL_TIMEOUT, response)
+                    .await
+                    .map_err(|_| msg("HTTP/2 CONNECT: timeout"))?
+                    .map_err(|e| msg(format!("HTTP/2 CONNECT: {e}")))?;
+                flags.lock().unwrap().h2_verified = true;
+                if response.status() != http::StatusCode::OK {
+                    return Err(http_status_error(response.status()));
+                }
+                spawn_h2_reader(response.into_body(), peer_write);
+                Ok((app_read, Vec::new()))
+            };
+            return Ok(fast_open_stream(app_write, handshake));
+        }
         let response = tokio::time::timeout(HTTP_DIAL_TIMEOUT, response)
             .await
             .map_err(|_| H2OpenError::Timeout)?
@@ -763,6 +799,7 @@ impl HttpClient {
         &self,
         mut stream: BoxStream,
         kind: &HttpOpenKind,
+        fast_open: bool,
     ) -> Result<BoxStream, CoreError> {
         let params = HttpParams {
             del_host: self.params.del_host,
@@ -805,6 +842,38 @@ impl HttpClient {
                     .await
                     .map_err(|_| msg("write request: timeout"))?
                     .map_err(|e| msg(format!("write request: {e}")))?;
+                if fast_open {
+                    // tunnel_client.go http1EarlyConn: request is
+                    // sent, return now; writes (capsules) go out
+                    // immediately on the write half while the
+                    // upgrade response is verified in the
+                    // background under the handshake timeout.
+                    let (mut read_half, write_half) = tokio::io::split(stream);
+                    let handshake = async move {
+                        let mut leftover: Vec<u8> = Vec::new();
+                        let (status, headers) = tokio::time::timeout(
+                            HTTP_DIAL_TIMEOUT,
+                            read_http1_head(&mut read_half, &mut leftover),
+                        )
+                        .await
+                        .map_err(|_| msg("read response: timeout"))??;
+                        if status != 101 {
+                            return Err(http_status_error(
+                                http::StatusCode::from_u16(status)
+                                    .unwrap_or(http::StatusCode::BAD_GATEWAY),
+                            ));
+                        }
+                        let upgrade_ok = headers.iter().any(|(k, v)| {
+                            k.eq_ignore_ascii_case("upgrade")
+                                && v.to_ascii_lowercase().contains("connect-udp")
+                        });
+                        if !upgrade_ok {
+                            return Err(msg("connect-udp: missing Upgrade: connect-udp response"));
+                        }
+                        Ok((read_half, leftover))
+                    };
+                    return Ok(fast_open_stream(write_half, handshake));
+                }
                 let mut leftover: Vec<u8> = Vec::new();
                 let (status, headers) =
                     tokio::time::timeout_at(deadline, read_http1_head(&mut stream, &mut leftover))
@@ -839,10 +908,13 @@ impl HttpClient {
 /// past the head stay in `buf` for the caller (tunnel data or
 /// the next 1xx head). Bare-LF heads are accepted like Go
 /// textproto (some simple gateways answer with `\n\n`).
-async fn read_http1_head(
-    stream: &mut BoxStream,
+async fn read_http1_head<S>(
+    stream: &mut S,
     buf: &mut Vec<u8>,
-) -> Result<(u16, Vec<(String, String)>), CoreError> {
+) -> Result<(u16, Vec<(String, String)>), CoreError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut chunk = [0u8; 4096];
     let header_end = loop {
         let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
@@ -889,12 +961,20 @@ async fn read_http1_head(
 /// stream, honoring flow-control capacity on send.
 fn h2_body_bridge(
     send_stream: h2::SendStream<bytes::Bytes>,
-    mut recv_stream: h2::RecvStream,
+    recv_stream: h2::RecvStream,
 ) -> BoxStream {
     let (app, peer) = tokio::io::duplex(64 * 1024);
-    let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+    let (peer_read, peer_write) = tokio::io::split(peer);
+    spawn_h2_writer(send_stream, peer_read);
+    spawn_h2_reader(recv_stream, peer_write);
+    Box::pin(app)
+}
+
+fn spawn_h2_writer(
+    send_stream: h2::SendStream<bytes::Bytes>,
+    mut peer_read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+) {
     let send_stream = std::sync::Arc::new(tokio::sync::Mutex::new(send_stream));
-    let writer = send_stream.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
@@ -903,7 +983,7 @@ fn h2_body_bridge(
                 Ok(n) => {
                     let mut data = bytes::Bytes::copy_from_slice(&buf[..n]);
                     while !data.is_empty() {
-                        let mut send = writer.lock().await;
+                        let mut send = send_stream.lock().await;
                         send.reserve_capacity(data.len());
                         let capacity = std::future::poll_fn(|cx| send.poll_capacity(cx)).await;
                         match capacity {
@@ -920,9 +1000,15 @@ fn h2_body_bridge(
                 }
             }
         }
-        let mut send = writer.lock().await;
+        let mut send = send_stream.lock().await;
         let _ = send.send_data(bytes::Bytes::new(), true);
     });
+}
+
+fn spawn_h2_reader(
+    mut recv_stream: h2::RecvStream,
+    mut peer_write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) {
     tokio::spawn(async move {
         while let Some(Ok(data)) = recv_stream.data().await {
             let len = data.len();
@@ -933,7 +1019,129 @@ fn h2_body_bridge(
         }
         let _ = peer_write.shutdown().await;
     });
-    Box::pin(app)
+}
+
+// ---- udp_fast_open early stream (tunnel_client.go) ----
+
+/// Stream returned before the CONNECT-UDP response arrives:
+/// writes go out immediately; the first read waits for the
+/// background handshake verification and surfaces its error
+/// (rejection status / timeout) instead of tunnel data. After
+/// a failed handshake writes fail too (official closes the
+/// connection).
+struct EarlyStream {
+    write: tokio::io::WriteHalf<BoxStream>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    read: EarlyRead,
+}
+
+type HandshakeResult = Result<(tokio::io::ReadHalf<BoxStream>, Vec<u8>), CoreError>;
+
+enum EarlyRead {
+    Pending(tokio::sync::oneshot::Receiver<HandshakeResult>),
+    Ready(tokio::io::ReadHalf<BoxStream>, Vec<u8>),
+    Failed,
+}
+
+/// Wrap `write` plus a background handshake future (resolving
+/// to the read half and any bytes past the response head) as
+/// one stream. The handshake future owns its timeout.
+pub(crate) fn fast_open_stream<F>(write: tokio::io::WriteHalf<BoxStream>, handshake: F) -> BoxStream
+where
+    F: std::future::Future<Output = Result<(tokio::io::ReadHalf<BoxStream>, Vec<u8>), CoreError>>
+        + Send
+        + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed_task = failed.clone();
+    tokio::spawn(async move {
+        let result = handshake.await;
+        if result.is_err() {
+            failed_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = tx.send(result);
+    });
+    Box::pin(EarlyStream {
+        write,
+        failed,
+        read: EarlyRead::Pending(rx),
+    })
+}
+
+impl tokio::io::AsyncRead for EarlyStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        loop {
+            match &mut self.read {
+                EarlyRead::Pending(rx) => {
+                    match std::future::Future::poll(std::pin::Pin::new(rx), cx) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(Ok(Ok((read_half, leftover)))) => {
+                            self.read = EarlyRead::Ready(read_half, leftover);
+                        }
+                        std::task::Poll::Ready(Ok(Err(e))) => {
+                            self.read = EarlyRead::Failed;
+                            return std::task::Poll::Ready(Err(std::io::Error::other(
+                                e.to_string(),
+                            )));
+                        }
+                        std::task::Poll::Ready(Err(_)) => {
+                            self.read = EarlyRead::Failed;
+                            return std::task::Poll::Ready(Err(std::io::Error::other(
+                                "connect-udp: handshake task closed",
+                            )));
+                        }
+                    }
+                }
+                EarlyRead::Ready(read_half, leftover) => {
+                    if !leftover.is_empty() {
+                        let take = leftover.len().min(buf.remaining());
+                        buf.put_slice(&leftover[..take]);
+                        leftover.drain(..take);
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    return std::pin::Pin::new(read_half).poll_read(cx, buf);
+                }
+                EarlyRead::Failed => {
+                    return std::task::Poll::Ready(Err(std::io::Error::other(
+                        "connect-udp: handshake failed",
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for EarlyStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.failed.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connect-udp: handshake failed",
+            )));
+        }
+        std::pin::Pin::new(&mut self.write).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.write).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.write).poll_shutdown(cx)
+    }
 }
 
 // ---- CONNECT-UDP capsules (RFC 9298, transport/http/capsule.go) ----
@@ -2380,6 +2588,7 @@ mod ss_stream_tests {
             headers: Vec::new(),
             version: 0,
             disable_version_fallback: false,
+            udp_fast_open: false,
             del_host,
             authority: "proxy.example:8080".into(),
             tls_enabled: true,
@@ -2463,5 +2672,209 @@ mod ss_stream_tests {
         let mut buf = [0u8; 5];
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello");
+    }
+
+    // OUT-14 udp_fast_open (transport/http tunnel_client.go
+    // http1EarlyConn): listen_packet returns before the 101,
+    // the first capsule is on the wire before the response.
+    #[tokio::test]
+    async fn http1_udp_fast_open_sends_before_response() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let client_side = std::sync::Mutex::new(Some(client_side));
+        let mut params = http_params(false);
+        params.version = 1;
+        params.udp_fast_open = true;
+        params.tls_enabled = false;
+        let client = HttpClient::new(params);
+        let dst = common::UdpAddr {
+            host: "8.8.8.8".into(),
+            port: 53,
+        };
+        let conn = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.listen_packet(
+                &dst,
+                |_alpn| {
+                    let stream = client_side.lock().unwrap().take().unwrap();
+                    async move { Ok(Box::pin(stream) as BoxStream) }
+                },
+                |_req, _extended, _fast| async {
+                    Err(crate::outbound::quic::Http3OpenError::Unavailable(msg(
+                        "no h3 in test",
+                    )))
+                },
+            ),
+        )
+        .await
+        .expect("fast open must not wait for the response")
+        .unwrap();
+        // Boundary: bound destination mismatch still errors at once.
+        let wrong = common::UdpAddr {
+            host: "1.1.1.1".into(),
+            port: 53,
+        };
+        assert!(conn.send_to(b"x", &wrong).await.is_err());
+        conn.send_to(b"ping", &dst).await.unwrap();
+        // Server reads request head + capsule before replying.
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !received
+            .windows(capsule_encode(b"ping").len())
+            .any(|w| w == capsule_encode(b"ping").as_slice())
+        {
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                server_side.read(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&buf[..n]);
+        }
+        let head = String::from_utf8_lossy(&received).into_owned();
+        assert!(head.contains("Upgrade: connect-udp"), "{head}");
+        server_side
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: connect-udp\r\nConnection: Upgrade\r\n\r\n")
+            .await
+            .unwrap();
+        server_side
+            .write_all(&capsule_encode(b"pong"))
+            .await
+            .unwrap();
+        let (src, payload) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), conn.recv_from())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(src.port, 53);
+        assert_eq!(payload, b"pong");
+    }
+
+    // OUT-14 error path: a rejected upgrade surfaces on the
+    // first read (not at listen_packet), and later writes fail.
+    #[tokio::test]
+    async fn http1_udp_fast_open_rejection_surfaces_on_read() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let client_side = std::sync::Mutex::new(Some(client_side));
+        let mut params = http_params(false);
+        params.version = 1;
+        params.udp_fast_open = true;
+        params.tls_enabled = false;
+        let client = HttpClient::new(params);
+        let dst = common::UdpAddr {
+            host: "8.8.8.8".into(),
+            port: 53,
+        };
+        let conn = client
+            .listen_packet(
+                &dst,
+                |_alpn| {
+                    let stream = client_side.lock().unwrap().take().unwrap();
+                    async move { Ok(Box::pin(stream) as BoxStream) }
+                },
+                |_req, _extended, _fast| async {
+                    Err(crate::outbound::quic::Http3OpenError::Unavailable(msg(
+                        "no h3 in test",
+                    )))
+                },
+            )
+            .await
+            .unwrap();
+        conn.send_to(b"ping", &dst).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = server_side.read(&mut buf).await.unwrap();
+        server_side
+            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), conn.recv_from())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("authentication required"), "{err}");
+        assert!(conn.send_to(b"ping", &dst).await.is_err());
+    }
+
+    // OUT-14 h2: capsule DATA reaches the server before it
+    // sends the extended-CONNECT response headers.
+    #[tokio::test]
+    async fn http2_udp_fast_open_sends_before_response() {
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let client_side = std::sync::Mutex::new(Some(client_side));
+        let server = tokio::spawn(async move {
+            let mut builder = h2::server::Builder::new();
+            builder.enable_connect_protocol();
+            let mut connection = builder.handshake(server_side).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            // Drive the connection in the background so DATA
+            // frames are delivered to the request body.
+            tokio::spawn(async move {
+                while let Some(accepted) = connection.accept().await {
+                    drop(accepted);
+                }
+            });
+            assert_eq!(
+                request
+                    .extensions()
+                    .get::<h2::ext::Protocol>()
+                    .map(|p| p.as_str()),
+                Some("connect-udp")
+            );
+            let mut body = request.into_body();
+            // Read the capsule before responding.
+            let mut received = Vec::new();
+            while received.len() < capsule_encode(b"ping").len() {
+                let data = tokio::time::timeout(std::time::Duration::from_secs(2), body.data())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let len = data.len();
+                received.extend_from_slice(&data);
+                body.flow_control().release_capacity(len).unwrap();
+            }
+            assert_eq!(received, capsule_encode(b"ping"));
+            let response = http::Response::builder().status(200).body(()).unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            send.send_data(bytes::Bytes::from(capsule_encode(b"pong")), false)
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        });
+        let mut params = http_params(false);
+        params.version = 2;
+        params.udp_fast_open = true;
+        params.tls_enabled = true;
+        let client = HttpClient::new(params);
+        let dst = common::UdpAddr {
+            host: "8.8.8.8".into(),
+            port: 53,
+        };
+        let conn = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.listen_packet(
+                &dst,
+                |_alpn| {
+                    let stream = client_side.lock().unwrap().take().unwrap();
+                    async move { Ok(Box::pin(stream) as BoxStream) }
+                },
+                |_req, _extended, _fast| async {
+                    Err(crate::outbound::quic::Http3OpenError::Unavailable(msg(
+                        "no h3 in test",
+                    )))
+                },
+            ),
+        )
+        .await
+        .expect("fast open must not wait for the response")
+        .unwrap();
+        conn.send_to(b"ping", &dst).await.unwrap();
+        let (_src, payload) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), conn.recv_from())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(payload, b"pong");
+        server.abort();
     }
 }

@@ -134,7 +134,9 @@ pub(crate) fn error_class(error: &str) -> &'static str {
     }
 }
 
-pub(crate) type DohStream = tokio_rustls::client::TlsStream<crate::BoxStream>;
+/// DoH stream after the shared transport TLS client (D5:
+/// rustls/uTLS/REALITY/ECH paths all land on BoxStream).
+pub(crate) type DohStream = crate::BoxStream;
 
 /// Pooled DoH connection: HTTP/2 session (ALPN h2, the
 /// https.go default) or HTTP/1.1 keep-alive stream.

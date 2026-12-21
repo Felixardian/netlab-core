@@ -745,3 +745,237 @@ async fn dns_detour_no_breaker_each_query_dials() {
     );
     assert_eq!(accepts.load(Ordering::SeqCst), 9);
 }
+
+/// Fake TLS DNS upstream (DoT framed or DoH HTTP/1.1) with a
+/// self-signed localhost cert; records negotiated ALPN.
+async fn fake_tls_dns(
+    doh: bool,
+) -> (
+    SocketAddr,
+    String,
+    Arc<std::sync::Mutex<Vec<Option<String>>>>,
+) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let cert_der = cert.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    config.alpn_protocols = vec![b"dot".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let negotiated = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let negotiated_out = negotiated.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let negotiated = negotiated.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                negotiated.lock().unwrap().push(
+                    tls.get_ref()
+                        .1
+                        .alpn_protocol()
+                        .map(|proto| String::from_utf8_lossy(proto).into_owned()),
+                );
+                if doh {
+                    // Read headers, then Content-Length body.
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let body = loop {
+                        let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+                        if let Some(split) = split {
+                            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+                            let len = head
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= split + 4 + len {
+                                break raw[split + 4..split + 4 + len].to_vec();
+                            }
+                        }
+                        match tls.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let query = Message::decode(&body).unwrap();
+                    let mut resp = query.response_to(0);
+                    if query.questions[0].qtype == TYPE_A {
+                        resp.answers.push(Record::a(
+                            &query.questions[0].name,
+                            300,
+                            Ipv4Addr::new(127, 0, 0, 9),
+                        ));
+                    }
+                    let payload = resp.encode();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = tls.write_all(head.as_bytes()).await;
+                    let _ = tls.write_all(&payload).await;
+                } else {
+                    loop {
+                        let mut len = [0u8; 2];
+                        if tls.read_exact(&mut len).await.is_err() {
+                            break;
+                        }
+                        let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+                        if tls.read_exact(&mut buf).await.is_err() {
+                            break;
+                        }
+                        let query = Message::decode(&buf).unwrap();
+                        let mut resp = query.response_to(0);
+                        if query.questions[0].qtype == TYPE_A {
+                            resp.answers.push(Record::a(
+                                &query.questions[0].name,
+                                300,
+                                Ipv4Addr::new(127, 0, 0, 9),
+                            ));
+                        }
+                        let payload = resp.encode();
+                        if tls
+                            .write_all(&(payload.len() as u16).to_be_bytes())
+                            .await
+                            .is_err()
+                            || tls.write_all(&payload).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, cert_pem, negotiated_out)
+}
+
+/// D5: tls/https DNS servers take the full
+/// OutboundTLSOptions — custom ALPN, certificate roots,
+/// server_name, min_version and insecure all reach the
+/// handshake; quic/h3 reject uTLS explicitly (no STDConfig
+/// upstream).
+#[tokio::test]
+async fn dns_tls_full_subfields_handshake() {
+    let (dot_addr, cert_pem, dot_alpn) = fake_tls_dns(false).await;
+    let cert_json = serde_json::to_string(&cert_pem).unwrap();
+    let engine = Engine::new(
+        option::parse(&format!(
+            r#"{{"dns":{{"servers":[{{"type":"tls","tag":"dot","server":"127.0.0.1",
+                "server_port":{},
+                "tls":{{"server_name":"localhost","alpn":["dot"],
+                        "min_version":"1.3","certificate":[{cert_json}]}}}}],
+                "final":"dot"}},
+              "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+            dot_addr.port()
+        ))
+        .unwrap(),
+    );
+    let ips = engine
+        .resolve_domain("dot.test", None, None, "in", false)
+        .await
+        .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9))]);
+    assert!(
+        !dot_alpn.lock().unwrap().is_empty()
+            && dot_alpn
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|alpn| alpn.as_deref() == Some("dot")),
+        "user tls.alpn must be offered on DoT: {:?}",
+        dot_alpn.lock().unwrap()
+    );
+
+    // Without certificate/insecure the self-signed cert is
+    // rejected; insecure:true accepts it.
+    for (tls, ok) in [
+        (r#"{"server_name":"localhost"}"#, false),
+        (r#"{"server_name":"localhost","insecure":true}"#, true),
+    ] {
+        let engine = Engine::new(
+            option::parse(&format!(
+                r#"{{"dns":{{"servers":[{{"type":"tls","tag":"dot","server":"127.0.0.1",
+                    "server_port":{},"tls":{tls}}}],"final":"dot"}},
+                  "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+                dot_addr.port()
+            ))
+            .unwrap(),
+        );
+        let result = engine
+            .resolve_domain("dot2.test", None, None, "in", false)
+            .await;
+        assert_eq!(result.is_ok(), ok, "tls {tls}: {result:?}");
+    }
+
+    // DoH with user ALPN http/1.1 only (no h2 default) and
+    // certificate roots.
+    let (doh_addr, cert_pem, doh_alpn) = fake_tls_dns(true).await;
+    let cert_json = serde_json::to_string(&cert_pem).unwrap();
+    let engine = Engine::new(
+        option::parse(&format!(
+            r#"{{"dns":{{"servers":[{{"type":"https","tag":"doh","server":"127.0.0.1",
+                "server_port":{},
+                "tls":{{"server_name":"localhost","alpn":["http/1.1"],
+                        "certificate":[{cert_json}]}}}}],
+                "final":"doh"}},
+              "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+            doh_addr.port()
+        ))
+        .unwrap(),
+    );
+    let ips = engine
+        .resolve_domain("doh.test", None, None, "in", false)
+        .await
+        .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9))]);
+    assert!(
+        !doh_alpn.lock().unwrap().is_empty()
+            && doh_alpn
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|alpn| alpn.as_deref() == Some("http/1.1")),
+        "user tls.alpn must be offered on DoH: {:?}",
+        doh_alpn.lock().unwrap()
+    );
+
+    // quic/h3 + utls: explicit error naming the field,
+    // before any UDP traffic.
+    for ty in ["quic", "h3"] {
+        let engine = Engine::new(
+            option::parse(&format!(
+                r#"{{"dns":{{"servers":[{{"type":"{ty}","tag":"q","server":"127.0.0.1",
+                    "tls":{{"server_name":"localhost","insecure":true,
+                            "utls":{{"enabled":true,"fingerprint":"chrome"}}}}}}],
+                    "final":"q"}},
+                  "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+            ))
+            .unwrap(),
+        );
+        let err = engine
+            .resolve_domain("q.test", None, None, "in", false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("utls"), "{ty}: {err}");
+    }
+}

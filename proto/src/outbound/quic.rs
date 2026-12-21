@@ -2088,6 +2088,7 @@ pub async fn http3_open(
     inbound: &str,
     mut request: http::Request<()>,
     extended_connect: bool,
+    fast_open: bool,
 ) -> Result<BoxStream, Http3OpenError> {
     let mut guard = cache.established.lock().await;
     if guard
@@ -2164,6 +2165,61 @@ pub async fn http3_open(
         .send_request(request)
         .await
         .map_err(|e| Http3OpenError::Unavailable(msg(format!("http3 send request: {e}"))))?;
+    if fast_open {
+        // client_h3.go fast open: HEADERS sent, return now;
+        // capsule writes flow immediately, response status is
+        // verified in the background (handshake timeout) and a
+        // rejection surfaces on the first read.
+        let (mut send_half, mut recv_half) = stream.split();
+        let (app, peer) = tokio::io::duplex(64 * 1024);
+        let (app_read, app_write) = tokio::io::split(Box::pin(app) as BoxStream);
+        let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                use tokio::io::AsyncReadExt as _;
+                match peer_read.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if send_half
+                            .send_data(bytes::Bytes::copy_from_slice(&buf[..n]))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = send_half.finish().await;
+        });
+        let handshake = async move {
+            let response = tokio::time::timeout(Duration::from_secs(15), recv_half.recv_response())
+                .await
+                .map_err(|_| msg("http3 response: timeout"))?
+                .map_err(|e| msg(format!("http3 response: {e}")))?;
+            if response.status() != http::StatusCode::OK {
+                return Err(crate::outbound::protocol::http_status_error(
+                    response.status(),
+                ));
+            }
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt as _;
+                while let Ok(Some(mut data)) = recv_half.recv_data().await {
+                    use bytes::Buf as _;
+                    let chunk = data.copy_to_bytes(data.remaining());
+                    if peer_write.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = peer_write.shutdown().await;
+            });
+            Ok((app_read, Vec::new()))
+        };
+        return Ok(crate::outbound::protocol::fast_open_stream(
+            app_write, handshake,
+        ));
+    }
     let response = stream
         .recv_response()
         .await

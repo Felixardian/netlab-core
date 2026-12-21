@@ -273,8 +273,7 @@ impl Engine {
             server_port: Some(server.port()),
             detour: detour.map(str::to_string),
             domain_resolver: None,
-            tls_server_name: None,
-            tls_insecure: false,
+            tls: None,
             dialer: common::DialerOptions::default(),
         };
         let mut stream = self.dial_remote(&remote, 53, ctx).await?;

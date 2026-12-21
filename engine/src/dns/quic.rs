@@ -14,7 +14,7 @@ impl Engine {
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
         let timeout = self.ctx_remaining(ctx);
-        let conn = self.quic_connect(remote, 853, "doq", ctx).await?;
+        let conn = self.quic_connect(remote, 853, &["doq"], false, ctx).await?;
         let exchange = async {
             let (mut send, mut recv) = conn
                 .open_bi()
@@ -54,13 +54,25 @@ impl Engine {
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
         let timeout = self.ctx_remaining(ctx);
-        let conn = self.quic_connect(remote, 443, "h3", ctx).await?;
+        let conn = self.quic_connect(remote, 443, &["h3"], true, ctx).await?;
         let path = path.filter(|p| !p.is_empty()).unwrap_or("/dns-query");
         let method = method.filter(|m| !m.is_empty()).unwrap_or("POST");
-        let host = remote
-            .tls_server_name
-            .clone()
+        // https.go NewHTTPS / http3.go NewHTTP3: a Host
+        // header wins over the TLS server name and is not
+        // forwarded as a regular header.
+        let host = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.is_empty())
+            .or_else(|| remote.tls_server_name().map(str::to_string))
             .unwrap_or_else(|| remote.server.clone());
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("host"))
+            .cloned()
+            .collect();
+        let headers = &headers[..];
         let body = query.encode();
         let exchange = async {
             let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
@@ -126,11 +138,15 @@ impl Engine {
             .map_err(|_| msg("dns: h3 timeout"))?
     }
 
+    /// `default_alpn`/`force_alpn` follow quic/quic.go
+    /// NewQUIC (doq only when user ALPN empty) and
+    /// quic/http3.go NewHTTP3 (h3 forced) (D5).
     pub(crate) async fn quic_connect(
         self: &Arc<Self>,
         remote: &RemoteDns,
         default_port: u16,
-        alpn: &str,
+        default_alpn: &[&str],
+        force_alpn: bool,
         ctx: &QueryCtx<'_>,
     ) -> Result<quinn::Connection, CoreError> {
         if let Some(detour) = &remote.detour {
@@ -145,26 +161,69 @@ impl Engine {
             }
         }
         let addr = self.remote_addr(remote, default_port, ctx).await?;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut config = if remote.tls_insecure {
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|e| msg(format!("dns: tls config: {e}")))?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
-                .with_no_client_auth()
-        } else {
-            // Top-level certificate store pool (official
-            // RootPoolFromContext), not Mozilla roots.
-            let roots =
-                transport::cert_store::root_cert_store(&transport::cert_store::default_roots()?);
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|e| msg(format!("dns: tls config: {e}")))?
-                .with_root_certificates(roots)
-                .with_no_client_auth()
-        };
-        config.alpn_protocols = vec![alpn.as_bytes().to_vec()];
+        // D5: full OutboundTLSOptions through the shared
+        // rustls client config (certificate*/client cert/
+        // pin/ech/cipher/curve/disable_sni/insecure).
+        // Fields with no QUIC form error explicitly, listing
+        // all of them: uTLS/reality/system engines have no
+        // STDConfig upstream either (common/tls
+        // UTLSClientConfig/RealityClientConfig STDConfig,
+        // quic.go/http3.go call it at construction);
+        // fragment/spoof/kernel_* are TCP ClientHello/kTLS
+        // options upstream silently ignores over QUIC.
+        let tls = remote.effective_tls(default_alpn, force_alpn);
+        let mut bad: Vec<String> = Vec::new();
+        if !tls.engine.is_empty() && tls.engine != "go" {
+            bad.push(format!("engine={} (platform TLS)", tls.engine));
+        }
+        if tls.utls.as_ref().is_some_and(|u| u.enabled) {
+            bad.push("utls (unsupported usage for uTLS over QUIC)".into());
+        }
+        if tls.reality.as_ref().is_some_and(|r| r.enabled) {
+            bad.push("reality (unsupported usage for reality over QUIC)".into());
+        }
+        if tls.fragment || tls.record_fragment {
+            bad.push("fragment/record_fragment (TCP ClientHello only)".into());
+        }
+        if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {
+            bad.push("spoof/spoof_method (raw-socket fake ClientHello)".into());
+        }
+        if tls.kernel_tx {
+            bad.push("kernel_tx (kTLS)".into());
+        }
+        if tls.kernel_rx {
+            bad.push("kernel_rx (kTLS)".into());
+        }
+        if tls.disable_sni && tls.ech.as_ref().is_some_and(|e| e.enabled) {
+            bad.push("disable_sni with ech over QUIC".into());
+        }
+        if matches!(tls.max_version.as_str(), "1.0" | "1.1" | "1.2") {
+            bad.push(format!(
+                "max_version={} (QUIC requires TLS 1.3)",
+                tls.max_version
+            ));
+        }
+        if !bad.is_empty() {
+            return Err(msg(format!(
+                "dns quic/h3 tls: unimplemented fields: {}",
+                bad.join(", ")
+            )));
+        }
+        // Query-only ECH fetched through this server's
+        // domain_resolver (common/tls/ech.go), like the TCP
+        // transports.
+        let resolved_ech = transport::tls::with_ech_config_query(
+            self.dns_ech_query_handler(remote),
+            Box::pin(transport::tls::resolve_ech_query(&tls, &remote.server)),
+        )
+        .await?;
+        let tls = resolved_ech.as_ref().unwrap_or(&tls);
+        let mut config = transport::tls::tls_client_config(
+            tls,
+            &remote.server,
+            Some(&[&rustls::version::TLS13]),
+        )
+        .map_err(|e| msg(format!("dns quic tls: {e}")))?;
         config.enable_early_data = true;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(config))
             .map_err(|e| msg(format!("dns quic tls: {e}")))?;
@@ -193,8 +252,8 @@ impl Engine {
                 .map_err(|e| msg(format!("dns quic endpoint: {e}")))?;
         endpoint.set_default_client_config(client_config);
         let server_name = remote
-            .tls_server_name
-            .clone()
+            .tls_server_name()
+            .map(str::to_string)
             .unwrap_or_else(|| remote.server.clone());
         let connecting = endpoint
             .connect(addr, &server_name)

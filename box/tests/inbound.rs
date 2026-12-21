@@ -1226,12 +1226,13 @@ async fn snell_v6_shaped_server_chain() {
         b"snell-shaped-reuse",
         "snell v6 shaped reuse echo"
     );
-    // psk multi-user + shaped (default) / unsafe-raw: explicit
-    // parse error (per-user shaped offsets defeat psk trial
-    // decryption); unshaped parses.
+    // psk multi-user: shaped (default) and unshaped parse
+    // (per-user trial decryption); unsafe-raw has no PSK
+    // material on the wire and stays an explicit parse
+    // error.
     for (mode, ok) in [
-        ("", false),
-        ("default", false),
+        ("", true),
+        ("default", true),
         ("unsafe-raw", false),
         ("unshaped", true),
     ] {
@@ -1255,6 +1256,51 @@ async fn snell_v6_shaped_server_chain() {
             "outbounds":[{"type":"direct","tag":"direct"}]}"#
     )
     .is_err());
+}
+
+/// OUT-11 psk multi-user (option/snell.go
+/// multi_user_authentication=psk, per-user PSK): v5, v6
+/// shaped (default) and v6 unshaped inbounds identify the
+/// user by trial-decrypting the first record header; each
+/// user's own PSK echoes, an unknown PSK fails, and the
+/// request userkey is not consulted in psk mode.
+#[tokio::test]
+async fn snell_psk_multi_user_chains() {
+    let echo = echo_server().await;
+    for (version, mode_field) in [(5, ""), (6, ""), (6, r#","mode":"unshaped""#)] {
+        let (_server, addrs) = start(&format!(
+            r#"{{"inbounds":[{{"type":"snell","tag":"snell-in","listen":"127.0.0.1",
+                  "listen_port":0,"version":{version}{mode_field},
+                  "multi_user_authentication":"psk",
+                  "users":[{{"name":"alice","psk":"alice-psk-123456"}},
+                            {{"name":"bob","psk":"bob-psk-12345678"}},
+                            {{"psk":"unnamed-psk-1234"}}]}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        ))
+        .await;
+        let port = addrs["snell-in"].port();
+        for psk in ["alice-psk-123456", "bob-psk-12345678", "unnamed-psk-1234"] {
+            let (_client_engine, proxy) = client(format!(
+                r#"{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                    "version":{version}{mode_field},"psk":"{psk}",
+                    "userkey":"surge-client"}}"#
+            ))
+            .await;
+            let payload = format!("snell-psk-multi-v{version}{mode_field}-{psk}");
+            assert_eq!(
+                socks5_echo(proxy, echo, payload.as_bytes()).await,
+                payload.as_bytes(),
+                "v{version}{mode_field} user {psk}"
+            );
+        }
+        let (_client_engine, proxy) = client(format!(
+            r#"{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                "version":{version}{mode_field},"psk":"wrong-psk-123456",
+                "userkey":"surge-client"}}"#
+        ))
+        .await;
+        socks5_must_fail(proxy, echo).await;
+    }
 }
 
 /// Shaped UDP-over-TCP packet records (real UDP egress).

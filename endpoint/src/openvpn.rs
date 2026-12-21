@@ -27,13 +27,20 @@
 //!   assignment from `address` prefixes, push routes/DNS/search
 //!   domains (dhcp-option DOMAIN-SEARCH).
 //!
-//! Deviations: renegotiation (soft reset ends the
-//! session), compression framing, fragment, epoch data format,
-//! static challenge, auth-token, and P_CONTROL_V2/AUX are
-//! unimplemented (explicit errors where configurable);
-//! `route_no_pull: true` errors (pushed routes/DNS are not
-//! installed in userspace); push.dns_servers resolver metadata
-//! (resolve_domains/dnssec/transport/sni) errors at parse.
+//! Renegotiation (renegotiate_*): soft-reset rekey with
+//! rotating key_id, locally initiated on interval/bytes/
+//! packets and answered for peer soft resets; no PUSH exchange
+//! on rekey. `route_no_pull` drops pushed route/DNS options
+//! (ifconfig/cipher/peer-id/ping still apply); pushed routes/
+//! DNS/dns_servers metadata are parsed and retained but not
+//! installed as endpoint DNS/routes (no such surface yet).
+//! Server push.dns_servers is encoded as the OpenVPN 2.6
+//! `dns server` option with resolve_domains/dnssec/transport/
+//! sni metadata.
+//!
+//! Deviations: compression framing, fragment, epoch data
+//! format, static challenge, auth-token, and P_CONTROL_V2/AUX
+//! are unimplemented (explicit errors where configurable).
 //! `key_direction`/`control_wrap.direction` mapping
 //! (server=slot0-send, client=slot1-send) follows the OpenVPN
 //! tls-auth convention; sing-openvpn's exact mapping is not
@@ -1283,115 +1290,415 @@ fn derive_data_keys(
 
 // ---- TLS session ----
 
-struct TlsSessionResult {
-    channel: Arc<DataChannel>,
-    assigned: Option<(IpAddr, u8)>,
-    ping_interval: Duration,
+// ---- TLS session(s) with renegotiation ----
+//
+// option/openvpn.go renegotiate_*: soft-reset rekey
+// (P_CONTROL_SOFT_RESET_V1, opcode 3) with a rotating key_id
+// (1..=7 after the initial 0). Each key_id has its own reliable
+// control layer (message IDs restart) and TLS session; session
+// IDs stay constant. Data packets dispatch decrypt by key_id,
+// encrypt uses the newest installed key, older keys stay
+// decryptable (lame-duck) until their key_id is reused.
+
+#[derive(Clone, Copy, Default)]
+struct RenegotiateOptions {
+    interval: Option<Duration>,
+    disabled: bool,
+    bytes: u64,
+    packets: u64,
 }
 
-/// Reliable control layer + TLS handshake + key method 2.
-/// `io` packets are demultiplexed: control packets handled here,
-/// data packets forwarded to `data_rx` once the channel exists
-/// (early data packets are dropped, as in official).
-#[allow(clippy::too_many_arguments)]
-async fn tls_handshake(
-    io_tx: mpsc::Sender<Vec<u8>>,
-    mut io_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-    wrap: ControlWrap,
-    is_server: bool,
-    tls_options: &OpenVpnTlsOptions,
-    server_name: &str,
-    username: &str,
-    password: &str,
-    users: &[(String, String)],
-    cipher_candidates: &[Cipher],
-    auth: Auth,
-    push: Option<PushConfig>,
-    data_tx: mpsc::Sender<Vec<u8>>,
-    peer: Arc<Mutex<Option<SocketAddr>>>,
-) -> Result<TlsSessionResult, CoreError> {
-    let own_session: [u8; 8] = random_bytes(8).try_into().unwrap();
-    let epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0);
-    // tls-crypt-v2 client seeds the packet id with the
-    // early-negotiation marker 0x0f000000.
-    let replay_seed = match &wrap {
-        ControlWrap::TlsCrypt {
-            wrapped_key: Some(_),
-            ..
-        } => 0x0f00_0000,
-        _ => 0,
-    };
-    let replay_counter = Arc::new(AtomicU32::new(replay_seed));
-
-    // Duplex bridge between control payloads and rustls.
-    let (tls_side, control_side) = tokio::io::duplex(256 * 1024);
-    let (mut control_read, mut control_write) = tokio::io::split(control_side);
-
-    // Control state shared with the pump task.
-    struct ControlState {
-        peer_session: Option<[u8; 8]>,
-        send_message_id: u32,
-        recv_expected: u32,
-        reorder: HashMap<u32, Vec<u8>>,
-        pending_acks: Vec<u32>,
-        unacked: HashMap<u32, Vec<u8>>, // message_id -> wire packet
-        established: bool,
-    }
-    let state = Arc::new(Mutex::new(ControlState {
-        peer_session: None,
-        send_message_id: 0,
-        recv_expected: 0,
-        reorder: HashMap::new(),
-        pending_acks: Vec::new(),
-        unacked: HashMap::new(),
-        established: false,
-    }));
-
-    let send_control = {
-        let state = state.clone();
-        let io_tx = io_tx.clone();
-        let wrap = wrap.clone();
-        let replay_counter = replay_counter.clone();
-        move |opcode: u8, payload: Vec<u8>| {
-            let state = state.clone();
-            let io_tx = io_tx.clone();
-            let wrap = wrap.clone();
-            let replay_counter = replay_counter.clone();
-            async move {
-                let mut state = state.lock().await;
-                let message_id = state.send_message_id;
-                state.send_message_id += 1;
-                let acks: Vec<u32> = std::mem::take(&mut state.pending_acks);
-                let packet = ControlPacket {
-                    opcode,
-                    key_id: 0,
-                    session_id: own_session,
-                    acks,
-                    peer_session_id: state.peer_session,
-                    message_id: Some(message_id),
-                    payload,
-                };
-                let wire = encode_control(&packet, &wrap, &replay_counter, epoch);
-                state.unacked.insert(message_id, wire.clone());
-                drop(state);
-                let _ = io_tx.send(wire).await;
-            }
+impl RenegotiateOptions {
+    fn from_fields(interval: &Option<String>, disabled: bool, bytes: u64, packets: u64) -> Self {
+        Self {
+            interval: interval.as_deref().and_then(option::parse_duration),
+            disabled,
+            bytes,
+            packets,
         }
-    };
+    }
 
-    // Pump task: socket packets -> control/TLS/data; TLS bytes ->
-    // control packets; retransmit timer.
-    let pump_state = state.clone();
-    let pump_wrap = wrap.clone();
-    let pump_io_tx = io_tx.clone();
-    let pump_replay = replay_counter.clone();
-    let pump = tokio::spawn(async move {
+    fn is_set(&self) -> bool {
+        self.interval.is_some() || self.disabled || self.bytes > 0 || self.packets > 0
+    }
+
+    /// Whether a locally initiated rekey is due. Unset interval
+    /// is the OpenVPN default (3600s); interval 0 or
+    /// renegotiate_disabled turns local initiation off (peer
+    /// soft resets are still answered).
+    fn due(&self, elapsed: Duration, bytes: u64, packets: u64) -> bool {
+        if self.disabled {
+            return false;
+        }
+        if self.bytes > 0 && bytes >= self.bytes {
+            return true;
+        }
+        if self.packets > 0 && packets >= self.packets {
+            return true;
+        }
+        match self.interval {
+            Some(interval) if interval.is_zero() => false,
+            Some(interval) => elapsed >= interval,
+            None => elapsed >= Duration::from_secs(3600),
+        }
+    }
+}
+
+/// Data channel across renegotiations: one DataChannel per
+/// key_id, encrypt on the current key, decrypt by packet
+/// key_id, byte/packet counters for renegotiate_bytes/packets.
+struct MultiKeyChannel {
+    keys: std::sync::Mutex<HashMap<u8, Arc<DataChannel>>>,
+    current: std::sync::atomic::AtomicU8,
+    bytes: std::sync::atomic::AtomicU64,
+    packets: std::sync::atomic::AtomicU64,
+}
+
+impl MultiKeyChannel {
+    fn new(channel: Arc<DataChannel>) -> Self {
+        let current = channel.key_id;
+        Self {
+            keys: std::sync::Mutex::new(HashMap::from([(current, channel)])),
+            current: std::sync::atomic::AtomicU8::new(current),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            packets: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn install(&self, channel: Arc<DataChannel>) {
+        let key_id = channel.key_id;
+        self.keys.lock().unwrap().insert(key_id, channel);
+        self.current.store(key_id, Ordering::SeqCst);
+        self.bytes.store(0, Ordering::SeqCst);
+        self.packets.store(0, Ordering::SeqCst);
+    }
+
+    fn current_key_id(&self) -> u8 {
+        self.current.load(Ordering::SeqCst)
+    }
+
+    fn counters(&self) -> (u64, u64) {
+        (
+            self.bytes.load(Ordering::SeqCst),
+            self.packets.load(Ordering::SeqCst),
+        )
+    }
+
+    fn encrypt(&self, payload: &[u8]) -> Vec<u8> {
+        self.bytes.fetch_add(payload.len() as u64, Ordering::SeqCst);
+        self.packets.fetch_add(1, Ordering::SeqCst);
+        let keys = self.keys.lock().unwrap();
+        match keys.get(&self.current_key_id()) {
+            Some(channel) => channel.encrypt(payload),
+            None => Vec::new(),
+        }
+    }
+
+    async fn decrypt(&self, packet: &[u8]) -> Option<Vec<u8>> {
+        let key_id = packet.first()? & 0x07;
+        let channel = self.keys.lock().unwrap().get(&key_id).cloned()?;
+        let payload = channel.decrypt(packet).await?;
+        self.bytes.fetch_add(payload.len() as u64, Ordering::SeqCst);
+        self.packets.fetch_add(1, Ordering::SeqCst);
+        Some(payload)
+    }
+}
+
+/// Pushed tunnel options parsed from PUSH_REPLY (route,
+/// dhcp-option DNS/DOMAIN-SEARCH, dns server metadata).
+/// route_no_pull drops these while ifconfig/cipher/peer-id/
+/// ping still apply (OpenVPN --route-nopull semantics).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PushedOptions {
+    routes: Vec<String>,
+    dns: Vec<String>,
+    dns_servers: Vec<option::OpenVpnPushDnsServer>,
+    search_domains: Vec<String>,
+}
+
+struct TlsSessionResult {
+    channel: Arc<MultiKeyChannel>,
+    assigned: Option<(IpAddr, u8)>,
+    ping_interval: Duration,
+    pushed: PushedOptions,
+}
+
+struct PushConfig {
+    assigned: Option<(IpAddr, u8)>,
+    peer_id: u32,
+    ping_interval: Duration,
+    routes: Vec<String>,
+    dns: Vec<String>,
+    dns_servers: Vec<option::OpenVpnPushDnsServer>,
+    search_domains: Vec<String>,
+}
+
+/// Encode one push.dns_servers entry as the OpenVPN 2.6
+/// `dns server` pushed option.
+fn encode_dns_server_option(server: &option::OpenVpnPushDnsServer) -> String {
+    let mut out = format!("dns server {}", server.priority);
+    for address in &server.addresses {
+        out += &format!(" address {address}");
+    }
+    if !server.resolve_domains.is_empty() {
+        out += " resolve-domains";
+        for domain in &server.resolve_domains {
+            out += &format!(" {domain}");
+        }
+    }
+    if !server.dnssec.is_empty() {
+        out += &format!(" dnssec {}", server.dnssec);
+    }
+    match server.transport.as_str() {
+        "dot" => out += " transport DoT",
+        "doh" => out += " transport DoH",
+        _ => {}
+    }
+    if !server.sni.is_empty() {
+        out += &format!(" sni {}", server.sni);
+    }
+    out
+}
+
+/// Parse the tokens after `dns server <priority>`.
+fn parse_dns_server_option(parts: &[&str]) -> Option<option::OpenVpnPushDnsServer> {
+    let mut entry = option::OpenVpnPushDnsServer {
+        priority: parts.get(2)?.parse().ok()?,
+        ..Default::default()
+    };
+    let mut i = 3;
+    while i < parts.len() {
+        match parts[i] {
+            "address" if i + 1 < parts.len() => {
+                entry.addresses.push(parts[i + 1].to_string());
+                i += 2;
+            }
+            "resolve-domains" => {
+                i += 1;
+                while i < parts.len()
+                    && !["address", "dnssec", "transport", "sni"].contains(&parts[i])
+                {
+                    entry.resolve_domains.push(parts[i].to_string());
+                    i += 1;
+                }
+            }
+            "dnssec" if i + 1 < parts.len() => {
+                entry.dnssec = parts[i + 1].to_string();
+                i += 2;
+            }
+            "transport" if i + 1 < parts.len() => {
+                entry.transport = parts[i + 1].to_ascii_lowercase();
+                i += 2;
+            }
+            "sni" if i + 1 < parts.len() => {
+                entry.sni = parts[i + 1].to_string();
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(entry)
+}
+
+struct ParsedPushReply {
+    cipher: Option<Cipher>,
+    assigned: Option<(IpAddr, u8)>,
+    peer_id: Option<u32>,
+    ping_interval: Option<Duration>,
+    use_ekm: bool,
+    pushed: PushedOptions,
+}
+
+fn parse_push_reply(reply: &str, route_no_pull: bool) -> Result<ParsedPushReply, CoreError> {
+    let mut out = ParsedPushReply {
+        cipher: None,
+        assigned: None,
+        peer_id: None,
+        ping_interval: None,
+        use_ekm: false,
+        pushed: PushedOptions::default(),
+    };
+    for option_text in reply.split(',').skip(1) {
+        let parts: Vec<&str> = option_text.split_whitespace().collect();
+        match parts.first().copied() {
+            Some("cipher") if parts.len() > 1 => {
+                out.cipher = Some(Cipher::parse(parts[1])?);
+            }
+            Some("ifconfig") if parts.len() > 2 => {
+                if let Ok(ip) = parts[1].parse::<IpAddr>() {
+                    let bits = parts[2]
+                        .parse::<std::net::Ipv4Addr>()
+                        .map(|mask| u32::from(mask).count_ones() as u8)
+                        .unwrap_or(32);
+                    out.assigned = Some((ip, bits));
+                }
+            }
+            Some("peer-id") if parts.len() > 1 => {
+                out.peer_id = parts[1].parse::<u32>().ok();
+            }
+            Some("ping") if parts.len() > 1 => {
+                if let Ok(seconds) = parts[1].parse::<u64>() {
+                    out.ping_interval = Some(Duration::from_secs(seconds.max(1)));
+                }
+            }
+            Some("protocol-flags") | Some("key-derivation") if option_text.contains("tls-ekm") => {
+                out.use_ekm = true;
+            }
+            // Everything below is dropped under route_no_pull.
+            _ if route_no_pull => {}
+            Some("route") if parts.len() > 2 => {
+                out.pushed.routes.push(parts[1..].join(" "));
+            }
+            Some("dhcp-option") if parts.len() > 2 => match parts[1] {
+                "DNS" | "DNS6" => out.pushed.dns.push(parts[2].to_string()),
+                "DOMAIN-SEARCH" | "DOMAIN" => out.pushed.search_domains.push(parts[2].to_string()),
+                _ => {}
+            },
+            Some("dns") if parts.get(1) == Some(&"server") => {
+                if let Some(entry) = parse_dns_server_option(&parts) {
+                    out.pushed.dns_servers.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+// ---- Control plane: demultiplex by key_id ----
+
+struct KeyState {
+    send_message_id: u32,
+    recv_expected: u32,
+    reorder: HashMap<u32, Vec<u8>>,
+    pending_acks: Vec<u32>,
+    unacked: HashMap<u32, Vec<u8>>,
+    control_write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+}
+
+enum PlaneCmd {
+    /// Locally initiated hard/soft reset for a new key_id.
+    Initiate { key_id: u8, opcode: u8 },
+    /// Server hard-reset reply (opcode 8) for the first key.
+    ResetReply { key_id: u8 },
+}
+
+struct SessionEvent {
+    key_id: u8,
+    first: bool,
+    tls_side: tokio::io::DuplexStream,
+}
+
+struct ControlPlane {
+    io_tx: mpsc::Sender<Vec<u8>>,
+    wrap: ControlWrap,
+    own_session: [u8; 8],
+    peer_session: Arc<Mutex<Option<[u8; 8]>>>,
+    replay_counter: Arc<AtomicU32>,
+    epoch: u32,
+    states: HashMap<u8, KeyState>,
+    seen_first: bool,
+    event_tx: mpsc::Sender<SessionEvent>,
+    tls_out_tx: mpsc::Sender<(u8, Vec<u8>)>,
+}
+
+impl ControlPlane {
+    /// Create the per-key reliable state + TLS duplex and hand
+    /// the session side to the manager.
+    fn create_state(&mut self, key_id: u8) {
+        if self.states.contains_key(&key_id) {
+            return;
+        }
+        let (tls_side, control_side) = tokio::io::duplex(256 * 1024);
+        let (mut control_read, control_write) = tokio::io::split(control_side);
+        let tls_out_tx = self.tls_out_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match control_read.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tls_out_tx.send((key_id, buf[..n].to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let first = !self.seen_first;
+        self.seen_first = true;
+        self.states.insert(
+            key_id,
+            KeyState {
+                send_message_id: 0,
+                recv_expected: 0,
+                reorder: HashMap::new(),
+                pending_acks: Vec::new(),
+                unacked: HashMap::new(),
+                control_write,
+            },
+        );
+        let _ = self.event_tx.try_send(SessionEvent {
+            key_id,
+            first,
+            tls_side,
+        });
+    }
+
+    async fn send_packet(&mut self, key_id: u8, opcode: u8, payload: Vec<u8>) {
+        let peer_session = *self.peer_session.lock().await;
+        let Some(state) = self.states.get_mut(&key_id) else {
+            return;
+        };
+        let message_id = state.send_message_id;
+        state.send_message_id += 1;
+        let acks: Vec<u32> = std::mem::take(&mut state.pending_acks);
+        let packet = ControlPacket {
+            opcode,
+            key_id,
+            session_id: self.own_session,
+            acks,
+            peer_session_id: peer_session,
+            message_id: Some(message_id),
+            payload,
+        };
+        let wire = encode_control(&packet, &self.wrap, &self.replay_counter, self.epoch);
+        state.unacked.insert(message_id, wire.clone());
+        let _ = self.io_tx.send(wire).await;
+    }
+
+    async fn send_ack(&mut self, key_id: u8) {
+        let peer_session = *self.peer_session.lock().await;
+        let Some(state) = self.states.get_mut(&key_id) else {
+            return;
+        };
+        if state.pending_acks.is_empty() {
+            return;
+        }
+        let acks: Vec<u32> = std::mem::take(&mut state.pending_acks);
+        let packet = ControlPacket {
+            opcode: 5,
+            key_id,
+            session_id: self.own_session,
+            acks,
+            peer_session_id: peer_session,
+            message_id: None,
+            payload: Vec::new(),
+        };
+        let wire = encode_control(&packet, &self.wrap, &self.replay_counter, self.epoch);
+        let _ = self.io_tx.send(wire).await;
+    }
+
+    async fn run(
+        mut self,
+        mut io_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        mut cmd_rx: mpsc::Receiver<PlaneCmd>,
+        mut tls_out_rx: mpsc::Receiver<(u8, Vec<u8>)>,
+        data_tx: mpsc::Sender<Vec<u8>>,
+        peer: Arc<Mutex<Option<SocketAddr>>>,
+    ) {
         let mut retransmit = tokio::time::interval(Duration::from_secs(1));
         retransmit.tick().await;
-        let mut tls_buf = vec![0u8; 8192];
         loop {
             tokio::select! {
                 recv = io_rx.recv() => {
@@ -1405,13 +1712,26 @@ async fn tls_handshake(
                         let _ = data_tx.try_send(packet);
                         continue;
                     }
-                    let Some(control) = decode_control(&packet, &pump_wrap) else {
+                    let Some(control) = decode_control(&packet, &self.wrap) else {
                         continue;
                     };
-                    let mut state = pump_state.lock().await;
-                    if state.peer_session.is_none() {
-                        state.peer_session = Some(control.session_id);
+                    {
+                        let mut peer_session = self.peer_session.lock().await;
+                        if peer_session.is_none() {
+                            *peer_session = Some(control.session_id);
+                        }
                     }
+                    // Hard/soft reset for an unknown key_id
+                    // starts a new TLS session (renegotiation).
+                    if matches!(control.opcode, 3 | 7 | 8 | 10)
+                        && !self.states.contains_key(&control.key_id)
+                    {
+                        self.create_state(control.key_id);
+                    }
+                    let key_id = control.key_id;
+                    let Some(state) = self.states.get_mut(&key_id) else {
+                        continue;
+                    };
                     for ack in &control.acks {
                         state.unacked.remove(ack);
                     }
@@ -1431,102 +1751,98 @@ async fn tls_handshake(
                         } else if message_id > state.recv_expected {
                             state.reorder.insert(message_id, control.payload.clone());
                         }
-                        if control.opcode == 7 || control.opcode == 8 || control.opcode == 10 {
-                            state.established = true;
-                        }
                     }
-                    // Send ACK promptly when we have pending acks
-                    // and no TLS data is flowing.
-                    let acks: Vec<u32> = std::mem::take(&mut state.pending_acks);
-                    let peer_session = state.peer_session;
-                    drop(state);
-                    for payload in deliver {
-                        if !payload.is_empty() {
-                            let _ = control_write.write_all(&payload).await;
-                        }
-                    }
-                    if !acks.is_empty() {
-                        let ack_packet = ControlPacket {
-                            opcode: 5,
-                            key_id: 0,
-                            session_id: own_session,
-                            acks,
-                            peer_session_id: peer_session,
-                            message_id: None,
-                            payload: Vec::new(),
-                        };
-                        let wire = encode_control(&ack_packet, &pump_wrap, &pump_replay, epoch);
-                        let _ = pump_io_tx.send(wire).await;
-                    }
-                }
-                read = control_read.read(&mut tls_buf) => {
-                    match read {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            for chunk in tls_buf[..n].chunks(1200) {
-                                let mut state = pump_state.lock().await;
-                                let message_id = state.send_message_id;
-                                state.send_message_id += 1;
-                                let acks: Vec<u32> = std::mem::take(&mut state.pending_acks);
-                                let packet = ControlPacket {
-                                    opcode: 4,
-                                    key_id: 0,
-                                    session_id: own_session,
-                                    acks,
-                                    peer_session_id: state.peer_session,
-                                    message_id: Some(message_id),
-                                    payload: chunk.to_vec(),
-                                };
-                                let wire = encode_control(&packet, &pump_wrap, &pump_replay, epoch);
-                                state.unacked.insert(message_id, wire.clone());
-                                drop(state);
-                                let _ = pump_io_tx.send(wire).await;
+                    if let Some(state) = self.states.get_mut(&key_id) {
+                        for payload in deliver {
+                            if !payload.is_empty() {
+                                let _ = state.control_write.write_all(&payload).await;
                             }
                         }
                     }
+                    self.send_ack(key_id).await;
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(PlaneCmd::Initiate { key_id, opcode }) => {
+                            self.create_state(key_id);
+                            self.send_packet(key_id, opcode, Vec::new()).await;
+                        }
+                        Some(PlaneCmd::ResetReply { key_id }) => {
+                            self.send_packet(key_id, 8, Vec::new()).await;
+                        }
+                        None => {}
+                    }
+                }
+                out = tls_out_rx.recv() => {
+                    let Some((key_id, bytes)) = out else { continue };
+                    for chunk in bytes.chunks(1200) {
+                        self.send_packet(key_id, 4, chunk.to_vec()).await;
+                    }
                 }
                 _ = retransmit.tick() => {
-                    let packets: Vec<Vec<u8>> = {
-                        let state = pump_state.lock().await;
-                        state.unacked.values().cloned().collect()
-                    };
+                    let packets: Vec<Vec<u8>> = self
+                        .states
+                        .values()
+                        .flat_map(|state| state.unacked.values().cloned())
+                        .collect();
                     for packet in packets {
-                        let _ = pump_io_tx.send(packet).await;
+                        let _ = self.io_tx.send(packet).await;
                     }
                 }
             }
         }
-    });
-
-    // Hard reset.
-    if !is_server {
-        let hard_reset = match &wrap {
-            ControlWrap::TlsCrypt {
-                wrapped_key: Some(_),
-                ..
-            } => 10,
-            _ => 7,
-        };
-        send_control(hard_reset, Vec::new()).await;
-    } else {
-        // Wait for client hard reset, then reply.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if state.lock().await.established {
-                break;
-            }
-            if tokio::time::Instant::now() > deadline {
-                pump.abort();
-                return Err(msg("openvpn-server: client hard reset timeout"));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        send_control(8, Vec::new()).await;
     }
+}
 
-    // TLS handshake over the duplex.
+// ---- One TLS session establishment (initial or rekey) ----
+
+#[derive(Clone)]
+struct EstablishParams {
+    is_server: bool,
+    tls_options: OpenVpnTlsOptions,
+    server_name: String,
+    username: String,
+    password: String,
+    users: Vec<(String, String)>,
+    cipher_candidates: Vec<Cipher>,
+    auth: Auth,
+    route_no_pull: bool,
+    own_session: [u8; 8],
+    peer_session: Arc<Mutex<Option<[u8; 8]>>>,
+    /// Negotiated on the first session, reused on rekey (no
+    /// PUSH_REPLY is exchanged during renegotiation).
+    negotiated: Arc<std::sync::Mutex<Negotiated>>,
+}
+
+#[derive(Default)]
+struct Negotiated {
+    cipher: Option<Cipher>,
+    peer_id: Option<u32>,
+    use_ekm: bool,
+}
+
+struct EstablishedSession {
+    channel: Arc<DataChannel>,
+    assigned: Option<(IpAddr, u8)>,
+    ping_interval: Duration,
+    pushed: PushedOptions,
+}
+
+async fn establish_session(
+    params: &EstablishParams,
+    key_id: u8,
+    first: bool,
+    tls_side: tokio::io::DuplexStream,
+    push: Option<PushConfig>,
+    cmd_tx: &mpsc::Sender<PlaneCmd>,
+) -> Result<EstablishedSession, CoreError> {
+    let is_server = params.is_server;
+    if is_server && first {
+        // Hard-reset reply before TLS data flows.
+        let _ = cmd_tx.send(PlaneCmd::ResetReply { key_id }).await;
+    }
     let (mut tls_stream, ekm) = if is_server {
-        let config = server_tls_config(tls_options)?;
+        let config = server_tls_config(&params.tls_options)?;
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
         let stream = tokio::time::timeout(Duration::from_secs(30), acceptor.accept(tls_side))
             .await
@@ -1540,10 +1856,15 @@ async fn tls_handshake(
             .is_ok();
         (Box::pin(stream) as common::BoxStream, ekm_ok.then_some(ekm))
     } else {
-        let config = client_tls_config(tls_options)?;
+        let config = client_tls_config(&params.tls_options)?;
         let connector = tokio_rustls::TlsConnector::from(config);
-        let name = rustls::pki_types::ServerName::try_from(server_name)
-            .map_err(|_| msg(format!("openvpn: invalid server_name {server_name}")))?
+        let name = rustls::pki_types::ServerName::try_from(params.server_name.as_str())
+            .map_err(|_| {
+                msg(format!(
+                    "openvpn: invalid server_name {}",
+                    params.server_name
+                ))
+            })?
             .to_owned();
         let stream =
             tokio::time::timeout(Duration::from_secs(30), connector.connect(name, tls_side))
@@ -1563,7 +1884,8 @@ async fn tls_handshake(
     let pre_master = random_bytes(48);
     let random1 = random_bytes(32);
     let random2 = random_bytes(32);
-    let cipher_list = cipher_candidates
+    let cipher_list = params
+        .cipher_candidates
         .iter()
         .map(|c| c.name())
         .collect::<Vec<_>>()
@@ -1571,8 +1893,8 @@ async fn tls_handshake(
     let occ =
         format!(
         "V4,dev-type tun,link-mtu 1500,tun-mtu 1500,proto UDPv4,cipher {},auth {},key-method 2,{}",
-        cipher_candidates[0].name(),
-        auth_name(auth),
+        params.cipher_candidates[0].name(),
+        auth_name(params.auth),
         if is_server { "tls-server" } else { "tls-client" }
     );
     let peer_info = if is_server {
@@ -1583,14 +1905,12 @@ async fn tls_handshake(
     let mut key_source = vec![0u8; 4];
     key_source.push(2);
     if !is_server {
-        // Server key_source has no pre_master field (ssl.c).
         key_source.extend_from_slice(&pre_master);
     }
     key_source.extend_from_slice(&random1);
     key_source.extend_from_slice(&random2);
-    for text in [&occ, username, password, &peer_info] {
+    for text in [&occ, &params.username, &params.password, &peer_info] {
         if text.is_empty() {
-            // Empty string: length 0, no bytes (ssl.c).
             key_source.extend_from_slice(&0u16.to_be_bytes());
         } else {
             let with_nul = format!("{text}\0");
@@ -1603,10 +1923,10 @@ async fn tls_handshake(
         .await
         .map_err(|e| msg(format!("openvpn: write key source: {e}")))?;
     let peer_key_source = read_key_source(&mut tls_stream, is_server).await?;
-    let peer_session = state
+    let peer_session = params
+        .peer_session
         .lock()
         .await
-        .peer_session
         .ok_or_else(|| msg("openvpn: missing peer session"))?;
 
     let (client_pre_master, client_r1, server_r1, client_r2, server_r2) = if is_server {
@@ -1627,31 +1947,21 @@ async fn tls_handshake(
         )
     };
     let (client_session, server_session) = if is_server {
-        (peer_session, own_session)
+        (peer_session, params.own_session)
     } else {
-        (own_session, peer_session)
+        (params.own_session, peer_session)
     };
 
-    let (cipher, assigned, peer_id, ping_interval, use_ekm) = if is_server {
-        // Verify user.
-        if !users.is_empty()
-            && !users
+    let (cipher, assigned, peer_id, ping_interval, use_ekm, pushed) = if is_server {
+        if !params.users.is_empty()
+            && !params
+                .users
                 .iter()
                 .any(|(u, p)| u == &peer_key_source.username && p == &peer_key_source.password)
         {
             let _ = tls_stream.write_all(b"AUTH_FAILED\0").await;
-            pump.abort();
             return Err(msg("openvpn-server: authentication failed"));
         }
-        // Read PUSH_REQUEST.
-        let request = read_control_text(&mut tls_stream).await?;
-        if !request.starts_with("PUSH_REQUEST") {
-            pump.abort();
-            return Err(msg(format!(
-                "openvpn-server: unexpected control message: {request}"
-            )));
-        }
-        let push = push.expect("server push config");
         let peer_ciphers: Vec<Cipher> = peer_key_source
             .peer_info
             .lines()
@@ -1662,109 +1972,128 @@ async fn tls_handshake(
                     .collect()
             })
             .unwrap_or_default();
-        let cipher = cipher_candidates
-            .iter()
-            .copied()
-            .find(|c| peer_ciphers.is_empty() || peer_ciphers.contains(c))
-            .unwrap_or(cipher_candidates[0]);
+        let negotiated_cipher = params.negotiated.lock().unwrap().cipher;
+        let cipher = negotiated_cipher
+            .or_else(|| {
+                params
+                    .cipher_candidates
+                    .iter()
+                    .copied()
+                    .find(|c| peer_ciphers.is_empty() || peer_ciphers.contains(c))
+            })
+            .unwrap_or(params.cipher_candidates[0]);
         let use_ekm = peer_key_source.peer_info.lines().any(|line| {
             line.strip_prefix("IV_PROTO=")
                 .and_then(|v| v.parse::<u32>().ok())
                 .is_some_and(|flags| flags & 8 != 0)
         }) && ekm.is_some();
-        let mut reply = format!(
-            "PUSH_REPLY,topology subnet,ping {},ping-restart {},cipher {},peer-id {}",
-            push.ping_interval.as_secs(),
-            push.ping_interval.as_secs() * 6,
-            cipher.name(),
-            push.peer_id
-        );
-        if use_ekm {
-            reply += ",protocol-flags tls-ekm";
+        if first {
+            let request = read_control_text(&mut tls_stream).await?;
+            if !request.starts_with("PUSH_REQUEST") {
+                return Err(msg(format!(
+                    "openvpn-server: unexpected control message: {request}"
+                )));
+            }
+            let push = push.expect("server push config");
+            let mut reply = format!(
+                "PUSH_REPLY,topology subnet,ping {},ping-restart {},cipher {},peer-id {}",
+                push.ping_interval.as_secs(),
+                push.ping_interval.as_secs() * 6,
+                cipher.name(),
+                push.peer_id
+            );
+            if use_ekm {
+                reply += ",protocol-flags tls-ekm";
+            }
+            if let Some((ip, bits)) = push.assigned {
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - bits.min(32))
+                };
+                reply += &format!(",ifconfig {} {}", ip, std::net::Ipv4Addr::from(mask));
+            }
+            for route in &push.routes {
+                reply += &format!(",route {route}");
+            }
+            for dns in &push.dns {
+                reply += &format!(",dhcp-option DNS {dns}");
+            }
+            for server in &push.dns_servers {
+                reply += &format!(",{}", encode_dns_server_option(server));
+            }
+            for domain in &push.search_domains {
+                reply += &format!(",dhcp-option DOMAIN-SEARCH {domain}");
+            }
+            reply.push('\0');
+            tls_stream
+                .write_all(reply.as_bytes())
+                .await
+                .map_err(|e| msg(format!("openvpn: write PUSH_REPLY: {e}")))?;
+            params.negotiated.lock().unwrap().cipher = Some(cipher);
+            (
+                cipher,
+                push.assigned,
+                Some(push.peer_id),
+                push.ping_interval,
+                use_ekm,
+                PushedOptions::default(),
+            )
+        } else {
+            let peer_id = params.negotiated.lock().unwrap().peer_id;
+            (
+                cipher,
+                None,
+                peer_id,
+                Duration::from_secs(10),
+                use_ekm,
+                PushedOptions::default(),
+            )
         }
-        if let Some((ip, bits)) = push.assigned {
-            let mask = if bits == 0 {
-                0
-            } else {
-                u32::MAX << (32 - bits.min(32))
-            };
-            reply += &format!(",ifconfig {} {}", ip, std::net::Ipv4Addr::from(mask));
-        }
-        for route in &push.routes {
-            reply += &format!(",route {route}");
-        }
-        for dns in &push.dns {
-            reply += &format!(",dhcp-option DNS {dns}");
-        }
-        for domain in &push.search_domains {
-            reply += &format!(",dhcp-option DOMAIN-SEARCH {domain}");
-        }
-        reply.push('\0');
-        tls_stream
-            .write_all(reply.as_bytes())
-            .await
-            .map_err(|e| msg(format!("openvpn: write PUSH_REPLY: {e}")))?;
-        (
-            cipher,
-            push.assigned,
-            Some(push.peer_id),
-            push.ping_interval,
-            use_ekm,
-        )
-    } else {
+    } else if first {
         tls_stream
             .write_all(b"PUSH_REQUEST\0")
             .await
             .map_err(|e| msg(format!("openvpn: write PUSH_REQUEST: {e}")))?;
         let reply = read_control_text(&mut tls_stream).await?;
         if reply.starts_with("AUTH_FAILED") {
-            pump.abort();
             return Err(msg("openvpn-client: authentication failed"));
         }
         if !reply.starts_with("PUSH_REPLY") {
-            pump.abort();
             return Err(msg(format!(
                 "openvpn-client: unexpected control message: {reply}"
             )));
         }
-        let mut cipher = cipher_candidates[0];
-        let mut assigned = None;
-        let mut peer_id = None;
-        let mut ping_interval = Duration::from_secs(10);
-        let mut use_ekm = false;
-        for option in reply.split(',').skip(1) {
-            let parts: Vec<&str> = option.split_whitespace().collect();
-            match parts.first().copied() {
-                Some("cipher") if parts.len() > 1 => {
-                    cipher = Cipher::parse(parts[1])?;
-                }
-                Some("ifconfig") if parts.len() > 2 => {
-                    if let Ok(ip) = parts[1].parse::<IpAddr>() {
-                        let bits = parts[2]
-                            .parse::<std::net::Ipv4Addr>()
-                            .map(|mask| u32::from(mask).count_ones() as u8)
-                            .unwrap_or(32);
-                        assigned = Some((ip, bits));
-                    }
-                }
-                Some("peer-id") if parts.len() > 1 => {
-                    peer_id = parts[1].parse::<u32>().ok();
-                }
-                Some("ping") if parts.len() > 1 => {
-                    if let Ok(seconds) = parts[1].parse::<u64>() {
-                        ping_interval = Duration::from_secs(seconds.max(1));
-                    }
-                }
-                Some("protocol-flags") if option.contains("tls-ekm") => {
-                    use_ekm = ekm.is_some();
-                }
-                Some("key-derivation") if option.contains("tls-ekm") => {
-                    use_ekm = ekm.is_some();
-                }
-                _ => {}
-            }
+        let parsed = parse_push_reply(&reply, params.route_no_pull)?;
+        let cipher = parsed.cipher.unwrap_or(params.cipher_candidates[0]);
+        {
+            let mut negotiated = params.negotiated.lock().unwrap();
+            negotiated.cipher = Some(cipher);
+            negotiated.peer_id = parsed.peer_id;
+            negotiated.use_ekm = parsed.use_ekm && ekm.is_some();
         }
-        (cipher, assigned, peer_id, ping_interval, use_ekm)
+        (
+            cipher,
+            parsed.assigned,
+            parsed.peer_id,
+            parsed.ping_interval.unwrap_or(Duration::from_secs(10)),
+            parsed.use_ekm && ekm.is_some(),
+            parsed.pushed,
+        )
+    } else {
+        // Renegotiation: no PUSH exchange; reuse the negotiated
+        // cipher/peer-id/EKM mode from the first session. An
+        // AUTH_FAILED from the server arrives on the control
+        // stream and is drained below.
+        let negotiated = params.negotiated.lock().unwrap();
+        (
+            negotiated.cipher.unwrap_or(params.cipher_candidates[0]),
+            None,
+            negotiated.peer_id,
+            Duration::from_secs(10),
+            negotiated.use_ekm && ekm.is_some(),
+            PushedOptions::default(),
+        )
     };
 
     let keys = if use_ekm {
@@ -1780,11 +2109,14 @@ async fn tls_handshake(
             &server_session,
         )
     };
-    // Slot 0 = c2s, slot 1 = s2c.
     let (send_slot, recv_slot) = if is_server { (1, 0) } else { (0, 1) };
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
     let channel = Arc::new(DataChannel {
         cipher,
-        auth,
+        auth: params.auth,
         keys,
         send_slot,
         recv_slot,
@@ -1796,12 +2128,10 @@ async fn tls_handshake(
             bitmap: 0,
         }),
         peer_id,
-        key_id: 0,
+        key_id,
     });
-    // Keep pump + TLS stream alive in background; drain control
-    // text (ping-restart notifications etc. ignored).
+    // Drain control text (ping-restart notifications etc.).
     tokio::spawn(async move {
-        let _pump = pump;
         let mut buf = [0u8; 4096];
         loop {
             match tls_stream.read(&mut buf).await {
@@ -1810,20 +2140,179 @@ async fn tls_handshake(
             }
         }
     });
-    Ok(TlsSessionResult {
+    Ok(EstablishedSession {
         channel,
         assigned,
         ping_interval,
+        pushed,
     })
 }
 
-struct PushConfig {
-    assigned: Option<(IpAddr, u8)>,
-    peer_id: u32,
-    ping_interval: Duration,
-    routes: Vec<String>,
-    dns: Vec<String>,
-    search_domains: Vec<String>,
+/// Reliable control plane + first TLS session; a background
+/// manager answers peer soft resets and initiates local
+/// renegotiation per renegotiate_* (data packets are forwarded
+/// to `data_rx` once the first channel exists).
+#[allow(clippy::too_many_arguments)]
+async fn tls_handshake(
+    io_tx: mpsc::Sender<Vec<u8>>,
+    io_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    wrap: ControlWrap,
+    is_server: bool,
+    tls_options: &OpenVpnTlsOptions,
+    server_name: &str,
+    username: &str,
+    password: &str,
+    users: &[(String, String)],
+    cipher_candidates: &[Cipher],
+    auth: Auth,
+    push: Option<PushConfig>,
+    route_no_pull: bool,
+    renegotiate: RenegotiateOptions,
+    data_tx: mpsc::Sender<Vec<u8>>,
+    peer: Arc<Mutex<Option<SocketAddr>>>,
+) -> Result<TlsSessionResult, CoreError> {
+    let own_session: [u8; 8] = random_bytes(8).try_into().unwrap();
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    let replay_seed = match &wrap {
+        ControlWrap::TlsCrypt {
+            wrapped_key: Some(_),
+            ..
+        } => 0x0f00_0000,
+        _ => 0,
+    };
+    let peer_session: Arc<Mutex<Option<[u8; 8]>>> = Arc::new(Mutex::new(None));
+    let (event_tx, mut event_rx) = mpsc::channel::<SessionEvent>(16);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PlaneCmd>(16);
+    let (tls_out_tx, tls_out_rx) = mpsc::channel::<(u8, Vec<u8>)>(1024);
+    let plane = ControlPlane {
+        io_tx,
+        wrap: wrap.clone(),
+        own_session,
+        peer_session: peer_session.clone(),
+        replay_counter: Arc::new(AtomicU32::new(replay_seed)),
+        epoch,
+        states: HashMap::new(),
+        seen_first: false,
+        event_tx,
+        tls_out_tx,
+    };
+    tokio::spawn(plane.run(io_rx, cmd_rx, tls_out_rx, data_tx, peer));
+
+    if !is_server {
+        let hard_reset = match &wrap {
+            ControlWrap::TlsCrypt {
+                wrapped_key: Some(_),
+                ..
+            } => 10,
+            _ => 7,
+        };
+        let _ = cmd_tx
+            .send(PlaneCmd::Initiate {
+                key_id: 0,
+                opcode: hard_reset,
+            })
+            .await;
+    }
+    let params = EstablishParams {
+        is_server,
+        tls_options: tls_options.clone(),
+        server_name: server_name.to_string(),
+        username: username.to_string(),
+        password: password.to_string(),
+        users: users.to_vec(),
+        cipher_candidates: cipher_candidates.to_vec(),
+        auth,
+        route_no_pull,
+        own_session,
+        peer_session,
+        negotiated: Arc::new(std::sync::Mutex::new(Negotiated::default())),
+    };
+    let first_event = tokio::time::timeout(Duration::from_secs(30), event_rx.recv())
+        .await
+        .map_err(|_| msg("openvpn: hard reset timeout"))?
+        .ok_or_else(|| msg("openvpn: control plane closed"))?;
+    let established = establish_session(
+        &params,
+        first_event.key_id,
+        true,
+        first_event.tls_side,
+        push,
+        &cmd_tx,
+    )
+    .await?;
+    let channel = Arc::new(MultiKeyChannel::new(established.channel));
+    let result = TlsSessionResult {
+        channel: channel.clone(),
+        assigned: established.assigned,
+        ping_interval: established.ping_interval,
+        pushed: established.pushed,
+    };
+
+    // Renegotiation manager: answer peer soft resets, initiate
+    // local rekeys when due. One rekey at a time.
+    tokio::spawn(async move {
+        let mut last_install = tokio::time::Instant::now();
+        let mut rekey_pending = false;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                event = event_rx.recv() => {
+                    let Some(event) = event else { break };
+                    if event.first {
+                        continue;
+                    }
+                    let params = params.clone();
+                    let channel = channel.clone();
+                    let cmd_tx = cmd_tx.clone();
+                    tokio::spawn(async move {
+                        match establish_session(
+                            &params,
+                            event.key_id,
+                            false,
+                            event.tls_side,
+                            None,
+                            &cmd_tx,
+                        )
+                        .await
+                        {
+                            Ok(session) => channel.install(session.channel),
+                            Err(_) => {
+                                // Failed rekey: keep the old key;
+                                // the peer may retry with a new
+                                // soft reset.
+                            }
+                        }
+                    });
+                    rekey_pending = false;
+                    last_install = tokio::time::Instant::now();
+                }
+                _ = tick.tick() => {
+                    if rekey_pending {
+                        continue;
+                    }
+                    let (bytes, packets) = channel.counters();
+                    if renegotiate.due(last_install.elapsed(), bytes, packets) {
+                        let next = match channel.current_key_id() {
+                            0..=6 => channel.current_key_id() + 1,
+                            _ => 1,
+                        };
+                        rekey_pending = true;
+                        let _ = cmd_tx
+                            .send(PlaneCmd::Initiate {
+                                key_id: next,
+                                opcode: 3,
+                            })
+                            .await;
+                    }
+                }
+            }
+        }
+    });
+    Ok(result)
 }
 
 struct PeerKeySource {
@@ -2061,12 +2550,7 @@ pub async fn start_client(
     tag: String,
     options: OpenVpnClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
-    let mut problems = options.common.start_problems("openvpn-client");
-    if options.route_no_pull {
-        // Pushed routes/DNS are not installed in userspace, so
-        // route_no_pull=true cannot be honored distinctly.
-        problems.push("route_no_pull".into());
-    }
+    let problems = options.common.start_problems("openvpn-client");
     if !problems.is_empty() {
         return Err(msg(format!(
             "openvpn-client endpoint {tag}: unimplemented fields: {}",
@@ -2266,6 +2750,24 @@ async fn start_client_attempt(
     };
 
     if mode == "static_key" {
+        // protocol/openvpn/client.go buildStaticKeyClientOptions.
+        if options.route_no_pull {
+            return Err(msg(
+                "openvpn-client: pull options are not supported in `static_key` mode",
+            ));
+        }
+        if RenegotiateOptions::from_fields(
+            &options.renegotiate_interval,
+            options.renegotiate_disabled,
+            options.renegotiate_bytes,
+            options.renegotiate_packets,
+        )
+        .is_set()
+        {
+            return Err(msg(
+                "openvpn-client: TLS timing and renegotiation options are not supported in `static_key` mode",
+            ));
+        }
         let channel = static_channel(
             &options.cipher,
             &options.auth,
@@ -2327,10 +2829,36 @@ async fn start_client_attempt(
         &candidates,
         auth,
         None,
+        options.route_no_pull,
+        RenegotiateOptions::from_fields(
+            &options.renegotiate_interval,
+            options.renegotiate_disabled,
+            options.renegotiate_bytes,
+            options.renegotiate_packets,
+        ),
         data_tx,
         peer.clone(),
     )
     .await?;
+    if !result.pushed.routes.is_empty()
+        || !result.pushed.dns.is_empty()
+        || !result.pushed.dns_servers.is_empty()
+        || !result.pushed.search_domains.is_empty()
+    {
+        // Parsed and retained; endpoint route/DNS installation
+        // has no surface yet (see module deviations).
+        engine.log_tagged(
+            common::LogLevel::Info,
+            "endpoint/openvpn-client",
+            format!(
+                "openvpn-client endpoint {tag}: pushed routes={:?} dns={:?} dns_servers={} search_domains={:?} (not installed)",
+                result.pushed.routes,
+                result.pushed.dns,
+                result.pushed.dns_servers.len(),
+                result.pushed.search_domains
+            ),
+        );
+    }
     let addresses = match result.assigned {
         Some(assigned) => vec![assigned],
         None => parse_addresses(&options.address),
@@ -2440,7 +2968,7 @@ pub async fn start_server(
         StackOptions::from_common(&options.common),
     );
     // Client sessions: client IPs -> (channel, io tx).
-    type Sessions = Arc<Mutex<Vec<(Vec<IpAddr>, Arc<DataChannel>, mpsc::Sender<Vec<u8>>)>>>;
+    type Sessions = Arc<Mutex<Vec<(Vec<IpAddr>, Arc<MultiKeyChannel>, mpsc::Sender<Vec<u8>>)>>>;
     let sessions: Sessions = Arc::new(Mutex::new(Vec::new()));
     let sessions_out = sessions.clone();
     tokio::spawn(async move {
@@ -2459,6 +2987,19 @@ pub async fn start_server(
     });
 
     if mode == "static_key" {
+        // protocol/openvpn/server.go static-key validation.
+        if RenegotiateOptions::from_fields(
+            &options.renegotiate_interval,
+            options.renegotiate_disabled,
+            options.renegotiate_bytes,
+            options.renegotiate_packets,
+        )
+        .is_set()
+        {
+            return Err(msg(
+                "openvpn-server: TLS timing and renegotiation options are not supported in `static_key` mode",
+            ));
+        }
         let channel = static_channel(
             &options.cipher,
             &options.auth,
@@ -2487,7 +3028,7 @@ pub async fn start_server(
                     let io = tcp_io(stream, peer_addr);
                     sessions.lock().await.push((
                         client_ips.clone(),
-                        channel.clone(),
+                        Arc::new(MultiKeyChannel::new(channel.clone())),
                         io.tx.clone(),
                     ));
                     let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1);
@@ -2517,10 +3058,11 @@ pub async fn start_server(
             );
             let peer = Arc::new(Mutex::new(None));
             let io = udp_io(socket, peer.clone());
-            sessions
-                .lock()
-                .await
-                .push((client_ips, channel.clone(), io.tx.clone()));
+            sessions.lock().await.push((
+                client_ips,
+                Arc::new(MultiKeyChannel::new(channel.clone())),
+                io.tx.clone(),
+            ));
             let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1);
             tokio::spawn(async move {
                 let _packet_out_tx = packet_out_tx;
@@ -2571,7 +3113,14 @@ pub async fn start_server(
             let addresses = addresses.clone();
             let push_routes = options.push_routes.clone();
             let push_dns = options.push_dns.clone();
+            let push_dns_servers = options.push_dns_servers.clone();
             let push_search_domains = options.push_search_domains.clone();
+            let renegotiate = RenegotiateOptions::from_fields(
+                &options.renegotiate_interval,
+                options.renegotiate_disabled,
+                options.renegotiate_bytes,
+                options.renegotiate_packets,
+            );
             tokio::spawn(async move {
                 let wrap = match control_wrap(&tls, auth, true) {
                     Ok(wrap) => wrap,
@@ -2600,6 +3149,7 @@ pub async fn start_server(
                         .map(|route| route.replace('/', " "))
                         .collect(),
                     dns: push_dns,
+                    dns_servers: push_dns_servers,
                     search_domains: push_search_domains,
                 };
                 let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(1024);
@@ -2617,6 +3167,8 @@ pub async fn start_server(
                     &candidates,
                     auth,
                     Some(push),
+                    false,
+                    renegotiate,
                     data_tx,
                     peer,
                 )
@@ -2708,5 +3260,156 @@ fn next_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4((u32::from(v4).wrapping_add(1)).into()),
         IpAddr::V6(v6) => IpAddr::V6((u128::from(v6).wrapping_add(1)).into()),
+    }
+}
+
+#[cfg(test)]
+mod ep9_tests {
+    use super::*;
+
+    #[test]
+    fn renegotiate_due_triggers() {
+        // Normal: interval trigger; unset interval = 3600s default.
+        let by_interval = RenegotiateOptions {
+            interval: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        assert!(!by_interval.due(Duration::from_secs(59), 0, 0));
+        assert!(by_interval.due(Duration::from_secs(60), 0, 0));
+        let default = RenegotiateOptions::default();
+        assert!(!default.due(Duration::from_secs(3599), 0, 0));
+        assert!(default.due(Duration::from_secs(3600), 0, 0));
+        // Boundary: bytes/packets thresholds are inclusive.
+        let by_bytes = RenegotiateOptions {
+            bytes: 1000,
+            packets: 10,
+            ..Default::default()
+        };
+        assert!(!by_bytes.due(Duration::ZERO, 999, 9));
+        assert!(by_bytes.due(Duration::ZERO, 1000, 0));
+        assert!(by_bytes.due(Duration::ZERO, 0, 10));
+        // Error/off: disabled and interval 0 never initiate,
+        // even past every threshold.
+        let disabled = RenegotiateOptions {
+            disabled: true,
+            bytes: 1,
+            ..Default::default()
+        };
+        assert!(!disabled.due(Duration::from_secs(7200), u64::MAX, u64::MAX));
+        let zero = RenegotiateOptions {
+            interval: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert!(!zero.due(Duration::from_secs(7200), 0, 0));
+    }
+
+    #[test]
+    fn push_reply_route_no_pull_and_dns_servers() {
+        let reply = "PUSH_REPLY,topology subnet,ping 10,ping-restart 60,\
+            cipher AES-256-GCM,peer-id 3,ifconfig 10.8.0.2 255.255.255.0,\
+            route 192.168.1.0 255.255.255.0,dhcp-option DNS 10.8.0.1,\
+            dhcp-option DOMAIN-SEARCH example.com,\
+            dns server 0 address 10.8.0.53 address 10.8.0.54:5353 \
+            resolve-domains corp.example dnssec optional transport DoT \
+            sni dns.corp.example";
+        // Normal: everything parsed, metadata intact.
+        let parsed = parse_push_reply(reply, false).unwrap();
+        assert_eq!(parsed.assigned, Some(("10.8.0.2".parse().unwrap(), 24)));
+        assert_eq!(parsed.peer_id, Some(3));
+        assert_eq!(parsed.pushed.routes, ["192.168.1.0 255.255.255.0"]);
+        assert_eq!(parsed.pushed.dns, ["10.8.0.1"]);
+        assert_eq!(parsed.pushed.search_domains, ["example.com"]);
+        assert_eq!(parsed.pushed.dns_servers.len(), 1);
+        let server = &parsed.pushed.dns_servers[0];
+        assert_eq!(server.priority, 0);
+        assert_eq!(server.addresses, ["10.8.0.53", "10.8.0.54:5353"]);
+        assert_eq!(server.resolve_domains, ["corp.example"]);
+        assert_eq!(server.dnssec, "optional");
+        assert_eq!(server.transport, "dot");
+        assert_eq!(server.sni, "dns.corp.example");
+        // route_no_pull: route/DNS dropped, ifconfig/peer-id/
+        // cipher/ping still apply.
+        let pulled = parse_push_reply(reply, true).unwrap();
+        assert_eq!(pulled.assigned, parsed.assigned);
+        assert_eq!(pulled.peer_id, Some(3));
+        assert!(pulled.cipher.is_some());
+        assert_eq!(pulled.ping_interval, Some(Duration::from_secs(10)));
+        assert_eq!(pulled.pushed, PushedOptions::default());
+        // Encode -> parse round trip preserves metadata.
+        let encoded = encode_dns_server_option(server);
+        let reparsed = parse_push_reply(&format!("PUSH_REPLY,{encoded}"), false).unwrap();
+        assert_eq!(reparsed.pushed.dns_servers, parsed.pushed.dns_servers);
+        // Boundary: plain transport is omitted on the wire and
+        // parses back as unset; malformed dns server is skipped,
+        // unknown cipher errors.
+        let plain = option::OpenVpnPushDnsServer {
+            priority: -1,
+            addresses: vec!["1.1.1.1".into()],
+            transport: "plain".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_dns_server_option(&plain),
+            "dns server -1 address 1.1.1.1"
+        );
+        let bad = parse_push_reply("PUSH_REPLY,dns server nope address 1.1.1.1", false).unwrap();
+        assert!(bad.pushed.dns_servers.is_empty());
+        assert!(parse_push_reply("PUSH_REPLY,cipher NOPE-256", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn multi_key_channel_dispatches_by_key_id() {
+        // Two keys (initial + rekey): encrypt switches to the
+        // newest key_id, old-key packets still decrypt, unknown
+        // key_id is dropped.
+        fn channel(key_id: u8, seed: u8, send_slot: usize, recv_slot: usize) -> Arc<DataChannel> {
+            let material: Vec<u8> = (0..256).map(|i| seed.wrapping_add(i as u8)).collect();
+            Arc::new(DataChannel {
+                cipher: Cipher::Aes256Gcm,
+                auth: Auth::Sha256,
+                keys: KeySlots::from_bytes(&material).unwrap(),
+                send_slot,
+                recv_slot,
+                long_packet_id: false,
+                epoch: 0,
+                packet_id: AtomicU32::new(0),
+                replay: Mutex::new(Replay {
+                    highest: 0,
+                    bitmap: 0,
+                }),
+                peer_id: Some(7),
+                key_id,
+            })
+        }
+        let client = MultiKeyChannel::new(channel(0, 1, 0, 1));
+        let server = MultiKeyChannel::new(channel(0, 1, 1, 0));
+        let packet = client.encrypt(b"before");
+        assert_eq!(packet[0] & 0x07, 0);
+        assert_eq!(
+            server.decrypt(&packet).await.as_deref(),
+            Some(&b"before"[..])
+        );
+        // Rekey both sides to key_id 1 with fresh material.
+        client.install(channel(1, 2, 0, 1));
+        server.install(channel(1, 2, 1, 0));
+        let packet = client.encrypt(b"after");
+        assert_eq!(packet[0] & 0x07, 1);
+        assert_eq!(
+            server.decrypt(&packet).await.as_deref(),
+            Some(&b"after"[..])
+        );
+        // Lame-duck: a delayed old-key packet still decrypts.
+        let delayed_channel = channel(0, 1, 0, 1);
+        let _ = delayed_channel.encrypt(b"seen");
+        let old = delayed_channel.encrypt(b"delayed");
+        assert_eq!(server.decrypt(&old).await.as_deref(), Some(&b"delayed"[..]));
+        // Unknown key_id dropped; counters reset on install then
+        // count data packets.
+        let mut unknown = packet.clone();
+        unknown[0] = (unknown[0] & !0x07) | 5;
+        assert!(server.decrypt(&unknown).await.is_none());
+        let (bytes, packets) = client.counters();
+        assert_eq!(packets, 1);
+        assert_eq!(bytes, 5);
     }
 }

@@ -45,6 +45,8 @@ enum Kind {
     /// MemoryBytes/NetworkBytes/FwMark: number or string.
     NumOrStr,
     BoolOrObj,
+    /// option/tls.go TLSFragment: bool or method string.
+    BoolOrStr,
     StrOrObj,
     Headers,
     /// http inbound version: int or list of ints.
@@ -769,6 +771,7 @@ fn check_kind(kind: Kind, value: &Value, path: &str, problems: &mut Vec<String>)
         }
         NumOrStr => value.is_number() || value.is_string(),
         BoolOrObj => value.is_boolean() || value.is_object(),
+        BoolOrStr => value.is_boolean() || value.is_string(),
         StrOrObj => value.is_string() || value.is_object(),
         Headers => value.as_object().is_some_and(|o| {
             o.values().all(|v| {
@@ -845,7 +848,7 @@ fn tls_spec(inbound: bool) -> Vec<(&'static str, Kind)> {
         ("key", StrList),
         ("key_path", Str),
         ("client_authentication", Str),
-        ("fragment", Bool),
+        ("fragment", BoolOrStr),
         ("fragment_fallback_delay", Dur),
         ("record_fragment", Bool),
         ("spoof", Str),

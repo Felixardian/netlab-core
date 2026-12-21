@@ -76,7 +76,15 @@ impl Engine {
     /// box.New construction error (netns manager), if any.
     /// `check` and start surface it before anything runs.
     pub fn construction_error(&self) -> Option<String> {
-        self.netns_error.lock().unwrap().clone()
+        if let Some(error) = self.netns_error.lock().unwrap().clone() {
+            return Some(error);
+        }
+        // Certificate providers validate at construction
+        // (reF1nd service constructors); `check` builds the
+        // box, so surface those errors here too (C4).
+        crate::cert_provider::provider_problems(&self.options)
+            .into_iter()
+            .next()
     }
 
     /// Holder command for unshare namespaces

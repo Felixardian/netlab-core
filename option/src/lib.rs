@@ -1619,9 +1619,12 @@ pub(crate) fn parse_tls(
         client_certificate_path: get_str(tls, "client_certificate_path").unwrap_or_default(),
         client_key: get_str_list(tls, "client_key"),
         client_key_path: get_str(tls, "client_key_path").unwrap_or_default(),
-        fragment: get_bool(tls, "fragment"),
+        // option/tls.go TLSFragment: bool (legacy true =
+        // segment) or method string segment/disorder/record,
+        // merged with legacy record_fragment below.
+        fragment: false,
         fragment_fallback_delay: get_str(tls, "fragment_fallback_delay").unwrap_or_default(),
-        record_fragment: get_bool(tls, "record_fragment"),
+        record_fragment: false,
         spoof: get_str(tls, "spoof").unwrap_or_default(),
         spoof_method: get_str(tls, "spoof_method").unwrap_or_default(),
         kernel_tx: get_bool(tls, "kernel_tx"),
@@ -1631,6 +1634,47 @@ pub(crate) fn parse_tls(
         utls: None,
         reality: None,
     };
+    // TLSFragment unmarshal + mergeRecordFragment
+    // (option/tls.go): record_fragment true with a non-empty
+    // fragment method is mutually exclusive; disorder has no
+    // transport implementation and errors explicitly instead
+    // of being silently dropped (same as provider
+    // override_tls).
+    let mut fragment_method = "";
+    match tls.get("fragment") {
+        Some(Value::Bool(true)) => fragment_method = "segment",
+        Some(Value::Bool(false)) | None => {}
+        Some(Value::String(method)) => match method.as_str() {
+            "" => {}
+            "segment" => fragment_method = "segment",
+            "record" => fragment_method = "record",
+            "disorder" => {
+                return Err(invalid(format!(
+                    "{what} tls: fragment disorder unimplemented"
+                )))
+            }
+            other => {
+                return Err(invalid(format!(
+                    "{what} tls: unknown TLS fragment method: {other}"
+                )))
+            }
+        },
+        Some(_) => {
+            return Err(invalid(format!(
+                "{what} tls: fragment must be a boolean or method string"
+            )))
+        }
+    }
+    if get_bool(tls, "record_fragment") {
+        if !fragment_method.is_empty() {
+            return Err(invalid(format!(
+                "{what} tls: `fragment` and `record_fragment` are mutually exclusive"
+            )));
+        }
+        fragment_method = "record";
+    }
+    out.fragment = fragment_method == "segment";
+    out.record_fragment = fragment_method == "record";
     if !["", "go", "apple", "windows"].contains(&out.engine.as_str()) {
         return Err(invalid(format!(
             "{what} tls: unknown engine: {}",

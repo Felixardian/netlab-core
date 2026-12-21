@@ -141,7 +141,7 @@ fn snell_multi_user_validation() {
                          "users":[{"name":"a","psk":"userpsk"}]}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     );
-    assert!(err.contains("psk must not be configured"), "{err}");
+    assert!(err.contains("top-level psk is not allowed"), "{err}");
     option::parse(
         r#"{"inbounds":[{"type":"snell","tag":"in","listen_port":0,"version":5,
                          "multi_user_authentication":"psk",
@@ -155,7 +155,88 @@ fn snell_multi_user_validation() {
                          "users":[{"name":"a"}]}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     );
-    assert!(err.contains("userkey is required"), "{err}");
+    assert!(err.contains("users[0].userkey is required"), "{err}");
+    // Presence semantics (option/snell_test.go
+    // TestSnellInboundMultiUserAuthentication): empty/null
+    // psk/userkey still count as configured.
+    for (inbound, ok) in [
+        // default userkey
+        (
+            r#"{"version":5,"psk":"server-key","users":[{"name":"alice","userkey":"alice-key"}]}"#,
+            true,
+        ),
+        // per-user psk, v5 and v6 shaped/unshaped
+        (
+            r#"{"version":5,"multi_user_authentication":"psk","users":[{"name":"alice","psk":"alice-key"}]}"#,
+            true,
+        ),
+        (
+            r#"{"version":6,"multi_user_authentication":"psk","users":[{"name":"alice","psk":"alice-key"}]}"#,
+            true,
+        ),
+        (
+            r#"{"version":6,"mode":"unshaped","multi_user_authentication":"psk","users":[{"psk":"alice-key"}]}"#,
+            true,
+        ),
+        // unsafe-raw: no PSK material on the wire
+        (
+            r#"{"version":6,"mode":"unsafe-raw","multi_user_authentication":"psk","users":[{"psk":"alice-key"}]}"#,
+            false,
+        ),
+        // psk mode rejects top-level psk presence (even empty)
+        (
+            r#"{"version":5,"psk":"","multi_user_authentication":"psk","users":[{"psk":"alice-key"}]}"#,
+            false,
+        ),
+        // psk mode rejects empty/null userkey presence
+        (
+            r#"{"version":5,"multi_user_authentication":"psk","users":[{"psk":"alice-key","userkey":""}]}"#,
+            false,
+        ),
+        (
+            r#"{"version":5,"multi_user_authentication":"psk","users":[{"psk":"alice-key","userkey":null}]}"#,
+            false,
+        ),
+        // userkey mode rejects empty/null psk presence
+        (
+            r#"{"version":5,"psk":"server-key","users":[{"userkey":"alice-key","psk":""}]}"#,
+            false,
+        ),
+        (
+            r#"{"version":5,"psk":"server-key","users":[{"userkey":"alice-key","psk":null}]}"#,
+            false,
+        ),
+        // mode requires users (presence, even empty value)
+        (
+            r#"{"version":5,"psk":"server-key","multi_user_authentication":"userkey"}"#,
+            false,
+        ),
+        (
+            r#"{"version":5,"psk":"server-key","multi_user_authentication":""}"#,
+            false,
+        ),
+        // unknown mode with users
+        (
+            r#"{"version":5,"psk":"server-key","multi_user_authentication":"bogus","users":[{"userkey":"k"}]}"#,
+            false,
+        ),
+        // empty per-user psk/userkey values are required-field errors
+        (
+            r#"{"version":5,"multi_user_authentication":"psk","users":[{"psk":""}]}"#,
+            false,
+        ),
+        (
+            r#"{"version":5,"psk":"server-key","users":[{"userkey":""}]}"#,
+            false,
+        ),
+    ] {
+        let json = format!(
+            r#"{{"inbounds":[{{"type":"snell","tag":"in","listen_port":0,{}}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+            &inbound[1..inbound.len() - 1]
+        );
+        assert_eq!(option::parse(&json).is_ok(), ok, "{inbound}");
+    }
     // OUT-11: v5 server obfs tls is explicitly rejected
     // (protocol/snell/inbound.go validateSnellInboundObfs).
     let err = parse_err(

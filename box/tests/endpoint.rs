@@ -1307,3 +1307,132 @@ async fn masque_plain_http1_via_version_fallback() {
     )
     .await;
 }
+
+// EP9: renegotiation soft-reset rekey (client-initiated every
+// 1s) keeps the session alive; route_no_pull accepted; server
+// push.dns_servers metadata accepted and pushed.
+#[tokio::test]
+async fn openvpn_renegotiation_route_no_pull_real_chain() {
+    let echo_tcp = spawn_tcp_echo().await;
+    let server_port = free_port();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let server_json = serde_json::json!({
+        "endpoints": [{
+            "type": "openvpn-server", "tag": "ovpn-in",
+            "listen": "127.0.0.1", "listen_port": server_port,
+            "network": "tcp",
+            "address": ["10.14.0.1/24"],
+            "users": [{"username": "alice", "password": "secret"}],
+            "push": {
+                "routes": ["192.168.99.0/24"],
+                "dns_servers": [{
+                    "priority": 0,
+                    "addresses": ["10.14.0.53"],
+                    "resolve_domains": ["corp.example"],
+                    "dnssec": "optional",
+                    "transport": "dot",
+                    "sni": "dns.corp.example"
+                }]
+            },
+            "tls": {"certificate": [cert_pem], "key": [key_pem]}
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"final": "direct"}
+    })
+    .to_string();
+    let server = Engine::new(option::parse(&server_json).unwrap());
+    server.start_endpoints().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let client_json = serde_json::json!({
+        "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                      "listen": "127.0.0.1", "listen_port": 0}],
+        "endpoints": [{
+            "type": "openvpn-client", "tag": "ovpn",
+            "server": "127.0.0.1", "server_port": server_port,
+            "network": "tcp",
+            "username": "alice", "password": "secret",
+            "route_no_pull": true,
+            "renegotiate_interval": "1s",
+            "tls": {"server_name": "localhost",
+                    "certificate": [cert_pem]}
+        }],
+        "outbounds": [{"type": "selector", "tag": "proxy", "outbounds": ["ovpn"]}],
+        "route": {"final": "proxy"}
+    })
+    .to_string();
+    let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    socks_echo(addrs["mixed-in"], [127, 0, 0, 1], echo_tcp, b"before rekey").await;
+    // At least two renegotiations (1s interval) must not kill
+    // the session: data still flows on the newest key.
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    socks_echo(addrs["mixed-in"], [127, 0, 0, 1], echo_tcp, b"after rekey").await;
+}
+
+// EP9/OUT-14 config surface: renegotiate_* and push.dns_servers
+// metadata parse; invalid metadata and static_key renegotiation
+// error explicitly; http udp_fast_open parses.
+#[test]
+fn ep9_out14_config_surface() {
+    let ok = serde_json::json!({
+        "endpoints": [{
+            "type": "openvpn-server", "tag": "s",
+            "address": ["10.0.0.1/24"],
+            "renegotiate_interval": "30m",
+            "renegotiate_bytes": 1000000,
+            "renegotiate_packets": 10000,
+            "push": {"dns_servers": [{
+                "priority": 1, "addresses": ["10.0.0.53:5353"],
+                "resolve_domains": ["corp.example"],
+                "dnssec": "yes", "transport": "doh", "sni": "dns.example"
+            }]}
+        }],
+        "outbounds": [{
+            "type": "http", "tag": "h", "server": "127.0.0.1",
+            "server_port": 443, "version": 1, "udp_fast_open": true
+        }]
+    })
+    .to_string();
+    option::parse(&ok).unwrap();
+
+    for (name, config) in [
+        (
+            "bad dnssec enum",
+            serde_json::json!({"endpoints": [{
+                "type": "openvpn-server", "tag": "s",
+                "address": ["10.0.0.1/24"],
+                "push": {"dns_servers": [{
+                    "addresses": ["10.0.0.53"], "dnssec": "maybe"
+                }]}
+            }]}),
+        ),
+        (
+            "bad dns address",
+            serde_json::json!({"endpoints": [{
+                "type": "openvpn-server", "tag": "s",
+                "address": ["10.0.0.1/24"],
+                "push": {"dns_servers": [{"addresses": ["not-an-ip"]}]}
+            }]}),
+        ),
+        (
+            "empty dns addresses",
+            serde_json::json!({"endpoints": [{
+                "type": "openvpn-server", "tag": "s",
+                "address": ["10.0.0.1/24"],
+                "push": {"dns_servers": [{"priority": 0}]}
+            }]}),
+        ),
+        (
+            "bad renegotiate interval",
+            serde_json::json!({"endpoints": [{
+                "type": "openvpn-client", "tag": "c",
+                "server": "127.0.0.1", "renegotiate_interval": "soon"
+            }]}),
+        ),
+    ] {
+        assert!(option::parse(&config.to_string()).is_err(), "{name}");
+    }
+}

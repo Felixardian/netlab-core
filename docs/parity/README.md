@@ -300,3 +300,11 @@ tls-obfs explicit error, C4 cert-provider validation at
 construction, S3 resolved SetLink bind interface name.
 Residual 81 -> 77 (35/26/16/0) pending batch-2 CI.
 NOT zero; decision-blocked and Go-runtime faces above.
+Addendum 2026-12-21 (reF1nd batch 3): D5 DNS tls full
+subfields, OUT-11 snell psk multi-user, OUT-14 http
+udp_fast_open, EP9 OpenVPN renegotiation/route_no_pull/
+push dns_servers; C4 check-path fix (construction_error
+surfaces cert-provider problems, difftest acme case).
+Batch-2 CI green, Interop red was that C4 check case.
+Residual 77 -> 73 (35/22/16/0) pending batch-3 CI.
+NOT zero.

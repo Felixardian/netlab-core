@@ -212,6 +212,10 @@ pub enum OutboundKind {
         headers: Vec<(String, String)>,
         version: i64,
         disable_version_fallback: bool,
+        /// option/simple.go udp_fast_open: CONNECT-UDP returns
+        /// before the response arrives; capsules are sent
+        /// immediately and the response is verified async.
+        udp_fast_open: bool,
         /// SBR extension (not in official sing-box): delete the
         /// Host header from the HTTP/1 CONNECT request; combined
         /// with a path suffix on the CONNECT request line.
@@ -1151,10 +1155,7 @@ fn parse_outbound_kind(
                     bad.join(", ")
                 )));
             }
-            let mut http_extra = Vec::new();
-            if get_bool(obj, "udp_fast_open") {
-                http_extra.push("udp_fast_open");
-            }
+            let udp_fast_open = get_bool(obj, "udp_fast_open");
             let h3_congestion_control = get_str(obj, "h3_congestion_control").unwrap_or_default();
             if obj.contains_key("h3_congestion_control") {
                 if !matches!(h3_congestion_control.as_str(), "new_reno" | "cubic" | "bbr") {
@@ -1166,7 +1167,7 @@ fn parse_outbound_kind(
                     return Err(invalid("h3_congestion_control requires HTTP version 3"));
                 }
             }
-            collect_unimpl(obj, "http outbound", &http_extra)?;
+            collect_unimpl(obj, "http outbound", &[])?;
             let (server, server_port) = server_of(obj, "http outbound")?;
             OutboundKind::Http {
                 server,
@@ -1177,6 +1178,7 @@ fn parse_outbound_kind(
                 headers,
                 version,
                 disable_version_fallback,
+                udp_fast_open,
                 del_host,
                 h3_congestion_control,
                 quic: parse_quic(obj, "http outbound")?,

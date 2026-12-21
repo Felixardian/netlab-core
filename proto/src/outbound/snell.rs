@@ -27,9 +27,12 @@
 //!   it explicitly like SBR `protocol/snell` validation
 //!   ("use ShadowTLS instead", OUT-11).
 //! - v6 mode=default (shaped profile) is implemented in
-//!   snell_shaped.rs; psk multi-user authentication combined
-//!   with shaped errors explicitly (per-user profiles make
-//!   trial decryption offset-dependent).
+//!   snell_shaped.rs, including psk multi-user
+//!   authentication: each user's profile fixes its salt
+//!   block / prefix lengths, so the server peeks
+//!   incrementally and trial-decrypts the first header per
+//!   user (unsafe-raw + psk multi-user still errors
+//!   explicitly: raw records carry no PSK material).
 //! - reuse keeps one idle session per outbound (official pool
 //!   may hold more); a session is only reused after a clean
 //!   zero-chunk EOF in both directions.
@@ -2044,27 +2047,111 @@ pub async fn handle_snell_server(
         "tls" => Box::pin(TlsObfsServerStream::new(stream)),
         _ => stream,
     };
-    // psk multi-user auth: trial-decrypt the first record
-    // header with each user psk to identify the user, then
-    // replay the peeked bytes into the record reader.
+    // psk multi-user auth (option/snell.go
+    // multi_user_authentication=psk): trial-decrypt the
+    // first record header with each user psk to identify
+    // the user, then replay the peeked bytes into the
+    // record reader. preset_auth_user is
+    // Some(name) once a user matched (name may be empty),
+    // so the userkey check below never runs in psk mode.
     let mut params = params;
-    let mut preset_auth_user: Option<String> = None;
+    let mut preset_auth_user: Option<Option<String>> = None;
     let stream: BoxStream = if params.user_psks.is_empty() {
         stream
+    } else if kind == RecordKind::V6Raw {
+        return Err(msg(
+            "snell: psk multi-user authentication with unsafe-raw mode unimplemented",
+        ));
+    } else if kind == RecordKind::V6Shaped {
+        // Shaped: each user's PSK-derived profile fixes the
+        // salt block length and first-record prefix length
+        // (snell_shaped.rs), so the first header sits at a
+        // per-user offset. Peek incrementally — never past
+        // the true user's header end, so a client that sent
+        // one complete first record and waits for the reply
+        // cannot deadlock against a larger peek window for
+        // another user — and trial-decrypt per candidate as
+        // soon as its header bytes have arrived.
+        struct Candidate {
+            name: String,
+            psk: String,
+            profile: super::snell_shaped::ShapedProfile,
+            header_end: usize,
+            tried: bool,
+        }
+        let mut candidates: Vec<Candidate> = params
+            .user_psks
+            .iter()
+            .map(|(name, psk)| {
+                let profile = super::snell_shaped::ShapedProfile::new(psk.as_bytes());
+                let header_end = profile.salt_block_len + profile.record_prefix_len(0) + 7 + 16;
+                Candidate {
+                    name: name.clone(),
+                    psk: psk.clone(),
+                    profile,
+                    header_end,
+                    tried: false,
+                }
+            })
+            .collect();
+        let max_peek = candidates
+            .iter()
+            .map(|candidate| candidate.header_end)
+            .max()
+            .unwrap_or(0);
+        let mut stream = stream;
+        let mut peek: Vec<u8> = Vec::with_capacity(max_peek);
+        let matched = loop {
+            let mut found: Option<(String, String)> = None;
+            for candidate in &mut candidates {
+                if candidate.tried || peek.len() < candidate.header_end {
+                    continue;
+                }
+                candidate.tried = true;
+                let salt_block = &peek[..candidate.profile.salt_block_len];
+                let salt = candidate.profile.extract_salt(salt_block);
+                let prefix_start = candidate.profile.salt_block_len;
+                let prefix_end = prefix_start + candidate.profile.record_prefix_len(0);
+                let aead = AeadKind::Aes128Gcm(Box::new(
+                    aes_gcm::Aes128Gcm::new_from_slice(&derive_key(
+                        candidate.psk.as_bytes(),
+                        &salt,
+                        16,
+                    ))
+                    .unwrap(),
+                ));
+                if let Ok(header) = aead.open_aad(
+                    &[0u8; 12],
+                    &peek[prefix_end..candidate.header_end],
+                    &peek[prefix_start..prefix_end],
+                ) {
+                    if header.first() == Some(&HEADER_VERSION) {
+                        found = Some((candidate.name.clone(), candidate.psk.clone()));
+                        break;
+                    }
+                }
+            }
+            if let Some(found) = found {
+                break Some(found);
+            }
+            if peek.len() >= max_peek {
+                break None;
+            }
+            let mut chunk = vec![0u8; max_peek - peek.len()];
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                break None;
+            }
+            peek.extend_from_slice(&chunk[..read]);
+        };
+        let (name, psk) = matched.ok_or_else(|| msg("snell: invalid psk"))?;
+        preset_auth_user = Some(Some(name).filter(|n| !n.is_empty()));
+        params.psk = psk;
+        Box::pin(crate::inbound::server::Prefixed {
+            prefix: peek.into(),
+            inner: stream,
+        })
     } else {
-        if kind == RecordKind::V6Raw {
-            return Err(msg(
-                "snell: psk multi-user authentication with unsafe-raw mode unimplemented",
-            ));
-        }
-        if kind == RecordKind::V6Shaped {
-            // Per-user shaped profiles place the salt block and
-            // first header at user-dependent offsets, so trial
-            // decryption cannot peek a fixed window.
-            return Err(msg(
-                "snell: psk multi-user authentication with shaped (default) mode unimplemented; use unshaped or userkey authentication",
-            ));
-        }
         let mut stream = stream;
         let mut peek = vec![0u8; SALT_LEN + 7 + 16];
         stream.read_exact(&mut peek).await?;
@@ -2080,7 +2167,7 @@ pub async fn handle_snell_server(
             }
         }
         let (name, psk) = matched.ok_or_else(|| msg("snell: invalid psk"))?;
-        preset_auth_user = Some(name).filter(|n| !n.is_empty());
+        preset_auth_user = Some(Some(name).filter(|n| !n.is_empty()));
         params.psk = psk;
         Box::pin(crate::inbound::server::Prefixed {
             prefix: peek.into(),
@@ -2096,8 +2183,8 @@ pub async fn handle_snell_server(
             None => return Ok(()),
         };
         let (command, userkey, destination, remainder) = parse_request(&record)?;
-        let auth_user = if preset_auth_user.is_some() {
-            preset_auth_user.clone()
+        let auth_user = if let Some(preset) = &preset_auth_user {
+            preset.clone()
         } else if params.users.is_empty() {
             None
         } else {

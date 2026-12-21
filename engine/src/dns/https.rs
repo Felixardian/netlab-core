@@ -18,10 +18,22 @@ impl Engine {
         // defaulting to /dns-query and POST.
         let path = path.filter(|p| !p.is_empty()).unwrap_or("/dns-query");
         let method = method.filter(|m| !m.is_empty()).unwrap_or("POST");
-        let host = remote
-            .tls_server_name
-            .clone()
+        // https.go NewHTTPS / http3.go NewHTTP3: a Host
+        // header wins over the TLS server name and is not
+        // forwarded as a regular header.
+        let host = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.is_empty())
+            .or_else(|| remote.tls_server_name().map(str::to_string))
             .unwrap_or_else(|| remote.server.clone());
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("host"))
+            .cloned()
+            .collect();
+        let headers = &headers[..];
         // https.go: the wire query is rebuilt (Id 0 for cache
         // friendliness, RD only, no client EDNS/additional
         // records). Forwarding the hijacked client message
@@ -66,14 +78,25 @@ impl Engine {
             .as_deref()
             .and_then(|detour| self.resolve_group(detour, 0).ok())
             .unwrap_or_default();
+        // Full TLS identity in the pool key (D5): two
+        // servers differing only in tls sub-fields (alpn,
+        // certificate, client cert, ...) must not share a
+        // pooled connection. Hashed so key material from
+        // the Debug form is not retained verbatim.
+        let tls_identity = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            format!("{:?}", remote.effective_tls(&["h2", "http/1.1"], false)).hash(&mut hasher);
+            hasher.finish()
+        };
         let pool_key = format!(
-            "{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{:x}",
             remote.server,
             remote.server_port.filter(|port| *port != 0).unwrap_or(443),
             remote.detour.as_deref().unwrap_or(""),
             pool_leaf,
             host,
-            remote.tls_insecure
+            tls_identity
         );
         // One retry on a fresh connection when a pooled
         // connection turns out stale (server closed it while
@@ -97,15 +120,16 @@ impl Engine {
                 Some(conn) => conn,
                 None => {
                     let stream = self.dial_remote(remote, 443, ctx).await?;
-                    // https.go NewHTTPS: ALPN h2 + http/1.1.
-                    let tls = tokio::time::timeout(
+                    // https.go NewHTTPS: ALPN h2 + http/1.1
+                    // only when the user configured none (D5).
+                    let (tls, alpn) = tokio::time::timeout(
                         self.ctx_remaining(ctx)
                             .saturating_sub(Duration::from_millis(50)),
-                        tls_connect(stream, remote, &[b"h2", b"http/1.1"]),
+                        self.dns_tls_connect(stream, remote, &["h2", "http/1.1"]),
                     )
                     .await
                     .map_err(|_| msg("dns: tls handshake timeout"))??;
-                    if tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
+                    if alpn.as_deref() == Some("h2") {
                         let (send, connection) = tokio::time::timeout(
                             self.ctx_remaining(ctx),
                             h2::client::handshake(tls),
