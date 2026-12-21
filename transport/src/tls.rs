@@ -732,6 +732,15 @@ fn verify_signature_with_webpki(
     cert: &rustls::pki_types::CertificateDer<'_>,
     dss: &rustls::DigitallySignedStruct,
 ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+    verify_signature_scheme(message, cert, dss.scheme, dss.signature())
+}
+
+fn verify_signature_scheme(
+    message: &[u8],
+    cert: &rustls::pki_types::CertificateDer<'_>,
+    scheme: rustls::SignatureScheme,
+    signature: &[u8],
+) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
     use rustls::SignatureScheme as S;
     // Some servers (observed: a DoH endpoint) select an ECDSA
     // scheme whose curve does not match the leaf key curve
@@ -740,7 +749,7 @@ fn verify_signature_with_webpki(
     // against key-from-cert independently and accepts; webpki
     // algorithms bind curve+hash, so try same-hash ECDSA
     // algorithms across curves before failing.
-    let ecdsa_algs: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] = match dss.scheme {
+    let ecdsa_algs: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] = match scheme {
         S::ECDSA_NISTP256_SHA256 => &[
             webpki::aws_lc_rs::ECDSA_P256_SHA256,
             webpki::aws_lc_rs::ECDSA_P384_SHA256,
@@ -763,7 +772,7 @@ fn verify_signature_with_webpki(
             .map_err(|e| rustls::Error::General(e.to_string()))?;
         let mut last_err = None;
         for alg in ecdsa_algs {
-            match ee.verify_signature(*alg, message, dss.signature()) {
+            match ee.verify_signature(*alg, message, signature) {
                 Ok(()) => return Ok(rustls::client::danger::HandshakeSignatureValid::assertion()),
                 Err(e) => last_err = Some(e),
             }
@@ -772,7 +781,7 @@ fn verify_signature_with_webpki(
             last_err.map(|e| e.to_string()).unwrap_or_default(),
         ));
     }
-    let alg: &dyn rustls::pki_types::SignatureVerificationAlgorithm = match dss.scheme {
+    let alg: &dyn rustls::pki_types::SignatureVerificationAlgorithm = match scheme {
         S::ECDSA_NISTP256_SHA256 => webpki::aws_lc_rs::ECDSA_P256_SHA256,
         S::ECDSA_NISTP384_SHA384 => webpki::aws_lc_rs::ECDSA_P384_SHA384,
         // Advertised via supported_verify_schemes (aws-lc-rs
@@ -795,7 +804,7 @@ fn verify_signature_with_webpki(
     };
     let ee =
         webpki::EndEntityCert::try_from(cert).map_err(|e| rustls::Error::General(e.to_string()))?;
-    ee.verify_signature(alg, message, dss.signature())
+    ee.verify_signature(alg, message, signature)
         .map(|_| rustls::client::danger::HandshakeSignatureValid::assertion())
         .map_err(|e| rustls::Error::General(e.to_string()))
 }
