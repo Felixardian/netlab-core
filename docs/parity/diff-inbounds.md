@@ -352,6 +352,19 @@
 
 
 
+
+### IN-36 hysteria2 masquerade proxy 形式启动报错（2026-12-21 审计补记）
+|字段|内容|
+|---|---|
+|官方源码位置|`option/hysteria2.go` Hysteria2Masquerade（type file/proxy/string；URL 字符串 http(s):// 等价 proxy）|
+|Rust源码位置|`option/src/inbound.rs` parse_masquerade（proxy 形式可解析）；`engine/src/inbounds.rs:169-173` kind=="proxy" 时构造期报错 `hysteria2 inbound: masquerade proxy form unimplemented`；`proto/src/inbound/quic_server.rs` 仅 serve string/file 两形式|
+|官方实际行为|masquerade proxy 形式把非 hy2 的 HTTP/3 请求反向代理到配置 url（rewrite_host 生效）|
+|Rust实际行为（基线149c893）|proxy 形式（含 http(s):// URL 字符串）启动即报错，配置无法启动；string/file 两形式正常 serve|
+|差异及影响|使用 masquerade proxy 的官方 hy2 入站配置不可用；显式报错不静默|
+|测试/复现方法|`{"inbounds":[{"type":"hysteria2","listen_port":443,"users":[{"password":"p"}],"masquerade":"https://example.com","tls":{"enabled":true,"certificate_path":"c.pem","key_path":"k.pem"}}]}` 预期官方启动、基线报 masquerade proxy form unimplemented|
+|是否确认偏差|已源码验证（2026-12-21 全量功能级覆盖审计发现，台账外残留补记）|
+|修复优先级/处理决定|P2；归 B 类显式报错残留（补记后残留 90→91，B 34→35）；实现需 HTTP/3 请求反代到上游，待排期|
+
 > **Update 2026-12-20 (removal):** IN-11/IN-12's ebpf inbound
 > was deleted from this kernel by user decision: field
 > validation table and modeled type removed, `{"type":"ebpf"}`

@@ -171,13 +171,13 @@ EP2 on-demand endpoint controller exists, no reference
 manager drives it; S3 resolved SetLink bind interface
 name unmodeled.
 
-### B — explicit error (34)
+### B — explicit error (35)
 
 User-decision group (8): tailscale endpoint, tailcat
 (inbound/outbound/service refs), cloudflared, ebpf
 inbound (removed), experimental.mitm, http_rewrite,
 scripts, modules — plus SSTP pending decision (9th,
-counted in the 34). D5 DNS-server tls sub-fields;
+counted in the 35). D5 DNS-server tls sub-fields;
 D27 endpoint-class DNS servers; EP1 endpoint
 `tcp_congestion_control=bbr` / `gso` off-system;
 EP2 endpoint `system` (and on_demand at start);
@@ -186,7 +186,7 @@ post_quantum; EP8 OpenConnect non-anyconnect flavors,
 mobile/csd/hip/tncc/fortinet/token, compression frames;
 EP9 OpenVPN renegotiation, route_no_pull, push
 dns_servers metadata; IN-06/X8 vless inbound
-`decryption`; IN-17 `set_system_proxy`; IN-34/OUT-20
+`decryption`; IN-17 `set_system_proxy`; IN-36 hy2 masquerade proxy form; IN-34/OUT-20
 kernel TLS, tls spoof, ECH residue (QUIC server ECH,
 retry_configs, client-auth/provider combos, ECH+uTLS
 fingerprint, P-256/P-384 KEMs), non-go TLS engines;
@@ -244,6 +244,10 @@ them should flip this note.
 
 Residual sub-items at inventory: 40 A + 34 B + 16 C +
 6 D = **96**. After this pass: **90** (40/34/16/0).
+Addendum 2026-12-21: full function-level audit found one
+ledger-external residual, IN-36 hysteria2 inbound
+masquerade proxy form errors at start (B class);
+residual total **91** (40/35/16/0).
 Evidence for the D fixes: local fmt+clippy clean;
 CI + Interop run ids recorded in the commit/PR thread
 for this change (not claimed here until green).
