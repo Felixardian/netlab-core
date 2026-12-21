@@ -286,8 +286,13 @@ impl Engine {
                         // flow the request carries flow addons and
                         // prepareConn wraps the stream in the
                         // vision padding data plane (sing-vmess
-                        // vless/client.go); the response header is
-                        // consumed in cleartext before unpadding.
+                        // vless/client.go). The response header
+                        // precedes the frames in cleartext and
+                        // must be consumed with or without vision
+                        // (vless/protocol.go ReadResponse, as on
+                        // the TCP path); feeding it to the XUDP
+                        // frame parser reads length 0 and kills
+                        // the session before the first reply.
                         let mut header = vec![0u8];
                         header.extend_from_slice(&protocol::parse_uuid_pub(&uuid));
                         if let Some(flow) = &flow {
@@ -301,15 +306,16 @@ impl Engine {
                         header.push(0x03); // CommandMux
                         let header_len = header.len() as u64;
                         stream.write_all(&header).await?;
-                        let stream = if flow.as_deref() == Some("xtls-rprx-vision") {
-                            proto::outbound::vision::wrap_vless_response(
-                                stream,
-                                Some(protocol::parse_uuid_pub(&uuid)),
-                                header_len,
-                            )
+                        let vision_uuid = if flow.as_deref() == Some("xtls-rprx-vision") {
+                            Some(protocol::parse_uuid_pub(&uuid))
                         } else {
-                            stream
+                            None
                         };
+                        let stream = proto::outbound::vision::wrap_vless_response(
+                            stream,
+                            vision_uuid,
+                            header_len,
+                        );
                         let (read, write) = tokio::io::split(stream);
                         Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Xudp(
                             Box::new(proto_udp::XudpPacket {

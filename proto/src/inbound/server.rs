@@ -2230,14 +2230,27 @@ async fn handle_vless_udp(
     timeout: std::time::Duration,
     auth_user: Option<String>,
 ) -> Result<(), CoreError> {
-    use crate::outbound::udp::{packetaddr_decode, packetaddr_encode, xudp_encode};
+    use crate::outbound::udp::{packetaddr_encode, xudp_encode};
     let magic = dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
     let xudp = dst.host == "v1.mux.cool";
-    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (rd, mut wr) = tokio::io::split(stream);
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
     let bound = dst.clone();
-    common::spawn_scoped(async move {
-        while let Some((src, data)) = reply_rx.recv().await {
+    // The writer must not outlive the read loop: the engine
+    // NAT session keeps a reply-sender clone for the whole
+    // udp_timeout, so waiting for the channel to close would
+    // hold the connection open long after an XUDP End frame
+    // (or client EOF / a frame error) ended the session.
+    let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
+    let writer = common::spawn_scoped(async move {
+        'writer: loop {
+            let (src, data) = tokio::select! {
+                _ = &mut close_rx => break,
+                reply = reply_rx.recv() => match reply {
+                    Some(pair) => pair,
+                    None => break,
+                },
+            };
             let frame = if xudp {
                 match xudp_encode(false, &src, &data) {
                     Ok(f) => f,
@@ -2253,12 +2266,40 @@ async fn handle_vless_udp(
                 f.extend_from_slice(&data);
                 f
             };
-            if wr.write_all(&frame).await.is_err() {
-                break;
+            tokio::select! {
+                _ = &mut close_rx => break 'writer,
+                result = wr.write_all(&frame) => {
+                    if result.is_err() {
+                        break;
+                    }
+                }
             }
         }
         let _ = wr.shutdown().await;
     });
+    let result = vless_udp_read_loop(
+        engine, rd, tag, source, bound, magic, xudp, timeout, reply_tx, auth_user,
+    )
+    .await;
+    let _ = close_tx.send(());
+    let _ = writer.await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn vless_udp_read_loop(
+    engine: Arc<dyn DialContext>,
+    mut rd: tokio::io::ReadHalf<BoxStream>,
+    tag: &str,
+    source: SocketAddr,
+    bound: UdpAddr,
+    magic: bool,
+    xudp: bool,
+    timeout: std::time::Duration,
+    reply_tx: tokio::sync::mpsc::Sender<(UdpAddr, Vec<u8>)>,
+    auth_user: Option<String>,
+) -> Result<(), CoreError> {
+    use crate::outbound::udp::packetaddr_decode;
     // Last XUDP destination: a Keep frame may omit it.
     let mut last_dst: Option<UdpAddr> = None;
     loop {
