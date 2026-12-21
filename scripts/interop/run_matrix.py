@@ -188,7 +188,7 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
     """Return (server_config, client_config, udp_server)."""
     listen = {"listen": "127.0.0.1", "listen_port": server_port}
     server_addr = {"server": "127.0.0.1", "server_port": server_port}
-    udp = proto in ("hysteria", "hysteria-xplus", "hysteria2", "tuic", "hysteria2-salamander", "hysteria2-gecko", "vless-quic")
+    udp = proto in ("hysteria", "hysteria-xplus", "hysteria2", "hysteria2-disable-sni", "tuic", "hysteria2-salamander", "hysteria2-gecko", "vless-quic")
     if proto == "ss2022":
         inbound = {"type": "shadowsocks", "tag": "in", **listen,
                    "method": "2022-blake3-aes-128-gcm",
@@ -247,12 +247,18 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
                     "up_mbps": 100, "down_mbps": 100, "obfs": obfs,
                     "auth_str": PASSWORD,
                     "tls": tls_client(["hysteria"])}
-    elif proto == "hysteria2":
+    elif proto in ("hysteria2", "hysteria2-disable-sni"):
+        # X6: disable_sni omits SNI over QUIC (official
+        # common/tls/std_client.go); matrix cert is self-signed so
+        # insecure stays on, verify-name path is unit-covered.
+        client_tls = tls_client(["h3"])
+        if proto == "hysteria2-disable-sni":
+            client_tls["disable_sni"] = True
         inbound = {"type": "hysteria2", "tag": "in", **listen,
                    "users": [{"name": "u", "password": PASSWORD}],
                    "tls": tls_server(cert, key, ["h3"])}
         outbound = {"type": "hysteria2", "tag": "proxy", **server_addr,
-                    "password": PASSWORD, "tls": tls_client(["h3"])}
+                    "password": PASSWORD, "tls": client_tls}
     elif proto == "tuic":
         inbound = {"type": "tuic", "tag": "in", **listen,
                    "users": [{"name": "u", "uuid": UUID, "password": PASSWORD}],
@@ -700,7 +706,7 @@ PROTOCOLS = [
     "trojan", "vmess", "vless", "vless-vision",
     "vless-ws", "vmess-ws", "trojan-ws",
     "hysteria", "hysteria-xplus",
-    "hysteria2", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
+    "hysteria2", "hysteria2-disable-sni", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
     "socks", "http", "naive", "snell", "snell-raw", "snell-shaped",
     "vless-grpc", "vmess-grpc", "trojan-grpc",
     "vless-httpupgrade", "vmess-httpupgrade", "ss-uot",

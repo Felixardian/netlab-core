@@ -971,6 +971,16 @@ pub fn tls_client_config(
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = tls.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
+    // X6: official disable_sni omits SNI while verification still
+    // uses server_name (common/tls/std_client.go). rustls
+    // enable_sni=false omits SNI on TCP and QUIC alike; TlsVerifier
+    // already verifies against verify_name, not the wire name.
+    // ECH keeps enable_sni: the inner hello still needs its SNI
+    // (outer omission on TCP comes from tls_server_name's IP hack;
+    // QUIC+ECH+disable_sni stays an explicit error in quic.rs).
+    if tls.disable_sni && ech_list.is_none() {
+        config.enable_sni = false;
+    }
     Ok(config)
 }
 

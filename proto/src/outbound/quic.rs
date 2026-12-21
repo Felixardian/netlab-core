@@ -279,6 +279,22 @@ fn tls_config_resolved(
     Ok(config)
 }
 
+/// X6: QUIC server_name for disable_sni. SNI omission happens in
+/// the rustls config (`enable_sni=false`, transport tls.rs);
+/// verification still uses server_name, so the real name is
+/// passed through (also keeps 0-RTT/session cache keys correct).
+/// Limit: ECH+disable_sni over QUIC stays explicit-error (inner
+/// hello SNI semantics vs official unverified).
+fn quic_server_name(tls: &TlsOptions, server: &str) -> Result<String, CoreError> {
+    if tls.disable_sni && tls.ech.as_ref().is_some_and(|e| e.enabled) {
+        return Err(msg("tls disable_sni with ech over QUIC is unimplemented"));
+    }
+    Ok(tls
+        .server_name
+        .clone()
+        .unwrap_or_else(|| server.to_string()))
+}
+
 async fn connect(
     engine: &Arc<dyn DialContext>,
     cache: &Arc<QuicCache>,
@@ -304,17 +320,7 @@ async fn connect(
             true,
         )
         .await?;
-    let server_name = if p.tls.disable_sni {
-        if !p.tls.insecure {
-            return Err(msg("tls disable_sni without insecure is unimplemented"));
-        }
-        "127.0.0.1".to_string()
-    } else {
-        p.tls
-            .server_name
-            .clone()
-            .unwrap_or_else(|| p.server.to_string())
-    };
+    let server_name = quic_server_name(p.tls, p.server)?;
     let resolved_ech = transport::tls::resolve_ech_query(p.tls, p.server).await?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config_resolved(
         cache,
@@ -792,18 +798,7 @@ async fn hysteria2_conn(
         // offerNewRealm: STUN + control connect + punch, then
         // QUIC over the winning socket (obfs outside).
         let realm_dial = crate::realm::realm_dial(engine, realm).await?;
-        let server_name = if params.tls.disable_sni {
-            if !params.tls.insecure {
-                return Err(msg("tls disable_sni without insecure is unimplemented"));
-            }
-            "127.0.0.1".to_string()
-        } else {
-            params
-                .tls
-                .server_name
-                .clone()
-                .unwrap_or_else(|| params.server.to_string())
-        };
+        let server_name = quic_server_name(params.tls, params.server)?;
         let resolved_ech = transport::tls::resolve_ech_query(dial.tls, dial.server).await?;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config_resolved(
             cache,
@@ -2227,6 +2222,40 @@ mod tests {
             assert_eq!(varint_decode(&buf), Some((value, buf.len())));
         }
         assert_eq!(varint_decode(&[0x40]), None);
+    }
+
+    #[test]
+    fn quic_disable_sni_keeps_verify_name() {
+        // X6 normal: disable_sni without insecure no longer errors;
+        // real server_name passes through for verification/cache.
+        let mut tls = TlsOptions {
+            disable_sni: true,
+            server_name: Some("example.com".into()),
+            ..Default::default()
+        };
+        assert_eq!(quic_server_name(&tls, "1.2.3.4").unwrap(), "example.com");
+        // Boundary: no server_name falls back to dial server.
+        tls.server_name = None;
+        assert_eq!(
+            quic_server_name(&tls, "example.org").unwrap(),
+            "example.org"
+        );
+        // Error: ECH+disable_sni over QUIC stays explicit.
+        tls.ech = Some(option::EchOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(quic_server_name(&tls, "example.org").is_err());
+        // Config side: rustls SNI actually disabled, and only then.
+        let mut plain = TlsOptions {
+            disable_sni: true,
+            ..Default::default()
+        };
+        let cfg = transport::tls::tls_client_config(&plain, "example.com", None).unwrap();
+        assert!(!cfg.enable_sni);
+        plain.disable_sni = false;
+        let cfg = transport::tls::tls_client_config(&plain, "example.com", None).unwrap();
+        assert!(cfg.enable_sni);
     }
 
     #[test]
