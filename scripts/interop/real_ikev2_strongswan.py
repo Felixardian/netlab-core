@@ -352,11 +352,13 @@ def lifecycle_checks(mixed_port, echo, work):
     while time.time() < deadline:
         text = (charon_log.read_text(errors="replace")
                 if charon_log.exists() else "")
+        # charon 5.9 logs "queueing CHILD_REKEY task" /
+        # "queueing IKE_REKEY task" (dispatch 50882701066:
+        # both rekeys completed, old regex never matched).
         saw_child_rekey = saw_child_rekey or bool(
-            re.search(r"rekeying CHILD_SA|CHILD_SA .* rekey",
-                      text))
+            re.search(r"CHILD_REKEY|rekeying CHILD_SA", text))
         saw_ike_rekey = saw_ike_rekey or bool(
-            re.search(r"rekeying IKE_SA|IKE_SA .* rekey", text))
+            re.search(r"IKE_REKEY|rekeying IKE_SA", text))
         if saw_child_rekey and saw_ike_rekey:
             break
         time.sleep(2)
