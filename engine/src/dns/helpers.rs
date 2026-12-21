@@ -51,6 +51,23 @@ pub(crate) fn parse_signed_timeout(s: &str) -> Option<(bool, Duration)> {
     Some((trimmed.starts_with('-') && !magnitude.is_zero(), magnitude))
 }
 
+/// 162: UDP receive size from request OPT UDP Size
+/// (default/clamp 512..=65535), never unconditional 65535.
+pub(crate) fn udp_recv_size(query: &Message) -> usize {
+    query
+        .edns
+        .as_ref()
+        .map_or(512, |e| usize::from(e.udp_size).clamp(512, 65535))
+}
+
+/// 162: oversize UDP payload marks TC so callers fall
+/// back to TCP instead of using a truncated answer.
+pub(crate) fn mark_tc_if_oversize(query: &Message, payload_len: usize, resp: &mut Message) {
+    if payload_len > udp_recv_size(query) {
+        resp.flags |= 0x0200;
+    }
+}
+
 /// UDP exchange; destination is the configured server address
 /// (`dns/transport/udp.go`).
 pub async fn udp_exchange(
@@ -66,11 +83,64 @@ pub async fn udp_exchange(
     let socket = common::bind_udp(bind).await?;
     socket.connect(addr).await?;
     socket.send(&query.encode()).await?;
-    let mut buf = vec![0u8; 4096];
+    // +1 byte detects datagrams larger than advertised size.
+    let size = udp_recv_size(query);
+    let mut buf = vec![0u8; size + 1];
     let n = tokio::time::timeout(timeout, socket.recv(&mut buf))
         .await
         .map_err(|_| msg("dns: udp timeout"))??;
-    Message::decode(&buf[..n])
+    if n > size {
+        // Truncated by our buffer: synthesize TC response
+        // for TCP fallback at the caller.
+        let mut resp = query.response_to(0);
+        resp.flags |= 0x0200;
+        return Ok(resp);
+    }
+    let mut resp = Message::decode(&buf[..n])?;
+    mark_tc_if_oversize(query, n, &mut resp);
+    Ok(resp)
+}
+
+/// 160: length-prefixed framing, >65535 rejected pre-write.
+pub(crate) fn frame_dns_message(payload: &[u8]) -> Result<Vec<u8>, CoreError> {
+    if payload.len() > 65535 {
+        return Err(msg("dns: message too large for length framing"));
+    }
+    let mut framed = Vec::with_capacity(payload.len() + 2);
+    framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    framed.extend_from_slice(payload);
+    Ok(framed)
+}
+
+/// 161: remote response must echo original ID, QR=1, and
+/// the exact question (name case-insensitive, type, class)
+/// before any ID rewriting. TCP/TLS/DoQ unified.
+pub(crate) fn validate_remote_response(
+    query: &Message,
+    response: &Message,
+) -> Result<(), CoreError> {
+    if response.id != query.id {
+        return Err(msg("dns: response id mismatch"));
+    }
+    if response.flags & 0x8000 == 0 {
+        return Err(msg("dns: response QR bit not set"));
+    }
+    if response.questions.len() != query.questions.len()
+        || response
+            .questions
+            .iter()
+            .zip(&query.questions)
+            .any(|(got, want)| {
+                !got.name
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(want.name.trim_end_matches('.'))
+                    || got.qtype != want.qtype
+                    || got.qclass != want.qclass
+            })
+    {
+        return Err(msg("dns: response question mismatch"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn tcp_exchange<S>(
@@ -81,17 +151,16 @@ pub(crate) async fn tcp_exchange<S>(
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
-    let payload = query.encode();
-    let mut framed = Vec::with_capacity(payload.len() + 2);
-    framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    framed.extend_from_slice(&payload);
+    let framed = frame_dns_message(&query.try_encode()?)?;
     tokio::time::timeout(timeout, async {
         stream.write_all(&framed).await?;
         let mut len = [0u8; 2];
         stream.read_exact(&mut len).await?;
         let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
         stream.read_exact(&mut buf).await?;
-        Message::decode(&buf)
+        let response = Message::decode(&buf)?;
+        validate_remote_response(query, &response)?;
+        Ok(response)
     })
     .await
     .map_err(|_| msg("dns: tcp timeout"))?
@@ -142,4 +211,39 @@ impl Engine {
         .await
         .map_err(|e| msg(format!("dns: tls handshake: {e}")))
     }
+}
+
+/// 135: endpoint-bound UDP DNS response must come from the
+/// resolver we queried and answer our question (id + QR +
+/// question), mirroring a connected UDP transport.
+pub(crate) fn dns_udp_response_matches(
+    query: &Message,
+    response: &Message,
+    src: &common::UdpAddr,
+    expected: &common::UdpAddr,
+) -> bool {
+    if src.port != expected.port {
+        return false;
+    }
+    let src_ip = src.host.parse::<IpAddr>().ok();
+    let expected_ip = expected.host.parse::<IpAddr>().ok();
+    let same_host = match (src_ip, expected_ip) {
+        (Some(a), Some(b)) => a == b,
+        _ => src.host.eq_ignore_ascii_case(&expected.host),
+    };
+    if !same_host || response.id != query.id || response.flags & 0x8000 == 0 {
+        return false;
+    }
+    response.questions.len() == query.questions.len()
+        && response
+            .questions
+            .iter()
+            .zip(&query.questions)
+            .all(|(a, b)| {
+                a.qtype == b.qtype
+                    && a.qclass == b.qclass
+                    && a.name
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(b.name.trim_end_matches('.'))
+            })
 }

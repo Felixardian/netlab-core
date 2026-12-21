@@ -134,7 +134,10 @@ impl Engine {
                         return Ok(response);
                     }
                     Ok(_) => continue,
-                    Err(error) => return Err(error),
+                    // 137: official sequential strategy —
+                    // transport errors continue to the next
+                    // candidate, original name last.
+                    Err(_) => continue,
                 }
             }
             // Every expansion NXDOMAIN: original name follows
@@ -191,9 +194,12 @@ impl Engine {
             let attempt = async {
                 conn.send_to(&wire, &dst).await?;
                 loop {
-                    let (_src, payload) = conn.recv_from().await?;
-                    let response = Message::decode(&payload)?;
-                    if response.id == query.id {
+                    let (src, payload) = conn.recv_from().await?;
+                    let Ok(mut response) = Message::decode(&payload) else {
+                        continue;
+                    };
+                    if dns_udp_response_matches(query, &response, &src, &dst) {
+                        mark_tc_if_oversize(query, payload.len(), &mut response);
                         return Ok::<Message, CoreError>(response);
                     }
                 }
@@ -233,7 +239,10 @@ impl Engine {
         address: SocketAddr,
         timeout: Duration,
     ) -> Result<Message, CoreError> {
-        let wire = query.encode();
+        let wire = query.try_encode()?;
+        if wire.len() > 65535 {
+            return Err(msg("dns: message too large for length framing"));
+        }
         let attempt = async {
             let mut stream = node.dial_tcp(address).await?;
             stream

@@ -471,7 +471,7 @@ impl UdpSessions {
     fn enforce_caps(
         &self,
         map: &mut HashMap<SessionKey, Arc<UdpSession>>,
-        new_key: &SessionKey,
+        _new_key: &SessionKey,
         new_session: &Arc<UdpSession>,
         max: usize,
     ) {
@@ -512,10 +512,12 @@ impl UdpSessions {
             .iter()
             .filter(|(_, s)| !Arc::ptr_eq(s, new_session))
             .map(|(k, s)| {
+                // 143: current writer's inbound counts too;
+                // only the just-created session is exempt
+                // (filtered above).
                 let over_quota = per_inbound
                     .get(k.inbound.as_str())
-                    .is_some_and(|count| *count > fair_share)
-                    && k.inbound != new_key.inbound;
+                    .is_some_and(|count| *count > fair_share);
                 (over_quota, *s.last_active.lock().unwrap(), k.clone())
             })
             .collect();

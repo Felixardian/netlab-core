@@ -542,6 +542,27 @@ pub fn current_udp_connect() -> bool {
     UDP_CONNECT.try_with(|enabled| *enabled).unwrap_or(false)
 }
 
+tokio::task_local! {
+    static ROUTE_DESTINATION_IPS: Vec<std::net::IpAddr>;
+}
+
+/// 141: route `resolve` action result for a UDP packet
+/// connection, scoped around leaf creation so the direct
+/// leaf uses the explicitly resolved addresses instead of
+/// re-resolving through its own/default resolver.
+pub async fn with_route_destination_ips<F: std::future::Future>(
+    ips: Vec<std::net::IpAddr>,
+    future: F,
+) -> F::Output {
+    ROUTE_DESTINATION_IPS.scope(ips, future).await
+}
+
+pub fn current_route_destination_ips() -> Vec<std::net::IpAddr> {
+    ROUTE_DESTINATION_IPS
+        .try_with(|ips| ips.clone())
+        .unwrap_or_default()
+}
+
 /// common/udpgso Disabled: a process-wide
 /// `SING_BOX_DISABLE_GSO` prohibition takes precedence over
 /// the per-dialer/listener `udp_gso` option; unset means

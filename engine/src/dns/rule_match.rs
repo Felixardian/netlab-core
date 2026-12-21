@@ -214,6 +214,57 @@ pub(crate) fn record_duplicate(expected: &Record, record: &Record) -> bool {
 /// plus the base64 wire form miekg/dns accepts there).
 /// HTTPS/SVCB SvcParams beyond alpn/port/ipv4hint/ipv6hint/
 /// ech/mandatory/no-default-alpn error explicitly.
+/// 154: TXT presentation tokenizer — quoted strings keep
+/// inner spaces, \" and \\ escapes; bare tokens split.
+pub(crate) fn tokenize_txt(input: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut chars = input.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(first) = chars.next() else { break };
+        let mut token = String::new();
+        if first == '"' {
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => token.push(chars.next()?),
+                    c => token.push(c),
+                }
+            }
+        } else {
+            token.push(first);
+            while let Some(c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                token.push(chars.next().unwrap());
+            }
+        }
+        out.push(token);
+    }
+    Some(out)
+}
+
+/// 157: TTL/time token with optional s/m/h/d/w unit,
+/// u32 overflow rejected.
+pub(crate) fn parse_ttl_token(token: &str) -> Option<u32> {
+    let (digits, mult) = match token.chars().last()? {
+        's' | 'S' => (&token[..token.len() - 1], 1u64),
+        'm' | 'M' => (&token[..token.len() - 1], 60),
+        'h' | 'H' => (&token[..token.len() - 1], 3600),
+        'd' | 'D' => (&token[..token.len() - 1], 86400),
+        'w' | 'W' => (&token[..token.len() - 1], 604800),
+        _ => (token, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: u64 = digits.parse().ok()?;
+    u32::try_from(value.checked_mul(mult)?).ok()
+}
+
 pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record, CoreError> {
     // Base64 wire form (dns_record.go: a string that is not a
     // zone-file line is tried as base64 of one wire RR).
@@ -223,9 +274,19 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
             return Ok(rr);
         }
     }
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    let mut ttl = 600u32;
-    let mut nums = Vec::new();
+    // 158: zone comment (`; ...`) is legal trailing matter.
+    let mut parts: Vec<&str> = Vec::new();
+    let mut in_quote = false;
+    for part in line.split_whitespace() {
+        if !in_quote && part.starts_with(';') {
+            break;
+        }
+        if part.matches('"').count() % 2 == 1 {
+            in_quote = !in_quote;
+        }
+        parts.push(part);
+    }
+    let mut ttl = 3600u32; // 153: miekg/dns default TTL
     for (i, part) in parts.iter().enumerate() {
         let upper = part.to_ascii_uppercase();
         if matches!(
@@ -242,16 +303,43 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
                 | "HTTPS"
                 | "SVCB"
         ) {
-            let name = if i > 0
-                && parts[0].parse::<u32>().is_err()
-                && !parts[0].eq_ignore_ascii_case("IN")
-            {
-                parts[0].trim_end_matches('.').to_string()
-            } else {
-                default_name.trim_end_matches('.').to_string()
+            // 156/157: prefix is [name] [ttl] [class] in
+            // ttl/class either order. Only IN supported;
+            // explicit malformed TTL errors, never defaults.
+            let mut name = default_name.trim_end_matches('.').to_string();
+            let mut seen_name = false;
+            for token in &parts[..i] {
+                let token_upper = token.to_ascii_uppercase();
+                if matches!(
+                    token_upper.as_str(),
+                    "IN" | "CH" | "HS" | "CS" | "ANY" | "NONE"
+                ) {
+                    if token_upper != "IN" {
+                        return Err(msg(format!(
+                            "unsupported predefined record class {token}: {line}"
+                        )));
+                    }
+                } else if token.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                    ttl = parse_ttl_token(token)
+                        .ok_or_else(|| msg(format!("bad predefined record TTL {token}: {line}")))?;
+                } else if !seen_name {
+                    name = token.trim_end_matches('.').to_string();
+                    seen_name = true;
+                } else {
+                    return Err(msg(format!("bad predefined record: {line}")));
+                }
+            }
+            // 158: fixed-format types reject extra fields.
+            let fixed_fields = match upper.as_str() {
+                "A" | "AAAA" | "CNAME" | "NS" | "PTR" => Some(1),
+                "MX" => Some(2),
+                "SRV" => Some(4),
+                _ => None,
             };
-            if let Some(n) = nums.first() {
-                ttl = *n;
+            if let Some(fields) = fixed_fields {
+                if parts.len() != i + 1 + fields {
+                    return Err(msg(format!("predefined record extra fields: {line}")));
+                }
             }
             let value = parts
                 .get(i + 1)
@@ -261,9 +349,15 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
                     let ip: IpAddr = value
                         .parse()
                         .map_err(|_| msg(format!("bad predefined record: {line}")))?;
-                    match ip {
-                        IpAddr::V4(v4) => Record::a(&name, ttl, v4),
-                        IpAddr::V6(v6) => Record::aaaa(&name, ttl, v6),
+                    // 152: address family must match declared type.
+                    match (upper.as_str(), ip) {
+                        ("A", IpAddr::V4(v4)) => Record::a(&name, ttl, v4),
+                        ("AAAA", IpAddr::V6(v6)) => Record::aaaa(&name, ttl, v6),
+                        _ => {
+                            return Err(msg(format!(
+                                "predefined record address family mismatch: {line}"
+                            )))
+                        }
                     }
                 }
                 "CNAME" => Record::cname(&name, ttl, value),
@@ -333,10 +427,13 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
                     let mut rdata = Vec::new();
                     encode_name(&mut rdata, fields[0]);
                     encode_name(&mut rdata, fields[1]);
-                    for v in &fields[2..7] {
-                        let n: u32 = v
-                            .parse()
-                            .map_err(|_| msg(format!("bad predefined record: {line}")))?;
+                    let serial: u32 = fields[2]
+                        .parse()
+                        .map_err(|_| msg(format!("bad predefined record: {line}")))?;
+                    rdata.extend_from_slice(&serial.to_be_bytes());
+                    for v in &fields[3..7] {
+                        let n = parse_ttl_token(v)
+                            .ok_or_else(|| msg(format!("bad predefined SOA time {v}: {line}")))?;
                         rdata.extend_from_slice(&n.to_be_bytes());
                     }
                     Record {
@@ -357,6 +454,13 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
                         .ok_or_else(|| msg(format!("bad predefined record: {line}")))?;
                     let val = parts[i + 3..].join(" ");
                     let val = val.trim().trim_matches('"');
+                    // 155: CAA tag 1..=255, alphanumeric only.
+                    if tag.is_empty()
+                        || tag.len() > 255
+                        || !tag.bytes().all(|b| b.is_ascii_alphanumeric())
+                    {
+                        return Err(msg(format!("bad predefined CAA tag: {line}")));
+                    }
                     if val.is_empty() {
                         return Err(msg(format!("bad predefined record: {line}")));
                     }
@@ -463,13 +567,21 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
                     }
                 }
                 _ => {
-                    // TXT: one or more quoted/plain strings,
-                    // each length-prefixed.
+                    // TXT: quoted tokenizer preserves spaces;
+                    // each string <= 255, longer rejected (154).
+                    let joined = parts[i + 1..].join(" ");
                     let mut rdata = Vec::new();
-                    for text in &parts[i + 1..] {
-                        let text = text.trim_matches('"');
-                        rdata.push(text.len().min(255) as u8);
-                        rdata.extend_from_slice(&text.as_bytes()[..text.len().min(255)]);
+                    for text in tokenize_txt(&joined)
+                        .ok_or_else(|| msg(format!("bad predefined record: {line}")))?
+                    {
+                        if text.len() > 255 {
+                            return Err(msg(format!("predefined TXT string too long: {line}")));
+                        }
+                        rdata.push(text.len() as u8);
+                        rdata.extend_from_slice(text.as_bytes());
+                    }
+                    if rdata.is_empty() {
+                        return Err(msg(format!("bad predefined record: {line}")));
                     }
                     Record {
                         name,
@@ -480,9 +592,6 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
                     }
                 }
             });
-        }
-        if let Ok(n) = part.parse::<u32>() {
-            nums.push(n);
         }
     }
     Err(msg(format!(
@@ -503,16 +612,71 @@ fn svc_param_key(key: &str) -> Result<u16, CoreError> {
     })
 }
 
+/// 159: strict standard base64 — length multiple of 4,
+/// padding only as final 1-2 `=`, no URL alphabet, no
+/// trailing data after padding, zero pad bits.
 pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::new();
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 {
+        return None;
+    }
+    let body = &bytes[..bytes.len() - padding];
+    if body.contains(&b'=') {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(body.len());
+    for c in body {
+        vals.push(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        });
+    }
+    // Zero pad bits: xx== -> low 4 bits zero; xxx= -> low 2.
+    match padding {
+        2 if vals.last().is_some_and(|v| v & 0x0f != 0) => return None,
+        1 if vals.last().is_some_and(|v| v & 0x03 != 0) => return None,
+        _ => {}
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let n = chunk.iter().fold(0u32, |a, v| (a << 6) | *v as u32) << (6 * (4 - chunk.len()));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// 159: explicit URL-safe no-padding mode, separate from
+/// strict standard decoding. Rejects `=`, `+`, `/`.
+#[allow(dead_code)] // explicit mode for future callers
+pub(crate) fn base64_decode_url_nopad(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() % 4 == 1 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(text.len());
     for c in text.bytes() {
         vals.push(match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
             b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
+            b'-' => 62,
+            b'_' => 63,
             _ => return None,
         });
     }
@@ -580,32 +744,132 @@ pub(crate) fn base64url(data: &[u8]) -> String {
     out
 }
 
+/// 140b: chunk-size line with optional chunk extensions
+/// (RFC 7230 §4.1): `size *( ";" ext-name [ "=" ext-val ] )`,
+/// ext-val is token or quoted-string. Invalid extension
+/// syntax rejects the line.
+pub(crate) fn parse_chunk_size_line(line: &[u8]) -> Option<usize> {
+    fn is_tchar(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }
+    fn trim_ows(mut v: &[u8]) -> &[u8] {
+        while v.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            v = &v[1..];
+        }
+        while v.last().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            v = &v[..v.len() - 1];
+        }
+        v
+    }
+    let mut parts = line.split(|b| *b == b';');
+    let size_part = trim_ows(parts.next()?);
+    if size_part.is_empty() || !size_part.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let size = usize::from_str_radix(std::str::from_utf8(size_part).ok()?, 16).ok()?;
+    // Re-join remainder: quoted-string may contain ';'.
+    let rest_start = line.iter().position(|b| *b == b';');
+    let Some(mut rest) = rest_start.map(|i| &line[i..]) else {
+        return Some(size);
+    };
+    while !rest.is_empty() {
+        // rest starts with ';'
+        rest = trim_ows(&rest[1..]);
+        let name_len = rest.iter().take_while(|b| is_tchar(**b)).count();
+        if name_len == 0 {
+            return None;
+        }
+        rest = trim_ows(&rest[name_len..]);
+        if rest.first() == Some(&b'=') {
+            rest = trim_ows(&rest[1..]);
+            if rest.first() == Some(&b'"') {
+                // quoted-string with quoted-pair escapes
+                let mut i = 1;
+                loop {
+                    match rest.get(i) {
+                        None => return None,
+                        Some(b'\\') => {
+                            rest.get(i + 1)?;
+                            i += 2;
+                        }
+                        Some(b'"') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(b) if *b < 0x20 && *b != b'\t' => return None,
+                        Some(_) => i += 1,
+                    }
+                }
+                rest = trim_ows(&rest[i..]);
+            } else {
+                let val_len = rest.iter().take_while(|b| is_tchar(**b)).count();
+                if val_len == 0 {
+                    return None;
+                }
+                rest = trim_ows(&rest[val_len..]);
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+        if rest.first() != Some(&b';') {
+            return None;
+        }
+    }
+    Some(size)
+}
+
 /// True once `raw` holds a full HTTP response head plus a body
 /// satisfying Content-Length, or a terminal chunk. No framing
 /// header means read-to-EOF semantics (not complete).
 pub(crate) fn http_response_complete(raw: &[u8]) -> bool {
-    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return false;
-    };
+    http_response_consumed(raw).is_some()
+}
+
+/// Bytes consumed by one framed response, or None if
+/// incomplete/unframed. Chunked includes the trailer section.
+pub(crate) fn http_response_consumed(raw: &[u8]) -> Option<usize> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
     let body = &raw[split + 4..];
     if head.contains("transfer-encoding: chunked") {
-        // Terminal 0-chunk (trailers ignored).
+        // Terminal 0-chunk + trailers (134).
         let mut pos = 0;
         loop {
-            let Some(nl) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
-                return false;
-            };
-            let size_str = String::from_utf8_lossy(&body[pos..pos + nl]).into_owned();
-            let Ok(size) = usize::from_str_radix(size_str.trim(), 16) else {
-                return false;
-            };
+            let nl = body[pos..].windows(2).position(|w| w == b"\r\n")?;
+            let size = parse_chunk_size_line(&body[pos..pos + nl])?;
             pos += nl + 2;
             if size == 0 {
-                return true;
+                // 134: consume trailer section up to the
+                // terminating empty line before the response
+                // counts complete / connection reusable.
+                loop {
+                    let tnl = body[pos..].windows(2).position(|w| w == b"\r\n")?;
+                    if tnl == 0 {
+                        return Some(split + 4 + pos + 2);
+                    }
+                    pos += tnl + 2;
+                }
             }
             if pos + size + 2 > body.len() {
-                return false;
+                return None;
             }
             pos += size + 2;
         }
@@ -614,8 +878,8 @@ pub(crate) fn http_response_complete(raw: &[u8]) -> bool {
         l.strip_prefix("content-length:")
             .and_then(|v| v.trim().parse::<usize>().ok())
     }) {
-        Some(len) => body.len() >= len,
-        None => false,
+        Some(len) if body.len() >= len => Some(split + 4 + len),
+        _ => None,
     }
 }
 
@@ -626,8 +890,7 @@ pub(crate) fn decode_chunked(body: &[u8]) -> Vec<u8> {
         let Some(nl) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
             break;
         };
-        let size_str = String::from_utf8_lossy(&body[pos..pos + nl]).into_owned();
-        let Ok(size) = usize::from_str_radix(size_str.trim(), 16) else {
+        let Some(size) = parse_chunk_size_line(&body[pos..pos + nl]) else {
             break;
         };
         pos += nl + 2;

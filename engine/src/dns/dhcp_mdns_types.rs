@@ -27,6 +27,7 @@ pub(crate) struct NetInterface {
     pub(crate) mac: Option<[u8; 6]>,
     pub(crate) flags: u32,
     pub(crate) v6_prefixes: Vec<(Ipv6Addr, u8)>,
+    pub(crate) v4_prefixes: Vec<(Ipv4Addr, u8)>,
 }
 
 pub(crate) const IFF_UP: u32 = 0x1;
@@ -79,8 +80,48 @@ pub(crate) fn v6_prefixes_by_interface() -> HashMap<String, Vec<(Ipv6Addr, u8)>>
 
 /// Enumerate host interfaces (official: NetworkManager
 /// InterfaceFinder). Empty on platforms without /sys/class/net.
+/// IPv4 prefixes per interface via getifaddrs (138:
+/// mdns.go validSource checks the source inside one of the
+/// interface prefixes). Empty where unavailable.
+#[cfg(unix)]
+pub(crate) fn v4_prefixes_by_interface() -> HashMap<String, Vec<(Ipv4Addr, u8)>> {
+    let mut out: HashMap<String, Vec<(Ipv4Addr, u8)>> = HashMap::new();
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 || head.is_null() {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null()
+                && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET
+                && !ifa.ifa_netmask.is_null()
+            {
+                let addr = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let mask = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+                let prefix = u32::from_be(mask.sin_addr.s_addr).count_ones() as u8;
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                    .to_string_lossy()
+                    .into_owned();
+                out.entry(name).or_default().push((ip, prefix));
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+#[cfg(not(unix))]
+pub(crate) fn v4_prefixes_by_interface() -> HashMap<String, Vec<(Ipv4Addr, u8)>> {
+    HashMap::new()
+}
+
 pub(crate) fn list_interfaces() -> Vec<NetInterface> {
     let mut v6 = v6_prefixes_by_interface();
+    let mut v4 = v4_prefixes_by_interface();
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
         return out;
@@ -96,6 +137,7 @@ pub(crate) fn list_interfaces() -> Vec<NetInterface> {
             .ok()
             .and_then(|text| parse_mac(&text));
         out.push(NetInterface {
+            v4_prefixes: v4.remove(&name).unwrap_or_default(),
             v6_prefixes: v6.remove(&name).unwrap_or_default(),
             name,
             mac,

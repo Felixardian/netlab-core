@@ -107,15 +107,21 @@ impl Engine {
                     .route
                     .default_domain_resolver
                     .as_ref());
-                let ips = self
-                    .resolve_domain(
+                // 141: route resolve result wins over
+                // re-resolving (TCP direct parity).
+                let routed_ips = common::current_route_destination_ips();
+                let ips = if !routed_ips.is_empty() {
+                    routed_ips.clone()
+                } else {
+                    self.resolve_domain(
                         &dst.host,
                         resolver.and_then(|r| r.server_tag()),
                         resolver.and_then(|r| r.strategy.as_deref()),
                         inbound,
                         false,
                     )
-                    .await?;
+                    .await?
+                };
                 let v6 = ips.first().is_some_and(|ip| ip.is_ipv6());
                 let local: std::net::SocketAddr = if v6 {
                     "[::]:0".parse().unwrap()
@@ -144,6 +150,8 @@ impl Engine {
                         inbound: inbound.to_string(),
                         resolver: domain_resolver,
                         connected,
+                        resolved_host: dst.host.clone(),
+                        destination_ips: routed_ips,
                         disable_gso: common::udp_gso_disabled(
                             common::current_dialer_options().udp_gso,
                         ),

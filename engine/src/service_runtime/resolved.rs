@@ -6,6 +6,31 @@ use super::*;
 
 // ---- resolved (`service/resolved`) ----
 
+/// 143b: bounded in-flight UDP exchanges; excess datagrams
+/// are dropped (counted) instead of spawning unbounded tasks.
+pub(crate) const RESOLVED_UDP_MAX_IN_FLIGHT: usize = 256;
+pub(crate) static RESOLVED_UDP_DROPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn resolved_udp_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(RESOLVED_UDP_MAX_IN_FLIGHT))
+    })
+}
+
+/// Try to admit one UDP exchange; None = drop.
+pub(crate) fn resolved_udp_try_admit() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    match resolved_udp_gate().clone().try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            RESOLVED_UDP_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
+}
+
 pub(crate) async fn start_resolved(
     engine: &Arc<Engine>,
     service: &option::Service,
@@ -66,11 +91,15 @@ pub(crate) async fn start_resolved_inner(
                 let Ok((n, source)) = socket.recv_from(&mut buf).await else {
                     return;
                 };
+                let Some(_permit) = resolved_udp_try_admit() else {
+                    continue;
+                };
                 let packet = buf[..n].to_vec();
                 let engine = engine.clone();
                 let socket = socket.clone();
                 let tag = tag.clone();
                 common::spawn_scoped(async move {
+                    let _permit = _permit;
                     let Ok(query) = crate::dns::Message::decode(&packet) else {
                         return;
                     };

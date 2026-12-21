@@ -36,9 +36,10 @@ impl Engine {
         let status = node.status().await.unwrap_or_else(|_| node.cached_status());
         let question = &query.questions[0];
         let name = question.name.trim_end_matches('.').to_string();
-        if accept_search_domain && !name.contains('.') {
+        if accept_search_domain && !name.contains('.') && !status.search_domains.is_empty() {
             // exchangeWithSearchDomains: sequential expansion,
-            // first non-NXDOMAIN wins.
+            // first non-NXDOMAIN wins; 136: all-NXDOMAIN/error
+            // falls back to the original name below.
             let mut last_error = msg(format!(
                 "dns tailscale server: no search domains for {name}"
             ));
@@ -67,7 +68,7 @@ impl Engine {
                     Err(error) => last_error = error,
                 }
             }
-            return Err(last_error);
+            let _ = last_error;
         }
         self.exchange_tailscale_once(&node, &status, query, accept_default_resolvers, ctx)
             .await
@@ -163,9 +164,12 @@ impl Engine {
             let attempt = async {
                 conn.send_to(&wire, &dst).await?;
                 loop {
-                    let (_src, payload) = conn.recv_from().await?;
-                    let response = Message::decode(&payload)?;
-                    if response.id == query.id {
+                    let (src, payload) = conn.recv_from().await?;
+                    let Ok(mut response) = Message::decode(&payload) else {
+                        continue;
+                    };
+                    if dns_udp_response_matches(query, &response, &src, &dst) {
+                        mark_tc_if_oversize(query, payload.len(), &mut response);
                         return Ok::<Message, CoreError>(response);
                     }
                 }

@@ -731,3 +731,64 @@ option_review_121_129_strict_types_and_nulls and
 sniff_wireguard_and_tailscale_disco, local fmt/clippy;
 CI + Interop on the pushed HEAD (see report). No
 real-device claim.
+
+## External review 130-162 (2026-12-22)
+
+Classification: all items below 属实 and fixed; item 142
+(Direct UDP address-family NAT reuse) was revoked by the
+reviewer (NAT key contains source IP/port) and not done.
+Numbering collisions recorded as 140b/141b/142b/143b.
+
+- 130 hy2 realm stun_domain_resolver in reference graph.
+- 131 dynamic endpoint inner_domain_resolver via
+  endpoint_clone.
+- 132 SVCB `_dns.` non-ASCII name no slice panic.
+- 133 ECS cache-key strict validation (exact byte length,
+  zero host bits).
+- 134 DoH chunked trailer fully consumed before pooling;
+  residual bytes block reuse. 140b chunk extensions
+  (token/quoted-string) in shared parser.
+- 135 endpoint/tailscale DNS response source + ID/QR/
+  question validation. 161 same validation for TCP/TLS/
+  DoQ before ID rewrite.
+- 136/137 search-domain expansion falls back to original
+  name on NXDOMAIN/transport error.
+- 138 mDNS IPv4 source prefix check (empty prefix list =
+  enumeration unavailable, accept; same as IPv6).
+- 139 mDNS IPv6 multicast hop limit 255 (unix setsockopt).
+- 140 PROXY protocol destination from peer_addr.
+- 141 UDP Direct uses route-resolve destination_ips.
+- 141b DoH H3 body and Message::decode 65535 cap.
+- 142b DHCP XID from getrandom; chaddr/htype/hlen check.
+- 143 NAT fair eviction includes current over-quota
+  inbound. 143b resolved UDP bounded concurrency (256,
+  excess dropped+counted).
+- 144 label <=63, reserved formats rejected, compression
+  pointers backward-only, expanded name <=255.
+- 145 truncated EDNS OPT fails whole decode. 147 OPT
+  Additional-only, root name, unique.
+- 146 CNAME/NS/PTR/SRV rdata names bounded by RDLENGTH;
+  149 MX/SOA normalized likewise.
+- 148 try_encode_name label/total limits.
+- 150/151 SVCB duplicate/out-of-order keys, known-key
+  value formats, mandatory references validated.
+- 152 A/AAAA family match; 153 default TTL 3600; 154 TXT
+  quoted tokenizer, >255 rejected; 155 CAA tag charset.
+- 156 CLASS IN only, others explicit error; 157 TTL/SOA
+  s/m/h/d/w units with overflow rejection; 158 fixed
+  formats reject extra fields, `;` comment legal.
+- 159 strict standard base64 (padding/trailing/URL
+  alphabet rejected); URL no-padding is a separate
+  explicit function.
+- 160 TCP/DoQ framing >65535 rejected pre-write;
+  try_encode section-count/rdata/EDNS length checks.
+- 162 UDP receive buffer sized by request OPT UDP Size
+  (512 default/clamp, +1 truncation probe); oversize
+  marks TC for TCP fallback (direct/detour/endpoint;
+  tailscale resolver path returns TC to caller).
+
+Evidence: unit tests review_* in engine dns/reference,
+local fmt/clippy; CI + Interop on pushed HEAD (see
+report). Real-device unverified. Strictness note: SVCB
+key order, backward pointers, OPT placement, and
+question echo are stricter than some lenient servers.

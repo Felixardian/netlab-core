@@ -68,14 +68,17 @@ impl Engine {
         {
             RouteDecision::Outbound(leaf) => {
                 let dst = UdpAddr::new(udp_target.host.clone(), udp_target.port);
-                let conn = common::with_udp_connect(
-                    udp_target.meta.udp_connect,
-                    common::with_route_dialer_override(
-                        common::RouteDialerOverride {
-                            network_strategy: udp_target.meta.route_network_strategy.clone(),
-                            fallback_delay: udp_target.meta.route_fallback_delay,
-                        },
-                        self.listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0),
+                let conn = common::with_route_destination_ips(
+                    udp_target.meta.destination_ips.clone(),
+                    common::with_udp_connect(
+                        udp_target.meta.udp_connect,
+                        common::with_route_dialer_override(
+                            common::RouteDialerOverride {
+                                network_strategy: udp_target.meta.route_network_strategy.clone(),
+                                fallback_delay: udp_target.meta.route_fallback_delay,
+                            },
+                            self.listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0),
+                        ),
                     ),
                 )
                 .await

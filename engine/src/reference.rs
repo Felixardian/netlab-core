@@ -646,6 +646,11 @@ impl Engine {
                 | InboundKind::Http {
                     domain_resolver, ..
                 } => domain_resolver.as_ref(),
+                // 130: hysteria2 realm STUN resolver is a
+                // static transport reference (reference.go).
+                InboundKind::Hysteria2 { realm, .. } => realm
+                    .as_ref()
+                    .and_then(|realm| realm.stun_domain_resolver.as_ref()),
                 _ => None,
             };
             if let Some(server) = resolver.and_then(|resolver| resolver.server_tag()) {
@@ -797,6 +802,31 @@ mod tests {
         assert!(referenced.outbounds.contains("sel"));
         assert!(referenced.outbounds.contains("wg"));
         assert!(engine.endpoint_keep_idle("wg"));
+    }
+
+    #[test]
+    fn realm_stun_resolver_references_endpoint() {
+        // 130: only reference path is hy2 inbound realm
+        // stun_domain_resolver -> dns server detour wg.
+        let engine = engine(&format!(
+            r#"{{"dns":{{"servers":[
+                    {{"type":"udp","tag":"stun-dns","server":"8.8.8.8","detour":"wg"}}],
+                  "final":"stun-dns"}},
+                "inbounds":[{{"type":"hysteria2","tag":"hy2-in",
+                  "listen":"127.0.0.1","listen_port":8443,
+                  "users":[{{"password":"x"}}],
+                  "tls":{{"enabled":true,"certificate_path":"/tmp/c.pem",
+                          "key_path":"/tmp/k.pem"}},
+                  "realm":{{"server_url":"https://realm.example",
+                            "realm_id":"r1",
+                            "stun_servers":["stun.example:3478"],
+                            "stun_domain_resolver":"stun-dns"}}}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}],
+                "endpoints":[{WG}],
+                "route":{{"final":"direct"}}}}"#
+        ));
+        let referenced = engine.compute_references();
+        assert!(referenced.outbounds.contains("wg"), "{referenced:?}");
     }
 
     #[test]

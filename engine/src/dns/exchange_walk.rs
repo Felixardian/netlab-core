@@ -43,7 +43,10 @@ impl Engine {
         if !self.options.dns.allow_resolver_discovery
             && question.qtype == 64
             && question.name.len() > 5
-            && question.name[..5].eq_ignore_ascii_case("_dns.")
+            && question
+                .name
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("_dns."))
         {
             return Ok(query.response_to(0));
         }

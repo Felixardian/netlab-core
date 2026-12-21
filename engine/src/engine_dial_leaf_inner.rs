@@ -120,9 +120,12 @@ impl Engine {
                 // urltest probes of their budget.
                 match common::connect_tcp_any(&addrs).await {
                     Ok(stream) => {
+                        // 140: PROXY header dst = actually
+                        // connected peer, not addrs[0].
+                        let peer = stream.peer_addr().ok();
                         let mut stream: BoxStream = Box::pin(stream);
                         if proxy_protocol != 0 {
-                            let dst = addrs.first().copied();
+                            let dst = peer;
                             write_proxy_protocol(&mut stream, proxy_protocol, target, dst).await?;
                         }
                         Ok(stream)

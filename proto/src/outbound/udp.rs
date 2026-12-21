@@ -870,6 +870,11 @@ pub struct DirectPacket {
     /// destination, the kernel filters replies to the peer
     /// and surfaces ICMP errors on send/recv.
     pub connected: Option<std::net::SocketAddr>,
+    /// 141: route `resolve` result for `resolved_host`;
+    /// per-packet sends to that host use these addresses
+    /// instead of re-resolving.
+    pub resolved_host: String,
+    pub destination_ips: Vec<std::net::IpAddr>,
     /// Outbound `udp_gso` resolved through common/udpgso
     /// Disabled at leaf creation.
     pub disable_gso: bool,
@@ -1280,16 +1285,22 @@ impl PacketConnKind {
             .route
             .default_domain_resolver
             .as_ref());
-        let ips = direct
-            .engine
-            .resolve_domain(
-                &dst.host,
-                resolver.and_then(|r| r.server_tag()),
-                resolver.and_then(|r| r.strategy.as_deref()),
-                &direct.inbound,
-                false,
-            )
-            .await?;
+        let ips = if !direct.destination_ips.is_empty()
+            && dst.host.eq_ignore_ascii_case(&direct.resolved_host)
+        {
+            direct.destination_ips.clone()
+        } else {
+            direct
+                .engine
+                .resolve_domain(
+                    &dst.host,
+                    resolver.and_then(|r| r.server_tag()),
+                    resolver.and_then(|r| r.strategy.as_deref()),
+                    &direct.inbound,
+                    false,
+                )
+                .await?
+        };
         let local_v6 = direct
             .socket
             .local_addr()

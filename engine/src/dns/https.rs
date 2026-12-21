@@ -340,14 +340,9 @@ impl Engine {
         let lower = head.to_ascii_lowercase();
         // Pool only when the framed body was consumed exactly:
         // trailing bytes would corrupt the next response.
-        let exact = match head.lines().find_map(|l| {
-            l.to_ascii_lowercase()
-                .strip_prefix("content-length:")
-                .map(|v| v.trim().parse::<usize>().ok())
-        }) {
-            Some(Some(len)) => raw.len() == split + 4 + len,
-            _ => lower.contains("transfer-encoding: chunked"),
-        };
+        // 134: exact framed consumption (incl. chunked
+        // trailers); any residual byte blocks pooling.
+        let exact = http_response_consumed(&raw) == Some(raw.len());
         let reusable =
             !eof && exact && http_response_complete(&raw) && !lower.contains("connection: close");
         let mut body = &raw[split + 4..];

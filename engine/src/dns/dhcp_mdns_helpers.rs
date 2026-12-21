@@ -43,13 +43,12 @@ pub(crate) fn restore_original_question(response: &mut Message, fqdn: &str, ques
     }
 }
 
+/// 142b: transaction ID from the OS CSPRNG (predictable
+/// time/pid XIDs let a LAN peer forge an OFFER).
 pub(crate) fn dhcp_xid() -> u32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    (nanos ^ (nanos >> 32) ^ std::process::id() as u64) as u32
+    let mut buf = [0u8; 4];
+    getrandom::fill(&mut buf).expect("getrandom for dhcp xid");
+    u32::from_be_bytes(buf)
 }
 
 /// DHCPDISCOVER (RFC 2131 + insomniacslk/dhcp NewDiscovery with
@@ -83,7 +82,7 @@ pub(crate) enum DhcpParse {
 /// Parse a DHCP reply; only OFFERs for our transaction count
 /// (dhcp.go fetchServersResponse + recreateServersLocked:
 /// option 119 search list wins over option 15 domain name).
-pub(crate) fn parse_dhcp_offer(packet: &[u8], xid: u32) -> DhcpParse {
+pub(crate) fn parse_dhcp_offer(packet: &[u8], xid: u32, mac: [u8; 6]) -> DhcpParse {
     if packet.len() < 240 {
         return DhcpParse::Ignore;
     }
@@ -94,6 +93,11 @@ pub(crate) fn parse_dhcp_offer(packet: &[u8], xid: u32) -> DhcpParse {
         return DhcpParse::Invalid("invalid magic cookie".into());
     }
     if u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]) != xid {
+        return DhcpParse::Ignore;
+    }
+    // 142b: reply must echo our hardware address
+    // (htype=Ethernet, hlen=6, chaddr=mac).
+    if packet[1] != 1 || packet[2] != 6 || packet[28..34] != mac {
         return DhcpParse::Ignore;
     }
     let mut message_type = None;
@@ -178,6 +182,7 @@ pub(crate) struct MdnsTarget {
     pub(crate) family: u8,
     pub(crate) dest: SocketAddr,
     pub(crate) v6_prefixes: Vec<(Ipv6Addr, u8)>,
+    pub(crate) v4_prefixes: Vec<(Ipv4Addr, u8)>,
 }
 
 /// mdns.go isUsableInterface: up + multicast + not loopback.
@@ -257,6 +262,20 @@ pub(crate) async fn mdns_exchange_target(
     // Multicast TTL/hop limit 255 (mdns.go listenPacket).
     if target.family == 4 {
         let _ = socket.set_multicast_ttl_v4(255);
+    } else {
+        // 139: IPV6_MULTICAST_HOPS = 255.
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            let hops: libc::c_int = 255;
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MULTICAST_HOPS,
+                &hops as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
     }
     socket.send_to(raw_query, target.dest).await.map_err(|e| {
         msg(format!(
@@ -320,15 +339,25 @@ pub(crate) async fn mdns_exchange_target(
     }
 }
 
-/// mdns.go validSource: port 5353, family match, and for IPv6
-/// the source inside one of the interface prefixes (IPv4 prefix
-/// containment is a stated deviation: no getifaddrs).
+/// mdns.go validSource: port 5353, family match, and the
+/// source inside one of the interface prefixes (138; empty
+/// prefix list = enumeration unavailable, accept).
 pub(crate) fn mdns_valid_source(src: SocketAddr, target: &MdnsTarget) -> bool {
     if src.port() != MDNS_PORT {
         return false;
     }
     match (target.family, src.ip()) {
-        (4, IpAddr::V4(_)) => true,
+        (4, IpAddr::V4(addr)) => {
+            target.v4_prefixes.is_empty()
+                || target.v4_prefixes.iter().any(|(prefix, len)| {
+                    let mask = if *len == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - (*len).min(32))
+                    };
+                    u32::from(addr) & mask == u32::from(*prefix) & mask
+                })
+        }
         (6, IpAddr::V6(addr)) => {
             target.v6_prefixes.is_empty()
                 || target.v6_prefixes.iter().any(|(prefix, len)| {

@@ -413,11 +413,10 @@ impl Engine {
 
     fn leaf_domain_resolver(&self, leaf: &str) -> Option<option::DomainResolver> {
         if self.is_endpoint(leaf) {
+            // endpoint_clone covers static + provider-injected
+            // dynamic endpoints (131).
             return self
-                .options
-                .endpoints
-                .iter()
-                .find(|endpoint| endpoint.tag == leaf)
+                .endpoint_clone(leaf)
                 .and_then(|endpoint| endpoint.inner_domain_resolver().cloned());
         }
         match self.kind_clone(leaf) {

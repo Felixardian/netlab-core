@@ -33,9 +33,7 @@ impl Engine {
                 .open_bi()
                 .await
                 .map_err(|e| msg(format!("dns quic open stream: {e}")))?;
-            let payload = query.encode();
-            let mut framed = (payload.len() as u16).to_be_bytes().to_vec();
-            framed.extend_from_slice(&payload);
+            let framed = frame_dns_message(&query.try_encode()?)?;
             send.write_all(&framed)
                 .await
                 .map_err(|e| msg(format!("dns quic write: {e}")))?;
@@ -48,7 +46,9 @@ impl Engine {
             recv.read_exact(&mut buf)
                 .await
                 .map_err(|e| msg(format!("dns quic read: {e}")))?;
-            Message::decode(&buf)
+            let response = Message::decode(&buf)?;
+            validate_remote_response(query, &response)?;
+            Ok(response)
         };
         tokio::time::timeout(timeout, exchange)
             .await
@@ -143,6 +143,11 @@ impl Engine {
                 .map_err(|e| msg(format!("dns h3: {e}")))?
             {
                 use bytes::Buf;
+                // 141b: abort as soon as cumulative body
+                // would exceed the 65535 DNS message cap.
+                if raw.len() + chunk.chunk().len() > 65535 {
+                    return Err(msg("dns: h3 response too large"));
+                }
                 raw.extend_from_slice(chunk.chunk());
             }
             Message::decode(&raw)

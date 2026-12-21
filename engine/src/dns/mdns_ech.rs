@@ -58,6 +58,7 @@ impl Engine {
                             mac: None,
                             flags: IFF_UP | IFF_BROADCAST | IFF_MULTICAST,
                             v6_prefixes: Vec::new(),
+                            v4_prefixes: Vec::new(),
                         });
                     }
                     None => self.log_tagged(
@@ -106,6 +107,7 @@ impl Engine {
                     family: 4,
                     dest: SocketAddr::new(IpAddr::from([224, 0, 0, 251]), MDNS_PORT),
                     v6_prefixes: Vec::new(),
+                    v4_prefixes: iface.v4_prefixes.clone(),
                 });
             }
             if supports6 {
@@ -114,6 +116,7 @@ impl Engine {
                     family: 6,
                     dest: SocketAddr::new(IpAddr::V6("ff02::fb".parse().unwrap()), MDNS_PORT),
                     v6_prefixes: iface.v6_prefixes.clone(),
+                    v4_prefixes: Vec::new(),
                 });
             }
         }

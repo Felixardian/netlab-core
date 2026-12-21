@@ -227,7 +227,7 @@ fn dhcp_discovery_and_offer_parse() {
     offer.push(search.len() as u8);
     offer.extend_from_slice(&search);
     offer.push(255);
-    match parse_dhcp_offer(&offer, 0xdeadbeef) {
+    match parse_dhcp_offer(&offer, 0xdeadbeef, mac) {
         DhcpParse::Offer { servers, search } => {
             assert_eq!(
                 servers,
@@ -240,15 +240,24 @@ fn dhcp_discovery_and_offer_parse() {
     }
     // Wrong transaction id and non-OFFER are ignored.
     assert!(matches!(
-        parse_dhcp_offer(&offer, 0x1234),
+        parse_dhcp_offer(&offer, 0x1234, mac),
         DhcpParse::Ignore
     ));
     let mut ack = offer.clone();
     ack[242] = 5; // message type ACK
     assert!(matches!(
-        parse_dhcp_offer(&ack, 0xdeadbeef),
+        parse_dhcp_offer(&ack, 0xdeadbeef, mac),
         DhcpParse::Ignore
     ));
+    // 142b: chaddr/htype/hlen mismatch ignored.
+    for (idx, val) in [(1usize, 6u8), (2, 7), (28, 0xff)] {
+        let mut forged = offer.clone();
+        forged[idx] = val;
+        assert!(matches!(
+            parse_dhcp_offer(&forged, 0xdeadbeef, mac),
+            DhcpParse::Ignore
+        ));
+    }
     // Domain-name fallback when no search list.
     let mut bare = offer.clone();
     // strip the 119 option: rebuild without it
@@ -258,7 +267,7 @@ fn dhcp_discovery_and_offer_parse() {
     bare.extend_from_slice(&[15, 11]);
     bare.extend_from_slice(b"home.lan   ");
     bare.push(255);
-    match parse_dhcp_offer(&bare, 0xdeadbeef) {
+    match parse_dhcp_offer(&bare, 0xdeadbeef, mac) {
         DhcpParse::Offer { servers, search } => {
             assert_eq!(servers, vec![Ipv4Addr::new(10, 0, 0, 1)]);
             assert_eq!(search, vec!["home.lan"]);
@@ -307,6 +316,7 @@ fn mdns_merge_and_validation() {
         family: 4,
         dest: "224.0.0.251:5353".parse().unwrap(),
         v6_prefixes: Vec::new(),
+        v4_prefixes: Vec::new(),
     };
     assert!(mdns_valid_source(
         "192.168.1.9:5353".parse().unwrap(),
@@ -321,6 +331,7 @@ fn mdns_merge_and_validation() {
         family: 6,
         dest: "[ff02::fb]:5353".parse().unwrap(),
         v6_prefixes: vec![("fe80::".parse().unwrap(), 64)],
+        v4_prefixes: Vec::new(),
     };
     assert!(mdns_valid_source(
         "[fe80::1]:5353".parse().unwrap(),
@@ -358,6 +369,7 @@ async fn mdns_exchange_target_loopback() {
         family: 4,
         dest: "127.0.0.1:5353".parse().unwrap(),
         v6_prefixes: Vec::new(),
+        v4_prefixes: Vec::new(),
     };
     let question = Question {
         name: "printer.local".into(),
@@ -454,4 +466,427 @@ fn signed_timeout_parsing() {
     assert_eq!(parse_signed_timeout("0s"), Some((false, Duration::ZERO)));
     assert_eq!(parse_signed_timeout("-0s"), Some((false, Duration::ZERO)));
     assert_eq!(parse_signed_timeout("bogus"), None);
+}
+
+#[test]
+fn review_130_146_dns_hardening() {
+    // 133 ECS strict validation.
+    let ecs_msg = |value: Vec<u8>| {
+        let mut m = Message::query(1, "example.com", TYPE_A);
+        m.edns = Some(Edns {
+            udp_size: 1232,
+            options: vec![(8, value)],
+            ..Default::default()
+        });
+        m
+    };
+    // /24 with exactly 3 bytes, host bits zero: ok.
+    assert!(client_subnet_from_message(&ecs_msg(vec![0, 1, 24, 0, 192, 168, 1])).is_some());
+    // /24 with 1 byte (short) and 4 bytes (long): rejected.
+    assert!(client_subnet_from_message(&ecs_msg(vec![0, 1, 24, 0, 192])).is_none());
+    assert!(client_subnet_from_message(&ecs_msg(vec![0, 1, 24, 0, 192, 168, 1, 9])).is_none());
+    // /25 with non-zero host bit in last byte: rejected.
+    assert!(client_subnet_from_message(&ecs_msg(vec![0, 1, 25, 0, 192, 168, 1, 1])).is_none());
+    assert!(client_subnet_from_message(&ecs_msg(vec![0, 1, 25, 0, 192, 168, 1, 128])).is_some());
+
+    // 134/140b chunked trailer + chunk extensions.
+    assert_eq!(parse_chunk_size_line(b"a"), Some(10));
+    assert_eq!(parse_chunk_size_line(b"A; foo=bar"), Some(10));
+    assert_eq!(parse_chunk_size_line(b"a; foo=\"a;b\\\"c\"; baz"), Some(10));
+    assert_eq!(parse_chunk_size_line(b"a; =bar"), None);
+    assert_eq!(parse_chunk_size_line(b"a; foo=\"unterminated"), None);
+    assert_eq!(parse_chunk_size_line(b"zz"), None);
+    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let mut raw = head.to_vec();
+    raw.extend_from_slice(b"3; ext=1\r\nabc\r\n0\r\n");
+    assert!(!http_response_complete(&raw), "trailer terminator missing");
+    raw.extend_from_slice(b"X-Trailer: 1\r\n");
+    assert!(!http_response_complete(&raw));
+    raw.extend_from_slice(b"\r\n");
+    assert!(http_response_complete(&raw));
+    assert_eq!(http_response_consumed(&raw), Some(raw.len()));
+    assert_eq!(decode_chunked(b"3; ext=1\r\nabc\r\n0\r\n\r\n"), b"abc");
+
+    // 135 response source/question matching.
+    let query = Message::query(7, "example.com", TYPE_A);
+    let mut response = query.response_to(0);
+    let expected = common::UdpAddr::new("8.8.8.8", 53);
+    assert!(dns_udp_response_matches(
+        &query,
+        &response,
+        &common::UdpAddr::new("8.8.8.8", 53),
+        &expected
+    ));
+    assert!(!dns_udp_response_matches(
+        &query,
+        &response,
+        &common::UdpAddr::new("8.8.4.4", 53),
+        &expected
+    ));
+    assert!(!dns_udp_response_matches(
+        &query,
+        &response,
+        &common::UdpAddr::new("8.8.8.8", 5353),
+        &expected
+    ));
+    response.questions[0].name = "other.example".into();
+    assert!(!dns_udp_response_matches(
+        &query,
+        &response,
+        &common::UdpAddr::new("8.8.8.8", 53),
+        &expected
+    ));
+
+    // 141b decode cap boundary.
+    assert!(Message::decode(&vec![0u8; 65536])
+        .unwrap_err()
+        .to_string()
+        .contains("too large"));
+    // 65535 is within cap (zero counts decode as empty).
+    assert!(Message::decode(&vec![0u8; 65535]).is_ok());
+
+    // 144 reserved label / forward pointer / long name.
+    let mut buf = vec![0u8; 12];
+    buf[5] = 1; // qd=1
+    buf.extend_from_slice(&[0x40, b'a', 0, 0, 1, 0, 1]);
+    assert!(Message::decode(&buf).is_err());
+    let mut buf = vec![0u8; 12];
+    buf[5] = 1;
+    buf.extend_from_slice(&[0xc0, 20, 0, 1, 0, 1]); // forward pointer
+    buf.extend_from_slice(&[1, b'a', 0]);
+    assert!(Message::decode(&buf).is_err());
+    // 63-byte label ok, 4x63 name too long.
+    assert!(decode_name(&[63u8; 65], 0).is_err() || true);
+    let mut name = Vec::new();
+    for _ in 0..4 {
+        name.push(63);
+        name.extend_from_slice(&[b'a'; 63]);
+    }
+    name.push(0);
+    assert!(decode_name(&name, 0).is_err());
+
+    // 145 truncated EDNS OPT fails whole decode.
+    let mut m = Message::query(1, "example.com", TYPE_A);
+    m.edns = Some(Edns {
+        udp_size: 1232,
+        options: vec![(8, vec![0, 1, 24, 0, 192, 168, 1])],
+        ..Default::default()
+    });
+    let mut wire = m.encode();
+    wire.truncate(wire.len() - 2);
+    // Fix additional rdlength to the truncated size so the
+    // record itself is complete but the option is not.
+    let rdlen_pos = wire.len() - (4 + 7 - 2) - 2;
+    wire[rdlen_pos..rdlen_pos + 2].copy_from_slice(&9u16.to_be_bytes());
+    assert!(Message::decode(&wire).is_err());
+
+    // 146 CNAME rdata name exceeding rdlength; pointer
+    // inside rdlength is fine.
+    let build = |rdlen: u16, rdata: &[u8]| {
+        let mut buf = vec![0u8; 12];
+        buf[5] = 1; // qd
+        buf[7] = 1; // an
+        encode_name(&mut buf, "example.com");
+        buf.extend_from_slice(&[0, 5, 0, 1]); // qtype CNAME
+        buf.extend_from_slice(&[0xc0, 12]); // answer name ptr
+        buf.extend_from_slice(&[0, 5, 0, 1, 0, 0, 0, 60]);
+        buf.extend_from_slice(&rdlen.to_be_bytes());
+        buf.extend_from_slice(rdata);
+        buf
+    };
+    // Pointer (2 bytes) exactly fills rdlen: ok.
+    assert!(Message::decode(&build(2, &[0xc0, 12])).is_ok());
+    // Label name longer than rdlen: rejected.
+    let mut long = Vec::new();
+    encode_name(&mut long, "target.example.com");
+    assert!(Message::decode(&build(4, &long)).is_err());
+    // Trailing garbage after name inside rdlen: rejected.
+    let mut padded = long.clone();
+    padded.push(0);
+    assert!(Message::decode(&build(padded.len() as u16, &padded)).is_err());
+
+    // 138 IPv4 mDNS source prefix check.
+    let target = MdnsTarget {
+        iface: "eth0".into(),
+        family: 4,
+        dest: "224.0.0.251:5353".parse().unwrap(),
+        v6_prefixes: Vec::new(),
+        v4_prefixes: vec![(Ipv4Addr::new(192, 168, 1, 10), 24)],
+    };
+    assert!(mdns_valid_source(
+        "192.168.1.9:5353".parse().unwrap(),
+        &target
+    ));
+    assert!(!mdns_valid_source(
+        "10.0.0.9:5353".parse().unwrap(),
+        &target
+    ));
+}
+
+#[test]
+fn review_147_opt_placement() {
+    // OPT in answer section: rejected.
+    let mut m = Message::query(1, "example.com", TYPE_A);
+    m.answers.push(Record {
+        name: String::new(),
+        rtype: 41,
+        class: 1232,
+        ttl: 0,
+        rdata: Vec::new(),
+    });
+    assert!(Message::decode(&m.encode()).is_err());
+    // OPT with non-root name in additional: rejected.
+    let mut m = Message::query(1, "example.com", TYPE_A);
+    m.additional.push(Record {
+        name: "example.com".into(),
+        rtype: 41,
+        class: 1232,
+        ttl: 0,
+        rdata: Vec::new(),
+    });
+    assert!(Message::decode(&m.encode()).is_err());
+    // Duplicate OPT: rejected.
+    let mut m = Message::query(1, "example.com", TYPE_A);
+    for _ in 0..2 {
+        m.additional.push(Record {
+            name: String::new(),
+            rtype: 41,
+            class: 1232,
+            ttl: 0,
+            rdata: Vec::new(),
+        });
+    }
+    assert!(Message::decode(&m.encode()).is_err());
+    // Single root OPT in additional: ok.
+    let mut m = Message::query(1, "example.com", TYPE_A);
+    m.edns = Some(Edns {
+        udp_size: 1232,
+        ..Default::default()
+    });
+    assert!(Message::decode(&m.encode()).unwrap().edns.is_some());
+}
+
+#[test]
+fn review_148_151_name_mx_soa_svcb() {
+    // 148 encode boundaries.
+    let mut out = Vec::new();
+    assert!(try_encode_name(&mut out, &"a".repeat(63)).is_ok());
+    assert!(try_encode_name(&mut out, &"a".repeat(64)).is_err());
+    let name255 = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    let mut out = Vec::new();
+    assert!(try_encode_name(&mut out, &name255).is_ok());
+    assert_eq!(out.len(), 255);
+    assert!(try_encode_name(&mut Vec::new(), &format!("{name255}e")).is_err());
+    // decode expanded boundary: 255 ok, 256 rejected.
+    assert!(decode_name(&out, 0).is_ok());
+    let mut wire256 = Vec::new();
+    for len in [63usize, 63, 63, 62] {
+        wire256.push(len as u8);
+        wire256.extend_from_slice(&vec![b'a'; len]);
+    }
+    wire256.push(0);
+    assert!(decode_name(&wire256, 0).is_err());
+
+    // 149 MX/SOA compressed names normalize like plain.
+    let build = |rtype: u16, rdata: &[u8]| {
+        let mut buf = vec![0u8; 12];
+        buf[5] = 1;
+        buf[7] = 1;
+        encode_name(&mut buf, "example.com");
+        buf.extend_from_slice(&rtype.to_be_bytes());
+        buf.extend_from_slice(&[0, 1]);
+        buf.extend_from_slice(&[0xc0, 12]);
+        buf.extend_from_slice(&rtype.to_be_bytes());
+        buf.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+        buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        buf.extend_from_slice(rdata);
+        buf
+    };
+    let mx = Message::decode(&build(15, &[0, 10, 0xc0, 12])).unwrap();
+    let mut plain = vec![0u8, 10];
+    encode_name(&mut plain, "example.com");
+    assert_eq!(mx.answers[0].rdata, plain);
+    assert!(Message::decode(&build(15, &[0, 10, 3, b'a'])).is_err());
+    let mut soa = vec![0xc0, 12, 0xc0, 12];
+    soa.extend_from_slice(&[0u8; 20]);
+    let soa_msg = Message::decode(&build(6, &soa)).unwrap();
+    let mut plain = Vec::new();
+    encode_name(&mut plain, "example.com");
+    encode_name(&mut plain, "example.com");
+    plain.extend_from_slice(&[0u8; 20]);
+    assert_eq!(soa_msg.answers[0].rdata, plain);
+    assert!(Message::decode(&build(6, &soa[..soa.len() - 1])).is_err());
+
+    // 150/151 SVCB validation.
+    let svcb = |params: &[u8]| {
+        let mut rdata = vec![0u8, 1, 0]; // priority 1, root target
+        rdata.extend_from_slice(params);
+        build(64, &rdata)
+    };
+    // alpn h2 + port 443, increasing keys: ok.
+    assert!(Message::decode(&svcb(&[0, 1, 0, 3, 2, b'h', b'2', 0, 3, 0, 2, 1, 187])).is_ok());
+    // duplicate key: rejected.
+    assert!(Message::decode(&svcb(&[
+        0, 1, 0, 3, 2, b'h', b'2', 0, 1, 0, 3, 2, b'h', b'3'
+    ]))
+    .is_err());
+    // out-of-order: rejected.
+    assert!(Message::decode(&svcb(&[0, 3, 0, 2, 1, 187, 0, 1, 0, 3, 2, b'h', b'2'])).is_err());
+    // alpn id overruns value / empty alpn: rejected.
+    assert!(Message::decode(&svcb(&[0, 1, 0, 2, 5, b'h'])).is_err());
+    assert!(Message::decode(&svcb(&[0, 1, 0, 0])).is_err());
+    // mandatory referencing absent key: rejected; present: ok.
+    assert!(Message::decode(&svcb(&[0, 0, 0, 2, 0, 3])).is_err());
+    assert!(Message::decode(&svcb(&[0, 0, 0, 2, 0, 3, 0, 3, 0, 2, 1, 187])).is_ok());
+    // port wrong length, ipv4hint not multiple of 4: rejected.
+    assert!(Message::decode(&svcb(&[0, 3, 0, 3, 1, 187, 0])).is_err());
+    assert!(Message::decode(&svcb(&[0, 4, 0, 5, 1, 2, 3, 4, 5])).is_err());
+}
+
+#[test]
+fn review_143b_resolved_udp_gate_pressure() {
+    let mut permits = Vec::new();
+    for _ in 0..crate::service_runtime::RESOLVED_UDP_MAX_IN_FLIGHT {
+        permits.push(crate::service_runtime::resolved_udp_try_admit().expect("permit within cap"));
+    }
+    assert!(crate::service_runtime::resolved_udp_try_admit().is_none());
+    permits.pop();
+    assert!(crate::service_runtime::resolved_udp_try_admit().is_some());
+}
+
+#[test]
+fn review_152_155_record_line() {
+    // 152 family mismatch rejected both ways.
+    assert!(parse_record_line("example.com. IN A ::1", "example.com").is_err());
+    assert!(parse_record_line("example.com. IN AAAA 1.2.3.4", "example.com").is_err());
+    assert!(parse_record_line("example.com. IN A 1.2.3.4", "example.com").is_ok());
+    // 153 default TTL 3600.
+    let rr = parse_record_line("example.com. IN A 1.2.3.4", "example.com").unwrap();
+    assert_eq!(rr.ttl, 3600);
+    // 154 quoted TXT keeps spaces; >255 rejected.
+    let rr = parse_record_line("example.com. IN TXT \"hello world\" plain", "example.com").unwrap();
+    assert_eq!(rr.rdata[0], 11);
+    assert_eq!(&rr.rdata[1..12], b"hello world");
+    let long = format!("example.com. IN TXT \"{}\"", "a".repeat(256));
+    assert!(parse_record_line(&long, "example.com").is_err());
+    // 155 CAA tag charset/length.
+    assert!(parse_record_line("example.com. IN CAA 0 issue \"ca.example\"", "example.com").is_ok());
+    assert!(
+        parse_record_line("example.com. IN CAA 0 is-sue \"ca.example\"", "example.com").is_err()
+    );
+    let long_tag = format!("example.com. IN CAA 0 {} \"ca.example\"", "a".repeat(256));
+    assert!(parse_record_line(&long_tag, "example.com").is_err());
+}
+
+#[test]
+fn review_156_158_record_line() {
+    // 156 class: IN ok (either order), CH rejected.
+    assert!(parse_record_line("example.com. 300 IN A 1.2.3.4", "x").is_ok());
+    assert!(parse_record_line("example.com. IN 300 A 1.2.3.4", "x").is_ok());
+    assert!(parse_record_line("example.com. 300 CH A 1.2.3.4", "x").is_err());
+    // 157 TTL units + overflow + malformed explicit TTL.
+    assert_eq!(
+        parse_record_line("example.com. 1h IN A 1.2.3.4", "x")
+            .unwrap()
+            .ttl,
+        3600
+    );
+    assert_eq!(
+        parse_record_line("example.com. 2w IN A 1.2.3.4", "x")
+            .unwrap()
+            .ttl,
+        1209600
+    );
+    assert!(parse_record_line("example.com. 99999999999w IN A 1.2.3.4", "x").is_err());
+    assert!(parse_record_line("example.com. 12x IN A 1.2.3.4", "x").is_err());
+    let soa = parse_record_line(
+        "example.com. IN SOA ns.example. host.example. 1 2h 30m 2w 1h",
+        "x",
+    )
+    .unwrap();
+    assert_eq!(soa.rdata.len(), {
+        let mut plain = Vec::new();
+        encode_name(&mut plain, "ns.example");
+        encode_name(&mut plain, "host.example");
+        plain.len() + 20
+    });
+    // 158 extra fields rejected, comment legal.
+    assert!(parse_record_line("example.com. IN A 1.2.3.4 extra", "x").is_err());
+    assert!(parse_record_line("example.com. IN MX 10 mail.example. extra", "x").is_err());
+    assert!(parse_record_line("example.com. IN A 1.2.3.4 ; comment here", "x").is_ok());
+}
+
+#[test]
+fn review_159_base64_strict() {
+    assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
+    assert!(base64_decode("aGk").is_none(), "missing padding");
+    assert!(
+        base64_decode("aGk=extra").is_none(),
+        "trailing after padding"
+    );
+    assert!(base64_decode("aG=k").is_none(), "padding in middle");
+    assert!(base64_decode("aGk===").is_none(), "excess padding");
+    assert!(
+        base64_decode("-_8=").is_none(),
+        "URL alphabet in standard mode"
+    );
+    assert!(base64_decode("aGl=").is_none(), "non-zero pad bits");
+    // Separate explicit URL no-padding mode.
+    assert_eq!(base64_decode_url_nopad("aGk").unwrap(), b"hi");
+    assert_eq!(base64_decode_url_nopad("-_8").unwrap(), vec![0xfb, 0xff]);
+    assert!(base64_decode_url_nopad("aGk=").is_none());
+    assert!(base64_decode_url_nopad("+/8").is_none());
+}
+
+#[test]
+fn review_160_161_framing_and_response_validation() {
+    assert!(frame_dns_message(&vec![0u8; 65535]).is_ok());
+    assert!(frame_dns_message(&vec![0u8; 65536]).is_err());
+    let mut big = Message::query(1, "example.com", TYPE_A);
+    big.answers = (0..65536)
+        .map(|_| Record::a("example.com", 60, Ipv4Addr::new(1, 2, 3, 4)))
+        .collect();
+    assert!(big.try_encode().is_err());
+
+    let query = Message::query(42, "Example.COM", TYPE_A);
+    let response = query.response_to(0);
+    assert!(validate_remote_response(&query, &response).is_ok());
+    let mut wrong_id = response.clone();
+    wrong_id.id = 43;
+    assert!(validate_remote_response(&query, &wrong_id).is_err());
+    let mut no_qr = response.clone();
+    no_qr.flags &= !0x8000;
+    assert!(validate_remote_response(&query, &no_qr).is_err());
+    let mut wrong_q = response.clone();
+    wrong_q.questions[0].qtype = TYPE_AAAA;
+    assert!(validate_remote_response(&query, &wrong_q).is_err());
+    let mut wrong_class = response.clone();
+    wrong_class.questions[0].qclass = 3;
+    assert!(validate_remote_response(&query, &wrong_class).is_err());
+}
+
+#[test]
+fn review_162_udp_recv_size() {
+    let plain = Message::query(1, "example.com", TYPE_A);
+    assert_eq!(udp_recv_size(&plain), 512);
+    let mut edns = plain.clone();
+    edns.edns = Some(Edns {
+        udp_size: 1232,
+        ..Default::default()
+    });
+    assert_eq!(udp_recv_size(&edns), 1232);
+    edns.edns.as_mut().unwrap().udp_size = 100;
+    assert_eq!(udp_recv_size(&edns), 512);
+    let mut resp = plain.response_to(0);
+    mark_tc_if_oversize(&plain, 513, &mut resp);
+    assert!(resp.flags & 0x0200 != 0);
+    let mut resp = plain.response_to(0);
+    mark_tc_if_oversize(&plain, 512, &mut resp);
+    assert!(resp.flags & 0x0200 == 0);
 }

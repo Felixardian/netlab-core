@@ -246,7 +246,7 @@ impl Engine {
                 .await
                 .map_err(|_| msg("dhcp: fetch DNS servers timeout"))?
                 .map_err(|e| msg(format!("dhcp: read response: {e}")))?;
-            match parse_dhcp_offer(&buf[..n], xid) {
+            match parse_dhcp_offer(&buf[..n], xid, mac) {
                 DhcpParse::Offer { servers, search } => {
                     if servers.is_empty() {
                         return Err(msg("dhcp: empty DNS servers response"));
@@ -318,8 +318,9 @@ impl Engine {
                 let (_src, payload) = tokio::time::timeout(remaining, conn.recv_from())
                     .await
                     .map_err(|_| msg("dns: udp timeout"))??;
-                if let Ok(resp) = Message::decode(&payload) {
+                if let Ok(mut resp) = Message::decode(&payload) {
                     if resp.id == query.id {
+                        mark_tc_if_oversize(query, payload.len(), &mut resp);
                         return Ok(resp);
                     }
                 }

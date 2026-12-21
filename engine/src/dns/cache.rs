@@ -378,18 +378,30 @@ pub(crate) fn client_subnet_from_message(query: &Message) -> Option<String> {
     let family = u16::from_be_bytes([value[0], value[1]]);
     let prefix = value[2];
     let addr_bytes = &value[4..];
-    let ip = match family {
-        1 if prefix <= 32 && addr_bytes.len() <= 4 => {
-            let mut octets = [0u8; 4];
-            octets[..addr_bytes.len()].copy_from_slice(addr_bytes);
-            IpAddr::V4(Ipv4Addr::from(octets))
-        }
-        2 if prefix <= 128 && addr_bytes.len() <= 16 => {
-            let mut octets = [0u8; 16];
-            octets[..addr_bytes.len()].copy_from_slice(addr_bytes);
-            IpAddr::V6(Ipv6Addr::from(octets))
-        }
+    // 133 / RFC 7871 §6: address must carry exactly
+    // ceil(prefix/8) bytes with bits beyond the prefix zero;
+    // malformed ECS must not share a cache partition.
+    let width = match family {
+        1 if prefix <= 32 => 4usize,
+        2 if prefix <= 128 => 16usize,
         _ => return None,
+    };
+    if addr_bytes.len() != usize::from(prefix).div_ceil(8) {
+        return None;
+    }
+    let rem = prefix % 8;
+    if rem != 0 {
+        let last = *addr_bytes.last()?;
+        if last & (0xffu8 >> rem) != 0 {
+            return None;
+        }
+    }
+    let mut octets = [0u8; 16];
+    octets[..addr_bytes.len()].copy_from_slice(addr_bytes);
+    let ip = if width == 4 {
+        IpAddr::V4(Ipv4Addr::from([octets[0], octets[1], octets[2], octets[3]]))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(octets))
     };
     normalize_client_subnet(&format!("{ip}/{prefix}"))
 }
