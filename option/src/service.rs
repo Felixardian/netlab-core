@@ -1274,7 +1274,7 @@ pub struct UsbipDeviceMatch {
 
 fn parse_usbip_devices(obj: &Map<String, Value>) -> Result<Vec<UsbipDeviceMatch>, ConfigError> {
     let mut out = Vec::new();
-    if let Some(devices) = obj.get("devices") {
+    if let Some(devices) = obj.get("devices").filter(|v| !v.is_null()) {
         let devices = devices
             .as_array()
             .ok_or_else(|| invalid("usbip devices must be an array"))?;
@@ -1417,6 +1417,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             // option/api.go APIDashboardOptions: bool | path string
             // | object forms.
             match obj.get("dashboard") {
+                None | Some(Value::Null) => {}
                 Some(Value::Bool(enabled)) => service.dashboard_enabled = *enabled,
                 Some(Value::String(path)) => {
                     service.dashboard_enabled = true;
@@ -1446,7 +1447,6 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                         get_str(dashboard, "update_interval").filter(|s| !s.is_empty());
                 }
                 Some(_) => return Err(invalid("services[api].dashboard: invalid form")),
-                None => {}
             }
         }
         "resolved" => {
@@ -1487,8 +1487,8 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             // DERPVerifyClientURLOptions).
             for entry in match obj.get("verify_client_url") {
                 Some(Value::Array(a)) => a.clone(),
-                Some(v) => vec![v.clone()],
-                None => Vec::new(),
+                Some(v) if !v.is_null() => vec![v.clone()],
+                _ => Vec::new(),
             } {
                 match &entry {
                     Value::String(url) => service.verify_client_url.push(DerpVerifyClientUrl {
@@ -1519,8 +1519,8 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             service.home = get_str(obj, "home").filter(|s| !s.is_empty());
             for entry in match obj.get("mesh_with") {
                 Some(Value::Array(a)) => a.clone(),
-                Some(v) => vec![v.clone()],
-                None => Vec::new(),
+                Some(v) if !v.is_null() => vec![v.clone()],
+                _ => Vec::new(),
             } {
                 let entry = obj_of(&entry, "services[derp].mesh_with")?;
                 let mut allowed: Vec<&str> = vec!["server", "server_port", "host", "tls"];
@@ -1779,7 +1779,7 @@ fn parse_cache_file(v: &Value) -> Result<CacheFileOptions, ConfigError> {
         "experimental.cache_file",
     )?;
     let buffer_size = match obj.get("buffer_size") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(v) => Some(
             parse_memory_bytes(v)
                 .ok_or_else(|| invalid("experimental.cache_file: invalid buffer_size"))?,
@@ -1917,7 +1917,7 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
         let mut stats_inbounds = Vec::new();
         let mut stats_outbounds = Vec::new();
         let mut stats_users = Vec::new();
-        if let Some(stats) = v2ray.get("stats") {
+        if let Some(stats) = v2ray.get("stats").filter(|v| !v.is_null()) {
             let stats = obj_of(stats, "experimental.v2ray_api.stats")?;
             check_keys(
                 stats,
@@ -1954,7 +1954,7 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
             "experimental.debug",
         )?;
         let memory_limit = match debug.get("memory_limit") {
-            None => None,
+            None | Some(Value::Null) => None,
             Some(v) => Some(
                 parse_memory_bytes(v)
                     .ok_or_else(|| invalid("experimental.debug: invalid memory_limit"))?,

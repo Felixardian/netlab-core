@@ -909,7 +909,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
         "hosts" => {
             check_keys(obj, &["type", "tag", "path", "predefined"], "hosts dns server")?;
             let mut predefined = Vec::new();
-            if let Some(p) = obj.get("predefined") {
+            if let Some(p) = obj.get("predefined").filter(|v| !v.is_null()) {
                 let p = obj_of(p, "hosts predefined")?;
                 for (name, value) in p {
                     // option/dns.go HostsDNSPredefinedValue
@@ -1255,15 +1255,15 @@ pub(crate) fn parse_dns_action(
                 method,
                 no_drop,
                 rcode: match obj.get("rcode") {
-                    Some(v) => reject_rcode_code(v)?,
-                    None => None,
+                    Some(v) if !v.is_null() => reject_rcode_code(v)?,
+                    _ => None,
                 },
             })
         }
         Some("predefined") => Ok(DnsAction::Predefined {
             rcode: match obj.get("rcode") {
-                Some(v) => Some(rcode_code(v)?),
-                None => None,
+                Some(v) if !v.is_null() => Some(rcode_code(v)?),
+                _ => None,
             },
             answer: get_str_list(obj, "answer"),
             ns: get_str_list(obj, "ns"),
@@ -1280,7 +1280,7 @@ pub(crate) fn parse_dns_action(
 /// evaluated-response state.
 fn parse_dns_response_match(obj: &Map<String, Value>) -> Result<DnsResponseMatch, ConfigError> {
     let match_response = match obj.get("match_response") {
-        None | Some(Value::Bool(false)) => None,
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
         Some(Value::Bool(true)) => Some(None),
         Some(Value::String(tag)) if !tag.is_empty() => Some(Some(tag.clone())),
         Some(Value::String(_)) => return Err(invalid("empty match_response tag")),
@@ -1290,8 +1290,8 @@ fn parse_dns_response_match(obj: &Map<String, Value>) -> Result<DnsResponseMatch
         match_response,
         ip_accept_any: get_bool(obj, "ip_accept_any"),
         response_rcode: match obj.get("response_rcode") {
-            Some(v) => Some(response_rcode_code(v)?),
-            None => None,
+            Some(v) if !v.is_null() => Some(response_rcode_code(v)?),
+            _ => None,
         },
         response_answer: get_str_list(obj, "response_answer"),
         response_ns: get_str_list(obj, "response_ns"),

@@ -794,3 +794,22 @@ local fmt/clippy; CI + Interop on pushed HEAD (see
 report). Real-device unverified. Strictness note: SVCB
 key order, backward pointers, OPT placement, and
 question echo are stricter than some lenient servers.
+
+### External review 164-165 + 126 expansion (option)
+
+- 164 `routing_mark` numeric input is strict u32 (overflow,
+  negative, float rejected, never truncated/defaulted);
+  null is the Go zero value.
+- 165 one shared Go `ParseUint(_, 0, 32)` fwmark parser
+  (0b/0B, 0o/0O, 0x/0X, leading-0 octal, decimal,
+  underscore placement) for dialer routing_mark,
+  route.default_mark and tun auto_redirect_*_mark.
+  Surrounding whitespace now rejected like Go.
+- 126 expansion: explicit null = unset for ip_version,
+  query_type, hosts.predefined, match_response,
+  response_rcode, predefined/reject rcode,
+  services[api].dashboard, v2ray_api.stats, derp
+  verify_client_url/mesh_with, usbip devices,
+  cache_file.buffer_size, debug.memory_limit,
+  transport and transport headers.
+- Test: `option_review_164_165_fwmark_and_126_null_expansion`.

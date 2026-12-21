@@ -440,6 +440,7 @@ pub(crate) fn parse_conditions(
         }
     }
     let ip_version = match obj.get("ip_version") {
+        None | Some(Value::Null) => None,
         Some(v) => {
             let n = v
                 .as_u64()
@@ -453,7 +454,6 @@ pub(crate) fn parse_conditions(
                 _ => return Err(invalid(format!("{what}: ip_version must be 4 or 6"))),
             }
         }
-        None => None,
     };
     for key in ["domain_regex", "process_path_regex", "package_name_regex"] {
         for pattern in get_str_list(obj, key) {
@@ -485,13 +485,13 @@ pub(crate) fn parse_conditions(
     }
     let mut query_type = Vec::new();
     match obj.get("query_type") {
+        None | Some(Value::Null) => {}
         Some(Value::Array(a)) => {
             for item in a {
                 query_type.push(query_type_code(item)?);
             }
         }
         Some(single) => query_type.push(query_type_code(single)?),
-        None => {}
     }
     Ok(Conditions {
         inbound: get_str_list(obj, "inbound"),

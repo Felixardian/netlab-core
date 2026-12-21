@@ -2280,7 +2280,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     }
     let mut get_u32 = |key: &str| -> u32 {
         match obj.get(key) {
-            None => 0,
+            None | Some(Value::Null) => 0,
             Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
                 Some(n) => n,
                 None => {
@@ -2329,20 +2329,13 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
                     0
                 }
             },
-            Some(Value::String(s)) => {
-                let parsed = s
-                    .strip_prefix("0x")
-                    .or_else(|| s.strip_prefix("0X"))
-                    .map(|h| u32::from_str_radix(h, 16))
-                    .unwrap_or_else(|| s.parse::<u32>());
-                match parsed {
-                    Ok(n) => n,
-                    Err(_) => {
-                        problems.push(format!("tun inbound: {key}: invalid number or string mark"));
-                        0
-                    }
+            Some(Value::String(s)) => match parse_fwmark(s) {
+                Some(n) => n,
+                None => {
+                    problems.push(format!("tun inbound: {key}: invalid number or string mark"));
+                    0
                 }
-            }
+            },
             Some(_) => {
                 problems.push(format!("tun inbound: {key}: invalid number or string mark"));
                 0

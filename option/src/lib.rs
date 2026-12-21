@@ -1521,7 +1521,11 @@ pub fn parse_dialer_options(
     out.protect_path = get_str(obj, "protect_path").filter(|v| !v.is_empty());
     if let Some(mark) = obj.get("routing_mark") {
         out.routing_mark = match mark {
-            Value::Number(n) => n.as_u64().unwrap_or(0) as u32,
+            Value::Null => 0,
+            Value::Number(n) => n
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| invalid(format!("{what}: invalid routing_mark")))?,
             Value::String(text) => parse_fwmark(text)
                 .ok_or_else(|| invalid(format!("{what}: invalid routing_mark: {text}")))?,
             _ => return Err(invalid(format!("{what}: invalid routing_mark"))),
@@ -1593,14 +1597,38 @@ pub fn parse_dialer_options(
 
 /// FwMark: number or base-0 string (option/types.go).
 pub(crate) fn parse_fwmark(text: &str) -> Option<u32> {
-    let text = text.trim();
-    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()
-    } else if text.len() > 1 && text.starts_with('0') {
-        u32::from_str_radix(text, 8).ok()
-    } else {
-        text.parse().ok()
+    // Go strconv.ParseUint(text, 0, 32): optional leading '+',
+    // 0x/0X hex, 0b/0B binary, 0o/0O or leading-0 octal, else
+    // decimal; underscores only between digits or right after
+    // a base prefix. No surrounding whitespace.
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let (digits, radix) =
+        if let Some(rest) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (rest, 16)
+        } else if let Some(rest) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            (rest, 2)
+        } else if let Some(rest) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+            (rest, 8)
+        } else if text.len() > 1 && text.starts_with('0') {
+            (&text[1..], 8)
+        } else {
+            (text, 10)
+        };
+    if digits.is_empty() || digits.starts_with('_') && radix == 10 {
+        return None;
     }
+    // Validate underscore placement, then strip them.
+    let bytes = digits.as_bytes();
+    for (i, &c) in bytes.iter().enumerate() {
+        if c == b'_' && (i + 1 == bytes.len() || bytes[i + 1] == b'_') {
+            return None;
+        }
+    }
+    let cleaned: String = digits.chars().filter(|c| *c != '_').collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(&cleaned, radix).ok()
 }
 
 pub(crate) fn server_of(
@@ -1937,7 +1965,7 @@ pub(crate) fn parse_transport_headers(
     what: &str,
 ) -> Result<Vec<(String, String)>, ConfigError> {
     let mut headers = Vec::new();
-    if let Some(h) = obj.get("headers") {
+    if let Some(h) = obj.get("headers").filter(|v| !v.is_null()) {
         for (k, val) in obj_of(h, what)? {
             match val {
                 Value::String(s) => headers.push((k.clone(), s.clone())),
@@ -2001,7 +2029,7 @@ pub(crate) fn parse_transport(
     obj: &Map<String, Value>,
     what: &str,
 ) -> Result<Option<Transport>, ConfigError> {
-    let Some(tr) = obj.get("transport") else {
+    let Some(tr) = obj.get("transport").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let tr = obj_of(tr, "transport")?;
@@ -3711,6 +3739,88 @@ mod tests {
         parse(&oc(
             r#","token":null,"mobile":null,"tncc":null,"form_entries":null"#,
         ))
+        .unwrap();
+    }
+
+    #[test]
+    fn option_review_164_165_fwmark_and_126_null_expansion() {
+        // 164: routing_mark numbers are strict u32, never truncated
+        // or defaulted; null is the Go zero value.
+        for bad in ["4294967297", "-1", "1.5"] {
+            let config =
+                format!(r#"{{"outbounds":[{{"type":"direct","tag":"d","routing_mark":{bad}}}]}}"#);
+            let err = parse(&config).unwrap_err().to_string();
+            assert!(err.contains("routing_mark"), "{config}: {err}");
+        }
+        for (mark, want) in [
+            ("0", 0),
+            ("4294967295", u32::MAX),
+            ("null", 0),
+            (r#""0b10""#, 2),
+            (r#""0o17""#, 15),
+            (r#""017""#, 15),
+            (r#""0X1f""#, 31),
+            (r#""0x_1f""#, 31),
+        ] {
+            let config =
+                format!(r#"{{"outbounds":[{{"type":"direct","tag":"d","routing_mark":{mark}}}]}}"#);
+            let options = parse(&config).unwrap();
+            assert_eq!(options.outbounds[0].dialer.routing_mark, want, "{config}");
+        }
+        for bad in [
+            r#""0b2""#,
+            r#""08""#,
+            r#""4294967296""#,
+            r#"" 1""#,
+            r#""1_""#,
+        ] {
+            let config =
+                format!(r#"{{"outbounds":[{{"type":"direct","tag":"d","routing_mark":{bad}}}]}}"#);
+            assert!(parse(&config).is_err(), "{config}");
+        }
+        // 165: route.default_mark and tun auto_redirect marks share
+        // the same Go base-0 parser.
+        let options = parse(
+            r#"{"route":{"default_mark":"0B101"},
+                "outbounds":[{"type":"direct","tag":"d"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(options.route.default_mark, 5);
+        parse(
+            r#"{"inbounds":[{"type":"tun","tag":"tun","address":["172.19.0.1/30"],
+                "auto_redirect":true,"auto_redirect_input_mark":"0o10",
+                "auto_redirect_output_mark":null}],
+               "outbounds":[{"type":"direct","tag":"d"}]}"#,
+        )
+        .unwrap();
+        // 126 expansion: explicit null = unset for pointer, slice,
+        // Listable and scalar fields alike.
+        parse(
+            r#"{"dns":{"servers":[{"type":"hosts","tag":"h","predefined":null},
+                                  {"type":"local","tag":"l"}],
+                        "rules":[{"domain":["x.example"],"query_type":null,
+                                  "match_response":null,"response_rcode":null,
+                                  "server":"l"},
+                                 {"domain":["y.example"],"action":"predefined",
+                                  "rcode":null,"answer":["y.example. 60 IN A 1.2.3.4"]}],
+                        "final":"l"},
+               "route":{"rules":[{"ip_version":null,"outbound":"d"}]},
+               "services":[{"type":"api","tag":"api","listen_port":9090,"dashboard":null},
+                           {"type":"derp","tag":"derp","listen_port":8443,
+                            "verify_client_url":null,"mesh_with":null},
+                           {"type":"usbip-server","tag":"usb","devices":null}],
+               "experimental":{"cache_file":{"enabled":true,"buffer_size":null},
+                               "v2ray_api":{"listen":"127.0.0.1:10085","stats":null},
+                               "debug":{"memory_limit":null}},
+               "outbounds":[{"type":"direct","tag":"d"},
+                            {"type":"vmess","tag":"v","server":"example.com",
+                             "server_port":443,
+                             "uuid":"00000000-0000-0000-0000-000000000001",
+                             "transport":null},
+                            {"type":"trojan","tag":"t","server":"example.com",
+                             "server_port":443,"password":"x",
+                             "transport":{"type":"ws","headers":null}}]}"#,
+        )
         .unwrap();
     }
 }

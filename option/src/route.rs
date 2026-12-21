@@ -410,17 +410,8 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| invalid("route: invalid default_mark"))?,
-        Some(Value::String(text)) => {
-            let text = text.trim();
-            let parsed = if let Some(hex) = text.strip_prefix("0x") {
-                u32::from_str_radix(hex, 16)
-            } else if let Some(oct) = text.strip_prefix('0').filter(|rest| !rest.is_empty()) {
-                u32::from_str_radix(oct, 8)
-            } else {
-                text.parse::<u32>()
-            };
-            parsed.map_err(|_| invalid(format!("route: invalid default_mark: {text}")))?
-        }
+        Some(Value::String(text)) => crate::parse_fwmark(text)
+            .ok_or_else(|| invalid(format!("route: invalid default_mark: {text}")))?,
         Some(_) => return Err(invalid("route: invalid default_mark")),
     };
     let mut route = Route {
