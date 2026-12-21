@@ -308,3 +308,9 @@ surfaces cert-provider problems, difftest acme case).
 Batch-2 CI green, Interop red was that C4 check case.
 Residual 77 -> 73 (35/22/16/0) pending batch-3 CI.
 NOT zero.
+Addendum 2026-12-21 (reF1nd batch 4): NN7 TUN netns
+(system/mixed listener in netns; body already existed,
+ledger stale), IN-17 set_system_proxy Linux/GNOME
+(Windows/macOS explicit error), X5 P521+X25519MLKEM768,
+E8 memory formula approx + version build injection.
+Residual 73 -> 69 (34/19/16/0) pending CI. NOT zero.

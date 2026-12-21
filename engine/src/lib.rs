@@ -41,6 +41,7 @@ pub mod ruleset;
 pub mod service_runtime;
 pub mod services;
 pub mod srs;
+pub mod system_proxy;
 pub mod tor;
 pub mod udp;
 pub mod ui_nodes;

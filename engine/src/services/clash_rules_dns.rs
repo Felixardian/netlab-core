@@ -295,7 +295,7 @@ impl Engine {
             "downloadTotal": down,
             "uploadTotal": up,
             "connections": connections,
-            "memory": process_memory_bytes(),
+            "memory": clash_memory_inuse_bytes(),
         })
     }
 }

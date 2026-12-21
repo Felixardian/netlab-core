@@ -131,6 +131,7 @@ impl Engine {
             netns_holder_args: Mutex::new(Vec::new()),
             netns_holders: Mutex::new(Vec::new()),
             netns_started: Mutex::new(false),
+            system_proxies: Mutex::new(Vec::new()),
             clash_mode: Mutex::new(clash_mode),
             mode_list,
             cache_file: Mutex::new(None),

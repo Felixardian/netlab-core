@@ -95,7 +95,7 @@ impl Engine {
         if let InboundKind::Vless { decryption, .. } = &inbound.kind {
             self.vless_decryption_server(&inbound.tag, decryption)?;
         }
-        match &inbound.kind {
+        let started: Result<Option<SocketAddr>, CoreError> = match &inbound.kind {
             InboundKind::Hysteria {
                 obfs,
                 users,
@@ -647,6 +647,38 @@ impl Engine {
                 Ok(addr)
             }
             _ => Ok(Some(self.start_tcp_inbound(inbound).await?)),
+        };
+        let started = started?;
+        // common/listener Start: set_system_proxy after the
+        // listener is bound (actual port known), restore on
+        // stop/drop. Failure fails the inbound start
+        // explicitly (non-Linux / no GNOME), never silent.
+        let system_proxy = match &inbound.kind {
+            InboundKind::Mixed {
+                set_system_proxy: true,
+                ..
+            } => Some(true),
+            InboundKind::Http {
+                set_system_proxy: true,
+                ..
+            } => Some(false),
+            _ => None,
+        };
+        if let (Some(socks), Some(addr)) = (system_proxy, started) {
+            let guard = crate::system_proxy::apply(addr, socks)?;
+            self.system_proxies.lock().unwrap().push(guard);
+        }
+        Ok(started)
+    }
+
+    /// Restore every applied `set_system_proxy` (reverse
+    /// order, so stacked inbounds unwind to the original
+    /// settings). Called on shutdown; Engine drop is the
+    /// safety net.
+    pub fn stop_system_proxies(&self) {
+        let guards: Vec<_> = self.system_proxies.lock().unwrap().drain(..).collect();
+        for guard in guards.iter().rev() {
+            guard.restore();
         }
     }
 

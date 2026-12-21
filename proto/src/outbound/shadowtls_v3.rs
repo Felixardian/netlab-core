@@ -22,7 +22,9 @@
 //! authorized at the ServerHello when !isTLS13 and the data plane
 //! is the same verifiedConn). TLS 1.2 subset: ECDHE+AEAD suites
 //! (AES-GCM/ChaCha20-Poly1305, the Go client default set),
-//! x25519/P-256/P-384 groups, EMS, webpki chain + ServerKeyExchange
+//! x25519/P-256/P-384/P-521 groups (curve_preferences also
+//! accepts X25519MLKEM768 for the TLS 1.3 key share), EMS,
+//! webpki chain + ServerKeyExchange
 //! signature verification unless insecure. The hello carries a
 //! key_share for every supported group, so a camouflage server
 //! never needs HelloRetryRequest for group selection (its group
@@ -356,6 +358,8 @@ fn validate_tls_fields(tls: &TlsOptions) -> Result<HelloParams, CoreError> {
                 "X25519" => Some(29),
                 "P256" => Some(23),
                 "P384" => Some(24),
+                "P521" => Some(25),
+                "X25519MLKEM768" => Some(4588),
                 other => {
                     unsupported.push(other.to_string());
                     None
@@ -403,47 +407,144 @@ fn validate_tls_fields(tls: &TlsOptions) -> Result<HelloParams, CoreError> {
 
 /// Ephemeral ECDHE key for one named group (TLS 1.3 key_share
 /// and TLS 1.2 ClientKeyExchange share this).
+enum EphemeralPrivate {
+    Ring(ring::agreement::EphemeralPrivateKey),
+    P521(p521::SecretKey),
+    /// X25519MLKEM768 client half: ML-KEM decapsulation key
+    /// plus the X25519 secret (draft-ietf-tls-ecdhe-mlkem:
+    /// client share = encapsulation key || x25519 public,
+    /// shared secret = ml-kem secret || x25519 secret).
+    MlKem768 {
+        decapsulation: Box<ml_kem::DecapsulationKey768>,
+        x25519: x25519_dalek::StaticSecret,
+    },
+}
+
 struct Ephemeral {
     group: u16,
-    private: ring::agreement::EphemeralPrivateKey,
+    private: EphemeralPrivate,
     public: Vec<u8>,
 }
 
 fn ephemeral(group: u16) -> Result<Ephemeral, CoreError> {
-    let alg: &'static ring::agreement::Algorithm = match group {
-        29 => &ring::agreement::X25519,
-        23 => &ring::agreement::ECDH_P256,
-        24 => &ring::agreement::ECDH_P384,
-        other => return Err(msg(format!("tls: unsupported group {other}"))),
-    };
-    let rng = ring::rand::SystemRandom::new();
-    let private = ring::agreement::EphemeralPrivateKey::generate(alg, &rng)
-        .map_err(|_| msg("tls: key generation failed"))?;
-    let public = private
-        .compute_public_key()
-        .map_err(|_| msg("tls: key generation failed"))?
-        .as_ref()
-        .to_vec();
-    Ok(Ephemeral {
-        group,
-        private,
-        public,
-    })
+    match group {
+        29 | 23 | 24 => {
+            let alg: &'static ring::agreement::Algorithm = match group {
+                29 => &ring::agreement::X25519,
+                23 => &ring::agreement::ECDH_P256,
+                _ => &ring::agreement::ECDH_P384,
+            };
+            let rng = ring::rand::SystemRandom::new();
+            let private = ring::agreement::EphemeralPrivateKey::generate(alg, &rng)
+                .map_err(|_| msg("tls: key generation failed"))?;
+            let public = private
+                .compute_public_key()
+                .map_err(|_| msg("tls: key generation failed"))?
+                .as_ref()
+                .to_vec();
+            Ok(Ephemeral {
+                group,
+                private: EphemeralPrivate::Ring(private),
+                public,
+            })
+        }
+        25 => {
+            // 66-byte scalar masked to 521 bits, rejection-
+            // sampled against zero / >= group order.
+            let mut secret = None;
+            for _ in 0..64 {
+                let mut bytes = rand_bytes(66);
+                bytes[0] &= 0x01;
+                if let Ok(candidate) = p521::SecretKey::from_slice(&bytes) {
+                    secret = Some(candidate);
+                    break;
+                }
+            }
+            let secret = secret.ok_or_else(|| msg("tls: key generation failed"))?;
+            use p521::elliptic_curve::sec1::ToEncodedPoint;
+            let public = secret
+                .public_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec();
+            Ok(Ephemeral {
+                group,
+                private: EphemeralPrivate::P521(secret),
+                public,
+            })
+        }
+        4588 => {
+            use ml_kem::KeyExport as _;
+            let mut seed = [0u8; 64];
+            seed.copy_from_slice(&rand_bytes(64));
+            let decapsulation = ml_kem::DecapsulationKey768::from_seed(ml_kem::Seed::from(seed));
+            let mut x_secret = [0u8; 32];
+            x_secret.copy_from_slice(&rand_bytes(32));
+            let x25519 = x25519_dalek::StaticSecret::from(x_secret);
+            let mut public = decapsulation.encapsulation_key().to_bytes().to_vec();
+            public.extend_from_slice(x25519_dalek::PublicKey::from(&x25519).as_bytes());
+            Ok(Ephemeral {
+                group,
+                private: EphemeralPrivate::MlKem768 {
+                    decapsulation: Box::new(decapsulation),
+                    x25519,
+                },
+                public,
+            })
+        }
+        other => Err(msg(format!("tls: unsupported group {other}"))),
+    }
 }
 
 impl Ephemeral {
     fn agree(self, peer_public: &[u8]) -> Result<Vec<u8>, CoreError> {
-        let alg: &'static ring::agreement::Algorithm = match self.group {
-            29 => &ring::agreement::X25519,
-            23 => &ring::agreement::ECDH_P256,
-            _ => &ring::agreement::ECDH_P384,
-        };
-        ring::agreement::agree_ephemeral(
-            self.private,
-            &ring::agreement::UnparsedPublicKey::new(alg, peer_public),
-            |secret| secret.to_vec(),
-        )
-        .map_err(|_| msg("tls: key agreement failed"))
+        match self.private {
+            EphemeralPrivate::Ring(private) => {
+                let alg: &'static ring::agreement::Algorithm = match self.group {
+                    29 => &ring::agreement::X25519,
+                    23 => &ring::agreement::ECDH_P256,
+                    _ => &ring::agreement::ECDH_P384,
+                };
+                ring::agreement::agree_ephemeral(
+                    private,
+                    &ring::agreement::UnparsedPublicKey::new(alg, peer_public),
+                    |secret| secret.to_vec(),
+                )
+                .map_err(|_| msg("tls: key agreement failed"))
+            }
+            EphemeralPrivate::P521(secret) => {
+                let peer = p521::PublicKey::from_sec1_bytes(peer_public)
+                    .map_err(|_| msg("tls: key agreement failed"))?;
+                let shared =
+                    p521::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+                let secret = shared.raw_secret_bytes();
+                if secret.iter().all(|byte| *byte == 0) {
+                    return Err(msg("tls: key agreement failed"));
+                }
+                Ok(secret.as_slice().to_vec())
+            }
+            EphemeralPrivate::MlKem768 {
+                decapsulation,
+                x25519,
+            } => {
+                use ml_kem::Decapsulate as _;
+                if peer_public.len() != 1088 + 32 {
+                    return Err(msg("tls: key agreement failed"));
+                }
+                let ciphertext = ml_kem::ml_kem_768::Ciphertext::try_from(&peer_public[..1088])
+                    .map_err(|_| msg("tls: key agreement failed"))?;
+                let mlkem_secret = decapsulation.decapsulate(&ciphertext);
+                let mut peer_x = [0u8; 32];
+                peer_x.copy_from_slice(&peer_public[1088..]);
+                let x_secret = x25519.diffie_hellman(&x25519_dalek::PublicKey::from(peer_x));
+                if x_secret.as_bytes() == &[0u8; 32] {
+                    return Err(msg("tls: key agreement failed"));
+                }
+                let mut shared = mlkem_secret.to_vec();
+                shared.extend_from_slice(x_secret.as_bytes());
+                Ok(shared)
+            }
+        }
     }
 }
 
@@ -2233,6 +2334,40 @@ mod tests {
     }
 
     #[test]
+    fn ephemeral_p521_and_mlkem768_agree() {
+        // P-521: two ephemerals derive the same 66-byte secret.
+        let client = ephemeral(25).unwrap();
+        let server = ephemeral(25).unwrap();
+        assert_eq!(client.public.len(), 133);
+        let client_public = client.public.clone();
+        let server_public = server.public.clone();
+        assert_eq!(
+            client.agree(&server_public).unwrap(),
+            server.agree(&client_public).unwrap()
+        );
+        // X25519MLKEM768: encapsulate against the client share
+        // the way a server would and compare shared secrets.
+        let client = ephemeral(4588).unwrap();
+        assert_eq!(client.public.len(), 1184 + 32);
+        let ek = ml_kem::EncapsulationKey768::new(
+            &ml_kem::array::Array::try_from(&client.public[..1184]).unwrap(),
+        )
+        .unwrap();
+        let (ciphertext, mlkem_secret) =
+            ek.encapsulate_deterministic(&ml_kem::B32::from([9u8; 32]));
+        let mut peer_x = [0u8; 32];
+        peer_x.copy_from_slice(&client.public[1184..]);
+        let server_x = x25519_dalek::StaticSecret::from([3u8; 32]);
+        let x_secret = server_x.diffie_hellman(&x25519_dalek::PublicKey::from(peer_x));
+        let mut server_share = ciphertext.to_vec();
+        server_share.extend_from_slice(x25519_dalek::PublicKey::from(&server_x).as_bytes());
+        let mut expected = mlkem_secret.to_vec();
+        expected.extend_from_slice(x_secret.as_bytes());
+        assert_eq!(client.agree(&server_share).unwrap(), expected);
+        assert!(ephemeral(4588).unwrap().agree(&server_share[..64]).is_err());
+    }
+
+    #[test]
     fn validate_tls_fields_errors() {
         let err = |tls: TlsOptions| validate_tls_fields(&tls).unwrap_err().to_string();
         assert!(err(TlsOptions {
@@ -2257,7 +2392,7 @@ mod tests {
         })
         .contains("unknown cipher_suite"));
         assert!(err(TlsOptions {
-            curve_preferences: vec!["P521".into()],
+            curve_preferences: vec!["P999".into()],
             ..Default::default()
         })
         .contains("curve_preferences unimplemented"));
@@ -2279,12 +2414,17 @@ mod tests {
         // Configured suites/curves are honored in order.
         let params = validate_tls_fields(&TlsOptions {
             cipher_suites: vec!["TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256".into()],
-            curve_preferences: vec!["P256".into(), "X25519".into()],
+            curve_preferences: vec![
+                "P256".into(),
+                "X25519".into(),
+                "P521".into(),
+                "X25519MLKEM768".into(),
+            ],
             ..Default::default()
         })
         .unwrap();
         assert_eq!(params.suites12, vec![0xcca8]);
-        assert_eq!(params.groups, vec![23, 29]);
+        assert_eq!(params.groups, vec![23, 29, 25, 4588]);
     }
 
     #[test]

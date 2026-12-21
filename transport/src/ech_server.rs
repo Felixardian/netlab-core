@@ -461,7 +461,7 @@ fn hello_key_shares(hello: &HelloParts) -> Vec<(u16, Vec<u8>)> {
 }
 
 /// Server key share + shared secret for the selected group
-/// (x25519, X25519MLKEM768, secp256r1, secp384r1).
+/// (x25519, X25519MLKEM768, secp256r1, secp384r1, secp521r1).
 fn server_key_share(group: u16, client_share: &[u8]) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
     match group {
         29 => {
@@ -523,6 +523,30 @@ fn server_key_share(group: u16, client_share: &[u8]) -> Result<(Vec<u8>, Vec<u8>
             use p384::elliptic_curve::sec1::ToEncodedPoint;
             let public = secret.public_key().to_encoded_point(false);
             let shared = p384::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+            Ok((
+                public.as_bytes().to_vec(),
+                shared.raw_secret_bytes().as_slice().to_vec(),
+            ))
+        }
+        25 => {
+            let peer = p521::PublicKey::from_sec1_bytes(client_share)
+                .map_err(|_| msg("tls ech: bad secp521r1 share"))?;
+            // 66-byte scalar masked to 521 bits; rejection of
+            // zero / >= order is negligible-probability but
+            // retried rather than failing the handshake.
+            let mut secret = None;
+            for _ in 0..64 {
+                let mut bytes = rand_bytes(66);
+                bytes[0] &= 0x01;
+                if let Ok(candidate) = p521::SecretKey::from_slice(&bytes) {
+                    secret = Some(candidate);
+                    break;
+                }
+            }
+            let secret = secret.ok_or_else(|| msg("tls ech: secp521r1 key generation"))?;
+            use p521::elliptic_curve::sec1::ToEncodedPoint;
+            let public = secret.public_key().to_encoded_point(false);
+            let shared = p521::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
             Ok((
                 public.as_bytes().to_vec(),
                 shared.raw_secret_bytes().as_slice().to_vec(),
@@ -591,7 +615,7 @@ async fn ech_accept(
         Suite::ChaChaSha256 => 0x1303,
     };
     // Key share: prefer x25519, then X25519MLKEM768, P-256,
-    // P-384, honoring curve_preferences names.
+    // P-384, P-521, honoring curve_preferences names.
     let shares = hello_key_shares(&inner);
     let curve_allowed = |group: u16| {
         tls.curve_preferences.is_empty()
@@ -602,11 +626,12 @@ async fn ech_accept(
                     4588 => name.contains("MLKEM"),
                     23 => name.contains("P256") || name.contains("SECP256"),
                     24 => name.contains("P384") || name.contains("SECP384"),
+                    25 => name.contains("P521") || name.contains("SECP521"),
                     _ => false,
                 }
             })
     };
-    let selected = [29u16, 4588, 23, 24]
+    let selected = [29u16, 4588, 23, 24, 25]
         .into_iter()
         .filter(|group| curve_allowed(*group))
         .find_map(|group| {
@@ -997,5 +1022,31 @@ async fn ech_accept_outer(
             let config = crate::tls::tls_server_config(tls, default_alpn)?;
             crate::tls::tls_accept_alpn(Box::pin(replay(stream, raw_records)), config, None).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_key_share_secp521r1_agrees() {
+        use p521::elliptic_curve::sec1::ToEncodedPoint;
+        let mut bytes = [7u8; 66];
+        bytes[0] = 0;
+        let client_secret = p521::SecretKey::from_slice(&bytes).unwrap();
+        let client_share = client_secret
+            .public_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec();
+        let (server_share, shared) = server_key_share(25, &client_share).unwrap();
+        assert_eq!(server_share.len(), 133);
+        assert_eq!(shared.len(), 66);
+        let peer = p521::PublicKey::from_sec1_bytes(&server_share).unwrap();
+        let expected =
+            p521::ecdh::diffie_hellman(client_secret.to_nonzero_scalar(), peer.as_affine());
+        assert_eq!(shared, expected.raw_secret_bytes().as_slice());
+        assert!(server_key_share(25, &client_share[..65]).is_err());
     }
 }

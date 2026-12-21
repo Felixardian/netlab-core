@@ -203,6 +203,9 @@ pub struct Engine {
     pub(crate) netns_holder_args: Mutex<Vec<String>>,
     pub(crate) netns_holders: Mutex<Vec<netns::NetnsHolder>>,
     pub(crate) netns_started: Mutex<bool>,
+    /// Applied `set_system_proxy` guards (mixed/http inbounds,
+    /// IN-17); restored in reverse order on stop/drop.
+    pub(crate) system_proxies: Mutex<Vec<system_proxy::SystemProxyGuard>>,
     pub(crate) clash_mode: Mutex<String>,
     pub(crate) mode_list: Vec<String>,
     pub(crate) cache_file: Mutex<Option<Arc<services::CacheFile>>>,
@@ -573,3 +576,17 @@ pub(crate) struct HttpParts {
 /// Pre-match handoff for an accepted UDP flow:
 /// (leaf, matched rule, groups, target).
 pub(crate) type AcceptedUdp = (String, Option<usize>, Vec<String>, Option<Target>);
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // IN-17 safety net: restore set_system_proxy even when
+        // the host drops the engine without an explicit stop
+        // (reload creates a fresh engine; restore only touches
+        // values still equal to ours).
+        if let Ok(mut guards) = self.system_proxies.lock() {
+            for guard in guards.drain(..).collect::<Vec<_>>().iter().rev() {
+                guard.restore();
+            }
+        }
+    }
+}

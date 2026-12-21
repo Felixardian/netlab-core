@@ -152,10 +152,14 @@ async fn clash_api_http_chain() {
     assert!(body.contains("Unauthorized"), "{body}");
     let (status, body) = http(api, "GET", "/version", Some("s3cret"), None).await;
     assert_eq!(status, 200);
-    assert!(
-        body.contains(r#""version":"sing-box 1.15.0-beta.1""#),
-        "{body}"
-    );
+    // Build-injected version (SING_BOX_VERSION or crate
+    // version), not the hard-coded official baseline.
+    let version_body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let version = version_body["version"].as_str().unwrap();
+    assert!(version.starts_with("sing-box "), "{body}");
+    assert_ne!(version, "sing-box 1.15.0-beta.1", "{body}");
+    assert_eq!(version_body["premium"], true, "{body}");
+    assert_eq!(version_body["meta"], true, "{body}");
 
     // chi: known path, unregistered method (PUT /configs
     // reload is not mounted without a ConfigChecker).

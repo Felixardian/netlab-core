@@ -27,8 +27,10 @@
 //! (1.2/1.3; 1.0/1.1 rejected as rustls has no TLS<1.2),
 //! cipher_suites (Go names; TLS 1.3 suites are not configurable in
 //! Go either and unknown names error like official),
-//! curve_preferences (X25519/P256/P384 via ring; P521 and
-//! X25519MLKEM768 error explicitly), certificate/certificate_path
+//! curve_preferences (all five official values: X25519/P256/
+//! P384/X25519MLKEM768 via the aws-lc-rs provider, P521 via a
+//! p521-crate SupportedKxGroup below; unknown names error
+//! explicitly), certificate/certificate_path
 //! custom roots (replacing the pool; otherwise the top-level
 //! `certificate` store pool from cert_store.rs applies), certificate_sha256/certificate_public_key_sha256
 //! pinning, client_certificate/client_key (PKCS#8; EC/RSA/Ed25519),
@@ -818,6 +820,132 @@ fn verify_signature_with_webpki(
         .map_err(|e| rustls::Error::General(e.to_string()))
 }
 
+/// secp521r1 key exchange for rustls. The aws-lc-rs provider
+/// ships no P-521 group (rustls 0.23 kx_group: X25519, P-256,
+/// P-384, ML-KEM hybrids), while official curve_preferences
+/// accepts P521 on client and server (option/tls.go
+/// CurvePreference, common/tls std_client.go/std_server.go), so
+/// the group is implemented over the p521 crate's ECDH.
+/// Wire format is the uncompressed SEC1 point (133 bytes); the
+/// shared secret is the 66-byte big-endian x-coordinate, as in
+/// Go crypto/tls CurveP521.
+#[derive(Debug)]
+struct Secp521r1KxGroup;
+
+struct Secp521r1Active {
+    secret: p521::SecretKey,
+    public: Vec<u8>,
+}
+
+/// Fresh P-521 scalar: 66 random bytes masked to 521 bits,
+/// rejection-sampled against zero / >= group order (the order
+/// is within 2^-~260 of 2^521, so rejection is negligible).
+fn p521_secret() -> Result<p521::SecretKey, rustls::Error> {
+    for _ in 0..64 {
+        let mut bytes = [0u8; 66];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| rustls::Error::General(format!("p521 key generation: {e}")))?;
+        bytes[0] &= 0x01;
+        if let Ok(secret) = p521::SecretKey::from_slice(&bytes) {
+            return Ok(secret);
+        }
+    }
+    Err(rustls::Error::General(
+        "p521 key generation failed".to_string(),
+    ))
+}
+
+impl rustls::crypto::SupportedKxGroup for Secp521r1KxGroup {
+    fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+        use p521::elliptic_curve::sec1::ToEncodedPoint;
+        let secret = p521_secret()?;
+        let public = secret
+            .public_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec();
+        Ok(Box::new(Secp521r1Active { secret, public }))
+    }
+
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp521r1
+    }
+
+    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+}
+
+impl rustls::crypto::ActiveKeyExchange for Secp521r1Active {
+    fn complete(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+        // from_sec1_bytes validates the point is on the curve;
+        // the identity / all-zero secret is rejected explicitly.
+        let peer = p521::PublicKey::from_sec1_bytes(peer_pub_key)
+            .map_err(|_| rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare))?;
+        let shared = p521::ecdh::diffie_hellman(self.secret.to_nonzero_scalar(), peer.as_affine());
+        let secret = shared.raw_secret_bytes();
+        if secret.iter().all(|byte| *byte == 0) {
+            return Err(rustls::Error::PeerMisbehaved(
+                rustls::PeerMisbehaved::InvalidKeyShare,
+            ));
+        }
+        Ok(rustls::crypto::SharedSecret::from(secret.as_slice()))
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    fn group(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp521r1
+    }
+}
+
+static SECP521R1: Secp521r1KxGroup = Secp521r1KxGroup;
+
+/// Map official curve_preferences names to rustls kx groups in
+/// configured order (duplicates dropped, first occurrence
+/// wins). Shared by the client and server rustls paths so both
+/// accept exactly the five official values; anything else is
+/// an explicit error listing every unsupported name, never a
+/// silently narrowed list.
+fn curve_kx_groups(
+    preferences: &[String],
+) -> Result<Vec<&'static dyn rustls::crypto::SupportedKxGroup>, CoreError> {
+    let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
+    let mut unsupported = Vec::new();
+    for curve in preferences {
+        let group: &'static dyn rustls::crypto::SupportedKxGroup =
+            match curve.to_ascii_uppercase().as_str() {
+                "X25519" => rustls::crypto::aws_lc_rs::kx_group::X25519,
+                "P256" => rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+                "P384" => rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+                "P521" => &SECP521R1,
+                "X25519MLKEM768" => rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+                _ => {
+                    unsupported.push(curve.clone());
+                    continue;
+                }
+            };
+        if !groups
+            .iter()
+            .any(|existing| existing.name() == group.name())
+        {
+            groups.push(group);
+        }
+    }
+    if !unsupported.is_empty() {
+        return Err(msg(format!(
+            "tls: curve_preferences unimplemented: {}",
+            unsupported.join(", ")
+        )));
+    }
+    Ok(groups)
+}
+
 pub fn tls_client_config(
     tls: &TlsOptions,
     server: &str,
@@ -868,23 +996,7 @@ pub fn tls_client_config(
         provider.cipher_suites = suites;
     }
     if !tls.curve_preferences.is_empty() {
-        let mut groups = Vec::new();
-        let mut unsupported = Vec::new();
-        for curve in &tls.curve_preferences {
-            match curve.to_ascii_uppercase().as_str() {
-                "X25519" => groups.push(rustls::crypto::aws_lc_rs::kx_group::X25519),
-                "P256" => groups.push(rustls::crypto::aws_lc_rs::kx_group::SECP256R1),
-                "P384" => groups.push(rustls::crypto::aws_lc_rs::kx_group::SECP384R1),
-                other => unsupported.push(other.to_string()),
-            }
-        }
-        if !unsupported.is_empty() {
-            return Err(msg(format!(
-                "tls: curve_preferences unimplemented: {}",
-                unsupported.join(", ")
-            )));
-        }
-        provider.kx_groups = groups;
+        provider.kx_groups = curve_kx_groups(&tls.curve_preferences)?;
     }
     let versions: Vec<&'static rustls::SupportedProtocolVersion> = match force_versions {
         Some(v) => v.to_vec(),
@@ -1272,26 +1384,9 @@ pub fn tls_server_config(
         provider.cipher_suites = suites;
     }
     if !tls.curve_preferences.is_empty() {
-        // Same supported set and explicit-error rule as the
-        // client path: P521 / X25519MLKEM768 in a mixed list
-        // error listing them, never silently drop.
-        let mut groups = Vec::new();
-        let mut unsupported = Vec::new();
-        for curve in &tls.curve_preferences {
-            match curve.to_ascii_uppercase().as_str() {
-                "X25519" => groups.push(rustls::crypto::aws_lc_rs::kx_group::X25519),
-                "P256" => groups.push(rustls::crypto::aws_lc_rs::kx_group::SECP256R1),
-                "P384" => groups.push(rustls::crypto::aws_lc_rs::kx_group::SECP384R1),
-                _ => unsupported.push(curve.clone()),
-            }
-        }
-        if !unsupported.is_empty() {
-            return Err(msg(format!(
-                "tls: curve_preferences unimplemented: {}",
-                unsupported.join(", ")
-            )));
-        }
-        provider.kx_groups = groups;
+        // Same five-curve set and explicit-error rule as the
+        // client path (curve_kx_groups).
+        provider.kx_groups = curve_kx_groups(&tls.curve_preferences)?;
     }
     let provider = Arc::new(provider);
     let builder = rustls::ServerConfig::builder_with_provider(provider)
@@ -1676,5 +1771,108 @@ mod dispatch_tests {
         };
         assert_eq!(select_client_path(&utls("chrome"), false), expected);
         assert_eq!(select_client_path(&utls("edge"), false), expected);
+    }
+    #[test]
+    fn curve_preferences_all_five_official_values() {
+        let names: Vec<String> = ["P521", "X25519MLKEM768", "X25519", "P256", "P384", "P521"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let groups = curve_kx_groups(&names).unwrap();
+        let group_names: Vec<_> = groups.iter().map(|group| group.name()).collect();
+        assert_eq!(
+            group_names,
+            vec![
+                rustls::NamedGroup::secp521r1,
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp256r1,
+                rustls::NamedGroup::secp384r1,
+            ]
+        );
+        // Unknown names still error explicitly, listing all.
+        let err = curve_kx_groups(&["P521".into(), "P999".into(), "X448".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("P999") && err.contains("X448"), "{err}");
+    }
+
+    #[test]
+    fn p521_kx_group_agrees_and_rejects_bad_shares() {
+        use rustls::crypto::SupportedKxGroup;
+        let client = SECP521R1.start().unwrap();
+        let server = SECP521R1.start().unwrap();
+        assert_eq!(client.pub_key().len(), 133);
+        assert_eq!(client.pub_key()[0], 0x04);
+        let client_public = client.pub_key().to_vec();
+        let server_public = server.pub_key().to_vec();
+        let client_secret = client.complete(&server_public).unwrap();
+        let server_secret = server.complete(&client_public).unwrap();
+        assert_eq!(client_secret.secret_bytes().len(), 66);
+        assert_eq!(client_secret.secret_bytes(), server_secret.secret_bytes());
+        // Off-curve / truncated shares are rejected.
+        let mut bad = client_public.clone();
+        bad[100] ^= 0xff;
+        assert!(SECP521R1.start().unwrap().complete(&bad).is_err());
+        assert!(SECP521R1
+            .start()
+            .unwrap()
+            .complete(&client_public[..65])
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn p521_only_client_server_handshake() {
+        // End-to-end rustls handshake with curve_preferences
+        // pinned to P521 on both sides (TLS 1.3 and 1.2): the
+        // negotiated group can only be secp521r1.
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        for (curve, max_version, group) in [
+            ("P521", "1.3", rustls::NamedGroup::secp521r1),
+            ("P521", "1.2", rustls::NamedGroup::secp521r1),
+            ("X25519MLKEM768", "1.3", rustls::NamedGroup::X25519MLKEM768),
+        ] {
+            let server_tls = option::InboundTlsOptions {
+                enabled: true,
+                certificate: vec![cert.cert.pem()],
+                key: vec![cert.key_pair.serialize_pem()],
+                curve_preferences: vec![curve.into()],
+                max_version: max_version.into(),
+                ..Default::default()
+            };
+            let server_config = tls_server_config(&server_tls, &["h2"]).unwrap();
+            let client_tls = TlsOptions {
+                enabled: true,
+                insecure: true,
+                curve_preferences: vec![curve.into()],
+                max_version: max_version.into(),
+                ..Default::default()
+            };
+            let client_config = tls_client_config(&client_tls, "localhost", None).unwrap();
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let (client_result, server_result) = tokio::join!(
+                connector.connect(name, client_io),
+                acceptor.accept(server_io)
+            );
+            let (_client, client_session) = client_result.unwrap().into_inner();
+            let (_server, server_session) = server_result.unwrap().into_inner();
+            assert_eq!(
+                client_session
+                    .negotiated_key_exchange_group()
+                    .map(|g| g.name()),
+                Some(group),
+                "{curve} TLS {max_version}"
+            );
+            assert_eq!(
+                server_session
+                    .negotiated_key_exchange_group()
+                    .map(|g| g.name()),
+                Some(group),
+                "{curve} TLS {max_version}"
+            );
+        }
     }
 }

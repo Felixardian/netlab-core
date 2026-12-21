@@ -365,6 +365,8 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
             .await
             .map_err(|e| format!("start service: {e}"))?;
         let signal = wait_signal(&engine, &global_owned, &reload_stash).await;
+        // IN-17: restore set_system_proxy before teardown.
+        engine.stop_system_proxies();
         // Shut TUN stacks down explicitly: dropping the handles
         // neither aborts the stack tasks nor runs platform
         // teardown, so Linux auto_route rules/routes survived

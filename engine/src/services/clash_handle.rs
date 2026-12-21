@@ -153,7 +153,7 @@ impl Engine {
                     api,
                     200,
                     json!({
-                        "version": "sing-box 1.15.0-beta.1",
+                        "version": clash_version(),
                         "premium": true,
                         "meta": true,
                     }),
@@ -328,10 +328,11 @@ impl Engine {
                     let mut first = true;
                     loop {
                         tokio::time::sleep(Duration::from_secs(1)).await;
-                        let inuse = if first { 0 } else { process_memory_bytes() };
+                        let inuse = if first { 0 } else { clash_memory_inuse_bytes() };
+                        let oslimit = clash_memory_oslimit_bytes();
                         first = false;
                         let frame = websocket_frame(
-                            format!("{{\"inuse\":{inuse},\"oslimit\":0}}").as_bytes(),
+                            format!("{{\"inuse\":{inuse},\"oslimit\":{oslimit}}}").as_bytes(),
                         );
                         if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err()
                         {
@@ -350,9 +351,10 @@ impl Engine {
                     let mut first = true;
                     loop {
                         tokio::time::sleep(Duration::from_secs(1)).await;
-                        let inuse = if first { 0 } else { process_memory_bytes() };
+                        let inuse = if first { 0 } else { clash_memory_inuse_bytes() };
+                        let oslimit = clash_memory_oslimit_bytes();
                         first = false;
-                        let line = format!("{{\"inuse\":{inuse},\"oslimit\":0}}\n");
+                        let line = format!("{{\"inuse\":{inuse},\"oslimit\":{oslimit}}}\n");
                         let chunk = format!("{:x}\r\n{line}\r\n", line.len());
                         if stream.write_all(chunk.as_bytes()).await.is_err()
                             || stream.flush().await.is_err()

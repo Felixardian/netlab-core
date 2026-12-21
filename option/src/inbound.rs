@@ -603,6 +603,8 @@ pub enum InboundKind {
     Mixed {
         listen: ListenOptions,
         users: Vec<User>,
+        /// option/simple.go HTTPMixedInboundOptions.SetSystemProxy.
+        set_system_proxy: bool,
         tls: Option<InboundTlsOptions>,
         domain_resolver: Option<DomainResolver>,
     },
@@ -614,6 +616,8 @@ pub enum InboundKind {
     Http {
         listen: ListenOptions,
         users: Vec<User>,
+        /// option/simple.go HTTPInboundOptions.SetSystemProxy.
+        set_system_proxy: bool,
         tls: Option<InboundTlsOptions>,
         domain_resolver: Option<DomainResolver>,
         /// option/simple.go HTTPInboundOptions.Version (default [1,2]).
@@ -1062,12 +1066,10 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                 &keys_with(&["users", "set_system_proxy", "domain_resolver", "tls"]),
                 "mixed inbound",
             )?;
-            if get_bool(obj, "set_system_proxy") {
-                return Err(invalid("mixed inbound: set_system_proxy is unimplemented"));
-            }
             InboundKind::Mixed {
                 listen: parse_listen(obj, "mixed inbound")?,
                 users: parse_users(obj, "mixed inbound")?,
+                set_system_proxy: get_bool(obj, "set_system_proxy"),
                 tls: parse_inbound_tls(obj, "mixed inbound")?,
                 domain_resolver: opt_resolver(obj)?,
             }
@@ -1118,13 +1120,9 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             if versions.is_empty() {
                 versions = vec![1, 2];
             }
-            if get_bool(obj, "set_system_proxy") {
-                if !versions.contains(&1) && !versions.contains(&2) {
-                    return Err(invalid("set_system_proxy requires HTTP/1 or HTTP/2"));
-                }
-                return Err(invalid(
-                    "http inbound: set_system_proxy is unimplemented (no OS system-proxy integration)",
-                ));
+            if get_bool(obj, "set_system_proxy") && !versions.contains(&1) && !versions.contains(&2)
+            {
+                return Err(invalid("set_system_proxy requires HTTP/1 or HTTP/2"));
             }
             let h3_congestion_control = get_str(obj, "h3_congestion_control").unwrap_or_default();
             if obj.contains_key("h3_congestion_control") {
@@ -1143,6 +1141,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             InboundKind::Http {
                 listen: parse_listen(obj, "http inbound")?,
                 users: parse_users(obj, "http inbound")?,
+                set_system_proxy: get_bool(obj, "set_system_proxy"),
                 tls: parse_inbound_tls(obj, "http inbound")?,
                 domain_resolver: opt_resolver(obj)?,
                 versions,
@@ -2438,5 +2437,58 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
         Ok(tun)
     } else {
         Err(invalid(problems.join("; ")))
+    }
+}
+
+#[cfg(test)]
+mod set_system_proxy_tests {
+    use super::*;
+
+    fn parse_one(json: &str) -> Result<Inbound, ConfigError> {
+        let value: Value = serde_json::from_str(json).unwrap();
+        parse_inbound(&value, 0)
+    }
+
+    #[test]
+    fn mixed_and_http_accept_set_system_proxy() {
+        let mixed =
+            parse_one(r#"{"type":"mixed","listen_port":2080,"set_system_proxy":true}"#).unwrap();
+        assert!(matches!(
+            mixed.kind,
+            InboundKind::Mixed {
+                set_system_proxy: true,
+                ..
+            }
+        ));
+        let http =
+            parse_one(r#"{"type":"http","listen_port":8080,"set_system_proxy":true}"#).unwrap();
+        assert!(matches!(
+            http.kind,
+            InboundKind::Http {
+                set_system_proxy: true,
+                ..
+            }
+        ));
+        // Default stays false.
+        let plain = parse_one(r#"{"type":"mixed","listen_port":2080}"#).unwrap();
+        assert!(matches!(
+            plain.kind,
+            InboundKind::Mixed {
+                set_system_proxy: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn http3_only_set_system_proxy_errors() {
+        let error =
+            parse_one(r#"{"type":"http","listen_port":8080,"version":3,"set_system_proxy":true}"#)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("set_system_proxy requires HTTP/1 or HTTP/2"),
+            "{error}"
+        );
     }
 }

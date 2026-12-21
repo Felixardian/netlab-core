@@ -1267,22 +1267,31 @@ async fn stage5_corners_explicit_errors() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("tls_spoof"), "{err}");
-    // Server curve_preferences / cipher_suites: a mixed list
-    // errors listing the unsupported entries instead of
-    // silently narrowing (P521, unknown suite).
+    // Server curve_preferences: all five official values
+    // build (P521 via the p521 kx group, X25519MLKEM768 via
+    // aws-lc-rs); an unknown curve errors listing it instead
+    // of silently narrowing. cipher_suites likewise.
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut tls = option::InboundTlsOptions {
         enabled: true,
         certificate: vec![cert.cert.pem()],
         key: vec![cert.key_pair.serialize_pem()],
-        curve_preferences: vec!["X25519".into(), "P521".into()],
+        curve_preferences: vec![
+            "X25519".into(),
+            "P521".into(),
+            "X25519MLKEM768".into(),
+            "P256".into(),
+            "P384".into(),
+        ],
         ..Default::default()
     };
+    assert!(transport::tls::tls_server_config(&tls, &["h2"]).is_ok());
+    tls.curve_preferences = vec!["X25519".into(), "P999".into()];
     let err = transport::tls::tls_server_config(&tls, &["h2"])
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("curve_preferences") && err.contains("P521"),
+        err.contains("curve_preferences") && err.contains("P999"),
         "{err}"
     );
     tls.curve_preferences = vec!["X25519".into()];

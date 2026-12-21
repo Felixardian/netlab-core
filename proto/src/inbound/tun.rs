@@ -70,8 +70,11 @@
 //! ""/"go" (protocol/tun/inbound.go). System/mixed need a
 //! next address in the first prefix per family and a
 //! bindable interface address (the kernel listener); with
-//! `netns` they error explicitly (listener-in-netns not
-//! implemented; upstream listenNetworkNamespace).
+//! `netns` the listener socket is created inside that
+//! namespace (Linux setns, upstream listenNetworkNamespace;
+//! non-Linux errors explicitly). On Linux the device itself
+//! is created/configured inside the namespace by
+//! `engine::linux_tun` (sing-tun `netns_linux.go`).
 //!
 //! Explicit deviations / unimplemented (error, never silent):
 //! - Platform side effects split in two: host-applied fields
@@ -2718,6 +2721,38 @@ pub async fn start_tun_platform_applied(
     start_tun_inner(engine, tag, options, channel, true, handled_fields).await
 }
 
+/// Bind the system/mixed stack kernel listener on the tun
+/// interface address (sing-tun `stack_system.go` start),
+/// retrying transient failures 3 times. With `netns` the
+/// socket is created inside that namespace (Linux setns in
+/// `common::bind_tcp_listener`; non-Linux errors explicitly).
+async fn bind_system_listener(
+    interface: IpAddr,
+    netns: Option<&str>,
+) -> Result<tokio::net::TcpListener, CoreError> {
+    let dialer = common::DialerOptions {
+        netns: netns.map(str::to_string),
+        ..Default::default()
+    };
+    let mut last_error = None;
+    for _ in 0..3 {
+        match common::bind_tcp_listener(std::net::SocketAddr::new(interface, 0), &dialer).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) => {
+                // retryableListenError: only EADDRNOTAVAIL
+                // retries (address not yet assigned).
+                let retryable = error.raw_os_error() == Some(99);
+                last_error = Some(error);
+                if !retryable {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+    Err(msg(last_error.map(|e| e.to_string()).unwrap_or_default()))
+}
+
 async fn start_tun_inner(
     engine: Arc<dyn DialContext>,
     tag: &str,
@@ -2760,17 +2795,12 @@ async fn start_tun_inner(
         ));
     }
     // System/mixed bind the kernel listener on the interface
-    // address; inside a named netns that listener must live
-    // in the namespace (upstream listenNetworkNamespace),
-    // which is not implemented — explicit error, no silent
-    // host-namespace bind.
-    if kind.kernel_tcp() && options.netns.is_some() {
-        return Err(msg(format!(
-            "tun inbound {tag}: stack={} with netns is not implemented \
-             (kernel listener must bind inside the namespace)",
-            kind.name()
-        )));
-    }
+    // address; with `netns` the socket is created inside the
+    // named namespace (upstream listenNetworkNamespace via
+    // common/listener), so it only sees the tun interface
+    // there. Non-Linux netns errors explicitly in
+    // common::bind_tcp_listener; a host platform that does not
+    // declare `netns` handled already errored above.
     let mut system_listeners: Vec<(bool, tokio::net::TcpListener)> = Vec::new();
     let system = if kind.kernel_tcp() {
         let addresses = system_addresses(&options.address)
@@ -2784,39 +2814,16 @@ async fn start_tun_inner(
             (true, addresses.v6.map(|(a, _)| IpAddr::V6(a))),
         ] {
             let Some(interface) = pair else { continue };
-            let mut last_error = None;
-            let mut bound = None;
-            for _ in 0..3 {
-                match tokio::net::TcpListener::bind((interface, 0)).await {
-                    Ok(listener) => {
-                        bound = Some(listener);
-                        break;
-                    }
-                    Err(error) => {
-                        // retryableListenError: only
-                        // EADDRNOTAVAIL retries (address not
-                        // yet assigned by the platform).
-                        let retryable = error.raw_os_error() == Some(99);
-                        last_error = Some(error);
-                        if !retryable {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    }
-                }
-            }
-            let listener = match bound {
-                Some(listener) => listener,
-                None => {
-                    return Err(msg(format!(
-                        "tun inbound {tag}: stack={} listen on {interface}: {} \
+            let listener = bind_system_listener(interface, options.netns.as_deref())
+                .await
+                .map_err(|error| {
+                    msg(format!(
+                        "tun inbound {tag}: stack={} listen on {interface}: {error} \
                          (the interface address must be local to this process; \
                          on Linux the TUN address must be assigned before start)",
-                        kind.name(),
-                        last_error.map(|e| e.to_string()).unwrap_or_default()
-                    )));
-                }
-            };
+                        kind.name()
+                    ))
+                })?;
             let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
             if v6 {
                 port6 = port;
@@ -2984,6 +2991,26 @@ mod dns_hijack_tests {
             Ok(n) => panic!("unexpected {n} bytes from idle fd channel"),
             Err(error) => panic!("fd not closed after host drop: {error}"),
         }
+    }
+
+    #[tokio::test]
+    async fn system_listener_netns_bind() {
+        // No netns: plain bind on loopback works.
+        let listener = super::bind_system_listener("127.0.0.1".parse().unwrap(), None)
+            .await
+            .unwrap();
+        assert_ne!(listener.local_addr().unwrap().port(), 0);
+        // Bogus netns: explicit error naming the namespace,
+        // never a silent host-namespace bind. (Non-Linux:
+        // "`netns` is only supported on Linux".)
+        let error = super::bind_system_listener(
+            "127.0.0.1".parse().unwrap(),
+            Some("/nonexistent-netns-xyz"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("netns"), "{error}");
     }
 
     #[test]

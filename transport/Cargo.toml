@@ -39,8 +39,12 @@ serde_json = { workspace = true }
 x25519-dalek = { workspace = true }
 p256 = { workspace = true }
 p384 = { workspace = true }
+p521 = { workspace = true }
 ml-kem = { workspace = true }
 boring = { workspace = true, optional = true }
 tokio-boring = { workspace = true, optional = true }
 boring-sys = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }

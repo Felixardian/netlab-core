@@ -6,29 +6,146 @@ use super::*;
 
 // ---- process figures (Go runtime equivalents) ----
 
-/// In-use memory figure for clash_api /memory, observability
-/// status/metrics and debug /debug/memory. Upstream reports
-/// Go MemStats (StackInuse+HeapInuse+HeapIdle-HeapReleased);
-/// this kernel reports resident set size instead (stated
-/// deviation, same order of magnitude for panels).
+/// Resident set size for observability status/metrics and
+/// debug /debug/memory (VmRSS on Linux, 0 elsewhere).
 pub(crate) fn process_memory_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Ok(kb) = rest.trim().trim_end_matches("kB").trim().parse::<u64>() {
-                        return kb * 1024;
-                    }
-                }
-            }
-        }
-        0
+        std::fs::read_to_string("/proc/self/status")
+            .map(|status| status_field_bytes(&status, "VmRSS:"))
+            .unwrap_or(0)
     }
     #[cfg(not(target_os = "linux"))]
     {
         0
     }
+}
+
+/// One `Name:   1234 kB` field of /proc/self/status, in bytes
+/// (0 when absent or unparsable).
+fn status_field_bytes(status: &str, name: &str) -> u64 {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(name) {
+            if let Ok(kb) = rest.trim().trim_end_matches("kB").trim().parse::<u64>() {
+                return kb * 1024;
+            }
+        }
+    }
+    0
+}
+
+/// clash_api in-use memory approximation of the official Go
+/// formula (experimental/clashapi api_meta.go inuseMemory:
+/// StackInuse + HeapInuse + HeapIdle - HeapReleased, i.e.
+/// resident heap/stack the runtime retains, excluding code
+/// and file mappings). The Linux analogue is RssAnon
+/// (anonymous resident pages: allocator arenas + thread
+/// stacks); kernels without RssAnon fall back to
+/// VmRSS - RssFile - RssShmem, then to plain VmRSS. Still an
+/// approximation (stated deviation): allocator-retained free
+/// pages count as in use, matching HeapIdle-HeapReleased.
+pub(crate) fn clash_memory_inuse_from_status(status: &str) -> u64 {
+    let anon = status_field_bytes(status, "RssAnon:");
+    if anon > 0 {
+        return anon;
+    }
+    let rss = status_field_bytes(status, "VmRSS:");
+    let file = status_field_bytes(status, "RssFile:");
+    let shmem = status_field_bytes(status, "RssShmem:");
+    if file > 0 || shmem > 0 {
+        return rss.saturating_sub(file).saturating_sub(shmem);
+    }
+    rss
+}
+
+/// clash_api /memory `inuse` and /connections `memory`.
+pub(crate) fn clash_memory_inuse_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .map(|status| clash_memory_inuse_from_status(&status))
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Parse a cgroup memory limit file body: "max" (v2) and the
+/// v1 near-2^63 sentinel mean unlimited (None).
+fn parse_cgroup_memory_limit(body: &str) -> Option<u64> {
+    let value: u64 = body.trim().parse().ok()?;
+    if value >= (1u64 << 60) {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// clash_api /memory `oslimit`: the tightest finite cgroup
+/// memory limit on this process (v2 memory.max, else v1
+/// memory.limit_in_bytes), walking from the process cgroup up
+/// to the root; 0 when unlimited or unknown, matching the
+/// official no-limit report.
+pub(crate) fn clash_memory_oslimit_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut limits: Vec<u64> = Vec::new();
+        // v2: "0::/path" in /proc/self/cgroup.
+        if let Ok(cgroup) = std::fs::read_to_string("/proc/self/cgroup") {
+            for line in cgroup.lines() {
+                if let Some(path) = line.strip_prefix("0::") {
+                    let mut dir = format!("/sys/fs/cgroup{}", path.trim());
+                    loop {
+                        if let Ok(body) = std::fs::read_to_string(format!("{dir}/memory.max")) {
+                            if let Some(limit) = parse_cgroup_memory_limit(&body) {
+                                limits.push(limit);
+                            }
+                        }
+                        if dir == "/sys/fs/cgroup" {
+                            break;
+                        }
+                        match dir.rfind('/') {
+                            Some(idx) if idx >= "/sys/fs/cgroup".len() => dir.truncate(idx),
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+        if limits.is_empty() {
+            if let Ok(body) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+            {
+                if let Some(limit) = parse_cgroup_memory_limit(&body) {
+                    limits.push(limit);
+                }
+            }
+        }
+        limits.into_iter().min().unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// clash_api /version string. The version is injected at
+/// build time (engine/build.rs: $SING_BOX_VERSION, falling
+/// back to the crate version) instead of hard-coding the
+/// official baseline release; a leading `v` on a release tag
+/// is stripped to keep the official `sing-box X.Y.Z` shape.
+pub(crate) fn clash_version() -> String {
+    clash_version_string(env!("SING_BOX_BUILD_VERSION"))
+}
+
+pub(crate) fn clash_version_string(injected: &str) -> String {
+    let version = injected.trim();
+    let version = match version.strip_prefix('v') {
+        Some(rest) if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) => rest,
+        _ => version,
+    };
+    format!("sing-box {version}")
 }
 
 /// Virtual memory size (v2ray GetSysStats Sys equivalent).
@@ -193,4 +310,54 @@ pub(crate) fn base64_raw_url_decode(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clash_memory_formula_prefers_anon_rss() {
+        // Go inuseMemory analogue: anonymous resident pages
+        // (heap + stacks retained), not file-backed mappings.
+        let status = "VmRSS:\t  102400 kB\nRssAnon:\t   61440 kB\nRssFile:\t   40960 kB\nRssShmem:\t       0 kB\n";
+        assert_eq!(clash_memory_inuse_from_status(status), 61440 * 1024);
+        // No RssAnon (old kernel): VmRSS minus file/shmem.
+        let status = "VmRSS:\t  102400 kB\nRssFile:\t   40960 kB\nRssShmem:\t    1024 kB\n";
+        assert_eq!(
+            clash_memory_inuse_from_status(status),
+            (102400 - 40960 - 1024) * 1024
+        );
+        // Bare VmRSS only, and empty status.
+        assert_eq!(
+            clash_memory_inuse_from_status("VmRSS:\t  2048 kB\n"),
+            2048 * 1024
+        );
+        assert_eq!(clash_memory_inuse_from_status(""), 0);
+    }
+
+    #[test]
+    fn cgroup_memory_limit_parsing() {
+        assert_eq!(parse_cgroup_memory_limit("max\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("536870912\n"), Some(536870912));
+        // v1 unlimited sentinel.
+        assert_eq!(parse_cgroup_memory_limit("9223372036854771712\n"), None);
+        assert_eq!(parse_cgroup_memory_limit(""), None);
+    }
+
+    #[test]
+    fn clash_version_uses_build_injection() {
+        assert_eq!(clash_version_string("1.2.3"), "sing-box 1.2.3");
+        assert_eq!(
+            clash_version_string("v1.2.3-beta.1"),
+            "sing-box 1.2.3-beta.1"
+        );
+        assert_eq!(clash_version_string(" 0.1.0 "), "sing-box 0.1.0");
+        // The compiled-in value is the build injection (crate
+        // version unless SING_BOX_VERSION was set), never the
+        // hard-coded official baseline.
+        let version = clash_version();
+        assert!(version.starts_with("sing-box "), "{version}");
+        assert_ne!(version, "sing-box 1.15.0-beta.1");
+    }
 }

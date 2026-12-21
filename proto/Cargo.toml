@@ -25,6 +25,7 @@ getrandom = { workspace = true }
 blake3 = { workspace = true }
 ml-kem = { workspace = true }
 x25519-dalek = { workspace = true }
+p521 = { workspace = true }
 aes = { workspace = true }
 sha3 = { workspace = true }
 quinn = { workspace = true }
