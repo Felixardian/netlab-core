@@ -5356,6 +5356,12 @@ pub async fn start_client(
     let mut msk: Option<[u8; 64]> = None;
     let mut mschap_expected: Option<String> = None;
     let mut responder_verified = false;
+    // IDr from the first IKE_AUTH response. With EAP the
+    // final response need not repeat it (strongSwan sends
+    // IDr only in the first response; RFC 7296 §2.16 final
+    // AUTH is still computed over that IDr), so the MSK
+    // verification below reuses the stashed body.
+    let mut responder_id_body: Option<Vec<u8>> = None;
     let mut mobike_supported = false;
     let mut peer_additional: Vec<IpAddr> = Vec::new();
     let mut message_id = auth_message_id;
@@ -5417,6 +5423,7 @@ pub async fn start_client(
                 &server_roots,
                 &expected_server_id,
             )?;
+            responder_id_body = Some(id_r.body.clone());
             responder_verified = true;
         }
         if find(PL_SA).is_some() {
@@ -5425,10 +5432,27 @@ pub async fn start_client(
                 let msk =
                     msk.ok_or_else(|| msg("ikev2-client: final IKE_AUTH before EAP completed"))?;
                 let auth = find(PL_AUTH).ok_or_else(|| msg("ikev2-client: missing final AUTH"))?;
-                let id_r = find(PL_IDR).ok_or_else(|| msg("ikev2-client: missing IDr"))?;
+                // IDr may be omitted in the EAP final
+                // response (strongSwan); reuse the first
+                // response's IDr. If repeated, it must match.
+                let id_r_body = match find(PL_IDR) {
+                    Some(id_r) => {
+                        if let Some(first) = &responder_id_body {
+                            if *first != id_r.body {
+                                return Err(msg(
+                                    "ikev2-client: IDr changed between IKE_AUTH responses",
+                                ));
+                            }
+                        }
+                        id_r.body.clone()
+                    }
+                    None => responder_id_body
+                        .clone()
+                        .ok_or_else(|| msg("ikev2-client: missing IDr"))?,
+                };
                 let mut signed_r = message2.clone();
                 signed_r.extend_from_slice(&nonce_i);
-                signed_r.extend_from_slice(&prf(&keys.sk_pr, &id_r.body));
+                signed_r.extend_from_slice(&prf(&keys.sk_pr, &id_r_body));
                 if !verify_auth(&msk, &signed_r, auth) {
                     return Err(msg(
                         "ikev2-client: responder final AUTH (EAP MSK) verification failed",
