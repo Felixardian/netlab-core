@@ -91,9 +91,14 @@ at negotiated TLS 1.3 in every verification mode, including
 `insecure` and correct-pin. The feature is forwarded through engine/box/ffi (both
 `legacy-tls` and `boring-utls`, default off; a default
 build links neither backend) and gated in CI by the
-tls-contract `legacy-tls`, `legacy-boring-both` (both
-backends linked together, forwarding + default-off
-zero-increment guard) and `android-legacy-tls`
+tls-contract `legacy-tls`, `legacy-boring-both`
+(`legacy-tls` and `boring-utls` are mutually exclusive --
+vendored OpenSSL and BoringSSL export the same
+SSL_*/EVP_* symbols and cannot link into one binary,
+verified by duplicate-symbol link failure; enabling both
+is an explicit compile error, gated by that job together
+with the forwarding + default-off zero-increment guard)
+and `android-legacy-tls`
 (aarch64-linux-android ffi `.so` build+link with vendored
 OpenSSL) jobs; its status is
 `IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`

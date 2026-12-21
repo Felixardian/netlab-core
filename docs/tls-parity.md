@@ -82,8 +82,10 @@ row below claims official interop. Rows marked "unit" are
   OpenSSL/BoringSSL）；tls-contract 门禁含 legacy-tls
   job（clippy + 契约 + transport lib 全量，s_server
   互通强制不跳过，CI 已首绿含弱证书 guard）、
-  legacy-boring-both job（双开链接 + 转发 +
-  默认零增量 guard）与 android-legacy-tls job
+  legacy-boring-both job（双开实测不可同二进制链接：
+  OpenSSL/BoringSSL 同名符号 duplicate symbol，双开为
+  显式 compile_error 互斥；该 job 门禁互斥报错 +
+  各自转发 + 默认零增量 guard）与 android-legacy-tls job
   （NDK aarch64 ffi `.so` 编译+链接，vendored
   OpenSSL）。真机 legacy 连接/协商未验，保留至实测。
 - ECH+uTLS、cipher/curve+指纹从"静默忽略"变为明确报错：

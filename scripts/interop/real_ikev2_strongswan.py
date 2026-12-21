@@ -54,15 +54,16 @@ ECHO_IP = "10.99.0.1"
 SERVER_ID = "vpn.example.com"
 CLIENT_ID = "client.example.com"
 PSK = "real-interop-psk-secret"
-# Private vici socket/pid for the charon this script starts.
 # The runner image's system strongSwan service can restart
 # its own charon and replace /var/run/charon.vici, after
 # which swanctl gets "Connection refused" against the stale
 # socket file while our charon (and the IKE SA) is still
 # alive (dispatches 50863498736/50865050322: data checks
-# passed, --list-sas could not connect). Isolate ours.
-VICI_SOCKET = "/var/run/charon-interop.vici"
-VICI_URI = f"unix://{VICI_SOCKET}"
+# passed, --list-sas could not connect). A private vici
+# socket path is not an option: Ubuntu's AppArmor profile
+# for charon only permits binding the default path
+# (dispatch 50867851840: Permission denied). So main()
+# stops and masks the system units instead.
 
 
 def swanctl_conf(auth, child_rekey="120s", ike_rekey="300s"):
@@ -174,7 +175,7 @@ secrets {
 """)
     sudo(["install", "-m", "0644", str(conf),
           "/etc/swanctl/swanctl.conf"])
-    out = sudo(["swanctl", "--uri", VICI_URI, "--load-all", "--noprompt"],
+    out = sudo(["swanctl", "--load-all", "--noprompt"],
                timeout=30).stdout
     log(f"swanctl --load-all ({auth}):\n{out.strip()}")
     require("loaded connection 'interop'" in out
@@ -190,7 +191,7 @@ def require_algorithms():
     libstrongswan-standard-plugins) selects AES_GCM_16 and
     then fails IKE_AUTH key derivation. Fail here instead,
     naming the missing algorithm."""
-    out = sudo(["swanctl", "--uri", VICI_URI, "--list-algs"], timeout=30,
+    out = sudo(["swanctl", "--list-algs"], timeout=30,
                check=False)
     algs = out.stdout + out.stderr
     log(f"swanctl --list-algs:\n{algs.strip()}")
@@ -214,7 +215,7 @@ def list_sas():
     # callers' ESTABLISHED/INSTALLED assertions are unchanged.
     last = ""
     for attempt in range(10):
-        proc = sudo(["swanctl", "--uri", VICI_URI, "--list-sas"], timeout=30,
+        proc = sudo(["swanctl", "--list-sas"], timeout=30,
                     check=False)
         if proc.stdout.strip():
             return proc.stdout
@@ -415,10 +416,6 @@ def main():
     logging_conf = work / "charon-logging.conf"
     logging_conf.write_text("""
 charon {
-    pid_file = /var/run/charon-interop.pid
-    vici {
-        socket = unix:///var/run/charon-interop.vici
-    }
     filelog {
         stderr {
             time_format = %b %e %T
@@ -438,11 +435,10 @@ charon {
     # vary by packaging).
     for unit in ("strongswan", "strongswan-starter", "ipsec"):
         sudo(["systemctl", "stop", unit], check=False)
+        sudo(["systemctl", "mask", unit], check=False)
     sudo(["pkill", "-x", "charon"], check=False)
     sudo(["rm", "-f", "/var/run/charon.pid",
-          "/var/run/charon.vici",
-          "/var/run/charon-interop.pid", VICI_SOCKET],
-         check=False)
+          "/var/run/charon.vici"], check=False)
     time.sleep(1)
     charon_proc = Proc(
         "charon",
@@ -451,7 +447,7 @@ charon {
     try:
         # Wait for the vici socket swanctl talks to.
         deadline = time.time() + 30
-        while not Path(VICI_SOCKET).exists():
+        while not Path("/var/run/charon.vici").exists():
             require(time.time() < deadline,
                     "charon vici socket did not appear in 30s; "
                     f"stdout log:\n{charon_proc.log_text()[-2000:]}")
@@ -469,7 +465,7 @@ charon {
         run_auth_case(args.rust_bin, work, pki, echo, "eap-tls")
         wrong_psk_case(args.rust_bin, work, pki, echo)
     finally:
-        sudo(["swanctl", "--uri", VICI_URI, "--terminate", "--ike", "interop"],
+        sudo(["swanctl", "--terminate", "--ike", "interop"],
              check=False)
         sudo(["pkill", "-x", "charon"], check=False)
         charon_proc.stop(timeout=5)

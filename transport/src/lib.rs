@@ -5,6 +5,21 @@
 //! SBR xhttp), multiplex sessions (sing-mux), QUIC datagram
 //! helpers, userspace IP stack device.
 
+// The two optional native TLS backends cannot coexist in one
+// binary: vendored OpenSSL (legacy-tls) and BoringSSL
+// (boring-utls) export the same SSL_*/EVP_*/BN_* symbols, so
+// linking both fails with duplicate-symbol errors (verified
+// in CI, tls-contract legacy-boring-both job). Fail at
+// compile time with the reason instead of a linker dump;
+// symbol-prefixing one library is the (unimplemented) route
+// to lifting this.
+#[cfg(all(feature = "legacy-tls", feature = "boring-utls"))]
+compile_error!(
+    "features `legacy-tls` and `boring-utls` are mutually exclusive: \
+     vendored OpenSSL and BoringSSL export the same SSL_*/EVP_* symbols \
+     and cannot link into one binary; enable at most one"
+);
+
 pub mod bbr_profile;
 #[cfg(feature = "boring-utls")]
 pub mod boring_utls;
