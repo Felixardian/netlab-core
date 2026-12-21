@@ -71,8 +71,9 @@ row below claims official interop. Rows marked "unit" are
 - QUIC 入口无握手后 Validator（quinn 不暴露协商版本；
   配置 offer 已限定为 1.3 且与 bounds 求交）。
 - BoringSSL 路径默认 feature 关；开启时协商结果已回报
-  Validator，但本机未编译验证 boring feature（见 commit
-  报告的 clippy 范围）。
+  Validator，tls-contract 门禁的 boring-utls job 编译并跑
+  契约测试（transport/tests/tls_contract.rs，含六例版本
+  矩阵、七类入口、validator 拒绝行）。
 - ECH+uTLS、cipher/curve+指纹从"静默忽略"变为明确报错：
   官方 uTLS 能同时做 ECH+指纹，这是与官方的行为偏差，
   以显式错误呈现而非假装支持，后续如需对齐应在 custom
