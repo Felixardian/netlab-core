@@ -13,6 +13,8 @@ pub mod cert_provider;
 pub mod cert_store;
 pub mod ech_server;
 pub mod hpke;
+#[cfg(feature = "legacy-tls")]
+pub mod legacy_tls;
 pub mod mux;
 pub mod packet_io;
 pub mod qpack;

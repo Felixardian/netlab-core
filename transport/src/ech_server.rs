@@ -906,14 +906,57 @@ async fn ech_accept(
 
 /// Accept one inbound TLS connection honoring server ECH.
 /// Without ECH this is tls_server_config + tls_accept_alpn.
+/// Explicit min_version/max_version 1.0/1.1 dispatches to the
+/// optional legacy backend (feature `legacy-tls`, default
+/// off) before either; the default minimum stays TLS 1.2.
 pub async fn tls_accept_options(
     stream: BoxStream,
     tls: &option::InboundTlsOptions,
     default_alpn: &[&str],
     handshake_timeout: Option<std::time::Duration>,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
-    // Unified inbound version pre-check (min > max, legacy
-    // ceiling) before reading any ClientHello byte.
+    // Unified inbound version resolution before reading any
+    // ClientHello byte: an explicit TLS 1.0/1.1 bound routes
+    // to the OpenSSL legacy backend (conflicts and the
+    // feature gate error explicitly, no downgrade); every
+    // other range goes through resolve_server_versions
+    // (min > max errors instead of one bound winning).
+    if crate::tls::legacy_version_requested(&tls.min_version, &tls.max_version) {
+        crate::tls::check_legacy_version_pair(&tls.min_version, &tls.max_version)?;
+        let mut conflicts = Vec::new();
+        if tls.ech_enabled {
+            conflicts.push("ech");
+        }
+        if tls.reality.as_ref().is_some_and(|r| r.enabled) {
+            conflicts.push("reality");
+        }
+        if !conflicts.is_empty() {
+            return Err(msg(format!(
+                "tls: min_version/max_version {} cannot be combined with {} (legacy TLS backend)",
+                if tls.min_version.is_empty() {
+                    tls.max_version.as_str()
+                } else {
+                    tls.min_version.as_str()
+                },
+                conflicts.join(", ")
+            )));
+        }
+        #[cfg(not(feature = "legacy-tls"))]
+        return Err(crate::tls::legacy_tls_unavailable_error(
+            &tls.min_version,
+            &tls.max_version,
+        ));
+        #[cfg(feature = "legacy-tls")]
+        {
+            let accept = crate::legacy_tls::accept_legacy(stream, tls, default_alpn);
+            return match handshake_timeout {
+                Some(timeout) if !timeout.is_zero() => tokio::time::timeout(timeout, accept)
+                    .await
+                    .map_err(|_| msg("tls: handshake timeout"))?,
+                _ => accept.await,
+            };
+        }
+    }
     crate::tls_dispatch::resolve_server_versions(&tls.min_version, &tls.max_version)?;
     if !tls.ech_enabled {
         let config = crate::tls::tls_server_config(tls, default_alpn)?;

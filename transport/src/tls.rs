@@ -7,8 +7,9 @@
 //! and each layer is verified separately. The resolver picks
 //! exactly one backend — rustls (plain + ECH), BoringSSL uTLS
 //! (chrome/edge, feature `boring-utls`), hand-written TLS 1.3
-//! (REALITY/Vision/other fingerprints) or the unenabled
-//! OpenSSL legacy slot (TLS < 1.2) — and errors pre-handshake
+//! (REALITY/Vision/other fingerprints) or the optional
+//! OpenSSL legacy backend (explicit TLS 1.0/1.1, feature
+//! `legacy-tls`) — and errors pre-handshake
 //! on any combination that backend cannot honor (ECH+uTLS,
 //! max_version 1.2 on the TLS-1.3-only path, min > max, ...).
 //! There is no failure fallback, downgrade retry or backend
@@ -24,10 +25,19 @@
 //! kernel_tx/kernel_rx (kTLS) and non-go engines (apple/windows
 //! platform TLS) error explicitly listing all that are set.
 //!
+//! Explicit min_version/max_version 1.0/1.1 (either bound) is
+//! how a config reaches the OpenSSL 3 legacy backend
+//! (legacy_tls.rs, feature `legacy-tls`, default off): the
+//! resolver routes it there and errors naming the feature
+//! when the feature is not compiled in. The default minimum
+//! stays TLS 1.2; nothing retries a failed 1.2+ handshake on
+//! the legacy backend. ECH/uTLS/REALITY/Vision combined with
+//! 1.0/1.1 error explicitly instead of dropping a field.
+//!
 //! rustls path honors: server_name/disable_sni (SNI omitted,
 //! verification against server_name like official
 //! InsecureServerNameToVerify), insecure, alpn, min/max_version
-//! (1.2/1.3; 1.0/1.1 rejected as rustls has no TLS<1.2),
+//! (1.2/1.3 on this path; 1.0/1.1 dispatch to legacy above),
 //! cipher_suites (Go names; TLS 1.3 suites are not configurable in
 //! Go either and unknown names error like official),
 //! curve_preferences (all five official values: X25519/P256/
@@ -120,7 +130,11 @@ pub fn pem_blocks(pem: &str, kind: &str) -> Vec<Vec<u8>> {
     out
 }
 
-fn read_pem_source(inline: &[String], path: &str, what: &str) -> Result<Option<String>, CoreError> {
+pub(crate) fn read_pem_source(
+    inline: &[String],
+    path: &str,
+    what: &str,
+) -> Result<Option<String>, CoreError> {
     if !inline.is_empty() {
         return Ok(Some(inline.join("\n")));
     }
@@ -305,6 +319,133 @@ fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreError> {
     }
 }
 
+/// True when min/max_version explicitly names TLS 1.0/1.1, the
+/// only trigger for the optional legacy backend
+/// (legacy_tls.rs). Empty (the default) never triggers it, so
+/// the default minimum stays TLS 1.2 on every other path.
+pub fn legacy_version_requested(min_version: &str, max_version: &str) -> bool {
+    matches!(min_version, "1.0" | "1.1") || matches!(max_version, "1.0" | "1.1")
+}
+
+fn tls_version_rank(value: &str) -> Option<u8> {
+    match value {
+        "1.0" => Some(0),
+        "1.1" => Some(1),
+        "1.2" => Some(2),
+        "1.3" => Some(3),
+        _ => None,
+    }
+}
+
+/// Validate a legacy-triggering min/max pair: both values must
+/// be known versions and min must not exceed max. (Option
+/// parsing already rejects unknown versions; programmatic
+/// TlsOptions can still carry them.)
+pub(crate) fn check_legacy_version_pair(
+    min_version: &str,
+    max_version: &str,
+) -> Result<(), CoreError> {
+    for (field, value) in [("min_version", min_version), ("max_version", max_version)] {
+        if !value.is_empty() && tls_version_rank(value).is_none() {
+            return Err(msg(format!("tls: unknown {field}: {value}")));
+        }
+    }
+    if let (Some(min), Some(max)) = (tls_version_rank(min_version), tls_version_rank(max_version)) {
+        if min > max {
+            return Err(msg("tls: min_version greater than max_version"));
+        }
+    }
+    Ok(())
+}
+
+/// Error for an explicit TLS 1.0/1.1 request in a build
+/// without the legacy backend. Names the feature so the fix
+/// is discoverable from the message alone.
+pub fn legacy_tls_unavailable_error(min_version: &str, max_version: &str) -> CoreError {
+    let (field, value) = if matches!(min_version, "1.0" | "1.1") {
+        ("min_version", min_version)
+    } else {
+        ("max_version", max_version)
+    };
+    msg(format!(
+        "tls: {field} {value} requires the `legacy-tls` Cargo feature of sing-box-transport (optional TLS 1.0/1.1 legacy backend, default off); this build's minimum is TLS 1.2"
+    ))
+}
+
+/// Capability descriptor for one TLS backend, mirroring the
+/// Capability Resolver's routing table (tls_dispatch.rs,
+/// which decides): a config's version range / feature
+/// combination lands on exactly one backend or an explicit
+/// error. `available` is compile-time
+/// truth for this build (feature on/off); `excludes` names
+/// the config features this backend cannot combine with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsBackendCapability {
+    /// Stable backend name: "rustls", "handwritten-tls13",
+    /// "boring-utls", or "legacy-openssl".
+    pub name: &'static str,
+    /// Lowest negotiable version, "1.0".."1.3".
+    pub min_version: &'static str,
+    /// Highest negotiable version, "1.0".."1.3".
+    pub max_version: &'static str,
+    pub client: bool,
+    pub server: bool,
+    /// Cargo feature gating this backend, if any.
+    pub feature: Option<&'static str>,
+    /// Whether this build compiled the backend in.
+    pub available: bool,
+    /// Config features that must not combine with it.
+    pub excludes: &'static [&'static str],
+}
+
+/// Capabilities of all four TLS backends in dispatch order
+/// (legacy is explicit-only and never a fallback; see
+/// `legacy_version_requested`).
+pub fn tls_backend_capabilities() -> [TlsBackendCapability; 4] {
+    [
+        TlsBackendCapability {
+            name: "rustls",
+            min_version: "1.2",
+            max_version: "1.3",
+            client: true,
+            server: true,
+            feature: None,
+            available: true,
+            excludes: &["reality", "vision splice"],
+        },
+        TlsBackendCapability {
+            name: "handwritten-tls13",
+            min_version: "1.3",
+            max_version: "1.3",
+            client: true,
+            server: true,
+            feature: None,
+            available: true,
+            excludes: &["ech"],
+        },
+        TlsBackendCapability {
+            name: "boring-utls",
+            min_version: "1.2",
+            max_version: "1.3",
+            client: true,
+            server: false,
+            feature: Some("boring-utls"),
+            available: cfg!(feature = "boring-utls"),
+            excludes: &["ech", "reality", "vision splice", "legacy version"],
+        },
+        TlsBackendCapability {
+            name: "legacy-openssl",
+            min_version: "1.0",
+            max_version: "1.3",
+            client: true,
+            server: true,
+            feature: Some("legacy-tls"),
+            available: cfg!(feature = "legacy-tls"),
+            excludes: &["ech", "utls", "reality", "vision splice", "quic", "dtls"],
+        },
+    ]
+}
+
 /// common/tls client entry: server_name defaults to the server.
 pub async fn tls_wrap(
     stream: BoxStream,
@@ -325,13 +466,39 @@ pub async fn tls_wrap_alpn(
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     // Capability resolution first: unsupported combinations
     // error before ECH query, fragmentation or any handshake
-    // byte (tls_dispatch.rs).
+    // byte (tls_dispatch.rs). An explicit TLS 1.0/1.1 bound
+    // resolves to the OpenSSL legacy backend here (feature
+    // `legacy-tls`; without it the resolver already errored
+    // naming the feature) and runs only there — checked
+    // before the ECH query so a conflicting config fails
+    // without a DNS fetch, and never reached by retrying a
+    // failed TLS 1.2+ handshake (no downgrade).
     let vision = common::current_vision_splice().is_some();
-    let _ = crate::tls_dispatch::resolve(
+    let resolved_pre = crate::tls_dispatch::resolve(
         tls,
         server,
         &crate::tls_dispatch::ResolveContext::tcp(vision),
     )?;
+    if resolved_pre.backend == crate::tls_dispatch::TlsBackend::OpenSslLegacy {
+        #[cfg(not(feature = "legacy-tls"))]
+        return Err(legacy_tls_unavailable_error(
+            &tls.min_version,
+            &tls.max_version,
+        ));
+        #[cfg(feature = "legacy-tls")]
+        {
+            let stream = maybe_fragment(stream, tls);
+            let handshake = async {
+                let (stream, alpn, negotiated) =
+                    crate::legacy_tls::dial_legacy(stream, tls, server).await?;
+                resolved_pre.validate_handshake_result(&negotiated)?;
+                Ok((stream, alpn))
+            };
+            return tokio::time::timeout(resolved_pre.handshake_timeout, handshake)
+                .await
+                .map_err(|_| msg("tls: handshake timeout"))?;
+        }
+    }
     // Query-only ECH: fetch the config list from DNS HTTPS
     // before the handshake (common/tls/ech.go).
     let resolved_tls = resolve_ech_query(tls, server).await?;
@@ -371,9 +538,22 @@ pub async fn tls_wrap_alpn(
                     rustls_wrap_exporter(stream, tls, server, None).await?;
                 (stream, negotiated)
             }
+            // The pre-ECH resolution above already dispatched
+            // legacy configs; reaching here means the ECH
+            // query result changed the bounds, which it must
+            // not do silently — run the same backend or error
+            // naming the feature, never a substitute.
+            #[cfg(feature = "legacy-tls")]
             crate::tls_dispatch::TlsBackend::OpenSslLegacy => {
-                return Err(msg(
-                    "tls: openssl-legacy backend is not enabled (interface slot only)",
+                let (stream, _alpn, negotiated) =
+                    crate::legacy_tls::dial_legacy(stream, tls, server).await?;
+                (stream, negotiated)
+            }
+            #[cfg(not(feature = "legacy-tls"))]
+            crate::tls_dispatch::TlsBackend::OpenSslLegacy => {
+                return Err(legacy_tls_unavailable_error(
+                    &tls.min_version,
+                    &tls.max_version,
                 ));
             }
         };
@@ -1385,8 +1565,17 @@ pub fn tls_server_config(
     } else {
         None
     };
+    if legacy_version_requested(&tls.min_version, &tls.max_version) {
+        // TCP inbounds dispatch to the legacy backend in
+        // ech_server::tls_accept_options before building this
+        // config; reaching here means QUIC/ECH or a
+        // feature-less build, where TLS 1.0/1.1 cannot run.
+        return Err(msg(
+            "tls: TLS 1.0/1.1 unimplemented on the rustls server config path (minimum TLS 1.2; TLS 1.0/1.1 needs the `legacy-tls` Cargo feature of sing-box-transport and a TCP inbound)",
+        ));
+    }
     // Same unified range rules as the client: min > max and
-    // TLS < 1.2 (legacy slot, not enabled) error explicitly
+    // explicit legacy bounds error explicitly above
     // instead of one bound silently winning.
     let versions: Vec<&'static rustls::SupportedProtocolVersion> =
         crate::tls_dispatch::resolve_server_versions(&tls.min_version, &tls.max_version)?
@@ -1646,7 +1835,7 @@ struct ClientPinVerifier {
     optional: bool,
 }
 
-fn pin_matches(pins: &[String], digest: &[u8]) -> bool {
+pub(crate) fn pin_matches(pins: &[String], digest: &[u8]) -> bool {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::new();
     for chunk in digest.chunks(3) {
@@ -1741,7 +1930,7 @@ impl rustls::server::danger::ClientCertVerifier for ClientPinVerifier {
 
 /// Extract subjectPublicKeyInfo DER from a certificate (TBSCertificate
 /// field 6, or 7 with explicit version).
-fn extract_spki(cert: &[u8]) -> Option<&[u8]> {
+pub(crate) fn extract_spki(cert: &[u8]) -> Option<&[u8]> {
     fn read_tlv(data: &[u8], offset: usize) -> Option<(usize, usize, usize)> {
         let tag = *data.get(offset)?;
         let first_len = *data.get(offset + 1)?;
@@ -1982,6 +2171,124 @@ mod dispatch_tests {
             "no ClientHello byte may be written on resolve error: {read:?}"
         );
     }
+    #[test]
+    fn legacy_dispatch_is_explicit_only() {
+        // Only an explicit 1.0/1.1 bound triggers legacy; the
+        // default (empty) and 1.2/1.3 never do.
+        assert!(!legacy_version_requested("", ""));
+        assert!(!legacy_version_requested("1.2", "1.3"));
+        assert!(!legacy_version_requested("", "1.2"));
+        assert!(legacy_version_requested("1.0", ""));
+        assert!(legacy_version_requested("1.1", "1.3"));
+        assert!(legacy_version_requested("", "1.1"));
+        // Pair validation: inverted and unknown ranges error.
+        assert!(check_legacy_version_pair("1.1", "1.0").is_err());
+        assert!(check_legacy_version_pair("1.0", "1.3").is_ok());
+        assert!(check_legacy_version_pair("", "1.1").is_ok());
+        assert!(check_legacy_version_pair("9.9", "").is_err());
+        // The feature-less error names the feature.
+        let err = legacy_tls_unavailable_error("1.0", "").to_string();
+        assert!(err.contains("legacy-tls"), "{err}");
+        assert!(err.contains("min_version 1.0"), "{err}");
+        let err = legacy_tls_unavailable_error("", "1.1").to_string();
+        assert!(err.contains("max_version 1.1"), "{err}");
+        // Conflicts are listed together by the resolver.
+        let mut tls = utls("chrome");
+        tls.enabled = true;
+        tls.min_version = "1.0".into();
+        tls.reality = Some(option::RealityOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        let err = crate::tls_dispatch::resolve(
+            &tls,
+            "localhost",
+            &crate::tls_dispatch::ResolveContext::tcp(true),
+        )
+        .unwrap_err()
+        .to_string();
+        for field in ["utls", "reality", "vision splice"] {
+            assert!(
+                err.contains(&format!("{field} cannot be combined")),
+                "{field}: {err}"
+            );
+        }
+        // Default rustls client config builds (TLS 1.2+ only;
+        // the default-vs-1.1-only-peer handshake failure is
+        // covered by the legacy_tls tests).
+        tls_client_config(&TlsOptions::default(), "localhost", None).unwrap();
+        // Explicit 1.0 on the rustls/QUIC config path errors
+        // naming the feature (TCP dispatch bypasses this).
+        let tls = TlsOptions {
+            min_version: "1.0".into(),
+            ..Default::default()
+        };
+        let err = tls_client_config(&tls, "localhost", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("legacy-tls"), "{err}");
+    }
+
+    #[test]
+    fn backend_capabilities_shape() {
+        let caps = tls_backend_capabilities();
+        let names: Vec<_> = caps.iter().map(|c| c.name).collect();
+        assert_eq!(
+            names,
+            [
+                "rustls",
+                "handwritten-tls13",
+                "boring-utls",
+                "legacy-openssl"
+            ]
+        );
+        let legacy = caps[3];
+        assert_eq!(legacy.min_version, "1.0");
+        assert!(legacy.client && legacy.server);
+        assert_eq!(legacy.feature, Some("legacy-tls"));
+        assert_eq!(legacy.available, cfg!(feature = "legacy-tls"));
+        assert!(legacy.excludes.contains(&"reality"));
+        assert!(legacy.excludes.contains(&"quic"));
+        // No other backend claims TLS below 1.2.
+        assert!(caps[..3].iter().all(|c| c.min_version >= "1.2"));
+    }
+
+    #[tokio::test]
+    async fn legacy_wrap_errors_without_feature_or_conflict() {
+        // Conflict wins over the feature check in both build
+        // flavors: utls + min 1.0 never silently drops either.
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let mut tls = utls("chrome");
+        tls.enabled = true;
+        tls.min_version = "1.0".into();
+        let err = match tls_wrap(Box::pin(client_io), &tls, "localhost").await {
+            Ok(_) => panic!("utls + TLS 1.0 must error"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("utls"), "{err}");
+        // Plain explicit 1.0: without the feature the error
+        // names it; with the feature the dial is attempted
+        // (and fails here only because the peer went away).
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        drop(server_io);
+        let tls = TlsOptions {
+            enabled: true,
+            insecure: true,
+            min_version: "1.0".into(),
+            max_version: "1.0".into(),
+            ..Default::default()
+        };
+        let err = match tls_wrap(Box::pin(client_io), &tls, "localhost").await {
+            Ok(_) => panic!("dead peer must not handshake"),
+            Err(e) => e.to_string(),
+        };
+        if cfg!(feature = "legacy-tls") {
+            assert!(!err.contains("requires the `legacy-tls`"), "{err}");
+        } else {
+            assert!(err.contains("requires the `legacy-tls`"), "{err}");
+        }
+    }
+
     #[test]
     fn curve_preferences_all_five_official_values() {
         let names: Vec<String> = ["P521", "X25519MLKEM768", "X25519", "P256", "P384", "P521"]

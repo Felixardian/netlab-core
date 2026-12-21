@@ -44,13 +44,18 @@ is the unified entry + validation + backend selection:
 | rustls | plain TLS, ECH | 1.2–1.3 |
 | BoringSSL uTLS | chrome/edge fingerprint, feature `boring-utls`, no roots/pins/client-cert/cipher/curve overrides | 1.2–1.3 |
 | Custom TLS 1.3 (tls13.rs) | REALITY, Vision splice, other fingerprints | 1.3 only |
-| OpenSSL legacy | ceiling below 1.2 (`max_version` 1.0/1.1) | interface slot only — resolves and errors "not enabled" until a separate line implements it |
+| OpenSSL legacy | explicit `min_version`/`max_version` 1.0/1.1 (either bound) | 1.0–1.3 within bounds; feature `legacy-tls` (default off) — without it the resolver errors naming the feature; ECH/uTLS/REALITY/Vision and QUIC/DTLS entries error explicitly; never a downgrade retry |
 
-Version semantics: `min_version` is a floor, not a version
-that must be negotiated (min 1.0 / max 1.3 negotiating 1.3 is
-correct); `max_version` is a ceiling (max 1.2 must never
-negotiate 1.3). `min > max` is a config-stage error on every
-entry, client and server.
+Version semantics: `min_version` is a floor and `max_version`
+a ceiling (max 1.2 must never negotiate 1.3); an explicit
+1.0/1.1 bound in either position routes the whole range to
+the OpenSSL legacy backend, the only engine that can honor
+the legacy end of it (min 1.0 / max 1.3 may negotiate 1.3
+there, and 1.0 with a legacy-only peer). Empty bounds never
+trigger legacy: the default minimum stays TLS 1.2 and a
+failed 1.2+ handshake is never retried at a lower version.
+`min > max` is a config-stage error on every entry, client
+and server.
 
 Entries routed through the resolver: TCP client
 (`tls_wrap`/`tls_wrap_alpn`/`tls_wrap_exporter`), synchronous
