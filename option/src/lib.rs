@@ -749,6 +749,16 @@ fn utf8_len(first: u8) -> usize {
 }
 
 pub fn parse(input: &str) -> Result<Options, ConfigError> {
+    // GEN-02: known fields with the wrong JSON type are decode
+    // errors (official typed-struct decode), never silent
+    // defaults. The get_* helpers record them into this scope;
+    // inbound/outbound fields are additionally type-tabled by
+    // inout_validate, this covers every other section.
+    let (result, type_errors) = with_type_error_scope(|| parse_inner(input));
+    merge_type_errors(result, type_errors)
+}
+
+fn parse_inner(input: &str) -> Result<Options, ConfigError> {
     let stripped = strip_json_comments(input);
     let input = stripped.as_str();
     let value: Value = serde_json::from_str(input)?;
@@ -1037,28 +1047,112 @@ pub(crate) fn check_keys(
     }
 }
 
+thread_local! {
+    /// GEN-02 wrong-type records for the innermost parse scope
+    /// (see `parse`). Empty stack = recording inactive (direct
+    /// internal parses outside a scope keep old behavior; the
+    /// entry points that matter open a scope).
+    static TYPE_ERROR_SCOPES: std::cell::RefCell<Vec<Vec<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn with_type_error_scope<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    TYPE_ERROR_SCOPES.with(|scopes| scopes.borrow_mut().push(Vec::new()));
+    let out = f();
+    let errors = TYPE_ERROR_SCOPES.with(|scopes| scopes.borrow_mut().pop().unwrap_or_default());
+    (out, errors)
+}
+
+pub(crate) fn merge_type_errors<T>(
+    result: Result<T, ConfigError>,
+    type_errors: Vec<String>,
+) -> Result<T, ConfigError> {
+    if type_errors.is_empty() {
+        return result;
+    }
+    match result {
+        Ok(_) => Err(invalid(type_errors.join("; "))),
+        Err(e) => Err(invalid(format!("{e}; {}", type_errors.join("; ")))),
+    }
+}
+
+fn record_type_error(key: &str, expected: &str, value: &Value) {
+    let kind = match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let message = format!("{key}: wrong type {kind} (expected {expected}; official decode error)");
+    TYPE_ERROR_SCOPES.with(|scopes| {
+        if let Some(scope) = scopes.borrow_mut().last_mut() {
+            if scope.len() < 64 && !scope.contains(&message) {
+                scope.push(message);
+            }
+        }
+    });
+}
+
+/// Missing field and JSON null both yield the default (Go JSON
+/// null is a no-op); a present field of the wrong type records
+/// a GEN-02 decode error instead of silently defaulting.
 pub(crate) fn get_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
-    obj.get(key).and_then(Value::as_str).map(str::to_string)
+    match obj.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(other) => {
+            record_type_error(key, "string", other);
+            None
+        }
+    }
 }
 
 pub(crate) fn get_u16(obj: &Map<String, Value>, key: &str) -> Option<u16> {
-    obj.get(key)
-        .and_then(Value::as_u64)
-        .and_then(|n| u16::try_from(n).ok())
+    match obj.get(key) {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64().and_then(|n| u16::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => {
+                record_type_error(key, "unsigned 16-bit integer", value);
+                None
+            }
+        },
+    }
 }
 
 pub(crate) fn get_bool(obj: &Map<String, Value>, key: &str) -> bool {
-    obj.get(key).and_then(Value::as_bool).unwrap_or(false)
+    match obj.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            record_type_error(key, "bool", other);
+            false
+        }
+    }
 }
 
 pub(crate) fn get_str_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
     match obj.get(key) {
+        None | Some(Value::Null) => Vec::new(),
+        // badoption.Listable[string]: single string or list.
         Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for item in a {
+                match item {
+                    Value::String(s) => out.push(s.clone()),
+                    Value::Null => {}
+                    other => record_type_error(key, "string or list of strings", other),
+                }
+            }
+            out
+        }
+        Some(other) => {
+            record_type_error(key, "string or list of strings", other);
+            Vec::new()
+        }
     }
 }
 
@@ -2515,6 +2609,59 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("hop_interval"), "{err}");
+    }
+
+    #[test]
+    fn gen02_wrong_types_outside_inout_error() {
+        // External review: get_str/get_bool/get_u16/get_str_list
+        // silently defaulted wrong-typed known fields outside
+        // the inbound/outbound type table.
+        for (config, field) in [
+            (r#"{"route":{"final":123}}"#, "final"),
+            (
+                r#"{"route":{"auto_detect_interface":"yes"}}"#,
+                "auto_detect_interface",
+            ),
+            (r#"{"log":{"level":3}}"#, "level"),
+            (
+                r#"{"experimental":{"cache_file":{"enabled":"yes"}}}"#,
+                "enabled",
+            ),
+            (
+                r#"{"dns":{"servers":[{"type":"udp","tag":"d","server":"1.1.1.1","detour":7}]}}"#,
+                "detour",
+            ),
+            (
+                r#"{"providers":[{"type":"remote","tag":"p","url":42}]}"#,
+                "url",
+            ),
+            (
+                r#"{"endpoints":[{"type":"wireguard","tag":"wg","address":[123],
+                    "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]}"#,
+                "address",
+            ),
+            (
+                r#"{"endpoints":[{"type":"wireguard","tag":"wg","address":["10.0.0.2/32"],
+                    "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "peers":[{"address":"1.2.3.4","port":51820,
+                    "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "persistent_keepalive_interval":"25"}]}]}"#,
+                "persistent_keepalive_interval",
+            ),
+            (
+                r#"{"endpoints":[{"type":"wireguard","tag":"wg","address":["10.0.0.2/32"],
+                    "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "peers":[{"address":"1.2.3.4","port":70000,
+                    "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]}]}"#,
+                "port",
+            ),
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains(field), "{config} -> {err}");
+            assert!(err.contains("wrong type"), "{config} -> {err}");
+        }
+        // JSON null is a Go no-op, not a type error.
+        parse(r#"{"route":{"final":null,"auto_detect_interface":null}}"#).unwrap();
     }
 
     #[test]

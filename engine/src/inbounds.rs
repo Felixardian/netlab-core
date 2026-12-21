@@ -740,23 +740,45 @@ impl Engine {
                 tokio::spawn(async move {
                     let (reply_tx, mut reply_rx) =
                         tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(64);
-                    // Write-back from the original destination.
+                    // Write-back from each reply's actual source:
+                    // an endpoint-independent session serves many
+                    // destinations through one return channel, so
+                    // binding only the first packet's original
+                    // destination would spoof every later reply
+                    // with the first target's address.
                     let engine_log = engine.clone();
                     tokio::spawn(async move {
-                        let writeback = common::bind_tproxy_writeback(original, &listen_dialer);
-                        while let Some((_src, data)) = reply_rx.recv().await {
-                            match &writeback {
-                                Ok(socket) => {
-                                    let _ = socket.send_to(&data, source).await;
+                        let mut writebacks: HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> =
+                            HashMap::new();
+                        while let Some((src, data)) = reply_rx.recv().await {
+                            let Some(src_ip) = src.ip() else {
+                                engine_log.log_tagged(
+                                    common::LogLevel::Warn,
+                                    "inbound",
+                                    "tproxy udp reply without IP source dropped".to_string(),
+                                );
+                                continue;
+                            };
+                            let reply_source = SocketAddr::new(src_ip, src.port);
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                writebacks.entry(reply_source)
+                            {
+                                match common::bind_tproxy_writeback(reply_source, &listen_dialer) {
+                                    Ok(socket) => {
+                                        entry.insert(Arc::new(socket));
+                                    }
+                                    Err(e) => {
+                                        engine_log.log_tagged(
+                                            common::LogLevel::Warn,
+                                            "inbound",
+                                            format!("tproxy udp writeback bind error: {e}"),
+                                        );
+                                        continue;
+                                    }
                                 }
-                                Err(e) => {
-                                    engine_log.log_tagged(
-                                        common::LogLevel::Warn,
-                                        "inbound",
-                                        format!("tproxy udp writeback bind error: {e}"),
-                                    );
-                                    break;
-                                }
+                            }
+                            if let Some(socket) = writebacks.get(&reply_source) {
+                                let _ = socket.send_to(&data, source).await;
                             }
                         }
                     });

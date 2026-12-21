@@ -160,7 +160,7 @@ struct UdpSession {
     timeout: Duration,
     sent: Mutex<SentPeers>,
     filtering: NatBehavior,
-    reply: ReplySink,
+    reply: Mutex<ReplySink>,
     closed: AtomicBool,
     close_notify: Notify,
 }
@@ -195,7 +195,10 @@ struct SessionKey {
 /// the official packet-connection + sing-tun UDP NAT model.
 pub struct UdpSessions {
     map: Mutex<HashMap<SessionKey, Arc<UdpSession>>>,
-    create_lock: tokio::sync::Mutex<()>,
+    /// Per-key single-flight creation locks: concurrent first
+    /// packets for one key create exactly one session, while
+    /// unrelated keys never serialize behind a slow dial.
+    create_locks: Mutex<HashMap<SessionKey, Arc<tokio::sync::Mutex<()>>>>,
     last_class_sweep: Mutex<Option<Instant>>,
 }
 
@@ -209,7 +212,7 @@ impl UdpSessions {
     pub fn new() -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
-            create_lock: tokio::sync::Mutex::new(()),
+            create_locks: Mutex::new(HashMap::new()),
             last_class_sweep: Mutex::new(None),
         }
     }
@@ -297,29 +300,56 @@ impl UdpSessions {
     {
         self.close_vanished_classes();
         let key = Self::key(inbound, src, dst, mapping);
+        // The reply sink is refreshed on every packet: an
+        // endpoint-independent session outlives the per-packet
+        // return channel that created it (TProxy binds a
+        // write-back per original destination), and replies
+        // carry their real source, so the latest sink can
+        // write back from the correct address.
+        let reply_sink = reply();
         let existing = {
             let map = self.map.lock().unwrap();
             map.get(&key).cloned().filter(|s| !s.expired())
         };
         let session = match existing {
-            Some(session) => session,
+            Some(session) => {
+                *session.reply.lock().unwrap() = reply_sink;
+                session
+            }
             None => {
-                let _guard = self.create_lock.lock().await;
+                let create_lock = {
+                    let mut locks = self.create_locks.lock().unwrap();
+                    locks
+                        .entry(key.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                        .clone()
+                };
+                let guard = create_lock.lock().await;
                 let existing = {
                     let map = self.map.lock().unwrap();
                     map.get(&key).cloned().filter(|s| !s.expired())
                 };
-                match existing {
-                    Some(session) => session,
+                let session = match existing {
+                    Some(session) => {
+                        *session.reply.lock().unwrap() = reply_sink;
+                        session
+                    }
                     None => {
-                        let conn = Arc::new(create().await?);
+                        let conn = match create().await {
+                            Ok(conn) => Arc::new(conn),
+                            Err(e) => {
+                                drop(guard);
+                                self.release_create_lock(&key, &create_lock);
+                                return Err(e);
+                            }
+                        };
                         let session = Arc::new(UdpSession {
                             conn,
                             last_active: Mutex::new(Instant::now()),
                             timeout,
                             sent: Mutex::new(SentPeers::default()),
                             filtering,
-                            reply: reply(),
+                            reply: Mutex::new(reply_sink),
                             closed: AtomicBool::new(false),
                             close_notify: Notify::new(),
                         });
@@ -349,7 +379,10 @@ impl UdpSessions {
                         self.spawn_reply_loop(key.clone(), session.clone());
                         session
                     }
-                }
+                };
+                drop(guard);
+                self.release_create_lock(&key, &create_lock);
+                session
             }
         };
         session.sent.lock().unwrap().record(dst);
@@ -377,6 +410,22 @@ impl UdpSessions {
         }
     }
 
+    /// Drop a per-key creation lock once no waiter holds it.
+    /// While waiters remain the entry stays, so a new caller
+    /// joins the same single-flight instead of racing it; the
+    /// last waiter removes it (the session then exists, or
+    /// creation failed with nobody left to retry).
+    fn release_create_lock(&self, key: &SessionKey, lock: &Arc<tokio::sync::Mutex<()>>) {
+        let mut locks = self.create_locks.lock().unwrap();
+        if locks
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, lock))
+            && Arc::strong_count(lock) <= 2
+        {
+            locks.remove(key);
+        }
+    }
+
     fn spawn_reply_loop(self: &Arc<Self>, key: SessionKey, session: Arc<UdpSession>) {
         let sessions = self.clone();
         tokio::spawn(async move {
@@ -394,7 +443,8 @@ impl UdpSessions {
                             Ok(Ok((source, payload))) => {
                                 if session.sent.lock().unwrap().allow(&source, session.filtering) {
                                     session.touch();
-                                    session.reply.deliver(&source, &payload).await;
+                                    let reply = session.reply.lock().unwrap().clone();
+                                    reply.deliver(&source, &payload).await;
                                 }
                             }
                             Ok(Err(_)) => break,
@@ -621,5 +671,144 @@ mod tests {
         }
         assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(sessions.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_destination_replies_keep_source_and_latest_sink() {
+        // External review: one endpoint-independent session, two
+        // destinations, per-packet reply channels (TProxy shape).
+        // Replies must arrive with each destination's own source
+        // on the latest sink, not the first packet's channel.
+        let sessions = Arc::new(UdpSessions::new());
+        let (conn, reply_inject, mut sent_rx) = channel_pair();
+        let conn = std::sync::Mutex::new(Some(conn));
+        let (tx1, mut rx1) = mpsc::channel(16);
+        let (tx2, mut rx2) = mpsc::channel(16);
+        let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
+        sessions
+            .forward(
+                "tproxy-in",
+                src,
+                &UdpAddr::new("8.8.8.8", 53),
+                b"one",
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(tx1),
+                || async { Ok(conn.lock().unwrap().take().unwrap()) },
+            )
+            .await
+            .unwrap();
+        sessions
+            .forward(
+                "tproxy-in",
+                src,
+                &UdpAddr::new("1.1.1.1", 53),
+                b"two",
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(tx2),
+                || async { Err(msg("must reuse session")) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent_rx.recv().await.unwrap().1, b"one");
+        assert_eq!(sent_rx.recv().await.unwrap().1, b"two");
+        reply_inject
+            .send((UdpAddr::new("1.1.1.1", 53), b"r2".to_vec()))
+            .await
+            .unwrap();
+        reply_inject
+            .send((UdpAddr::new("8.8.8.8", 53), b"r1".to_vec()))
+            .await
+            .unwrap();
+        let (source, payload) = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (source, payload.as_slice()),
+            (UdpAddr::new("1.1.1.1", 53), b"r2".as_slice())
+        );
+        let (source, payload) = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (source, payload.as_slice()),
+            (UdpAddr::new("8.8.8.8", 53), b"r1".as_slice())
+        );
+        assert!(rx1.try_recv().is_err(), "stale first sink must not receive");
+    }
+
+    #[tokio::test]
+    async fn unrelated_keys_create_concurrently() {
+        // External review: a slow dial for one key must not block
+        // session creation for an unrelated key.
+        let sessions = Arc::new(UdpSessions::new());
+        let gate = Arc::new(Notify::new());
+        let slow = {
+            let sessions = sessions.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                let (reply_tx, _reply_rx) = mpsc::channel(16);
+                sessions
+                    .forward(
+                        "tun-in",
+                        ("10.0.0.2".parse().unwrap(), 31001),
+                        &UdpAddr::new("8.8.8.8", 53),
+                        b"slow",
+                        Duration::from_secs(30),
+                        NatBehavior::EndpointIndependent,
+                        NatBehavior::EndpointIndependent,
+                        0,
+                        || ReplySink::Channel(reply_tx),
+                        || async move {
+                            gate.notified().await;
+                            let (conn, inject, mut sent) = channel_pair();
+                            tokio::spawn(async move {
+                                let _inject = inject;
+                                while sent.recv().await.is_some() {}
+                            });
+                            Ok(conn)
+                        },
+                    )
+                    .await
+            })
+        };
+        // Let the slow creation reach its dial.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (reply_tx, _reply_rx) = mpsc::channel(16);
+        let fast = tokio::time::timeout(
+            Duration::from_secs(2),
+            sessions.forward(
+                "tun-in",
+                ("10.0.0.2".parse().unwrap(), 31002),
+                &UdpAddr::new("1.1.1.1", 53),
+                b"fast",
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(reply_tx),
+                || async {
+                    let (conn, inject, mut sent) = channel_pair();
+                    tokio::spawn(async move {
+                        let _inject = inject;
+                        while sent.recv().await.is_some() {}
+                    });
+                    Ok(conn)
+                },
+            ),
+        )
+        .await;
+        assert!(fast.is_ok(), "unrelated key blocked behind slow create");
+        fast.unwrap().unwrap();
+        gate.notify_waiters();
+        slow.await.unwrap().unwrap();
+        assert_eq!(sessions.count(), 2);
     }
 }

@@ -1948,6 +1948,7 @@ impl FragmentCache {
                 return None;
             }
         }
+        let end = offset + data.len();
         let set = self.sets.entry(key).or_insert_with(|| FragSet {
             created: Instant::now(),
             header: Vec::new(),
@@ -1955,11 +1956,38 @@ impl FragmentCache {
             total: None,
             bytes: 0,
         });
+        // A piece beyond the declared final length, or a final
+        // fragment that contradicts an earlier total / leaves
+        // already-held pieces beyond it, poisons the set. Byte
+        // count alone is not coverage: pieces [0..16, 24..32,
+        // 32..40] sum to a declared total of 32 but would write
+        // past the reassembly buffer.
+        let declared_total = if more {
+            set.total
+        } else {
+            match set.total {
+                Some(existing) if existing != end => {
+                    self.sets.remove(&key);
+                    return None;
+                }
+                _ => Some(end),
+            }
+        };
+        if declared_total.is_some_and(|total| {
+            end > total
+                || set
+                    .pieces
+                    .iter()
+                    .any(|(piece_offset, piece)| piece_offset + piece.len() > total)
+        }) {
+            self.sets.remove(&key);
+            return None;
+        }
         if offset == 0 {
             set.header = header;
         }
         if !more {
-            set.total = Some(offset + data.len());
+            set.total = Some(end);
         }
         // Overlap (including exact retransmit of a piece with
         // different bytes) discards the set.
@@ -1980,6 +2008,35 @@ impl FragmentCache {
         set.pieces.push((offset, data.to_vec()));
         let total = set.total?;
         if set.bytes != total || set.header.is_empty() {
+            return None;
+        }
+        // Reassembly requires exact continuous coverage of
+        // [0, total), not merely a matching byte sum, and the
+        // patched length fields must not truncate.
+        let mut ranges: Vec<(usize, usize)> = set
+            .pieces
+            .iter()
+            .map(|(piece_offset, piece)| (*piece_offset, piece_offset + piece.len()))
+            .collect();
+        ranges.sort_unstable();
+        let mut covered = 0usize;
+        for (start, end) in ranges {
+            if start != covered || end > total {
+                self.sets.remove(&key);
+                return None;
+            }
+            covered = end;
+        }
+        if covered != total {
+            return None;
+        }
+        let header_len = set.header.len();
+        let length_fits = match key.0 {
+            IpAddr::V4(_) => header_len.checked_add(total).is_some_and(|n| n <= 65535),
+            IpAddr::V6(_) => total <= 65535,
+        };
+        if !length_fits {
+            self.sets.remove(&key);
             return None;
         }
         let set = self.sets.remove(&key)?;
@@ -2858,6 +2915,26 @@ mod dns_hijack_tests {
                 .is_none(),
             "discarded set must not complete"
         );
+        // External-review sequence: byte sum equals the declared
+        // total (16 + 8 + 8 = 32) but the last piece lies at
+        // 32..40, beyond it. Must discard, never panic.
+        let piece = [0u8; 16];
+        assert!(cache.push(&ipv4_fragment(9, 0, true, &piece)).is_none());
+        assert!(cache
+            .push(&ipv4_fragment(9, 24, false, &piece[..8]))
+            .is_none());
+        assert!(cache
+            .push(&ipv4_fragment(9, 32, true, &piece[..8]))
+            .is_none());
+        // A later final fragment shrinking the total below an
+        // already-held piece also discards the set.
+        assert!(cache.push(&ipv4_fragment(10, 0, true, &piece)).is_none());
+        assert!(cache
+            .push(&ipv4_fragment(10, 32, true, &piece[..8]))
+            .is_none());
+        assert!(cache
+            .push(&ipv4_fragment(10, 24, false, &piece[..8]))
+            .is_none());
     }
 
     fn query() -> Vec<u8> {

@@ -160,6 +160,13 @@ pub struct WireGuardPeer {
 }
 
 pub(crate) fn parse_endpoint(v: &Value, index: usize) -> Result<Endpoint, ConfigError> {
+    // GEN-02 scope: endpoints have no inout type table, and
+    // subscription parsing calls this directly per node.
+    let (result, type_errors) = crate::with_type_error_scope(|| parse_endpoint_inner(v, index));
+    crate::merge_type_errors(result, type_errors)
+}
+
+fn parse_endpoint_inner(v: &Value, index: usize) -> Result<Endpoint, ConfigError> {
     let obj = obj_of(v, "endpoint")?;
     let ty = get_str(obj, "type").ok_or_else(|| invalid("endpoint missing type"))?;
     let tag = tag_of(obj, index);
