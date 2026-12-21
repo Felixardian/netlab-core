@@ -63,11 +63,10 @@
 //! Cancellation follows remote.go ctx/cancel: close_providers
 //! cancels in-flight fetches immediately (stop never waits out
 //! the 60s fetch bound), background loops (update ticker,
-//! health check, local watcher, initial-fetch retry) exit, and
+//! health check, local watcher) exit, and
 //! a fetch that completes after cancellation applies nothing
 //! and writes no cache, so a stopped/reloaded old engine cannot
-//! overwrite the new engine's cache. A successful manual
-//! update resets the update ticker (remote.go Update).
+//! overwrite the new engine's cache.
 
 use crate::Engine;
 use common::{msg, CoreError};
@@ -139,6 +138,8 @@ pub struct ProviderState {
     pub subscription: Option<SubscriptionInfo>,
     pub health: HashMap<String, u16>,
     pub last_content: Vec<u8>,
+    /// remote.go lastRawContent: rewritten to cache on 304.
+    pub last_raw_content: String,
 }
 
 impl Engine {
@@ -816,10 +817,10 @@ impl Engine {
         if let Some(error) = self.provider_load_error.lock().unwrap().clone() {
             return Err(msg(error));
         }
-        // Initial fetches run concurrently across providers
-        // (like rule-sets): sequential 5s bounds stacked to
-        // 15s+ with several uncached providers.
-        let mut initial_joins = Vec::new();
+        // Providers start sequentially (manager.go Start
+        // iterates in order); an uncached remote provider's
+        // initial fetch is synchronous and fatal (remote.go
+        // StartContext).
         for provider in self.options.providers.clone() {
             match &provider.kind {
                 ProviderKind::Inline { health_check, .. } => {
@@ -868,23 +869,11 @@ impl Engine {
                         );
                     }
                     let saved = if url_mismatch { None } else { saved_raw };
-                    // Provenance is only verified when the cache
-                    // record carries this URL's hash. reF1nd
-                    // remote.go loadCacheFile also trusts a record
-                    // with an empty URLHash and a path cache file
-                    // with no record at all; after delete + re-add
-                    // of the same tag with a new link either can
-                    // still hold the old link's nodes. Keep such a
-                    // cache for offline start (deviation: nodes
-                    // load, but cache_age stays unknown so startup
-                    // refreshes behind it, and its etag is never
-                    // restored — sending it to the new URL could
-                    // draw a 304 that legitimizes the old nodes).
-                    let provenance_verified = saved.as_ref().is_some_and(|saved| {
-                        !saved.url_hash.is_empty() && saved.url_hash == url_hash
-                    });
+                    // remote.go loadCacheFile trusts the cache
+                    // record / path file as-is (only a URL-hash
+                    // mismatch refetches).
                     let mut loaded_from_cache = false;
-                    let mut cache_age: Option<Duration> = None;
+                    let mut cache_is_raw = false;
                     if url_mismatch {
                         // Refetch below; do not touch any cache.
                     } else if let Some(cache_path) = path {
@@ -902,47 +891,62 @@ impl Engine {
                                     "load outbound provider cache file failed: validation failed",
                                 );
                             } else {
-                                loaded_from_cache =
-                                    self.load_cached_remote(&provider.tag, &content).is_ok();
-                                if provenance_verified {
-                                    cache_age = std::fs::metadata(cache_path)
-                                        .and_then(|m| m.modified())
-                                        .ok()
-                                        .and_then(|t| t.elapsed().ok());
+                                match self.load_cached_remote(&provider.tag, &content) {
+                                    Ok(is_raw) => {
+                                        loaded_from_cache = true;
+                                        cache_is_raw = is_raw;
+                                    }
+                                    Err(error) => self.log_tagged(
+                                        common::LogLevel::Warn, "provider",
+                                        format!("restore cached outbound provider, will refetch: {error}"),
+                                    ),
                                 }
                             }
                         }
                     } else if let Some(saved) = &saved {
                         if !saved.content.is_empty() {
                             let content = String::from_utf8_lossy(&saved.content).into_owned();
-                            loaded_from_cache =
-                                self.load_cached_remote(&provider.tag, &content).is_ok();
-                            cache_age =
-                                (provenance_verified && saved.last_updated_unix > 0).then(|| {
-                                    Duration::from_secs(
-                                        (std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_secs() as i64)
-                                            .unwrap_or(0)
-                                            - saved.last_updated_unix)
-                                            .max(0) as u64,
-                                    )
-                                });
+                            match self.load_cached_remote(&provider.tag, &content) {
+                                Ok(is_raw) => {
+                                    loaded_from_cache = true;
+                                    cache_is_raw = is_raw;
+                                }
+                                Err(error) => self.log_tagged(
+                                    common::LogLevel::Warn,
+                                    "provider",
+                                    format!(
+                                        "restore cached outbound provider, will refetch: {error}"
+                                    ),
+                                ),
+                            }
                         }
                     }
                     if loaded_from_cache {
-                        if let Some(saved) = &saved {
-                            let mut states = self.providers_state.lock().unwrap();
-                            let state = states.entry(provider.tag.clone()).or_default();
-                            if provenance_verified && !saved.last_etag.is_empty() {
+                        // remote.go: raw cache restores
+                        // lastUpdated/lastEtag; legacy processed
+                        // cache zeroes both (unconditional refresh).
+                        let mut states = self.providers_state.lock().unwrap();
+                        let state = states.entry(provider.tag.clone()).or_default();
+                        if cache_is_raw {
+                            if let Some(saved) = &saved {
                                 state.etag = saved.last_etag.clone();
+                                if saved.last_updated_unix > 0 {
+                                    state.updated_at = Some(
+                                        SystemTime::UNIX_EPOCH
+                                            + Duration::from_secs(saved.last_updated_unix as u64),
+                                    );
+                                }
                             }
-                            if saved.last_updated_unix > 0 {
-                                state.updated_at = Some(
-                                    std::time::UNIX_EPOCH
-                                        + Duration::from_secs(saved.last_updated_unix as u64),
-                                );
+                            if state.updated_at.is_none() {
+                                if let Some(cache_path) = path {
+                                    state.updated_at = std::fs::metadata(cache_path)
+                                        .and_then(|m| m.modified())
+                                        .ok();
+                                }
                             }
+                        } else {
+                            state.etag = String::new();
+                            state.updated_at = None;
                         }
                     } else if let Some(seed) = initial_path {
                         match std::fs::read_to_string(seed)
@@ -951,13 +955,13 @@ impl Engine {
                                 self.load_cached_remote(&provider.tag, &content)
                                     .map_err(|e| e.to_string())
                             }) {
-                            Ok(()) => {
+                            Ok(_) => {
                                 loaded_from_cache = true;
-                                // cache_age stays unknown: reF1nd
                                 // loadInitialPath leaves lastUpdated
-                                // zero, so loopUpdate refreshes
-                                // immediately; a fresh seed file
-                                // must not suppress that refresh.
+                                // zero: loopUpdate refreshes
+                                // immediately.
+                                let mut states = self.providers_state.lock().unwrap();
+                                states.entry(provider.tag.clone()).or_default().updated_at = None;
                             }
                             Err(error) => {
                                 self.log_tagged(
@@ -969,31 +973,11 @@ impl Engine {
                         }
                     }
                     if !loaded_from_cache {
-                        let engine = self.clone();
-                        let tag = provider.tag.clone();
-                        initial_joins.push(tokio::spawn(async move {
-                            engine.initial_fetch_bounded(&tag).await;
-                        }));
-                    } else if normalize_update_interval(update_interval.as_deref())
-                        .is_some_and(|interval| cache_age.is_none_or(|age| age >= interval))
-                    {
-                        // Stale cache: usable now, refresh behind
-                        // startup instead of waiting for the first
-                        // interval tick.
-                        let weak = Arc::downgrade(self);
-                        let tag = provider.tag.clone();
-                        tokio::spawn(async move {
-                            let Some(engine) = weak.upgrade() else {
-                                return;
-                            };
-                            if let Err(error) = engine.fetch_remote(&tag).await {
-                                engine.log_tagged(
-                                    common::LogLevel::Warn,
-                                    "provider",
-                                    format!("provider {tag} background refresh failed: {error}"),
-                                );
-                            }
-                        });
+                        // remote.go StartContext: initial fetch
+                        // error is fatal.
+                        self.fetch_remote(&provider.tag, true).await.map_err(|e| {
+                            msg(format!("initial outbound provider: {}: {e}", provider.tag))
+                        })?;
                     }
                     if let Some(interval) = normalize_update_interval(update_interval.as_deref()) {
                         self.spawn_remote_update_loop(provider.tag.clone(), interval);
@@ -1002,87 +986,10 @@ impl Engine {
                 }
             }
         }
-        for join in initial_joins {
-            let _ = join.await;
-        }
         Ok(())
     }
 
-    /// Non-fatal initial fetch (module deviation note): reF1nd
-    /// returns this error and kills startup; a stalled old-link
-    /// provider (prism.11) must not. Bound the startup wait to
-    /// 5s, start with empty nodes, retry in background.
-    async fn initial_fetch_bounded(self: &Arc<Self>, tag: &str) {
-        // Spawn the fetch: timing out the future at 5s dropped
-        // it mid-exchange (guard cleared, connection torn
-        // down), and the retry then raced a second fetch of
-        // the same provider. Let it run to its own 60s bound
-        // in the background; startup only waits 5s.
-        let engine = self.clone();
-        let owned = tag.to_string();
-        let mut join = tokio::spawn(async move { engine.fetch_remote(&owned).await });
-        let initial = match tokio::time::timeout(Duration::from_secs(5), &mut join).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(join_error)) => Err(msg(format!("initial fetch task failed: {join_error}"))),
-            Err(_) => Err(msg("initial fetch timed out after 5s")),
-        };
-        if let Err(error) = initial {
-            self.log_tagged(
-                common::LogLevel::Warn,
-                "provider",
-                format!(
-                    "initial outbound provider {tag} fetch failed: {error}; starting with empty nodes, retrying in background"
-                ),
-            );
-            let weak = Arc::downgrade(self);
-            let tag = tag.to_string();
-            let cancel = self.providers_cancel_token();
-            tokio::spawn(async move {
-                // Retry until loaded (backoff capped at 300s):
-                // the finite 5-try loop gave up for the rest of
-                // the process when every retry hit the same
-                // transient failure, leaving the provider at
-                // 0/0 until the hourly ticker (prism.15
-                // Provider3). Cancel on close/reload.
-                let mut delay_secs = 5u64;
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => return,
-                        _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
-                    }
-                    delay_secs = (delay_secs * 3).min(300);
-                    let Some(engine) = weak.upgrade() else { return };
-                    if !engine.provider_nodes(&tag).is_empty() {
-                        return;
-                    }
-                    // The spawned initial fetch may still be
-                    // running; do not race a second fetch.
-                    if engine.providers_updating.lock().unwrap().contains_key(&tag) {
-                        continue;
-                    }
-                    match engine.fetch_remote(&tag).await {
-                        Ok(()) => {
-                            engine.log_tagged(
-                                common::LogLevel::Info,
-                                "provider",
-                                format!("provider {tag} loaded after initial fetch retry"),
-                            );
-                            return;
-                        }
-                        Err(error) => {
-                            engine.log_tagged(
-                                common::LogLevel::Warn,
-                                "provider",
-                                format!("provider {tag} initial fetch retry failed: {error}"),
-                            );
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    fn load_cached_remote(&self, tag: &str, content: &str) -> Result<(), CoreError> {
+    fn load_cached_remote(&self, tag: &str, content: &str) -> Result<bool, CoreError> {
         let Some(ProviderKind::Remote {
             exclude,
             include,
@@ -1094,8 +1001,10 @@ impl Engine {
         };
         // remote.go decodeContent: raw-cache header + info line.
         let mut body = content;
+        let mut is_raw = false;
         if let Some(rest) = body.strip_prefix("# sing-box-provider-raw: v1\n") {
             body = rest;
+            is_raw = true;
         }
         let (info, body) = strip_subscription_info(body);
         self.apply_subscription(
@@ -1111,7 +1020,8 @@ impl Engine {
             state.subscription = info;
         }
         state.updated_at = Some(SystemTime::now());
-        Ok(())
+        state.last_raw_content = body.to_string();
+        Ok(is_raw)
     }
 
     /// remote.go loopUpdate: ticker fetch until Close. Holds
@@ -1126,20 +1036,41 @@ impl Engine {
         let cancel = self.providers_cancel_token();
         let reset = self.provider_ticker_reset(&tag);
         tokio::spawn(async move {
+            // remote.go loopUpdate: wait only the remaining
+            // interval since lastUpdated; overdue (or never
+            // updated) fetches immediately, then ticks.
+            let mut first = true;
             loop {
+                let delay = if first {
+                    first = false;
+                    let Some(engine) = weak.upgrade() else { return };
+                    match engine.provider_updated_at(&tag) {
+                        Some(updated) => updated
+                            .elapsed()
+                            .map(|age| interval.saturating_sub(age))
+                            .unwrap_or(interval),
+                        None => Duration::ZERO,
+                    }
+                } else {
+                    interval
+                };
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return,
                     _ = reset.notified() => continue,
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
-                let Some(engine) = weak.upgrade() else {
-                    return;
-                };
+                let Some(engine) = weak.upgrade() else { return };
                 if cancel.is_cancelled() {
                     return;
                 }
-                let _ = engine.fetch_remote(&tag).await;
+                if let Err(error) = engine.fetch_remote(&tag, false).await {
+                    engine.log_tagged(
+                        common::LogLevel::Error,
+                        "provider",
+                        format!("update outbound provider: {error}"),
+                    );
+                }
             }
         });
     }
@@ -1198,45 +1129,17 @@ impl Engine {
         });
     }
 
-    /// Manual refresh (adapter.ProviderUpdater / local ReloadFile).
-    /// Failure keeps the previous nodes. A successful remote
-    /// update resets the update ticker (remote.go Update ->
-    /// ticker.Reset), so the next automatic fetch is a full
-    /// interval after the manual one, not on the old schedule.
+    /// Manual refresh (remote.go Update / local ReloadFile).
+    /// Failure keeps the previous nodes.
     pub async fn refresh_provider(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
         match self.provider_kind(tag) {
             Some(ProviderKind::Remote { .. }) => {
-                // Manual update during a background fetch:
-                // reF1nd returns "provider is updating", which
-                // reads as stuck when the background fetch is a
-                // slow initial/retry fetch (prism.15). Wait for
-                // it to finish (bounded by the fetch bound),
-                // then run the manual fetch. Stated deviation.
-                let updated_before = self.provider_updated_at(tag);
-                let mut waited = false;
-                let wait_deadline = std::time::Instant::now() + Duration::from_secs(75);
-                while self.providers_updating.lock().unwrap().contains_key(tag)
-                    && std::time::Instant::now() < wait_deadline
-                {
-                    waited = true;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                // Coalesce: the background fetch we waited on
-                // already refreshed the provider; a second
-                // manual fetch only doubles the wait (panel
-                // timeouts on slow links, prism.16 WebUI).
-                if waited && self.provider_updated_at(tag) != updated_before {
-                    self.provider_ticker_reset(tag).notify_one();
-                    return Ok(());
-                }
-                let result = self.fetch_remote(tag).await;
-                if result.is_ok() {
-                    // notify_one stores a permit when the loop
-                    // is between iterations, so the reset is
-                    // not lost in that window.
-                    self.provider_ticker_reset(tag).notify_one();
-                }
-                result
+                // remote.go Update: ticker.Reset first (even
+                // when the fetch then fails / is already
+                // updating), fetch errors immediately with
+                // "provider is updating" on collision.
+                self.provider_ticker_reset(tag).notify_one();
+                self.fetch_remote(tag, false).await
             }
             Some(ProviderKind::Local {
                 path, overrides, ..
@@ -1313,7 +1216,7 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    async fn fetch_remote(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
+    async fn fetch_remote(self: &Arc<Self>, tag: &str, is_start: bool) -> Result<(), CoreError> {
         let Some(ProviderKind::Remote {
             url,
             path,
@@ -1356,18 +1259,6 @@ impl Engine {
         }
         {
             let mut updating = self.providers_updating.lock().unwrap();
-            // A mark older than the fetch bound plus margin can
-            // only be a leaked/stuck fetch (the bound drops the
-            // future, which drops the guard); steal it instead
-            // of failing every later update for the process
-            // life (prism.15 Provider2 updated 1m ago, manual
-            // update still "provider is updating").
-            let stale = updating
-                .get(tag)
-                .is_some_and(|since| since.elapsed() > Duration::from_secs(75));
-            if stale {
-                updating.remove(tag);
-            }
             if updating
                 .insert(tag.to_string(), std::time::Instant::now())
                 .is_some()
@@ -1408,6 +1299,7 @@ impl Engine {
                     download_detour.as_deref(),
                     &http_client,
                     &cancel,
+                    is_start,
                 ),
             ) => result
                 .map_err(|_| msg(format!("provider {tag} update timed out after {bound:?}")))?,
@@ -1427,6 +1319,7 @@ impl Engine {
         download_detour: Option<&str>,
         http_client: &Option<HttpClientRef>,
         cancel: &ProviderCancel,
+        is_start: bool,
     ) -> Result<(), CoreError> {
         let etag = self
             .providers_state
@@ -1449,7 +1342,19 @@ impl Engine {
                 }
             ),
         );
-        let response = self.http_get(url, user_agent, &etag, &client).await?;
+        let response = self.http_get(url, user_agent, &etag, &client).await;
+        // remote.go fetch: non-start fetches CloseIdleConnections.
+        if !is_start {
+            client.close_idle();
+        }
+        let response = response?;
+        // remote.go maxProviderResponseBytes (32 MiB).
+        if response.body.len() > 32 << 20 {
+            return Err(msg(format!(
+                "provider response exceeds limit of {} bytes",
+                32 << 20
+            )));
+        }
         // Cancelled while the response was in flight (stop /
         // reload): apply nothing and write no cache, or this
         // old engine overwrites the new engine's cache file /
@@ -1470,6 +1375,35 @@ impl Engine {
                     state.subscription = response.subscription;
                 }
                 state.updated_at = Some(now);
+            }
+            // remote.go 304: rewrite path cache from
+            // lastRawContent, refresh cache_file record
+            // (content/hash kept), save errors on the path
+            // file are returned.
+            if let Some(cache_path) = cache_path {
+                let raw = self
+                    .providers_state
+                    .lock()
+                    .unwrap()
+                    .get(tag)
+                    .map(|s| s.last_raw_content.clone())
+                    .unwrap_or_default();
+                let mut cached = String::from("# sing-box-provider-raw: v1\n");
+                if let Some(info) = self.provider_subscription_info(tag) {
+                    cached.push_str(&format!(
+                        "# upload={}; download={}; total={}; expire={};\n",
+                        info.upload, info.download, info.total, info.expire
+                    ));
+                }
+                cached.push_str(&raw);
+                if let Some(parent) = std::path::Path::new(cache_path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| msg(format!("save outbound provider cache file: {e}")))?;
+                    }
+                }
+                std::fs::write(cache_path, &cached)
+                    .map_err(|e| msg(format!("save outbound provider cache file: {e}")))?;
             }
             if let Some(cache) = self.cache_file() {
                 if let Some(mut saved) = cache.load_subscription(tag) {
@@ -1495,6 +1429,7 @@ impl Engine {
             let mut states = self.providers_state.lock().unwrap();
             let state = states.entry(tag.to_string()).or_default();
             state.etag = response.etag.clone();
+            state.last_raw_content = body.to_string();
             if info.is_some() {
                 state.subscription = info;
             }

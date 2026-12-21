@@ -484,7 +484,7 @@ impl Engine {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(std::time::Duration::from_millis)
-            .unwrap_or(std::time::Duration::from_secs(30));
+            .unwrap_or(std::time::Duration::from_secs(60));
         // Queue wait and fetch get separate bounds: a manual
         // WebUI update queued behind a background initial
         // fetch otherwise burned its whole bound waiting and
