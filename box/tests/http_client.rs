@@ -430,6 +430,33 @@ async fn http2_pinned_with_tuning() {
     assert_eq!(engine.provider_nodes("p"), ["p/node"]);
 }
 
+#[tokio::test]
+async fn http2_zero_windows_mean_unset() {
+    // H18: explicit 0 windows = unset in Go/reF1nd. Passing
+    // initial_window_size(0) deadlocks h2 flow control and
+    // the provider download times out. Both version:2 and
+    // version omitted (0) share the h2 path.
+    for version in [r#""version":2,"#, ""] {
+        let server = tls_h2_server().await;
+        let json = format!(
+            r#"{{
+              "http_clients":[{{"tag":"c",{version}
+                "stream_receive_window":0,"connection_receive_window":0,
+                "tls":{{"insecure":true,"server_name":"localhost"}}}}],
+              "outbounds":[{{"type":"direct","tag":"direct"}}],
+              "providers":[{{"type":"remote","tag":"p","url":"https://127.0.0.1:{}/sub",
+                             "http_client":"c","update_interval":"-1s"}}],
+              "route":{{"final":"direct"}}
+            }}"#,
+            server.port()
+        );
+        let engine = tokio::time::timeout(std::time::Duration::from_secs(20), start(&json))
+            .await
+            .expect("zero-window h2 download deadlocked");
+        assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+    }
+}
+
 /// HTTP/3 server on UDP (ALPN h3).
 async fn h3_server() -> SocketAddr {
     let (cert_der, key_der) = test_cert();

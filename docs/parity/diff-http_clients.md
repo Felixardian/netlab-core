@@ -206,3 +206,15 @@
 | 是否确认偏差 | 仅推断（官方 `Headers.Build` 的 canonical 细节在 sing 依赖内、sb-sbr 未定位；applyHeaders/Host 摘出与基线行为已源码验证） |
 | 修复优先级/处理决定 | P2 + 已修复（`aebdb6a`；`1052fae`+`961403e` IDNA punycode + userinfo 百分号解码已接） |
 
+
+### H18 窗口显式 0 被当真窗口（H1/H4 漏的零值边界）
+| 字段 | 内容 |
+|---|---|
+| 官方源码位置 | `option/http.go` HTTP2Options/QUICOptions 窗口为普通数值字段，Go 零值即未设置；`common/httpclient/http2_config.go` `NewHTTP2Config` 仅非零时应用窗口（reF1nd 同语义，真机同配置在 reF1nd 正常刷新为实证） |
+| Rust 源码位置 | 基线 `option/src/lib.rs` `parse_quic` 把显式 0 解析为 `Some(0)`，`engine/src/http_client/engine_h2.rs` 原样传 `initial_window_size(0)`/`initial_connection_window_size(0)`；同类消费者 `engine_h3.rs`、`proto` naive/protocol、`endpoint` masque 均未过滤 0（proto QUIC 出/入站与 hysteria 废弃字段合并已过滤） |
+| 官方实际行为 | `stream_receive_window:0`/`connection_receive_window:0` 等同未写，用默认窗口，订阅/rule-set 正常拉取 |
+| Rust 实际行为（基线） | h2 流控窗口为 0，服务端发不出 DATA、客户端等不到首 chunk 死锁，拉取 60s 超时（真机 rusttest.17 复现，去掉两字段即恢复） |
+| 差异及影响 | 合法配置下载全挂且无明确报错，长期误诊为 DNS/detour 问题，P1 |
+| 测试/复现方法 | `box/tests/http_client.rs` `http2_zero_windows_mean_unset`：本地 TLS h2 服务端，version:2 与 version 缺省各带双窗口 0 拉 provider body（证据层级：本地 h2 服务端互操作，非真机） |
+| 是否确认偏差 | 已真机+源码验证 |
+| 修复优先级/处理决定 | P1 + 修复中（解析层 0→未设置 + 全部未过滤消费者防御过滤；待 CI 双绿后标 Resolved，真机原配置复验待用户） |

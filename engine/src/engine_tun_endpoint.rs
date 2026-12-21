@@ -4,6 +4,85 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Asynchronous VPN client endpoint (openconnect /
+/// openvpn-client): the connect/auth loop runs in the
+/// background (official ensureStarted + client loop), the
+/// placeholder is registered immediately, dials wait for
+/// readiness (waitReady), and a pending interactive
+/// challenge surfaces as auth-pending through the broker.
+/// Terminal failure is recorded in the endpoint status and
+/// returned to waiting dials; there is no reconnect loop
+/// (pre-existing for every endpoint type here), so a
+/// cancelled/failed attempt stays error until restart or
+/// provider replacement.
+pub(crate) struct AsyncVpnEndpoint {
+    tag: String,
+    broker: Arc<adapter::AuthChallengeBroker>,
+    inner: tokio::sync::watch::Receiver<Option<Result<Arc<dyn adapter::Endpoint>, String>>>,
+    keep_idle: Mutex<bool>,
+}
+
+impl AsyncVpnEndpoint {
+    fn ready_node(&self) -> Option<Arc<dyn adapter::Endpoint>> {
+        match &*self.inner.borrow() {
+            Some(Ok(node)) => Some(node.clone()),
+            _ => None,
+        }
+    }
+
+    async fn wait_node(&self) -> Result<Arc<dyn adapter::Endpoint>, CoreError> {
+        let mut inner = self.inner.clone();
+        loop {
+            match &*inner.borrow_and_update() {
+                Some(Ok(node)) => return Ok(node.clone()),
+                Some(Err(error)) => return Err(msg(error.clone())),
+                None => {}
+            }
+            if inner.changed().await.is_err() {
+                return Err(msg(format!("endpoint {}: connect task ended", self.tag)));
+            }
+        }
+    }
+}
+
+impl adapter::Endpoint for AsyncVpnEndpoint {
+    fn dial_tcp<'a>(
+        &'a self,
+        dst: SocketAddr,
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        Box::pin(async move { self.wait_node().await?.dial_tcp(dst).await })
+    }
+    fn listen_packet<'a>(&'a self) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
+        Box::pin(async move { self.wait_node().await?.listen_packet().await })
+    }
+    fn flow_port(&self) -> Option<Arc<dyn adapter::FlowPort>> {
+        self.ready_node().and_then(|node| node.flow_port())
+    }
+    fn local_addresses(&self) -> Vec<IpAddr> {
+        self.ready_node()
+            .map(|node| node.local_addresses())
+            .unwrap_or_default()
+    }
+    fn dns_config(&self) -> Option<adapter::EndpointDnsConfig> {
+        self.ready_node().and_then(|node| node.dns_config())
+    }
+    fn set_keep_idle_connections(&self, keep: bool) {
+        *self.keep_idle.lock().unwrap() = keep;
+        if let Some(node) = self.ready_node() {
+            node.set_keep_idle_connections(keep);
+        }
+    }
+    fn auth_broker(&self) -> Option<Arc<adapter::AuthChallengeBroker>> {
+        Some(self.broker.clone())
+    }
+    fn is_ready(&self) -> bool {
+        self.ready_node().is_some()
+    }
+    fn wait_ready<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.wait_node().await.map(|_| ()) })
+    }
+}
+
 impl Engine {
     pub(crate) fn arc_self(&self) -> Result<Arc<Engine>, CoreError> {
         self.weak
@@ -258,6 +337,7 @@ impl Engine {
         if self.stale_endpoints.lock().unwrap().remove(tag) {
             clients.remove(tag);
             self.tailscale_nodes.lock().unwrap().remove(tag);
+            self.vpn_auth_brokers.lock().unwrap().remove(tag);
         }
         if let Some(endpoint) = clients.get(tag) {
             return Ok(endpoint.clone());
@@ -275,6 +355,150 @@ impl Engine {
                 ..Default::default()
             },
         );
+        // VPN client endpoints with an interactive-auth
+        // surface connect asynchronously: validation errors
+        // still fail here synchronously, everything else
+        // (including auth-pending) progresses in the
+        // background and dials wait for readiness.
+        if matches!(
+            endpoint.kind,
+            option::EndpointKind::OpenConnect(_) | option::EndpointKind::OpenVpnClient(_)
+        ) {
+            match &endpoint.kind {
+                option::EndpointKind::OpenConnect(options) => {
+                    endpoint::openconnect::validate_client(tag, options)?
+                }
+                option::EndpointKind::OpenVpnClient(options) => {
+                    endpoint::openvpn::validate_client(tag, options)?
+                }
+                _ => unreachable!(),
+            }
+            let broker = adapter::AuthChallengeBroker::new();
+            self.vpn_auth_brokers
+                .lock()
+                .unwrap()
+                .insert(tag.to_string(), broker.clone());
+            let (inner_tx, inner_rx) = tokio::sync::watch::channel(None);
+            let placeholder = Arc::new(AsyncVpnEndpoint {
+                tag: tag.to_string(),
+                broker: broker.clone(),
+                inner: inner_rx,
+                keep_idle: Mutex::new(true),
+            });
+            clients.insert(
+                tag.to_string(),
+                placeholder.clone() as Arc<dyn adapter::Endpoint>,
+            );
+            // Reference-manager keep-idle policy, applied to
+            // the inner node when it becomes ready.
+            adapter::Endpoint::set_keep_idle_connections(
+                &*placeholder,
+                self.endpoint_keep_idle(tag),
+            );
+            let engine = self.clone();
+            let ctx: Arc<dyn DialContext> = self.clone();
+            let tag_owned = tag.to_string();
+            let kind = endpoint.kind.clone();
+            let task_placeholder = placeholder.clone();
+            common::spawn_scoped(async move {
+                #[allow(clippy::type_complexity)]
+                let started: Result<
+                    (Arc<dyn adapter::Endpoint>, Vec<String>, u32),
+                    CoreError,
+                > = match kind {
+                    option::EndpointKind::OpenConnect(options) => {
+                        endpoint::openconnect::start_client_with_auth(
+                            ctx,
+                            tag_owned.clone(),
+                            *options,
+                            broker.clone(),
+                        )
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                    }
+                    option::EndpointKind::OpenVpnClient(options) => {
+                        endpoint::openvpn::start_client_with_auth(
+                            ctx,
+                            tag_owned.clone(),
+                            *options,
+                            broker.clone(),
+                        )
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                    }
+                    _ => unreachable!(),
+                };
+                // Generation guard: a provider replacement
+                // may have registered a newer broker for this
+                // tag; stale generations must not overwrite
+                // the status record.
+                let current = engine
+                    .vpn_auth_brokers
+                    .lock()
+                    .unwrap()
+                    .get(&tag_owned)
+                    .is_some_and(|registered| Arc::ptr_eq(registered, &broker));
+                match started {
+                    Ok((node, addresses, mtu)) => {
+                        node.set_keep_idle_connections(*task_placeholder.keep_idle.lock().unwrap());
+                        if current {
+                            let mut dns: Vec<String> = Vec::new();
+                            if let Some(config) = node.dns_config() {
+                                for address in config.general_addresses() {
+                                    let ip = address.ip().to_string();
+                                    if !dns.contains(&ip) {
+                                        dns.push(ip);
+                                    }
+                                }
+                            }
+                            engine.endpoint_status.lock().unwrap().insert(
+                                tag_owned.clone(),
+                                service_runtime::EndpointStatusRecord {
+                                    state: "connected".into(),
+                                    connected_since: service_runtime::unix_now(),
+                                    addresses,
+                                    dns,
+                                    mtu,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        let _ = inner_tx.send(Some(Ok(node)));
+                    }
+                    Err(error) => {
+                        if current {
+                            engine.endpoint_status.lock().unwrap().insert(
+                                tag_owned.clone(),
+                                service_runtime::EndpointStatusRecord {
+                                    state: "error".into(),
+                                    error: error.to_string(),
+                                    last_error: error.to_string(),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        let _ = inner_tx.send(Some(Err(error.to_string())));
+                    }
+                }
+            });
+            return Ok(placeholder as Arc<dyn adapter::Endpoint>);
+        }
         let ctx: Arc<dyn DialContext> = self.clone();
         #[allow(clippy::type_complexity)]
         let started: Result<(Arc<dyn adapter::Endpoint>, Vec<String>, u32), CoreError> =
@@ -455,6 +679,9 @@ impl Engine {
                 ..Default::default()
             },
         );
+        // Reference-manager keep-idle policy at registration
+        // (on-demand endpoints suspend when unreferenced).
+        node.set_keep_idle_connections(self.endpoint_keep_idle(tag));
         clients.insert(tag.to_string(), node.clone());
         Ok(node)
     }
@@ -488,6 +715,10 @@ impl Engine {
         for tag in tags {
             self.endpoint_node(&tag).await?;
         }
+        // Reference manager initial update (route/reference.go
+        // Start at StartStateStarted): unreferenced on-demand
+        // endpoints suspend, referenced ones stay up.
+        self.update_references();
         Ok(())
     }
 

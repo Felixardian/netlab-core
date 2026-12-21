@@ -246,6 +246,22 @@ pub(crate) async fn api_stream_produce(
             api_sleep_or_closed(&tx, Duration::from_secs(3600)).await;
             (GRPC_OK, String::new())
         }
+        "SubscribeVPNStatus" => {
+            // daemon SubscribeVPNStatus: current status
+            // immediately, then on change (poll + dedupe).
+            let mut last = api_vpn_status_message(&engine);
+            send!(last.clone());
+            loop {
+                if !api_sleep_or_closed(&tx, Duration::from_millis(500)).await {
+                    return (GRPC_OK, String::new());
+                }
+                let next = api_vpn_status_message(&engine);
+                if next != last {
+                    last = next;
+                    send!(last.clone());
+                }
+            }
+        }
         "SubscribeOpenConnectStatus" | "SubscribeOpenVPNStatus" | "SubscribeIKEv2Status" => {
             let endpoint_type = match method.as_str() {
                 "SubscribeOpenConnectStatus" => "openconnect",

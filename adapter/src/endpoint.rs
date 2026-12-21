@@ -1,6 +1,7 @@
 use crate::context::BoxFuture;
 use crate::flow::FlowPort;
 use crate::outbound::PacketConn;
+use crate::vpn_auth::AuthChallengeBroker;
 use common::{BoxStream, CoreError};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -93,4 +94,21 @@ pub trait Endpoint: Send + Sync {
     /// keep-idle is true, so an on_demand endpoint stays up
     /// at start until a manager unreferences it.
     fn set_keep_idle_connections(&self, _keep: bool) {}
+    /// Interactive-auth challenge broker for VPN client
+    /// endpoints (adapter.VPNAuthEndpoint); `None` for
+    /// endpoints without an auth challenge surface. While
+    /// the broker has a pending challenge the endpoint
+    /// status is `auth-pending`.
+    fn auth_broker(&self) -> Option<Arc<AuthChallengeBroker>> {
+        None
+    }
+    /// Tunnel established (VPN client endpoints connect
+    /// asynchronously; dials wait, DNS waits via
+    /// `wait_ready` — official waitReady/waitReadyForDNS).
+    fn is_ready(&self) -> bool {
+        true
+    }
+    fn wait_ready<'a>(&'a self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async { Ok(()) })
+    }
 }

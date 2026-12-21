@@ -88,6 +88,20 @@ impl Endpoint {
         }
     }
 
+    /// Client endpoint `on_demand` (adapter/endpoint/
+    /// on_demand.go); server endpoints report false.
+    pub fn on_demand(&self) -> bool {
+        match &self.kind {
+            EndpointKind::WireGuard(o) => o.on_demand,
+            EndpointKind::MasqueClient(o) => o.common.on_demand,
+            EndpointKind::OpenVpnClient(o) => o.common.on_demand,
+            EndpointKind::OpenConnect(o) => o.common.on_demand,
+            EndpointKind::IkeV2Client(o) => o.common.on_demand,
+            EndpointKind::Tailscale(o) => o.on_demand,
+            _ => false,
+        }
+    }
+
     /// Client endpoint on_demand slot (provider/parser/parser.go
     /// overrideEndpoints); server endpoints have none.
     pub fn on_demand_mut(&mut self) -> Option<&mut bool> {
@@ -638,6 +652,11 @@ pub struct OpenVpnClientOptions {
     pub peer_address: String,
     pub username: String,
     pub password: String,
+    /// option/openvpn.go static_challenge: prompt answered
+    /// interactively (auth-pending challenge), sent as
+    /// SCRV1:base64(password):base64(response).
+    pub static_challenge: String,
+    pub static_challenge_echo: bool,
     pub static_key: Vec<String>,
     pub static_key_path: String,
     /// "", "server", "client".
@@ -1696,8 +1715,6 @@ pub(crate) fn parse_openvpn_client(
             "peer_address_ipv6",
             "topology",
             "auth_retry",
-            "static_challenge",
-            "static_challenge_echo",
             "data_ciphers_fallback",
             "mss_fix",
             "mss_fix_disabled",
@@ -1734,6 +1751,8 @@ pub(crate) fn parse_openvpn_client(
         address: get_str_list(obj, "address"),
         peer_address: get_str(obj, "peer_address").unwrap_or_default(),
         username: get_str(obj, "username").unwrap_or_default(),
+        static_challenge: get_str(obj, "static_challenge").unwrap_or_default(),
+        static_challenge_echo: get_bool(obj, "static_challenge_echo"),
         password: get_str(obj, "password").unwrap_or_default(),
         static_key: get_str_list(obj, "static_key"),
         static_key_path: get_str(obj, "static_key_path").unwrap_or_default(),
@@ -2195,9 +2214,9 @@ pub(crate) fn parse_openconnect(
         &get_str(obj, "compression_mode").unwrap_or_default(),
         &["", "stateless", "all"],
     );
-    if !out.flavor.is_empty() && out.flavor != "anyconnect" {
+    if !matches!(out.flavor.as_str(), "" | "anyconnect" | "gp" | "fortinet") {
         problems.push(format!(
-            "{what} endpoint: unimplemented field: flavor={} (only anyconnect)",
+            "{what} endpoint: unimplemented field: flavor={} (anyconnect/gp/fortinet implemented; f5/pulse/nc unimplemented)",
             out.flavor
         ));
     }

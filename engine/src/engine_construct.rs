@@ -181,6 +181,7 @@ impl Engine {
             oom_state: Arc::new(service_runtime::OomState::default()),
             credential_proxy_upstream: Mutex::new(HashMap::new()),
             endpoint_status: Mutex::new(HashMap::new()),
+            vpn_auth_brokers: Mutex::new(HashMap::new()),
             usbip_dynamic: Mutex::new(HashMap::new()),
             started_at: service_runtime::unix_now(),
             observability: Mutex::new(None),
@@ -378,6 +379,10 @@ impl Engine {
                     format!("selector {group} selected {member}"),
                 );
                 self.fire_select_hook(group, member);
+                // Reference manager: selection change may
+                // unreference an on-demand endpoint
+                // (route/reference.go history/mode hooks).
+                self.update_references();
                 Ok(())
             }
             Some(_) => Err(msg(format!("{group} is not a selector"))),
@@ -743,10 +748,12 @@ impl Engine {
         // findRuleByUUID searches route rules, then DNS rules.
         if let Some(index) = self.rule_uuids.iter().position(|known| known == uuid) {
             self.rule_disabled[index].fetch_xor(true, Ordering::Relaxed);
+            self.update_references();
             return true;
         }
         if let Some(index) = self.dns_rule_uuids.iter().position(|known| known == uuid) {
             self.dns_rule_disabled[index].fetch_xor(true, Ordering::Relaxed);
+            self.update_references();
             return true;
         }
         false

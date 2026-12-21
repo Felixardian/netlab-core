@@ -40,8 +40,16 @@
 //! `dns server` option with resolve_domains/dnssec/transport/
 //! sni metadata.
 //!
+//! Interactive auth (adapter/vpn.go VPNAuthEndpoint):
+//! missing credentials, `static_challenge` (SCRV1) and
+//! server dynamic challenges (AUTH_FAILED,CRV1) publish an
+//! auth-pending challenge and wait for the daemon api
+//! response; rejected interactive credentials re-challenge
+//! with the previous error. Config-credential rejection
+//! stays a terminal explicit error.
+//!
 //! Deviations: compression framing, fragment, epoch data
-//! format, static challenge, auth-token, and P_CONTROL_V2/AUX
+//! format, auth-token, and P_CONTROL_V2/AUX
 //! are unimplemented (explicit errors where configurable).
 //! `key_direction`/`control_wrap.direction` mapping
 //! (server=slot0-send, client=slot1-send) follows the OpenVPN
@@ -49,6 +57,10 @@
 //! documented upstream.
 
 use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle, StackOptions};
+use adapter::vpn_auth::{
+    AuthChallengeBroker, VpnAuthChallenge, VpnAuthForm, VpnAuthFormField, FIELD_KIND_PASSWORD,
+    FIELD_KIND_TEXT, FIELD_PASSWORD, FIELD_SECRET, FIELD_USERNAME,
+};
 use adapter::DialContext;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as AesKeyInit};
 use aes_gcm::aead::{Aead, Payload as AeadPayload};
@@ -2062,6 +2074,21 @@ async fn establish_session(
             .map_err(|e| msg(format!("openvpn: write PUSH_REQUEST: {e}")))?;
         let reply = read_control_text(&mut tls_stream).await?;
         if reply.starts_with("AUTH_FAILED") {
+            // Dynamic challenge (OpenVPN management/dynamic
+            // challenge protocol): AUTH_FAILED,CRV1:<flags>:
+            // <state_id>:<username_b64>:<challenge text>. The
+            // marker error is consumed by start_client_with_auth,
+            // which publishes the auth-pending challenge and
+            // retries with CRV1::<state_id>::<response>.
+            if let Some(dynamic) = parse_dynamic_challenge(&reply) {
+                return Err(msg(format!(
+                    "openvpn-dynamic-challenge:{}:{}:{}:{}",
+                    dynamic.state_id,
+                    common::base64_encode(dynamic.username.as_bytes()),
+                    if dynamic.echo { "1" } else { "0" },
+                    common::base64_encode(dynamic.text.as_bytes())
+                )));
+            }
             return Err(msg("openvpn-client: authentication failed"));
         }
         if !reply.starts_with("PUSH_REPLY") {
@@ -2555,12 +2582,157 @@ pub async fn start_client(
     tag: String,
     options: OpenVpnClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
+    start_client_with_auth(engine, tag, options, AuthChallengeBroker::new()).await
+}
+
+/// Synchronous start validation (unimplemented fields),
+/// separated so the engine can fail startup explicitly
+/// before spawning the asynchronous connect/auth loop.
+pub fn validate_client(tag: &str, options: &OpenVpnClientOptions) -> Result<(), CoreError> {
     let problems = options.common.start_problems("openvpn-client");
     if !problems.is_empty() {
         return Err(msg(format!(
             "openvpn-client endpoint {tag}: unimplemented fields: {}",
             problems.join(", ")
         )));
+    }
+    Ok(())
+}
+
+/// Server dynamic challenge parsed from
+/// `AUTH_FAILED,CRV1:<flags>:<state>:<user_b64>:<text>`
+/// (protocol/openvpn/status.go ChallengeSecret/OpenURL).
+struct DynamicChallenge {
+    state_id: String,
+    username: String,
+    text: String,
+    echo: bool,
+}
+
+fn parse_dynamic_challenge(reply: &str) -> Option<DynamicChallenge> {
+    let rest = reply.strip_prefix("AUTH_FAILED,CRV1:")?;
+    let mut parts = rest.splitn(4, ':');
+    let flags = parts.next()?;
+    let state_id = parts.next()?.to_string();
+    let username_b64 = parts.next()?;
+    let text = parts.next()?.trim_end_matches('\0').to_string();
+    let username = transport::tls::base64_decode(username_b64)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    Some(DynamicChallenge {
+        state_id,
+        username,
+        text,
+        echo: flags.split(',').any(|flag| flag == "E"),
+    })
+}
+
+fn credentials_form(username: &str, secret_message: &str, secret_echo: bool) -> VpnAuthForm {
+    let mut fields = vec![
+        VpnAuthFormField {
+            submission_key: FIELD_USERNAME.into(),
+            name: FIELD_USERNAME.into(),
+            kind: FIELD_KIND_TEXT.into(),
+            value: username.to_string(),
+            ..Default::default()
+        },
+        VpnAuthFormField {
+            submission_key: FIELD_PASSWORD.into(),
+            name: FIELD_PASSWORD.into(),
+            kind: FIELD_KIND_PASSWORD.into(),
+            ..Default::default()
+        },
+    ];
+    if !secret_message.is_empty() {
+        fields.push(VpnAuthFormField {
+            submission_key: FIELD_SECRET.into(),
+            name: FIELD_SECRET.into(),
+            label: secret_message.to_string(),
+            kind: if secret_echo {
+                FIELD_KIND_TEXT.into()
+            } else {
+                FIELD_KIND_PASSWORD.into()
+            },
+            ..Default::default()
+        });
+    }
+    VpnAuthForm { fields }
+}
+
+fn secret_form(secret_message: &str, echo: bool) -> VpnAuthForm {
+    VpnAuthForm {
+        fields: vec![VpnAuthFormField {
+            submission_key: FIELD_SECRET.into(),
+            name: FIELD_SECRET.into(),
+            label: secret_message.to_string(),
+            kind: if echo {
+                FIELD_KIND_TEXT.into()
+            } else {
+                FIELD_KIND_PASSWORD.into()
+            },
+            ..Default::default()
+        }],
+    }
+}
+
+/// Connect with interactive-auth support (adapter/vpn.go
+/// VPNAuthEndpoint): missing credentials and
+/// `static_challenge` publish an auth-pending challenge
+/// before the first attempt; a server dynamic challenge
+/// (CRV1) or rejected interactive credentials publish a
+/// new challenge and retry on a fresh session.
+pub async fn start_client_with_auth(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    mut options: OpenVpnClientOptions,
+    broker: Arc<AuthChallengeBroker>,
+) -> Result<Arc<StackHandle>, CoreError> {
+    validate_client(&tag, &options)?;
+    let tls_mode = options.mode.is_empty() || options.mode == "tls";
+    let mut interactive = false;
+    if tls_mode && (options.username.is_empty() || !options.static_challenge.is_empty()) {
+        let challenge = if options.username.is_empty() {
+            VpnAuthChallenge {
+                username: options.username.clone(),
+                form: Some(credentials_form(
+                    &options.username,
+                    &options.static_challenge,
+                    options.static_challenge_echo,
+                )),
+                ..Default::default()
+            }
+        } else {
+            VpnAuthChallenge {
+                message: options.static_challenge.clone(),
+                username: options.username.clone(),
+                form: Some(secret_form(
+                    &options.static_challenge,
+                    options.static_challenge_echo,
+                )),
+                ..Default::default()
+            }
+        };
+        let response = broker.request(challenge).await?;
+        let Some(values) = response.form else {
+            return Err(msg(
+                "openvpn-client: browser authentication response to a form challenge",
+            ));
+        };
+        interactive = true;
+        if let Some(username) = values.get(FIELD_USERNAME) {
+            options.username = username.clone();
+        }
+        if let Some(password) = values.get(FIELD_PASSWORD) {
+            options.password = password.clone();
+        }
+        if !options.static_challenge.is_empty() {
+            let secret = values.get(FIELD_SECRET).cloned().unwrap_or_default();
+            options.password = format!(
+                "SCRV1:{}:{}",
+                common::base64_encode(options.password.as_bytes()),
+                common::base64_encode(secret.as_bytes())
+            );
+        }
     }
     // Remotes: top-level server first, then servers[]
     // (option/openvpn.go); remote_random shuffles the order.
@@ -2601,28 +2773,112 @@ pub async fn start_client(
     }
     let mut last_err = msg(format!("openvpn-client endpoint {tag}: no server"));
     for (server, server_port, network) in remotes {
-        match start_client_attempt(
-            engine.clone(),
-            tag.clone(),
-            options.clone(),
-            server.clone(),
-            server_port,
-            network,
-        )
-        .await
-        {
-            Ok(handle) => return Ok(handle),
-            Err(e) => {
-                engine.log_tagged(
-                    common::LogLevel::Warn,
-                    &common::instance_log_tag("endpoint", "openvpn-client", &tag),
-                    format!("openvpn-client endpoint {tag}: remote {server} failed: {e}"),
-                );
-                last_err = e;
+        // Auth retry loop for this remote: dynamic challenge
+        // and rejected interactive credentials re-challenge
+        // and retry on a fresh session; other failures move
+        // to the next remote.
+        loop {
+            match start_client_attempt(
+                engine.clone(),
+                tag.clone(),
+                options.clone(),
+                server.clone(),
+                server_port,
+                network.clone(),
+            )
+            .await
+            {
+                Ok(handle) => return Ok(handle),
+                Err(e) => {
+                    let text = e.to_string();
+                    if let Some(dynamic) = parse_dynamic_marker(&text) {
+                        let open_url = dynamic.text.starts_with("http://")
+                            || dynamic.text.starts_with("https://");
+                        let challenge = if open_url {
+                            VpnAuthChallenge {
+                                username: dynamic.username.clone(),
+                                open_url: dynamic.text.clone(),
+                                ..Default::default()
+                            }
+                        } else {
+                            VpnAuthChallenge {
+                                message: dynamic.text.clone(),
+                                username: dynamic.username.clone(),
+                                form: Some(secret_form(&dynamic.text, dynamic.echo)),
+                                ..Default::default()
+                            }
+                        };
+                        let response = broker.request(challenge).await?;
+                        let secret = if open_url {
+                            String::new()
+                        } else {
+                            let Some(values) = response.form else {
+                                return Err(msg(
+                                    "openvpn-client: browser authentication response to a form challenge",
+                                ));
+                            };
+                            values.get(FIELD_SECRET).cloned().unwrap_or_default()
+                        };
+                        if !dynamic.username.is_empty() {
+                            options.username = dynamic.username.clone();
+                        }
+                        options.password = format!("CRV1::{}::{}", dynamic.state_id, secret);
+                        interactive = true;
+                        continue;
+                    }
+                    if interactive && text.contains("authentication failed") {
+                        let challenge = VpnAuthChallenge {
+                            error: "authentication failed".into(),
+                            username: options.username.clone(),
+                            form: Some(credentials_form(&options.username, "", false)),
+                            ..Default::default()
+                        };
+                        let response = broker.request(challenge).await?;
+                        let Some(values) = response.form else {
+                            return Err(msg(
+                                "openvpn-client: browser authentication response to a form challenge",
+                            ));
+                        };
+                        if let Some(username) = values.get(FIELD_USERNAME) {
+                            options.username = username.clone();
+                        }
+                        if let Some(password) = values.get(FIELD_PASSWORD) {
+                            options.password = password.clone();
+                        }
+                        continue;
+                    }
+                    engine.log_tagged(
+                        common::LogLevel::Warn,
+                        &common::instance_log_tag("endpoint", "openvpn-client", &tag),
+                        format!("openvpn-client endpoint {tag}: remote {server} failed: {e}"),
+                    );
+                    last_err = e;
+                    break;
+                }
             }
         }
     }
     Err(last_err)
+}
+
+/// Inverse of the marker error built in establish_session.
+fn parse_dynamic_marker(text: &str) -> Option<DynamicChallenge> {
+    let rest = text.strip_prefix("openvpn-dynamic-challenge:")?;
+    let mut parts = rest.splitn(4, ':');
+    let state_id = parts.next()?.to_string();
+    let username = transport::tls::base64_decode(parts.next()?)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let echo = parts.next()? == "1";
+    let text = transport::tls::base64_decode(parts.next()?)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    Some(DynamicChallenge {
+        state_id,
+        username,
+        text,
+        echo,
+    })
 }
 
 /// Pushed DNS as endpoint DNS configuration
@@ -3514,5 +3770,51 @@ mod dns_config_tests {
             "10.8.0.54:5353"
         );
         assert_eq!(config.resolvers[1].domains, ["corp.example"]);
+    }
+}
+
+#[cfg(test)]
+mod auth_challenge_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_challenge_parse() {
+        // AUTH_FAILED,CRV1:R,E:<state>:<user_b64>:<text>
+        let user_b64 = common::base64_encode(b"alice");
+        let reply = format!("AUTH_FAILED,CRV1:R,E:state123:{user_b64}:Enter OTP code");
+        let dynamic = parse_dynamic_challenge(&reply).unwrap();
+        assert_eq!(dynamic.state_id, "state123");
+        assert_eq!(dynamic.username, "alice");
+        assert_eq!(dynamic.text, "Enter OTP code");
+        assert!(dynamic.echo);
+        assert!(parse_dynamic_challenge("AUTH_FAILED").is_none());
+        // Marker round-trip through the attempt error.
+        let marker = format!(
+            "openvpn-dynamic-challenge:{}:{}:{}:{}",
+            dynamic.state_id,
+            common::base64_encode(dynamic.username.as_bytes()),
+            "1",
+            common::base64_encode(dynamic.text.as_bytes())
+        );
+        let parsed = parse_dynamic_marker(&marker).unwrap();
+        assert_eq!(parsed.state_id, "state123");
+        assert_eq!(parsed.text, "Enter OTP code");
+    }
+
+    #[test]
+    fn credentials_and_secret_forms() {
+        let form = credentials_form("alice", "OTP", false);
+        let keys: Vec<&str> = form
+            .fields
+            .iter()
+            .map(|field| field.submission_key.as_str())
+            .collect();
+        assert_eq!(keys, ["username", "password", "secret"]);
+        assert_eq!(form.fields[0].value, "alice");
+        assert_eq!(form.fields[2].label, "OTP");
+        assert_eq!(form.fields[2].kind, "password");
+        let secret = secret_form("OTP", true);
+        assert_eq!(secret.fields.len(), 1);
+        assert_eq!(secret.fields[0].kind, "text");
     }
 }

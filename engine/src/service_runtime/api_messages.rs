@@ -463,8 +463,7 @@ pub(crate) fn api_endpoint_status_message(engine: &Engine, endpoint_type: &str) 
     use proto_wire as pw;
     let mut out = Vec::new();
     for endpoint in engine
-        .options
-        .endpoints
+        .all_endpoints()
         .iter()
         .filter(|e| e.type_name() == endpoint_type)
     {
@@ -478,10 +477,19 @@ pub(crate) fn api_endpoint_status_message(engine: &Engine, endpoint_type: &str) 
                 state: "connecting".into(),
                 ..Default::default()
             });
+        // A pending interactive challenge is auth-pending
+        // (adapter.VPNStatus.State), whatever the recorded
+        // connect state says.
+        let challenge = api_pending_challenge(engine, &endpoint.tag);
+        let state = if challenge.is_some() {
+            "auth-pending"
+        } else {
+            record.state.as_str()
+        };
         let mut status = Vec::new();
         pw::string(&mut status, 1, &endpoint.tag);
-        pw::string(&mut status, 2, &record.state);
-        pw::string(&mut status, 3, vpn_state_text(&record.state));
+        pw::string(&mut status, 2, state);
+        pw::string(&mut status, 3, vpn_state_text(state));
         // Field 4 is authChallenge/challenge (openconnect/
         // openvpn) and error (ikev2); 5 is error (openconnect/
         // openvpn) and lastError (ikev2); 6 is tunnelInfo.
@@ -492,10 +500,20 @@ pub(crate) fn api_endpoint_status_message(engine: &Engine, endpoint_type: &str) 
             if !record.last_error.is_empty() {
                 pw::string(&mut status, 5, &record.last_error);
             }
-        } else if !record.error.is_empty() {
-            pw::string(&mut status, 5, &record.error);
+        } else {
+            if let Some(challenge) = &challenge {
+                let proto = if endpoint_type == "openvpn-client" {
+                    api_openvpn_challenge_proto(challenge)
+                } else {
+                    api_openconnect_challenge_proto(challenge)
+                };
+                pw::message(&mut status, 4, &proto);
+            }
+            if !record.error.is_empty() {
+                pw::string(&mut status, 5, &record.error);
+            }
         }
-        if record.state == "connected" {
+        if state == "connected" {
             let ipv4: Vec<&String> = record
                 .addresses
                 .iter()
@@ -610,6 +628,306 @@ pub(crate) fn api_endpoint_status_message(engine: &Engine, endpoint_type: &str) 
                 _ => {}
             }
             pw::message(&mut status, 6, &tunnel);
+        }
+        pw::message(&mut out, 1, &status);
+    }
+    out
+}
+
+/// Pending interactive-auth challenge for an endpoint tag,
+/// if its broker has one (auth-pending state).
+pub(crate) fn api_pending_challenge(
+    engine: &Engine,
+    tag: &str,
+) -> Option<adapter::VpnAuthChallenge> {
+    engine
+        .vpn_auth_brokers
+        .lock()
+        .unwrap()
+        .get(tag)
+        .and_then(|broker| broker.pending())
+}
+
+/// VPNAuthForm proto (daemon vpnAuthFormToProto; label
+/// falls back to the field name here — locale field labels
+/// are not ported, matching vpn_state_text).
+pub(crate) fn api_auth_form_proto(form: &adapter::VpnAuthForm) -> Vec<u8> {
+    use proto_wire as pw;
+    let mut out = Vec::new();
+    for field in &form.fields {
+        let mut proto = Vec::new();
+        pw::string(&mut proto, 1, &field.submission_key);
+        pw::string(&mut proto, 2, &field.name);
+        pw::string(
+            &mut proto,
+            3,
+            if field.label.is_empty() {
+                &field.name
+            } else {
+                &field.label
+            },
+        );
+        pw::string(&mut proto, 4, &field.kind);
+        pw::string(&mut proto, 5, &field.value);
+        for choice in &field.options {
+            let mut option = Vec::new();
+            pw::string(&mut option, 1, &choice.value);
+            pw::string(&mut option, 2, &choice.label);
+            pw::message(&mut proto, 6, &option);
+        }
+        pw::message(&mut out, 1, &proto);
+    }
+    out
+}
+
+/// OpenConnectAuthChallenge proto (legacy status shape,
+/// daemon/started_service_vpn_legacy.go).
+pub(crate) fn api_openconnect_challenge_proto(challenge: &adapter::VpnAuthChallenge) -> Vec<u8> {
+    use proto_wire as pw;
+    let mut out = Vec::new();
+    pw::string(&mut out, 1, &challenge.id);
+    pw::string(&mut out, 2, &challenge.banner);
+    pw::string(&mut out, 3, &challenge.message);
+    pw::string(&mut out, 4, &challenge.error);
+    if let Some(form) = &challenge.form {
+        pw::message(&mut out, 5, &api_auth_form_proto(form));
+    } else if let Some(browser) = &challenge.browser {
+        let mut proto = Vec::new();
+        pw::string(&mut proto, 1, &browser.url);
+        pw::string(&mut proto, 2, &browser.cookie_final_url);
+        for name in &browser.cookie_names {
+            pw::string(&mut proto, 3, name);
+        }
+        for name in browser
+            .header_required
+            .iter()
+            .chain(browser.header_alternatives.iter())
+        {
+            pw::string(&mut proto, 4, name);
+        }
+        for prefix in &browser.callback_prefixes {
+            pw::string(&mut proto, 5, prefix);
+        }
+        for name in &browser.cookie_early_names {
+            pw::string(&mut proto, 6, name);
+        }
+        pw::string(&mut proto, 7, &browser.cache_id);
+        pw::message(&mut out, 6, &proto);
+    }
+    out
+}
+
+/// OpenVPNChallenge proto (legacy status shape; kind
+/// derivation mirrors legacyOpenVPNStatus).
+pub(crate) fn api_openvpn_challenge_proto(challenge: &adapter::VpnAuthChallenge) -> Vec<u8> {
+    use proto_wire as pw;
+    let mut kind = "message";
+    let mut username = challenge.username.clone();
+    let mut secret_message = String::new();
+    let mut echo = false;
+    if !challenge.open_url.is_empty() {
+        kind = "open-url";
+    } else if let Some(form) = &challenge.form {
+        kind = "secret";
+        for field in &form.fields {
+            match field.submission_key.as_str() {
+                "username" => {
+                    kind = "credentials";
+                    username = field.value.clone();
+                }
+                "secret" => {
+                    secret_message = field.label.clone();
+                    echo = field.kind == "text";
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    pw::string(&mut out, 1, &challenge.id);
+    pw::string(&mut out, 2, kind);
+    pw::string(&mut out, 3, &username);
+    pw::string(&mut out, 4, &challenge.message);
+    pw::string(&mut out, 5, &challenge.open_url);
+    pw::string(&mut out, 6, &secret_message);
+    pw::boolean(&mut out, 7, echo);
+    pw::string(&mut out, 8, &challenge.error);
+    pw::int64(&mut out, 9, challenge.deadline);
+    out
+}
+
+/// VPNAuthChallenge proto (generic VPN status shape,
+/// daemon/started_service_vpn.go vpnEndpointStatusToProto).
+pub(crate) fn api_vpn_challenge_proto(
+    challenge: &adapter::VpnAuthChallenge,
+    endpoint_tag: &str,
+) -> Vec<u8> {
+    use proto_wire as pw;
+    let mut out = Vec::new();
+    pw::string(&mut out, 1, &challenge.id);
+    pw::string(&mut out, 2, &challenge.banner);
+    pw::string(&mut out, 3, &challenge.message);
+    pw::string(&mut out, 4, &challenge.error);
+    if let Some(form) = &challenge.form {
+        pw::message(&mut out, 5, &api_auth_form_proto(form));
+    } else if !challenge.open_url.is_empty() {
+        pw::string(&mut out, 7, &challenge.open_url);
+    } else if let Some(browser) = &challenge.browser {
+        let mut proto = Vec::new();
+        pw::string(&mut proto, 1, &browser.url);
+        // VPNBrowserStorageID(cacheID, endpointTag).
+        let storage_id = if browser.cache_id.is_empty() {
+            endpoint_tag.to_string()
+        } else {
+            format!("{}:{}", browser.cache_id, endpoint_tag)
+        };
+        pw::string(&mut proto, 2, &storage_id);
+        if !browser.callback_prefixes.is_empty() {
+            let mut callback = Vec::new();
+            for prefix in &browser.callback_prefixes {
+                pw::string(&mut callback, 1, prefix);
+            }
+            pw::message(&mut proto, 3, &callback);
+        } else if !browser.cookie_final_url.is_empty() || !browser.cookie_names.is_empty() {
+            let mut cookies = Vec::new();
+            pw::string(&mut cookies, 1, &browser.cookie_final_url);
+            for name in &browser.cookie_names {
+                pw::string(&mut cookies, 2, name);
+            }
+            for name in &browser.cookie_early_names {
+                pw::string(&mut cookies, 3, name);
+            }
+            pw::message(&mut proto, 4, &cookies);
+        } else if !browser.header_required.is_empty() || !browser.header_alternatives.is_empty() {
+            let mut headers = Vec::new();
+            for name in &browser.header_required {
+                pw::string(&mut headers, 1, name);
+            }
+            for name in &browser.header_alternatives {
+                pw::string(&mut headers, 2, name);
+            }
+            pw::message(&mut proto, 5, &headers);
+        }
+        pw::message(&mut out, 6, &proto);
+    }
+    pw::int64(&mut out, 8, challenge.deadline);
+    pw::string(&mut out, 9, &challenge.username);
+    out
+}
+
+/// One SubscribeVPNStatus update (daemon
+/// SubscribeVPNStatus: every VPN endpoint — openconnect,
+/// openvpn-client, ikev2-client — with generic tunnelInfo
+/// and authChallenge shapes).
+pub(crate) fn api_vpn_status_message(engine: &Engine) -> Vec<u8> {
+    use proto_wire as pw;
+    let mut out = Vec::new();
+    for endpoint in engine.all_endpoints() {
+        let protocol_name = match endpoint.type_name() {
+            "openconnect" => "OpenConnect",
+            "openvpn-client" => "OpenVPN",
+            "ikev2-client" => "IKEv2",
+            _ => continue,
+        };
+        let record = engine
+            .endpoint_status
+            .lock()
+            .unwrap()
+            .get(&endpoint.tag)
+            .cloned()
+            .unwrap_or_else(|| EndpointStatusRecord {
+                state: "connecting".into(),
+                ..Default::default()
+            });
+        let challenge = api_pending_challenge(engine, &endpoint.tag);
+        let state = if challenge.is_some() {
+            "auth-pending"
+        } else {
+            record.state.as_str()
+        };
+        let mut status = Vec::new();
+        pw::string(&mut status, 1, &endpoint.tag);
+        pw::string(&mut status, 2, endpoint.type_name());
+        pw::string(&mut status, 3, protocol_name);
+        pw::string(&mut status, 4, state);
+        pw::string(&mut status, 5, vpn_state_text(state));
+        pw::string(&mut status, 6, &record.error);
+        pw::string(&mut status, 7, &record.last_error);
+        if state == "connected" {
+            let mut tunnel = Vec::new();
+            match &endpoint.kind {
+                option::EndpointKind::OpenConnect(options) => {
+                    pw::string(&mut tunnel, 1, &options.server);
+                    pw::string(&mut tunnel, 2, "tcp");
+                    pw::string(
+                        &mut tunnel,
+                        4,
+                        if options.flavor.is_empty() {
+                            "anyconnect"
+                        } else {
+                            &options.flavor
+                        },
+                    );
+                }
+                option::EndpointKind::OpenVpnClient(options) => {
+                    let server = if !options.server.is_empty() {
+                        options.server.clone()
+                    } else {
+                        options
+                            .servers
+                            .first()
+                            .map(|remote| remote.server.clone())
+                            .unwrap_or_default()
+                    };
+                    pw::string(&mut tunnel, 1, &server);
+                    pw::string(
+                        &mut tunnel,
+                        3,
+                        if options.network.is_empty() {
+                            "udp"
+                        } else {
+                            &options.network
+                        },
+                    );
+                    pw::string(&mut tunnel, 5, &options.cipher);
+                }
+                option::EndpointKind::IkeV2Client(options) => {
+                    pw::string(&mut tunnel, 1, &options.server);
+                    pw::string(
+                        &mut tunnel,
+                        2,
+                        if options.transport.is_empty() {
+                            "udp"
+                        } else {
+                            &options.transport
+                        },
+                    );
+                }
+                _ => {}
+            }
+            for address in record.addresses.iter().filter(|a| !a.contains(':')) {
+                pw::string(&mut tunnel, 9, address);
+            }
+            for address in record.addresses.iter().filter(|a| a.contains(':')) {
+                pw::string(&mut tunnel, 10, address);
+            }
+            for dns in &record.dns {
+                pw::string(&mut tunnel, 11, dns);
+            }
+            if record.mtu > 0 {
+                pw::uint32(&mut tunnel, 12, record.mtu);
+            }
+            if record.connected_since > 0 {
+                pw::int64(&mut tunnel, 13, record.connected_since as i64);
+            }
+            pw::message(&mut status, 8, &tunnel);
+        }
+        if let Some(challenge) = &challenge {
+            pw::message(
+                &mut status,
+                9,
+                &api_vpn_challenge_proto(challenge, &endpoint.tag),
+            );
         }
         pw::message(&mut out, 1, &status);
     }

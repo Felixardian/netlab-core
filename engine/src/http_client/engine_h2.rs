@@ -118,10 +118,10 @@ impl Engine {
                     // 2^31-1, the largest legal HTTP/2 flow
                     // window (Go passes the int through and the
                     // peer rejects larger SETTINGS values).
-                    if let Some(window) = client.quic.stream_receive_window {
+                    if let Some(window) = client.quic.stream_receive_window.filter(|w| *w > 0) {
                         builder.initial_window_size(window.min(i32::MAX as u64) as u32);
                     }
-                    if let Some(window) = client.quic.connection_receive_window {
+                    if let Some(window) = client.quic.connection_receive_window.filter(|w| *w > 0) {
                         builder.initial_connection_window_size(window.min(i32::MAX as u64) as u32);
                     }
                     if client.quic.max_concurrent_streams > 0 {

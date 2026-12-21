@@ -106,6 +106,9 @@ impl Engine {
             )));
         }
         let node = self.endpoint_node(tag).await?;
+        // waitReadyForDNS: pushed DNS config only exists
+        // after the (possibly interactive-auth) connect.
+        node.wait_ready().await?;
         let config = node.dns_config().unwrap_or_default();
         let question = &query.questions[0];
         let name = question.name.trim_end_matches('.').to_string();

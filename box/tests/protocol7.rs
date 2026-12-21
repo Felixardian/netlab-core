@@ -1033,10 +1033,11 @@ async fn naive_quic_h3_real_quic() {
 #[tokio::test]
 async fn tor_bridge_dial_errors_and_ssr_rejected() {
     for outbound in [
-        // executable_path is an explicit Arti-mapping error;
-        // a bare tor outbound would bootstrap Arti (network),
-        // which tests must not do.
-        r#"{"type":"tor","tag":"proxy","executable_path":"/usr/bin/tor"}"#.to_string(),
+        // executable_path selects the external tor process
+        // backend; a nonexistent binary fails explicitly at
+        // spawn. A bare tor outbound would bootstrap Arti
+        // (network), which tests must not do.
+        r#"{"type":"tor","tag":"proxy","executable_path":"/nonexistent/tor"}"#.to_string(),
     ] {
         let (engine, _) = run_config(outbound).await;
         let target = Target {

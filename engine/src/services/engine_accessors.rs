@@ -113,6 +113,9 @@ impl Engine {
             format!("updated mode: {canonical}"),
         );
         self.fire_clash_mode_hook(&canonical);
+        // Reference manager: clash-mode change re-evaluates
+        // rule references (route/reference.go clashmode hook).
+        self.update_references();
     }
 
     pub(crate) fn cache_file(&self) -> Option<Arc<CacheFile>> {

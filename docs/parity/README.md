@@ -380,3 +380,8 @@ Addendum 2026-12-21 (reF1nd batch 9): D27 local resolver
 raw/resolved/mDNS, S2 network-quality parallel algorithm,
 EP12+S1 build-tag surface, OUT-15 hy2 brutal per-conn.
 Residual 45 -> 41 (12/13/16/0) pending CI. NOT zero.
+Addendum 2026-12-21 (reF1nd batch 10): EP2 reference
+manager, S2 auth-pending challenge, OUT-13 tor external
+process, EP8 GP data plane + Fortinet auth/config
+(Fortinet PPP, f5/pulse/nc explicit). Residual 41 -> 37
+(10/11/16/0) pending CI. NOT zero.

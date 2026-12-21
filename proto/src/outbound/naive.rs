@@ -246,7 +246,7 @@ impl NaiveClient {
             if connections.len() < self.pool_size() {
                 let stream = connect().await?;
                 let mut builder = h2::client::Builder::new();
-                if let Some(window) = self.params.stream_receive_window {
+                if let Some(window) = self.params.stream_receive_window.filter(|w| *w > 0) {
                     if let Ok(window) = u32::try_from(window) {
                         builder.initial_window_size(window);
                     }

@@ -619,11 +619,20 @@ impl Engine {
             }
         }
         state.nodes = tags.clone();
-        if errors.is_empty() {
+        let result = if errors.is_empty() {
             Ok(tags)
         } else {
             Err(msg(errors.join("; ")))
-        }
+        };
+        drop(stale);
+        drop(states);
+        drop(dynamic_endpoints);
+        drop(dynamic);
+        // Reference manager: provider nodes changed the
+        // reference graph (route/reference.go
+        // UpdateDomainResolvers / provider update hook).
+        self.update_references();
+        result
     }
 
     fn load_inline_provider(

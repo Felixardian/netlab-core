@@ -1328,8 +1328,9 @@ pub(crate) fn parse_quic(obj: &Map<String, Value>, what: &str) -> Result<QuicOpt
     let window = |field: &str| -> Result<Option<u64>, ConfigError> {
         match obj.get(field) {
             None => Ok(None),
+            // Go/reF1nd: explicit 0 means unset (default window).
             Some(v) => parse_memory_bytes(v)
-                .map(Some)
+                .map(|n| (n > 0).then_some(n))
                 .ok_or_else(|| invalid(format!("{what}: invalid {field}"))),
         }
     };

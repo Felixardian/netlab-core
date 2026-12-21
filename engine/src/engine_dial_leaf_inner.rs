@@ -862,7 +862,7 @@ impl Engine {
                     detour: detour.clone(),
                     domain_resolver: domain_resolver.is_some(),
                 };
-                let tor_config = tor::validate(&params)?;
+                let tor_backend = tor::validate(&params)?;
                 let cell = {
                     let mut clients = self.tor_clients.lock().await;
                     clients
@@ -871,7 +871,7 @@ impl Engine {
                         .clone()
                 };
                 let client = cell
-                    .get_or_try_init(|| tor::bootstrap(&tor_config))
+                    .get_or_try_init(|| tor::start(&tor_backend))
                     .await?
                     .clone();
                 tor::dial(&client, target).await

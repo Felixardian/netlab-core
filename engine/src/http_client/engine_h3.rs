@@ -223,12 +223,12 @@ impl Engine {
         let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
         let mut transport_config = quinn::TransportConfig::default();
         // QUICOptions (http3_transport.go NewQUICConfig).
-        if let Some(window) = client.quic.stream_receive_window {
+        if let Some(window) = client.quic.stream_receive_window.filter(|w| *w > 0) {
             transport_config.stream_receive_window((window.min(u32::MAX as u64) as u32).into());
             transport_config
                 .receive_window(quinn::VarInt::from_u64(window).unwrap_or(quinn::VarInt::MAX));
         }
-        if let Some(window) = client.quic.connection_receive_window {
+        if let Some(window) = client.quic.connection_receive_window.filter(|w| *w > 0) {
             transport_config
                 .receive_window(quinn::VarInt::from_u64(window).unwrap_or(quinn::VarInt::MAX));
         }

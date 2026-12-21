@@ -10,6 +10,7 @@ pub mod inbound;
 pub mod outbound;
 pub mod provider;
 pub mod route;
+pub mod vpn_auth;
 
 pub use context::{BoxFuture, DialContext};
 pub use endpoint::{Endpoint, EndpointDnsConfig, EndpointDnsResolver};
@@ -25,6 +26,10 @@ pub use outbound::{
 };
 pub use provider::ProviderMembers;
 pub use route::{NatBehavior, ReplySink, ResolveRequest, RouteDecision, RoutePlan, SniffRequest};
+pub use vpn_auth::{
+    AuthChallengeBroker, NoPendingChallenge, VpnAuthChallenge, VpnAuthForm, VpnAuthFormChoice,
+    VpnAuthFormField, VpnAuthResponse, VpnBrowserRequest, VpnBrowserResult,
+};
 
 /// Traffic accounting hook (official `service/ssmapi`
 /// TrafficManager): the engine installs one per managed

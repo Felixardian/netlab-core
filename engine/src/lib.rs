@@ -36,6 +36,7 @@ pub mod linux_tun;
 pub mod netns;
 pub mod ping;
 pub mod provider;
+pub mod reference;
 pub mod route;
 pub mod ruleset;
 pub mod service_runtime;

@@ -263,6 +263,10 @@ pub struct Engine {
     pub(crate) credential_proxy_upstream: Mutex<HashMap<String, String>>,
     /// api Subscribe*Status endpoint records by tag.
     pub(crate) endpoint_status: Mutex<HashMap<String, service_runtime::EndpointStatusRecord>>,
+    /// Interactive-auth brokers of running VPN client
+    /// endpoints by tag (adapter.VPNAuthEndpoint); a pending
+    /// challenge on the broker means auth-pending status.
+    pub(crate) vpn_auth_brokers: Mutex<HashMap<String, Arc<adapter::AuthChallengeBroker>>>,
     /// Dynamic usbip devices provided via ProvideUSBDevices,
     /// by usbip-server service tag.
     pub(crate) usbip_dynamic: Mutex<HashMap<String, Arc<service_runtime::UsbipDynamicHost>>>,

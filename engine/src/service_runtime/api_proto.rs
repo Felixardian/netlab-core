@@ -190,13 +190,13 @@ pub(crate) const GRPC_UNAUTHENTICATED: i32 = 16;
 pub(crate) const GRPC_INVALID_ARGUMENT: i32 = 3;
 
 /// Endpoint runtime status for the api Subscribe*Status
-/// streams (adapter/openconnect.go, openvpn.go, ikev2.go
-/// status shapes). The engine records connecting/connected/
-/// error transitions in endpoint_node; auth-pending never
-/// occurs because auth is config-credential driven here (no
-/// interactive challenge). tunnelInfo.dns carries the
-/// negotiated (server-pushed) general resolvers retained in
-/// the endpoint's dns_config.
+/// streams (adapter/vpn.go status shapes). The engine
+/// records connecting/connected/error transitions in
+/// endpoint_node; auth-pending is derived from the
+/// endpoint's pending interactive-auth challenge broker.
+/// tunnelInfo.dns carries the negotiated (server-pushed)
+/// general resolvers retained in the endpoint's
+/// dns_config.
 #[derive(Debug, Clone, Default)]
 pub struct EndpointStatusRecord {
     pub state: String,

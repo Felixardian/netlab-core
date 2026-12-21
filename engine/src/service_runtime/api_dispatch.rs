@@ -133,23 +133,13 @@ pub(crate) async fn api_dispatch(
         "SubmitOpenConnectAuthResponse"
         | "CancelOpenConnectAuthChallenge"
         | "SubmitOpenVPNChallengeResponse"
-        | "CancelOpenVPNChallenge" => {
-            let (endpoint_type, endpoint_name) = if method.contains("OpenConnect") {
-                ("openconnect", "OpenConnect client")
-            } else {
-                ("openvpn-client", "OpenVPN client")
-            };
-            let tag = api_request_endpoint_tag(request);
-            match api_resolve_endpoint(engine, &tag, endpoint_type, endpoint_name) {
-                Err((code, message)) => (code, message, Vec::new()),
-                // Auth is config-credential driven here; there is
-                // never a pending interactive challenge.
-                Ok(()) => (
-                    GRPC_FAILED_PRECONDITION,
-                    "no pending challenge".into(),
-                    Vec::new(),
-                ),
-            }
+        | "CancelOpenVPNChallenge"
+        | "SubmitVPNAuthResponse"
+        | "CancelVPNAuthChallenge" => {
+            // daemon started_service_vpn.go Submit/Cancel +
+            // legacy openconnect/openvpn delegates (no type
+            // check beyond VPNAuthEndpoint support).
+            api_vpn_auth_dispatch(engine, method, request)
         }
         "SetTailscaleExitNode"
         | "TailscaleLogout"
@@ -184,5 +174,193 @@ pub(crate) async fn api_dispatch(
             format!("method {method} unimplemented in sing-box-rust api service"),
             Vec::new(),
         ),
+    }
+}
+
+/// Parse a VPNAuthResponseSubmission / OpenVPNChallengeSubmission /
+/// VPNAuthChallengeCancel and complete or cancel the pending
+/// challenge on the endpoint's broker (daemon
+/// vpnAuthEndpoint + vpnAuthResult error mapping).
+pub(crate) fn api_vpn_auth_dispatch(
+    engine: &Engine,
+    method: &str,
+    request: &[u8],
+) -> (i32, String, Vec<u8>) {
+    use proto_wire as pw;
+    let cancel = method.starts_with("Cancel");
+    let mut tag = String::new();
+    let mut challenge_id = String::new();
+    let mut response = adapter::VpnAuthResponse::default();
+    if method == "SubmitOpenVPNChallengeResponse" {
+        // OpenVPNChallengeSubmission{endpointTag=1,
+        // challengeID=2, username=3, password=4, secret=5};
+        // legacy conversion always sets the three form keys.
+        let mut values = HashMap::new();
+        let mut reader = pw::Reader::new(request);
+        while let Some((field, _, value)) = reader.next_field() {
+            if let pw::FieldValue::Bytes(bytes) = value {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                match field {
+                    1 => tag = text,
+                    2 => challenge_id = text,
+                    3 => {
+                        values.insert("username".to_string(), text);
+                    }
+                    4 => {
+                        values.insert("password".to_string(), text);
+                    }
+                    5 => {
+                        values.insert("secret".to_string(), text);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for key in ["username", "password", "secret"] {
+            values.entry(key.to_string()).or_default();
+        }
+        response.form = Some(values);
+    } else {
+        // VPNAuthResponseSubmission{endpointTag=1,
+        // challengeID=2, form=3, browser=4} /
+        // VPNAuthChallengeCancel{endpointTag=1, challengeID=2}.
+        let mut reader = pw::Reader::new(request);
+        while let Some((field, _, value)) = reader.next_field() {
+            let pw::FieldValue::Bytes(bytes) = value else {
+                continue;
+            };
+            match field {
+                1 => tag = String::from_utf8_lossy(bytes).into_owned(),
+                2 => challenge_id = String::from_utf8_lossy(bytes).into_owned(),
+                3 if !cancel => {
+                    // VPNAuthFormResponse{values=1 map<string,string>}
+                    let mut values = HashMap::new();
+                    let mut form_reader = pw::Reader::new(bytes);
+                    while let Some((entry_field, _, entry_value)) = form_reader.next_field() {
+                        if entry_field == 1 {
+                            if let pw::FieldValue::Bytes(entry) = entry_value {
+                                let mut key = String::new();
+                                let mut val = String::new();
+                                let mut entry_reader = pw::Reader::new(entry);
+                                while let Some((f, _, v)) = entry_reader.next_field() {
+                                    if let pw::FieldValue::Bytes(b) = v {
+                                        match f {
+                                            1 => key = String::from_utf8_lossy(b).into_owned(),
+                                            2 => val = String::from_utf8_lossy(b).into_owned(),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                values.insert(key, val);
+                            }
+                        }
+                    }
+                    response.form = Some(values);
+                }
+                4 if !cancel => {
+                    // VPNBrowserResult{finalURL=1,
+                    // cookies=2{name,value}, headers=3{name,values}}
+                    let mut result = adapter::VpnBrowserResult::default();
+                    let mut browser_reader = pw::Reader::new(bytes);
+                    while let Some((f, _, v)) = browser_reader.next_field() {
+                        let pw::FieldValue::Bytes(b) = v else {
+                            continue;
+                        };
+                        match f {
+                            1 => result.final_url = String::from_utf8_lossy(b).into_owned(),
+                            2 => {
+                                let mut name = String::new();
+                                let mut val = String::new();
+                                let mut cookie_reader = pw::Reader::new(b);
+                                while let Some((cf, _, cv)) = cookie_reader.next_field() {
+                                    if let pw::FieldValue::Bytes(cb) = cv {
+                                        match cf {
+                                            1 => name = String::from_utf8_lossy(cb).into_owned(),
+                                            2 => val = String::from_utf8_lossy(cb).into_owned(),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                result.cookies.push((name, val));
+                            }
+                            3 => {
+                                let mut name = String::new();
+                                let mut values = Vec::new();
+                                let mut header_reader = pw::Reader::new(b);
+                                while let Some((hf, _, hv)) = header_reader.next_field() {
+                                    if let pw::FieldValue::Bytes(hb) = hv {
+                                        match hf {
+                                            1 => name = String::from_utf8_lossy(hb).into_owned(),
+                                            2 => values
+                                                .push(String::from_utf8_lossy(hb).into_owned()),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                result.headers.push((name, values));
+                            }
+                            _ => {}
+                        }
+                    }
+                    response.browser = Some(result);
+                }
+                _ => {}
+            }
+        }
+    }
+    // vpnAuthEndpoint resolve.
+    let Some(endpoint) = engine.endpoint_clone(&tag) else {
+        return (
+            GRPC_NOT_FOUND_EARLY,
+            format!("endpoint not found: {tag}"),
+            Vec::new(),
+        );
+    };
+    if !matches!(
+        endpoint.kind,
+        option::EndpointKind::OpenConnect(_) | option::EndpointKind::OpenVpnClient(_)
+    ) {
+        return (
+            GRPC_INVALID_ARGUMENT,
+            format!("endpoint does not support the requested VPN authentication: {tag}"),
+            Vec::new(),
+        );
+    }
+    let broker = engine.vpn_auth_brokers.lock().unwrap().get(&tag).cloned();
+    let Some(broker) = broker else {
+        // Endpoint configured but not started yet: no
+        // pending challenge (official CompleteAuthChallenge
+        // on an idle client).
+        return (
+            GRPC_FAILED_PRECONDITION,
+            "no pending VPN authentication challenge".into(),
+            Vec::new(),
+        );
+    };
+    if cancel {
+        return match broker.cancel(&challenge_id) {
+            Ok(()) => (GRPC_OK, String::new(), Vec::new()),
+            Err(error) => (GRPC_FAILED_PRECONDITION, error.to_string(), Vec::new()),
+        };
+    }
+    // Answerability: openvpn challenges are form/open-url
+    // only (ovpn.ErrChallengeNotAnswerable for a browser
+    // response); a browser response does not answer a form
+    // challenge. Rejected without consuming the challenge.
+    if response.form.is_none() && response.browser.is_some() {
+        let pending_form = broker
+            .pending()
+            .is_some_and(|challenge| challenge.form.is_some());
+        if matches!(endpoint.kind, option::EndpointKind::OpenVpnClient(_)) || pending_form {
+            return (
+                2, // gRPC Unknown (raw error upstream)
+                "challenge is not answerable with a browser response".into(),
+                Vec::new(),
+            );
+        }
+    }
+    match broker.complete(&challenge_id, response) {
+        Ok(()) => (GRPC_OK, String::new(), Vec::new()),
+        Err(error) => (GRPC_FAILED_PRECONDITION, error.to_string(), Vec::new()),
     }
 }

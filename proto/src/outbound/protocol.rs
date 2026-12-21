@@ -703,10 +703,15 @@ impl HttpClient {
         let mut builder = h2::client::Builder::new();
         // HTTP2Options (option/http.go); idle_timeout /
         // keep_alive_period have no h2 crate equivalent.
-        if let Some(window) = self.params.quic.stream_receive_window {
+        if let Some(window) = self.params.quic.stream_receive_window.filter(|w| *w > 0) {
             builder.initial_window_size(window.min(u32::MAX as u64) as u32);
         }
-        if let Some(window) = self.params.quic.connection_receive_window {
+        if let Some(window) = self
+            .params
+            .quic
+            .connection_receive_window
+            .filter(|w| *w > 0)
+        {
             builder.initial_connection_window_size(window.min(u32::MAX as u64) as u32);
         }
         if self.params.quic.max_concurrent_streams > 0 {

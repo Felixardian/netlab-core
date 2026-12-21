@@ -506,6 +506,10 @@ impl Engine {
         if updated {
             self.interrupt_group_connections(group, state.interrupt_exist_connections);
         }
+        // Reference manager: urltest selection change may
+        // unreference an on-demand endpoint
+        // (route/reference.go urltest history hook).
+        self.update_references();
         Ok(snapshot)
     }
 

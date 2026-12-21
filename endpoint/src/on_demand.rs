@@ -7,12 +7,10 @@
 //! (30s) remains, the suspend callback runs; acquiring a
 //! lease, restoring keep-idle, or a packet wake runs resume.
 //! Suspend returning false defers until `notify_suspendable`.
-//! Disabled controllers are no-ops. This engine has no
-//! reference manager yet, so keep-idle stays true unless a
-//! caller drives `set_keep_idle_connections(false)` through
-//! `adapter::Endpoint::set_keep_idle_connections` — the same
-//! state official is in before its manager unreferences an
-//! endpoint, so `on_demand: true` starts normally.
+//! Disabled controllers are no-ops. Keep-idle is driven by
+//! the engine reference manager (route/reference.go):
+//! referenced on-demand endpoints stay up, unreferenced
+//! ones suspend once leases drain.
 
 use adapter::PacketConn;
 use common::{BoxStream, CoreError, UdpAddr};

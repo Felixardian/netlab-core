@@ -705,3 +705,224 @@ fn dbus_resolved_properties_roundtrip() {
     assert_eq!(message.reply_serial, 3);
     assert_eq!(message.body, vec![dict]);
 }
+
+// ---- S2 auth-pending challenge chain ----
+
+fn auth_test_engine() -> Arc<Engine> {
+    let options = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "endpoints":[
+              {"type":"openconnect","tag":"oc","server":"vpn.example.com"},
+              {"type":"openvpn-client","tag":"ovpn","server":"vpn.example.com"},
+              {"type":"wireguard","tag":"wg",
+               "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+               "address":["10.0.0.2/32"],
+               "peers":[{"address":"127.0.0.1","port":51820,
+                 "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                 "allowed_ips":["0.0.0.0/0"]}]}
+            ]}"#,
+    )
+    .unwrap();
+    Engine::new(options)
+}
+
+fn proto_string(message: &[u8], field: u32) -> Option<String> {
+    proto_wire::Reader::new(message).string_field(field)
+}
+
+#[tokio::test]
+async fn auth_pending_status_and_submit_chain() {
+    let engine = auth_test_engine();
+    let broker = adapter::AuthChallengeBroker::new();
+    engine
+        .vpn_auth_brokers
+        .lock()
+        .unwrap()
+        .insert("ovpn".to_string(), broker.clone());
+    let waiter = {
+        let broker = broker.clone();
+        tokio::spawn(async move {
+            broker
+                .request(adapter::VpnAuthChallenge {
+                    message: "Enter OTP".into(),
+                    username: "alice".into(),
+                    form: Some(adapter::VpnAuthForm {
+                        fields: vec![adapter::VpnAuthFormField {
+                            submission_key: "secret".into(),
+                            name: "secret".into(),
+                            label: "Enter OTP".into(),
+                            kind: "password".into(),
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                })
+                .await
+        })
+    };
+    let pending = loop {
+        if let Some(pending) = broker.pending() {
+            break pending;
+        }
+        tokio::task::yield_now().await;
+    };
+    // Legacy openvpn status: auth-pending + challenge kind secret.
+    let message = api_endpoint_status_message(&engine, "openvpn-client");
+    let status = proto_wire::Reader::new(&message)
+        .bytes_field(1)
+        .unwrap()
+        .to_vec();
+    assert_eq!(proto_string(&status, 2).as_deref(), Some("auth-pending"));
+    assert_eq!(
+        proto_string(&status, 3).as_deref(),
+        Some("Authentication required")
+    );
+    let challenge = proto_wire::Reader::new(&status)
+        .bytes_field(4)
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        proto_string(&challenge, 1).as_deref(),
+        Some(pending.id.as_str())
+    );
+    assert_eq!(proto_string(&challenge, 2).as_deref(), Some("secret"));
+    assert_eq!(proto_string(&challenge, 3).as_deref(), Some("alice"));
+    assert_eq!(proto_string(&challenge, 6).as_deref(), Some("Enter OTP"));
+    // Generic VPN status carries the same challenge at field 9.
+    let message = api_vpn_status_message(&engine);
+    let mut reader = proto_wire::Reader::new(&message);
+    let mut ovpn_status = Vec::new();
+    while let Some((field, _, value)) = reader.next_field() {
+        if field == 1 {
+            if let proto_wire::FieldValue::Bytes(bytes) = value {
+                if proto_string(bytes, 1).as_deref() == Some("ovpn") {
+                    ovpn_status = bytes.to_vec();
+                }
+            }
+        }
+    }
+    assert_eq!(proto_string(&ovpn_status, 3).as_deref(), Some("OpenVPN"));
+    assert_eq!(
+        proto_string(&ovpn_status, 4).as_deref(),
+        Some("auth-pending")
+    );
+    assert!(proto_wire::Reader::new(&ovpn_status)
+        .bytes_field(9)
+        .is_some());
+
+    // Submit via legacy openvpn submission proto.
+    let mut request = Vec::new();
+    proto_wire::string(&mut request, 1, "ovpn");
+    proto_wire::string(&mut request, 2, &pending.id);
+    proto_wire::string(&mut request, 3, "alice");
+    proto_wire::string(&mut request, 5, "123456");
+    let (code, message, _) =
+        api_vpn_auth_dispatch(&engine, "SubmitOpenVPNChallengeResponse", &request);
+    assert_eq!((code, message.as_str()), (GRPC_OK, ""));
+    let response = waiter.await.unwrap().unwrap();
+    assert_eq!(response.value("secret"), "123456");
+    assert_eq!(response.value("username"), "alice");
+    // No longer pending.
+    let (code, message, _) =
+        api_vpn_auth_dispatch(&engine, "SubmitOpenVPNChallengeResponse", &request);
+    assert_eq!(code, GRPC_FAILED_PRECONDITION);
+    assert_eq!(message, "no pending VPN authentication challenge");
+}
+
+#[test]
+fn auth_dispatch_resolve_errors() {
+    let engine = auth_test_engine();
+    let mut request = Vec::new();
+    proto_wire::string(&mut request, 1, "missing");
+    proto_wire::string(&mut request, 2, "challenge-1");
+    let (code, message, _) = api_vpn_auth_dispatch(&engine, "CancelVPNAuthChallenge", &request);
+    assert_eq!(code, GRPC_NOT_FOUND_EARLY);
+    assert_eq!(message, "endpoint not found: missing");
+    // WireGuard is not a VPNAuthEndpoint.
+    let mut request = Vec::new();
+    proto_wire::string(&mut request, 1, "wg");
+    proto_wire::string(&mut request, 2, "challenge-1");
+    let (code, message, _) = api_vpn_auth_dispatch(&engine, "SubmitVPNAuthResponse", &request);
+    assert_eq!(code, GRPC_INVALID_ARGUMENT);
+    assert_eq!(
+        message,
+        "endpoint does not support the requested VPN authentication: wg"
+    );
+    // Configured but not started: no pending challenge.
+    let mut request = Vec::new();
+    proto_wire::string(&mut request, 1, "oc");
+    proto_wire::string(&mut request, 2, "challenge-1");
+    let (code, message, _) =
+        api_vpn_auth_dispatch(&engine, "CancelOpenConnectAuthChallenge", &request);
+    assert_eq!(code, GRPC_FAILED_PRECONDITION);
+    assert_eq!(message, "no pending VPN authentication challenge");
+}
+
+#[tokio::test]
+async fn openvpn_missing_credentials_auth_pending_then_cancel() {
+    // Full chain: start_endpoints returns with the endpoint
+    // auth-pending (no username configured), status shows
+    // the credentials challenge, cancel terminates the
+    // attempt into error status.
+    let options = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "endpoints":[{"type":"openvpn-client","tag":"ovpn",
+              "server":"127.0.0.1","server_port":1194}],
+            "route":{"final":"direct"}}"#,
+    )
+    .unwrap();
+    let engine = Engine::new(options);
+    engine.start_endpoints().await.unwrap();
+    let pending = {
+        let mut found = None;
+        for _ in 0..200 {
+            if let Some(challenge) = api_pending_challenge(&engine, "ovpn") {
+                found = Some(challenge);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        found.expect("auth-pending challenge published")
+    };
+    let form = pending.form.as_ref().unwrap();
+    let keys: Vec<&str> = form
+        .fields
+        .iter()
+        .map(|field| field.submission_key.as_str())
+        .collect();
+    assert_eq!(keys, ["username", "password"]);
+    let message = api_endpoint_status_message(&engine, "openvpn-client");
+    let status = proto_wire::Reader::new(&message)
+        .bytes_field(1)
+        .unwrap()
+        .to_vec();
+    assert_eq!(proto_string(&status, 2).as_deref(), Some("auth-pending"));
+    let challenge = proto_wire::Reader::new(&status)
+        .bytes_field(4)
+        .unwrap()
+        .to_vec();
+    assert_eq!(proto_string(&challenge, 2).as_deref(), Some("credentials"));
+
+    let mut request = Vec::new();
+    proto_wire::string(&mut request, 1, "ovpn");
+    proto_wire::string(&mut request, 2, &pending.id);
+    let (code, _, _) = api_vpn_auth_dispatch(&engine, "CancelOpenVPNChallenge", &request);
+    assert_eq!(code, GRPC_OK);
+    // Terminal error recorded.
+    let mut state = String::new();
+    for _ in 0..200 {
+        state = engine
+            .endpoint_status
+            .lock()
+            .unwrap()
+            .get("ovpn")
+            .map(|record| record.state.clone())
+            .unwrap_or_default();
+        if state == "error" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state, "error");
+    assert!(api_pending_challenge(&engine, "ovpn").is_none());
+}

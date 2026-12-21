@@ -951,12 +951,12 @@ fn transport_config(
         .and_then(option::parse_duration)
         .unwrap_or(Duration::from_secs(15));
     transport.keep_alive_interval(Some(keep_alive));
-    if let Some(window) = quic.stream_receive_window {
+    if let Some(window) = quic.stream_receive_window.filter(|w| *w > 0) {
         if let Ok(window) = quinn::VarInt::from_u64(window) {
             transport.stream_receive_window(window);
         }
     }
-    if let Some(window) = quic.connection_receive_window {
+    if let Some(window) = quic.connection_receive_window.filter(|w| *w > 0) {
         if let Ok(window) = quinn::VarInt::from_u64(window) {
             transport.receive_window(window);
         }
@@ -2323,10 +2323,10 @@ pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 fn apply_h2_tuning_client(builder: &mut h2::client::Builder, quic: &option::QuicOptions) {
-    if let Some(window) = quic.stream_receive_window {
+    if let Some(window) = quic.stream_receive_window.filter(|w| *w > 0) {
         builder.initial_window_size(window.min(u32::MAX as u64) as u32);
     }
-    if let Some(window) = quic.connection_receive_window {
+    if let Some(window) = quic.connection_receive_window.filter(|w| *w > 0) {
         builder.initial_connection_window_size(window.min(u32::MAX as u64) as u32);
     }
     if quic.max_concurrent_streams > 0 {
@@ -2335,10 +2335,10 @@ fn apply_h2_tuning_client(builder: &mut h2::client::Builder, quic: &option::Quic
 }
 
 fn apply_h2_tuning_server(builder: &mut h2::server::Builder, quic: &option::QuicOptions) {
-    if let Some(window) = quic.stream_receive_window {
+    if let Some(window) = quic.stream_receive_window.filter(|w| *w > 0) {
         builder.initial_window_size(window.min(u32::MAX as u64) as u32);
     }
-    if let Some(window) = quic.connection_receive_window {
+    if let Some(window) = quic.connection_receive_window.filter(|w| *w > 0) {
         builder.initial_connection_window_size(window.min(u32::MAX as u64) as u32);
     }
     if quic.max_concurrent_streams > 0 {

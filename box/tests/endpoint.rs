@@ -130,14 +130,22 @@ fn endpoint_config_validation_collects_problems() {
     .to_string();
     assert!(err.contains("version"), "{err}");
 
-    // openconnect non-anyconnect flavors unimplemented.
+    // openconnect gp/fortinet flavors parse; f5/pulse/nc
+    // remain explicit unimplemented errors.
+    for flavor in ["gp", "fortinet"] {
+        option::parse(&format!(
+            r#"{{"endpoints": [{{"type": "openconnect", "tag": "oc",
+                 "server": "https://vpn.example.com", "flavor": "{flavor}"}}]}}"#
+        ))
+        .unwrap();
+    }
     let err = option::parse(
         r#"{"endpoints": [{"type": "openconnect", "tag": "oc",
-             "server": "https://vpn.example.com", "flavor": "gp"}]}"#,
+             "server": "https://vpn.example.com", "flavor": "pulse"}]}"#,
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("flavor=gp"), "{err}");
+    assert!(err.contains("flavor=pulse"), "{err}");
 
     // ikev2 tcp transport unimplemented.
     let err = option::parse(
