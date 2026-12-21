@@ -934,11 +934,10 @@ mod tests {
         let mut client_hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
         client_hello.resize(64, 0);
         stream.write_all(&client_hello).await.unwrap();
-        let finished = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
-        let head = [23u8, 3, 3, 0, 4, 5, 6, 7, 8];
-        stream.write_all(&finished).await.unwrap();
-        stream.write_all(&head).await.unwrap();
-        // First block: ClientHello continue.
+        // First block: ClientHello continue. Read it before
+        // writing more, so the write task cannot coalesce
+        // all three writes into one chunk (then no direct
+        // block ever follows and this test hangs).
         let mut block_head = [0u8; 21];
         server.read_exact(&mut block_head).await.unwrap();
         assert_eq!(block_head[16], COMMAND_CONTINUE);
@@ -946,6 +945,13 @@ mod tests {
         let padding = u16::from_be_bytes([block_head[19], block_head[20]]) as usize;
         let mut rest = vec![0u8; content + padding];
         server.read_exact(&mut rest).await.unwrap();
+        let finished = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
+        let head = [23u8, 3, 3, 0, 4, 5, 6, 7, 8];
+        stream.write_all(&finished).await.unwrap();
+        // Let the write task pick up Finished alone, then
+        // queue HEAD inside its 20ms merge window.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        stream.write_all(&head).await.unwrap();
         // Second block: direct carrying Finished+HEAD merged.
         let mut direct_head = [0u8; 5];
         server.read_exact(&mut direct_head).await.unwrap();
