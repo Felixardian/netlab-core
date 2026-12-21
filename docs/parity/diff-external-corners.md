@@ -72,8 +72,12 @@ Status: `IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`
 guard), the feature is forwarded through engine/box/ffi so
 the shipped binary and the Android ffi can opt in (default
 off; a default build links neither OpenSSL nor BoringSSL),
-`legacy-boring-both` gates both optional backends linked
-together plus the forwarding/default-off guard, and
+`legacy-boring-both` gates the verified mutual exclusion
+of the two optional backends (vendored OpenSSL and
+BoringSSL export the same SSL_*/EVP_* symbols; linking
+both fails with duplicate-symbol errors, so enabling both
+features is an explicit compile error) plus the
+forwarding/default-off guard, and
 `android-legacy-tls` cross-compiles and links the ffi `.so`
 for aarch64-linux-android with vendored OpenSSL under the
 NDK. A legacy TLS connection on a real Android device is
@@ -108,9 +112,10 @@ Evidence/gate: `.github/workflows/tls-contract.yaml` jobs
 tests with `--features legacy-tls`; the openssl s_server
 interop row is forced, not skippable, via
 `NC_REQUIRE_OPENSSL_S_SERVER=1`), `legacy-boring-both`
-(both backends linked in one test binary, engine/box/ffi
-forwarding check, default-build cargo-tree guard proving
-neither backend is linked by default) and
+(both-features compile_error mutual-exclusion check,
+engine/box/ffi forwarding check for each feature alone,
+default-build cargo-tree guard proving neither backend
+is linked by default) and
 `android-legacy-tls` (NDK aarch64-linux-android
 `cargo build -p sing-box-ffi --features legacy-tls`,
 `.so` link verified; compile/link evidence only). Test rows
@@ -131,8 +136,9 @@ exists for TLS 1.0/1.1 and must not relax a TLS 1.3
 handshake (guard: `reject_weak_peer_chain_at_tls13`;
 negotiated 1.0-1.2 keeps the explicitly configured legacy
 tolerance). Evidence layer: Linux CI loopback +
-s_server interop, both-backends-linked contract tests,
-and Android aarch64 compile/link; not official-binary
+s_server interop, both-features duplicate-symbol link
+failure (hence the compile_error mutual exclusion), and
+Android aarch64 compile/link; not official-binary
 interop, not a real-device legacy connection.
 
 ## X5 curve_preferences — partial

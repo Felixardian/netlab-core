@@ -116,15 +116,19 @@ jobs:
         run: cargo test -p sing-box-transport --lib --features legacy-tls
 
   legacy-boring-both:
-    # boring-utls + legacy-tls together: the two optional
-    # backends link BoringSSL and vendored OpenSSL into one
-    # binary, so each alone passing does not prove the pair
-    # (cfg combinations, duplicate-symbol/link behaviour).
-    # Also gates the feature forwarding: engine/box/ffi must
-    # accept both features, and a default build of the
-    # shipped binary / Android ffi must link neither backend
-    # (default-off zero increment).
-    name: Optional legacy-tls + boring-utls together (forwarding, default-off)
+    # boring-utls + legacy-tls together: verified NOT to
+    # coexist in one binary -- vendored OpenSSL and
+    # BoringSSL export the same SSL_*/EVP_*/BN_* symbols and
+    # linking both fails with duplicate-symbol errors
+    # (first run of this job, transport lib test link).
+    # transport therefore compile_error!s when both features
+    # are enabled; this job gates that explicit error, the
+    # engine/box/ffi forwarding of each feature on its own,
+    # and the default-off zero increment (a default build of
+    # the shipped binary / Android ffi links neither
+    # backend). Lifting the exclusion needs symbol-prefixing
+    # one native library (unimplemented).
+    name: Optional legacy-tls + boring-utls mutual exclusion (forwarding, default-off)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -145,23 +149,24 @@ jobs:
             fi
             echo "$pkg default: no openssl/boring dependency"
           done
-          # And opting in must actually pull both backends in.
-          cargo tree -p sing-box-ffi --features legacy-tls,boring-utls --edges normal -i openssl
-          cargo tree -p sing-box-ffi --features legacy-tls,boring-utls --edges normal -i boring
-      - name: Transport lib tests with both backends (real handshakes in one binary)
-        # A contract/resolver test alone may dead-strip both
-        # native libraries; the lib tests actually handshake through
-        # OpenSSL legacy (1.0/1.1 loopback, s_server) and
-        # BoringSSL uTLS in the same test binary, which is
-        # what proves the two can coexist (no duplicate or
-        # interposed SSL_*/crypto symbols).
-        env:
-          NC_REQUIRE_OPENSSL_S_SERVER: "1"
-        run: cargo test -p sing-box-transport --lib --features legacy-tls,boring-utls
-      - name: Forwarded features check on shipped binary and ffi crates
+          # And opting in must actually pull each backend in
+          # through the forwarding chain.
+          cargo tree -p sing-box-ffi --features legacy-tls --edges normal -i openssl
+          cargo tree -p sing-box-ffi --features boring-utls --edges normal -i boring
+      - name: Enabling both backends fails with the explicit mutual-exclusion error
         run: |
-          cargo check -p sing-box-box --features legacy-tls,boring-utls
-          cargo check -p sing-box-ffi --features legacy-tls,boring-utls
+          if cargo check -p sing-box-transport --features legacy-tls,boring-utls 2>both-features.err; then
+            echo "::error::legacy-tls + boring-utls unexpectedly compiled together"
+            exit 1
+          fi
+          grep -F "mutually exclusive" both-features.err
+          grep -F "duplicate" both-features.err || grep -F "same SSL_" both-features.err
+      - name: Forwarded features check on shipped binary and ffi crates (each alone)
+        run: |
+          cargo check -p sing-box-box --features legacy-tls
+          cargo check -p sing-box-ffi --features legacy-tls
+          cargo check -p sing-box-box --features boring-utls
+          cargo check -p sing-box-ffi --features boring-utls
 
   android-legacy-tls:
     # Vendored-OpenSSL cross-compilation for Android: build

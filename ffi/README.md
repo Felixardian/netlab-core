@@ -169,7 +169,10 @@ OpenSSL 3 TLS 1.0/1.1, explicit 1.0/1.1 bounds only) and
 `cargo build -p sing-box-ffi --target aarch64-linux-android --features legacy-tls`.
 The tls-contract `android-legacy-tls` CI job builds and links
 that `.so` with the NDK; a legacy connection on a real device
-is still unverified.
+is still unverified. The two backends are mutually exclusive
+in one binary (OpenSSL and BoringSSL export the same
+SSL_*/EVP_* symbols; enabling both is an explicit compile
+error).
 
 - ABI version 2: `SbPlatformCallbacks` gained LocalDNSTransport
   callbacks (`local_dns_raw`/`local_dns_exchange`/

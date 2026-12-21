@@ -21,7 +21,10 @@ with_usbip = ["option/with_usbip", "adapter/with_usbip", "transport/with_usbip",
 # neither adds no dependency to a default build):
 # - legacy-tls: vendored OpenSSL 3 TLS 1.0/1.1 backend
 #   (transport/src/legacy_tls.rs), explicit 1.0/1.1 bounds only.
-# - boring-utls: BoringSSL Chrome/Edge uTLS shape
+# - boring-utls: BoringSSL Chrome/Edge uTLS shape.
+# The two are mutually exclusive in one binary (OpenSSL
+# and BoringSSL export the same SSL_*/EVP_* symbols;
+# transport compile_error!s if both are enabled).
 #   (transport/src/boring_utls.rs).
 legacy-tls = ["transport/legacy-tls"]
 boring-utls = ["transport/boring-utls"]
