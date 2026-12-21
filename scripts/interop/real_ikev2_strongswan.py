@@ -22,6 +22,18 @@ Privileged: charon needs CAP_NET_ADMIN for XFRM and binds
 UDP 500/4500. Run in the interop workflow real-servers job
 (sudo on the runner); locally only with root. Any missing
 piece fails loudly; nothing is skipped.
+
+Ubuntu packaging trap: the gcm + openssl plugins live in
+libstrongswan-standard-plugins, not in the extra-plugins
+packages. Without them charon happily selects
+AES_GCM_16/PRF_HMAC_SHA2_256/CURVE_25519 in IKE_SA_INIT and
+only fails at IKE_AUTH with "ENCRYPTION_ALGORITHM
+AES_GCM_16 (key size 256) not supported! / key derivation
+failed" -- that is a missing AEAD implementation on the
+server side, not a client PRF/DH/KDF mismatch (RFC 7296
+section 2.14 derivation is pinned by a known-answer test in
+endpoint/src/ikev2.rs). require_algorithms() below turns
+that into an explicit pre-flight failure.
 """
 import argparse
 import re
@@ -159,6 +171,29 @@ secrets {
     require("loaded connection 'interop'" in out
             or "successfully loaded" in out,
             f"swanctl did not load connection for {auth}:\n{out}")
+
+
+def require_algorithms():
+    """Pre-flight: charon must actually implement the pinned
+    suite, not just select it. Proposal selection does not
+    check for a registered AEAD implementation, so a charon
+    without the gcm plugin (Ubuntu:
+    libstrongswan-standard-plugins) selects AES_GCM_16 and
+    then fails IKE_AUTH key derivation. Fail here instead,
+    naming the missing algorithm."""
+    out = sudo(["swanctl", "--list-algs"], timeout=30,
+               check=False)
+    algs = out.stdout + out.stderr
+    log(f"swanctl --list-algs:\n{algs.strip()}")
+    for name in ("AES_GCM_16", "SHA2_256", "CURVE_25519",
+                 "ECP_256"):
+        require(name in algs,
+                f"charon does not implement {name} "
+                "(swanctl --list-algs); on Ubuntu install "
+                "libstrongswan-standard-plugins (gcm + "
+                "openssl plugins) -- without it IKE_AUTH "
+                "fails with 'key derivation failed' after "
+                f"selecting the proposal:\n{algs[-2000:]}")
 
 
 def list_sas():
@@ -389,6 +424,7 @@ charon {
             # is the readiness signal either way.
             time.sleep(0.3)
         log("charon up, vici socket present")
+        require_algorithms()
         run_auth_case(args.rust_bin, work, pki, echo, "psk",
                       lifecycle=True)
         # Reconnect after Delete (fresh client process).

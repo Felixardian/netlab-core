@@ -5790,6 +5790,65 @@ mod tests {
     }
 
     #[test]
+    fn ike_key_derivation_known_answer() {
+        // Independent known-answer vector (computed with a
+        // separate HMAC-SHA256 implementation, not this code)
+        // for RFC 7296 section 2.14 with the pinned suite
+        // ENCR_AES_GCM_16-256 + PRF_HMAC_SHA2_256:
+        //   SKEYSEED = prf(Ni | Nr, g^ir)
+        //   {SK_d | SK_ei | SK_er | SK_pi | SK_pr}
+        //       = prf+(SKEYSEED, Ni | Nr | SPIi | SPIr)
+        // SK_ai/SK_ar are zero-length for an AEAD cipher
+        // (RFC 5282), SK_ei/SK_er are 32-byte key + 4-byte
+        // salt, SK_d/SK_pi/SK_pr are the 32-byte PRF key
+        // length. The self-pair tests cannot catch a formula
+        // deviation (both sides derive identically); this
+        // vector can. Regression context: strongSwan interop
+        // "key derivation failed" was charon missing the gcm
+        // plugin, not this derivation -- keep it pinned so
+        // the two are never confused again.
+        let shared: Vec<u8> = (0u8..32).collect();
+        let keys = derive_ike_keys(
+            &shared,
+            &[0xa0; 32],
+            &[0xb0; 32],
+            0x1122_3344_5566_7788,
+            0x99aa_bbcc_ddee_ff00,
+        );
+        assert_eq!(
+            keys.sk_d,
+            hex_bytes("8b52927731cb509badb0de2f2b89061e67afcde421505abb677ac1ba7fddb1da")
+        );
+        assert_eq!(
+            keys.sk_ei,
+            hex_bytes("52bdf81633e3bc2ad7a3ef87ff2d42ba4250c32764474d6155655a292804da3ab7731d4a")
+        );
+        assert_eq!(
+            keys.sk_er,
+            hex_bytes("2bfaccee91d31f9ed766acc64f887ed8c74399e8f018bac35267901df94cbe2347e338ce")
+        );
+        assert_eq!(
+            keys.sk_pi,
+            hex_bytes("ea7be6a5155f73144f8fd932e775dc7ee714ca6c47be66288e0ada36b228fbd3")
+        );
+        assert_eq!(
+            keys.sk_pr,
+            hex_bytes("e49ab4115e37b234d1ebe67aef57945431fc641787b002cdb6fe2cc46a95fffa")
+        );
+        // Child KEYMAT (RFC 7296 section 2.17, no PFS):
+        // prf+(SK_d, Ni | Nr), initiator half first.
+        let (key_i2r, key_r2i) = child_keymat(&keys.sk_d, &[0xa0; 32], &[0xb0; 32]);
+        assert_eq!(
+            key_i2r,
+            hex_bytes("100c688a5b4a49c5734567272fc6c8b95343bb64b421d53cacfa46dbf69ddd5dead37c7a")
+        );
+        assert_eq!(
+            key_r2i,
+            hex_bytes("6fb7d1889ba1b31315dc457b58f5028f12dd1a698eac771ec9e02b21c26160e21239ca13")
+        );
+    }
+
+    #[test]
     fn sk_roundtrip_and_auth() {
         let keys = derive_ike_keys(b"shared", b"nonce-i", b"nonce-r", 111, 222);
         let inner = vec![
