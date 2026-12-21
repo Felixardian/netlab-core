@@ -102,7 +102,10 @@ pub struct SbPlatformCallbacks {
     /// `OpenTun`: create the tun interface from the full
     /// `TunOptions` JSON (host applies auto_route/strict_route/
     /// package filters/http_proxy/native DNS), return its fd in
-    /// `out_fd`. Ownership of the fd transfers to the kernel.
+    /// `out_fd`. Borrowed-fd contract: the host KEEPS ownership
+    /// of the fd and closes it on stop (Android
+    /// ParcelFileDescriptor); the kernel dups it and owns only
+    /// the dup. The host must not detach/transfer it.
     pub open_tun: Option<OpenTunFn>,
     /// `GetInterfaces`: JSON array of
     /// `{index,mtu,name,addresses[],flags,type,dns_server[],

@@ -131,8 +131,6 @@ pub(crate) fn Java_com_sbr_box_core_SingBoxNative_nativeCreate_impl(
         return 0;
     }
     let handle_value = handle as usize as i64;
-    if state_ptr != 0 {
-        registry().lock().unwrap().insert(handle_value, state_ptr);
-    }
+    register_handle(handle_value, state_ptr);
     handle_value as jlong
 }

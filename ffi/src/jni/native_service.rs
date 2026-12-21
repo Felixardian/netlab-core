@@ -9,6 +9,10 @@ macro_rules! jni_void {
         #[no_mangle]
         pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, handle: jlong) {
             jni_guard(env.get_raw() as usize, (), move || {
+                let Some(_in_flight) = acquire_handle(handle) else {
+                    throw(&mut env, "service destroyed");
+                    return;
+                };
                 let call: unsafe extern "C" fn(*mut SbService, *mut *mut c_char) -> i32 = $call;
                 call_void(&mut env, |err| unsafe { call(service(handle), err) });
             })
@@ -42,6 +46,10 @@ macro_rules! jni_json {
         #[no_mangle]
         pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, handle: jlong) -> jstring {
             jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+                let Some(_in_flight) = acquire_handle(handle) else {
+                    throw(&mut env, "service destroyed");
+                    return std::ptr::null_mut();
+                };
                 let call: unsafe extern "C" fn(
                     *mut SbService,
                     *mut *mut c_char,
@@ -93,6 +101,10 @@ macro_rules! jni_string_arg {
         #[no_mangle]
         pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, handle: jlong, arg: JString) {
             jni_guard(env.get_raw() as usize, (), move || {
+                let Some(_in_flight) = acquire_handle(handle) else {
+                    throw(&mut env, "service destroyed");
+                    return;
+                };
                 let Some(arg) = java_string(&mut env, &arg) else {
                     throw(&mut env, "null argument");
                     return;
@@ -164,10 +176,16 @@ pub(crate) fn Java_com_sbr_box_core_SingBoxNative_nativeDestroy_impl(
     _class: JClass,
     handle: jlong,
 ) {
-    // SAFETY: handle from nativeCreate, destroyed once.
+    // Remove first: concurrent calls fail fast. Wait for
+    // in-flight calls (incl. blocking protect callbacks)
+    // to drain, then destroy, then free callbacks.
+    let Some(state_ptr) = retire_handle(handle) else {
+        return;
+    };
+    // SAFETY: handle from nativeCreate, in-flight drained.
     unsafe { sbffi_service_destroy(service(handle)) };
-    if let Some(state_ptr) = registry().lock().unwrap().remove(&handle) {
-        // SAFETY: callbacks no longer fire after service destroy.
+    if state_ptr != 0 {
+        // SAFETY: callbacks no longer fire after destroy.
         drop(unsafe { Box::from_raw(state_ptr as *mut JniCallbacks) });
     }
 }
@@ -181,6 +199,9 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeSelectOutbound(
     member: JString,
 ) {
     jni_guard(env.get_raw() as usize, (), move || {
+        let Some(_in_flight) = acquire_handle(handle) else {
+            return;
+        };
         Java_com_sbr_box_core_SingBoxNative_nativeSelectOutbound_impl(
             env, _class, handle, group, member,
         )
@@ -219,6 +240,9 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUrlTest(
     group: JString,
 ) -> jstring {
     jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        let Some(_in_flight) = acquire_handle(handle) else {
+            return std::ptr::null_mut();
+        };
         Java_com_sbr_box_core_SingBoxNative_nativeUrlTest_impl(env, _class, handle, group)
     })
 }
@@ -249,6 +273,9 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeProviderHealthC
     tag: JString,
 ) -> jstring {
     jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        let Some(_in_flight) = acquire_handle(handle) else {
+            return std::ptr::null_mut();
+        };
         Java_com_sbr_box_core_SingBoxNative_nativeProviderHealthCheck_impl(env, _class, handle, tag)
     })
 }
@@ -283,6 +310,9 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultIn
     constrained: jboolean,
 ) {
     jni_guard(env.get_raw() as usize, (), move || {
+        let Some(_in_flight) = acquire_handle(handle) else {
+            return;
+        };
         Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultInterface_impl(
             env,
             _class,
@@ -335,6 +365,9 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeSetVpnLifecycle
     routes_withdrawn: jboolean,
 ) {
     jni_guard(env.get_raw() as usize, (), move || {
+        let Some(_in_flight) = acquire_handle(handle) else {
+            return;
+        };
         Java_com_sbr_box_core_SingBoxNative_nativeSetVpnLifecycle_impl(
             env,
             _class,

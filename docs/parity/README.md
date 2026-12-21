@@ -457,3 +457,23 @@ rejects missing cipher (ALPN None remains legal). DNS/
 Route review points had no confirmed defect; recorded
 for deeper audit (concurrency cancel, timeout bounds,
 logical-rule accumulation, TUN pre-match vs async dial).
+
+Addendum 2026-12-22 (external review round 2/3): TUN fd
+borrowed contract unified (ffi comment corrected to match
+SBR host-keeps-pfd; kernel dups only), packet_channel_from_fd
+init failure now errors instead of disconnected channel,
+TUN writer WouldBlock retries with POLLOUT instead of
+dropping (Interrupted already retried by write_all),
+dispatcher host egress unified backpressure with
+host_queue_dropped (unsent never counted returned),
+Judge hold caps pressure-tested, OpenConnect HTTP body
+16MiB cap (content-length/chunked/close), MASQUE datagram
+quarter-stream-id verified + capsule fallback only on
+too-large/unsupported/disabled, WireGuard allowed_ips
+invalid prefix errors at endpoint too (option layer already
+rejected). SSTP PAP zero-HLAK is a documented design
+limitation (RouterOS-style servers; not full MS-SSTP
+crypto binding, MS-CHAPv2/EAP required for strict peers).
+JNI service handle registry: destroy removes handle first
+and waits in-flight calls; callbacks object freed only
+after service destroy + in-flight drain.

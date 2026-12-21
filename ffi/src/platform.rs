@@ -169,6 +169,6 @@ impl TunPlatform for CallbackTunPlatform {
                 "tun inbound {tag}: host open_tun failed (code {code}, fd {fd})"
             )));
         }
-        Ok(proto::inbound::tun::packet_channel_from_fd(fd))
+        proto::inbound::tun::packet_channel_from_fd(fd)
     }
 }

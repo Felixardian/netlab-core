@@ -423,8 +423,11 @@ pub async fn start_endpoint(
             allowed_ips: peer
                 .allowed_ips
                 .iter()
-                .filter_map(|p| option::parse_cidr(p))
-                .collect(),
+                .map(|p| {
+                    option::parse_cidr(p)
+                        .ok_or_else(|| msg(format!("wireguard: invalid allowed_ips prefix: {p}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
             reserved,
             endpoint,
             detour_conn: None,

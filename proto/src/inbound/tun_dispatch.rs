@@ -97,6 +97,7 @@ pub struct DispatcherStats {
     pub icmp_error_dropped: u64,
     pub non_unicast_dropped: u64,
     pub multicast_forwarded: u64,
+    pub host_queue_dropped: u64,
 }
 
 #[derive(Default)]
@@ -132,6 +133,7 @@ struct StatsInner {
     icmp_error_dropped: std::sync::atomic::AtomicU64,
     non_unicast_dropped: std::sync::atomic::AtomicU64,
     multicast_forwarded: std::sync::atomic::AtomicU64,
+    host_queue_dropped: std::sync::atomic::AtomicU64,
 }
 
 impl StatsInner {
@@ -169,6 +171,7 @@ impl StatsInner {
             icmp_error_dropped: self.icmp_error_dropped.load(Relaxed),
             non_unicast_dropped: self.non_unicast_dropped.load(Relaxed),
             multicast_forwarded: self.multicast_forwarded.load(Relaxed),
+            host_queue_dropped: self.host_queue_dropped.load(Relaxed),
         }
     }
     fn bump(counter: &std::sync::atomic::AtomicU64) {
@@ -1751,9 +1754,23 @@ impl FlowDispatcher {
                 payload,
             )
         };
-        if !packet.is_empty() {
+        if !packet.is_empty() && self.send_host(packet) {
             StatsInner::bump(&self.stats.udp_returned);
-            let _ = self.host_tx.try_send(packet);
+        }
+    }
+
+    /// Unified host-egress backpressure policy: non-blocking
+    /// enqueue; a full/closed host queue drops the packet and
+    /// counts host_queue_dropped. Success counters are bumped
+    /// by callers only when this returns true — an unsent
+    /// packet is never counted as returned.
+    fn send_host(&self, packet: Vec<u8>) -> bool {
+        match self.host_tx.try_send(packet) {
+            Ok(()) => true,
+            Err(_) => {
+                StatsInner::bump(&self.stats.host_queue_dropped);
+                false
+            }
         }
     }
 
@@ -2440,11 +2457,12 @@ impl FlowDispatcher {
         match relay_packets(rewritten, &info, flow.effective_mtu) {
             Relay::Packets(packets) => {
                 for packet in packets {
-                    StatsInner::bump(&self.stats.flow_returned);
-                    if is_icmp(info.protocol) {
-                        StatsInner::bump(&self.stats.icmp_returned);
+                    if self.send_host(packet) {
+                        StatsInner::bump(&self.stats.flow_returned);
+                        if is_icmp(info.protocol) {
+                            StatsInner::bump(&self.stats.icmp_returned);
+                        }
                     }
-                    let _ = self.host_tx.try_send(packet);
                 }
             }
             Relay::TooBig(ptb) => {
@@ -2594,9 +2612,10 @@ impl FlowDispatcher {
         if let Some(tracker) = &flow.tracker {
             tracker.count_reverse(packet.len());
         }
-        StatsInner::bump(&self.stats.flow_returned);
-        StatsInner::bump(&self.stats.icmp_error_translated);
-        let _ = self.host_tx.try_send(out);
+        if self.send_host(out) {
+            StatsInner::bump(&self.stats.flow_returned);
+            StatsInner::bump(&self.stats.icmp_error_translated);
+        }
         Some(true)
     }
 

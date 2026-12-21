@@ -182,7 +182,12 @@ use transport::tcp_engine::{BufferProfile, ConnId, MemoryPressure, TcpEngine, Tc
 
 pub use adapter::PacketChannel as TunPacketChannel;
 
-pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
+/// Borrowed-fd contract: the host keeps ownership of `fd`
+/// (Android VpnService ParcelFileDescriptor, closed by the
+/// host on stop); the kernel dups it and owns only the dup.
+/// Initialization failure is an error, never a disconnected
+/// channel masquerading as success.
+pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, CoreError> {
     use std::io::{Read, Write};
     use std::os::fd::FromRawFd;
     let (host, kernel) = PacketChannel::pair();
@@ -202,14 +207,16 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
     // SAFETY: fd is a valid TUN fd for the call.
     let dup_fd = unsafe { libc::dup(fd) };
     if dup_fd < 0 {
-        return host;
+        return Err(msg(format!(
+            "tun: dup host fd {fd}: {}",
+            std::io::Error::last_os_error()
+        )));
     }
     // SAFETY: dup_fd is owned by us.
     let mut read_half = unsafe { std::fs::File::from_raw_fd(dup_fd) };
-    let mut write_half = match read_half.try_clone() {
-        Ok(f) => f,
-        Err(_) => return host,
-    };
+    let mut write_half = read_half
+        .try_clone()
+        .map_err(|e| msg(format!("tun: clone host fd: {e}")))?;
     std::thread::spawn(move || {
         use std::os::fd::AsRawFd;
         let mut buf = vec![0u8; 65535];
@@ -272,29 +279,56 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
         // it must not kill the writer thread and with it the
         // whole egress path silently. Other errors (fd gone)
         // still end the pump.
-        let write_packet = |write_half: &mut std::fs::File, packet: &[u8]| -> bool {
-            match write_half.write_all(packet) {
-                Ok(()) => true,
-                Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => true,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    true
+        // WouldBlock/Interrupted is NOT success: the packet was
+        // not written. Keep it and wait for writability
+        // (poll POLLOUT), retrying until written, the fd dies,
+        // or the host channel closes. Only EMSGSIZE drops the
+        // single oversized packet.
+        let write_packet =
+            |write_half: &mut std::fs::File, packet: &[u8], rx: &mpsc::Receiver<Vec<u8>>| -> bool {
+                use std::os::fd::AsRawFd;
+                loop {
+                    match write_half.write_all(packet) {
+                        Ok(()) => return true,
+                        Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => return true,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if rx.is_closed() {
+                                return false;
+                            }
+                            let mut pfd = libc::pollfd {
+                                fd: write_half.as_raw_fd(),
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            };
+                            // SAFETY: pfd valid for owned fd.
+                            let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+                            if rc < 0
+                                && std::io::Error::last_os_error().kind()
+                                    != std::io::ErrorKind::Interrupted
+                            {
+                                return false;
+                            }
+                            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                                return false;
+                            }
+                        }
+                        Err(_) => return false,
+                    }
                 }
-                Err(_) => false,
-            }
-        };
+            };
         'outer: while let Some(packet) = rx.blocking_recv() {
-            if !write_packet(&mut write_half, &packet) {
+            if !write_packet(&mut write_half, &packet, &rx) {
                 break;
             }
             for _ in 1..PACKET_BATCH_SIZE {
                 match rx.try_recv() {
                     Ok(packet) => {
-                        if !write_packet(&mut write_half, &packet) {
+                        if !write_packet(&mut write_half, &packet, &rx) {
                             break 'outer;
                         }
                     }
@@ -303,7 +337,7 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
             }
         }
     });
-    host
+    Ok(host)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -3158,7 +3192,7 @@ mod dns_hijack_tests {
         // Host keeps ownership of its fd (kernel dups it);
         // both sides close their own handle.
         let (peer, kernel_end) = std::os::unix::net::UnixStream::pair().unwrap();
-        let host = super::packet_channel_from_fd(kernel_end.as_raw_fd());
+        let host = super::packet_channel_from_fd(kernel_end.as_raw_fd()).unwrap();
         drop(host);
         drop(kernel_end);
         // Reader polls tx.is_closed() every 200ms, then drops
@@ -3176,6 +3210,11 @@ mod dns_hijack_tests {
             Ok(n) => panic!("unexpected {n} bytes from idle fd channel"),
             Err(error) => panic!("fd not closed after host drop: {error}"),
         }
+    }
+
+    #[test]
+    fn fd_channel_init_failure_is_error_not_disconnected_channel() {
+        assert!(super::packet_channel_from_fd(-1).is_err());
     }
 
     #[tokio::test]

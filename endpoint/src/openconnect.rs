@@ -147,6 +147,8 @@ fn xml_attr(tag_text: &str, attr: &str) -> Option<String> {
     Some(xml_unescape(&tag_text[start..end]))
 }
 
+const MAX_HTTP_BODY: usize = 16 << 20;
+
 struct HttpResponse {
     status: u16,
     headers: Vec<(String, String)>,
@@ -265,6 +267,9 @@ impl HttpConn {
                     let _ = self.read_until(b"\r\n").await;
                     break;
                 }
+                if response.body.len() + size > MAX_HTTP_BODY {
+                    return Err(msg("openconnect: response body too large"));
+                }
                 let chunk = self.read_exact(size).await?;
                 response.body.extend_from_slice(&chunk);
                 let _ = self.read_exact(2).await?; // CRLF
@@ -273,6 +278,9 @@ impl HttpConn {
             .header("content-length")
             .and_then(|value| value.parse::<usize>().ok())
         {
+            if length > MAX_HTTP_BODY {
+                return Err(msg("openconnect: response body too large"));
+            }
             response.body = self.read_exact(length).await?;
         } else if response
             .header("connection")
@@ -283,7 +291,12 @@ impl HttpConn {
             loop {
                 match self.stream.read(&mut chunk).await {
                     Ok(0) => break,
-                    Ok(n) => response.body.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        if response.body.len() + n > MAX_HTTP_BODY {
+                            return Err(msg("openconnect: response body too large"));
+                        }
+                        response.body.extend_from_slice(&chunk[..n])
+                    }
                     Err(_) => break,
                 }
             }

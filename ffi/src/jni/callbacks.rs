@@ -9,10 +9,64 @@ pub(crate) struct JniCallbacks {
     pub(crate) object: GlobalRef,
 }
 
-pub(crate) fn registry() -> &'static StdMutex<HashMap<i64, usize>> {
-    static REGISTRY: std::sync::OnceLock<StdMutex<HashMap<i64, usize>>> =
+/// Live service handles with in-flight call counts.
+/// nativeDestroy removes the handle first (new calls fail
+/// fast instead of dereferencing a freed pointer), then
+/// waits for in-flight calls to drain before destroying
+/// the service and freeing the callbacks object. Callbacks
+/// (protect/openTun) run on kernel workers during in-flight
+/// calls; they must not call nativeDestroy synchronously.
+pub(crate) struct HandleState {
+    pub(crate) callbacks: usize,
+    in_flight: StdMutex<usize>,
+    drained: std::sync::Condvar,
+}
+
+pub(crate) struct InFlightGuard(std::sync::Arc<HandleState>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut count = self.0.in_flight.lock().unwrap();
+        *count -= 1;
+        if *count == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
+pub(crate) fn registry() -> &'static StdMutex<HashMap<i64, std::sync::Arc<HandleState>>> {
+    static REGISTRY: std::sync::OnceLock<StdMutex<HashMap<i64, std::sync::Arc<HandleState>>>> =
         std::sync::OnceLock::new();
     REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_handle(handle: i64, callbacks: usize) {
+    registry().lock().unwrap().insert(
+        handle,
+        std::sync::Arc::new(HandleState {
+            callbacks,
+            in_flight: StdMutex::new(0),
+            drained: std::sync::Condvar::new(),
+        }),
+    );
+}
+
+/// Acquire an in-flight slot; None = handle destroyed/unknown.
+pub(crate) fn acquire_handle(handle: i64) -> Option<InFlightGuard> {
+    let state = registry().lock().unwrap().get(&handle).cloned()?;
+    *state.in_flight.lock().unwrap() += 1;
+    Some(InFlightGuard(state))
+}
+
+/// Remove handle and wait for in-flight drain. Returns the
+/// callbacks pointer to free after service destroy.
+pub(crate) fn retire_handle(handle: i64) -> Option<usize> {
+    let state = registry().lock().unwrap().remove(&handle)?;
+    let mut count = state.in_flight.lock().unwrap();
+    while *count > 0 {
+        count = state.drained.wait(count).unwrap();
+    }
+    Some(state.callbacks)
 }
 
 impl JniCallbacks {

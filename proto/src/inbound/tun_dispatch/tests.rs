@@ -923,3 +923,41 @@ fn icmp_error_return_translation_and_ingress_session_close() {
         Begin::Judge { .. } | Begin::Unhandled(_) => panic!("tombstone expected"),
     }
 }
+
+#[test]
+fn judge_hold_pressure_per_flow_and_global_caps() {
+    // Judge verdict delayed (1/5/10s in production terms):
+    // held packets cap at 128/flow and 512 global; excess
+    // drops counted, never unbounded growth.
+    let (d, _host_rx) = dispatcher();
+    let first = udp_packet(CLIENT, 4000, SERVER, 53, b"q");
+    assert!(matches!(d.begin(first.clone()), Begin::Judge { .. }));
+    for _ in 0..300 {
+        let _ = d.begin(first.clone());
+    }
+    let stats = d.stats();
+    assert_eq!(stats.held, 128, "per-flow hold cap");
+    assert!(
+        stats.held_dropped >= 300 - 127,
+        "excess counted: {}",
+        stats.held_dropped
+    );
+    // Global cap: many distinct judging flows.
+    let (dispatcher2, _host_rx) = dispatcher();
+    for port in 0..600u16 {
+        let packet = udp_packet(CLIENT, 10000 + port, SERVER, 53, b"q");
+        let _ = dispatcher2.begin(packet);
+    }
+    let stats = dispatcher2.stats();
+    assert!(stats.held <= 512, "global hold cap: {}", stats.held);
+    assert!(stats.held_dropped >= 88, "global excess counted");
+}
+
+#[test]
+fn host_queue_full_counts_dropped_not_returned() {
+    let (host_tx, _host_rx) = mpsc::channel(1);
+    let dispatcher = FlowDispatcher::new(DispatcherConfig::default(), host_tx);
+    assert!(dispatcher.send_host(vec![1]));
+    assert!(!dispatcher.send_host(vec![2]));
+    assert_eq!(dispatcher.stats().host_queue_dropped, 1);
+}

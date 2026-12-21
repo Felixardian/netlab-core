@@ -1062,13 +1062,18 @@ impl Session {
             put_varint(&mut datagram, 0); // context ID 0 = IP packet
         }
         datagram.extend_from_slice(packet);
-        if self
-            .conn
-            .send_datagram(bytes::Bytes::from(datagram))
-            .is_err()
-        {
-            // Datagram too large / unsupported: capsule fallback
-            // (RFC 9297 §3.5, transport/masque/session.go).
+        let fallback = match self.conn.send_datagram(bytes::Bytes::from(datagram)) {
+            Ok(()) => false,
+            // Too large / unsupported / disabled: capsule
+            // fallback (RFC 9297 §3.5).
+            Err(quinn::SendDatagramError::TooLarge)
+            | Err(quinn::SendDatagramError::UnsupportedByPeer)
+            | Err(quinn::SendDatagramError::Disabled) => true,
+            // Connection lost: capsule stream is dead too;
+            // do not queue onto a dead connection.
+            Err(quinn::SendDatagramError::ConnectionLost(_)) => false,
+        };
+        if fallback {
             let mut payload = Vec::new();
             if self.include_context_id {
                 put_varint(&mut payload, 0);
@@ -1111,9 +1116,12 @@ fn spawn_session_pumps(
     let closed_datagram = closed.clone();
     let datagrams = common::spawn_scoped(async move {
         while let Ok(datagram) = conn.read_datagram().await {
-            let Some((_, used)) = get_varint(&datagram) else {
+            let Some((quarter_stream_id, used)) = get_varint(&datagram) else {
                 continue;
             };
+            if quarter_stream_id != session.stream_id / 4 {
+                continue;
+            }
             let rest = &datagram[used..];
             if session.include_context_id {
                 let Some((context_id, used)) = get_varint(rest) else {
