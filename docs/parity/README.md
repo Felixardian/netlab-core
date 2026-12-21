@@ -181,7 +181,7 @@ counted in the 34). D5 DNS-server tls sub-fields;
 D27 endpoint-class DNS servers; EP1 endpoint
 `tcp_congestion_control=bbr` / `gso` off-system;
 EP2 endpoint `system` (and on_demand at start);
-EP7 IKEv2 local-rekey-initiation/MOBIKE/transport-mode/AH/ESN/CBC/TCP/
+EP7 IKEv2 transport-mode/AH/ESN/CBC/TCP/
 post_quantum; EP8 OpenConnect non-anyconnect flavors,
 mobile/csd/hip/tncc/fortinet/token, compression frames;
 EP9 OpenVPN renegotiation, route_no_pull, push
@@ -344,3 +344,19 @@ strict_mode; scripts/interop/real_*.py, versions asserted,
 no silent skips). Schedule/dispatch only, pending first
 green run; residual total unchanged **59** (28/15/16/0)
 until that evidence exists. NOT zero.
+Addendum 2026-12-21 (EP7 local rekey + MOBIKE): local
+Child/IKE rekey initiation (ike_lifetime/child_lifetime,
+jitter, PFS, seq threshold, collision nonce rule,
+failure recovery keeping the old SA) and MOBIKE
+(MOBIKE_SUPPORTED, UPDATE_SA_ADDRESSES, COOKIE2
+return-routability probe, additional-address
+announcements, NAT-mapping detection) implemented in a
+shared IkeSession core; EP7 stays counted in B for
+transport-mode/AH/ESN/CBC/TCP/post_quantum only, so the
+residual total is unchanged **59** (28/15/16/0). Evidence: loopback unit
+tests (local rekey data plane + old-SPI expiry,
+simultaneous-rekey convergence, MOBIKE move); real
+strongSwan/official interop and CI pending integration.
+Limits: address-change detection is route-probe polling
+(no interface-change callback; detour does not initiate
+MOBIKE moves), no additional host addresses announced.

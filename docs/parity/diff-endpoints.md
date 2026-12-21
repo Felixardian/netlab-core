@@ -74,7 +74,7 @@
 |是否确认偏差|已源码验证|
 |修复优先级/处理决定|P2；保留/暂缓（用户决定先不做，显式报错；74e8589 未动）|
 
-### EP7 IKEv2 多字段报错、仅 PSK、ESP 恒 UDP、无 rekey/证书/EAP/MOBIKE
+### EP7 IKEv2 多字段报错、仅 PSK、ESP 恒 UDP、无证书/EAP（rekey/MOBIKE 已落地，见处理决定）
 |字段|内容|
 |---|---|
 |官方源码位置|`option/ikev2.go:10-102` IKEv2EndpointOptions/Client/Server（含 certificate/eap_tls/transport/post_quantum/users）；`protocol/ikev2/client.go:91` NewClientEndpoint；`protocol/ikev2/server.go:57` NewServerEndpoint|
@@ -84,7 +84,7 @@
 |差异及影响|证书/EAP 型 IKEv2 服务不可连；长会话无 rekey 可能被对端断开；TCP 封装网络不可用|
 |测试/复现方法|`{"endpoints":[{"type":"ikev2-client","server":"example.com","username":"u","password":"p","eap_tls":{}}]}` 预期官方接受、基线 unimplemented field 报错|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P1；已修复部分（74e8589：detour 实现、post_quantum 先校验枚举再报 unimplemented、server_port 0 走 500）；证书/EAP 已落地；2026-12-21 对端发起 Child/IKE rekey 已实现（CREATE_CHILD_SA 双角色、PFS KE、旧 Child 保留至 Delete、重传缓存；官方依据 sing-box protocol/ikev2 委托 sing-ikev2 session_rekey.go，RFC 7296 §1.3.2/§1.3.3/§2.17/§2.18；单测 child_rekey_no_pfs_keymat_agrees/child_rekey_with_pfs_and_errors/ike_rekey_keys_agree）；本地发起 rekey、MOBIKE/transport mode/AH/ESN/CBC/TCP 显式报错或未发起、ESP 恒 UDP 为残留暂缓；真服务端（strongSwan）互通未验；2026-12-21 真实服务器互通 CI 已加（interop.yaml real-servers/ikev2-strongswan + scripts/interop/real_ikev2_strongswan.py：strongSwan charon PSK/证书/EAP-TLS、CFG 地址分配、TCP/UDP 数据、Child/IKE rekey+DPD+Delete+重连、错 PSK 显式失败），待首个 dispatch/schedule 运行绿后才算 EP7 真服务端证据，残留计数不变|
+|修复优先级/处理决定|P1；已修复部分（74e8589：detour 实现、post_quantum 先校验枚举再报 unimplemented、server_port 0 走 500）；证书/EAP 已落地；2026-12-21 对端发起 Child/IKE rekey 已实现（CREATE_CHILD_SA 双角色、PFS KE、旧 Child 保留至 Delete、重传缓存；官方依据 sing-box protocol/ikev2 委托 sing-ikev2 session_rekey.go，RFC 7296 §1.3.2/§1.3.3/§2.17/§2.18；单测 child_rekey_no_pfs_keymat_agrees/child_rekey_with_pfs_and_errors/ike_rekey_keys_agree）；本地发起 Child/IKE rekey 与 MOBIKE 已落地（IkeSession 核心，client/server 共用）：ike_lifetime/child_lifetime 接线（默认 24h/1h、0 禁用本地发起、jitter、ESP seq 阈值、PFS KE、INVALID_KE/NO_PROPOSAL 回退、TEMPORARY_FAILURE 与重传耗尽保留旧 SA 重排、同时 rekey 四 nonce 最低者删冗余（RFC7296 §2.8.1/§2.8.2）、IKE-vs-Child TEMPORARY_FAILURE（§2.25）、旧 SA Delete+120s grace 清理；MOBIKE_SUPPORTED IKE_AUTH 协商、UPDATE_SA_ADDRESSES、COOKIE2 回程探活后才移 ESP、additional-address 公告、NAT-D 映射变化检测、失败保留旧地址对不重建会话（RFC4555 §3.2/§3.5/§3.6/§3.7/§3.8/§3.11）；本地地址变化靠路由探针轮询（无 interface-change 回调接入 endpoint，detour 不发起 MOBIKE 移动），不公告 additional host 地址（NO_ADDITIONAL_ADDRESSES，无 host 地址枚举 API）；transport mode/AH/ESN/CBC/TCP/post_quantum 显式报错、ESP 恒 UDP 为残留；双端 loopback 单测（本地 rekey 后数据面通/旧 SPI grace 后失效、碰撞收敛、MOBIKE 移址后继续传输）；真服务端（strongSwan/official）互通未验；2026-12-21 真实服务器互通 CI 已加（interop.yaml real-servers/ikev2-strongswan + scripts/interop/real_ikev2_strongswan.py：strongSwan charon PSK/证书/EAP-TLS、CFG 地址分配、TCP/UDP 数据、Child/IKE rekey+DPD+Delete+重连、错 PSK 显式失败），待首个 dispatch/schedule 运行绿后才算 EP7 真服务端证据，残留计数不变|
 
 ### EP8 OpenConnect 仅 anyconnect、DTLS 静默 CSTP-only、多字段报错、mtu1400 vs 1500
 |字段|内容|

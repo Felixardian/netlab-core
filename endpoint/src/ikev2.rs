@@ -23,18 +23,32 @@
 //! `esp_proposals` strongSwan strings are parsed; algorithms
 //! outside the subset error explicitly.
 //!
-//! Peer-initiated CREATE_CHILD_SA rekeying (RFC 7296 §1.3.2,
-//! §1.3.3, §2.17, §2.18) is handled for both Child and IKE
-//! SAs, including optional PFS KE payloads; the old Child SA
-//! stays usable for inbound ESP until the peer deletes it.
+//! CREATE_CHILD_SA rekeying (RFC 7296 §1.3.2, §1.3.3, §2.8,
+//! §2.17, §2.18, §2.25) is both answered and initiated
+//! locally for Child (PFS KE, ESP-sequence threshold) and
+//! IKE SAs, driven by `ike_lifetime`/`child_lifetime`
+//! (defaults 24h/1h, zero disables local initiation) with
+//! jitter, simultaneous-rekey nonce resolution, old-SA
+//! retention until Delete/grace, and failure recovery that
+//! keeps the old SA. MOBIKE (RFC 4555) is negotiated in
+//! IKE_AUTH; UPDATE_SA_ADDRESSES, additional-address
+//! announcements, COOKIE2 return-routability probing and
+//! NAT-mapping-change detection move the address pair
+//! without rebuilding SAs. Local address change detection
+//! polls a route probe (no interface-change callback is
+//! wired into endpoints; detour transports cannot probe and
+//! do not initiate MOBIKE moves).
 //!
 //! Deviations: post-quantum
-//! (ADDKE), IKE fragmentation, MOBIKE, transport mode, AH, ESN,
+//! (ADDKE), IKE fragmentation, transport mode, AH, ESN,
 //! CBC+HMAC suites are unimplemented and
-//! error explicitly; Child/IKE rekey is not initiated locally
-//! (lifetimes are not enforced; additional Child SAs are
-//! refused with NO_ADDITIONAL_SAS); ESP is
-//! always UDP-encapsulated (no raw IP proto 50).
+//! error explicitly; additional Child SAs are
+//! refused with NO_ADDITIONAL_SAS; no additional host
+//! addresses are announced (NO_ADDITIONAL_ADDRESSES; no
+//! host-address enumeration API in this subset); ESP is
+//! always UDP-encapsulated (no raw IP proto 50), so NAT-T
+//! changes move the peer pair instead of toggling
+//! encapsulation.
 
 use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle, StackOptions};
 use adapter::DialContext;
@@ -45,11 +59,11 @@ use option::{IkeV2ClientOptions, IkeV2ServerOptions};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
 
@@ -87,6 +101,14 @@ const NOTIFY_REKEY_SA: u16 = 16393;
 const NOTIFY_NO_ADDITIONAL_SAS: u16 = 35;
 const NOTIFY_CHILD_SA_NOT_FOUND: u16 = 44;
 const NOTIFY_TEMPORARY_FAILURE: u16 = 43;
+// RFC 4555 MOBIKE status/error notifies.
+const NOTIFY_MOBIKE_SUPPORTED: u16 = 16396;
+const NOTIFY_ADDITIONAL_IP4: u16 = 16397;
+const NOTIFY_ADDITIONAL_IP6: u16 = 16398;
+const NOTIFY_NO_ADDITIONAL: u16 = 16399;
+const NOTIFY_UPDATE_SA_ADDRESSES: u16 = 16400;
+const NOTIFY_COOKIE2: u16 = 16401;
+const NOTIFY_UNACCEPTABLE_ADDRESSES: u16 = 16403;
 
 const DH_CURVE25519: u16 = 31;
 const DH_P256: u16 = 19;
@@ -1068,6 +1090,7 @@ fn nat_d_payload(notify_type: u16, spi_i: u64, spi_r: u64, addr: SocketAddr) -> 
 
 // ---- IKE SA keys + SK encryption ----
 
+#[derive(Clone)]
 struct IkeKeys {
     sk_d: Vec<u8>,
     sk_ei: Vec<u8>, // 32 key + 4 salt
@@ -1285,6 +1308,7 @@ struct EspSa {
     key_in: Vec<u8>, // 32 key + 4 salt
     key_out: Vec<u8>,
     seq_out: AtomicU32,
+    bytes_out: AtomicU64,
     replay: Mutex<ReplayWindow>,
 }
 
@@ -1325,6 +1349,8 @@ impl ReplayWindow {
 impl EspSa {
     fn encrypt(&self, packet: &[u8]) -> Vec<u8> {
         let seq = self.seq_out.fetch_add(1, Ordering::SeqCst) + 1;
+        self.bytes_out
+            .fetch_add(packet.len() as u64, Ordering::SeqCst);
         let mut plain = packet.to_vec();
         let next_header = if packet.first().map(|b| b >> 4) == Some(6) {
             41
@@ -1407,9 +1433,7 @@ impl EspSa {
 // This is an independent implementation of those semantics
 // for the AES-GCM-256/PRF-SHA256 subset above. Deviations:
 // additional Child SAs are refused (NO_ADDITIONAL_SAS, one
-// Child SA per session), simultaneous-rekey collision
-// resolution (RFC 7296 §2.8) is not implemented because
-// local rekey initiation does not exist yet, and traffic
+// Child SA per session), and traffic
 // selectors are echoed rather than narrowed (the session
 // already runs wildcard/assigned selectors).
 
@@ -1581,6 +1605,7 @@ fn handle_create_child(
             key_in,
             key_out,
             seq_out: AtomicU32::new(0),
+            bytes_out: AtomicU64::new(0),
             replay: Mutex::new(ReplayWindow {
                 highest: 0,
                 bitmap: 0,
@@ -1692,6 +1717,1883 @@ fn parse_deletes(inner: &[IkePayload]) -> Vec<(u8, Vec<u32>)> {
         .collect()
 }
 
+// ---- Local rekey initiation + MOBIKE session core ----
+//
+// Basis: RFC 7296 §1.3.2/§1.3.3 (CREATE_CHILD_SA Child/IKE
+// rekey), §2.8/§2.8.1/§2.8.2 (lifetimes, jitter, simultaneous
+// rekey: the exchange containing the lowest of the four
+// nonces is redundant and its initiator deletes it), §2.17/
+// §2.18 (KEYMAT / SKEYSEED), §2.25 (IKE-vs-Child exchange
+// collision answered TEMPORARY_FAILURE, retry later); RFC 4555
+// §3.2 (MOBIKE_SUPPORTED in IKE_AUTH), §3.4/§3.6 (additional
+// addresses), §3.5 (UPDATE_SA_ADDRESSES), §3.7 (COOKIE2
+// return-routability: echoed in responses; the responder
+// probes the new address with its own COOKIE2 INFORMATIONAL
+// before moving ESP traffic), §3.8 (NAT mapping change via
+// NAT_DETECTION hashes in DPD), §3.11 (failure recovery keeps
+// the SA). Official sing-box delegates IKEv2 to sing-ikev2
+// (protocol/ikev2/{client,server}.go; option/ikev2.go carries
+// ike_lifetime/child_lifetime); the official source is not in
+// this tree, so wire semantics follow the RFCs and the parity
+// ledger (docs/parity/diff-endpoints.md EP7). Independent
+// implementation; reference behaviour only.
+//
+// One outstanding locally initiated request at a time (window
+// size 1). Failure (error notify, retransmission exhaustion,
+// COOKIE2 mismatch) never tears the session down: the old SA
+// keeps carrying traffic and the operation is rescheduled
+// with jittered backoff. ESP is always UDP-encapsulated in
+// this subset, so NAT-T changes move the peer address/port
+// and keep NAT keepalives rather than toggling encapsulation.
+
+/// How long a replaced Child/IKE SA is retained for inbound
+/// traffic / Delete exchanges before being dropped even if
+/// the peer never deletes it (no unbounded SA leak).
+const OLD_SA_GRACE: Duration = Duration::from_secs(120);
+const MAX_RETRANSMITS: u8 = 5;
+/// ESP sequence threshold: rekey well before the 32-bit
+/// sequence (no ESN in this subset) can wrap (RFC 4106 IV
+/// uniqueness is tied to the sequence).
+const ESP_SEQ_REKEY_THRESHOLD: u32 = u32::MAX - 1_000_000;
+
+#[derive(Debug, Clone, Copy)]
+struct RekeyPolicy {
+    ike_lifetime: Duration,
+    child_lifetime: Duration,
+}
+
+impl RekeyPolicy {
+    fn from_options(ike_lifetime: Option<&str>, child_lifetime: Option<&str>) -> Self {
+        // Local lifetime policy (RFC 7296 §2.8 leaves values
+        // to local policy); a configured zero disables local
+        // initiation for that SA (peer rekeys still answered).
+        let parse = |value: Option<&str>, default: Duration| {
+            value.and_then(option::parse_duration).unwrap_or(default)
+        };
+        Self {
+            ike_lifetime: parse(ike_lifetime, Duration::from_secs(24 * 3600)),
+            child_lifetime: parse(child_lifetime, Duration::from_secs(3600)),
+        }
+    }
+}
+
+/// Deadline jittered early by up to min(10% of lifetime,
+/// 5 minutes) so both ends rarely rekey at once (§2.8).
+fn jittered_deadline(now: Instant, lifetime: Duration) -> Option<Instant> {
+    if lifetime.is_zero() {
+        return None;
+    }
+    let jitter_cap = (lifetime / 10).min(Duration::from_secs(300));
+    let jitter = if jitter_cap.is_zero() {
+        Duration::ZERO
+    } else {
+        let cap_ms = jitter_cap.as_millis() as u64;
+        Duration::from_millis(
+            random_bytes(8)
+                .iter()
+                .fold(0u64, |acc, b| (acc << 8) | *b as u64)
+                % (cap_ms + 1),
+        )
+    };
+    Some(
+        now + lifetime
+            .saturating_sub(jitter)
+            .max(Duration::from_millis(10)),
+    )
+}
+
+fn retry_delay(attempt: u8) -> Duration {
+    Duration::from_secs(1u64 << attempt.min(4))
+}
+
+/// Reschedule delay after a failed rekey/update: bounded,
+/// jittered, old SA keeps working meanwhile.
+fn failure_backoff(lifetime: Duration) -> Duration {
+    let base = if lifetime.is_zero() {
+        Duration::from_secs(60)
+    } else {
+        (lifetime / 10).clamp(Duration::from_secs(5), Duration::from_secs(300))
+    };
+    base + Duration::from_millis((random_u32() % 1000) as u64)
+}
+
+struct Outgoing {
+    dest: SocketAddr,
+    /// Full UDP payload (non-ESP marker included for IKE).
+    wire: Vec<u8>,
+}
+
+enum PendingKind {
+    ChildRekey {
+        nonce_i: Vec<u8>,
+        new_spi_in: u32,
+        old_spi_in: u32,
+        dh: Option<DhKeypair>,
+        group: Option<u16>,
+    },
+    IkeRekey {
+        nonce_i: Vec<u8>,
+        new_spi_i: u64,
+        dh: DhKeypair,
+        group: u16,
+        old_sk_d: Vec<u8>,
+    },
+    DeleteChild,
+    /// Delete of a retained old IKE SA, sent on the current SA.
+    DeleteOldIke {
+        retained_spi_i: u64,
+    },
+    /// Delete of a redundant IKE SA, sent on that SA itself.
+    DeleteRedundantIke {
+        spi_i: u64,
+    },
+    UpdateAddresses {
+        cookie2: Vec<u8>,
+        new_peer: Option<SocketAddr>,
+        new_local: Option<SocketAddr>,
+    },
+    CookieProbe {
+        cookie2: Vec<u8>,
+        candidate: SocketAddr,
+    },
+    AdditionalAddresses {
+        cookie2: Vec<u8>,
+    },
+    Dpd {
+        cookie2: Option<Vec<u8>>,
+    },
+}
+
+struct Pending {
+    kind: PendingKind,
+    exchange: u8,
+    message_id: u32,
+    spi_i: u64,
+    spi_r: u64,
+    dest: SocketAddr,
+    wire: Vec<u8>,
+    retries: u8,
+    next_retry: Instant,
+}
+
+enum Queued {
+    ChildRekey {
+        group: Option<u16>,
+        use_pfs: bool,
+    },
+    IkeRekey {
+        group: u16,
+    },
+    DeleteChild(u32),
+    DeleteOldIke(u64),
+    DeleteRedundantIke(u64),
+    UpdateAddresses {
+        new_peer: Option<SocketAddr>,
+        new_local: Option<SocketAddr>,
+    },
+    CookieProbe(SocketAddr),
+    AdditionalAddresses,
+}
+
+struct RetainedIke {
+    spi_i: u64,
+    spi_r: u64,
+    keys: IkeKeys,
+    is_initiator: bool,
+    expires: Instant,
+    /// Peer is expected to delete this SA on the current SA
+    /// (it initiated the rekey that replaced it).
+    awaiting_delete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RekeyKind {
+    Child,
+    Ike,
+}
+
+struct Collision {
+    peer_nonce_i: Vec<u8>,
+    peer_nonce_r: Vec<u8>,
+    /// Child: SPI-in of the peer-created Child SA and of the
+    /// original SA it replaced.
+    peer_esp_spi_in: u32,
+    original_esp_spi_in: u32,
+}
+
+fn delete_payload(protocol: u8, spis: &[u32]) -> IkePayload {
+    let mut body = vec![protocol, if spis.is_empty() { 0 } else { 4 }];
+    body.extend_from_slice(&(spis.len() as u16).to_be_bytes());
+    for spi in spis {
+        body.extend_from_slice(&spi.to_be_bytes());
+    }
+    IkePayload {
+        payload_type: PL_DELETE,
+        body,
+    }
+}
+
+fn notify_data(inner: &[IkePayload], notify_type: u16) -> Option<Vec<u8>> {
+    inner.iter().find_map(|payload| {
+        if payload.payload_type != PL_NOTIFY || payload.body.len() < 4 {
+            return None;
+        }
+        let spi_size = payload.body[1] as usize;
+        if u16::from_be_bytes([payload.body[2], payload.body[3]]) != notify_type {
+            return None;
+        }
+        Some(payload.body.get(4 + spi_size..).unwrap_or(&[]).to_vec())
+    })
+}
+
+fn has_notify(inner: &[IkePayload], notify_type: u16) -> bool {
+    notify_data(inner, notify_type).is_some()
+}
+
+fn error_notify(inner: &[IkePayload]) -> Option<(u16, Vec<u8>)> {
+    inner.iter().find_map(|payload| {
+        if payload.payload_type != PL_NOTIFY || payload.body.len() < 4 {
+            return None;
+        }
+        let notify_type = u16::from_be_bytes([payload.body[2], payload.body[3]]);
+        if notify_type >= 16384 {
+            return None;
+        }
+        let spi_size = payload.body[1] as usize;
+        Some((
+            notify_type,
+            payload.body.get(4 + spi_size..).unwrap_or(&[]).to_vec(),
+        ))
+    })
+}
+
+/// Parse ADDITIONAL_IP4/6_ADDRESS + NO_ADDITIONAL_ADDRESSES.
+/// Returns Some(list) when any of them is present (the list
+/// replaces the previous set, RFC 4555 §3.6).
+fn parse_additional_addresses(inner: &[IkePayload]) -> Option<Vec<IpAddr>> {
+    let mut seen = false;
+    let mut addresses = Vec::new();
+    for payload in inner {
+        if payload.payload_type != PL_NOTIFY || payload.body.len() < 4 {
+            continue;
+        }
+        let notify_type = u16::from_be_bytes([payload.body[2], payload.body[3]]);
+        let data = &payload.body[4..];
+        match notify_type {
+            NOTIFY_ADDITIONAL_IP4 if data.len() == 4 => {
+                seen = true;
+                addresses.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                    data[0], data[1], data[2], data[3],
+                )));
+            }
+            NOTIFY_ADDITIONAL_IP6 if data.len() == 16 => {
+                seen = true;
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(data);
+                addresses.push(IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+            }
+            NOTIFY_NO_ADDITIONAL => seen = true,
+            _ => {}
+        }
+    }
+    seen.then_some(addresses)
+}
+
+#[allow(clippy::too_many_arguments)]
+struct IkeSession {
+    peer: SocketAddr,
+    local_addr: SocketAddr,
+    /// Party that initiated the original IKE SA; MOBIKE
+    /// address-pair decisions belong to it (RFC 4555 §2.1).
+    original_initiator: bool,
+    /// Initiator of the current IKE SA (flips on IKE rekey).
+    is_initiator: bool,
+    spi_i: u64,
+    spi_r: u64,
+    keys: IkeKeys,
+    esp: Arc<EspSa>,
+    /// Replaced Child SAs, inbound-only until Delete/grace.
+    old_esps: Vec<(Arc<EspSa>, Instant)>,
+    retained_ike: Vec<RetainedIke>,
+    dh_group: u16,
+    mobike: bool,
+    nat_detected: bool,
+    peer_additional: Vec<IpAddr>,
+    policy: RekeyPolicy,
+    ike_deadline: Option<Instant>,
+    child_deadline: Option<Instant>,
+    rekey_retry_at: Option<Instant>,
+    dpd_interval: Duration,
+    next_dpd: Instant,
+    next_message_id: u32,
+    iv_counter: u64,
+    pending: Option<Pending>,
+    queue: VecDeque<Queued>,
+    collision: Option<Collision>,
+    /// MOBIKE candidate peer address awaiting COOKIE2 probe.
+    pending_peer: Option<(SocketAddr, Instant)>,
+    /// Desired address update that failed; retried at this
+    /// time while the observed local address still differs.
+    mobike_retry: Option<(Instant, Option<SocketAddr>, Option<SocketAddr>)>,
+    observed_local: Option<SocketAddr>,
+    last_nat_dst_hash: Option<Vec<u8>>,
+    last_create_child: Option<(u64, u64, u32, Vec<u8>)>,
+    last_informational: Option<(u64, u64, u32, SocketAddr, Vec<u8>)>,
+    closed: bool,
+}
+
+impl IkeSession {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        peer: SocketAddr,
+        local_addr: SocketAddr,
+        original_initiator: bool,
+        is_initiator: bool,
+        spi_i: u64,
+        spi_r: u64,
+        keys: IkeKeys,
+        esp: Arc<EspSa>,
+        dh_group: u16,
+        mobike: bool,
+        nat_detected: bool,
+        policy: RekeyPolicy,
+        dpd_interval: Duration,
+        next_message_id: u32,
+        iv_counter: u64,
+        now: Instant,
+    ) -> Self {
+        Self {
+            peer,
+            local_addr,
+            original_initiator,
+            is_initiator,
+            spi_i,
+            spi_r,
+            keys,
+            esp,
+            old_esps: Vec::new(),
+            retained_ike: Vec::new(),
+            dh_group,
+            mobike,
+            nat_detected,
+            peer_additional: Vec::new(),
+            ike_deadline: jittered_deadline(now, policy.ike_lifetime),
+            child_deadline: jittered_deadline(now, policy.child_lifetime),
+            policy,
+            rekey_retry_at: None,
+            dpd_interval,
+            next_dpd: now + dpd_interval,
+            next_message_id,
+            iv_counter,
+            pending: None,
+            queue: VecDeque::new(),
+            collision: None,
+            pending_peer: None,
+            mobike_retry: None,
+            observed_local: None,
+            last_nat_dst_hash: None,
+            last_create_child: None,
+            last_informational: None,
+            closed: false,
+        }
+    }
+
+    fn send_key<'a>(&'a self, keys: &'a IkeKeys, is_initiator: bool) -> &'a [u8] {
+        if is_initiator {
+            &keys.sk_ei
+        } else {
+            &keys.sk_er
+        }
+    }
+
+    fn recv_key<'a>(&'a self, keys: &'a IkeKeys, is_initiator: bool) -> &'a [u8] {
+        if is_initiator {
+            &keys.sk_er
+        } else {
+            &keys.sk_ei
+        }
+    }
+
+    fn peer_ike_spi(&self) -> u64 {
+        if self.is_initiator {
+            self.spi_r
+        } else {
+            self.spi_i
+        }
+    }
+
+    fn request_wire(
+        &mut self,
+        exchange: u8,
+        inner: &[IkePayload],
+        spi_i: u64,
+        spi_r: u64,
+        keys: &IkeKeys,
+        is_initiator: bool,
+    ) -> (u32, Vec<u8>) {
+        self.request_wire_with_id(exchange, inner, spi_i, spi_r, keys, is_initiator, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_wire_with_id(
+        &mut self,
+        exchange: u8,
+        inner: &[IkePayload],
+        spi_i: u64,
+        spi_r: u64,
+        keys: &IkeKeys,
+        is_initiator: bool,
+        explicit_message_id: Option<u32>,
+    ) -> (u32, Vec<u8>) {
+        let message_id = match explicit_message_id {
+            Some(message_id) => message_id,
+            None => {
+                let message_id = self.next_message_id;
+                self.next_message_id = self.next_message_id.wrapping_add(1);
+                message_id
+            }
+        };
+        let flags = if is_initiator { 0x08 } else { 0 };
+        let message = build_sk_message(
+            spi_i,
+            spi_r,
+            exchange,
+            flags,
+            message_id,
+            self.send_key(keys, is_initiator),
+            inner,
+            self.iv_counter,
+        );
+        self.iv_counter += 1;
+        let mut wire = vec![0, 0, 0, 0];
+        wire.extend_from_slice(&message);
+        (message_id, wire)
+    }
+
+    fn response_wire(
+        &mut self,
+        request: &Message,
+        inner: &[IkePayload],
+        keys: &IkeKeys,
+        is_initiator: bool,
+    ) -> Vec<u8> {
+        let flags = 0x20 | if is_initiator { 0x08 } else { 0 };
+        let message = build_sk_message(
+            request.spi_i,
+            request.spi_r,
+            request.exchange,
+            flags,
+            request.message_id,
+            self.send_key(keys, is_initiator),
+            inner,
+            self.iv_counter,
+        );
+        self.iv_counter += 1;
+        let mut wire = vec![0, 0, 0, 0];
+        wire.extend_from_slice(&message);
+        wire
+    }
+
+    fn enqueue(&mut self, queued: Queued, now: Instant, out: &mut Vec<Outgoing>) {
+        if self.pending.is_none() && self.queue.is_empty() {
+            if let Some(outgoing) = self.start_queued(queued, now) {
+                out.push(outgoing);
+            }
+            return;
+        }
+        self.queue.push_back(queued);
+    }
+
+    fn start_next(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
+        while self.pending.is_none() {
+            let Some(queued) = self.queue.pop_front() else {
+                break;
+            };
+            if let Some(outgoing) = self.start_queued(queued, now) {
+                out.push(outgoing);
+            }
+        }
+    }
+
+    fn start_queued(&mut self, queued: Queued, now: Instant) -> Option<Outgoing> {
+        match queued {
+            Queued::ChildRekey { group, use_pfs } => self.start_child_rekey(now, group, use_pfs),
+            Queued::IkeRekey { group } => self.start_ike_rekey(now, group),
+            Queued::DeleteChild(spi_in) => {
+                let inner = vec![delete_payload(3, &[spi_in])];
+                let keys = self.keys.clone();
+                let (message_id, wire) = self.request_wire(
+                    EX_INFORMATIONAL,
+                    &inner,
+                    self.spi_i,
+                    self.spi_r,
+                    &keys,
+                    self.is_initiator,
+                );
+                self.pending = Some(Pending {
+                    kind: PendingKind::DeleteChild,
+                    exchange: EX_INFORMATIONAL,
+                    message_id,
+                    spi_i: self.spi_i,
+                    spi_r: self.spi_r,
+                    dest: self.peer,
+                    wire: wire.clone(),
+                    retries: 0,
+                    next_retry: now + retry_delay(0),
+                });
+                Some(Outgoing {
+                    dest: self.peer,
+                    wire,
+                })
+            }
+            Queued::DeleteOldIke(retained_spi_i) => {
+                let inner = vec![delete_payload(1, &[])];
+                let keys = self.keys.clone();
+                let (message_id, wire) = self.request_wire(
+                    EX_INFORMATIONAL,
+                    &inner,
+                    self.spi_i,
+                    self.spi_r,
+                    &keys,
+                    self.is_initiator,
+                );
+                self.pending = Some(Pending {
+                    kind: PendingKind::DeleteOldIke { retained_spi_i },
+                    exchange: EX_INFORMATIONAL,
+                    message_id,
+                    spi_i: self.spi_i,
+                    spi_r: self.spi_r,
+                    dest: self.peer,
+                    wire: wire.clone(),
+                    retries: 0,
+                    next_retry: now + retry_delay(0),
+                });
+                Some(Outgoing {
+                    dest: self.peer,
+                    wire,
+                })
+            }
+            Queued::DeleteRedundantIke(spi_i) => {
+                let retained = self.retained_ike.iter().find(|r| r.spi_i == spi_i)?;
+                let (spi_r, keys, is_initiator) =
+                    (retained.spi_r, retained.keys.clone(), retained.is_initiator);
+                let inner = vec![delete_payload(1, &[])];
+                // First request on the redundant SA: its own
+                // message-id space starts at 0.
+                let (message_id, wire) = self.request_wire_with_id(
+                    EX_INFORMATIONAL,
+                    &inner,
+                    spi_i,
+                    spi_r,
+                    &keys,
+                    is_initiator,
+                    Some(0),
+                );
+                self.pending = Some(Pending {
+                    kind: PendingKind::DeleteRedundantIke { spi_i },
+                    exchange: EX_INFORMATIONAL,
+                    message_id,
+                    spi_i,
+                    spi_r,
+                    dest: self.peer,
+                    wire: wire.clone(),
+                    retries: 0,
+                    next_retry: now + retry_delay(0),
+                });
+                Some(Outgoing {
+                    dest: self.peer,
+                    wire,
+                })
+            }
+            Queued::UpdateAddresses {
+                new_peer,
+                new_local,
+            } => {
+                if !self.mobike {
+                    return None;
+                }
+                let dest = new_peer.unwrap_or(self.peer);
+                let local = new_local.unwrap_or(self.local_addr);
+                let cookie2 = random_bytes(16);
+                let inner = vec![
+                    notify_payload(NOTIFY_UPDATE_SA_ADDRESSES, &[]),
+                    nat_d_payload(NOTIFY_NAT_D_SRC, self.spi_i, self.spi_r, local),
+                    nat_d_payload(NOTIFY_NAT_D_DST, self.spi_i, self.spi_r, dest),
+                    notify_payload(NOTIFY_NO_ADDITIONAL, &[]),
+                    notify_payload(NOTIFY_COOKIE2, &cookie2),
+                ];
+                let keys = self.keys.clone();
+                let (message_id, wire) = self.request_wire(
+                    EX_INFORMATIONAL,
+                    &inner,
+                    self.spi_i,
+                    self.spi_r,
+                    &keys,
+                    self.is_initiator,
+                );
+                self.pending = Some(Pending {
+                    kind: PendingKind::UpdateAddresses {
+                        cookie2,
+                        new_peer,
+                        new_local,
+                    },
+                    exchange: EX_INFORMATIONAL,
+                    message_id,
+                    spi_i: self.spi_i,
+                    spi_r: self.spi_r,
+                    dest,
+                    wire: wire.clone(),
+                    retries: 0,
+                    next_retry: now + retry_delay(0),
+                });
+                Some(Outgoing { dest, wire })
+            }
+            Queued::CookieProbe(candidate) => {
+                let cookie2 = random_bytes(16);
+                let inner = vec![
+                    notify_payload(NOTIFY_COOKIE2, &cookie2),
+                    nat_d_payload(NOTIFY_NAT_D_SRC, self.spi_i, self.spi_r, self.local_addr),
+                    nat_d_payload(NOTIFY_NAT_D_DST, self.spi_i, self.spi_r, candidate),
+                ];
+                let keys = self.keys.clone();
+                let (message_id, wire) = self.request_wire(
+                    EX_INFORMATIONAL,
+                    &inner,
+                    self.spi_i,
+                    self.spi_r,
+                    &keys,
+                    self.is_initiator,
+                );
+                self.pending = Some(Pending {
+                    kind: PendingKind::CookieProbe { cookie2, candidate },
+                    exchange: EX_INFORMATIONAL,
+                    message_id,
+                    spi_i: self.spi_i,
+                    spi_r: self.spi_r,
+                    dest: candidate,
+                    wire: wire.clone(),
+                    retries: 0,
+                    next_retry: now + retry_delay(0),
+                });
+                Some(Outgoing {
+                    dest: candidate,
+                    wire,
+                })
+            }
+            Queued::AdditionalAddresses => {
+                if !self.mobike {
+                    return None;
+                }
+                let cookie2 = random_bytes(16);
+                let inner = vec![
+                    notify_payload(NOTIFY_NO_ADDITIONAL, &[]),
+                    notify_payload(NOTIFY_COOKIE2, &cookie2),
+                ];
+                let keys = self.keys.clone();
+                let (message_id, wire) = self.request_wire(
+                    EX_INFORMATIONAL,
+                    &inner,
+                    self.spi_i,
+                    self.spi_r,
+                    &keys,
+                    self.is_initiator,
+                );
+                self.pending = Some(Pending {
+                    kind: PendingKind::AdditionalAddresses { cookie2 },
+                    exchange: EX_INFORMATIONAL,
+                    message_id,
+                    spi_i: self.spi_i,
+                    spi_r: self.spi_r,
+                    dest: self.peer,
+                    wire: wire.clone(),
+                    retries: 0,
+                    next_retry: now + retry_delay(0),
+                });
+                Some(Outgoing {
+                    dest: self.peer,
+                    wire,
+                })
+            }
+        }
+    }
+
+    fn start_child_rekey(
+        &mut self,
+        now: Instant,
+        group: Option<u16>,
+        use_pfs: bool,
+    ) -> Option<Outgoing> {
+        let group = if use_pfs {
+            Some(group.unwrap_or(self.dh_group))
+        } else {
+            None
+        };
+        let dh = match group {
+            Some(group) => Some(dh_generate(group).ok()?),
+            None => None,
+        };
+        let mut new_spi_in = random_u32();
+        while new_spi_in == self.esp.spi_in
+            || self
+                .old_esps
+                .iter()
+                .any(|(esp, _)| esp.spi_in == new_spi_in)
+        {
+            new_spi_in = random_u32();
+        }
+        let nonce_i = random_bytes(32);
+        let wildcard = vec![
+            (
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
+            ),
+            (
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                IpAddr::V6(std::net::Ipv6Addr::from(u128::MAX)),
+            ),
+        ];
+        let mut inner = vec![
+            notify_with_spi(3, NOTIFY_REKEY_SA, &self.esp.spi_in.to_be_bytes()),
+            sa_payload(&[Proposal {
+                num: 1,
+                protocol: 3,
+                spi: new_spi_in.to_be_bytes().to_vec(),
+                dh_group: group,
+            }]),
+            IkePayload {
+                payload_type: PL_NONCE,
+                body: nonce_i.clone(),
+            },
+        ];
+        if let (Some(group), Some(dh)) = (group, &dh) {
+            inner.push(ke_payload(group, &dh.public));
+        }
+        inner.push(ts_payload(PL_TSI, &wildcard));
+        inner.push(ts_payload(PL_TSR, &wildcard));
+        let keys = self.keys.clone();
+        let (message_id, wire) = self.request_wire(
+            EX_CREATE_CHILD,
+            &inner,
+            self.spi_i,
+            self.spi_r,
+            &keys,
+            self.is_initiator,
+        );
+        self.pending = Some(Pending {
+            kind: PendingKind::ChildRekey {
+                nonce_i,
+                new_spi_in,
+                old_spi_in: self.esp.spi_in,
+                dh,
+                group,
+            },
+            exchange: EX_CREATE_CHILD,
+            message_id,
+            spi_i: self.spi_i,
+            spi_r: self.spi_r,
+            dest: self.peer,
+            wire: wire.clone(),
+            retries: 0,
+            next_retry: now + retry_delay(0),
+        });
+        Some(Outgoing {
+            dest: self.peer,
+            wire,
+        })
+    }
+
+    fn start_ike_rekey(&mut self, now: Instant, group: u16) -> Option<Outgoing> {
+        let dh = dh_generate(group).ok()?;
+        let mut new_spi_i = random_u64();
+        while new_spi_i == self.spi_i || self.retained_ike.iter().any(|r| r.spi_i == new_spi_i) {
+            new_spi_i = random_u64();
+        }
+        let nonce_i = random_bytes(32);
+        let inner = vec![
+            sa_payload(&[Proposal {
+                num: 1,
+                protocol: 1,
+                spi: new_spi_i.to_be_bytes().to_vec(),
+                dh_group: Some(group),
+            }]),
+            IkePayload {
+                payload_type: PL_NONCE,
+                body: nonce_i.clone(),
+            },
+            ke_payload(group, &dh.public),
+        ];
+        let keys = self.keys.clone();
+        let old_sk_d = keys.sk_d.clone();
+        let (message_id, wire) = self.request_wire(
+            EX_CREATE_CHILD,
+            &inner,
+            self.spi_i,
+            self.spi_r,
+            &keys,
+            self.is_initiator,
+        );
+        self.pending = Some(Pending {
+            kind: PendingKind::IkeRekey {
+                nonce_i,
+                new_spi_i,
+                dh,
+                group,
+                old_sk_d,
+            },
+            exchange: EX_CREATE_CHILD,
+            message_id,
+            spi_i: self.spi_i,
+            spi_r: self.spi_r,
+            dest: self.peer,
+            wire: wire.clone(),
+            retries: 0,
+            next_retry: now + retry_delay(0),
+        });
+        Some(Outgoing {
+            dest: self.peer,
+            wire,
+        })
+    }
+
+    /// Periodic work: retransmission, SA expiry, lifetime /
+    /// sequence-threshold rekey triggers, DPD, MOBIKE retry.
+    fn tick(&mut self, now: Instant) -> Vec<Outgoing> {
+        let mut out = Vec::new();
+        if self.closed {
+            return out;
+        }
+        self.old_esps.retain(|(_, expires)| *expires > now);
+        self.retained_ike.retain(|r| r.expires > now);
+        if let Some((_, expires)) = self.pending_peer {
+            if expires <= now {
+                self.pending_peer = None;
+            }
+        }
+        if let Some(pending) = &mut self.pending {
+            if now >= pending.next_retry {
+                if pending.retries < MAX_RETRANSMITS {
+                    pending.retries += 1;
+                    pending.next_retry = now + retry_delay(pending.retries);
+                    out.push(Outgoing {
+                        dest: pending.dest,
+                        wire: pending.wire.clone(),
+                    });
+                    return out;
+                }
+                let pending = self.pending.take().unwrap();
+                self.fail_pending(pending.kind, now, &mut out);
+            }
+            return out;
+        }
+        self.start_next(now, &mut out);
+        if self.pending.is_some() {
+            return out;
+        }
+        if let Some((retry_at, new_peer, new_local)) = self.mobike_retry {
+            if now >= retry_at {
+                self.mobike_retry = None;
+                self.enqueue(
+                    Queued::UpdateAddresses {
+                        new_peer,
+                        new_local,
+                    },
+                    now,
+                    &mut out,
+                );
+                return out;
+            }
+        }
+        let retry_ready = self.rekey_retry_at.is_none_or(|at| now >= at);
+        if retry_ready {
+            if self.ike_deadline.is_some_and(|at| now >= at) {
+                self.rekey_retry_at = None;
+                self.enqueue(
+                    Queued::IkeRekey {
+                        group: self.dh_group,
+                    },
+                    now,
+                    &mut out,
+                );
+                return out;
+            }
+            let seq_due = self.esp.seq_out.load(Ordering::SeqCst) >= ESP_SEQ_REKEY_THRESHOLD;
+            if seq_due || self.child_deadline.is_some_and(|at| now >= at) {
+                self.rekey_retry_at = None;
+                self.enqueue(
+                    Queued::ChildRekey {
+                        group: None,
+                        use_pfs: true,
+                    },
+                    now,
+                    &mut out,
+                );
+                return out;
+            }
+        }
+        if now >= self.next_dpd && !self.dpd_interval.is_zero() {
+            self.next_dpd = now + self.dpd_interval;
+            let cookie2 = self.mobike.then(|| random_bytes(16));
+            let mut inner = Vec::new();
+            if self.mobike {
+                inner.push(nat_d_payload(
+                    NOTIFY_NAT_D_SRC,
+                    self.spi_i,
+                    self.spi_r,
+                    self.local_addr,
+                ));
+                inner.push(nat_d_payload(
+                    NOTIFY_NAT_D_DST,
+                    self.spi_i,
+                    self.spi_r,
+                    self.peer,
+                ));
+                if let Some(cookie2) = &cookie2 {
+                    inner.push(notify_payload(NOTIFY_COOKIE2, cookie2));
+                }
+            }
+            let keys = self.keys.clone();
+            let (message_id, wire) = self.request_wire(
+                EX_INFORMATIONAL,
+                &inner,
+                self.spi_i,
+                self.spi_r,
+                &keys,
+                self.is_initiator,
+            );
+            self.pending = Some(Pending {
+                kind: PendingKind::Dpd { cookie2 },
+                exchange: EX_INFORMATIONAL,
+                message_id,
+                spi_i: self.spi_i,
+                spi_r: self.spi_r,
+                dest: self.peer,
+                wire: wire.clone(),
+                retries: 0,
+                next_retry: now + retry_delay(0),
+            });
+            out.push(Outgoing {
+                dest: self.peer,
+                wire,
+            });
+        }
+        out
+    }
+
+    /// A locally initiated request exhausted retransmissions
+    /// or was rejected: keep the old SA/session, reschedule.
+    fn fail_pending(&mut self, kind: PendingKind, now: Instant, out: &mut Vec<Outgoing>) {
+        match kind {
+            PendingKind::ChildRekey { .. } => {
+                self.collision = None;
+                self.rekey_retry_at = Some(now + failure_backoff(self.policy.child_lifetime));
+            }
+            PendingKind::IkeRekey { .. } => {
+                self.collision = None;
+                self.rekey_retry_at = Some(now + failure_backoff(self.policy.ike_lifetime));
+            }
+            PendingKind::DeleteChild => {
+                // Old Child SA still expires by grace.
+            }
+            PendingKind::DeleteOldIke { retained_spi_i } => {
+                self.retained_ike.retain(|r| r.spi_i != retained_spi_i);
+            }
+            PendingKind::DeleteRedundantIke { spi_i } => {
+                self.retained_ike.retain(|r| r.spi_i != spi_i);
+            }
+            PendingKind::UpdateAddresses {
+                new_peer,
+                new_local,
+                ..
+            } => {
+                self.mobike_retry = Some((
+                    now + failure_backoff(Duration::from_secs(60)),
+                    new_peer,
+                    new_local,
+                ));
+            }
+            PendingKind::CookieProbe { candidate, .. } => {
+                if self.pending_peer.map(|(addr, _)| addr) == Some(candidate) {
+                    self.pending_peer = None;
+                }
+            }
+            PendingKind::AdditionalAddresses { .. } | PendingKind::Dpd { .. } => {}
+        }
+        self.start_next(now, out);
+    }
+
+    /// Local address observation from the platform (route
+    /// probe / interface enumeration by the caller). The
+    /// original initiator moves the SA pair with
+    /// UPDATE_SA_ADDRESSES; the responder announces its
+    /// additional addresses and lets the initiator decide.
+    fn note_local_address(&mut self, addr: SocketAddr, now: Instant) -> Vec<Outgoing> {
+        let mut out = Vec::new();
+        if addr == self.local_addr || !self.mobike || self.closed {
+            return out;
+        }
+        if self.observed_local == Some(addr) && self.mobike_retry.is_some() {
+            return out;
+        }
+        self.observed_local = Some(addr);
+        if self.original_initiator {
+            self.enqueue(
+                Queued::UpdateAddresses {
+                    new_peer: None,
+                    new_local: Some(addr),
+                },
+                now,
+                &mut out,
+            );
+        } else {
+            self.enqueue(Queued::AdditionalAddresses, now, &mut out);
+        }
+        out
+    }
+
+    fn esp_encrypt(&self, packet: &[u8]) -> (SocketAddr, Vec<u8>) {
+        (self.peer, self.esp.encrypt(packet))
+    }
+
+    async fn esp_decrypt(&self, data: &[u8], src: SocketAddr) -> Option<Vec<u8>> {
+        if data.len() < 4 {
+            return None;
+        }
+        let spi = u32::from_be_bytes(data[0..4].try_into().unwrap());
+        let _ = src;
+        if spi == self.esp.spi_in {
+            return self.esp.decrypt(data).await;
+        }
+        for (esp, _) in &self.old_esps {
+            if spi == esp.spi_in {
+                return esp.decrypt(data).await;
+            }
+        }
+        None
+    }
+
+    fn esp_spi_known(&self, spi: u32) -> bool {
+        spi == self.esp.spi_in || self.old_esps.iter().any(|(esp, _)| esp.spi_in == spi)
+    }
+
+    /// Handle one IKE message (marker already stripped).
+    fn handle_ike(&mut self, data: &[u8], src: SocketAddr, now: Instant) -> Vec<Outgoing> {
+        let mut out = Vec::new();
+        if self.closed {
+            return out;
+        }
+        let Ok(message) = parse_message(data) else {
+            return out;
+        };
+        if message.flags & 0x20 != 0 {
+            self.handle_response(&message, src, now, &mut out);
+            return out;
+        }
+        // Request: current SA or a retained replaced SA.
+        let context = if (message.spi_i, message.spi_r) == (self.spi_i, self.spi_r) {
+            Some((self.keys.clone(), self.is_initiator, true))
+        } else {
+            self.retained_ike
+                .iter()
+                .find(|r| (r.spi_i, r.spi_r) == (message.spi_i, message.spi_r))
+                .map(|r| (r.keys.clone(), r.is_initiator, false))
+        };
+        let Some((keys, is_initiator, is_current)) = context else {
+            return out;
+        };
+        match message.exchange {
+            EX_CREATE_CHILD => {
+                if let Some((ci, cr, mid, cached)) = &self.last_create_child {
+                    if (*ci, *cr, *mid) == (message.spi_i, message.spi_r, message.message_id) {
+                        out.push(Outgoing {
+                            dest: src,
+                            wire: cached.clone(),
+                        });
+                        return out;
+                    }
+                }
+                let Ok(inner) = sk_decrypt(&message, self.recv_key(&keys, is_initiator)) else {
+                    return out;
+                };
+                if !is_current {
+                    // Rekey request on an already-replaced IKE
+                    // SA (lost-packet collision variant): ask
+                    // the peer to retry on the surviving SA.
+                    let wire = self.response_wire(
+                        &message,
+                        &[notify_payload(NOTIFY_TEMPORARY_FAILURE, &[])],
+                        &keys,
+                        is_initiator,
+                    );
+                    out.push(Outgoing { dest: src, wire });
+                    return out;
+                }
+                self.handle_create_child_request(&message, &inner, src, now, &mut out);
+            }
+            EX_INFORMATIONAL => {
+                if let Some((ci, cr, mid, cached_src, cached)) = &self.last_informational {
+                    if (*ci, *cr, *mid, *cached_src)
+                        == (message.spi_i, message.spi_r, message.message_id, src)
+                    {
+                        out.push(Outgoing {
+                            dest: src,
+                            wire: cached.clone(),
+                        });
+                        return out;
+                    }
+                }
+                let Ok(inner) = sk_decrypt(&message, self.recv_key(&keys, is_initiator)) else {
+                    return out;
+                };
+                let deletes_retained = !is_current
+                    && parse_deletes(&inner)
+                        .iter()
+                        .any(|(protocol, _)| *protocol == 1);
+                let response_inner =
+                    self.handle_informational_request(&inner, src, is_current, now, &mut out);
+                let wire = self.response_wire(&message, &response_inner, &keys, is_initiator);
+                if deletes_retained {
+                    self.retained_ike
+                        .retain(|r| (r.spi_i, r.spi_r) != (message.spi_i, message.spi_r));
+                }
+                if is_current {
+                    self.last_informational = Some((
+                        message.spi_i,
+                        message.spi_r,
+                        message.message_id,
+                        src,
+                        wire.clone(),
+                    ));
+                }
+                out.push(Outgoing { dest: src, wire });
+                self.start_next(now, &mut out);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn handle_create_child_request(
+        &mut self,
+        message: &Message,
+        inner: &[IkePayload],
+        src: SocketAddr,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) {
+        let keys = self.keys.clone();
+        let is_initiator = self.is_initiator;
+        // Classify the peer request for collision handling.
+        let rekey_notify = inner.iter().find(|p| {
+            p.payload_type == PL_NOTIFY
+                && p.body.len() >= 4
+                && u16::from_be_bytes([p.body[2], p.body[3]]) == NOTIFY_REKEY_SA
+        });
+        let request_kind = if rekey_notify.is_some() {
+            Some(RekeyKind::Child)
+        } else if inner
+            .iter()
+            .find(|p| p.payload_type == PL_SA)
+            .and_then(|sa| parse_sa(&sa.body).ok())
+            .is_some_and(|proposals| proposals.iter().any(|p| p.protocol == 1))
+        {
+            Some(RekeyKind::Ike)
+        } else {
+            None
+        };
+        let pending_kind = match &self.pending {
+            Some(Pending {
+                kind: PendingKind::ChildRekey { .. },
+                ..
+            }) => Some(RekeyKind::Child),
+            Some(Pending {
+                kind: PendingKind::IkeRekey { .. },
+                ..
+            }) => Some(RekeyKind::Ike),
+            _ => None,
+        };
+        // IKE-vs-Child collision: TEMPORARY_FAILURE (§2.25);
+        // same-SA collision is answered as usual and resolved
+        // by nonce comparison when our response arrives (§2.8).
+        if let (Some(pending), Some(request)) = (pending_kind, request_kind) {
+            if pending != request {
+                let wire = self.response_wire(
+                    message,
+                    &[notify_payload(NOTIFY_TEMPORARY_FAILURE, &[])],
+                    &keys,
+                    is_initiator,
+                );
+                out.push(Outgoing { dest: src, wire });
+                return;
+            }
+        }
+        // Child rekey of an already-replaced SA (our local
+        // rekey completed first): retry on the current SA.
+        if let Some(rekey) = rekey_notify {
+            let spi_size = rekey.body[1] as usize;
+            if spi_size == 4 {
+                if let Some(bytes) = rekey.body.get(4..8) {
+                    let old_spi = u32::from_be_bytes(bytes.try_into().unwrap());
+                    if old_spi != self.esp.spi_out
+                        && self.old_esps.iter().any(|(esp, _)| esp.spi_out == old_spi)
+                    {
+                        let wire = self.response_wire(
+                            message,
+                            &[notify_payload(NOTIFY_TEMPORARY_FAILURE, &[])],
+                            &keys,
+                            is_initiator,
+                        );
+                        out.push(Outgoing { dest: src, wire });
+                        return;
+                    }
+                }
+            }
+        }
+        let peer_nonce_i = inner
+            .iter()
+            .find(|p| p.payload_type == PL_NONCE)
+            .map(|p| p.body.clone())
+            .unwrap_or_default();
+        let outcome = handle_create_child(inner, &keys.sk_d, Some(&self.esp), self.peer_ike_spi());
+        let (response_inner, apply) = match outcome {
+            CreateChildOutcome::Rejected(inner) => (inner, None),
+            CreateChildOutcome::Child { response, esp } => {
+                (response, Some(CreateChildApply::Child(esp)))
+            }
+            CreateChildOutcome::Ike {
+                response,
+                keys: new_keys,
+                spi_i,
+                spi_r,
+            } => (
+                response,
+                Some(CreateChildApply::Ike(new_keys, spi_i, spi_r)),
+            ),
+        };
+        let peer_nonce_r = response_inner
+            .iter()
+            .find(|p| p.payload_type == PL_NONCE)
+            .map(|p| p.body.clone())
+            .unwrap_or_default();
+        let wire = self.response_wire(message, &response_inner, &keys, is_initiator);
+        self.last_create_child = Some((
+            message.spi_i,
+            message.spi_r,
+            message.message_id,
+            wire.clone(),
+        ));
+        out.push(Outgoing { dest: src, wire });
+        match apply {
+            Some(CreateChildApply::Child(new_esp)) => {
+                let original = self.esp.clone();
+                if pending_kind == Some(RekeyKind::Child) {
+                    self.collision = Some(Collision {
+                        peer_nonce_i,
+                        peer_nonce_r,
+                        peer_esp_spi_in: new_esp.spi_in,
+                        original_esp_spi_in: original.spi_in,
+                    });
+                }
+                self.old_esps.push((original, now + OLD_SA_GRACE));
+                self.esp = new_esp;
+                self.child_deadline = jittered_deadline(now, self.policy.child_lifetime);
+                self.rekey_retry_at = None;
+            }
+            Some(CreateChildApply::Ike(new_keys, spi_i, spi_r)) => {
+                if pending_kind == Some(RekeyKind::Ike) {
+                    self.collision = Some(Collision {
+                        peer_nonce_i,
+                        peer_nonce_r,
+                        peer_esp_spi_in: 0,
+                        original_esp_spi_in: 0,
+                    });
+                }
+                self.retained_ike.push(RetainedIke {
+                    spi_i: self.spi_i,
+                    spi_r: self.spi_r,
+                    keys: self.keys.clone(),
+                    is_initiator: self.is_initiator,
+                    expires: now + OLD_SA_GRACE,
+                    awaiting_delete: true,
+                });
+                self.keys = new_keys;
+                self.spi_i = spi_i;
+                self.spi_r = spi_r;
+                self.is_initiator = false;
+                self.next_message_id = 0;
+                self.ike_deadline = jittered_deadline(now, self.policy.ike_lifetime);
+                self.rekey_retry_at = None;
+                self.last_nat_dst_hash = None;
+            }
+            None => {}
+        }
+    }
+
+    fn handle_informational_request(
+        &mut self,
+        inner: &[IkePayload],
+        src: SocketAddr,
+        is_current: bool,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Vec<IkePayload> {
+        let mut response = Vec::new();
+        let update = has_notify(inner, NOTIFY_UPDATE_SA_ADDRESSES);
+        if update && !self.mobike {
+            response.push(notify_payload(NOTIFY_UNACCEPTABLE_ADDRESSES, &[]));
+        }
+        // Deletes.
+        for (protocol, spis) in parse_deletes(inner) {
+            match protocol {
+                1 => {
+                    if !is_current {
+                        // Delete of a retained replaced SA.
+                    } else if let Some(index) =
+                        self.retained_ike.iter().position(|r| r.awaiting_delete)
+                    {
+                        let deleted = self.retained_ike.remove(index);
+                        // Lost-packet collision variant: our
+                        // IKE rekey request was sent on the
+                        // now-deleted original SA and will
+                        // never be answered; abandon it and
+                        // keep the peer-created survivor.
+                        if matches!(
+                            &self.pending,
+                            Some(Pending {
+                                kind: PendingKind::IkeRekey { .. },
+                                spi_i,
+                                spi_r,
+                                ..
+                            }) if (*spi_i, *spi_r) == (deleted.spi_i, deleted.spi_r)
+                        ) {
+                            self.pending = None;
+                            self.collision = None;
+                            self.ike_deadline = jittered_deadline(now, self.policy.ike_lifetime);
+                        }
+                    } else {
+                        self.closed = true;
+                    }
+                }
+                3 => {
+                    for spi in spis {
+                        if let Some(index) =
+                            self.old_esps.iter().position(|(esp, _)| esp.spi_out == spi)
+                        {
+                            let (deleted, _) = self.old_esps.remove(index);
+                            // Same lost-packet variant for a
+                            // Child rekey of the deleted SA.
+                            if matches!(
+                                &self.pending,
+                                Some(Pending {
+                                    kind: PendingKind::ChildRekey { old_spi_in, .. },
+                                    ..
+                                }) if *old_spi_in == deleted.spi_in
+                            ) {
+                                self.pending = None;
+                                self.collision = None;
+                                self.child_deadline =
+                                    jittered_deadline(now, self.policy.child_lifetime);
+                            }
+                        } else if self.esp.spi_out == spi && !self.old_esps.is_empty() {
+                            // Redundant Child SA deleted by its
+                            // initiator: promote the survivor.
+                            let (survivor, _) = self.old_esps.pop().unwrap();
+                            self.esp = survivor;
+                            self.child_deadline =
+                                jittered_deadline(now, self.policy.child_lifetime);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !is_current {
+            // Retained-SA informational: ack only (deletes of
+            // that SA handled by dropping it in the caller
+            // path via grace/pending completion).
+            if let Some(cookie2) = notify_data(inner, NOTIFY_COOKIE2) {
+                response.push(notify_payload(NOTIFY_COOKIE2, &cookie2));
+            }
+            return response;
+        }
+        // Additional addresses (RFC 4555 §3.6).
+        if let Some(addresses) = parse_additional_addresses(inner) {
+            let announced_from_new = src != self.peer;
+            self.peer_additional = addresses;
+            if self.original_initiator
+                && self.mobike
+                && announced_from_new
+                && !self.peer_additional.contains(&self.peer.ip())
+            {
+                // Responder moved and the old address is no
+                // longer announced: initiator decides the new
+                // pair and confirms with UPDATE_SA_ADDRESSES.
+                self.enqueue(
+                    Queued::UpdateAddresses {
+                        new_peer: Some(src),
+                        new_local: None,
+                    },
+                    now,
+                    out,
+                );
+            }
+        }
+        if update && self.mobike {
+            // NAT presence from the peer's NAT-D source hash.
+            if let Some(hash) = notify_data(inner, NOTIFY_NAT_D_SRC) {
+                let expected =
+                    nat_d_payload(NOTIFY_NAT_D_SRC, self.spi_i, self.spi_r, src).body[4..].to_vec();
+                self.nat_detected = hash != expected;
+            }
+            if src != self.peer {
+                // Do not move ESP traffic yet: probe return
+                // routability with our own COOKIE2 first.
+                self.pending_peer = Some((src, now + OLD_SA_GRACE));
+                self.enqueue(Queued::CookieProbe(src), now, out);
+            }
+        } else if !update && !self.mobike && src != self.peer {
+            // Authenticated dynamic address update (RFC 7296
+            // §2.23) when MOBIKE was not negotiated.
+            self.peer = src;
+        }
+        // NAT-D + COOKIE2 echo (RFC 4555 §3.5/§3.7/§3.8).
+        if has_notify(inner, NOTIFY_NAT_D_SRC) || update {
+            response.push(nat_d_payload(
+                NOTIFY_NAT_D_SRC,
+                self.spi_i,
+                self.spi_r,
+                self.local_addr,
+            ));
+            response.push(nat_d_payload(NOTIFY_NAT_D_DST, self.spi_i, self.spi_r, src));
+        }
+        if let Some(cookie2) = notify_data(inner, NOTIFY_COOKIE2) {
+            response.push(notify_payload(NOTIFY_COOKIE2, &cookie2));
+        }
+        response
+    }
+
+    fn handle_response(
+        &mut self,
+        message: &Message,
+        src: SocketAddr,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        if pending.exchange != message.exchange
+            || pending.message_id != message.message_id
+            || (pending.spi_i, pending.spi_r) != (message.spi_i, message.spi_r)
+        {
+            return;
+        }
+        // Decrypt with the SA the request was sent on (current
+        // or retained, e.g. IKE rekey response after a peer
+        // rekey swapped the current SA).
+        let context = if (message.spi_i, message.spi_r) == (self.spi_i, self.spi_r) {
+            Some((self.keys.clone(), self.is_initiator))
+        } else {
+            self.retained_ike
+                .iter()
+                .find(|r| (r.spi_i, r.spi_r) == (message.spi_i, message.spi_r))
+                .map(|r| (r.keys.clone(), r.is_initiator))
+        };
+        let Some((keys, is_initiator)) = context else {
+            return;
+        };
+        let Ok(inner) = sk_decrypt(message, self.recv_key(&keys, is_initiator)) else {
+            return;
+        };
+        let pending = self.pending.take().unwrap();
+        let _ = src;
+        match pending.kind {
+            PendingKind::ChildRekey {
+                nonce_i,
+                new_spi_in,
+                old_spi_in,
+                dh,
+                group,
+            } => self
+                .complete_child_rekey(&inner, nonce_i, new_spi_in, old_spi_in, dh, group, now, out),
+            PendingKind::IkeRekey {
+                nonce_i,
+                new_spi_i,
+                dh,
+                group,
+                old_sk_d,
+            } => self.complete_ike_rekey(&inner, nonce_i, new_spi_i, dh, group, old_sk_d, now, out),
+            PendingKind::DeleteChild => {
+                self.start_next(now, out);
+            }
+            PendingKind::DeleteOldIke { retained_spi_i } => {
+                self.retained_ike.retain(|r| r.spi_i != retained_spi_i);
+                self.start_next(now, out);
+            }
+            PendingKind::DeleteRedundantIke { spi_i } => {
+                self.retained_ike.retain(|r| r.spi_i != spi_i);
+                self.start_next(now, out);
+            }
+            PendingKind::UpdateAddresses {
+                cookie2,
+                new_peer,
+                new_local,
+            } => {
+                let echoed = notify_data(&inner, NOTIFY_COOKIE2);
+                if error_notify(&inner).is_some()
+                    || has_notify(&inner, NOTIFY_UNACCEPTABLE_ADDRESSES)
+                    || echoed.as_deref() != Some(cookie2.as_slice())
+                {
+                    // Unconfirmed: keep old addresses/session,
+                    // retry later (RFC 4555 §3.11).
+                    self.mobike_retry = Some((
+                        now + failure_backoff(Duration::from_secs(60)),
+                        new_peer,
+                        new_local,
+                    ));
+                } else {
+                    if let Some(peer) = new_peer {
+                        self.peer = peer;
+                    }
+                    if let Some(local) = new_local {
+                        self.local_addr = local;
+                        self.observed_local = None;
+                    }
+                    if let Some(hash) = notify_data(&inner, NOTIFY_NAT_D_DST) {
+                        let expected = nat_d_payload(
+                            NOTIFY_NAT_D_DST,
+                            self.spi_i,
+                            self.spi_r,
+                            self.local_addr,
+                        )
+                        .body[4..]
+                            .to_vec();
+                        self.nat_detected = hash != expected;
+                        self.last_nat_dst_hash = Some(hash);
+                    }
+                    if let Some(addresses) = parse_additional_addresses(&inner) {
+                        self.peer_additional = addresses;
+                    }
+                }
+                self.start_next(now, out);
+            }
+            PendingKind::CookieProbe { cookie2, candidate } => {
+                if notify_data(&inner, NOTIFY_COOKIE2).as_deref() == Some(cookie2.as_slice()) {
+                    // Return routability proven: move IKE+ESP.
+                    self.peer = candidate;
+                    if self.pending_peer.map(|(addr, _)| addr) == Some(candidate) {
+                        self.pending_peer = None;
+                    }
+                } else if self.pending_peer.map(|(addr, _)| addr) == Some(candidate) {
+                    self.pending_peer = None;
+                }
+                self.start_next(now, out);
+            }
+            PendingKind::AdditionalAddresses { cookie2 } => {
+                if notify_data(&inner, NOTIFY_COOKIE2).as_deref() != Some(cookie2.as_slice()) {
+                    self.start_next(now, out);
+                    return;
+                }
+                if let Some(observed) = self.observed_local {
+                    self.local_addr = observed;
+                    self.observed_local = None;
+                }
+                self.start_next(now, out);
+            }
+            PendingKind::Dpd { cookie2 } => {
+                if let Some(cookie2) = cookie2 {
+                    if notify_data(&inner, NOTIFY_COOKIE2).as_deref() != Some(cookie2.as_slice()) {
+                        self.start_next(now, out);
+                        return;
+                    }
+                }
+                // NAT mapping change (RFC 4555 §3.8): the hash
+                // of our address as seen by the peer changed.
+                if self.mobike && self.original_initiator {
+                    if let Some(hash) = notify_data(&inner, NOTIFY_NAT_D_DST) {
+                        let changed = self
+                            .last_nat_dst_hash
+                            .as_ref()
+                            .is_some_and(|previous| previous != &hash);
+                        self.last_nat_dst_hash = Some(hash);
+                        if changed {
+                            self.enqueue(
+                                Queued::UpdateAddresses {
+                                    new_peer: None,
+                                    new_local: Some(self.local_addr),
+                                },
+                                now,
+                                out,
+                            );
+                            return;
+                        }
+                    }
+                }
+                self.start_next(now, out);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_child_rekey(
+        &mut self,
+        inner: &[IkePayload],
+        nonce_i: Vec<u8>,
+        new_spi_in: u32,
+        old_spi_in: u32,
+        dh: Option<DhKeypair>,
+        group: Option<u16>,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) {
+        if let Some((notify_type, data)) = error_notify(inner) {
+            match notify_type {
+                NOTIFY_INVALID_KE if data.len() == 2 => {
+                    let group = u16::from_be_bytes([data[0], data[1]]);
+                    self.enqueue(
+                        Queued::ChildRekey {
+                            group: Some(group),
+                            use_pfs: true,
+                        },
+                        now,
+                        out,
+                    );
+                }
+                NOTIFY_NO_PROPOSAL if group.is_some() => {
+                    // Peer refuses PFS: retry without KE.
+                    self.enqueue(
+                        Queued::ChildRekey {
+                            group: None,
+                            use_pfs: false,
+                        },
+                        now,
+                        out,
+                    );
+                }
+                _ => {
+                    // TEMPORARY_FAILURE / CHILD_SA_NOT_FOUND /
+                    // others: old SA keeps carrying traffic.
+                    self.collision = None;
+                    self.rekey_retry_at = Some(now + failure_backoff(self.policy.child_lifetime));
+                    self.start_next(now, out);
+                }
+            }
+            return;
+        }
+        let Some(nonce_r) = inner
+            .iter()
+            .find(|p| p.payload_type == PL_NONCE)
+            .map(|p| p.body.clone())
+        else {
+            self.rekey_retry_at = Some(now + failure_backoff(self.policy.child_lifetime));
+            self.start_next(now, out);
+            return;
+        };
+        let Some(peer_spi) = inner
+            .iter()
+            .find(|p| p.payload_type == PL_SA)
+            .and_then(|sa| parse_sa(&sa.body).ok())
+            .and_then(|proposals| {
+                proposals
+                    .into_iter()
+                    .find(|p| p.protocol == 3 && p.spi.len() == 4)
+            })
+            .map(|p| u32::from_be_bytes(p.spi.as_slice().try_into().unwrap()))
+        else {
+            self.rekey_retry_at = Some(now + failure_backoff(self.policy.child_lifetime));
+            self.start_next(now, out);
+            return;
+        };
+        let shared = match (&dh, inner.iter().find(|p| p.payload_type == PL_KE)) {
+            (Some(dh), Some(ke)) if ke.body.len() >= 4 => match dh_shared(dh, &ke.body[4..]) {
+                Ok(shared) => Some(shared),
+                Err(_) => {
+                    self.rekey_retry_at = Some(now + failure_backoff(self.policy.child_lifetime));
+                    self.start_next(now, out);
+                    return;
+                }
+            },
+            (Some(_), _) => {
+                self.rekey_retry_at = Some(now + failure_backoff(self.policy.child_lifetime));
+                self.start_next(now, out);
+                return;
+            }
+            _ => None,
+        };
+        // KEYMAT first half keys exchange-initiator traffic.
+        let (key_out, key_in) =
+            child_keymat_pfs(&self.keys.sk_d, shared.as_deref(), &nonce_i, &nonce_r);
+        let new_esp = Arc::new(EspSa {
+            spi_in: new_spi_in,
+            spi_out: peer_spi,
+            key_in,
+            key_out,
+            seq_out: AtomicU32::new(0),
+            bytes_out: AtomicU64::new(0),
+            replay: Mutex::new(ReplayWindow {
+                highest: 0,
+                bitmap: 0,
+            }),
+        });
+        self.child_deadline = jittered_deadline(now, self.policy.child_lifetime);
+        self.rekey_retry_at = None;
+        if let Some(collision) = self.collision.take() {
+            // Simultaneous rekey (§2.8.1): exchange holding
+            // the lowest nonce is redundant; its initiator
+            // deletes it. Octet-by-octet comparison is slice
+            // ordering.
+            let local_lowest = nonce_i.as_slice().min(nonce_r.as_slice());
+            let peer_lowest = collision
+                .peer_nonce_i
+                .as_slice()
+                .min(collision.peer_nonce_r.as_slice());
+            if local_lowest < peer_lowest {
+                // Our SA is redundant: keep the peer-created
+                // survivor, delete ours.
+                self.old_esps.push((new_esp, now + OLD_SA_GRACE));
+                self.enqueue(Queued::DeleteChild(new_spi_in), now, out);
+            } else {
+                // Peer SA is redundant (peer deletes it);
+                // switch to ours and delete the original.
+                let peer_esp = std::mem::replace(&mut self.esp, new_esp);
+                self.old_esps.push((peer_esp, now + OLD_SA_GRACE));
+                let _ = collision.peer_esp_spi_in;
+                self.enqueue(Queued::DeleteChild(collision.original_esp_spi_in), now, out);
+            }
+            return;
+        }
+        let old = std::mem::replace(&mut self.esp, new_esp);
+        self.old_esps.push((old, now + OLD_SA_GRACE));
+        self.enqueue(Queued::DeleteChild(old_spi_in), now, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_ike_rekey(
+        &mut self,
+        inner: &[IkePayload],
+        nonce_i: Vec<u8>,
+        new_spi_i: u64,
+        dh: DhKeypair,
+        group: u16,
+        old_sk_d: Vec<u8>,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) {
+        if let Some((notify_type, data)) = error_notify(inner) {
+            if notify_type == NOTIFY_INVALID_KE && data.len() == 2 {
+                let group = u16::from_be_bytes([data[0], data[1]]);
+                self.enqueue(Queued::IkeRekey { group }, now, out);
+            } else {
+                self.collision = None;
+                self.rekey_retry_at = Some(now + failure_backoff(self.policy.ike_lifetime));
+                self.start_next(now, out);
+            }
+            return;
+        }
+        let parsed = (|| {
+            let nonce_r = inner
+                .iter()
+                .find(|p| p.payload_type == PL_NONCE)?
+                .body
+                .clone();
+            let new_spi_r = inner
+                .iter()
+                .find(|p| p.payload_type == PL_SA)
+                .and_then(|sa| parse_sa(&sa.body).ok())
+                .and_then(|proposals| {
+                    proposals
+                        .into_iter()
+                        .find(|p| p.protocol == 1 && p.spi.len() == 8)
+                })
+                .map(|p| u64::from_be_bytes(p.spi.as_slice().try_into().unwrap()))?;
+            let ke = inner.iter().find(|p| p.payload_type == PL_KE)?;
+            if ke.body.len() < 4 {
+                return None;
+            }
+            let shared = dh_shared(&dh, &ke.body[4..]).ok()?;
+            Some((nonce_r, new_spi_r, shared))
+        })();
+        let Some((nonce_r, new_spi_r, shared)) = parsed else {
+            self.rekey_retry_at = Some(now + failure_backoff(self.policy.ike_lifetime));
+            self.start_next(now, out);
+            return;
+        };
+        let _ = group;
+        // RFC 7296 §2.18 SKEYSEED from the replaced SA's SK_d.
+        let mut seed = shared;
+        seed.extend_from_slice(&nonce_i);
+        seed.extend_from_slice(&nonce_r);
+        let skeyseed = prf(&old_sk_d, &seed);
+        let new_keys =
+            derive_ike_keys_from_skeyseed(&skeyseed, &nonce_i, &nonce_r, new_spi_i, new_spi_r);
+        self.ike_deadline = jittered_deadline(now, self.policy.ike_lifetime);
+        self.rekey_retry_at = None;
+        self.last_nat_dst_hash = None;
+        if let Some(collision) = self.collision.take() {
+            let local_lowest = nonce_i.as_slice().min(nonce_r.as_slice());
+            let peer_lowest = collision
+                .peer_nonce_i
+                .as_slice()
+                .min(collision.peer_nonce_r.as_slice());
+            if local_lowest < peer_lowest {
+                // Our new IKE SA is redundant: delete it on
+                // itself, keep the peer-created survivor
+                // (Child SA already inherited there).
+                self.retained_ike.push(RetainedIke {
+                    spi_i: new_spi_i,
+                    spi_r: new_spi_r,
+                    keys: new_keys,
+                    is_initiator: true,
+                    expires: now + OLD_SA_GRACE,
+                    awaiting_delete: false,
+                });
+                self.enqueue(Queued::DeleteRedundantIke(new_spi_i), now, out);
+            } else {
+                // Peer SA redundant (peer deletes it on that
+                // SA); switch to ours, delete the original.
+                let original_spi_i = self
+                    .retained_ike
+                    .iter()
+                    .find(|r| r.awaiting_delete)
+                    .map(|r| r.spi_i);
+                self.retained_ike.push(RetainedIke {
+                    spi_i: self.spi_i,
+                    spi_r: self.spi_r,
+                    keys: self.keys.clone(),
+                    is_initiator: self.is_initiator,
+                    expires: now + OLD_SA_GRACE,
+                    awaiting_delete: true,
+                });
+                self.keys = new_keys;
+                self.spi_i = new_spi_i;
+                self.spi_r = new_spi_r;
+                self.is_initiator = true;
+                self.next_message_id = 0;
+                if let Some(original_spi_i) = original_spi_i {
+                    self.enqueue(Queued::DeleteOldIke(original_spi_i), now, out);
+                } else {
+                    self.start_next(now, out);
+                }
+            }
+            return;
+        }
+        let old_spi_i = self.spi_i;
+        self.retained_ike.push(RetainedIke {
+            spi_i: self.spi_i,
+            spi_r: self.spi_r,
+            keys: self.keys.clone(),
+            is_initiator: self.is_initiator,
+            expires: now + OLD_SA_GRACE,
+            awaiting_delete: false,
+        });
+        self.keys = new_keys;
+        self.spi_i = new_spi_i;
+        self.spi_r = new_spi_r;
+        self.is_initiator = true;
+        self.next_message_id = 0;
+        self.enqueue(Queued::DeleteOldIke(old_spi_i), now, out);
+    }
+}
+
 // ---- Client ----
 
 /// UDP transport: direct socket, or a detour packet connection
@@ -1720,18 +3622,18 @@ impl IkeTransport {
             }
         }
     }
-    async fn recv(&self, buf: &mut [u8]) -> Result<usize, CoreError> {
+    async fn recv(&self, buf: &mut [u8]) -> Result<(usize, Option<SocketAddr>), CoreError> {
         match self {
             IkeTransport::Socket(socket) => socket
                 .recv_from(buf)
                 .await
-                .map(|(n, _)| n)
+                .map(|(n, src)| (n, Some(src)))
                 .map_err(|e| msg(format!("ikev2: receive: {e}"))),
             IkeTransport::Detour(conn) => {
-                let (_, data) = conn.recv_from().await?;
+                let (src, data) = conn.recv_from().await?;
                 let n = data.len().min(buf.len());
                 buf[..n].copy_from_slice(&data[..n]);
-                Ok(n)
+                Ok((n, src.ip().map(|ip| SocketAddr::new(ip, src.port))))
             }
         }
     }
@@ -1927,7 +3829,17 @@ pub async fn start_client(
     let spi_i = random_u64();
     let mut dh_group = DH_CURVE25519;
     let mut cookie: Option<Vec<u8>> = None;
-    let (message1, message2, keys, nonce_i, nonce_r, spi_r, nat_detected, peer_schemes) = loop {
+    let (
+        message1,
+        message2,
+        keys,
+        nonce_i,
+        nonce_r,
+        spi_r,
+        nat_detected,
+        peer_schemes,
+        nat_dst_hash,
+    ) = loop {
         let keypair = dh_generate(dh_group)?;
         let nonce_i = random_bytes(32);
         let proposals = vec![
@@ -2040,6 +3952,10 @@ pub async fn start_client(
             spi_r,
             nat_detected,
             peer_sig_schemes(&notifies),
+            notifies
+                .iter()
+                .find(|(t, _)| *t == NOTIFY_NAT_D_DST)
+                .map(|(_, data)| data.clone()),
         );
     };
     if nat_detected && peer.port() == 500 {
@@ -2107,6 +4023,15 @@ pub async fn start_client(
     inner.push(ts_payload(PL_TSI, &wildcard));
     inner.push(ts_payload(PL_TSR, &wildcard));
     inner.push(notify_payload(NOTIFY_INITIAL_CONTACT, &[]));
+    // MOBIKE (RFC 4555 §3.2): offered in IKE_AUTH; only used
+    // when the responder also signals support. No additional
+    // addresses are announced: this subset has no host
+    // address enumeration API (common::egress exposes masked
+    // prefixes, not host addresses), so the current pair is
+    // the only announced pair and moves via
+    // UPDATE_SA_ADDRESSES.
+    inner.push(notify_payload(NOTIFY_MOBIKE_SUPPORTED, &[]));
+    inner.push(notify_payload(NOTIFY_NO_ADDITIONAL, &[]));
 
     let expected_server_id = if options.remote_id.is_empty() {
         options.server.clone()
@@ -2130,6 +4055,8 @@ pub async fn start_client(
     let mut msk: Option<[u8; 64]> = None;
     let mut mschap_expected: Option<String> = None;
     let mut responder_verified = false;
+    let mut mobike_supported = false;
+    let mut peer_additional: Vec<IpAddr> = Vec::new();
     let mut message_id = 1u32;
     let mut iv_counter = 1u64;
     let inner = loop {
@@ -2150,6 +4077,12 @@ pub async fn start_client(
             return Err(msg("ikev2-client: unexpected exchange in AUTH response"));
         }
         let resp_inner = sk_decrypt(&message, &keys.sk_er)?;
+        if has_notify(&resp_inner, NOTIFY_MOBIKE_SUPPORTED) {
+            mobike_supported = true;
+        }
+        if let Some(addresses) = parse_additional_addresses(&resp_inner) {
+            peer_additional = addresses;
+        }
         let find = |payload_type: u8| resp_inner.iter().find(|p| p.payload_type == payload_type);
         for notify in resp_inner.iter().filter(|p| p.payload_type == PL_NOTIFY) {
             if notify.body.len() >= 4 {
@@ -2407,6 +4340,7 @@ pub async fn start_client(
         key_in: key_r2i,
         key_out: key_i2r,
         seq_out: AtomicU32::new(0),
+        bytes_out: AtomicU64::new(0),
         replay: Mutex::new(ReplayWindow {
             highest: 0,
             bitmap: 0,
@@ -2432,18 +4366,37 @@ pub async fn start_client(
         .as_deref()
         .and_then(option::parse_duration)
         .unwrap_or(Duration::from_secs(120));
-    tokio::spawn(client_pump(
-        socket,
+    let policy = RekeyPolicy::from_options(
+        options.ike_lifetime.as_deref(),
+        options.child_lifetime.as_deref(),
+    );
+    let direct_socket = matches!(&*socket, IkeTransport::Socket(_));
+    let mut session = IkeSession::new(
         peer,
-        esp,
-        keys,
+        local_addr,
+        true,
+        true,
         spi_i,
         spi_r,
-        inner_tx,
-        packet_out_rx,
+        keys,
+        esp,
+        dh_group,
+        mobike_supported,
+        nat_detected,
+        policy,
         dpd_interval,
         message_id + 1,
         iv_counter,
+        Instant::now(),
+    );
+    session.peer_additional = peer_additional;
+    session.last_nat_dst_hash = nat_dst_hash;
+    tokio::spawn(client_pump(
+        socket,
+        session,
+        direct_socket,
+        inner_tx,
+        packet_out_rx,
     ));
     Ok(handle)
 }
@@ -2464,7 +4417,7 @@ async fn exchange(
         socket.send(peer, &wire).await?;
         let mut buf = vec![0u8; 65536];
         match tokio::time::timeout(timeout, socket.recv(&mut buf)).await {
-            Ok(Ok(n)) => {
+            Ok(Ok((n, _))) => {
                 let data = &buf[..n];
                 if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
                     return Ok(data[4..].to_vec());
@@ -2478,149 +4431,61 @@ async fn exchange(
     Err(msg("ikev2: exchange timed out"))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Route-selected source IP toward `peer` (UDP connect probe;
+/// no packets sent). Used for MOBIKE local-address change
+/// detection: the platform has no interface-change callback
+/// wired into endpoints (common::host_interfaces carries
+/// names/types only, common::egress masked prefixes), so the
+/// client polls this probe; detour transports cannot probe
+/// and skip MOBIKE initiation (peer-initiated updates and
+/// rekey still work).
+fn probe_local_ip(peer: SocketAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = if peer.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(peer).ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
+}
+
 async fn client_pump(
     socket: Arc<IkeTransport>,
-    peer: SocketAddr,
-    esp: Arc<EspSa>,
-    keys: IkeKeys,
-    spi_i: u64,
-    spi_r: u64,
+    mut session: IkeSession,
+    direct_socket: bool,
     inner_tx: mpsc::Sender<Vec<u8>>,
     mut packet_out: mpsc::Receiver<Vec<u8>>,
-    dpd_interval: Duration,
-    next_message_id: u32,
-    next_iv: u64,
 ) {
-    // Mutable SA state: peer CREATE_CHILD_SA rekeying swaps
-    // the Child SA and/or the whole IKE SA (keys, SPIs, and
-    // initiator role -- the rekeying peer initiates the new
-    // IKE SA, RFC 7296 §2.18).
-    let mut esp = esp;
-    let mut old_esp: Option<Arc<EspSa>> = None;
-    let mut keys = keys;
-    let mut spi_i = spi_i;
-    let mut spi_r = spi_r;
-    let mut is_initiator = true;
-    let mut awaiting_old_ike_delete = false;
-    let mut last_create_child: Option<(u64, u64, u32, Vec<u8>)> = None;
-    let mut message_id = next_message_id;
-    let mut iv_counter = next_iv;
     let mut buf = vec![0u8; 65536];
     let mut keepalive = tokio::time::interval(Duration::from_secs(20));
-    let mut dpd = tokio::time::interval(dpd_interval);
-    dpd.tick().await;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut probe = tokio::time::interval(Duration::from_secs(5));
+    probe.tick().await;
     'pump: loop {
         tokio::select! {
             recv = socket.recv(&mut buf) => {
-                let Ok(n) = recv else { break };
-                let data = &buf[..n];
+                let Ok((n, src)) = recv else { break };
+                let data = buf[..n].to_vec();
                 if data == [0xff] {
                     continue;
                 }
                 if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
-                    let Ok(message) = parse_message(&data[4..]) else { continue };
-                    if message.flags & 0x20 != 0 {
-                        continue; // response to our DPD etc.
+                    let src = src.unwrap_or(session.peer);
+                    for outgoing in session.handle_ike(&data[4..], src, Instant::now()) {
+                        let _ = socket.send(outgoing.dest, &outgoing.wire).await;
                     }
-                    if (message.spi_i, message.spi_r) != (spi_i, spi_r) {
-                        continue; // stale pre-rekey SA
-                    }
-                    let (send_key, recv_key) = if is_initiator {
-                        (&keys.sk_ei, &keys.sk_er)
-                    } else {
-                        (&keys.sk_er, &keys.sk_ei)
-                    };
-                    let initiator_flag = if is_initiator { 0x08 } else { 0 };
-                    match message.exchange {
-                        EX_CREATE_CHILD => {
-                            if let Some((ci, cr, mid, cached)) = &last_create_child {
-                                if (*ci, *cr, *mid) == (spi_i, spi_r, message.message_id) {
-                                    let _ = socket.send(peer, cached).await;
-                                    continue;
-                                }
-                            }
-                            let Ok(inner) = sk_decrypt(&message, recv_key) else { continue };
-                            let peer_ike_spi = if is_initiator { spi_r } else { spi_i };
-                            let outcome = handle_create_child(
-                                &inner, &keys.sk_d, Some(&esp), peer_ike_spi,
-                            );
-                            let (response_inner, apply) = match outcome {
-                                CreateChildOutcome::Rejected(inner) => (inner, None),
-                                CreateChildOutcome::Child { response, esp: new_esp } => {
-                                    (response, Some(CreateChildApply::Child(new_esp)))
-                                }
-                                CreateChildOutcome::Ike { response, keys: new_keys, spi_i: ni, spi_r: nr } => {
-                                    (response, Some(CreateChildApply::Ike(new_keys, ni, nr)))
-                                }
-                            };
-                            let response = build_sk_message(
-                                spi_i, spi_r, EX_CREATE_CHILD, 0x20 | initiator_flag,
-                                message.message_id, send_key, &response_inner, iv_counter,
-                            );
-                            iv_counter += 1;
-                            let mut wire = vec![0, 0, 0, 0];
-                            wire.extend_from_slice(&response);
-                            last_create_child = Some((spi_i, spi_r, message.message_id, wire.clone()));
-                            let _ = socket.send(peer, &wire).await;
-                            match apply {
-                                Some(CreateChildApply::Child(new_esp)) => {
-                                    old_esp = Some(esp);
-                                    esp = new_esp;
-                                }
-                                Some(CreateChildApply::Ike(new_keys, ni, nr)) => {
-                                    keys = new_keys;
-                                    spi_i = ni;
-                                    spi_r = nr;
-                                    is_initiator = false;
-                                    awaiting_old_ike_delete = true;
-                                    message_id = 0;
-                                }
-                                None => {}
-                            }
-                        }
-                        EX_INFORMATIONAL => {
-                            let inner = sk_decrypt(&message, recv_key).unwrap_or_default();
-                            let response = build_sk_message(
-                                spi_i, spi_r, EX_INFORMATIONAL, 0x20 | initiator_flag,
-                                message.message_id, send_key, &[], iv_counter,
-                            );
-                            iv_counter += 1;
-                            let mut wire = vec![0, 0, 0, 0];
-                            wire.extend_from_slice(&response);
-                            let _ = socket.send(peer, &wire).await;
-                            for (protocol, spis) in parse_deletes(&inner) {
-                                match protocol {
-                                    1 => {
-                                        if awaiting_old_ike_delete {
-                                            awaiting_old_ike_delete = false;
-                                        } else {
-                                            break 'pump;
-                                        }
-                                    }
-                                    3 => {
-                                        if let Some(old) = &old_esp {
-                                            if spis.contains(&old.spi_out) {
-                                                old_esp = None;
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        _ => {}
+                    if session.closed {
+                        break 'pump;
                     }
                     continue;
                 }
-                let packet = match esp.decrypt(data).await {
-                    Some(packet) => Some(packet),
-                    None => match &old_esp {
-                        Some(old) => old.decrypt(data).await,
-                        None => None,
-                    },
-                };
-                if let Some(packet) = packet {
+                let src = src.unwrap_or(session.peer);
+                if let Some(packet) = session.esp_decrypt(&data, src).await {
+                    if !session.mobike && src != session.peer {
+                        // Authenticated ESP dynamic update.
+                        session.peer = src;
+                    }
                     if inner_tx.send(packet).await.is_err() {
                         break;
                     }
@@ -2629,27 +4494,32 @@ async fn client_pump(
             packet = packet_out.recv() => {
                 match packet {
                     Some(packet) => {
-                        let encrypted = esp.encrypt(&packet);
-                        let _ = socket.send(peer, &encrypted).await;
+                        let (dest, encrypted) = session.esp_encrypt(&packet);
+                        let _ = socket.send(dest, &encrypted).await;
                     }
                     None => break,
                 }
             }
             _ = keepalive.tick() => {
-                let _ = socket.send(peer, &[0xff]).await;
+                let _ = socket.send(session.peer, &[0xff]).await;
             }
-            _ = dpd.tick() => {
-                let send_key = if is_initiator { &keys.sk_ei } else { &keys.sk_er };
-                let request = build_sk_message(
-                    spi_i, spi_r, EX_INFORMATIONAL,
-                    if is_initiator { 0x08 } else { 0 },
-                    message_id, send_key, &[], iv_counter,
-                );
-                message_id += 1;
-                iv_counter += 1;
-                let mut wire = vec![0, 0, 0, 0];
-                wire.extend_from_slice(&request);
-                let _ = socket.send(peer, &wire).await;
+            _ = tick.tick() => {
+                for outgoing in session.tick(Instant::now()) {
+                    let _ = socket.send(outgoing.dest, &outgoing.wire).await;
+                }
+                if session.closed {
+                    break 'pump;
+                }
+            }
+            _ = probe.tick() => {
+                if direct_socket && session.mobike {
+                    if let Some(ip) = probe_local_ip(session.peer) {
+                        let observed = SocketAddr::new(ip, session.local_addr.port());
+                        for outgoing in session.note_local_address(observed, Instant::now()) {
+                            let _ = socket.send(outgoing.dest, &outgoing.wire).await;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2674,16 +4544,12 @@ struct ServerSession {
     message1: Vec<u8>,
     message2: Vec<u8>,
     esp: Option<Arc<EspSa>>,
-    /// Pre-rekey Child SA, kept for inbound ESP until the
-    /// peer deletes it.
-    esp_old: Option<Arc<EspSa>>,
-    /// After an IKE SA rekey the peer deletes the old IKE SA
-    /// on the new SA; that first Delete must not kill the
-    /// session.
-    awaiting_old_ike_delete: bool,
-    /// (spi_i, spi_r, message_id, wire) CREATE_CHILD_SA
-    /// retransmission cache.
-    last_create_child: Option<(u64, u64, u32, Vec<u8>)>,
+    /// Post-AUTH session core (local/peer rekey, MOBIKE,
+    /// DPD); built once IKE_AUTH completes.
+    core: Option<IkeSession>,
+    mobike_offered: bool,
+    peer_additional: Vec<IpAddr>,
+    dh_group: u16,
     client_ips: Vec<IpAddr>,
     iv_counter: AtomicU64,
     peer_schemes: Option<Vec<u16>>,
@@ -2844,7 +4710,10 @@ pub async fn start_server(
             for session in sessions.values() {
                 let session = session.lock().await;
                 if session.client_ips.contains(&parsed.dst) {
-                    if let Some(esp) = &session.esp {
+                    if let Some(core) = &session.core {
+                        let (dest, encrypted) = core.esp_encrypt(&packet);
+                        let _ = socket_out.send_to(&encrypted, dest).await;
+                    } else if let Some(esp) = &session.esp {
                         let encrypted = esp.encrypt(&packet);
                         let _ = socket_out.send_to(&encrypted, session.peer).await;
                     }
@@ -2879,10 +4748,87 @@ async fn server_loop(
     assigned: Arc<Mutex<HashSet<IpAddr>>>,
 ) {
     let local_addr = socket.local_addr().unwrap();
+    let policy = RekeyPolicy::from_options(
+        options.ike_lifetime.as_deref(),
+        options.child_lifetime.as_deref(),
+    );
+    let dpd_interval = options
+        .dpd_interval
+        .as_deref()
+        .and_then(option::parse_duration)
+        .unwrap_or(Duration::from_secs(120));
     let mut buf = vec![0u8; 65536];
+    let mut scan = tokio::time::interval(Duration::from_millis(500));
+    let mut probe_scan = tokio::time::interval(Duration::from_secs(5));
+    probe_scan.tick().await;
     loop {
-        let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
-            break;
+        let (n, peer) = tokio::select! {
+            recv = socket.recv_from(&mut buf) => {
+                let Ok(pair) = recv else { break };
+                pair
+            }
+            _ = scan.tick() => {
+                // Local rekey/DPD/retransmission timers for
+                // every established session.
+                let snapshot: Vec<Arc<Mutex<ServerSession>>> =
+                    sessions.lock().await.values().cloned().collect();
+                let mut seen: Vec<usize> = Vec::new();
+                for session_arc in snapshot {
+                    if seen.contains(&(Arc::as_ptr(&session_arc) as usize)) {
+                        continue;
+                    }
+                    seen.push(Arc::as_ptr(&session_arc) as usize);
+                    let (outgoings, closed) = {
+                        let mut session = session_arc.lock().await;
+                        match &mut session.core {
+                            Some(core) => (core.tick(Instant::now()), core.closed),
+                            None => (Vec::new(), false),
+                        }
+                    };
+                    for outgoing in outgoings {
+                        let _ = socket.send_to(&outgoing.wire, outgoing.dest).await;
+                    }
+                    sync_session_map(&sessions, &session_arc, closed).await;
+                }
+                continue;
+            }
+            _ = probe_scan.tick() => {
+                // MOBIKE responder address announcement: only
+                // when listening on a wildcard address (a
+                // bound address cannot move). Detection is a
+                // route probe poll; no interface-change
+                // callback is wired into endpoints.
+                if local_addr.ip().is_unspecified() {
+                    let snapshot: Vec<Arc<Mutex<ServerSession>>> =
+                        sessions.lock().await.values().cloned().collect();
+                    let mut seen: Vec<usize> = Vec::new();
+                    for session_arc in snapshot {
+                        if seen.contains(&(Arc::as_ptr(&session_arc) as usize)) {
+                            continue;
+                        }
+                        seen.push(Arc::as_ptr(&session_arc) as usize);
+                        let outgoings = {
+                            let mut session = session_arc.lock().await;
+                            match &mut session.core {
+                                Some(core) if core.mobike => {
+                                    match probe_local_ip(core.peer) {
+                                        Some(ip) => core.note_local_address(
+                                            SocketAddr::new(ip, local_addr.port()),
+                                            Instant::now(),
+                                        ),
+                                        None => Vec::new(),
+                                    }
+                                }
+                                _ => Vec::new(),
+                            }
+                        };
+                        for outgoing in outgoings {
+                            let _ = socket.send_to(&outgoing.wire, outgoing.dest).await;
+                        }
+                    }
+                }
+                continue;
+            }
         };
         let data = buf[..n].to_vec();
         if data == [0xff] {
@@ -2919,171 +4865,119 @@ async fn server_loop(
                         let mut wire = vec![0, 0, 0, 0];
                         wire.extend_from_slice(&response);
                         let _ = socket.send_to(&wire, peer).await;
+                        // Build the session core once AUTH has
+                        // installed the Child SA.
+                        let session_arc = sessions.lock().await.get(&message.spi_i).cloned();
+                        if let Some(session_arc) = session_arc {
+                            let mut session = session_arc.lock().await;
+                            if session.core.is_none() && matches!(session.stage, AuthStage::Done) {
+                                if let Some(esp) = session.esp.take() {
+                                    let mut core = IkeSession::new(
+                                        session.peer,
+                                        local_addr,
+                                        false,
+                                        false,
+                                        session.spi_i,
+                                        session.spi_r,
+                                        session.keys.clone(),
+                                        esp,
+                                        session.dh_group,
+                                        session.mobike_offered,
+                                        false,
+                                        policy,
+                                        dpd_interval,
+                                        0,
+                                        session.iv_counter.load(Ordering::SeqCst),
+                                        Instant::now(),
+                                    );
+                                    core.peer_additional = session.peer_additional.clone();
+                                    session.core = Some(core);
+                                }
+                            }
+                        }
                     }
                 }
                 EX_INFORMATIONAL | EX_CREATE_CHILD => {
-                    let session = sessions.lock().await.get(&message.spi_i).cloned();
-                    if let Some(session_arc) = session {
-                        let mut session = session_arc.lock().await;
-                        session.peer = peer;
-                        if message.flags & 0x20 == 0
-                            && (message.spi_i, message.spi_r) == (session.spi_i, session.spi_r)
-                        {
-                            if message.exchange == EX_CREATE_CHILD {
-                                if let Some((ci, cr, mid, cached)) = &session.last_create_child {
-                                    if (*ci, *cr, *mid)
-                                        == (session.spi_i, session.spi_r, message.message_id)
-                                    {
-                                        let cached = cached.clone();
-                                        let _ = socket.send_to(&cached, peer).await;
-                                        continue;
-                                    }
-                                }
+                    let session_arc = sessions.lock().await.get(&message.spi_i).cloned();
+                    if let Some(session_arc) = session_arc {
+                        let (outgoings, closed) = {
+                            let mut session = session_arc.lock().await;
+                            match &mut session.core {
+                                Some(core) => (
+                                    core.handle_ike(&data[4..], peer, Instant::now()),
+                                    core.closed,
+                                ),
+                                None => (Vec::new(), false),
                             }
-                            let inner =
-                                sk_decrypt(&message, &session.keys.sk_ei).unwrap_or_default();
-                            let mut remove_session = false;
-                            let mut rekey_map: Option<(u64, u64)> = None;
-                            let mut pending_child: Option<Arc<EspSa>> = None;
-                            let mut pending_ike: Option<(IkeKeys, u64, u64)> = None;
-                            let response_inner = if message.exchange == EX_CREATE_CHILD {
-                                if !matches!(session.stage, AuthStage::Done) {
-                                    vec![notify_payload(NOTIFY_TEMPORARY_FAILURE, &[])]
-                                } else {
-                                    match handle_create_child(
-                                        &inner,
-                                        &session.keys.sk_d,
-                                        session.esp.as_deref(),
-                                        session.spi_i,
-                                    ) {
-                                        CreateChildOutcome::Rejected(inner) => inner,
-                                        CreateChildOutcome::Child { response, esp } => {
-                                            pending_child = Some(esp);
-                                            response
-                                        }
-                                        CreateChildOutcome::Ike {
-                                            response,
-                                            keys,
-                                            spi_i,
-                                            spi_r,
-                                        } => {
-                                            pending_ike = Some((keys, spi_i, spi_r));
-                                            response
-                                        }
-                                    }
-                                }
-                            } else {
-                                for (protocol, spis) in parse_deletes(&inner) {
-                                    match protocol {
-                                        1 => {
-                                            if session.awaiting_old_ike_delete {
-                                                session.awaiting_old_ike_delete = false;
-                                            } else {
-                                                remove_session = true;
-                                            }
-                                        }
-                                        3 => {
-                                            if let Some(old) = &session.esp_old {
-                                                if spis.contains(&old.spi_out) {
-                                                    session.esp_old = None;
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                Vec::new()
-                            };
-                            // The response is encrypted under
-                            // the SA the request arrived on
-                            // (old SA for an IKE rekey); state
-                            // swaps apply only after sending.
-                            let response = build_sk_message(
-                                message.spi_i,
-                                message.spi_r,
-                                message.exchange,
-                                0x20,
-                                message.message_id,
-                                &session.keys.sk_er,
-                                &response_inner,
-                                session.iv_counter.fetch_add(1, Ordering::SeqCst),
-                            );
-                            let mut wire = vec![0, 0, 0, 0];
-                            wire.extend_from_slice(&response);
-                            if message.exchange == EX_CREATE_CHILD {
-                                session.last_create_child = Some((
-                                    message.spi_i,
-                                    message.spi_r,
-                                    message.message_id,
-                                    wire.clone(),
-                                ));
-                            }
-                            let _ = socket.send_to(&wire, peer).await;
-                            if let Some(esp) = pending_child {
-                                session.esp_old = session.esp.take();
-                                session.esp = Some(esp);
-                            }
-                            if let Some((keys, spi_i, spi_r)) = pending_ike {
-                                rekey_map = Some((session.spi_i, spi_i));
-                                session.keys = keys;
-                                session.spi_i = spi_i;
-                                session.spi_r = spi_r;
-                                session.awaiting_old_ike_delete = true;
-                            }
-                            let spi_i = session.spi_i;
-                            drop(session);
-                            if let Some((old_spi_i, new_spi_i)) = rekey_map {
-                                let mut sessions = sessions.lock().await;
-                                sessions.remove(&old_spi_i);
-                                sessions.insert(new_spi_i, session_arc.clone());
-                            }
-                            if remove_session {
-                                sessions.lock().await.remove(&spi_i);
-                            }
+                        };
+                        for outgoing in outgoings {
+                            let _ = socket.send_to(&outgoing.wire, outgoing.dest).await;
                         }
+                        sync_session_map(&sessions, &session_arc, closed).await;
                     }
                 }
                 _ => {}
             }
             continue;
         }
-        // ESP packet: find session by SPI.
+        // ESP packet: find session by SPI (current or
+        // retained pre-rekey Child SA).
         if data.len() >= 4 {
             let spi = u32::from_be_bytes(data[0..4].try_into().unwrap());
             let sessions_snapshot: Vec<Arc<Mutex<ServerSession>>> =
                 sessions.lock().await.values().cloned().collect();
-            for session in sessions_snapshot {
-                let (esp, is_match) = {
-                    let session = session.lock().await;
-                    let current = session
-                        .esp
-                        .as_ref()
-                        .filter(|esp| esp.spi_in == spi)
-                        .cloned();
-                    let old = session
-                        .esp_old
-                        .as_ref()
-                        .filter(|esp| esp.spi_in == spi)
-                        .cloned();
-                    let matched = current.or(old);
-                    let is_match = matched.is_some();
-                    (matched, is_match)
-                };
-                if is_match {
-                    if let Some(esp) = esp {
-                        if let Some(packet) = esp.decrypt(&data).await {
-                            // Validate inner source is the client.
-                            if let Some(parsed) = transport::stack::parse_ip(&packet) {
-                                let session = session.lock().await;
-                                if session.client_ips.contains(&parsed.src) {
-                                    let _ = inner_tx.send(packet).await;
-                                }
+            for session_arc in sessions_snapshot {
+                let packet = {
+                    let mut session = session_arc.lock().await;
+                    match &mut session.core {
+                        Some(core) if core.esp_spi_known(spi) => {
+                            let packet = core.esp_decrypt(&data, peer).await;
+                            if packet.is_some() && !core.mobike && peer != core.peer {
+                                core.peer = peer;
                             }
+                            packet.map(|packet| (packet, session.client_ips.clone()))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((packet, client_ips)) = packet {
+                    if let Some(parsed) = transport::stack::parse_ip(&packet) {
+                        if client_ips.contains(&parsed.src) {
+                            let _ = inner_tx.send(packet).await;
                         }
                     }
                     break;
                 }
             }
+        }
+    }
+}
+
+/// Keep the SPI_i -> session map aligned with the core's
+/// current and retained IKE SAs after rekeying; drop the
+/// session entirely when closed.
+async fn sync_session_map(
+    sessions: &IkeSessions,
+    session_arc: &Arc<Mutex<ServerSession>>,
+    closed: bool,
+) {
+    let valid: Vec<u64> = {
+        let session = session_arc.lock().await;
+        match &session.core {
+            Some(core) => {
+                let mut valid = vec![core.spi_i];
+                valid.extend(core.retained_ike.iter().map(|r| r.spi_i));
+                valid
+            }
+            None => vec![session.spi_i],
+        }
+    };
+    let mut sessions = sessions.lock().await;
+    sessions
+        .retain(|spi_i, arc| !Arc::ptr_eq(arc, session_arc) || (!closed && valid.contains(spi_i)));
+    if !closed {
+        for spi_i in valid {
+            sessions.insert(spi_i, session_arc.clone());
         }
     }
 }
@@ -3181,9 +5075,10 @@ async fn handle_sa_init(
         message1: message.raw.clone(),
         message2: response.clone(),
         esp: None,
-        esp_old: None,
-        awaiting_old_ike_delete: false,
-        last_create_child: None,
+        core: None,
+        mobike_offered: false,
+        peer_additional: Vec::new(),
+        dh_group: ke_group,
         client_ips: Vec::new(),
         iv_counter: AtomicU64::new(1),
         peer_schemes: peer_sig_schemes(&message.notifies()),
@@ -3222,6 +5117,12 @@ async fn handle_auth(
         }
     }
     let inner = sk_decrypt(message, &session.keys.sk_ei)?;
+    if has_notify(&inner, NOTIFY_MOBIKE_SUPPORTED) {
+        session.mobike_offered = true;
+    }
+    if let Some(addresses) = parse_additional_addresses(&inner) {
+        session.peer_additional = addresses;
+    }
     let find = |payload_type: u8| inner.iter().find(|p| p.payload_type == payload_type);
 
     let auth_failed = |session: &ServerSession| -> Vec<IkePayload> {
@@ -3676,6 +5577,7 @@ async fn final_auth_response(
         key_in: key_i2r,
         key_out: key_r2i,
         seq_out: AtomicU32::new(0),
+        bytes_out: AtomicU64::new(0),
         replay: Mutex::new(ReplayWindow {
             highest: 0,
             bitmap: 0,
@@ -3739,6 +5641,13 @@ async fn final_auth_response(
     }]));
     inner.push(ts_payload(PL_TSI, &ts_i_ranges));
     inner.push(ts_payload(PL_TSR, &ts_r_ranges));
+    if session.mobike_offered {
+        // RFC 4555 §3.2: signal support only when offered.
+        // No additional addresses announced (no host address
+        // enumeration API in this subset; see client note).
+        inner.push(notify_payload(NOTIFY_MOBIKE_SUPPORTED, &[]));
+        inner.push(notify_payload(NOTIFY_NO_ADDITIONAL, &[]));
+    }
     Ok(inner)
 }
 
@@ -3862,6 +5771,7 @@ mod tests {
             key_in: key_r2i.clone(),
             key_out: key_i2r.clone(),
             seq_out: AtomicU32::new(0),
+            bytes_out: AtomicU64::new(0),
             replay: Mutex::new(ReplayWindow {
                 highest: 0,
                 bitmap: 0,
@@ -3873,6 +5783,7 @@ mod tests {
             key_in: key_i2r,
             key_out: key_r2i,
             seq_out: AtomicU32::new(0),
+            bytes_out: AtomicU64::new(0),
             replay: Mutex::new(ReplayWindow {
                 highest: 0,
                 bitmap: 0,
@@ -3893,6 +5804,7 @@ mod tests {
             key_in,
             key_out,
             seq_out: AtomicU32::new(0),
+            bytes_out: AtomicU64::new(0),
             replay: Mutex::new(ReplayWindow {
                 highest: 0,
                 bitmap: 0,
@@ -3945,6 +5857,7 @@ mod tests {
             key_in: peer_in,
             key_out: peer_out,
             seq_out: AtomicU32::new(0),
+            bytes_out: AtomicU64::new(0),
             replay: Mutex::new(ReplayWindow {
                 highest: 0,
                 bitmap: 0,
@@ -4091,5 +6004,615 @@ mod tests {
         );
         let message = parse_message(&wire).unwrap();
         assert!(sk_decrypt(&message, &keys.sk_ei).is_ok());
+    }
+    // ---- Local rekey + MOBIKE loopback (two session cores
+    // over real UDP sockets; wire-level interop of the two
+    // roles, not a real strongSwan/official peer) ----
+
+    fn session_pair(mobike: bool) -> (IkeSession, IkeSession, SocketAddr, SocketAddr) {
+        // A = original initiator (client), B = responder.
+        let a_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let b_addr: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let keys = derive_ike_keys(b"shared", b"nonce-i", b"nonce-r", 111, 222);
+        let (key_i2r, key_r2i) = child_keymat(&keys.sk_d, b"nonce-i", b"nonce-r");
+        let esp_a = Arc::new(EspSa {
+            spi_in: 100,
+            spi_out: 200,
+            key_in: key_r2i.clone(),
+            key_out: key_i2r.clone(),
+            seq_out: AtomicU32::new(0),
+            bytes_out: AtomicU64::new(0),
+            replay: Mutex::new(ReplayWindow {
+                highest: 0,
+                bitmap: 0,
+            }),
+        });
+        let esp_b = Arc::new(EspSa {
+            spi_in: 200,
+            spi_out: 100,
+            key_in: key_i2r,
+            key_out: key_r2i,
+            seq_out: AtomicU32::new(0),
+            bytes_out: AtomicU64::new(0),
+            replay: Mutex::new(ReplayWindow {
+                highest: 0,
+                bitmap: 0,
+            }),
+        });
+        let policy = RekeyPolicy {
+            ike_lifetime: Duration::from_secs(3600),
+            child_lifetime: Duration::from_secs(3600),
+        };
+        let a = IkeSession::new(
+            b_addr,
+            a_addr,
+            true,
+            true,
+            111,
+            222,
+            keys.clone(),
+            esp_a,
+            DH_CURVE25519,
+            mobike,
+            false,
+            policy,
+            Duration::from_secs(3600),
+            2,
+            10,
+            Instant::now(),
+        );
+        let b = IkeSession::new(
+            a_addr,
+            b_addr,
+            false,
+            false,
+            111,
+            222,
+            keys,
+            esp_b,
+            DH_CURVE25519,
+            mobike,
+            false,
+            policy,
+            Duration::from_secs(3600),
+            0,
+            10,
+            Instant::now(),
+        );
+        (a, b, a_addr, b_addr)
+    }
+
+    /// Shuttle outgoing IKE wires between the two cores until
+    /// quiescent. Returns number of messages exchanged.
+    fn shuttle(
+        a: &mut IkeSession,
+        b: &mut IkeSession,
+        a_addr: SocketAddr,
+        b_addr: SocketAddr,
+        mut queue: Vec<(bool, Outgoing)>, // (to_b, outgoing)
+        now: Instant,
+    ) -> usize {
+        let mut count = 0;
+        while let Some((to_b, outgoing)) = queue.pop() {
+            count += 1;
+            assert!(count < 64, "exchange did not quiesce");
+            assert_eq!(outgoing.wire[..4], [0, 0, 0, 0]);
+            if to_b {
+                for reply in b.handle_ike(&outgoing.wire[4..], a_addr, now) {
+                    queue.push((false, reply));
+                }
+            } else {
+                for reply in a.handle_ike(&outgoing.wire[4..], b_addr, now) {
+                    queue.push((true, reply));
+                }
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn local_child_rekey_loopback_data_plane_and_old_spi_expiry() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        let now = Instant::now();
+        // Data plane before rekey.
+        let packet = [0x45u8; 40];
+        let (_, wire) = a.esp_encrypt(&packet);
+        assert_eq!(b.esp_decrypt(&wire, a_addr).await.unwrap(), packet);
+        // In-flight packet on the old SA, delivered after rekey.
+        let (_, old_wire_a) = a.esp_encrypt(&packet);
+        // A initiates Child rekey (PFS).
+        let outgoing = a
+            .start_queued(
+                Queued::ChildRekey {
+                    group: None,
+                    use_pfs: true,
+                },
+                now,
+            )
+            .expect("child rekey starts");
+        shuttle(&mut a, &mut b, a_addr, b_addr, vec![(true, outgoing)], now);
+        // New SPIs both sides, old retained inbound-only.
+        assert_ne!(a.esp.spi_in, 100);
+        assert_ne!(b.esp.spi_in, 200);
+        assert_eq!(a.esp.spi_out, b.esp.spi_in);
+        assert_eq!(b.esp.spi_out, a.esp.spi_in);
+        assert!(a.pending.is_none() && b.pending.is_none());
+        // Data plane after rekey, both directions.
+        let (_, wire) = a.esp_encrypt(&packet);
+        assert_eq!(b.esp_decrypt(&wire, a_addr).await.unwrap(), packet);
+        let (_, wire) = b.esp_encrypt(&packet);
+        assert_eq!(a.esp_decrypt(&wire, b_addr).await.unwrap(), packet);
+        // Delete exchange completed during the shuttle, so
+        // the old SPI is already rejected at B; A retains
+        // its inbound old SA until grace expiry (no leak).
+        assert!(b.esp_decrypt(&old_wire_a, a_addr).await.is_none());
+        assert!(!a.old_esps.is_empty() && b.old_esps.is_empty());
+        let later = now + OLD_SA_GRACE + Duration::from_secs(1);
+        a.tick(later);
+        b.tick(later);
+        assert!(a.old_esps.is_empty() && b.old_esps.is_empty());
+        let replay_old = {
+            // Fresh packet on the old SA keys/SPIs.
+            let (key_i2r, _) = child_keymat(
+                &derive_ike_keys(b"shared", b"nonce-i", b"nonce-r", 111, 222).sk_d,
+                b"nonce-i",
+                b"nonce-r",
+            );
+            let old = EspSa {
+                spi_in: 100,
+                spi_out: 200,
+                key_in: vec![0u8; 36],
+                key_out: key_i2r,
+                seq_out: AtomicU32::new(10),
+                bytes_out: AtomicU64::new(0),
+                replay: Mutex::new(ReplayWindow {
+                    highest: 0,
+                    bitmap: 0,
+                }),
+            };
+            old.encrypt(&packet)
+        };
+        assert!(b.esp_decrypt(&replay_old, a_addr).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn local_ike_rekey_loopback_inherits_child_and_deletes_old() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        let now = Instant::now();
+        let outgoing = a
+            .start_queued(
+                Queued::IkeRekey {
+                    group: DH_CURVE25519,
+                },
+                now,
+            )
+            .expect("ike rekey starts");
+        shuttle(&mut a, &mut b, a_addr, b_addr, vec![(true, outgoing)], now);
+        assert_ne!((a.spi_i, a.spi_r), (111, 222));
+        assert_eq!((a.spi_i, a.spi_r), (b.spi_i, b.spi_r));
+        assert!(a.is_initiator && !b.is_initiator);
+        // Old IKE SA deleted on the new SA: retained state
+        // cleaned on both sides, session not closed.
+        assert!(
+            a.retained_ike.is_empty(),
+            "a retained {:?}",
+            a.retained_ike.len()
+        );
+        assert!(b.retained_ike.is_empty());
+        assert!(!a.closed && !b.closed);
+        // Child SA inherited: data plane still works.
+        let packet = [0x45u8; 40];
+        let (_, wire) = a.esp_encrypt(&packet);
+        assert_eq!(b.esp_decrypt(&wire, a_addr).await.unwrap(), packet);
+        // Message on the old IKE SA is ignored (no response).
+        let old_keys = derive_ike_keys(b"shared", b"nonce-i", b"nonce-r", 111, 222);
+        let stale = build_sk_message(
+            111,
+            222,
+            EX_INFORMATIONAL,
+            0x08,
+            9,
+            &old_keys.sk_ei,
+            &[],
+            99,
+        );
+        assert!(b.handle_ike(&stale, a_addr, now).is_empty());
+        // Server-initiated IKE rekey flips roles back.
+        let outgoing = b
+            .start_queued(
+                Queued::IkeRekey {
+                    group: DH_CURVE25519,
+                },
+                now,
+            )
+            .expect("server ike rekey starts");
+        shuttle(&mut a, &mut b, a_addr, b_addr, vec![(false, outgoing)], now);
+        assert!(b.is_initiator && !a.is_initiator);
+        assert_eq!((a.spi_i, a.spi_r), (b.spi_i, b.spi_r));
+        let (_, wire) = b.esp_encrypt(&packet);
+        assert_eq!(a.esp_decrypt(&wire, b_addr).await.unwrap(), packet);
+    }
+
+    #[tokio::test]
+    async fn rekey_failure_keeps_old_sa_and_reschedules() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        let now = Instant::now();
+        // No response: retransmissions exhaust, old SA kept.
+        let outgoing = a
+            .start_queued(
+                Queued::ChildRekey {
+                    group: None,
+                    use_pfs: true,
+                },
+                now,
+            )
+            .unwrap();
+        drop(outgoing);
+        let mut at = now;
+        for _ in 0..(MAX_RETRANSMITS + 2) {
+            at += Duration::from_secs(20);
+            a.tick(at);
+        }
+        assert!(a.pending.is_none());
+        assert_eq!(a.esp.spi_in, 100);
+        assert!(a.rekey_retry_at.is_some());
+        let packet = [0x45u8; 40];
+        let (_, wire) = a.esp_encrypt(&packet);
+        assert_eq!(b.esp_decrypt(&wire, a_addr).await.unwrap(), packet);
+        // TEMPORARY_FAILURE response: same recovery.
+        a.rekey_retry_at = None;
+        let outgoing = a
+            .start_queued(
+                Queued::ChildRekey {
+                    group: None,
+                    use_pfs: false,
+                },
+                now,
+            )
+            .unwrap();
+        let request = parse_message(&outgoing.wire[4..]).unwrap();
+        let keys = derive_ike_keys(b"shared", b"nonce-i", b"nonce-r", 111, 222);
+        let response = build_sk_message(
+            111,
+            222,
+            EX_CREATE_CHILD,
+            0x20,
+            request.message_id,
+            &keys.sk_er,
+            &[notify_payload(NOTIFY_TEMPORARY_FAILURE, &[])],
+            50,
+        );
+        a.handle_ike(&response, b_addr, now);
+        assert!(a.pending.is_none());
+        assert_eq!(a.esp.spi_in, 100);
+        assert!(a.rekey_retry_at.is_some());
+        // INVALID_KE_PAYLOAD: immediate retry with named group.
+        a.rekey_retry_at = None;
+        let outgoing = a
+            .start_queued(
+                Queued::IkeRekey {
+                    group: DH_CURVE25519,
+                },
+                now,
+            )
+            .unwrap();
+        let request = parse_message(&outgoing.wire[4..]).unwrap();
+        let response = build_sk_message(
+            111,
+            222,
+            EX_CREATE_CHILD,
+            0x20,
+            request.message_id,
+            &keys.sk_er,
+            &[notify_payload(NOTIFY_INVALID_KE, &DH_P256.to_be_bytes())],
+            51,
+        );
+        let out = a.handle_ike(&response, b_addr, now);
+        assert_eq!(out.len(), 1, "retry with P-256 sent");
+        assert!(matches!(
+            a.pending.as_ref().map(|p| &p.kind),
+            Some(PendingKind::IkeRekey { group: DH_P256, .. })
+        ));
+        // That retry succeeds against B.
+        shuttle(
+            &mut a,
+            &mut b,
+            a_addr,
+            b_addr,
+            vec![(true, out.into_iter().next().unwrap())],
+            now,
+        );
+        assert_eq!((a.spi_i, a.spi_r), (b.spi_i, b.spi_r));
+    }
+
+    #[tokio::test]
+    async fn simultaneous_child_rekey_collision_converges() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        let now = Instant::now();
+        let out_a = a
+            .start_queued(
+                Queued::ChildRekey {
+                    group: None,
+                    use_pfs: false,
+                },
+                now,
+            )
+            .unwrap();
+        let out_b = b
+            .start_queued(
+                Queued::ChildRekey {
+                    group: None,
+                    use_pfs: false,
+                },
+                now,
+            )
+            .unwrap();
+        // Cross in flight: each answers the other's rekey,
+        // then nonce comparison deletes the redundant SA.
+        shuttle(
+            &mut a,
+            &mut b,
+            a_addr,
+            b_addr,
+            vec![(true, out_a), (false, out_b)],
+            now,
+        );
+        assert!(a.pending.is_none() && b.pending.is_none());
+        assert_eq!(a.esp.spi_out, b.esp.spi_in);
+        assert_eq!(b.esp.spi_out, a.esp.spi_in);
+        let packet = [0x45u8; 40];
+        let (_, wire) = a.esp_encrypt(&packet);
+        assert_eq!(b.esp_decrypt(&wire, a_addr).await.unwrap(), packet);
+        let (_, wire) = b.esp_encrypt(&packet);
+        assert_eq!(a.esp_decrypt(&wire, b_addr).await.unwrap(), packet);
+        // No leaked SAs after grace.
+        let later = now + OLD_SA_GRACE + Duration::from_secs(1);
+        a.tick(later);
+        b.tick(later);
+        assert!(a.old_esps.is_empty() && b.old_esps.is_empty());
+        assert!(!a.closed && !b.closed);
+    }
+
+    #[tokio::test]
+    async fn ike_vs_child_collision_temporary_failure_then_retry() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        let now = Instant::now();
+        // A rekeys IKE while B rekeys Child: B's request gets
+        // TEMPORARY_FAILURE from A; A's IKE rekey completes;
+        // B retries Child rekey on the new IKE SA.
+        let out_a = a
+            .start_queued(
+                Queued::IkeRekey {
+                    group: DH_CURVE25519,
+                },
+                now,
+            )
+            .unwrap();
+        let out_b = b
+            .start_queued(
+                Queued::ChildRekey {
+                    group: None,
+                    use_pfs: false,
+                },
+                now,
+            )
+            .unwrap();
+        // Requests cross before either response is delivered:
+        // each side answers TEMPORARY_FAILURE (§2.25), both
+        // keep their old SA and reschedule.
+        let replies_b = b.handle_ike(&out_a.wire[4..], a_addr, now);
+        let replies_a = a.handle_ike(&out_b.wire[4..], b_addr, now);
+        for reply in replies_b {
+            a.handle_ike(&reply.wire[4..], b_addr, now);
+        }
+        for reply in replies_a {
+            b.handle_ike(&reply.wire[4..], a_addr, now);
+        }
+        assert!(a.pending.is_none() && a.rekey_retry_at.is_some());
+        // A retries IKE rekey first and it completes.
+        a.rekey_retry_at = Some(now);
+        a.ike_deadline = Some(now);
+        let out = a.tick(now);
+        assert_eq!(out.len(), 1);
+        shuttle(
+            &mut a,
+            &mut b,
+            a_addr,
+            b_addr,
+            vec![(true, out.into_iter().next().unwrap())],
+            now,
+        );
+        assert_eq!((a.spi_i, a.spi_r), (b.spi_i, b.spi_r));
+        assert!(b.pending.is_none());
+        assert_eq!(b.esp.spi_in, 200, "old child kept");
+        // Retry after backoff succeeds.
+        b.rekey_retry_at = Some(now);
+        b.child_deadline = Some(now);
+        let out = b.tick(now);
+        assert_eq!(out.len(), 1);
+        shuttle(
+            &mut a,
+            &mut b,
+            a_addr,
+            b_addr,
+            vec![(false, out.into_iter().next().unwrap())],
+            now,
+        );
+        assert_ne!(b.esp.spi_in, 200);
+        assert_eq!(a.esp.spi_out, b.esp.spi_in);
+        let packet = [0x45u8; 40];
+        let (_, wire) = a.esp_encrypt(&packet);
+        assert_eq!(b.esp_decrypt(&wire, a_addr).await.unwrap(), packet);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_ike_rekey_collision_converges() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        let now = Instant::now();
+        let out_a = a
+            .start_queued(
+                Queued::IkeRekey {
+                    group: DH_CURVE25519,
+                },
+                now,
+            )
+            .unwrap();
+        let out_b = b
+            .start_queued(
+                Queued::IkeRekey {
+                    group: DH_CURVE25519,
+                },
+                now,
+            )
+            .unwrap();
+        shuttle(
+            &mut a,
+            &mut b,
+            a_addr,
+            b_addr,
+            vec![(true, out_a), (false, out_b)],
+            now,
+        );
+        assert!(a.pending.is_none() && b.pending.is_none());
+        assert_eq!((a.spi_i, a.spi_r), (b.spi_i, b.spi_r));
+        assert_ne!((a.spi_i, a.spi_r), (111, 222));
+        assert!(!a.closed && !b.closed);
+        // Child inherited by the surviving IKE SA.
+        let packet = [0x45u8; 40];
+        let (_, wire) = a.esp_encrypt(&packet);
+        assert_eq!(b.esp_decrypt(&wire, a_addr).await.unwrap(), packet);
+        let (_, wire) = b.esp_encrypt(&packet);
+        assert_eq!(a.esp_decrypt(&wire, b_addr).await.unwrap(), packet);
+        // Retained SAs cleaned by Delete exchanges or grace.
+        let later = now + OLD_SA_GRACE + Duration::from_secs(1);
+        a.tick(later);
+        b.tick(later);
+        assert!(a.retained_ike.is_empty() && b.retained_ike.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mobike_update_cookie2_probe_then_data_plane_moves() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        let now = Instant::now();
+        // A moves to a new address pair (new port = NAT
+        // mapping change shape; same flow for a new IP).
+        let a_new: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+        let out = a.note_local_address(a_new, now);
+        assert_eq!(out.len(), 1);
+        // Deliver UPDATE from the new source; B must not move
+        // ESP until its COOKIE2 probe is echoed.
+        let update = out.into_iter().next().unwrap();
+        let replies = b.handle_ike(&update.wire[4..], a_new, now);
+        assert_eq!(b.peer, a_addr, "peer not moved before probe");
+        assert_eq!(b.pending_peer.map(|(addr, _)| addr), Some(a_new));
+        // Replies: UPDATE response + COOKIE2 probe request.
+        let mut queue: Vec<(bool, Outgoing)> = replies
+            .into_iter()
+            .map(|outgoing| (false, outgoing))
+            .collect();
+        // A receives from b_addr but now sources a_new; the
+        // shuttle helper uses fixed addrs, so drive manually.
+        while let Some((to_b, outgoing)) = queue.pop() {
+            if to_b {
+                for reply in b.handle_ike(&outgoing.wire[4..], a_new, now) {
+                    queue.push((false, reply));
+                }
+            } else {
+                for reply in a.handle_ike(&outgoing.wire[4..], b_addr, now) {
+                    queue.push((true, reply));
+                }
+            }
+        }
+        assert_eq!(a.local_addr, a_new);
+        assert_eq!(b.peer, a_new, "peer moved after COOKIE2 echo");
+        assert!(b.pending_peer.is_none());
+        assert!(a.pending.is_none() && b.pending.is_none());
+        // Data plane continues on the new pair, same SAs.
+        let packet = [0x45u8; 40];
+        let (dest, wire) = b.esp_encrypt(&packet);
+        assert_eq!(dest, a_new);
+        assert_eq!(a.esp_decrypt(&wire, b_addr).await.unwrap(), packet);
+        let (_, wire) = a.esp_encrypt(&packet);
+        assert_eq!(b.esp_decrypt(&wire, a_new).await.unwrap(), packet);
+        assert_eq!(a.esp.spi_in, 100, "no SA rebuild on MOBIKE");
+    }
+
+    #[tokio::test]
+    async fn mobike_not_negotiated_and_cookie_mismatch_keep_old_peer() {
+        // Not negotiated: UPDATE is refused, peer unchanged.
+        let (mut a, mut b, a_addr, b_addr) = session_pair(false);
+        let now = Instant::now();
+        assert!(a
+            .note_local_address("127.0.0.1:42001".parse().unwrap(), now)
+            .is_empty());
+        // Forged/legacy UPDATE from a new source.
+        a.mobike = true;
+        let out = a.note_local_address("127.0.0.1:42001".parse().unwrap(), now);
+        let update = out.into_iter().next().unwrap();
+        let replies = b.handle_ike(&update.wire[4..], "127.0.0.1:42001".parse().unwrap(), now);
+        assert_eq!(b.peer, a_addr);
+        assert!(b.pending_peer.is_none());
+        assert_eq!(replies.len(), 1);
+        // A sees UNACCEPTABLE_ADDRESSES: keeps old local addr,
+        // session alive, retry scheduled.
+        a.handle_ike(&replies[0].wire[4..], b_addr, now);
+        assert_eq!(a.local_addr, a_addr);
+        assert!(!a.closed);
+        assert!(a.mobike_retry.is_some());
+    }
+
+    #[test]
+    fn rekey_policy_defaults_zero_disables_and_jitter_bounds() {
+        let policy = RekeyPolicy::from_options(None, None);
+        assert_eq!(policy.ike_lifetime, Duration::from_secs(24 * 3600));
+        assert_eq!(policy.child_lifetime, Duration::from_secs(3600));
+        let policy = RekeyPolicy::from_options(Some("0"), Some("30m"));
+        assert!(policy.ike_lifetime.is_zero());
+        assert_eq!(policy.child_lifetime, Duration::from_secs(1800));
+        let now = Instant::now();
+        assert!(jittered_deadline(now, Duration::ZERO).is_none());
+        for _ in 0..32 {
+            let deadline = jittered_deadline(now, Duration::from_secs(3600)).unwrap();
+            assert!(deadline > now + Duration::from_secs(3600 - 300));
+            assert!(deadline <= now + Duration::from_secs(3600));
+        }
+        // Additional-address parsing shapes.
+        let inner = vec![
+            notify_payload(NOTIFY_ADDITIONAL_IP4, &[192, 0, 2, 1]),
+            notify_payload(NOTIFY_ADDITIONAL_IP6, &[0u8; 16]),
+        ];
+        assert_eq!(parse_additional_addresses(&inner).unwrap().len(), 2);
+        assert_eq!(
+            parse_additional_addresses(&[notify_payload(NOTIFY_NO_ADDITIONAL, &[])]),
+            Some(Vec::new())
+        );
+        assert!(parse_additional_addresses(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn lifetime_and_seq_threshold_trigger_local_rekey() {
+        let (mut a, _b, _a_addr, _b_addr) = session_pair(true);
+        let now = Instant::now();
+        // Child lifetime expiry triggers CREATE_CHILD_SA.
+        a.child_deadline = Some(now);
+        a.next_dpd = now + Duration::from_secs(3600);
+        let out = a.tick(now);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            a.pending.as_ref().map(|p| &p.kind),
+            Some(PendingKind::ChildRekey { .. })
+        ));
+        // Sequence threshold triggers even before lifetime.
+        let (mut a, _b, _a_addr, _b_addr) = session_pair(true);
+        a.esp
+            .seq_out
+            .store(ESP_SEQ_REKEY_THRESHOLD, Ordering::SeqCst);
+        a.next_dpd = now + Duration::from_secs(3600);
+        let out = a.tick(now);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            a.pending.as_ref().map(|p| &p.kind),
+            Some(PendingKind::ChildRekey { .. })
+        ));
     }
 }
