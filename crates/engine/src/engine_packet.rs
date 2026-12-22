@@ -221,16 +221,27 @@ impl Engine {
             Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
         ));
         if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
-            return tls::tls::with_ech_config_query(ech_query, inner).await;
+            let result = tls::tls::with_ech_config_query(ech_query, inner).await;
+            if let Err(error) = &result {
+                let chain = adapter::group_chain_snapshot();
+                self.urltest_dial_failed(&chain, tag, error);
+            }
+            return result;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), false)));
-        let conn = adapter::GROUP_CHAIN
+        let result = adapter::GROUP_CHAIN
             .scope(
                 chain.clone(),
                 tls::tls::with_ech_config_query(ech_query, inner),
             )
-            .await?;
+            .await;
         let groups = chain.lock().unwrap().0.clone();
-        Ok(self.wrap_group_packet(conn, &groups, false))
+        match result {
+            Ok(conn) => Ok(self.wrap_group_packet(conn, &groups, false)),
+            Err(error) => {
+                self.urltest_dial_failed(&groups, tag, &error);
+                Err(error)
+            }
+        }
     }
 }

@@ -1106,3 +1106,107 @@ async fn reset_network_closes_connections_and_forces_urltest() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// A5: a dial failure through a urltest group deletes the
+/// leaf's history and reselects (route/conn.go
+/// deleteURLTestHistory + protocol/group/urltest.go
+/// DialContext: DeleteURLTestHistory(RealTag) +
+/// PerformUpdateCheck on non-closed/canceled errors).
+#[tokio::test]
+async fn dial_failure_deletes_history_and_reselects() {
+    let probe = probe_server().await;
+    // Killable SOCKS5 member: probes fine, then dies.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_addr = listener.local_addr().unwrap();
+    let socks_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut head = [0u8; 3];
+                if stream.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let _ = stream.write_all(&[0x05, 0x00]).await;
+                let mut req = [0u8; 4];
+                if stream.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                let host = match req[3] {
+                    0x01 => {
+                        let mut ip = [0u8; 4];
+                        let _ = stream.read_exact(&mut ip).await;
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    }
+                    0x03 => {
+                        let mut len = [0u8; 1];
+                        let _ = stream.read_exact(&mut len).await;
+                        let mut name = vec![0u8; len[0] as usize];
+                        let _ = stream.read_exact(&mut name).await;
+                        String::from_utf8_lossy(&name).into_owned()
+                    }
+                    _ => return,
+                };
+                let mut port = [0u8; 2];
+                let _ = stream.read_exact(&mut port).await;
+                let Ok(mut upstream) =
+                    TcpStream::connect((host.as_str(), u16::from_be_bytes(port))).await
+                else {
+                    return;
+                };
+                let _ = stream
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+            });
+        }
+    });
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"urltest","tag":"auto","outbounds":["socks","direct"],
+              "url":"http://127.0.0.1:{}/generate_204","interval":"1h","idle_timeout":"2h"}},
+            {{"type":"socks","tag":"socks","server":"127.0.0.1","server_port":{}}},
+            {{"type":"direct","tag":"direct"}}],
+           "route":{{"final":"auto"}}}}"#,
+        probe.port(),
+        socks_addr.port()
+    );
+    let engine = engine(&json);
+    let latencies = engine.urltest_check("auto").await.unwrap();
+    assert!(latencies.contains_key("socks"), "{latencies:?}");
+    assert!(latencies.contains_key("direct"), "{latencies:?}");
+    assert_eq!(engine.urltest_selected("auto").as_deref(), Some("socks"));
+
+    // Member dies after the probe; the next routed dial fails.
+    socks_task.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let target = singbox::Target {
+        host: "127.0.0.1".into(),
+        port: probe.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    assert!(engine.dial(&target).await.is_err(), "dial via dead member");
+    // History deleted + reselected to the surviving member.
+    assert_eq!(
+        engine.urltest_selected("auto").as_deref(),
+        Some("direct"),
+        "dial failure must reselect"
+    );
+    assert!(
+        !engine.urltest_latencies("auto").contains_key("socks"),
+        "dial failure must delete history/latency: {:?}",
+        engine.urltest_latencies("auto")
+    );
+    // And the next dial rides the reselected member.
+    let mut stream = engine.dial(&target).await.unwrap();
+    stream
+        .write_all(b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).await.unwrap();
+    assert!(n > 0);
+}

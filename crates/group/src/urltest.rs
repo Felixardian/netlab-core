@@ -1059,11 +1059,28 @@ impl GroupManager {
                 Some(ProbeOutcome::Skipped(None)) | None => {}
             }
         }
-        // performUpdateCheck: Select per network; when the previous
-        // selection exists and changes, interrupt the group's
-        // existing connections (external ones only when
-        // interrupt_exist_connections is set).
+        let snapshot = latencies.clone();
+        drop(latencies);
+        self.urltest_perform_update_check(group, state, &members);
+        Ok((snapshot, results))
+    }
+
+    /// protocol/group/urltest.go performUpdateCheck: Select
+    /// per network from current history/latencies; when the
+    /// previous selection exists and changes, interrupt the
+    /// group's existing connections (external ones only when
+    /// interrupt_exist_connections is set) and refresh the
+    /// reference graph (route/reference.go urltest history
+    /// hook). Returns whether a selection was (re)stored.
+    pub(crate) fn urltest_perform_update_check(
+        &self,
+        group: &str,
+        state: &Arc<UrlTestState>,
+        members: &[String],
+    ) -> bool {
+        let latencies = state.latencies.lock().unwrap().clone();
         let mut updated = false;
+        let mut selected_any = false;
         for network in ["tcp", "udp"] {
             let selected_mutex = if network == "udp" {
                 &state.selected_udp
@@ -1073,7 +1090,7 @@ impl GroupManager {
             let mut selected = selected_mutex.lock().unwrap();
             let current = selected.clone().filter(|m| members.contains(m));
             let picked = urltest_select(
-                &members,
+                members,
                 &latencies,
                 current.as_deref(),
                 state.tolerance,
@@ -1081,21 +1098,52 @@ impl GroupManager {
                 state.fallback_max_delay_ms,
                 |m| self.host().member_supports_network(m, network),
             );
-            if current.is_some() && picked != current {
-                updated = true;
+            if picked != *selected {
+                if current.is_some() {
+                    updated = true;
+                }
+                *selected = picked;
+                selected_any = true;
             }
-            *selected = picked;
         }
-        let snapshot = latencies.clone();
-        drop(latencies);
         if updated {
             self.interrupt_group_connections(group, state.interrupt_exist_connections);
         }
-        // Reference manager: urltest selection change may
-        // unreference an on-demand endpoint
-        // (route/reference.go urltest history hook).
         self.host().update_references();
-        Ok((snapshot, results))
+        selected_any
+    }
+
+    /// A5 (route/conn.go deleteURLTestHistory +
+    /// protocol/group/urltest.go DialContext/ListenPacket):
+    /// a dial through a chain containing urltest groups
+    /// failed (caller already excluded closed/canceled):
+    /// delete the leaf's URL-test history and reselect every
+    /// urltest group in the chain, innermost first
+    /// (slices.Backward). Latency entries naming the leaf —
+    /// directly or through a nested group whose real tag is
+    /// the leaf — are removed so Select cannot keep the
+    /// dead member as its tolerance baseline.
+    pub fn urltest_dial_failed(&self, chain: &[String], leaf: &str) {
+        let groups: Vec<String> = chain
+            .iter()
+            .filter(|tag| self.urltest.contains_key(*tag))
+            .cloned()
+            .collect();
+        if groups.is_empty() {
+            return;
+        }
+        self.record_urltest_history(leaf, None);
+        for group in groups.iter().rev() {
+            let Some(state) = self.urltest.get(group).cloned() else {
+                continue;
+            };
+            let members = self.group_members(group);
+            {
+                let mut latencies = state.latencies.lock().unwrap();
+                latencies.retain(|member, _| member != leaf && self.real_tag(member) != leaf);
+            }
+            self.urltest_perform_update_check(group, &state, &members);
+        }
     }
 
     /// Probe every member under one overall deadline

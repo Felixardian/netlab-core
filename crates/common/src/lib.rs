@@ -21,7 +21,7 @@ pub use addr::{
     socks_udp_decode, socks_udp_encode, socksaddr, split_host_port, HostEnvironment, Target,
     TargetMeta, UdpAddr,
 };
-pub use error::{msg, CoreError};
+pub use error::{is_closed_or_canceled, msg, CoreError};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
 pub use log::{instance_log_tag, Level as LogLevel, LogEntry, LogSink, Logger};
 pub use stream::{

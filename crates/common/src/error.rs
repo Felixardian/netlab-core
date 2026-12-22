@@ -11,3 +11,48 @@ pub enum CoreError {
 pub fn msg(s: impl Into<String>) -> CoreError {
     CoreError::Msg(s.into())
 }
+
+/// sing exceptions.IsClosedOrCanceled: net.ErrClosed or
+/// context.Canceled. Error types are flattened to messages
+/// in this kernel (D-12), so classification is by the
+/// canonical message forms; a deadline/timeout is NOT
+/// canceled upstream and returns false.
+pub fn is_closed_or_canceled(error: &CoreError) -> bool {
+    match error {
+        CoreError::Io(io) => {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::NotConnected
+            ) && {
+                let text = io.to_string().to_ascii_lowercase();
+                text.contains("closed") || text.contains("cancel")
+            }
+        }
+        CoreError::Msg(text) => {
+            let text = text.to_ascii_lowercase();
+            text.contains("context canceled")
+                || text.contains("context cancelled")
+                || text.contains("use of closed")
+                || text.contains("operation was canceled")
+                || text.contains("operation was cancelled")
+                || text.contains("challenge cancelled")
+                || text.contains("challenge canceled")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_or_canceled_classification() {
+        assert!(is_closed_or_canceled(&msg("context canceled")));
+        assert!(is_closed_or_canceled(&msg(
+            "use of closed network connection"
+        )));
+        assert!(!is_closed_or_canceled(&msg("dial tcp: i/o timeout")));
+        assert!(!is_closed_or_canceled(&msg("connection refused")));
+        assert!(!is_closed_or_canceled(&msg("context deadline exceeded")));
+    }
+}

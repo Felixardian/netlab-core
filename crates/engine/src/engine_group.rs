@@ -182,6 +182,19 @@ impl Engine {
         self.group.urltest_touch();
     }
 
+    /// A5: leaf dial/listen failure inside a group chain
+    /// (route/conn.go deleteURLTestHistory): closed/canceled
+    /// errors keep history, everything else deletes the
+    /// leaf history and reselects the chain's urltest
+    /// groups. `chain` is the GROUP_CHAIN snapshot (or the
+    /// scope-owning chain when this dial created the scope).
+    pub(crate) fn urltest_dial_failed(&self, chain: &[String], leaf: &str, error: &CoreError) {
+        if common::is_closed_or_canceled(error) {
+            return;
+        }
+        self.group.urltest_dial_failed(chain, leaf);
+    }
+
     pub async fn urltest_check(
         self: &Arc<Self>,
         group_tag: &str,
