@@ -1225,14 +1225,26 @@ async fn clash_group_delay_returns_member_map() {
     engine.start_inbounds().await.unwrap();
     let api = engine.clash_api_addr().expect("clash api bound");
     let url = format!("http%3A%2F%2F127.0.0.1%3A{}%2F", probe.port());
-    let (status, body) = http(
-        api,
-        "GET",
-        &format!("/group/sel%2Fect/delay?url={url}&timeout=5000"),
-        None,
-        None,
-    )
-    .await;
+    // A checking conflict returns an empty result immediately
+    // upstream (urlTestGroup.urlTest), and the PostStart
+    // initial check may still be running: retry until the
+    // group check actually runs.
+    let mut status_body = (0, String::new());
+    for _ in 0..50 {
+        status_body = http(
+            api,
+            "GET",
+            &format!("/group/sel%2Fect/delay?url={url}&timeout=5000"),
+            None,
+            None,
+        )
+        .await;
+        if status_body.1.contains("di/rect") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (status, body) = status_body;
     assert_eq!(status, 200, "{body}");
     let delays: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert!(delays["di/rect"].as_u64().is_some_and(|d| d >= 1), "{body}");

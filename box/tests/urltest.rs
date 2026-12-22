@@ -618,7 +618,7 @@ async fn nested_groups_recurse() {
     assert!(engine.urltest_selected("outer").is_some());
 }
 
-/// Front HTTP CONNECT proxy that EOFs when more than 2 CONNECTs
+/// Front HTTP CONNECT proxy that EOFs when more than 10 CONNECTs
 /// are in flight at once (a domestic front proxy with a small
 /// concurrent-connection budget): each accepted CONNECT is held
 /// briefly before the 200 reply so concurrency is observable.
@@ -654,7 +654,7 @@ async fn limited_front_proxy() -> SocketAddr {
                     .to_string();
                 let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                if now > 2 {
+                if now > 10 {
                     in_flight.fetch_sub(1, Ordering::SeqCst);
                     return; // EOF, like an overloaded front proxy
                 }
@@ -681,14 +681,13 @@ async fn limited_front_proxy() -> SocketAddr {
 }
 
 #[tokio::test]
-async fn detour_probes_do_not_flood_front_proxy() {
-    // Device report: detour nodes (VLESS+Vision via a domestic
-    // HTTP front, cellular only) have working traffic but
-    // urltest fails en masse (Vision tls-decrypt + front CONNECT
-    // EOF), while AnyTLS (pooled session) and non-detour Wi-Fi
-    // probes are fine. Every probe is a fresh CONNECT + REALITY
-    // handshake through the one front proxy, so probe concurrency
-    // must be gated per detour instead of the flat batch of 10.
+async fn detour_probes_use_flat_batch_concurrency() {
+    // Official urlTestBatch concurrency is a flat 10 per batch
+    // with no per-detour gate and no engine-wide gate: 12
+    // detour members through one front proxy probe 10-wide
+    // (front holds each CONNECT 150ms), finishing in about
+    // two waves instead of the six waves a detour gate of 2
+    // would take.
     let probe = probe_server().await;
     let socks = slow_socks_server(Duration::ZERO).await;
     let front = limited_front_proxy().await;
@@ -715,11 +714,17 @@ async fn detour_probes_do_not_flood_front_proxy() {
         front.port()
     );
     let engine = engine(&json);
+    let started = std::time::Instant::now();
     let latencies = engine.urltest_check("auto").await.unwrap();
     assert_eq!(
         latencies.len(),
         members.len(),
         "all detour members must probe ok: {latencies:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "flat batch of 10 expected, took {:?}",
+        started.elapsed()
     );
 }
 

@@ -41,8 +41,9 @@
 //! urlTestBatch.test): a nested urltest/loadbalance group runs
 //! its own check with its own link and updates its selection,
 //! a nested selector recurses into its members with the
-//! caller's link; checked tags dedupe across the tree and
-//! cycles resolve from history instead of deadlocking.
+//! caller's link; checked tags dedupe within a batch (nested groups
+//! start a fresh batch) and cycles resolve from history
+//! via the checking flag instead of deadlocking.
 //! Probe timing resets after the node handshake for the
 //! lazy-header protocols (common/urltest/urltest.go
 //! NeedHandshakeForWrite start reset; dial_leaf completes
@@ -489,6 +490,9 @@ impl ProbeOutcome {
 
 pub(crate) type ProbeOutcomes = HashMap<String, ProbeOutcome>;
 
+/// Incremental per-member result callback (delay or failure).
+pub(crate) type ProbeCallback = dyn Fn(&str, Option<u16>) + Send + Sync;
+
 /// adapter.OutboundWithMultiplex MultiplexEnabled, per
 /// outbound: anytls/hysteria/hysteria2/tuic/ssh/naive are
 /// unconditionally true (protocol/{anytls,hysteria,
@@ -757,15 +761,20 @@ impl Engine {
     pub(crate) fn urltest_touch(self: &Arc<Self>) {
         for (tag, state) in &self.urltest {
             *state.last_active.lock().unwrap() = Instant::now();
-            self.urltest_ensure_loop(tag.clone(), state.clone());
+            self.urltest_ensure_loop(tag.clone(), state.clone(), true);
         }
         for (tag, state) in &self.loadbalance {
             *state.last_active.lock().unwrap() = Instant::now();
-            self.loadbalance_ensure_loop(tag.clone(), state.clone());
+            self.loadbalance_ensure_loop(tag.clone(), state.clone(), true);
         }
     }
 
-    fn urltest_ensure_loop(self: &Arc<Self>, tag: String, state: Arc<UrlTestState>) {
+    fn urltest_ensure_loop(
+        self: &Arc<Self>,
+        tag: String,
+        state: Arc<UrlTestState>,
+        initial_check: bool,
+    ) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -780,9 +789,13 @@ impl Engine {
             let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart: initial check, then ticker every interval;
             // stop when idle beyond idle_timeout (loopCheck).
-            let Some(engine) = weak.upgrade() else { return };
-            let _ = engine.urltest_run(&tag, &state, false, None, None).await;
-            drop(engine);
+            // A loop started by a manual check skips the
+            // initial check: the manual run just probed.
+            if initial_check {
+                let Some(engine) = weak.upgrade() else { return };
+                let _ = engine.urltest_run(&tag, &state, false, None, None).await;
+                drop(engine);
+            }
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
@@ -816,7 +829,7 @@ impl Engine {
             // lose the checking race to the loop's initial
             // check and return the official empty result.
             let (snapshot, _) = self.urltest_run(group, &state, true, None, None).await?;
-            self.urltest_ensure_loop(group.to_string(), state.clone());
+            self.urltest_ensure_loop(group.to_string(), state.clone(), false);
             return Ok(snapshot);
         }
         // libbox URLTest(ctx, group): selector/loadbalance groups
@@ -884,7 +897,7 @@ impl Engine {
         state: &Arc<UrlTestState>,
         force: bool,
         deadline: Option<Instant>,
-        on_result: Option<&(dyn Fn(&str, Option<u16>) + Send + Sync)>,
+        on_result: Option<&ProbeCallback>,
     ) -> Result<(HashMap<String, u16>, ProbeOutcomes), CoreError> {
         if state.checking.swap(true, Ordering::SeqCst) {
             return Ok((HashMap::new(), HashMap::new()));
@@ -901,7 +914,7 @@ impl Engine {
         state: &Arc<UrlTestState>,
         force: bool,
         deadline: Option<Instant>,
-        on_result: Option<&(dyn Fn(&str, Option<u16>) + Send + Sync)>,
+        on_result: Option<&ProbeCallback>,
         visited: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) -> Result<(HashMap<String, u16>, ProbeOutcomes), CoreError> {
         if !matches!(self.kind_clone(group), Some(OutboundKind::UrlTest { .. })) {
@@ -1156,7 +1169,11 @@ impl Engine {
                 let engine = self.clone();
                 let url = url.to_string();
                 let semaphore = semaphore.clone();
-                let visited = visited.clone();
+                // Nested groups run their own batch with a
+                // fresh checked set upstream
+                // (nested.group.urlTest); cycles are stopped
+                // by the nested group's checking flag.
+                let _ = visited;
                 // JoinSet::spawn drops the engine scope
                 // task-local: the probe's inner TLS then misses
                 // the configured certificate pool (custom CA)
@@ -1185,6 +1202,22 @@ impl Engine {
                                         ProbeOutcomes::new(),
                                         None,
                                     ),
+                                    Err(error)
+                                        if deadline
+                                            .is_some_and(|deadline| Instant::now() >= deadline) =>
+                                    {
+                                        // Overall context expired
+                                        // during the probe: upstream
+                                        // checks b.ctx.Err() and does
+                                        // not delete history.
+                                        let _ = error;
+                                        (
+                                            member,
+                                            ProbeOutcome::Skipped(None),
+                                            ProbeOutcomes::new(),
+                                            None,
+                                        )
+                                    }
                                     Err(error) => {
                                         let descriptor = member_descriptor(&engine, &member);
                                         let summary = format!(
@@ -1222,6 +1255,8 @@ impl Engine {
                                 // flag still applies across batch
                                 // trees: a conflict returns empty
                                 // immediately (nested.group.urlTest).
+                                let visited =
+                                    Arc::new(Mutex::new([group.clone()].into_iter().collect()));
                                 let (snapshot, outcomes) = match engine.kind_clone(&group) {
                                     Some(OutboundKind::UrlTest { .. }) => {
                                         match engine.urltest.get(&group).cloned() {
@@ -1290,12 +1325,12 @@ impl Engine {
                     // history was already recorded by the
                     // nested batch.
                     for (leaf, leaf_outcome) in leaf_outcomes {
-                        if !results.contains_key(&leaf) {
+                        results.entry(leaf.clone()).or_insert_with(|| {
                             if let Some(report) = leaf_outcome.report() {
                                 on_result(&leaf, report);
                             }
-                            results.insert(leaf, leaf_outcome);
-                        }
+                            leaf_outcome
+                        });
                     }
                     // HistoryStorage: success stores, failure
                     // deletes, skip/cancel leaves it untouched.
@@ -1492,7 +1527,12 @@ impl Engine {
             .collect()
     }
 
-    fn loadbalance_ensure_loop(self: &Arc<Self>, tag: String, state: Arc<LoadBalanceState>) {
+    fn loadbalance_ensure_loop(
+        self: &Arc<Self>,
+        tag: String,
+        state: Arc<LoadBalanceState>,
+        initial_check: bool,
+    ) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -1504,12 +1544,16 @@ impl Engine {
             let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart initial check, Touch ticker every interval,
             // stop when idle beyond idle_timeout. Weak like
-            // urltest: no engine<->loop strong cycle.
-            let Some(engine) = weak.upgrade() else { return };
-            let _ = engine
-                .loadbalance_run(&tag, &state, false, None, None)
-                .await;
-            drop(engine);
+            // urltest: no engine<->loop strong cycle. A loop
+            // started by a manual check skips the initial
+            // check: the manual run just probed.
+            if initial_check {
+                let Some(engine) = weak.upgrade() else { return };
+                let _ = engine
+                    .loadbalance_run(&tag, &state, false, None, None)
+                    .await;
+                drop(engine);
+            }
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
@@ -1546,7 +1590,7 @@ impl Engine {
         let (snapshot, _) = self
             .loadbalance_run(group, &state, true, None, None)
             .await?;
-        self.loadbalance_ensure_loop(group.to_string(), state.clone());
+        self.loadbalance_ensure_loop(group.to_string(), state.clone(), false);
         Ok(snapshot)
     }
 
@@ -1565,7 +1609,7 @@ impl Engine {
         state: &Arc<LoadBalanceState>,
         force: bool,
         deadline: Option<Instant>,
-        on_result: Option<&(dyn Fn(&str, Option<u16>) + Send + Sync)>,
+        on_result: Option<&ProbeCallback>,
     ) -> Result<(HashMap<String, u16>, ProbeOutcomes), CoreError> {
         if state.checking.swap(true, Ordering::SeqCst) {
             return Ok((HashMap::new(), HashMap::new()));
@@ -1582,7 +1626,7 @@ impl Engine {
         state: &Arc<LoadBalanceState>,
         force: bool,
         deadline: Option<Instant>,
-        on_result: Option<&(dyn Fn(&str, Option<u16>) + Send + Sync)>,
+        on_result: Option<&ProbeCallback>,
         visited: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) -> Result<(HashMap<String, u16>, ProbeOutcomes), CoreError> {
         if !matches!(
@@ -2336,7 +2380,7 @@ mod probe_diag_tests {
             {"type":"anytls","tag":"anytls","server":"a.example","server_port":443,
              "password":"x","tls":{"enabled":true}},
             {"type":"hysteria","tag":"hy","server":"a.example","server_port":443,
-             "tls":{"enabled":true}},
+             "up_mbps":10,"down_mbps":10,"tls":{"enabled":true}},
             {"type":"hysteria2","tag":"hy2","server":"a.example","server_port":443,
              "password":"x","tls":{"enabled":true}},
             {"type":"tuic","tag":"tuic","server":"a.example","server_port":443,
