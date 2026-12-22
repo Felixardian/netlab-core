@@ -722,3 +722,268 @@ async fn detour_probes_do_not_flood_front_proxy() {
         "all detour members must probe ok: {latencies:?}"
     );
 }
+
+// ---- HTTPS probe integration (local CA) ----
+//
+// Official common/urltest uses Go http.Transport +
+// TLSClientConfig; ours is dial_leaf + tls_wrap + hand-built
+// HEAD. These tests pin the observable equivalence that
+// matters: HTTPS HEAD through direct/SOCKS/Shadowsocks/
+// AnyTLS/Vision members, TLS 1.2 and 1.3 inner, 204/301/
+// close/delay responses, verified against a local CA in the
+// top-level certificate store (not insecure).
+
+struct TestCa {
+    ca_pem: String,
+    leaf_der: Vec<u8>,
+    leaf_key_der: Vec<u8>,
+}
+
+fn test_ca() -> TestCa {
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "URLTest Local CA");
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf_params =
+        rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    let leaf = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+    TestCa {
+        ca_pem: ca_cert.pem(),
+        leaf_der: leaf.der().to_vec(),
+        leaf_key_der: leaf_key.serialize_der(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HttpsBehavior {
+    Status(&'static str),
+    CloseNoResponse,
+    DelayThenStatus(Duration, &'static str),
+}
+
+/// HTTPS HEAD target with a chosen inner TLS version and
+/// response behavior. Records request lines it receives.
+async fn https_probe_server(
+    ca: &TestCa,
+    tls12_only: bool,
+    behavior: HttpsBehavior,
+) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let versions: &[&rustls::SupportedProtocolVersion] = if tls12_only {
+        &[&rustls::version::TLS12]
+    } else {
+        &[&rustls::version::TLS13]
+    };
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(ca.leaf_der.clone())],
+        rustls::pki_types::PrivateKeyDer::try_from(ca.leaf_key_der.clone()).unwrap(),
+    )
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                // Read the full request head before answering:
+                // proves the HEAD (incl. flush) actually left
+                // the probe, through every member type.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match tls.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                match behavior {
+                    HttpsBehavior::Status(status) => {
+                        let _ = tls
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        let _ = tls.flush().await;
+                    }
+                    HttpsBehavior::CloseNoResponse => {}
+                    HttpsBehavior::DelayThenStatus(delay, status) => {
+                        tokio::time::sleep(delay).await;
+                        let _ = tls
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        let _ = tls.flush().await;
+                    }
+                }
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    (addr, requests)
+}
+
+fn pem_lines_json(pem: &str) -> String {
+    serde_json::to_string(&pem.lines().collect::<Vec<_>>()).unwrap()
+}
+
+/// Engine with local-CA trust + SS/AnyTLS/Vision inbounds as
+/// member servers; returns engine and inbound ports.
+async fn https_probe_engine(ca: &TestCa, url: &str, socks_port: u16) -> Arc<Engine> {
+    let inbound_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_json = pem_lines_json(&inbound_cert.cert.pem());
+    let key_json = pem_lines_json(&inbound_cert.key_pair.serialize_pem());
+    let tls_in = format!(
+        r#"{{"enabled":true,"server_name":"localhost","certificate":{cert_json},"key":{key_json}}}"#
+    );
+    // Ports are assigned by start_inbounds, so build the
+    // config in two passes: first learn ports from a server
+    // engine, then the probing engine points at them.
+    let server_json = format!(
+        r#"{{"inbounds":[
+            {{"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1","listen_port":0,
+              "network":["tcp"],"method":"aes-128-gcm","password":"secret"}},
+            {{"type":"anytls","tag":"anytls-in","listen":"127.0.0.1","listen_port":0,
+              "users":[{{"name":"alice","password":"secret"}}],"tls":{tls_in}}},
+            {{"type":"vless","tag":"vision-in","listen":"127.0.0.1","listen_port":0,
+              "users":[{{"name":"alice","uuid":"123e4567-e89b-12d3-a456-426614174000","flow":"xtls-rprx-vision"}}],
+              "tls":{tls_in}}}],
+           "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    );
+    let server = engine(&server_json);
+    let addrs = server.start_inbounds().await.unwrap();
+    // Leak the server engine for the test duration: dropping
+    // it would close the member inbounds.
+    std::mem::forget(server);
+    let json = format!(
+        r#"{{"certificate":{{"certificate":[{}]}},
+           "outbounds":[
+            {{"type":"urltest","tag":"auto",
+              "outbounds":["direct","socks","ss","anytls","vision"],
+              "url":"{url}","interval":"1h","idle_timeout":"2h"}},
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"socks","tag":"socks","server":"127.0.0.1","server_port":{socks_port}}},
+            {{"type":"shadowsocks","tag":"ss","server":"127.0.0.1","server_port":{},
+              "method":"aes-128-gcm","password":"secret"}},
+            {{"type":"anytls","tag":"anytls","server":"127.0.0.1","server_port":{},
+              "password":"secret","tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}},
+            {{"type":"vless","tag":"vision","server":"127.0.0.1","server_port":{},
+              "uuid":"123e4567-e89b-12d3-a456-426614174000","flow":"xtls-rprx-vision",
+              "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}],
+           "route":{{"final":"auto"}}}}"#,
+        serde_json::to_string(&ca.ca_pem).unwrap(),
+        addrs["ss-in"].port(),
+        addrs["anytls-in"].port(),
+        addrs["vision-in"].port()
+    );
+    engine(&json)
+}
+
+#[tokio::test]
+async fn https_probe_all_member_types_tls13_204() {
+    let ca = test_ca();
+    let (target, requests) =
+        https_probe_server(&ca, false, HttpsBehavior::Status("204 No Content")).await;
+    let socks = slow_socks_server(Duration::ZERO).await;
+    let engine = https_probe_engine(
+        &ca,
+        &format!("https://localhost:{}/generate_204", target.port()),
+        socks.port(),
+    )
+    .await;
+    let latencies = engine.urltest_check("auto").await.unwrap();
+    for member in ["direct", "socks", "ss", "anytls", "vision"] {
+        assert!(
+            latencies.contains_key(member),
+            "{member} https probe failed: {latencies:?}"
+        );
+    }
+    // Every member's HEAD really arrived, well-formed.
+    let requests = requests.lock().unwrap();
+    assert!(requests.len() >= 5, "requests: {requests:?}");
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.starts_with("HEAD /generate_204 HTTP/1.1\r\n")),
+        "requests: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn https_probe_tls12_301_delay_and_close() {
+    let ca = test_ca();
+    let socks = slow_socks_server(Duration::ZERO).await;
+    // TLS 1.2 inner + 301 (any status counts, not followed).
+    let (target, _) =
+        https_probe_server(&ca, true, HttpsBehavior::Status("301 Moved Permanently")).await;
+    let engine = https_probe_engine(
+        &ca,
+        &format!("https://localhost:{}/generate_204", target.port()),
+        socks.port(),
+    )
+    .await;
+    let latencies = engine.urltest_check("auto").await.unwrap();
+    assert_eq!(latencies.len(), 5, "tls12/301: {latencies:?}");
+    // Delayed response still succeeds and counts the delay.
+    let (target, _) = https_probe_server(
+        &ca,
+        false,
+        HttpsBehavior::DelayThenStatus(Duration::from_millis(300), "204 No Content"),
+    )
+    .await;
+    let engine = https_probe_engine(
+        &ca,
+        &format!("https://localhost:{}/generate_204", target.port()),
+        socks.port(),
+    )
+    .await;
+    let latencies = engine.urltest_check("auto").await.unwrap();
+    assert_eq!(latencies.len(), 5, "delay: {latencies:?}");
+    assert!(
+        latencies.values().all(|d| *d >= 250),
+        "delay counted: {latencies:?}"
+    );
+    // Close without a response head: every member fails
+    // (head-read), none is marked alive.
+    let (target, _) = https_probe_server(&ca, false, HttpsBehavior::CloseNoResponse).await;
+    let engine = https_probe_engine(
+        &ca,
+        &format!("https://localhost:{}/generate_204", target.port()),
+        socks.port(),
+    )
+    .await;
+    let latencies = engine.urltest_check("auto").await.unwrap();
+    assert!(latencies.is_empty(), "close: {latencies:?}");
+}

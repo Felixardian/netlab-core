@@ -64,7 +64,7 @@
 //! EOF-reset within the probe budget.
 
 use crate::Engine;
-use common::{msg, split_host_port, CoreError, Target};
+use common::{msg, CoreError, Target};
 use option::{parse_duration, OutboundKind, TlsOptions};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -245,7 +245,7 @@ pub(crate) fn probe_error_summary(error: &str) -> String {
         Some((first, rest)) => (first, rest.strip_suffix(']')),
         None => (error, None),
     };
-    let phase = ["dial", "tls", "head"]
+    let phase = ["dial", "tls", "head-write", "head-read", "head"]
         .iter()
         .find(|phase| first.starts_with(&format!("{phase}:")))
         .copied()
@@ -279,6 +279,195 @@ pub(crate) fn member_bucket(engine: &Engine, member: &str) -> String {
         }
         Some(kind) => kind.type_name().to_string(),
         None => "unknown".to_string(),
+    }
+}
+
+/// Parsed probe URL (official common/urltest/urltest.go uses
+/// net/url + http.Transport; this is the subset a HEAD probe
+/// needs, with Go's edge semantics): fragment never reaches
+/// the request, a query-only URL requests `/?query`, IPv6
+/// literals keep brackets in the Host header, userinfo
+/// becomes Basic auth, invalid ports/hosts error instead of
+/// silently dialing the default port.
+pub(crate) struct ProbeUrl {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path_query: String,
+    pub host_header: String,
+    pub authorization: Option<String>,
+}
+
+pub(crate) fn parse_probe_url(url: &str) -> Result<ProbeUrl, CoreError> {
+    let (scheme_raw, rest) = url
+        .split_once("://")
+        .ok_or_else(|| msg(format!("invalid urltest url: {url}")))?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return Err(msg(format!("unsupported urltest scheme: {scheme_raw}"))),
+    };
+    // Fragment is client-side only (net/url: never sent).
+    let rest = rest.split('#').next().unwrap_or("");
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let path_query = if tail.is_empty() {
+        "/".to_string()
+    } else if let Some(query) = tail.strip_prefix('?') {
+        format!("/?{query}")
+    } else {
+        tail.to_string()
+    };
+    if path_query.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(msg(format!("invalid urltest url: {url}")));
+    }
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, authority),
+    };
+    let (host, port, bracketed) = if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| msg(format!("invalid urltest url: {url}")))?;
+        let port = match tail {
+            "" => default_port,
+            _ => tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|p| *p != 0)
+                .ok_or_else(|| msg(format!("invalid urltest url port: {url}")))?,
+        };
+        (host.to_string(), port, true)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((host, port_str)) => {
+                // A second colon means a bare IPv6 literal,
+                // which net/url rejects in an authority.
+                if host.contains(':') {
+                    return Err(msg(format!("invalid urltest url: {url}")));
+                }
+                let port = if port_str.is_empty() {
+                    default_port
+                } else {
+                    port_str
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .ok_or_else(|| msg(format!("invalid urltest url port: {url}")))?
+                };
+                (host.to_string(), port, false)
+            }
+            None => (hostport.to_string(), default_port, false),
+        }
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(msg(format!("invalid urltest url: {url}")));
+    }
+    let host_header = if bracketed {
+        if port == default_port {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
+    } else if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let authorization =
+        userinfo.map(|userinfo| format!("Basic {}", common::base64_encode(userinfo.as_bytes())));
+    Ok(ProbeUrl {
+        scheme,
+        host,
+        port,
+        path_query,
+        host_header,
+        authorization,
+    })
+}
+
+/// Validate a probe response head like Go's http.Transport
+/// (status line + complete headers; any status counts,
+/// redirects not followed). The old `HTTP/` prefix check
+/// accepted a truncated/garbage head that Go would error
+/// on, and EOF before the header terminator is an error,
+/// not a success.
+pub(crate) fn validate_probe_response(buf: &[u8]) -> Result<(), CoreError> {
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|i| i + 2))
+        .ok_or_else(|| msg("head-read: incomplete HTTP response head"))?;
+    let head = &buf[..head_end];
+    let status_line_end = head
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .or_else(|| head.iter().position(|b| *b == b'\n'))
+        .unwrap_or(head.len());
+    let status = &head[..status_line_end];
+    // HTTP/<major>.<minor> SP <3-digit code>[ SP reason]
+    let valid = status.len() >= 12
+        && status.starts_with(b"HTTP/")
+        && status[5].is_ascii_digit()
+        && status[6] == b'.'
+        && status[7].is_ascii_digit()
+        && status[8] == b' '
+        && status[9..12].iter().all(|b| b.is_ascii_digit())
+        && (status.len() == 12 || status[12] == b' ');
+    if !valid {
+        return Err(msg("head-read: invalid HTTP response status line"));
+    }
+    Ok(())
+}
+
+/// Per-attempt probe marks, readable after the timeout
+/// drops the probe future: phase durations, request/
+/// response bytes, negotiated ALPN, and whether the
+/// attempt was cancelled by the budget timeout.
+#[derive(Default, Clone)]
+pub(crate) struct ProbeMarks {
+    pub dial_ms: Option<u128>,
+    pub tls_ms: Option<u128>,
+    pub head_write_ms: Option<u128>,
+    pub head_read_ms: Option<u128>,
+    pub req_bytes: usize,
+    pub resp_bytes: usize,
+    pub alpn: Option<String>,
+    pub cancelled: bool,
+    /// Correlation id for this attempt's connection: retry,
+    /// diag and terminal lines for one connection share it.
+    pub conn_id: u64,
+    /// Terminal phase: done / dial / tls / head-write /
+    /// head-read, set on every exit path (success, error,
+    /// EOF, timeout-cancel).
+    pub terminal_phase: Option<&'static str>,
+    /// head-write completion and head-read first byte, ms
+    /// from attempt start (both retained: a stall between
+    /// them is server/peer think time, not write time).
+    pub head_write_done_at_ms: Option<u128>,
+    pub head_read_first_byte_at_ms: Option<u128>,
+}
+
+impl ProbeMarks {
+    pub fn summary(&self) -> String {
+        let ms = |v: Option<u128>| v.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+        format!(
+            "marks conn={} terminal={} dial_ms={} tls_ms={} head_write_ms={} head_write_done_at_ms={} head_read_first_byte_at_ms={} head_read_ms={} req_bytes={} resp_bytes={} alpn={} cancelled={}",
+            self.conn_id,
+            self.terminal_phase.unwrap_or("-"),
+            ms(self.dial_ms),
+            ms(self.tls_ms),
+            ms(self.head_write_ms),
+            ms(self.head_write_done_at_ms),
+            ms(self.head_read_first_byte_at_ms),
+            ms(self.head_read_ms),
+            self.req_bytes,
+            self.resp_bytes,
+            self.alpn.as_deref().unwrap_or("-"),
+            self.cancelled
+        )
     }
 }
 
@@ -1329,22 +1518,23 @@ impl Engine {
         attempt: u32,
         summary: &str,
         capture: &common::VisionSpliceCapture,
+        marks: &Arc<Mutex<ProbeMarks>>,
     ) {
         let vision = capture
             .lock()
             .unwrap()
             .as_ref()
-            .map(|splice| splice.diag_summary());
-        if let Some(vision) = vision {
-            self.log_tagged(
-                common::LogLevel::Warn,
-                &self.outbound_log_tag(member),
-                format!(
-                    "urltest probe diag {} attempt={attempt} {summary} {vision}",
-                    member_descriptor(self, member)
-                ),
-            );
-        }
+            .map(|splice| splice.diag_summary())
+            .unwrap_or_default();
+        self.log_tagged(
+            common::LogLevel::Warn,
+            &self.outbound_log_tag(member),
+            format!(
+                "urltest probe diag {} attempt={attempt} {summary} {} {vision}",
+                member_descriptor(self, member),
+                marks.lock().unwrap().summary()
+            ),
+        );
     }
 
     /// common/urltest.URLTest: dial probe host through the member, HEAD
@@ -1355,19 +1545,13 @@ impl Engine {
         url: &str,
         timeout: Duration,
     ) -> Result<u16, CoreError> {
-        let (scheme, rest) = url
-            .split_once("://")
-            .ok_or_else(|| msg(format!("invalid urltest url: {url}")))?;
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
-        };
-        let default_port = match scheme {
-            "http" => 80,
-            "https" => 443,
-            _ => return Err(msg(format!("unsupported urltest scheme: {scheme}"))),
-        };
-        let (host, port) = split_host_port(authority, default_port);
+        let parsed = parse_probe_url(url)?;
+        let (scheme, host, port, path) = (
+            parsed.scheme.as_str(),
+            parsed.host.clone(),
+            parsed.port,
+            parsed.path_query.as_str(),
+        );
         let leaf = self.resolve_group(member, 0)?;
         let target = Target {
             host: host.clone(),
@@ -1396,6 +1580,9 @@ impl Engine {
         // "probe timeout", erasing exactly the evidence that
         // distinguishes the failure modes.
         let mut first_error: Option<String> = None;
+        static PROBE_CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut last_marks: Option<Arc<Mutex<ProbeMarks>>>;
+        let mut last_capture: Option<common::VisionSpliceCapture>;
         let (dial_ms, tls_ms, unified_ms, measured_ms) = loop {
             attempt += 1;
             let attempt_start = Instant::now();
@@ -1410,6 +1597,13 @@ impl Engine {
             // its own dial (see log_probe_vision_diag).
             let capture = common::vision_splice_capture();
             let probe_capture = capture.clone();
+            let marks = Arc::new(Mutex::new(ProbeMarks {
+                conn_id: PROBE_CONN_SEQ.fetch_add(1, Ordering::SeqCst),
+                ..Default::default()
+            }));
+            let probe_marks = marks.clone();
+            last_marks = Some(marks.clone());
+            last_capture = Some(capture.clone());
             let probe = async {
                 // Phase marks (dial incl. node DNS + node
                 // handshake, inner TLS, HEAD) so a 2-3s delay
@@ -1422,6 +1616,7 @@ impl Engine {
                 .await
                 .map_err(|e| msg(format!("dial: {e}")))?;
                 let dial_ms = attempt_start.elapsed().as_millis();
+                probe_marks.lock().unwrap().dial_ms = Some(dial_ms);
                 // common/urltest/urltest.go: when the conn
                 // needs handshake for write, start resets
                 // after DialContext so node connection setup
@@ -1467,60 +1662,109 @@ impl Engine {
                         curve_preferences: vec!["X25519".into(), "P256".into()],
                         ..Default::default()
                     };
-                    stream = transport::tls::tls_wrap(stream, &tls, &host)
+                    let (wrapped, negotiated) = transport::tls::tls_wrap_alpn(stream, &tls, &host)
                         .await
                         .map_err(|e| msg(format!("tls: {e}")))?;
+                    stream = wrapped;
+                    probe_marks.lock().unwrap().alpn = negotiated;
                 }
                 let tls_ms = attempt_start.elapsed().as_millis() - dial_ms;
-                let host_header = if port == default_port {
-                    host.clone()
-                } else {
-                    format!("{host}:{port}")
-                };
+                probe_marks.lock().unwrap().tls_ms = Some(tls_ms);
+                let host_header = &parsed.host_header;
+                let auth = parsed
+                    .authorization
+                    .as_ref()
+                    .map(|a| format!("Authorization: {a}\r\n"))
+                    .unwrap_or_default();
                 let req = if unified {
-                    format!("HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\n\r\n")
+                    format!("HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\n{auth}\r\n")
                 } else {
                     format!(
-                        "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+                        "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\n{auth}Connection: close\r\n\r\n"
                     )
                 };
                 async fn head_round_trip(
                     stream: &mut common::BoxStream,
                     req: &str,
+                    phase: &Arc<Mutex<&'static str>>,
+                    marks: &Arc<Mutex<ProbeMarks>>,
+                    attempt_start: Instant,
                 ) -> Result<(), CoreError> {
+                    *phase.lock().unwrap() = "head-write";
+                    let write_start = Instant::now();
                     stream
                         .write_all(req.as_bytes())
                         .await
-                        .map_err(|e| msg(format!("head: {e}")))?;
-                    // Any HTTP response head counts (redirects
-                    // not followed).
+                        .map_err(|e| msg(format!("head-write: {e}")))?;
+                    // Explicit flush: write_all into a duplex
+                    // bridge (Vision/AnyTLS/SS/h2-CONNECT
+                    // streams) only buffers; Go's Transport
+                    // flushes the request before reading.
+                    // Whether a missing flush ever stalled a
+                    // device probe is unproven (the bridge
+                    // tasks drain FIFO regardless) — this is
+                    // correctness, not a claimed timeout fix.
+                    stream
+                        .flush()
+                        .await
+                        .map_err(|e| msg(format!("head-write: {e}")))?;
+                    {
+                        let mut marks = marks.lock().unwrap();
+                        marks.head_write_ms = Some(write_start.elapsed().as_millis());
+                        marks.head_write_done_at_ms = Some(attempt_start.elapsed().as_millis());
+                        marks.req_bytes += req.len();
+                    }
+                    *phase.lock().unwrap() = "head-read";
+                    let read_start = Instant::now();
+                    // Any HTTP status counts (redirects not
+                    // followed), but the head must be complete
+                    // and well-formed like Go's Transport.
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 1024];
                     loop {
                         let n = stream
                             .read(&mut chunk)
                             .await
-                            .map_err(|e| msg(format!("head: {e}")))?;
+                            .map_err(|e| msg(format!("head-read: {e}")))?;
                         if n == 0 {
                             break;
                         }
+                        if buf.is_empty() {
+                            marks.lock().unwrap().head_read_first_byte_at_ms =
+                                Some(attempt_start.elapsed().as_millis());
+                        }
                         buf.extend_from_slice(&chunk[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                            || buf.windows(2).any(|w| w == b"\n\n")
+                        {
                             break;
                         }
+                        if buf.len() > 64 * 1024 {
+                            return Err(msg("head-read: response head too large"));
+                        }
                     }
-                    if !buf.starts_with(b"HTTP/") {
-                        return Err(msg("head: not an HTTP response"));
+                    {
+                        let mut marks = marks.lock().unwrap();
+                        marks.head_read_ms = Some(read_start.elapsed().as_millis());
+                        marks.resp_bytes += buf.len();
                     }
-                    Ok(())
+                    validate_probe_response(&buf)
                 }
-                *probe_phase.lock().unwrap() = "head";
-                head_round_trip(&mut stream, &req).await?;
+                head_round_trip(&mut stream, &req, &probe_phase, &probe_marks, attempt_start)
+                    .await?;
                 // Unified delay: a failed second leg keeps the
                 // first measurement (urltest.go).
                 let unified_ms = if unified {
                     let second_start = Instant::now();
-                    match head_round_trip(&mut stream, &req).await {
+                    match head_round_trip(
+                        &mut stream,
+                        &req,
+                        &probe_phase,
+                        &probe_marks,
+                        attempt_start,
+                    )
+                    .await
+                    {
                         Ok(()) => Some(second_start.elapsed().as_millis()),
                         Err(_) => None,
                     }
@@ -1536,8 +1780,12 @@ impl Engine {
             };
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
+                let mut m = marks.lock().unwrap();
+                m.cancelled = true;
+                m.terminal_phase = Some(*phase.lock().unwrap());
+                drop(m);
                 let summary = format!("phase={} class=timeout", phase.lock().unwrap());
-                self.log_probe_vision_diag(member, attempt, &summary, &capture);
+                self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
                 return Err(match &first_error {
                     Some(first) => msg(format!("{first} [retry {summary}]")),
                     None => msg(format!("{}: urltest probe timeout", phase.lock().unwrap())),
@@ -1552,6 +1800,7 @@ impl Engine {
                     // retry after a short backoff, instead of
                     // immediately re-hammering the same front.
                     let text = error.to_string();
+                    marks.lock().unwrap().terminal_phase = Some(*phase.lock().unwrap());
                     let retryable = text.contains("cannot decrypt")
                         || (text.starts_with("dial:")
                             && (text.contains("EOF")
@@ -1568,27 +1817,32 @@ impl Engine {
                             common::LogLevel::Warn,
                             &self.outbound_log_tag(member),
                             format!(
-                                "urltest probe retry {} {} elapsed_ms={}",
+                                "urltest probe retry {} conn={} {} elapsed_ms={}",
                                 member_descriptor(self, member),
+                                marks.lock().unwrap().conn_id,
                                 summary,
                                 start.elapsed().as_millis()
                             ),
                         );
-                        self.log_probe_vision_diag(member, attempt, &summary, &capture);
+                        self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
                         first_error = Some(text);
                         tokio::time::sleep(Duration::from_millis(400)).await;
                         continue;
                     }
                     let summary = probe_error_summary(&text);
-                    self.log_probe_vision_diag(member, attempt, &summary, &capture);
+                    self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
                     return Err(match &first_error {
                         Some(first) => msg(format!("{first} [retry {summary}]")),
                         None => error,
                     });
                 }
                 Err(_) => {
+                    let mut m = marks.lock().unwrap();
+                    m.cancelled = true;
+                    m.terminal_phase = Some(*phase.lock().unwrap());
+                    drop(m);
                     let summary = format!("phase={} class=timeout", phase.lock().unwrap());
-                    self.log_probe_vision_diag(member, attempt, &summary, &capture);
+                    self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
                     return Err(match &first_error {
                         Some(first) => msg(format!("{first} [retry {summary}]")),
                         None => msg(format!("{}: urltest probe timeout", phase.lock().unwrap())),
@@ -1597,6 +1851,28 @@ impl Engine {
             }
         };
         let total_ms = start.elapsed().as_millis();
+        if let (Some(marks), Some(capture)) = (&last_marks, &last_capture) {
+            marks.lock().unwrap().terminal_phase = Some("done");
+            // Success terminal line at debug: every attempt
+            // (success/timeout/EOF/TLS/cancel) ends with a
+            // conn-correlated diag; diagnostics only, the
+            // timeout/retry behavior above is unchanged.
+            let vision = capture
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|splice| splice.diag_summary())
+                .unwrap_or_default();
+            self.log_tagged(
+                common::LogLevel::Debug,
+                &self.outbound_log_tag(member),
+                format!(
+                    "urltest probe diag {} attempt={attempt} phase=done class=ok {} {vision}",
+                    member_descriptor(self, member),
+                    marks.lock().unwrap().summary()
+                ),
+            );
+        }
         if total_ms >= 1000 {
             self.log_tagged(
                 common::LogLevel::Info, &self.outbound_log_tag(member),
@@ -1865,9 +2141,59 @@ mod probe_diag_tests {
             "phase=tls class=timeout"
         );
         assert_eq!(
-            probe_error_summary("head: not an HTTP response"),
-            "phase=head class=other"
+            probe_error_summary("head-read: incomplete HTTP response head"),
+            "phase=head-read class=other"
         );
+        assert_eq!(
+            probe_error_summary("head-write: broken pipe"),
+            "phase=head-write class=other"
+        );
+    }
+
+    #[test]
+    fn probe_url_parsing_go_edges() {
+        // Query-only: request target is /?query.
+        let u = parse_probe_url("https://example.com?x=1").unwrap();
+        assert_eq!(u.path_query, "/?x=1");
+        assert_eq!(u.host_header, "example.com");
+        assert_eq!(u.port, 443);
+        // Fragment never reaches the request.
+        let u = parse_probe_url("https://example.com/p?q=1#frag").unwrap();
+        assert_eq!(u.path_query, "/p?q=1");
+        let u = parse_probe_url("http://example.com#frag").unwrap();
+        assert_eq!(u.path_query, "/");
+        // IPv6 literal: bare host for dialing, bracketed Host.
+        let u = parse_probe_url("https://[2001:db8::1]:8443/generate_204").unwrap();
+        assert_eq!(u.host, "2001:db8::1");
+        assert_eq!(u.port, 8443);
+        assert_eq!(u.host_header, "[2001:db8::1]:8443");
+        let u = parse_probe_url("https://[::1]/").unwrap();
+        assert_eq!(u.host_header, "[::1]");
+        // Bare IPv6 authority and bad ports error explicitly.
+        assert!(parse_probe_url("https://2001:db8::1/").is_err());
+        assert!(parse_probe_url("https://example.com:99999/").is_err());
+        assert!(parse_probe_url("https://example.com:abc/").is_err());
+        assert!(parse_probe_url("ftp://example.com/").is_err());
+        // Userinfo becomes Basic auth, host stays clean.
+        let u = parse_probe_url("http://user:pass@example.com:8080/").unwrap();
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.host_header, "example.com:8080");
+        assert_eq!(u.authorization.as_deref(), Some("Basic dXNlcjpwYXNz"));
+    }
+
+    #[test]
+    fn probe_response_validation() {
+        assert!(validate_probe_response(b"HTTP/1.1 204 No Content\r\n\r\n").is_ok());
+        assert!(validate_probe_response(
+            b"HTTP/1.1 301 Moved\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n"
+        )
+        .is_ok());
+        assert!(validate_probe_response(b"HTTP/1.0 200 OK\n\n").is_ok());
+        // Truncated / garbage heads Go would reject.
+        assert!(validate_probe_response(b"HTTP/1.1 204").is_err());
+        assert!(validate_probe_response(b"HTTP/garbage\r\n\r\n").is_err());
+        assert!(validate_probe_response(b"HTTP/1.1 abc\r\n\r\n").is_err());
+        assert!(validate_probe_response(b"").is_err());
     }
 
     #[test]

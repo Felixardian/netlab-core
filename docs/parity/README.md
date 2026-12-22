@@ -761,6 +761,49 @@ lost record vs garbage fed header vs server never
 directing vs stuck pending vs ack starvation; batch line
 buckets by protocol + first/retry phase.
 
+Addendum 2026-12-22 (URLTest probe vs official Transport):
+official common/urltest/urltest.go uses Go http.Transport +
+TLSClientConfig; ours is dial_leaf + tls_wrap + hand-built
+HEAD + hand-read response head, not equivalent in general.
+Confirmed defects fixed (not packaged as a timeout fix):
+manual URL split broke query-only URLs, sent fragments in
+the HEAD path, and emitted IPv6 Host headers without
+brackets; response validation accepted any `HTTP/` prefix.
+Now parse_probe_url (fragment stripped, query-only ->
+`/?q`, bracketed IPv6 Host, userinfo -> Basic auth, bad
+port/host explicit error) and validate_probe_response
+(status line + complete headers, any status counts, EOF
+mid-head errors, matching Go). HEAD write now flushes
+explicitly; whether a missing flush ever stalled a device
+probe is unproven (duplex bridge tasks drain FIFO; rustls
+BoxStream has no extra plaintext buffer) — correctness
+only, no root-cause claim. Five-stage diagnostics:
+dial/tls/head-write/head-read phases (+timeout class with
+its phase), per-attempt conn id correlating retry/diag/
+terminal lines, marks with phase durations, req/resp
+bytes, ALPN, cancelled flag, terminal phase on success
+(debug) / error / EOF / TLS error / timeout-cancel, and
+head-write-done + head-read-first-byte timestamps.
+Diagnostics do not change timeout/retry behavior: 15s
+shared budget, pure timeout not retried, retry only on
+cannot-decrypt / dial EOF-reset, 400ms backoff inside the
+budget. Splice capture audited: dial_leaf clears any
+inherited splice (without_vision_splice), the Vision leaf
+installs its own scope, capture takes the first splice in
+the probe's dial — no mis-binding evidence. Stream
+write/flush/close/cancel: direct/SOCKS are bare sockets,
+SS/AnyTLS/Vision are duplex bridges drained by tasks
+(write_all buffers, flush is a no-op on the duplex half,
+ordering FIFO), inner rustls encrypts on write and
+flushes the underlay; timeout-cancel drops the stream and
+the bridges EOF. HTTPS integration tests added
+(box/tests/urltest.rs, local CA in the certificate store,
+server records HEAD arrival): direct/SOCKS/SS/AnyTLS/
+Vision members, inner TLS 1.3 204, TLS 1.2 301, delayed
+response, close-without-response. SS/AnyTLS/direct also
+timing out on device remains a common-probe-path /
+independent-timeout classification, not Vision.
+
 Addendum 2026-12-22 (option review 121-129): all confirmed
 against official option/rule_action.go, common/sniff/
 {wireguard,tailscale}.go (v1.15.0-beta.4) and Go JSON
