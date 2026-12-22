@@ -217,7 +217,14 @@ pub(crate) fn http_pool_key(
     let leaf = http_detour_tag(ctx, client)
         .and_then(|tag| ctx.resolve_group(&tag).ok())
         .unwrap_or_default();
-    format!("{}|{}", spec.url.pool_authority(), leaf)
+    http_pool_key_for(&spec.url.pool_authority(), &leaf)
+}
+
+/// The one pool-key shape every h1/h2/h3 pool uses:
+/// authority plus resolved detour leaf (B-H1: h3 cached
+/// lookup and broken eviction must use this shape too).
+pub(crate) fn http_pool_key_for(authority: &str, leaf: &str) -> String {
+    format!("{authority}|{leaf}")
 }
 
 pub(crate) fn pool_index(resource_download: bool) -> usize {

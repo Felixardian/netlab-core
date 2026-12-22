@@ -141,3 +141,36 @@ fn connection_rotation_epoch_retires_pools() {
     assert!(!shared.rotate_if_due(std::time::Duration::ZERO, start));
     assert!(shared.state.lock().unwrap().epoch_deadline.is_none());
 }
+
+#[test]
+fn h3_pool_key_consistency_and_broken_eviction() {
+    // B-H1: sessions are pooled under http_pool_key
+    // ("{authority}|{leaf}"), so the cached fast path must
+    // look up that key (not the bare authority, which never
+    // hits) and broken-marking must evict those keys (the
+    // bare-authority remove was a no-op).
+    let authority = "https://example.com:443";
+    let key = super::http_pool_key_for(authority, "leaf-a");
+    assert_eq!(key, "https://example.com:443|leaf-a");
+    let mut pool: std::collections::HashMap<String, ()> = [
+        (key.clone(), ()),
+        (super::http_pool_key_for(authority, "leaf-b"), ()),
+        (
+            super::http_pool_key_for("https://example.com.evil:443", "leaf-a"),
+            (),
+        ),
+        (
+            super::http_pool_key_for("https://other.example:443", "leaf-a"),
+            (),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    // Fast-path lookup by pool key hits; by authority misses.
+    assert!(pool.contains_key(&key));
+    assert!(!pool.contains_key(authority));
+    super::evict_h3_authority(&mut pool, authority);
+    assert_eq!(pool.len(), 2, "both leaf variants evicted: {pool:?}");
+    assert!(pool.contains_key("https://example.com.evil:443|leaf-a"));
+    assert!(pool.contains_key("https://other.example:443|leaf-a"));
+}

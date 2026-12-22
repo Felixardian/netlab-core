@@ -43,10 +43,14 @@ pub(crate) async fn http3_round_trip(
     if broken {
         return http2_round_trip(ctx, transport, spec, resource_download).await;
     }
-    // Cached connection fast path (OnlyCachedConn).
+    // Cached connection fast path (OnlyCachedConn). Pool
+    // entries live under http_pool_key (authority|leaf), the
+    // same key http3_session inserts/looks up (B-H1: looking
+    // up the bare authority never hit).
+    let pool_key = http_pool_key(&**ctx, client, spec);
     let cached = transport.shared.state.lock().unwrap().pools[pool_index(resource_download)]
         .h3
-        .get(&authority)
+        .get(&pool_key)
         .cloned();
     if let Some(session) = cached {
         match http3_exchange(ctx, transport, &session, spec).await {
@@ -64,7 +68,7 @@ pub(crate) async fn http3_round_trip(
                 mark_h3_broken(transport, &authority);
                 transport.shared.state.lock().unwrap().pools[pool_index(resource_download)]
                     .h3
-                    .remove(&authority);
+                    .remove(&pool_key);
                 return http2_round_trip(ctx, transport, spec, resource_download).await;
             }
         }
@@ -147,6 +151,16 @@ pub(crate) async fn http3_round_trip(
     }
 }
 
+/// Evict every pooled h3 session for `authority` (all
+/// detour-leaf variants) from one pool map.
+pub(crate) fn evict_h3_authority<V>(
+    pool: &mut std::collections::HashMap<String, V>,
+    authority: &str,
+) {
+    let prefix = format!("{authority}|");
+    pool.retain(|key, _| !key.starts_with(&prefix));
+}
+
 pub(crate) fn mark_h3_broken(transport: &HttpTransport, authority: &str) {
     let mut state = transport.shared.state.lock().unwrap();
     let backoff = state
@@ -158,7 +172,7 @@ pub(crate) fn mark_h3_broken(transport: &HttpTransport, authority: &str) {
         .h3_broken
         .insert(authority.to_string(), (Instant::now() + backoff, backoff));
     for pool in &mut state.pools {
-        pool.h3.remove(authority);
+        evict_h3_authority(&mut pool.h3, authority);
     }
 }
 
