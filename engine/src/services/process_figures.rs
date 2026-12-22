@@ -388,7 +388,7 @@ mod tests {
         // hard-coded official baseline.
         let version = clash_version();
         assert!(version.starts_with("sing-box "), "{version}");
-        assert_ne!(version, "sing-box 1.15.0-beta.1");
+        assert_ne!(version, "sing-box 1.15.0-beta.4");
     }
 
     #[test]

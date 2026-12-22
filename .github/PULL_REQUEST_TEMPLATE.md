@@ -4,7 +4,7 @@
 
 ## 基准行为依据
 
-- 基准版本 / 分支：reF1nd/sing-box `reF1nd-testing` @ `33ab127`（官方模块另对照 SagerNet/sing-box v1.15.0-beta.1）
+- 基准版本 / 分支：reF1nd/sing-box `reF1nd-testing` @ `33ab127`（官方模块另对照 SagerNet/sing-box v1.15.0-beta.4）
 - 基准源码路径与符号：
 - 对应 Parity 编号：
 
