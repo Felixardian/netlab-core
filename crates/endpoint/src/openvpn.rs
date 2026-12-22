@@ -3296,7 +3296,7 @@ pub async fn start_server(
     let sessions_out = sessions.clone();
     runtime::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
-            let Some(parsed) = transport::stack::parse_ip(&packet) else {
+            let Some(parsed) = netstack::stack::parse_ip(&packet) else {
                 continue;
             };
             let sessions = sessions_out.lock().await;

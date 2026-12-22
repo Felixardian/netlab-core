@@ -31,6 +31,7 @@ adapter = { path = "../adapter", package = "sing-box-adapter" }
 transport = { path = "../transport", package = "sing-box-transport" }
 tls = { path = "../tls", package = "sing-box-tls" }
 quic = { path = "../quic", package = "sing-box-quic" }
+netstack = { path = "../netstack", package = "sing-box-netstack" }
 tokio = { workspace = true }
 gotatun = { workspace = true }
 quinn = { workspace = true }

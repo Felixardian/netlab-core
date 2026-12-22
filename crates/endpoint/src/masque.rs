@@ -431,8 +431,8 @@ impl RouteRange {
         self.contains(ip)
             && (self.protocol == 0
                 || self.protocol == protocol
-                || protocol == transport::stack::PROTO_ICMPV4
-                || protocol == transport::stack::PROTO_ICMPV6)
+                || protocol == netstack::stack::PROTO_ICMPV4
+                || protocol == netstack::stack::PROTO_ICMPV6)
     }
 
     /// Range width for most-specific-match dispatch.
@@ -624,7 +624,7 @@ fn client_outbound_verdict(
     peer_routes: &Option<Vec<RouteRange>>,
     mtu: usize,
 ) -> PacketVerdict {
-    let Some(parsed) = transport::stack::parse_ip(packet) else {
+    let Some(parsed) = netstack::stack::parse_ip(packet) else {
         return PacketVerdict::Drop;
     };
     if packet.len() > mtu {
@@ -654,7 +654,7 @@ fn client_inbound_verdict(
     local_routes: &Option<Vec<RouteRange>>,
     mtu: usize,
 ) -> PacketVerdict {
-    let Some(parsed) = transport::stack::parse_ip(packet) else {
+    let Some(parsed) = netstack::stack::parse_ip(packet) else {
         return PacketVerdict::Drop;
     };
     if packet.len() > mtu {
@@ -686,7 +686,7 @@ fn server_inbound_verdict(
     gateway_addresses: &[(IpAddr, u8)],
     mtu: usize,
 ) -> PacketVerdict {
-    let Some(parsed) = transport::stack::parse_ip(packet) else {
+    let Some(parsed) = netstack::stack::parse_ip(packet) else {
         return PacketVerdict::Drop;
     };
     if packet.len() > mtu {
@@ -722,7 +722,7 @@ fn synthesize_icmp_error(
     error_src: Option<IpAddr>,
     kind: IcmpErrorKind,
 ) -> Option<Vec<u8>> {
-    let parsed = transport::stack::parse_ip(original)?;
+    let parsed = netstack::stack::parse_ip(original)?;
     if parsed.fragmented
         || parsed.src.is_unspecified()
         || parsed.src.is_multicast()
@@ -733,10 +733,10 @@ fn synthesize_icmp_error(
     }
     let payload = &original[parsed.payload_offset.min(original.len())..];
     let is_icmp_error = match parsed.protocol {
-        transport::stack::PROTO_ICMPV4 => {
+        netstack::stack::PROTO_ICMPV4 => {
             matches!(payload.first(), Some(3 | 4 | 5 | 11 | 12))
         }
-        transport::stack::PROTO_ICMPV6 => payload.first().is_some_and(|kind| *kind < 128),
+        netstack::stack::PROTO_ICMPV6 => payload.first().is_some_and(|kind| *kind < 128),
         _ => false,
     };
     if is_icmp_error {
@@ -1487,7 +1487,7 @@ async fn run_client_supervisor(
                             }
                             PacketVerdict::Drop => {}
                             PacketVerdict::Reject(kind) => {
-                                let error_src = transport::stack::parse_ip(&packet)
+                                let error_src = netstack::stack::parse_ip(&packet)
                                     .and_then(|parsed| {
                                         local_addresses
                                             .iter()
@@ -1973,7 +1973,7 @@ pub async fn start_server(
     runtime::spawn_scoped(async move {
         let mut limiter = IcmpRateLimiter::new();
         while let Some(packet) = packet_out_rx.recv().await {
-            let Some(parsed) = transport::stack::parse_ip(&packet) else {
+            let Some(parsed) = netstack::stack::parse_ip(&packet) else {
                 continue;
             };
             let registered = sessions_out.lock().await.clone();
@@ -2234,7 +2234,7 @@ async fn serve_connection(
                     }
                     PacketVerdict::Drop => {}
                     PacketVerdict::Reject(kind) => {
-                        let error_src = transport::stack::parse_ip(&packet).and_then(|parsed| {
+                        let error_src = netstack::stack::parse_ip(&packet).and_then(|parsed| {
                             gateway_addresses
                                 .iter()
                                 .map(|(ip, _)| *ip)
@@ -2735,7 +2735,7 @@ async fn serve_tcp_session(
                                 PacketVerdict::Drop => {}
                                 PacketVerdict::Reject(kind) => {
                                     let error_src =
-                                        transport::stack::parse_ip(&packet).and_then(|parsed| {
+                                        netstack::stack::parse_ip(&packet).and_then(|parsed| {
                                             addresses
                                                 .iter()
                                                 .map(|(ip, _)| *ip)
@@ -3527,17 +3527,17 @@ mod tests {
             IcmpErrorKind::AdminProhibited,
         )
         .unwrap();
-        let parsed = transport::stack::parse_ip(&error).unwrap();
+        let parsed = netstack::stack::parse_ip(&error).unwrap();
         assert_eq!(parsed.src, ip("10.9.0.1"));
         assert_eq!(parsed.dst, ip("10.9.0.2"));
-        assert_eq!(parsed.protocol, transport::stack::PROTO_ICMPV4);
+        assert_eq!(parsed.protocol, netstack::stack::PROTO_ICMPV4);
         let payload = &error[parsed.payload_offset..];
         assert_eq!((payload[0], payload[1]), (3, 13));
         assert_eq!(&payload[8..], &original[..28]);
         // IPv4 packet-too-big carries the next-hop MTU.
         let error =
             synthesize_icmp_error(&original, None, IcmpErrorKind::PacketTooBig(1280)).unwrap();
-        let parsed = transport::stack::parse_ip(&error).unwrap();
+        let parsed = netstack::stack::parse_ip(&error).unwrap();
         assert_eq!(parsed.src, ip("8.8.8.8"));
         let payload = &error[parsed.payload_offset..];
         assert_eq!((payload[0], payload[1]), (3, 4));
@@ -3551,10 +3551,10 @@ mod tests {
             (IcmpErrorKind::PacketTooBig(1280), (2, 0)),
         ] {
             let error = synthesize_icmp_error(&original6, Some(ip("fd00::1")), kind).unwrap();
-            let parsed = transport::stack::parse_ip(&error).unwrap();
+            let parsed = netstack::stack::parse_ip(&error).unwrap();
             assert_eq!(parsed.src, ip("fd00::1"));
             assert_eq!(parsed.dst, ip("fd00::2"));
-            assert_eq!(parsed.protocol, transport::stack::PROTO_ICMPV6);
+            assert_eq!(parsed.protocol, netstack::stack::PROTO_ICMPV6);
             let payload = &error[parsed.payload_offset..];
             assert_eq!((payload[0], payload[1]), want);
             if kind == IcmpErrorKind::PacketTooBig(1280) {

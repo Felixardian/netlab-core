@@ -538,7 +538,7 @@ fn ip_endpoints(packet: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
             src.copy_from_slice(&packet[8..24]);
             dst.copy_from_slice(&packet[24..40]);
             // Walk extension headers (RFC 8200 section 4) to the
-            // upper layer, mirroring transport::stack::parse_ip;
+            // upper layer, mirroring netstack::stack::parse_ip;
             // truncated/overlong chains are unparseable.
             let mut protocol = packet[6];
             let mut offset = 40usize;

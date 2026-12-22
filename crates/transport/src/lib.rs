@@ -8,7 +8,5 @@
 pub mod mux;
 pub mod realm;
 pub mod sip003;
-pub mod stack;
 pub mod stream;
-pub mod tcp_engine;
 pub mod xhttp;

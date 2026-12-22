@@ -1253,7 +1253,7 @@ mod linux {
     /// incomplete (virtio NEEDS_CSUM); recompute before the
     /// dispatcher validates/rewrites.
     fn fix_return_checksum(packet: &mut [u8]) {
-        let Some(parsed) = transport::stack::parse_ip(packet) else {
+        let Some(parsed) = netstack::stack::parse_ip(packet) else {
             return;
         };
         if parsed.fragmented {

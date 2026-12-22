@@ -254,7 +254,7 @@ async fn spawn_peer(
     reserved: [u8; 3],
 ) -> SocketAddr {
     use boringtun::noise::{Tunn, TunnResult};
-    use transport::tcp_engine::{TcpEngine, TcpEngineConfig};
+    use netstack::tcp_engine::{TcpEngine, TcpEngineConfig};
 
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();

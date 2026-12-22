@@ -32,7 +32,7 @@
 //! `tun_dispatch.rs` for stated deviations.
 //!
 //! Userspace stack: own TCP engine
-//! (`transport::tcp_engine`, sing-tun 1:1 batch 2) behind the
+//! (`netstack::tcp_engine`, sing-tun 1:1 batch 2) behind the
 //! flow dispatcher, in a single poll task bridged to the
 //! async engine by channels. (The smoltcp fallback and its
 //! `SING_BOX_TUN_TCP_ENGINE` switch were removed 2026-12-21
@@ -169,6 +169,8 @@ use common::{
     build_udp_packet, msg, CoreError, Target,
 };
 use net::packet_io::{flow_hash, SlabPool, PACKET_BATCH_SIZE};
+use netstack::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
+use netstack::tcp_engine::{BufferProfile, ConnId, MemoryPressure, TcpEngine, TcpEngineConfig};
 use option::TunOptions;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -177,8 +179,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
-use transport::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
-use transport::tcp_engine::{BufferProfile, ConnId, MemoryPressure, TcpEngine, TcpEngineConfig};
 
 pub use adapter::PacketChannel as TunPacketChannel;
 
@@ -925,7 +925,7 @@ impl StackRuntime {
     fn system_forward(
         &self,
         mut packet: Vec<u8>,
-        parsed: &transport::stack::ParsedPacket,
+        parsed: &netstack::stack::ParsedPacket,
         verdict: Option<FlowVerdict>,
         hijack_dns: bool,
         host_txs: &[mpsc::Sender<Vec<u8>>],
@@ -1522,7 +1522,7 @@ async fn run_stack(
         })
         .collect();
     let mut own_flows: HashMap<FlowKey, Flow> = HashMap::new();
-    let mut last_engine_stats = vec![transport::tcp_engine::TcpEngineStats::default(); queue_count];
+    let mut last_engine_stats = vec![netstack::tcp_engine::TcpEngineStats::default(); queue_count];
     let mut flow_index: HashMap<FlowKey, usize> = HashMap::new();
     let mut fragments = FragmentCache::default();
     let mut last_sweep = Instant::now();
@@ -1643,7 +1643,7 @@ async fn run_stack(
                 }
                 let dead = engine_tcp.state(conn).is_none()
                     || engine_tcp.is_reset(conn)
-                    || (engine_tcp.state(conn) == Some(transport::tcp_engine::TcpState::Closed)
+                    || (engine_tcp.state(conn) == Some(netstack::tcp_engine::TcpState::Closed)
                         && flow.notified_eof);
                 if dead {
                     engine_tcp.forget(conn);
@@ -1908,7 +1908,7 @@ fn checksum_sum(a: &[u8], b: &[u8]) -> u16 {
 /// always over a complete segment.
 fn validate_ingress_packet(
     mut packet: Vec<u8>,
-    parsed: &transport::stack::ParsedPacket,
+    parsed: &netstack::stack::ParsedPacket,
     stats: &Arc<StatsInner>,
 ) -> Option<Vec<u8>> {
     let header_len = parsed.payload_offset;

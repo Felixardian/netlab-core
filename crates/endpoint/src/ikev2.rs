@@ -6240,7 +6240,7 @@ pub async fn start_server(
     let socket_out = socket.clone();
     runtime::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
-            let Some(parsed) = transport::stack::parse_ip(&packet) else {
+            let Some(parsed) = netstack::stack::parse_ip(&packet) else {
                 continue;
             };
             let sessions = sessions_out.lock().await;
@@ -6609,7 +6609,7 @@ async fn server_datagram(
                 }
             };
             if let Some((packet, client_ips)) = packet {
-                if let Some(parsed) = transport::stack::parse_ip(&packet) {
+                if let Some(parsed) = netstack::stack::parse_ip(&packet) {
                     if client_ips.contains(&parsed.src) {
                         let _ = ctx.inner_tx.send(packet).await;
                     }

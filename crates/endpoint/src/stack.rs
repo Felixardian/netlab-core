@@ -7,7 +7,7 @@
 //! (DialContext/ListenPacket) and, for server endpoints, accepted
 //! flows are handed to the router handler. Here the same shape is
 //! reproduced with the own TCP engine
-//! (`transport::tcp_engine`, sing-tun 1:1 batch 3; previously
+//! (`netstack::tcp_engine`, sing-tun 1:1 batch 3; previously
 //! smoltcp): client-side dial via `TcpEngine::connect` + UDP
 //! NAT registrations, server-side any-IP TCP accept via
 //! `accept_syn` bridged to `DialContext::dial` (route rules
@@ -51,6 +51,8 @@ use adapter::{
     ReplySink,
 };
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
+use netstack::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
+use netstack::tcp_engine::{CongestionControl, ConnId, TcpEngine, TcpEngineConfig, TcpState};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,8 +60,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
-use transport::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
-use transport::tcp_engine::{CongestionControl, ConnId, TcpEngine, TcpEngineConfig, TcpState};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 

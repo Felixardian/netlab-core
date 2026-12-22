@@ -55,6 +55,7 @@ use net::packet_io::{
     gro_coalesce, gso_split, SlabPool, VirtioNetHdr, GSO_MAX_SIZE, PACKET_BATCH_SIZE,
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
+use netstack::tcp_engine::BufferProfile;
 use option::TunOptions;
 use std::io::Write;
 use std::net::IpAddr;
@@ -63,7 +64,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use transport::tcp_engine::BufferProfile;
 
 /// sing-tun `tun.go` DefaultIPRoute2TableIndex.
 const DEFAULT_TABLE: i64 = 2022;

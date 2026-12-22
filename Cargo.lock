@@ -5011,6 +5011,7 @@ dependencies = [
  "sing-box-endpoint",
  "sing-box-engine",
  "sing-box-net",
+ "sing-box-netstack",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-proto",
@@ -5064,6 +5065,7 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-net",
+ "sing-box-netstack",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-quic",
@@ -5106,6 +5108,7 @@ dependencies = [
  "sing-box-common",
  "sing-box-endpoint",
  "sing-box-net",
+ "sing-box-netstack",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-proto",
@@ -5147,6 +5150,10 @@ dependencies = [
  "sing-box-platform",
  "tokio",
 ]
+
+[[package]]
+name = "sing-box-netstack"
+version = "0.1.0"
 
 [[package]]
 name = "sing-box-option"
@@ -5204,6 +5211,7 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-net",
+ "sing-box-netstack",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-quic",
