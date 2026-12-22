@@ -27,7 +27,13 @@ impl Engine {
         // Fresh Close generation; a previous ticker (restart
         // without an intervening close) is stopped first.
         let close = Arc::new(NtpClose::new());
-        if let Some(previous) = self.ntp_close.lock().unwrap().replace(close.clone()) {
+        if let Some(previous) = self
+            .service
+            .ntp_close
+            .lock()
+            .unwrap()
+            .replace(close.clone())
+        {
             previous.close();
         }
         if !self.providers_initial_loaded() && self.ntp_detour_waits_for_providers() {
@@ -209,7 +215,7 @@ impl Engine {
     /// now. Idempotent; a later start_ntp installs a fresh
     /// generation. Wired into host stop and engine Drop.
     pub fn close_ntp(&self) {
-        if let Some(close) = self.ntp_close.lock().unwrap().as_ref() {
+        if let Some(close) = self.service.ntp_close.lock().unwrap().as_ref() {
             close.close();
         }
     }
@@ -217,7 +223,8 @@ impl Engine {
     /// Whether the current NTP ticker generation was
     /// closed (host/tests).
     pub fn ntp_closed(&self) -> bool {
-        self.ntp_close
+        self.service
+            .ntp_close
             .lock()
             .unwrap()
             .as_ref()
@@ -260,7 +267,7 @@ impl Engine {
         let port = self.options.ntp.server_port_or_default();
         let result = self.ntp_exchange(&server, port).await;
         {
-            let mut status = self.ntp_status.lock().unwrap();
+            let mut status = self.service.ntp_status.lock().unwrap();
             status.server = Some(format!("{server}:{port}"));
             match &result {
                 Ok(offset_nanos) => {

@@ -323,6 +323,7 @@ where
             })?;
     let addr = listener.local_addr()?;
     engine
+        .service
         .service_addrs
         .lock()
         .unwrap()

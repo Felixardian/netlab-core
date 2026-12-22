@@ -26,7 +26,7 @@ impl Engine {
         };
         if let Some(multiplex) = multiplex.filter(|m| m.enabled) {
             let client = {
-                let mut clients = self.mux_clients.lock().unwrap();
+                let mut clients = self.proto_cache.mux_clients.lock().unwrap();
                 clients
                     .entry(tag.to_string())
                     .or_insert_with(|| Arc::new(transport::mux::MuxClient::new(multiplex.clone())))
@@ -670,7 +670,7 @@ impl Engine {
                 // request isConnect=false + destination, prepended
                 // to the first packet.
                 let client = {
-                    let mut clients = self.anytls_clients.lock().unwrap();
+                    let mut clients = self.proto_cache.anytls_clients.lock().unwrap();
                     clients
                         .entry(tag.to_string())
                         .or_insert_with(|| {
@@ -810,7 +810,7 @@ impl Engine {
                     )));
                 }
                 let client = {
-                    let mut clients = self.naive_clients.lock().unwrap();
+                    let mut clients = self.proto_cache.naive_clients.lock().unwrap();
                     clients
                         .entry(tag.to_string())
                         .or_insert_with(|| {
@@ -891,7 +891,7 @@ impl Engine {
                 // v5 and v6+quic_proxy_mode try QUIC-proxy first
                 // (lazy), else UDP-over-TCP records.
                 let client = {
-                    let mut clients = self.snell_clients.lock().unwrap();
+                    let mut clients = self.proto_cache.snell_clients.lock().unwrap();
                     clients
                         .entry(tag.to_string())
                         .or_insert_with(|| Arc::new(snell::SnellClient::new(params.clone())))

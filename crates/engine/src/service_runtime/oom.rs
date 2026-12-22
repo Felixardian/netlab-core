@@ -412,6 +412,7 @@ pub(crate) fn start_oom_killer(
     // (50MiB) wins, then memory_limit, then available mode.
     let network_extension = cfg!(target_os = "ios")
         && engine
+            .service
             .oom_state
             .under_network_extension
             .load(Ordering::Relaxed);
@@ -425,7 +426,7 @@ pub(crate) fn start_oom_killer(
             "memory pressure monitoring is not available on this platform without memory_limit",
         ));
     }
-    let state = engine.oom_state.clone();
+    let state = engine.service.oom_state.clone();
     let engine = engine.clone();
     let log_tag = common::instance_log_tag("service", "oom-killer", &service.tag);
     let mut timer = OomTimer::new(

@@ -134,7 +134,7 @@ impl Engine {
             "gauge",
             vec![format!(
                 "singbox_connections_active {}",
-                self.connections.lock().unwrap().len()
+                self.tunnel.connections.lock().unwrap().len()
             )],
         );
         series(
@@ -285,7 +285,7 @@ impl Engine {
             );
         }
         let mut delays: Vec<(String, u16)> = Vec::new();
-        for members in self.manual_delays.lock().unwrap().values() {
+        for members in self.group.manual_delays.lock().unwrap().values() {
             for (tag, delay) in members {
                 delays.push((tag.clone(), *delay));
             }
@@ -307,6 +307,7 @@ impl Engine {
                 .collect(),
         );
         let mut timestamps: Vec<(String, i64)> = self
+            .group
             .urltest_history
             .lock()
             .unwrap()

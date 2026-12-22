@@ -24,6 +24,7 @@ impl Engine {
                 } => {
                     mdns_is_local_domain(&canonical)
                         || !self
+                            .dns
                             .dns_state
                             .hosts_lookup(&default_hosts_path(), &canonical)
                             .is_empty()
@@ -42,7 +43,7 @@ impl Engine {
                         name.trim_end_matches('.').eq_ignore_ascii_case(&canonical)
                     }) || hosts_paths(path)
                         .iter()
-                        .any(|file| !self.dns_state.hosts_lookup(file, &canonical).is_empty())
+                        .any(|file| !self.dns.dns_state.hosts_lookup(file, &canonical).is_empty())
                 }
                 _ => false,
             };

@@ -237,6 +237,7 @@ impl UsbipDynamicHost {
 
 pub(crate) fn usbip_dynamic_host(engine: &Engine, tag: &str) -> Arc<UsbipDynamicHost> {
     engine
+        .service
         .usbip_dynamic
         .lock()
         .unwrap()

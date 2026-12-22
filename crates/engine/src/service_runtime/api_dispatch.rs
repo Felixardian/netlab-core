@@ -326,7 +326,13 @@ pub(crate) fn api_vpn_auth_dispatch(
             Vec::new(),
         );
     }
-    let broker = engine.vpn_auth_brokers.lock().unwrap().get(&tag).cloned();
+    let broker = engine
+        .service
+        .vpn_auth_brokers
+        .lock()
+        .unwrap()
+        .get(&tag)
+        .cloned();
     let Some(broker) = broker else {
         // Endpoint configured but not started yet: no
         // pending challenge (official CompleteAuthChallenge

@@ -6,7 +6,8 @@ use super::*;
 
 impl Engine {
     pub(crate) fn stat_counter(&self, name: &str) -> Arc<AtomicU64> {
-        self.stats_counters
+        self.tunnel
+            .stats_counters
             .lock()
             .unwrap()
             .entry(name.to_string())
@@ -24,7 +25,8 @@ impl Engine {
         let listener = net::bind_tcp_listener_str(listen)
             .await
             .map_err(|e| msg(format!("v2ray_api listen {listen}: {e}")))?;
-        self.service_addrs
+        self.service
+            .service_addrs
             .lock()
             .unwrap()
             .insert("v2ray_api".to_string(), listener.local_addr().unwrap());
@@ -124,7 +126,13 @@ impl Engine {
             "/v2ray.core.app.stats.command.StatsService/GetStats" => {
                 let name = get_string(1);
                 let reset = get_bool(2);
-                let counter = self.stats_counters.lock().unwrap().get(&name).cloned();
+                let counter = self
+                    .tunnel
+                    .stats_counters
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .cloned();
                 let Some(counter) = counter else {
                     return (2, Some(format!("{name} not found.")), None);
                 };
@@ -155,7 +163,7 @@ impl Engine {
                     }
                 }
                 let counters: Vec<(String, Arc<AtomicU64>)> = {
-                    let counters = self.stats_counters.lock().unwrap();
+                    let counters = self.tunnel.stats_counters.lock().unwrap();
                     let mut rows: Vec<_> = counters
                         .iter()
                         .map(|(name, counter)| (name.clone(), counter.clone()))

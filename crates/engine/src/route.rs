@@ -49,7 +49,7 @@ impl Engine {
             .host
             .parse::<std::net::IpAddr>()
             .ok()
-            .and_then(|ip| self.dns_state.fakeip_reverse(ip))
+            .and_then(|ip| self.dns.dns_state.fakeip_reverse(ip))
         {
             Some(domain) => {
                 owned = target.clone();
@@ -272,6 +272,7 @@ impl Engine {
                     return false;
                 }
                 let picked = self
+                    .group
                     .selections
                     .lock()
                     .unwrap()
@@ -462,7 +463,7 @@ impl Engine {
             return method;
         }
         let now = std::time::Instant::now();
-        let mut triggers = self.reject_triggers.lock().unwrap();
+        let mut triggers = self.route.reject_triggers.lock().unwrap();
         let window = triggers.entry((kind, rule_index)).or_default();
         while window
             .front()
@@ -796,7 +797,7 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(decision_tag(&engine, &target("example.com")), "block");
-        let uuid = engine.rule_uuids[0].clone();
+        let uuid = engine.route.rule_uuids[0].clone();
         assert_eq!(uuid.len(), 36);
         assert!(engine.toggle_rule_status(&uuid));
         assert_eq!(decision_tag(&engine, &target("example.com")), "direct");

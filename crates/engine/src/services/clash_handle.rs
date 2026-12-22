@@ -180,8 +180,8 @@ impl Engine {
                         "allow-lan": true,
                         "bind-address": "*",
                         "mode": self.clash_mode(),
-                        "mode-list": self.mode_list,
-                        "modes": self.mode_list,
+                        "mode-list": self.service.mode_list,
+                        "modes": self.service.mode_list,
                         "log-level": level.name(),
                         "ipv6": false,
                         "tun": null,
@@ -372,7 +372,7 @@ impl Engine {
                 self.handle_dns_query(&mut stream, api, &request).await;
             }
             ("POST", "/cache/fakeip/flush") => {
-                self.dns_state.flush_fakeip();
+                self.dns.dns_state.flush_fakeip();
                 if let Some(cache_file) = self.cache_file() {
                     if cache_file.store_fakeip {
                         cache_file.clear_fakeip();
@@ -441,7 +441,11 @@ impl Engine {
                 if self.platform_host.load(Ordering::Relaxed) {
                     self.respond_error(&mut stream, api, 404, "Resource not found")
                         .await;
-                } else if self.restart_in_progress.swap(true, Ordering::Relaxed) {
+                } else if self
+                    .service
+                    .restart_in_progress
+                    .swap(true, Ordering::Relaxed)
+                {
                     self.respond_error(&mut stream, api, 409, "restart already in progress")
                         .await;
                 } else {
@@ -475,7 +479,7 @@ impl Engine {
                     .map(|o| o.tag.clone())
                     .collect();
                 let mut dynamic: Vec<String> =
-                    self.dynamic.lock().unwrap().keys().cloned().collect();
+                    self.group.dynamic.lock().unwrap().keys().cloned().collect();
                 dynamic.sort();
                 tags.extend(dynamic);
                 let groups: Vec<Value> = tags
@@ -487,7 +491,7 @@ impl Engine {
                     .await;
             }
             ("DELETE", "/connections") => {
-                for info in self.connections.lock().unwrap().values() {
+                for info in self.tunnel.connections.lock().unwrap().values() {
                     info.closed.store(true, Ordering::Relaxed);
                 }
                 self.respond(&mut stream, api, 204, "text/plain", b"", "")
@@ -545,7 +549,7 @@ impl Engine {
                     self.handle_proxy(&mut stream, api, &request, rest).await;
                 } else if let Some(id) = path.strip_prefix("/connections/") {
                     if request.method == "DELETE" {
-                        if let Some(info) = self.connections.lock().unwrap().get(id) {
+                        if let Some(info) = self.tunnel.connections.lock().unwrap().get(id) {
                             info.closed.store(true, Ordering::Relaxed);
                         }
                         self.respond(&mut stream, api, 204, "text/plain", b"", "")

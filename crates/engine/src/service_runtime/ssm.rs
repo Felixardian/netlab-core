@@ -203,7 +203,12 @@ impl Engine {
     /// Managed shadowsocks state for an inbound tag, when an
     /// ssm-api service owns it.
     pub(crate) fn ssm_state(&self, inbound_tag: &str) -> Option<Arc<SsmState>> {
-        self.ssm_states.lock().unwrap().get(inbound_tag).cloned()
+        self.service
+            .ssm_states
+            .lock()
+            .unwrap()
+            .get(inbound_tag)
+            .cloned()
     }
 
     pub(crate) fn ssm_tracker(
@@ -216,7 +221,7 @@ impl Engine {
 
     /// Bound address of a started service (tests/host).
     pub fn service_addr(&self, tag: &str) -> Option<SocketAddr> {
-        self.service_addrs.lock().unwrap().get(tag).copied()
+        self.service.service_addrs.lock().unwrap().get(tag).copied()
     }
 }
 
@@ -602,6 +607,7 @@ pub(crate) async fn start_ssm_api(
         match &inbound.kind {
             option::InboundKind::Shadowsocks { managed, users, .. } if *managed => {
                 let state = engine
+                    .service
                     .ssm_states
                     .lock()
                     .unwrap()

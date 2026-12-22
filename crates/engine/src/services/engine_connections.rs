@@ -12,7 +12,7 @@ impl Engine {
         leaf: &str,
         matched_rule: Option<usize>,
     ) -> Arc<ConnectionInfo> {
-        let seq = self.connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = self.tunnel.connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let id = format!("{seq:016x}");
         let inbound_type = self
             .options
@@ -106,7 +106,8 @@ impl Engine {
         target: &Target,
         leaf: &str,
     ) -> (Vec<Arc<AtomicU64>>, Vec<Arc<AtomicU64>>) {
-        self.connections
+        self.tunnel
+            .connections
             .lock()
             .unwrap()
             .insert(info.id.clone(), info.clone());
@@ -120,7 +121,7 @@ impl Engine {
     }
 
     pub(crate) fn unregister_connection(&self, info: &Arc<ConnectionInfo>) {
-        self.connections.lock().unwrap().remove(&info.id);
+        self.tunnel.connections.lock().unwrap().remove(&info.id);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -136,7 +137,7 @@ impl Engine {
             None => (1000, None),
         };
         {
-            let mut recent = self.recent_connections.lock().unwrap();
+            let mut recent = self.tunnel.recent_connections.lock().unwrap();
             recent.push_back(info.clone());
             if let Some(ttl) = ttl {
                 let cutoff = now_ms.saturating_sub(ttl.as_millis() as u64);
@@ -171,7 +172,7 @@ impl Engine {
     }
 
     pub(crate) fn observability_state(&self) -> Option<Arc<ObservabilityState>> {
-        self.observability.lock().unwrap().clone()
+        self.service.observability.lock().unwrap().clone()
     }
 
     /// Wrap a dialed stream with traffic counting + connection
@@ -200,8 +201,8 @@ impl Engine {
             inner: stream,
             upload: info.upload.clone(),
             download: info.download.clone(),
-            total_up: self.traffic_up.clone(),
-            total_down: self.traffic_down.clone(),
+            total_up: self.tunnel.traffic_up.clone(),
+            total_down: self.tunnel.traffic_down.clone(),
             extra_up,
             extra_down,
             closed: info.closed.clone(),
@@ -281,8 +282,8 @@ impl Engine {
             inner: conn,
             upload: info.upload.clone(),
             download: info.download.clone(),
-            total_up: self.traffic_up.clone(),
-            total_down: self.traffic_down.clone(),
+            total_up: self.tunnel.traffic_up.clone(),
+            total_down: self.tunnel.traffic_down.clone(),
             extra_up,
             extra_down,
             closed: info.closed.clone(),
@@ -319,8 +320,8 @@ impl Engine {
             info,
             extra_up,
             extra_down,
-            total_up: self.traffic_up.clone(),
-            total_down: self.traffic_down.clone(),
+            total_up: self.tunnel.traffic_up.clone(),
+            total_down: self.tunnel.traffic_down.clone(),
             interrupt: Mutex::new(None),
             handle: Mutex::new(None),
             closed: Arc::new(AtomicBool::new(false)),

@@ -77,7 +77,7 @@ impl Engine {
     /// box.New construction error (netns manager), if any.
     /// `check` and start surface it before anything runs.
     pub fn construction_error(&self) -> Option<String> {
-        if let Some(error) = self.netns_error.lock().unwrap().clone() {
+        if let Some(error) = self.platform.netns_error.lock().unwrap().clone() {
             return Some(error);
         }
         // Certificate providers validate at construction
@@ -91,14 +91,14 @@ impl Engine {
     /// (box.Options.NetworkNamespaceHolderArgs; only
     /// `sing-box run` supplies it: [/proc/self/exe, netns-holder]).
     pub fn set_netns_holder_args(&self, args: Vec<String>) {
-        *self.netns_holder_args.lock().unwrap() = args;
+        *self.platform.netns_holder_args.lock().unwrap() = args;
     }
 
     /// Manager Start at the Initialize stage
     /// (manager_linux.go Start).
     pub(crate) fn start_network_namespaces(&self) -> Result<(), CoreError> {
         {
-            let mut started = self.netns_started.lock().unwrap();
+            let mut started = self.platform.netns_started.lock().unwrap();
             if *started {
                 return Ok(());
             }
@@ -106,7 +106,7 @@ impl Engine {
         }
         let result = self.start_network_namespaces_inner();
         if result.is_err() {
-            *self.netns_started.lock().unwrap() = false;
+            *self.platform.netns_started.lock().unwrap() = false;
         }
         result
     }
@@ -144,7 +144,7 @@ impl Engine {
         namespace: &option::NetworkNamespace,
     ) -> Result<(), CoreError> {
         let tag = &namespace.tag;
-        let holder_args = self.netns_holder_args.lock().unwrap().clone();
+        let holder_args = self.platform.netns_holder_args.lock().unwrap().clone();
         if holder_args.is_empty() {
             return Err(msg(format!(
                 "network namespace[{tag}]: unshare network namespace is only supported in `sing-box run`"
@@ -164,10 +164,14 @@ impl Engine {
             drop(pipe_writer);
             return Err(msg(format!("network namespace[{tag}]: {error}")));
         }
-        self.netns_holders.lock().unwrap().push(NetnsHolder {
-            pipe_writer: Some(pipe_writer),
-            pid_file: namespace.pid_file.clone(),
-        });
+        self.platform
+            .netns_holders
+            .lock()
+            .unwrap()
+            .push(NetnsHolder {
+                pipe_writer: Some(pipe_writer),
+                pid_file: namespace.pid_file.clone(),
+            });
         if let Some(pid_file) = &namespace.pid_file {
             std::fs::write(pid_file, format!("{pid}\n")).map_err(|e| {
                 msg(format!(

@@ -100,7 +100,7 @@ impl Engine {
             self.validate_legacy_disabled_rules(None)?;
         }
         self.validate_dns_action_servers()?;
-        *self.dns_state.legacy_mode.lock().unwrap() = Some(legacy);
+        *self.dns.dns_state.legacy_mode.lock().unwrap() = Some(legacy);
         Ok(())
     }
 
@@ -427,7 +427,7 @@ impl Engine {
         if self.options.dns.rules.is_empty() {
             return Ok(());
         }
-        let frozen = *self.dns_state.legacy_mode.lock().unwrap();
+        let frozen = *self.dns.dns_state.legacy_mode.lock().unwrap();
         let Some(legacy) = frozen else {
             return Ok(());
         };
@@ -454,7 +454,7 @@ impl Engine {
     /// validation would have failed; exchange treats it as
     /// non-legacy rather than guessing.
     pub(crate) fn legacy_dns_mode(&self) -> bool {
-        if let Some(legacy) = *self.dns_state.legacy_mode.lock().unwrap() {
+        if let Some(legacy) = *self.dns.dns_state.legacy_mode.lock().unwrap() {
             return legacy;
         }
         self.resolve_legacy_dns_mode(None)

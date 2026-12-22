@@ -111,7 +111,7 @@ impl Engine {
         // FakeIP reverse mapping: route/dial by domain (dns/router.go).
         let mut owned;
         let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
-            match self.dns_state.fakeip_reverse(ip) {
+            match self.dns.dns_state.fakeip_reverse(ip) {
                 Some(domain) => {
                     owned = target.clone();
                     owned.host = domain;

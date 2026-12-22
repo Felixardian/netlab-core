@@ -36,7 +36,7 @@ impl Engine {
         self.urltest_touch();
         let mut owned;
         let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
-            match self.dns_state.fakeip_reverse(ip) {
+            match self.dns.dns_state.fakeip_reverse(ip) {
                 Some(domain) => {
                     owned = target.clone();
                     owned.host = domain;
@@ -285,7 +285,8 @@ impl Engine {
         let engine = self.clone();
         let inbound_owned = inbound.to_string();
         let dst_owned = dst.clone();
-        self.udp_sessions
+        self.tunnel
+            .udp_sessions
             .forward(
                 inbound,
                 src,
@@ -416,7 +417,8 @@ impl Engine {
         let engine = self.clone();
         let inbound_owned = inbound.to_string();
         let dst_owned = dst.clone();
-        self.udp_sessions
+        self.tunnel
+            .udp_sessions
             .forward_batch(
                 inbound,
                 src,
@@ -457,7 +459,7 @@ impl Engine {
     }
 
     pub fn udp_session_count(&self) -> usize {
-        self.udp_sessions.count()
+        self.tunnel.udp_sessions.count()
     }
 
     /// Datagram transport to a proxy server: through the detour

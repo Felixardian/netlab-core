@@ -152,7 +152,7 @@ impl Engine {
     }
 
     fn providers_cancel_token(&self) -> Arc<ProviderCancel> {
-        self.providers_cancel.lock().unwrap().clone()
+        self.group.providers_cancel.lock().unwrap().clone()
     }
 
     /// Stop provider background work (remote.go Close): cancel
@@ -163,8 +163,10 @@ impl Engine {
     /// afterwards installs a fresh generation.
     pub fn close_providers(&self) {
         self.providers_cancel_token().cancel();
-        self.providers_started.store(false, Ordering::SeqCst);
-        self.providers_initial_loaded.store(false, Ordering::SeqCst);
+        self.group.providers_started.store(false, Ordering::SeqCst);
+        self.group
+            .providers_initial_loaded
+            .store(false, Ordering::SeqCst);
     }
 
     /// close_providers plus a join barrier: cancel (the
@@ -176,7 +178,7 @@ impl Engine {
     pub async fn close_providers_joined(&self, timeout: Duration) -> bool {
         self.close_providers();
         let handles: Vec<tokio::task::JoinHandle<()>> =
-            std::mem::take(&mut *self.provider_tasks.lock().unwrap());
+            std::mem::take(&mut *self.group.provider_tasks.lock().unwrap());
         let deadline = tokio::time::Instant::now() + timeout;
         let mut joined = true;
         for mut handle in handles {
@@ -193,7 +195,7 @@ impl Engine {
     }
 
     fn register_provider_task(&self, handle: tokio::task::JoinHandle<()>) {
-        let mut tasks = self.provider_tasks.lock().unwrap();
+        let mut tasks = self.group.provider_tasks.lock().unwrap();
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
     }
@@ -204,14 +206,14 @@ impl Engine {
     /// this). NTP first sync waits on it when its detour
     /// resolves through provider nodes.
     pub(crate) fn providers_initial_loaded(&self) -> bool {
-        self.providers_initial_loaded.load(Ordering::SeqCst)
+        self.group.providers_initial_loaded.load(Ordering::SeqCst)
     }
 
     pub(crate) async fn wait_providers_initial_loaded(&self) {
         loop {
             // Register before checking so a completion between
             // the check and the wait cannot be missed.
-            let notified = self.providers_initial_notify.notified();
+            let notified = self.group.providers_initial_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.providers_initial_loaded() {
@@ -222,12 +224,15 @@ impl Engine {
     }
 
     fn mark_providers_initial_loaded(&self) {
-        self.providers_initial_loaded.store(true, Ordering::SeqCst);
-        self.providers_initial_notify.notify_waiters();
+        self.group
+            .providers_initial_loaded
+            .store(true, Ordering::SeqCst);
+        self.group.providers_initial_notify.notify_waiters();
     }
 
     fn provider_ticker_reset(&self, tag: &str) -> Arc<tokio::sync::Notify> {
-        self.provider_ticker_resets
+        self.group
+            .provider_ticker_resets
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -271,7 +276,7 @@ impl Engine {
             .include
             .as_deref()
             .and_then(|p| regex::Regex::new(p).ok());
-        let states = self.providers_state.lock().unwrap();
+        let states = self.group.providers_state.lock().unwrap();
         for provider_tag in &provider_tags {
             let Some(state) = states.get(provider_tag) else {
                 continue;
@@ -296,7 +301,8 @@ impl Engine {
     }
 
     pub fn provider_nodes(&self, tag: &str) -> Vec<String> {
-        self.providers_state
+        self.group
+            .providers_state
             .lock()
             .unwrap()
             .get(tag)
@@ -305,7 +311,8 @@ impl Engine {
     }
 
     pub fn provider_updated_at(&self, tag: &str) -> Option<SystemTime> {
-        self.providers_state
+        self.group
+            .providers_state
             .lock()
             .unwrap()
             .get(tag)
@@ -313,7 +320,8 @@ impl Engine {
     }
 
     pub fn provider_subscription_info(&self, tag: &str) -> Option<SubscriptionInfo> {
-        self.providers_state
+        self.group
+            .providers_state
             .lock()
             .unwrap()
             .get(tag)
@@ -407,6 +415,7 @@ impl Engine {
         // A dep on a failed node is satisfied by its retained
         // previous incarnation when one exists.
         let old_nodes: Vec<String> = self
+            .group
             .providers_state
             .lock()
             .unwrap()
@@ -488,8 +497,8 @@ impl Engine {
             Ok(())
         }
         {
-            let dynamic = self.dynamic.lock().unwrap();
-            let dynamic_endpoints = self.dynamic_endpoints.lock().unwrap();
+            let dynamic = self.group.dynamic.lock().unwrap();
+            let dynamic_endpoints = self.group.dynamic_endpoints.lock().unwrap();
             let exists = |tag: &str| {
                 tag == "Compatible"
                     || self.options.outbounds.iter().any(|o| o.tag == tag)
@@ -521,11 +530,11 @@ impl Engine {
         let mut kept_ep: Vec<String> = Vec::new();
         let mut retained_out: Vec<String> = Vec::new();
         let mut retained_ep: Vec<String> = Vec::new();
-        let mut dynamic = self.dynamic.lock().unwrap();
-        let mut dynamic_endpoints = self.dynamic_endpoints.lock().unwrap();
-        let mut states = self.providers_state.lock().unwrap();
+        let mut dynamic = self.group.dynamic.lock().unwrap();
+        let mut dynamic_endpoints = self.group.dynamic_endpoints.lock().unwrap();
+        let mut states = self.group.providers_state.lock().unwrap();
         let state = states.entry(provider_tag.to_string()).or_default();
-        let mut stale = self.stale_endpoints.lock().unwrap();
+        let mut stale = self.group.stale_endpoints.lock().unwrap();
         let conflict = |tag: &str,
                         owned: bool,
                         dynamic: &HashMap<String, Outbound>,
@@ -640,9 +649,9 @@ impl Engine {
         // not reuse sessions dialed via the old detour/server
         // (false-positive ping after provider update).
         {
-            let mut anytls = self.anytls_clients.lock().unwrap();
-            let mut mux = self.mux_clients.lock().unwrap();
-            let mut http = self.http_clients.lock().unwrap();
+            let mut anytls = self.proto_cache.anytls_clients.lock().unwrap();
+            let mut mux = self.proto_cache.mux_clients.lock().unwrap();
+            let mut http = self.http_client.http_clients.lock().unwrap();
             for t in old_nodes.iter().chain(tags.iter()) {
                 anytls.remove(t);
                 mux.remove(t);
@@ -692,7 +701,8 @@ impl Engine {
             rewrite_inline_endpoint_detour(endpoint, tag, &node_tags);
         }
         self.apply_provider_nodes(tag, nodes, endpoint_nodes, Vec::new())?;
-        self.providers_state
+        self.group
+            .providers_state
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -710,7 +720,7 @@ impl Engine {
             } = &provider.kind
             {
                 if let Err(e) = self.load_inline_provider(&provider.tag, outbounds, endpoints) {
-                    *self.provider_load_error.lock().unwrap() =
+                    *self.group.provider_load_error.lock().unwrap() =
                         Some(format!("provider/inline[{}]: {e}", provider.tag));
                 }
             }
@@ -827,13 +837,14 @@ impl Engine {
             .and_then(|m| m.modified())
             .unwrap_or_else(|_| SystemTime::now());
         if only_if_changed {
-            let states = self.providers_state.lock().unwrap();
+            let states = self.group.providers_state.lock().unwrap();
             if states
                 .get(tag)
                 .is_some_and(|s| !s.last_content.is_empty() && s.last_content == content)
             {
                 drop(states);
-                self.providers_state
+                self.group
+                    .providers_state
                     .lock()
                     .unwrap()
                     .entry(tag.to_string())
@@ -842,7 +853,8 @@ impl Engine {
                 return Ok(());
             }
         }
-        self.providers_state
+        self.group
+            .providers_state
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -850,7 +862,8 @@ impl Engine {
             .updated_at = Some(mtime);
         let text = String::from_utf8_lossy(&content).into_owned();
         self.apply_subscription(tag, &text, overrides, None, None)?;
-        self.providers_state
+        self.group
+            .providers_state
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -867,21 +880,21 @@ impl Engine {
     }
 
     async fn start_providers_entry(self: &Arc<Self>) -> Result<(), CoreError> {
-        if self.providers_started.swap(true, Ordering::SeqCst) {
+        if self.group.providers_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
         // Restart after close_providers: fresh cancellation
         // generation; tasks still holding the old one stay
         // cancelled and cannot write back.
         {
-            let mut token = self.providers_cancel.lock().unwrap();
+            let mut token = self.group.providers_cancel.lock().unwrap();
             if token.is_cancelled() {
                 *token = Arc::new(ProviderCancel::new());
             }
         }
         let result = self.start_providers_inner().await;
         if result.is_err() {
-            self.providers_started.store(false, Ordering::SeqCst);
+            self.group.providers_started.store(false, Ordering::SeqCst);
         }
         // Initial load is over either way: waiters (NTP first
         // sync) proceed against whatever nodes loaded instead
@@ -891,7 +904,7 @@ impl Engine {
     }
 
     async fn start_providers_inner(self: &Arc<Self>) -> Result<(), CoreError> {
-        if let Some(error) = self.provider_load_error.lock().unwrap().clone() {
+        if let Some(error) = self.group.provider_load_error.lock().unwrap().clone() {
             return Err(msg(error));
         }
         // Providers start sequentially (manager.go Start
@@ -1002,7 +1015,7 @@ impl Engine {
                         // remote.go: raw cache restores
                         // lastUpdated/lastEtag; legacy processed
                         // cache zeroes both (unconditional refresh).
-                        let mut states = self.providers_state.lock().unwrap();
+                        let mut states = self.group.providers_state.lock().unwrap();
                         let state = states.entry(provider.tag.clone()).or_default();
                         if cache_is_raw {
                             if let Some(saved) = &saved {
@@ -1037,7 +1050,7 @@ impl Engine {
                                 // loadInitialPath leaves lastUpdated
                                 // zero: loopUpdate refreshes
                                 // immediately.
-                                let mut states = self.providers_state.lock().unwrap();
+                                let mut states = self.group.providers_state.lock().unwrap();
                                 states.entry(provider.tag.clone()).or_default().updated_at = None;
                             }
                             Err(error) => {
@@ -1091,7 +1104,7 @@ impl Engine {
             exclude.as_deref(),
             include.as_deref(),
         )?;
-        let mut states = self.providers_state.lock().unwrap();
+        let mut states = self.group.providers_state.lock().unwrap();
         let state = states.entry(tag.to_string()).or_default();
         if info.is_some() {
             state.subscription = info;
@@ -1272,7 +1285,7 @@ impl Engine {
         let tag_owned = tag.to_string();
         let results = self
             .probe_members(&nodes, &url, timeout, &move |node, delay| {
-                let mut states = engine.providers_state.lock().unwrap();
+                let mut states = engine.group.providers_state.lock().unwrap();
                 let health = &mut states.entry(tag_owned.clone()).or_default().health;
                 match delay {
                     Some(delay) => {
@@ -1288,7 +1301,8 @@ impl Engine {
             .into_iter()
             .filter_map(|(node, delay)| delay.map(|d| (node, d)))
             .collect();
-        self.providers_state
+        self.group
+            .providers_state
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -1298,7 +1312,8 @@ impl Engine {
     }
 
     pub fn provider_health(&self, tag: &str) -> HashMap<String, u16> {
-        self.providers_state
+        self.group
+            .providers_state
             .lock()
             .unwrap()
             .get(tag)
@@ -1341,6 +1356,7 @@ impl Engine {
                 // Poison-safe: panicking in Drop during unwind
                 // would abort the process.
                 self.engine
+                    .group
                     .providers_updating
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1348,7 +1364,7 @@ impl Engine {
             }
         }
         {
-            let mut updating = self.providers_updating.lock().unwrap();
+            let mut updating = self.group.providers_updating.lock().unwrap();
             if updating
                 .insert(tag.to_string(), std::time::Instant::now())
                 .is_some()
@@ -1412,6 +1428,7 @@ impl Engine {
         is_start: bool,
     ) -> Result<(), CoreError> {
         let etag = self
+            .group
             .providers_state
             .lock()
             .unwrap()
@@ -1459,7 +1476,7 @@ impl Engine {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             {
-                let mut states = self.providers_state.lock().unwrap();
+                let mut states = self.group.providers_state.lock().unwrap();
                 let state = states.entry(tag.to_string()).or_default();
                 if response.subscription.is_some() {
                     state.subscription = response.subscription;
@@ -1472,6 +1489,7 @@ impl Engine {
             // file are returned.
             if let Some(cache_path) = cache_path {
                 let raw = self
+                    .group
                     .providers_state
                     .lock()
                     .unwrap()
@@ -1516,7 +1534,7 @@ impl Engine {
         // Parse/apply first: a bad update keeps the old nodes.
         self.apply_subscription(tag, body, overrides, exclude, include)?;
         {
-            let mut states = self.providers_state.lock().unwrap();
+            let mut states = self.group.providers_state.lock().unwrap();
             let state = states.entry(tag.to_string()).or_default();
             state.etag = response.etag.clone();
             state.last_raw_content = body.to_string();

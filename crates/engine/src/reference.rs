@@ -415,6 +415,7 @@ impl Engine {
                     // (explicit, then default, then first).
                     let members = self.group_members(&tag);
                     let picked = self
+                        .group
                         .selections
                         .lock()
                         .unwrap()
@@ -471,6 +472,7 @@ impl Engine {
     pub(crate) fn all_endpoints(&self) -> Vec<option::Endpoint> {
         let mut endpoints = self.options.endpoints.clone();
         let mut dynamic: Vec<option::Endpoint> = self
+            .group
             .dynamic_endpoints
             .lock()
             .unwrap()
@@ -716,7 +718,7 @@ impl Engine {
         // Snapshot running nodes without holding wg_clients
         // across set_keep_idle (suspend/resume callbacks).
         let running: Vec<(String, Arc<dyn adapter::Endpoint>)> = {
-            let Ok(clients) = self.wg_clients.try_lock() else {
+            let Ok(clients) = self.proto_cache.wg_clients.try_lock() else {
                 // A start is in flight; endpoint_node applies
                 // the policy when it registers the node.
                 return;
@@ -924,6 +926,7 @@ mod tests {
             keep: AtomicBool::new(false),
         });
         engine
+            .proto_cache
             .wg_clients
             .lock()
             .await

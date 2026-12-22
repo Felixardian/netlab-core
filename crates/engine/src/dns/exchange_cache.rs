@@ -65,7 +65,9 @@ impl Engine {
                 if self.is_fakeip_ip(ip) {
                     continue;
                 }
-                self.dns_state.record_reverse_at(ip, &domain, lifetime, now);
+                self.dns
+                    .dns_state
+                    .record_reverse_at(ip, &domain, lifetime, now);
             }
         }
     }
@@ -86,7 +88,7 @@ impl Engine {
         ctx: &QueryCtx<'_>,
     ) {
         {
-            let mut refreshing = self.dns_state.refreshing.lock().unwrap();
+            let mut refreshing = self.dns.dns_state.refreshing.lock().unwrap();
             if !refreshing.insert(key.clone()) {
                 return;
             }
@@ -169,7 +171,7 @@ impl Engine {
                 }
             });
         if spawned.is_err() {
-            self.dns_state.refreshing.lock().unwrap().remove(&key);
+            self.dns.dns_state.refreshing.lock().unwrap().remove(&key);
         }
     }
 

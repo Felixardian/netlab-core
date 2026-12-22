@@ -89,7 +89,14 @@ pub(crate) fn api_all_outbound_tags(engine: &Engine) -> Vec<String> {
         .iter()
         .map(|o| o.tag.clone())
         .collect();
-    let mut dynamic: Vec<String> = engine.dynamic.lock().unwrap().keys().cloned().collect();
+    let mut dynamic: Vec<String> = engine
+        .group
+        .dynamic
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
     dynamic.sort();
     tags.extend(dynamic);
     tags
@@ -164,6 +171,7 @@ pub(crate) fn api_groups_message(engine: &Engine) -> Vec<u8> {
             Some(option::OutboundKind::Selector { default, .. }) => {
                 let members = engine.group_members(&tag);
                 let selected = engine
+                    .group
                     .selections
                     .lock()
                     .unwrap()
@@ -245,6 +253,7 @@ pub(crate) fn api_outbounds_message(engine: &Engine) -> Vec<u8> {
         }
     }
     let mut dynamic_tags: Vec<String> = engine
+        .group
         .dynamic_endpoints
         .lock()
         .unwrap()
@@ -264,7 +273,7 @@ pub(crate) fn api_status_message(engine: &Engine, uplink: i64, downlink: i64) ->
     use proto_wire as pw;
     // daemon readStatus + SubscribeStatus delta accounting.
     let (up_total, down_total) = engine.traffic_totals();
-    let connections = engine.connections.lock().unwrap().len() as i32;
+    let connections = engine.tunnel.connections.lock().unwrap().len() as i32;
     let mut out = Vec::new();
     pw::uint64(&mut out, 1, process_rss_bytes().unwrap_or(0));
     // goroutines (2): OS thread count, the NumGoroutine
@@ -468,6 +477,7 @@ pub(crate) fn api_endpoint_status_message(engine: &Engine, endpoint_type: &str) 
         .filter(|e| e.type_name() == endpoint_type)
     {
         let record = engine
+            .service
             .endpoint_status
             .lock()
             .unwrap()
@@ -641,6 +651,7 @@ pub(crate) fn api_pending_challenge(
     tag: &str,
 ) -> Option<adapter::VpnAuthChallenge> {
     engine
+        .service
         .vpn_auth_brokers
         .lock()
         .unwrap()
@@ -830,6 +841,7 @@ pub(crate) fn api_vpn_status_message(engine: &Engine) -> Vec<u8> {
             _ => continue,
         };
         let record = engine
+            .service
             .endpoint_status
             .lock()
             .unwrap()

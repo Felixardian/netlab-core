@@ -13,7 +13,7 @@ impl Engine {
 
     async fn start_services_entry(self: &Arc<Self>) -> Result<(), CoreError> {
         {
-            let mut started = self.services_started.lock().unwrap();
+            let mut started = self.service.services_started.lock().unwrap();
             if *started {
                 return Ok(());
             }
@@ -24,7 +24,7 @@ impl Engine {
             // Do not latch on failure (e.g. cache.db lock
             // timeout): a same-engine retry would otherwise
             // report Ok with cache/clash_api never started.
-            *self.services_started.lock().unwrap() = false;
+            *self.service.services_started.lock().unwrap() = false;
         }
         result
     }
@@ -140,7 +140,7 @@ impl Engine {
             std::fs::write(path, &response.body)
                 .map_err(|e| msg(format!("write {kind} database: {e}")))?;
         }
-        *self.geo_db.lock().unwrap() = geo::GeoDb::load(
+        *self.route.geo_db.lock().unwrap() = geo::GeoDb::load(
             self.options
                 .route
                 .geoip
@@ -178,7 +178,7 @@ impl Engine {
             .rules
             .iter()
             .any(|rule| rule_uses(rule, false));
-        let db = self.geo_db.lock().unwrap();
+        let db = self.route.geo_db.lock().unwrap();
         if uses_geoip && db.geoip.is_none() {
             return Err(msg(
                 "geoip condition requires route.geoip database (missing or unreadable)",
@@ -333,8 +333,13 @@ impl Engine {
         // clashmode Manager.Start: restore mode if still
         // listed (case-insensitive, cached spelling kept).
         if let Some(mode) = cache.load_mode() {
-            if self.mode_list.iter().any(|m| m.eq_ignore_ascii_case(&mode)) {
-                *self.clash_mode.lock().unwrap() = mode;
+            if self
+                .service
+                .mode_list
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&mode))
+            {
+                *self.service.clash_mode.lock().unwrap() = mode;
             }
         }
         // protocol/group/selector.go: restore selections. Do not
@@ -360,11 +365,11 @@ impl Engine {
                     restored.len()
                 ),
             );
-            self.selections.lock().unwrap().extend(restored);
+            self.group.selections.lock().unwrap().extend(restored);
         }
         if cache.store_fakeip {
             let (map, next4, next6) = cache.load_fakeip();
-            let restored = self.dns_state.restore_fakeip(map, next4, next6);
+            let restored = self.dns.dns_state.restore_fakeip(map, next4, next6);
             self.log_tagged(
                 LogLevel::Info,
                 "dns",
@@ -404,7 +409,7 @@ impl Engine {
                         .checked_sub(Duration::from_secs(now - expire))
                         .unwrap_or_else(Instant::now)
                 };
-                self.dns_state.restore_dns_cache(
+                self.dns.dns_state.restore_dns_cache(
                     key,
                     expiry,
                     message,
@@ -416,7 +421,7 @@ impl Engine {
             cache.spawn_flush_loop();
             cache.start_cache_cleanup();
         }
-        *self.cache_file.lock().unwrap() = Some(cache);
+        *self.service.cache_file.lock().unwrap() = Some(cache);
         Ok(())
     }
 }

@@ -97,7 +97,7 @@ impl Engine {
         log_tag: &str,
     ) -> Result<DhcpState, CoreError> {
         let key = interface.unwrap_or_default().to_string();
-        if let Some(state) = self.dns_state.dhcp.lock().unwrap().get(&key).cloned() {
+        if let Some(state) = self.dns.dns_state.dhcp.lock().unwrap().get(&key).cloned() {
             let age = state.updated_at.elapsed();
             match &state.error {
                 None if age < DHCP_TTL => return Ok(state),
@@ -115,7 +115,8 @@ impl Engine {
                 error: Some(e.to_string()),
             },
         };
-        self.dns_state
+        self.dns
+            .dns_state
             .dhcp
             .lock()
             .unwrap()

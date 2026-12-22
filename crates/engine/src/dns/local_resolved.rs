@@ -687,7 +687,7 @@ impl Engine {
         force: bool,
     ) -> Result<Option<Arc<ResolvedServerSet>>, CoreError> {
         {
-            let state = self.dns_state.resolved_client.lock().unwrap();
+            let state = self.dns.dns_state.resolved_client.lock().unwrap();
             if !force {
                 if let Some(set) = &state.server_set {
                     return Ok(Some(set.clone()));
@@ -717,7 +717,7 @@ impl Engine {
             // bus probe below still decides availability
             // like official Start; without a default
             // interface the load itself errors.
-            let mut state = self.dns_state.resolved_client.lock().unwrap();
+            let mut state = self.dns.dns_state.resolved_client.lock().unwrap();
             state.checked = Some(Instant::now());
             if state.bus_available.is_none() {
                 state.bus_available = Some(false);
@@ -728,7 +728,7 @@ impl Engine {
         let mut client = match DbusClient::connect_system_bus().await {
             Ok(client) => client,
             Err(error) => {
-                let mut state = self.dns_state.resolved_client.lock().unwrap();
+                let mut state = self.dns.dns_state.resolved_client.lock().unwrap();
                 state.checked = Some(Instant::now());
                 if state.bus_available == Some(true) {
                     // The bus was there before: official
@@ -740,7 +740,7 @@ impl Engine {
             }
         };
         {
-            let mut state = self.dns_state.resolved_client.lock().unwrap();
+            let mut state = self.dns.dns_state.resolved_client.lock().unwrap();
             state.bus_available = Some(true);
             state.checked = Some(Instant::now());
         }
@@ -789,7 +789,7 @@ impl Engine {
         let specs = resolved_scope_specs(&properties, &default_interface, &|index| {
             link_infos.get(&index).cloned().flatten()
         })?;
-        let mut state = self.dns_state.resolved_client.lock().unwrap();
+        let mut state = self.dns.dns_state.resolved_client.lock().unwrap();
         if let Some(current) = &state.server_set {
             if current.specifications() == specs {
                 return Ok(Some(current.clone()));
@@ -1132,9 +1132,16 @@ impl Engine {
     /// the resolv.conf servers.
     #[allow(dead_code)] // configuration surface; rule meta wiring pending
     pub(crate) fn local_server_addresses(&self, prefer_go: bool) -> Vec<IpAddr> {
-        let config = self.dns_state.resolv_config();
+        let config = self.dns.dns_state.resolv_config();
         if !prefer_go && config.systemd_resolved {
-            if let Some(set) = &self.dns_state.resolved_client.lock().unwrap().server_set {
+            if let Some(set) = &self
+                .dns
+                .dns_state
+                .resolved_client
+                .lock()
+                .unwrap()
+                .server_set
+            {
                 return set.server_addresses.clone();
             }
         }
@@ -1146,9 +1153,16 @@ impl Engine {
     /// else the resolv.conf search list.
     #[allow(dead_code)] // configuration surface; rule meta wiring pending
     pub(crate) fn local_search_domains(&self, prefer_go: bool) -> Vec<String> {
-        let config = self.dns_state.resolv_config();
+        let config = self.dns.dns_state.resolv_config();
         if !prefer_go && config.systemd_resolved {
-            if let Some(set) = &self.dns_state.resolved_client.lock().unwrap().server_set {
+            if let Some(set) = &self
+                .dns
+                .dns_state
+                .resolved_client
+                .lock()
+                .unwrap()
+                .server_set
+            {
                 return set.search_domains.clone();
             }
         }

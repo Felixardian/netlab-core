@@ -108,114 +108,130 @@ impl Engine {
             }
         };
         let engine = Arc::new(Self {
+            dns: EngineDnsState {
+                dns_state: dns::DnsState::new(),
+                dns_rule_uuids,
+                dns_rule_disabled,
+                resolved_links: Arc::new(dns::ResolvedLinksState::default()),
+                local_dns_transport: Mutex::new(None),
+                require_local_dns_transport: AtomicBool::new(false),
+            },
+            group: GroupState {
+                selections: Mutex::new(HashMap::new()),
+                manual_delays: Mutex::new(HashMap::new()),
+                urltest_history: Mutex::new(HashMap::new()),
+                urltest,
+                loadbalance,
+                group_connections: Mutex::new(HashMap::new()),
+                dynamic: Mutex::new(HashMap::new()),
+                dynamic_endpoints: Mutex::new(HashMap::new()),
+                stale_endpoints: Mutex::new(HashSet::new()),
+                providers_state: Mutex::new(HashMap::new()),
+                providers_updating: Mutex::new(HashMap::new()),
+                providers_started: std::sync::atomic::AtomicBool::new(false),
+                providers_initial_loaded: std::sync::atomic::AtomicBool::new(false),
+                providers_initial_notify: tokio::sync::Notify::new(),
+                providers_cancel: Mutex::new(Arc::new(provider::ProviderCancel::new())),
+                provider_ticker_resets: Mutex::new(HashMap::new()),
+                provider_tasks: Mutex::new(Vec::new()),
+                provider_load_error: Mutex::new(None),
+            },
+            route: RouteState {
+                geo_db: Mutex::new(geo::GeoDb::load(
+                    options
+                        .route
+                        .geoip
+                        .as_ref()
+                        .map(|g| g.path.as_deref().unwrap_or("geoip.db")),
+                    options
+                        .route
+                        .geosite
+                        .as_ref()
+                        .map(|g| g.path.as_deref().unwrap_or("geosite.db")),
+                )),
+                rule_sets_state: Mutex::new(HashMap::new()),
+                rule_sets_started: Mutex::new(false),
+                rule_sets_generation: Mutex::new(0),
+                rule_set_loops: Mutex::new(HashMap::new()),
+                rule_sets_cancel: Mutex::new(Arc::new(tokio::sync::Notify::new())),
+                rule_sets_fetch_locks: Mutex::new(HashMap::new()),
+                host_environment: Mutex::new(common::HostEnvironment::default()),
+                reject_triggers: Mutex::new(HashMap::new()),
+                rule_uuids,
+                rule_disabled,
+                static_find_process_level,
+                rule_set_find_process_level: std::sync::atomic::AtomicU8::new(0),
+                needs_gateway_mac,
+            },
+            tunnel: TunnelState {
+                udp_sessions: Arc::new(udp::UdpSessions::new()),
+                connections: Mutex::new(HashMap::new()),
+                connection_seq: AtomicU64::new(0),
+                traffic_up: Arc::new(AtomicU64::new(0)),
+                traffic_down: Arc::new(AtomicU64::new(0)),
+                stats_counters: Mutex::new(HashMap::new()),
+                recent_connections: Mutex::new(std::collections::VecDeque::new()),
+                bridge_ports: Mutex::new(HashMap::new()),
+                bridge_started: Mutex::new(false),
+            },
+            proto_cache: ProtoCacheState {
+                anytls_clients: Mutex::new(HashMap::new()),
+                mux_clients: Mutex::new(HashMap::new()),
+                vless_encryption: Mutex::new(HashMap::new()),
+                vless_decryption: Mutex::new(HashMap::new()),
+                ssh_clients: Mutex::new(HashMap::new()),
+                snell_clients: Mutex::new(HashMap::new()),
+                tor_clients: tokio::sync::Mutex::new(HashMap::new()),
+                naive_clients: Mutex::new(HashMap::new()),
+                quic_clients: Mutex::new(HashMap::new()),
+                wg_clients: tokio::sync::Mutex::new(HashMap::new()),
+                tailscale_nodes: Mutex::new(HashMap::new()),
+            },
+            http_client: HttpClientState {
+                http_clients: Mutex::new(HashMap::new()),
+                http_transports: Mutex::new(HashMap::new()),
+            },
+            service: ServiceState {
+                clash_mode: Mutex::new(clash_mode),
+                mode_list,
+                cache_file: Mutex::new(None),
+                services_started: Mutex::new(false),
+                clash_api_addr: Mutex::new(None),
+                ntp_status: Mutex::new(services::NtpStatus::default()),
+                ntp_close: Mutex::new(None),
+                service_addrs: Mutex::new(HashMap::new()),
+                ssm_states: Mutex::new(HashMap::new()),
+                oom_state: Arc::new(service_runtime::OomState::default()),
+                credential_proxy_upstream: Mutex::new(HashMap::new()),
+                endpoint_status: Mutex::new(HashMap::new()),
+                vpn_auth_brokers: Mutex::new(HashMap::new()),
+                usbip_dynamic: Mutex::new(HashMap::new()),
+                observability: Mutex::new(None),
+                restart_in_progress: AtomicBool::new(false),
+                external_ui_state: Mutex::new(services::ExternalUiState::default()),
+                external_ui_lock: tokio::sync::Mutex::new(()),
+            },
+            platform: PlatformState {
+                netns_error: Mutex::new(netns_error),
+                netns_holder_args: Mutex::new(Vec::new()),
+                netns_holders: Mutex::new(Vec::new()),
+                netns_started: Mutex::new(false),
+                system_proxies: Mutex::new(Vec::new()),
+                owner_finder: Mutex::new(None),
+                owner_cache: Mutex::new(HashMap::new()),
+            },
             weak: Mutex::new(std::sync::Weak::new()),
-            geo_db: Mutex::new(geo::GeoDb::load(
-                options
-                    .route
-                    .geoip
-                    .as_ref()
-                    .map(|g| g.path.as_deref().unwrap_or("geoip.db")),
-                options
-                    .route
-                    .geosite
-                    .as_ref()
-                    .map(|g| g.path.as_deref().unwrap_or("geosite.db")),
-            )),
             options,
-            selections: Mutex::new(HashMap::new()),
-            manual_delays: Mutex::new(HashMap::new()),
-            urltest_history: Mutex::new(HashMap::new()),
-            config_reload_checker: Mutex::new(None),
-            config_reload_notify: Arc::new(tokio::sync::Notify::new()),
-            urltest,
-            loadbalance,
-            group_connections: Mutex::new(HashMap::new()),
-            dns_state: dns::DnsState::new(),
-            anytls_clients: Mutex::new(HashMap::new()),
-            mux_clients: Mutex::new(HashMap::new()),
-            vless_encryption: Mutex::new(HashMap::new()),
-            vless_decryption: Mutex::new(HashMap::new()),
-            ssh_clients: Mutex::new(HashMap::new()),
-            snell_clients: Mutex::new(HashMap::new()),
-            tor_clients: tokio::sync::Mutex::new(HashMap::new()),
-            naive_clients: Mutex::new(HashMap::new()),
-            http_clients: Mutex::new(HashMap::new()),
-            http_transports: Mutex::new(HashMap::new()),
-            quic_clients: Mutex::new(HashMap::new()),
-            dynamic: Mutex::new(HashMap::new()),
-            dynamic_endpoints: Mutex::new(HashMap::new()),
-            stale_endpoints: Mutex::new(HashSet::new()),
-            providers_state: Mutex::new(HashMap::new()),
-            providers_updating: Mutex::new(HashMap::new()),
-            providers_started: std::sync::atomic::AtomicBool::new(false),
-            providers_initial_loaded: std::sync::atomic::AtomicBool::new(false),
-            providers_initial_notify: tokio::sync::Notify::new(),
-            providers_cancel: Mutex::new(Arc::new(provider::ProviderCancel::new())),
-            provider_ticker_resets: Mutex::new(HashMap::new()),
-            provider_tasks: Mutex::new(Vec::new()),
-            rule_sets_state: Mutex::new(HashMap::new()),
-            rule_sets_started: Mutex::new(false),
-            rule_sets_generation: Mutex::new(0),
-            rule_set_loops: Mutex::new(HashMap::new()),
-            rule_sets_cancel: Mutex::new(Arc::new(tokio::sync::Notify::new())),
-            rule_sets_fetch_locks: Mutex::new(HashMap::new()),
-            host_environment: Mutex::new(common::HostEnvironment::default()),
-            reject_triggers: Mutex::new(HashMap::new()),
-            rule_uuids,
-            rule_disabled,
-            dns_rule_uuids,
-            dns_rule_disabled,
-            static_find_process_level,
-            rule_set_find_process_level: std::sync::atomic::AtomicU8::new(0),
-            needs_gateway_mac,
-            provider_load_error: Mutex::new(None),
-            udp_sessions: Arc::new(udp::UdpSessions::new()),
-            wg_clients: tokio::sync::Mutex::new(HashMap::new()),
-            tailscale_nodes: Mutex::new(HashMap::new()),
-            logger,
-            logger_error: Mutex::new(logger_error),
-            netns_error: Mutex::new(netns_error),
-            netns_holder_args: Mutex::new(Vec::new()),
-            netns_holders: Mutex::new(Vec::new()),
-            netns_started: Mutex::new(false),
-            system_proxies: Mutex::new(Vec::new()),
-            clash_mode: Mutex::new(clash_mode),
-            mode_list,
-            cache_file: Mutex::new(None),
-            resolved_links: Arc::new(dns::ResolvedLinksState::default()),
-            services_started: Mutex::new(false),
-            clash_api_addr: Mutex::new(None),
-            connections: Mutex::new(HashMap::new()),
-            connection_seq: AtomicU64::new(0),
-            traffic_up: Arc::new(AtomicU64::new(0)),
-            traffic_down: Arc::new(AtomicU64::new(0)),
-            stats_counters: Mutex::new(HashMap::new()),
-            ntp_status: Mutex::new(services::NtpStatus::default()),
-            ntp_close: Mutex::new(None),
-            clash_mode_hook: Mutex::new(None),
-            select_hook: Mutex::new(None),
-            owner_finder: Mutex::new(None),
-            owner_cache: Mutex::new(HashMap::new()),
-            local_dns_transport: Mutex::new(None),
-            require_local_dns_transport: AtomicBool::new(false),
-            service_addrs: Mutex::new(HashMap::new()),
-            ssm_states: Mutex::new(HashMap::new()),
-            oom_state: Arc::new(service_runtime::OomState::default()),
-            credential_proxy_upstream: Mutex::new(HashMap::new()),
-            endpoint_status: Mutex::new(HashMap::new()),
-            vpn_auth_brokers: Mutex::new(HashMap::new()),
-            usbip_dynamic: Mutex::new(HashMap::new()),
-            started_at: service_runtime::unix_now(),
-            observability: Mutex::new(None),
-            platform_host: AtomicBool::new(false),
-            restart_in_progress: AtomicBool::new(false),
-            external_ui_state: Mutex::new(services::ExternalUiState::default()),
-            external_ui_lock: tokio::sync::Mutex::new(()),
-            recent_connections: Mutex::new(std::collections::VecDeque::new()),
-            bridge_ports: Mutex::new(HashMap::new()),
-            bridge_started: Mutex::new(false),
             scope,
             cert_store_error: Mutex::new(cert_store_error),
+            logger,
+            logger_error: Mutex::new(logger_error),
+            started_at: service_runtime::unix_now(),
+            platform_host: AtomicBool::new(false),
+            config_reload_checker: Mutex::new(None),
+            config_reload_notify: Arc::new(tokio::sync::Notify::new()),
+            clash_mode_hook: Mutex::new(None),
+            select_hook: Mutex::new(None),
         });
         *engine.weak.lock().unwrap() = Arc::downgrade(&engine);
         // Inline providers hold their nodes from construction
@@ -284,16 +300,17 @@ impl Engine {
     /// Install the host LocalDNSTransport (libbox
     /// PlatformInterface.LocalDNSTransport).
     pub fn set_local_dns_transport(&self, transport: Option<common::LocalDnsTransport>) {
-        *self.local_dns_transport.lock().unwrap() = transport;
+        *self.dns.local_dns_transport.lock().unwrap() = transport;
     }
 
     pub fn set_require_local_dns_transport(&self, require: bool) {
-        self.require_local_dns_transport
+        self.dns
+            .require_local_dns_transport
             .store(require, Ordering::Relaxed);
     }
 
     pub fn has_local_dns_transport(&self) -> bool {
-        self.local_dns_transport.lock().unwrap().is_some()
+        self.dns.local_dns_transport.lock().unwrap().is_some()
     }
 
     /// experimental/clashmode/mode_list.go CalculateModeList +
@@ -398,6 +415,7 @@ impl Engine {
                 // change interrupts existing connections (external
                 // only with interrupt_exist_connections).
                 let previous = self
+                    .group
                     .selections
                     .lock()
                     .unwrap()
@@ -406,7 +424,8 @@ impl Engine {
                     .filter(|m| members.contains(m))
                     .or_else(|| default.clone().filter(|d| members.contains(d)))
                     .or_else(|| members.first().cloned());
-                self.selections
+                self.group
+                    .selections
                     .lock()
                     .unwrap()
                     .insert(group.to_string(), member.to_string());
@@ -439,20 +458,23 @@ impl Engine {
     /// wifi, process/package/user) used by route/DNS conditions
     /// when a connection does not carry them.
     pub fn set_host_environment(&self, env: common::HostEnvironment) {
-        *self.host_environment.lock().unwrap() = env;
+        *self.route.host_environment.lock().unwrap() = env;
     }
 
     /// route/router.go findProcessLevel / NeedFindProcess.
     pub(crate) fn find_process_level(&self) -> u8 {
-        self.static_find_process_level
-            .max(self.rule_set_find_process_level.load(Ordering::Relaxed))
+        self.route.static_find_process_level.max(
+            self.route
+                .rule_set_find_process_level
+                .load(Ordering::Relaxed),
+        )
     }
 
     /// route/router.go updateRuleSetFindProcessLevel: recompute
     /// from loaded rule-set metadata after a set loads/updates.
     pub(crate) fn update_rule_set_find_process_level(&self) {
         let level = {
-            let state = self.rule_sets_state.lock().unwrap();
+            let state = self.route.rule_sets_state.lock().unwrap();
             state
                 .values()
                 .flat_map(|set| set.rules.iter())
@@ -460,13 +482,14 @@ impl Engine {
                 .max()
                 .unwrap_or(0)
         };
-        self.rule_set_find_process_level
+        self.route
+            .rule_set_find_process_level
             .store(level, Ordering::Relaxed);
     }
 
     pub(crate) fn with_host_environment(&self, target: &Target) -> Target {
         let mut target = target.clone();
-        let env = self.host_environment.lock().unwrap().clone();
+        let env = self.route.host_environment.lock().unwrap().clone();
         target.meta.apply_host_environment(&env);
         // gateway_mac_address (route/rule/
         // rule_item_gateway_mac_address.go): the network
@@ -477,7 +500,7 @@ impl Engine {
         // without a neighbor source leave it empty, which
         // never matches (official stub behavior). IPv6
         // gateways are not resolved yet (recorded gap).
-        if self.needs_gateway_mac && target.meta.gateway_mac_addresses.is_empty() {
+        if self.route.needs_gateway_mac && target.meta.gateway_mac_addresses.is_empty() {
             target.meta.gateway_mac_addresses =
                 crate::dns::gateway_macs(&crate::dns::system_gateways());
         }
@@ -545,6 +568,7 @@ impl Engine {
                         find_level,
                     );
                     let cached = self
+                        .platform
                         .owner_cache
                         .lock()
                         .unwrap()
@@ -554,7 +578,7 @@ impl Engine {
                     let owner = match cached {
                         Some(owner) => owner,
                         None => {
-                            let finder = self.owner_finder.lock().unwrap().clone();
+                            let finder = self.platform.owner_finder.lock().unwrap().clone();
                             let owner = finder.and_then(|finder| {
                                 finder(
                                     if target.network == "udp" { 17 } else { 6 },
@@ -564,7 +588,7 @@ impl Engine {
                                     i32::from(target.port),
                                 )
                             });
-                            let mut cache = self.owner_cache.lock().unwrap();
+                            let mut cache = self.platform.owner_cache.lock().unwrap();
                             cache.retain(|_, (at, _)| {
                                 at.elapsed() <= std::time::Duration::from_millis(200)
                             });
@@ -628,7 +652,7 @@ impl Engine {
     pub(crate) fn interrupt_group_connections(&self, group: &str, interrupt_external: bool) {
         let mut handles = Vec::new();
         {
-            let mut all = self.group_connections.lock().unwrap();
+            let mut all = self.group.group_connections.lock().unwrap();
             if let Some(connections) = all.get_mut(group) {
                 connections.retain(|conn| match conn.handle.upgrade() {
                     None => false,
@@ -657,7 +681,7 @@ impl Engine {
             return None;
         }
         let handle = InterruptHandle::new();
-        let mut all = self.group_connections.lock().unwrap();
+        let mut all = self.group.group_connections.lock().unwrap();
         for group in groups {
             let connections = all.entry(group.clone()).or_default();
             connections.retain(|conn| conn.handle.strong_count() > 0);
@@ -738,6 +762,7 @@ impl Engine {
                 // default, then first member (Compatible if empty).
                 let members = self.group_members(tag);
                 let picked = self
+                    .group
                     .selections
                     .lock()
                     .unwrap()
@@ -767,7 +792,7 @@ impl Engine {
         if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
             return Some(outbound.kind.clone());
         }
-        if let Some(outbound) = self.dynamic.lock().unwrap().get(tag) {
+        if let Some(outbound) = self.group.dynamic.lock().unwrap().get(tag) {
             return Some(outbound.kind.clone());
         }
         if tag == "Compatible" && !self.options.providers.is_empty() {
@@ -795,7 +820,8 @@ impl Engine {
 
     /// route/rule/rule_abstract.go Disabled().
     pub(crate) fn rule_disabled(&self, index: usize) -> bool {
-        self.rule_disabled
+        self.route
+            .rule_disabled
             .get(index)
             .is_some_and(|disabled| disabled.load(Ordering::Relaxed))
     }
@@ -804,13 +830,18 @@ impl Engine {
     /// the UUID is not a route rule (clash API 404).
     pub(crate) fn toggle_rule_status(&self, uuid: &str) -> bool {
         // findRuleByUUID searches route rules, then DNS rules.
-        if let Some(index) = self.rule_uuids.iter().position(|known| known == uuid) {
-            self.rule_disabled[index].fetch_xor(true, Ordering::Relaxed);
+        if let Some(index) = self.route.rule_uuids.iter().position(|known| known == uuid) {
+            self.route.rule_disabled[index].fetch_xor(true, Ordering::Relaxed);
             self.update_references();
             return true;
         }
-        if let Some(index) = self.dns_rule_uuids.iter().position(|known| known == uuid) {
-            self.dns_rule_disabled[index].fetch_xor(true, Ordering::Relaxed);
+        if let Some(index) = self
+            .dns
+            .dns_rule_uuids
+            .iter()
+            .position(|known| known == uuid)
+        {
+            self.dns.dns_rule_disabled[index].fetch_xor(true, Ordering::Relaxed);
             self.update_references();
             return true;
         }
@@ -819,7 +850,8 @@ impl Engine {
 
     /// DNS rule Disabled() (dns/router.go walkDNSRules skips).
     pub(crate) fn dns_rule_disabled(&self, index: usize) -> bool {
-        self.dns_rule_disabled
+        self.dns
+            .dns_rule_disabled
             .get(index)
             .is_some_and(|disabled| disabled.load(Ordering::Relaxed))
     }
@@ -831,7 +863,7 @@ impl Engine {
         let mut dialer =
             if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
                 outbound.dialer.clone()
-            } else if let Some(outbound) = self.dynamic.lock().unwrap().get(tag) {
+            } else if let Some(outbound) = self.group.dynamic.lock().unwrap().get(tag) {
                 outbound.dialer.clone()
             } else if let Some(endpoint) = self.endpoint_clone(tag) {
                 endpoint.dialer.clone()
@@ -872,7 +904,7 @@ impl Engine {
         if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
             return outbound.network.clone();
         }
-        if let Some(outbound) = self.dynamic.lock().unwrap().get(tag) {
+        if let Some(outbound) = self.group.dynamic.lock().unwrap().get(tag) {
             return outbound.network.clone();
         }
         Vec::new()

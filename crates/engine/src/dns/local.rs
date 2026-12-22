@@ -165,11 +165,12 @@ impl Engine {
         // libbox platformTransport.Exchange: host
         // LocalDNSTransport wins over the system resolver; on
         // Android the system resolver would loop into the TUN.
-        let transport = self.local_dns_transport.lock().unwrap().clone();
+        let transport = self.dns.local_dns_transport.lock().unwrap().clone();
         if let Some(transport) = transport {
             return self.exchange_local_platform(query, &transport, ctx).await;
         }
         if self
+            .dns
             .require_local_dns_transport
             .load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -188,6 +189,7 @@ impl Engine {
         // label, see module deviations).
         if question.qtype == TYPE_A || question.qtype == TYPE_AAAA {
             let addrs = self
+                .dns
                 .dns_state
                 .hosts_lookup(&default_hosts_path(), &question.name);
             if !addrs.is_empty() {
@@ -232,7 +234,7 @@ impl Engine {
                 return Box::pin(self.exchange_mdns(query, &[], ctx)).await;
             }
             if !prefer_go {
-                let config = self.dns_state.resolv_config();
+                let config = self.dns.dns_state.resolv_config();
                 if config.systemd_resolved {
                     if let Some(response) = self.exchange_local_resolved(query, ctx).await? {
                         return Ok(response);
@@ -291,8 +293,8 @@ impl Engine {
         if question.name.len() > 254 || canonical_name(&question.name).ends_with(".onion") {
             return Err(msg(format!("dns: invalid domain: {}", question.name)));
         }
-        let config = self.dns_state.resolv_config();
-        let offset = self.dns_state.resolv_server_offset(&config);
+        let config = self.dns.dns_state.resolv_config();
+        let offset = self.dns.dns_state.resolv_server_offset(&config);
         let request = fan_out_request(query, config.trust_ad);
         let query = &request;
         let mut last_err: Option<CoreError> = None;
@@ -398,7 +400,7 @@ impl Engine {
             };
         }
         for file in hosts_paths(path) {
-            let addrs = self.dns_state.hosts_lookup(&file, &domain);
+            let addrs = self.dns.dns_state.hosts_lookup(&file, &domain);
             if !addrs.is_empty() {
                 return Ok(fixed_ip_response(query, &addrs, 600));
             }
@@ -438,7 +440,7 @@ impl Engine {
             .any(|(name, _)| canonical_name(name) == target)
             || hosts_paths(path)
                 .iter()
-                .any(|file| !self.dns_state.hosts_lookup(file, &target).is_empty());
+                .any(|file| !self.dns.dns_state.hosts_lookup(file, &target).is_empty());
         let response = if preferred {
             Box::pin(self.exchange_hosts(&target_query, path, predefined, ctx, &chain)).await?
         } else {

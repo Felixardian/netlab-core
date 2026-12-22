@@ -25,7 +25,7 @@ impl Engine {
             if self.dns_rule_disabled(index) {
                 entry.insert("disabled".into(), json!(true));
             }
-            if let Some(uuid) = self.dns_rule_uuids.get(index).filter(|u| !u.is_empty()) {
+            if let Some(uuid) = self.dns.dns_rule_uuids.get(index).filter(|u| !u.is_empty()) {
                 entry.insert("uuid".into(), json!(uuid));
             }
             rules.push(Value::Object(entry));
@@ -44,7 +44,7 @@ impl Engine {
             if self.rule_disabled(index) {
                 entry.insert("disabled".into(), json!(true));
             }
-            if let Some(uuid) = self.rule_uuids.get(index).filter(|u| !u.is_empty()) {
+            if let Some(uuid) = self.route.rule_uuids.get(index).filter(|u| !u.is_empty()) {
                 entry.insert("uuid".into(), json!(uuid));
             }
             rules.push(Value::Object(entry));
@@ -241,8 +241,7 @@ impl Engine {
         // connections.go connectionsSnapshot: dns outbound
         // connections are filtered out.
         let (up, down) = self.traffic_totals();
-        let connections: Vec<Value> = self
-            .connections
+        let connections: Vec<Value> = self.tunnel.connections
             .lock()
             .unwrap()
             .values()

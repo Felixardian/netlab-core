@@ -76,6 +76,7 @@ pub(crate) async fn start_resolved_inner(
     );
     if let Ok(addr) = socket.local_addr() {
         engine
+            .service
             .service_addrs
             .lock()
             .unwrap()

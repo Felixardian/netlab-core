@@ -111,7 +111,8 @@ impl Engine {
     /// Host/test hook: override a ccm/ocm upstream base URL
     /// (official upstreams are fixed https endpoints).
     pub fn set_credential_proxy_upstream(&self, tag: &str, base: &str) {
-        self.credential_proxy_upstream
+        self.service
+            .credential_proxy_upstream
             .lock()
             .unwrap()
             .insert(tag.to_string(), base.to_string());
@@ -119,13 +120,14 @@ impl Engine {
 
     /// oom-killer pressure state (0 normal, 1 armed, 2 triggered).
     pub fn oom_pressure(&self) -> u8 {
-        self.oom_state.pressure.load(Ordering::Relaxed)
+        self.service.oom_state.pressure.load(Ordering::Relaxed)
     }
 
     /// Host: running under an Apple network extension
     /// (oomkiller policyModeNetworkExtension on iOS).
     pub fn set_under_network_extension(&self, enabled: bool) {
-        self.oom_state
+        self.service
+            .oom_state
             .under_network_extension
             .store(enabled, Ordering::Relaxed);
     }
@@ -159,14 +161,14 @@ impl Engine {
             "t": "start",
             "at": unix_to_rfc3339(unix_now() as i64),
         }));
-        *self.oom_state.recorder.lock().unwrap() = Some(recorder);
+        *self.service.oom_state.recorder.lock().unwrap() = Some(recorder);
         Ok(())
     }
 
     /// Host: copy the current OOM draft into oom_reports
     /// (Recorder.WriteReport); returns the report directory.
     pub fn write_oom_report(&self) -> Result<String, CoreError> {
-        let recorder = self.oom_state.recorder.lock().unwrap().clone();
+        let recorder = self.service.oom_state.recorder.lock().unwrap().clone();
         match recorder {
             Some(recorder) => recorder
                 .write_report()

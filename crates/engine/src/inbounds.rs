@@ -697,7 +697,7 @@ impl Engine {
         };
         if let (Some(socks), Some(addr)) = (system_proxy, started) {
             let guard = crate::system_proxy::apply(addr, socks)?;
-            self.system_proxies.lock().unwrap().push(guard);
+            self.platform.system_proxies.lock().unwrap().push(guard);
         }
         Ok(started)
     }
@@ -707,7 +707,13 @@ impl Engine {
     /// settings). Called on shutdown; Engine drop is the
     /// safety net.
     pub fn stop_system_proxies(&self) {
-        let guards: Vec<_> = self.system_proxies.lock().unwrap().drain(..).collect();
+        let guards: Vec<_> = self
+            .platform
+            .system_proxies
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
         for guard in guards.iter().rev() {
             guard.restore();
         }

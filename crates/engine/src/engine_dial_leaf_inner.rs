@@ -51,7 +51,7 @@ impl Engine {
             };
             if let Some(multiplex) = multiplex.filter(|m| m.enabled) {
                 let client = {
-                    let mut clients = self.mux_clients.lock().unwrap();
+                    let mut clients = self.proto_cache.mux_clients.lock().unwrap();
                     clients
                         .entry(tag.to_string())
                         .or_insert_with(|| {
@@ -427,7 +427,7 @@ impl Engine {
                 domain_resolver,
             }) => {
                 let client = {
-                    let mut clients = self.anytls_clients.lock().unwrap();
+                    let mut clients = self.proto_cache.anytls_clients.lock().unwrap();
                     clients
                         .entry(tag.to_string())
                         .or_insert_with(|| {
@@ -613,7 +613,7 @@ impl Engine {
                 // protocol/ssh/outbound.go: port 0 -> 22.
                 let server_port = if server_port == 0 { 22 } else { server_port };
                 let client = {
-                    let mut clients = self.ssh_clients.lock().unwrap();
+                    let mut clients = self.proto_cache.ssh_clients.lock().unwrap();
                     clients
                         .entry(tag.to_string())
                         .or_insert_with(|| {
@@ -712,7 +712,7 @@ impl Engine {
                     .await;
                 }
                 let client = {
-                    let mut clients = self.naive_clients.lock().unwrap();
+                    let mut clients = self.proto_cache.naive_clients.lock().unwrap();
                     clients
                         .entry(tag.to_string())
                         .or_insert_with(|| Arc::new(naive::NaiveClient::new(params)))
@@ -756,7 +756,7 @@ impl Engine {
                 ..
             }) => {
                 let client = {
-                    let mut clients = self.snell_clients.lock().unwrap();
+                    let mut clients = self.proto_cache.snell_clients.lock().unwrap();
                     clients
                         .entry(tag.to_string())
                         .or_insert_with(|| {
@@ -881,7 +881,7 @@ impl Engine {
                 };
                 let tor_backend = tor::validate(&params)?;
                 let cell = {
-                    let mut clients = self.tor_clients.lock().await;
+                    let mut clients = self.proto_cache.tor_clients.lock().await;
                     clients
                         .entry(tag.to_string())
                         .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))

@@ -79,6 +79,7 @@ impl Engine {
                 Some(OutboundKind::Selector { default, .. }) => {
                     let members = self.group_members(&current);
                     let picked = self
+                        .group
                         .selections
                         .lock()
                         .unwrap()
@@ -182,6 +183,7 @@ impl Engine {
                     .or_else(|| members.first().cloned())
                     .unwrap_or_default(),
                 Some(OutboundKind::Selector { default, .. }) => self
+                    .group
                     .selections
                     .lock()
                     .unwrap()
@@ -209,11 +211,12 @@ impl Engine {
             .iter()
             .map(|o| o.tag.clone())
             .collect();
-        let mut dynamic: Vec<String> = self.dynamic.lock().unwrap().keys().cloned().collect();
+        let mut dynamic: Vec<String> = self.group.dynamic.lock().unwrap().keys().cloned().collect();
         dynamic.sort();
         tags.extend(dynamic);
         tags.extend(self.options.endpoints.iter().map(|e| e.tag.clone()));
         let mut dynamic_endpoints: Vec<String> = self
+            .group
             .dynamic_endpoints
             .lock()
             .unwrap()
@@ -359,7 +362,8 @@ impl Engine {
         // (warm-up included for multiplex outbounds).
         match self.probe_timeout(name, &url, timeout).await {
             Ok(delay) => {
-                self.manual_delays
+                self.group
+                    .manual_delays
                     .lock()
                     .unwrap()
                     .entry("__clash__".to_string())
@@ -383,7 +387,13 @@ impl Engine {
                         crate::urltest::probe_error_summary(&error.to_string())
                     ),
                 );
-                if let Some(entry) = self.manual_delays.lock().unwrap().get_mut("__clash__") {
+                if let Some(entry) = self
+                    .group
+                    .manual_delays
+                    .lock()
+                    .unwrap()
+                    .get_mut("__clash__")
+                {
                     entry.remove(name);
                 }
                 let real = self.real_tag(name);
@@ -475,6 +485,7 @@ impl Engine {
     /// checks, urltest/loadbalance groups, provider health.
     pub(crate) fn known_delay(&self, tag: &str) -> Option<u16> {
         if let Some(delay) = self
+            .group
             .manual_delays
             .lock()
             .unwrap()

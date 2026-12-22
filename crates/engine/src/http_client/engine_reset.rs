@@ -12,6 +12,7 @@ impl Engine {
     /// interface-update callbacks.
     pub fn reset_network(&self) {
         let transports: Vec<Arc<SharedHttpTransport>> = self
+            .http_client
             .http_transports
             .lock()
             .unwrap()
@@ -21,11 +22,12 @@ impl Engine {
         for transport in transports {
             transport.close_idle();
         }
-        self.dns_state.reset_network();
+        self.dns.dns_state.reset_network();
     }
 
     pub(crate) fn shared_http_transport(&self, key: &str) -> Arc<SharedHttpTransport> {
-        self.http_transports
+        self.http_client
+            .http_transports
             .lock()
             .unwrap()
             .entry(key.to_string())

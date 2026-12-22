@@ -179,7 +179,7 @@ pub(crate) async fn start_resolved_dbus(
     // Serve method calls.
     let engine = engine.clone();
     runtime::spawn_scoped(async move {
-        let links = engine.resolved_links.clone();
+        let links = engine.dns.resolved_links.clone();
         let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let writer = runtime::spawn_scoped(async move {
             while let Some(frame) = send_rx.recv().await {

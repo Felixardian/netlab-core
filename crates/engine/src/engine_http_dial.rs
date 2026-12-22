@@ -10,7 +10,7 @@ impl Engine {
         tag: &str,
         encryption: Option<&str>,
     ) -> Result<Option<Arc<proto::outbound::encryption::VlessEncryption>>, CoreError> {
-        let mut cache = self.vless_encryption.lock().unwrap();
+        let mut cache = self.proto_cache.vless_encryption.lock().unwrap();
         if let Some(client) = cache.get(tag) {
             return Ok(client.clone());
         }
@@ -32,7 +32,7 @@ impl Engine {
         // Keyed by tag + value so a config reload with a new
         // decryption string does not reuse the old instance.
         let key = format!("{tag}\0{decryption}");
-        let mut cache = self.vless_decryption.lock().unwrap();
+        let mut cache = self.proto_cache.vless_decryption.lock().unwrap();
         if let Some(server) = cache.get(&key) {
             return Ok(server.clone());
         }
@@ -93,6 +93,7 @@ impl Engine {
             quic: quic_options.clone(),
         };
         let client = self
+            .http_client
             .http_clients
             .lock()
             .unwrap()
@@ -275,7 +276,8 @@ impl Engine {
     }
 
     pub(crate) fn quic_cache(&self, tag: &str) -> Arc<quic::QuicCache> {
-        self.quic_clients
+        self.proto_cache
+            .quic_clients
             .lock()
             .unwrap()
             .entry(tag.to_string())

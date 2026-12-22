@@ -189,10 +189,11 @@ impl Engine {
             // resolution.
             let fake_cached = ctx.skip_fakeip
                 && self
+                    .dns
                     .dns_state
                     .cache_answers_any(&key, |ip| self.is_fakeip_ip(ip));
             if !fake_cached {
-                if let Some((mut resp, stale)) = self.dns_state.cache_load(
+                if let Some((mut resp, stale)) = self.dns.dns_state.cache_load(
                     &key,
                     Instant::now(),
                     self.options.dns.disable_expire,
@@ -272,7 +273,7 @@ impl Engine {
         // success is shared directly.
         loop {
             let flight = if remote {
-                let mut inflight = self.dns_state.inflight.lock().unwrap();
+                let mut inflight = self.dns.dns_state.inflight.lock().unwrap();
                 match inflight.get(&flight_key) {
                     Some(sender) => Flight::Follower(sender.subscribe()),
                     None => {
@@ -332,7 +333,12 @@ impl Engine {
             )
             .await;
             if let Flight::Leader(sender) = flight {
-                self.dns_state.inflight.lock().unwrap().remove(&flight_key);
+                self.dns
+                    .dns_state
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .remove(&flight_key);
                 let shared: FlightResult = match &result {
                     Ok(resp) => Ok(resp.clone()),
                     Err(error) => Err(error.to_string()),
@@ -442,7 +448,7 @@ impl Engine {
         if cacheable && matches!(resp.rcode(), 0 | 3) && time_to_live > 0 {
             if let Some(store_key) = finish_cache_key(key, self.transport_environment(&server.kind))
             {
-                self.dns_state.cache_store(
+                self.dns.dns_state.cache_store(
                     &store_key,
                     resp.clone(),
                     time_to_live,

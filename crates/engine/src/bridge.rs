@@ -59,7 +59,7 @@ impl Engine {
     /// Start every bridge outbound backend (official Start
     /// stages: outbound lifecycle before inbounds). Idempotent.
     pub(crate) fn start_bridges(&self) -> Result<(), CoreError> {
-        let mut started = self.bridge_started.lock().unwrap();
+        let mut started = self.tunnel.bridge_started.lock().unwrap();
         if *started {
             return Ok(());
         }
@@ -70,7 +70,7 @@ impl Engine {
             .filter(|outbound| matches!(outbound.kind, OutboundKind::Bridge { .. }))
             .map(|outbound| (outbound.tag.clone(), outbound.kind.clone()))
             .collect();
-        for (tag, outbound) in self.dynamic.lock().unwrap().iter() {
+        for (tag, outbound) in self.group.dynamic.lock().unwrap().iter() {
             if matches!(outbound.kind, OutboundKind::Bridge { .. }) {
                 bridges.push((tag.clone(), outbound.kind.clone()));
             }
@@ -106,7 +106,7 @@ impl Engine {
                 }
             }
         }
-        *self.bridge_ports.lock().unwrap() = ports;
+        *self.tunnel.bridge_ports.lock().unwrap() = ports;
         *started = true;
         Ok(())
     }
@@ -117,8 +117,9 @@ impl Engine {
     pub fn shutdown_bridges(&self) {
         // Allow a same-engine restart to start bridges again;
         // the latched flag otherwise skipped them silently.
-        *self.bridge_started.lock().unwrap() = false;
+        *self.tunnel.bridge_started.lock().unwrap() = false;
         let ports: Vec<Arc<dyn FlowPort>> = self
+            .tunnel
             .bridge_ports
             .lock()
             .unwrap()
@@ -131,13 +132,14 @@ impl Engine {
     }
 
     pub(crate) fn bridge_port(&self, tag: &str) -> Option<Arc<dyn FlowPort>> {
-        self.bridge_ports.lock().unwrap().get(tag).cloned()
+        self.tunnel.bridge_ports.lock().unwrap().get(tag).cloned()
     }
 
     /// Bridge TUN interface names for auto_redirect ingress
     /// return rules (networkManager.BridgeInterfaces).
     pub(crate) fn bridge_interface_names(&self) -> Vec<String> {
-        self.bridge_ports
+        self.tunnel
+            .bridge_ports
             .lock()
             .unwrap()
             .values()

@@ -53,7 +53,7 @@ impl Engine {
                     );
                     force_update = true;
                 } else {
-                    let mut state = self.external_ui_state.lock().unwrap();
+                    let mut state = self.service.external_ui_state.lock().unwrap();
                     state.last_updated_unix = saved.last_updated_unix;
                     state.last_etag = saved.last_etag;
                 }
@@ -82,7 +82,12 @@ impl Engine {
             runtime::spawn_scoped(async move {
                 // loopUpdate: overdue at start updates once
                 // immediately, then on the ticker.
-                let last_updated = engine.external_ui_state.lock().unwrap().last_updated_unix;
+                let last_updated = engine
+                    .service
+                    .external_ui_state
+                    .lock()
+                    .unwrap()
+                    .last_updated_unix;
                 if unix_now() as i64 - last_updated > interval.as_secs() as i64 {
                     if let Err(error) = engine
                         .check_and_download_external_ui(&api, &dir, &url, true)
@@ -120,7 +125,7 @@ impl Engine {
         url: &str,
         update: bool,
     ) -> Result<(), CoreError> {
-        let _guard = self.external_ui_lock.lock().await;
+        let _guard = self.service.external_ui_lock.lock().await;
         let entries = std::fs::read_dir(dir)
             .map(|entries| entries.count())
             .unwrap_or(0);
@@ -128,7 +133,7 @@ impl Engine {
             let _ = std::fs::create_dir_all(dir);
         }
         {
-            let mut state = self.external_ui_state.lock().unwrap();
+            let mut state = self.service.external_ui_state.lock().unwrap();
             if entries != 0 && state.last_updated_unix == 0 {
                 state.last_updated_unix = std::fs::metadata(dir)
                     .and_then(|m| m.modified())
@@ -146,7 +151,12 @@ impl Engine {
                 .is_ok_and(|previous| previous.trim() != url);
         if entries == 0 || update || url_changed {
             if entries == 0 {
-                self.external_ui_state.lock().unwrap().last_etag.clear();
+                self.service
+                    .external_ui_state
+                    .lock()
+                    .unwrap()
+                    .last_etag
+                    .clear();
             }
             self.download_external_ui(api, dir, url).await?;
         }
@@ -166,7 +176,7 @@ impl Engine {
             api.external_ui_download_detour.as_deref(),
         )?;
         let etag = {
-            let state = self.external_ui_state.lock().unwrap();
+            let state = self.service.external_ui_state.lock().unwrap();
             if !state.last_etag.is_empty() {
                 state.last_etag.clone()
             } else if external_ui_has_content(dir) {
@@ -201,7 +211,11 @@ impl Engine {
             200 => {}
             304 => {
                 let now = unix_now() as i64;
-                self.external_ui_state.lock().unwrap().last_updated_unix = now;
+                self.service
+                    .external_ui_state
+                    .lock()
+                    .unwrap()
+                    .last_updated_unix = now;
                 if let Some(cache) = self.cache_file() {
                     if let Some(mut saved) = cache.load_external_ui("ExternalUI") {
                         saved.last_updated_unix = now;
@@ -232,7 +246,7 @@ impl Engine {
         let _ = std::fs::write(std::path::Path::new(dir).join(".external-ui-url"), url);
         let now = unix_now() as i64;
         {
-            let mut state = self.external_ui_state.lock().unwrap();
+            let mut state = self.service.external_ui_state.lock().unwrap();
             state.last_etag = response.etag.clone();
             state.last_updated_unix = now;
         }
@@ -295,7 +309,7 @@ impl Engine {
             .await
             .map_err(|e| msg(format!("external controller listen error: {e}")))?;
         let addr = listener.local_addr()?;
-        *self.clash_api_addr.lock().unwrap() = Some(addr);
+        *self.service.clash_api_addr.lock().unwrap() = Some(addr);
         self.log_tagged(
             LogLevel::Info,
             "clash-api",

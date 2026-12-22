@@ -409,7 +409,7 @@ fn endpoint_status_tunnel_info_dns() {
     .unwrap();
     let engine = Engine::new(options);
     for tag in ["oc", "ovpn", "ike"] {
-        engine.endpoint_status.lock().unwrap().insert(
+        engine.service.endpoint_status.lock().unwrap().insert(
             tag.to_string(),
             EndpointStatusRecord {
                 state: "connected".into(),
@@ -755,6 +755,7 @@ async fn auth_pending_status_and_submit_chain() {
     let engine = auth_test_engine();
     let broker = adapter::AuthChallengeBroker::new();
     engine
+        .service
         .vpn_auth_brokers
         .lock()
         .unwrap()
@@ -932,6 +933,7 @@ async fn openvpn_missing_credentials_auth_pending_then_cancel() {
     let mut state = String::new();
     for _ in 0..200 {
         state = engine
+            .service
             .endpoint_status
             .lock()
             .unwrap()

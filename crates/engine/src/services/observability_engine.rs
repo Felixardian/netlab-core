@@ -21,7 +21,7 @@ impl Engine {
                 state.recent_limit
             ),
         );
-        *self.observability.lock().unwrap() = Some(state);
+        *self.service.observability.lock().unwrap() = Some(state);
     }
 
     /// experimental.debug listen server (debug_http.go).
@@ -55,7 +55,8 @@ impl Engine {
             .await
             .map_err(|e| msg(format!("listen debug HTTP server: {e}")))?;
         let addr = listener.local_addr()?;
-        self.service_addrs
+        self.service
+            .service_addrs
             .lock()
             .unwrap()
             .insert("debug".to_string(), addr);

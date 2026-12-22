@@ -441,7 +441,7 @@ impl DialContext for Engine {
         if !self.options.dns.reverse_mapping {
             return None;
         }
-        self.dns_state.reverse_lookup(ip)
+        self.dns.dns_state.reverse_lookup(ip)
     }
     fn handle_hijack_dns<'a>(
         &'a self,

@@ -106,7 +106,7 @@ impl Engine {
 
     async fn start_rule_sets_entry(self: &Arc<Self>) -> Result<(), CoreError> {
         {
-            let mut started = self.rule_sets_started.lock().unwrap();
+            let mut started = self.route.rule_sets_started.lock().unwrap();
             if *started {
                 return Ok(());
             }
@@ -114,11 +114,11 @@ impl Engine {
         }
         // New lifecycle generation for background loops.
         {
-            let mut generation = self.rule_sets_generation.lock().unwrap();
+            let mut generation = self.route.rule_sets_generation.lock().unwrap();
             *generation += 1;
-            *self.rule_sets_cancel.lock().unwrap() =
+            *self.route.rule_sets_cancel.lock().unwrap() =
                 std::sync::Arc::new(tokio::sync::Notify::new());
-            self.rule_set_loops.lock().unwrap().clear();
+            self.route.rule_set_loops.lock().unwrap().clear();
         }
         let result = self.start_rule_sets_inner().await;
         if result.is_err() {
@@ -130,9 +130,9 @@ impl Engine {
             // (loops select on the notify) and clear the
             // per-tag registry so the retry spawns exactly one
             // loop per tag.
-            *self.rule_sets_started.lock().unwrap() = false;
-            self.rule_sets_cancel.lock().unwrap().notify_waiters();
-            self.rule_set_loops.lock().unwrap().clear();
+            *self.route.rule_sets_started.lock().unwrap() = false;
+            self.route.rule_sets_cancel.lock().unwrap().notify_waiters();
+            self.route.rule_set_loops.lock().unwrap().clear();
         }
         result
     }
@@ -261,13 +261,16 @@ impl Engine {
     /// notify, or None when a loop for this tag already runs
     /// in this generation (duplicate spawn suppressed).
     fn claim_rule_set_loop(&self, tag: &str) -> Option<(u64, std::sync::Arc<tokio::sync::Notify>)> {
-        let generation = *self.rule_sets_generation.lock().unwrap();
-        let mut loops = self.rule_set_loops.lock().unwrap();
+        let generation = *self.route.rule_sets_generation.lock().unwrap();
+        let mut loops = self.route.rule_set_loops.lock().unwrap();
         if loops.get(tag) == Some(&generation) {
             return None;
         }
         loops.insert(tag.to_string(), generation);
-        Some((generation, self.rule_sets_cancel.lock().unwrap().clone()))
+        Some((
+            generation,
+            self.route.rule_sets_cancel.lock().unwrap().clone(),
+        ))
     }
 
     fn spawn_local_rule_set_watcher(self: &Arc<Self>, tag: String) {
@@ -500,7 +503,8 @@ impl Engine {
                         "initial rule-set {tag} fetch failed: {error}; starting with empty rules, retrying in background"
                     ),
                 );
-                self.rule_sets_state
+                self.route
+                    .rule_sets_state
                     .lock()
                     .unwrap()
                     .entry(tag.to_string())
@@ -594,6 +598,7 @@ impl Engine {
 
     async fn refresh_rule_set_entry(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
         let gate = self
+            .route
             .rule_sets_fetch_locks
             .lock()
             .unwrap()
@@ -642,6 +647,7 @@ impl Engine {
         let client = self.resolve_http_client(&http_client, download_detour.as_deref())?;
         let url = url.replace("{tag}", tag);
         let etag = self
+            .route
             .rule_sets_state
             .lock()
             .unwrap()
@@ -663,7 +669,7 @@ impl Engine {
                     cache.save_rule_set(tag, &saved);
                 }
             }
-            if let Some(state) = self.rule_sets_state.lock().unwrap().get_mut(tag) {
+            if let Some(state) = self.route.rule_sets_state.lock().unwrap().get_mut(tag) {
                 state.last_updated = Some(now);
             }
             return Ok(());
@@ -750,7 +756,8 @@ impl Engine {
     }
 
     pub fn rule_set_loaded(&self, tag: &str) -> bool {
-        self.rule_sets_state
+        self.route
+            .rule_sets_state
             .lock()
             .unwrap()
             .get(tag)
@@ -758,7 +765,8 @@ impl Engine {
     }
 
     pub fn rule_set_last_updated(&self, tag: &str) -> Option<std::time::SystemTime> {
-        self.rule_sets_state
+        self.route
+            .rule_sets_state
             .lock()
             .unwrap()
             .get(tag)
@@ -782,7 +790,7 @@ impl Engine {
                 }
             }
         }
-        let state = self.rule_sets_state.lock().unwrap();
+        let state = self.route.rule_sets_state.lock().unwrap();
         let mut out = Vec::new();
         if let Some(state) = state.get(tag) {
             collect(&state.rules, &mut out);
@@ -830,7 +838,7 @@ impl Engine {
     /// before first load).
     pub(crate) fn rule_set_metadata(&self, tag: &str) -> Option<RuleSetMetadata> {
         self.rule_set_def(tag)?;
-        let state = self.rule_sets_state.lock().unwrap();
+        let state = self.route.rule_sets_state.lock().unwrap();
         Some(
             state
                 .get(tag)
@@ -846,7 +854,8 @@ impl Engine {
     /// previous rules stay installed.
     pub(crate) fn install_rule_set(&self, tag: &str, state: RuleSetState) -> Result<(), CoreError> {
         self.validate_rule_set_metadata_update(tag, RuleSetMetadata::of_rules(&state.rules))?;
-        self.rule_sets_state
+        self.route
+            .rule_sets_state
             .lock()
             .unwrap()
             .insert(tag.to_string(), state);
@@ -855,7 +864,8 @@ impl Engine {
     }
 
     pub fn rule_set_rule_count(&self, tag: &str) -> usize {
-        self.rule_sets_state
+        self.route
+            .rule_sets_state
             .lock()
             .unwrap()
             .get(tag)
@@ -866,7 +876,7 @@ impl Engine {
     /// Match a target against a loaded rule-set
     /// (route/rule/rule_item_rule_set.go).
     pub(crate) fn rule_set_matches(&self, tag: &str, target: &Target, match_source: bool) -> bool {
-        let state = self.rule_sets_state.lock().unwrap();
+        let state = self.route.rule_sets_state.lock().unwrap();
         let Some(state) = state.get(tag) else {
             return false;
         };
@@ -877,7 +887,7 @@ impl Engine {
     }
 
     pub(crate) fn geo_conditions_match(&self, c: &Conditions, target: &Target, host: &str) -> bool {
-        let db = self.geo_db.lock().unwrap();
+        let db = self.route.geo_db.lock().unwrap();
         if !c.geoip.is_empty() {
             let dest = target
                 .host

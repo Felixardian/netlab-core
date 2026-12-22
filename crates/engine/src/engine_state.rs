@@ -103,7 +103,23 @@ pub(crate) fn dns_rule_needs_gateway_mac(rule: &option::DnsRule) -> bool {
     }
 }
 
+/// Phase 3a (docs/architecture-phase3-audit.md §2/§5.1):
+/// Engine's 97 fields split by ownership into domain State
+/// sub-structures. Engine holds only the eight domain handles
+/// plus instance-lifecycle/host-hook fields; every field
+/// access goes through its domain handle, so each State can
+/// move with its methods into its domain crate in Phase
+/// 3b-3g. Pure move: field types, defaults, error and
+/// concurrency/cancellation semantics unchanged.
 pub struct Engine {
+    pub(crate) dns: EngineDnsState,
+    pub(crate) group: GroupState,
+    pub(crate) route: RouteState,
+    pub(crate) tunnel: TunnelState,
+    pub(crate) proto_cache: ProtoCacheState,
+    pub(crate) http_client: HttpClientState,
+    pub(crate) service: ServiceState,
+    pub(crate) platform: PlatformState,
     pub(crate) weak: Mutex<std::sync::Weak<Engine>>,
     pub(crate) options: Options,
     /// Per-box context scope (box.go service registrations):
@@ -117,7 +133,47 @@ pub struct Engine {
     /// (box.New eager-load gate), surfaced at start_services
     /// like `logger_error` because `new` is infallible.
     pub(crate) cert_store_error: Mutex<Option<String>>,
-    pub(crate) geo_db: Mutex<geo::GeoDb>,
+    pub(crate) logger: Arc<common::Logger>,
+    pub(crate) logger_error: Mutex<Option<String>>,
+    pub(crate) started_at: u64,
+    /// Host platform interface present (libbox ffi): clash
+    /// API /restart is not mounted then (clashapi/server.go
+    /// PlatformInterface check).
+    pub(crate) platform_host: AtomicBool,
+    /// adapter.ConfigChecker (cmd_run.go registers it only for
+    /// `sing-box run`): clash PUT /configs reload is mounted
+    /// only when a checker is installed; the checker re-reads
+    /// and prechecks the startup config files, then
+    /// `config_reload_notify` wakes the run loop like SIGHUP
+    /// (route/router.go Reload -> reloadChan).
+    pub(crate) config_reload_checker: Mutex<Option<host::ConfigReloadChecker>>,
+    pub(crate) config_reload_notify: Arc<tokio::sync::Notify>,
+    pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
+    pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
+}
+
+/// dns domain state (Phase 3a; 6 fields).
+pub(crate) struct EngineDnsState {
+    pub(crate) dns_state: dns::DnsState,
+    /// DNS rule UUIDs + disabled state, same abstractRule
+    /// mechanism (clash API lists DNS rules before route rules
+    /// and PUT /rules/{uuid} searches both).
+    pub(crate) dns_rule_uuids: Vec<String>,
+    pub(crate) dns_rule_disabled: Vec<std::sync::atomic::AtomicBool>,
+    /// resolved service per-link DNS state (SetLink* writes,
+    /// resolved DNS transport reads; service/resolved).
+    pub(crate) resolved_links: Arc<dns::ResolvedLinksState>,
+    /// libbox LocalDNSTransport host callback (Android local DNS
+    /// must not loop into the TUN through the system resolver).
+    pub(crate) local_dns_transport: Mutex<Option<common::LocalDnsTransport>>,
+    /// Host requires the platform local DNS transport (ffi sets
+    /// this on Android); a local server without the callback
+    /// then fails explicitly instead of self-looping.
+    pub(crate) require_local_dns_transport: AtomicBool,
+}
+
+/// group domain state (Phase 3a; 18 fields).
+pub(crate) struct GroupState {
     pub(crate) selections: Mutex<HashMap<String, String>>,
     /// Manual URLTest delays for selector/loadbalance groups
     /// (libbox URLTest probes any group; history shown in UI).
@@ -128,39 +184,11 @@ pub struct Engine {
     /// tombstone keeps clash `alive` truthful). Absent =
     /// never probed.
     pub(crate) urltest_history: Mutex<HashMap<String, Option<(i64, u16)>>>,
-    /// adapter.ConfigChecker (cmd_run.go registers it only for
-    /// `sing-box run`): clash PUT /configs reload is mounted
-    /// only when a checker is installed; the checker re-reads
-    /// and prechecks the startup config files, then
-    /// `config_reload_notify` wakes the run loop like SIGHUP
-    /// (route/router.go Reload -> reloadChan).
-    pub(crate) config_reload_checker: Mutex<Option<host::ConfigReloadChecker>>,
-    pub(crate) config_reload_notify: Arc<tokio::sync::Notify>,
     pub(crate) urltest: HashMap<String, Arc<urltest::UrlTestState>>,
     pub(crate) loadbalance: HashMap<String, Arc<urltest::LoadBalanceState>>,
     /// Existing connections per selector/urltest group, for
     /// interrupt_exist_connections (common/interrupt.Group).
     pub(crate) group_connections: Mutex<HashMap<String, Vec<GroupConnection>>>,
-    pub(crate) dns_state: dns::DnsState,
-    pub(crate) anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
-    pub(crate) mux_clients: Mutex<HashMap<String, Arc<transport::mux::MuxClient>>>,
-    pub(crate) vless_encryption:
-        Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessEncryption>>>>,
-    /// Per-inbound-tag VLESS decryption server instances; the
-    /// ticket/session table must persist across connections.
-    pub(crate) vless_decryption:
-        Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessDecryption>>>>,
-    pub(crate) ssh_clients: Mutex<HashMap<String, Arc<ssh::SshClient>>>,
-    pub(crate) snell_clients: Mutex<HashMap<String, Arc<snell::SnellClient>>>,
-    pub(crate) tor_clients:
-        tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<tor::TorClient>>>>>,
-    pub(crate) naive_clients: Mutex<HashMap<String, Arc<naive::NaiveClient>>>,
-    pub(crate) http_clients: Mutex<HashMap<String, Arc<protocol::HttpClient>>>,
-    /// Shared http_client transports by tag (common/httpclient
-    /// manager sharedTransports + implicit default): connection
-    /// pools, HTTP/2 fallback memory, HTTP/3 broken backoff.
-    pub(crate) http_transports: Mutex<HashMap<String, Arc<http_client::SharedHttpTransport>>>,
-    pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
     /// Provider-injected nodes by full tag (`<provider>/<node>`).
     pub(crate) dynamic: Mutex<HashMap<String, option::Outbound>>,
     /// Provider-injected endpoints by full tag (adapter/provider
@@ -196,6 +224,12 @@ pub struct Engine {
     /// watcher / health / initial retry), so close can join
     /// them instead of only cancelling and hoping.
     pub(crate) provider_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    pub(crate) provider_load_error: Mutex<Option<String>>,
+}
+
+/// route domain state (Phase 3a; 14 fields).
+pub(crate) struct RouteState {
+    pub(crate) geo_db: Mutex<geo::GeoDb>,
     pub(crate) rule_sets_state: ruleset::RuleSetsState,
     pub(crate) rule_sets_started: Mutex<bool>,
     /// Rule-set background lifecycle: one updater/watcher per
@@ -221,11 +255,6 @@ pub struct Engine {
     /// PUT /rules/{uuid} toggle). One entry per top-level rule.
     pub(crate) rule_uuids: Vec<String>,
     pub(crate) rule_disabled: Vec<std::sync::atomic::AtomicBool>,
-    /// DNS rule UUIDs + disabled state, same abstractRule
-    /// mechanism (clash API lists DNS rules before route rules
-    /// and PUT /rules/{uuid} searches both).
-    pub(crate) dns_rule_uuids: Vec<String>,
-    pub(crate) dns_rule_disabled: Vec<std::sync::atomic::AtomicBool>,
     /// Static find-process level from route.find_process and
     /// route/DNS rule conditions (route/router.go NewRouter),
     /// plus the loaded rule-sets' level (updateRuleSetFindProcessLevel).
@@ -235,54 +264,69 @@ pub struct Engine {
     /// with_host_environment resolves the system gateway
     /// MACs (route/network_environment.go update loop).
     pub(crate) needs_gateway_mac: bool,
-    pub(crate) provider_load_error: Mutex<Option<String>>,
+}
+
+/// tunnel domain state (Phase 3a; 9 fields).
+pub(crate) struct TunnelState {
     pub(crate) udp_sessions: Arc<udp::UdpSessions>,
-    pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<dyn adapter::Endpoint>>>,
-    /// Concrete tailscale endpoints by tag (same allocations
-    /// as in wg_clients) for the DNS transport / certificate
-    /// provider downcast.
-    pub(crate) tailscale_nodes: Mutex<HashMap<String, Arc<endpoint::tailscale::TailscaleEndpoint>>>,
-    pub(crate) logger: Arc<common::Logger>,
-    pub(crate) logger_error: Mutex<Option<String>>,
-    /// common/netns manager state: construction error
-    /// (box.New), holder command (`sing-box run` only),
-    /// created unshare holders, Initialize-stage latch.
-    pub(crate) netns_error: Mutex<Option<String>>,
-    pub(crate) netns_holder_args: Mutex<Vec<String>>,
-    pub(crate) netns_holders: Mutex<Vec<netns::NetnsHolder>>,
-    pub(crate) netns_started: Mutex<bool>,
-    /// Applied `set_system_proxy` guards (mixed/http inbounds,
-    /// IN-17); restored in reverse order on stop/drop.
-    pub(crate) system_proxies: Mutex<Vec<system_proxy::SystemProxyGuard>>,
-    pub(crate) clash_mode: Mutex<String>,
-    pub(crate) mode_list: Vec<String>,
-    pub(crate) cache_file: Mutex<Option<Arc<services::CacheFile>>>,
-    /// resolved service per-link DNS state (SetLink* writes,
-    /// resolved DNS transport reads; service/resolved).
-    pub(crate) resolved_links: Arc<dns::ResolvedLinksState>,
-    pub(crate) services_started: Mutex<bool>,
-    pub(crate) clash_api_addr: Mutex<Option<SocketAddr>>,
     pub(crate) connections: Mutex<HashMap<String, Arc<services::ConnectionInfo>>>,
     pub(crate) connection_seq: AtomicU64,
     pub(crate) traffic_up: Arc<AtomicU64>,
     pub(crate) traffic_down: Arc<AtomicU64>,
     /// v2ray_api stats counters by v2ray counter name.
     pub(crate) stats_counters: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    /// Closed connections retained for observability recent
+    /// queries (trafficcontrol closedConnections).
+    pub(crate) recent_connections: Mutex<std::collections::VecDeque<Arc<services::ConnectionInfo>>>,
+    /// Bridge outbound backends by tag (protocol/bridge),
+    /// started before TUN inbounds.
+    pub(crate) bridge_ports: Mutex<HashMap<String, Arc<dyn adapter::FlowPort>>>,
+    pub(crate) bridge_started: Mutex<bool>,
+}
+
+/// proto_cache domain state (Phase 3a; 11 fields).
+pub(crate) struct ProtoCacheState {
+    pub(crate) anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
+    pub(crate) mux_clients: Mutex<HashMap<String, Arc<transport::mux::MuxClient>>>,
+    pub(crate) vless_encryption:
+        Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessEncryption>>>>,
+    /// Per-inbound-tag VLESS decryption server instances; the
+    /// ticket/session table must persist across connections.
+    pub(crate) vless_decryption:
+        Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessDecryption>>>>,
+    pub(crate) ssh_clients: Mutex<HashMap<String, Arc<ssh::SshClient>>>,
+    pub(crate) snell_clients: Mutex<HashMap<String, Arc<snell::SnellClient>>>,
+    pub(crate) tor_clients:
+        tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<tor::TorClient>>>>>,
+    pub(crate) naive_clients: Mutex<HashMap<String, Arc<naive::NaiveClient>>>,
+    pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
+    pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<dyn adapter::Endpoint>>>,
+    /// Concrete tailscale endpoints by tag (same allocations
+    /// as in wg_clients) for the DNS transport / certificate
+    /// provider downcast.
+    pub(crate) tailscale_nodes: Mutex<HashMap<String, Arc<endpoint::tailscale::TailscaleEndpoint>>>,
+}
+
+/// http_client domain state (Phase 3a; 2 fields).
+pub(crate) struct HttpClientState {
+    pub(crate) http_clients: Mutex<HashMap<String, Arc<protocol::HttpClient>>>,
+    /// Shared http_client transports by tag (common/httpclient
+    /// manager sharedTransports + implicit default): connection
+    /// pools, HTTP/2 fallback memory, HTTP/3 broken backoff.
+    pub(crate) http_transports: Mutex<HashMap<String, Arc<http_client::SharedHttpTransport>>>,
+}
+
+/// service domain state (Phase 3a; 18 fields).
+pub(crate) struct ServiceState {
+    pub(crate) clash_mode: Mutex<String>,
+    pub(crate) mode_list: Vec<String>,
+    pub(crate) cache_file: Mutex<Option<Arc<services::CacheFile>>>,
+    pub(crate) services_started: Mutex<bool>,
+    pub(crate) clash_api_addr: Mutex<Option<SocketAddr>>,
     pub(crate) ntp_status: Mutex<services::NtpStatus>,
     /// Current NTP ticker generation's Close token (sing
     /// common/ntp Service.Close); None before start_ntp.
     pub(crate) ntp_close: Mutex<Option<Arc<services::NtpClose>>>,
-    pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
-    pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
-    pub(crate) owner_finder: Mutex<Option<host::OwnerFinder>>,
-    pub(crate) owner_cache: Mutex<HashMap<host::OwnerCacheKey, host::OwnerCacheValue>>,
-    /// libbox LocalDNSTransport host callback (Android local DNS
-    /// must not loop into the TUN through the system resolver).
-    pub(crate) local_dns_transport: Mutex<Option<common::LocalDnsTransport>>,
-    /// Host requires the platform local DNS transport (ffi sets
-    /// this on Android); a local server without the callback
-    /// then fails explicitly instead of self-looping.
-    pub(crate) require_local_dns_transport: AtomicBool,
     pub(crate) service_addrs: Mutex<HashMap<String, SocketAddr>>,
     pub(crate) ssm_states: Mutex<HashMap<String, Arc<service_runtime::SsmState>>>,
     pub(crate) oom_state: Arc<service_runtime::OomState>,
@@ -296,26 +340,30 @@ pub struct Engine {
     /// Dynamic usbip devices provided via ProvideUSBDevices,
     /// by usbip-server service tag.
     pub(crate) usbip_dynamic: Mutex<HashMap<String, Arc<service_runtime::UsbipDynamicHost>>>,
-    pub(crate) started_at: u64,
     /// experimental.observability state, constructed at
     /// start_services when enabled (observability.New).
     pub(crate) observability: Mutex<Option<Arc<services::ObservabilityState>>>,
-    /// Host platform interface present (libbox ffi): clash
-    /// API /restart is not mounted then (clashapi/server.go
-    /// PlatformInterface check).
-    pub(crate) platform_host: AtomicBool,
     pub(crate) restart_in_progress: AtomicBool,
     /// clash_api external UI download state (server.go
     /// lastEtag/lastUpdated + updateAccess).
     pub(crate) external_ui_state: Mutex<services::ExternalUiState>,
     pub(crate) external_ui_lock: tokio::sync::Mutex<()>,
-    /// Closed connections retained for observability recent
-    /// queries (trafficcontrol closedConnections).
-    pub(crate) recent_connections: Mutex<std::collections::VecDeque<Arc<services::ConnectionInfo>>>,
-    /// Bridge outbound backends by tag (protocol/bridge),
-    /// started before TUN inbounds.
-    pub(crate) bridge_ports: Mutex<HashMap<String, Arc<dyn adapter::FlowPort>>>,
-    pub(crate) bridge_started: Mutex<bool>,
+}
+
+/// platform domain state (Phase 3a; 7 fields).
+pub(crate) struct PlatformState {
+    /// common/netns manager state: construction error
+    /// (box.New), holder command (`sing-box run` only),
+    /// created unshare holders, Initialize-stage latch.
+    pub(crate) netns_error: Mutex<Option<String>>,
+    pub(crate) netns_holder_args: Mutex<Vec<String>>,
+    pub(crate) netns_holders: Mutex<Vec<netns::NetnsHolder>>,
+    pub(crate) netns_started: Mutex<bool>,
+    /// Applied `set_system_proxy` guards (mixed/http inbounds,
+    /// IN-17); restored in reverse order on stop/drop.
+    pub(crate) system_proxies: Mutex<Vec<system_proxy::SystemProxyGuard>>,
+    pub(crate) owner_finder: Mutex<Option<host::OwnerFinder>>,
+    pub(crate) owner_cache: Mutex<HashMap<host::OwnerCacheKey, host::OwnerCacheValue>>,
 }
 
 // ---- group connection interruption (common/interrupt) ----
@@ -642,12 +690,12 @@ impl Drop for Engine {
         // values still equal to ours).
         // NTP Close hook: stop the ticker loop now rather
         // than at its next wake check.
-        if let Ok(guard) = self.ntp_close.lock() {
+        if let Ok(guard) = self.service.ntp_close.lock() {
             if let Some(close) = guard.as_ref() {
                 close.close();
             }
         }
-        if let Ok(mut guards) = self.system_proxies.lock() {
+        if let Ok(mut guards) = self.platform.system_proxies.lock() {
             for guard in guards.drain(..).collect::<Vec<_>>().iter().rev() {
                 guard.restore();
             }

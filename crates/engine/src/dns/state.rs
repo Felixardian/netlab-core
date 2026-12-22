@@ -20,7 +20,7 @@ pub(crate) struct FlightGuard {
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
-        let mut inflight = self.engine.dns_state.inflight.lock().unwrap();
+        let mut inflight = self.engine.dns.dns_state.inflight.lock().unwrap();
         if inflight
             .get(&self.key)
             .is_some_and(|current| current.same_channel(&self.sender))
@@ -41,6 +41,7 @@ pub(crate) struct RefreshGuard {
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
         self.engine
+            .dns
             .dns_state
             .refreshing
             .lock()

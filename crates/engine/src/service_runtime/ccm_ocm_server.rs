@@ -268,6 +268,7 @@ pub(crate) async fn start_credential_proxy(
         detour: service.detour.clone(),
         upstream_override: Mutex::new(
             engine
+                .service
                 .credential_proxy_upstream
                 .lock()
                 .unwrap()

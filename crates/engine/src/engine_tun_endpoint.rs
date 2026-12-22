@@ -99,7 +99,7 @@ impl Engine {
     /// (lazy registry) have no session to terminate.
     pub async fn close_endpoints(&self) {
         let nodes: Vec<Arc<dyn adapter::Endpoint>> = {
-            let clients = self.wg_clients.lock().await;
+            let clients = self.proto_cache.wg_clients.lock().await;
             clients.values().cloned().collect()
         };
         let mut tasks = Vec::new();
@@ -280,7 +280,7 @@ impl Engine {
                     // service is absent; ours stays None=0
                     // until the timer runs).
                     if channel.memory_pressure.is_none() {
-                        channel.memory_pressure = Some(self.oom_state.pressure.clone());
+                        channel.memory_pressure = Some(self.service.oom_state.pressure.clone());
                     }
                     let ctx: Arc<dyn DialContext> = self.clone();
                     proto::inbound::tun::start_tun_platform_applied(
@@ -326,7 +326,7 @@ impl Engine {
         mut channel: adapter::PacketChannel,
     ) -> Result<proto::inbound::tun::TunHandle, CoreError> {
         if channel.memory_pressure.is_none() {
-            channel.memory_pressure = Some(self.oom_state.pressure.clone());
+            channel.memory_pressure = Some(self.service.oom_state.pressure.clone());
         }
         let options = self
             .tun_options(tag)
@@ -348,12 +348,22 @@ impl Engine {
         if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
             return Some(endpoint.clone());
         }
-        self.dynamic_endpoints.lock().unwrap().get(tag).cloned()
+        self.group
+            .dynamic_endpoints
+            .lock()
+            .unwrap()
+            .get(tag)
+            .cloned()
     }
 
     pub(crate) fn is_endpoint(&self, tag: &str) -> bool {
         self.options.endpoints.iter().any(|e| e.tag == tag)
-            || self.dynamic_endpoints.lock().unwrap().contains_key(tag)
+            || self
+                .group
+                .dynamic_endpoints
+                .lock()
+                .unwrap()
+                .contains_key(tag)
     }
 
     /// Lazily start (once) and return the endpoint node
@@ -362,11 +372,11 @@ impl Engine {
         self: &Arc<Self>,
         tag: &str,
     ) -> Result<Arc<dyn adapter::Endpoint>, CoreError> {
-        let mut clients = self.wg_clients.lock().await;
-        if self.stale_endpoints.lock().unwrap().remove(tag) {
+        let mut clients = self.proto_cache.wg_clients.lock().await;
+        if self.group.stale_endpoints.lock().unwrap().remove(tag) {
             clients.remove(tag);
-            self.tailscale_nodes.lock().unwrap().remove(tag);
-            self.vpn_auth_brokers.lock().unwrap().remove(tag);
+            self.proto_cache.tailscale_nodes.lock().unwrap().remove(tag);
+            self.service.vpn_auth_brokers.lock().unwrap().remove(tag);
         }
         if let Some(endpoint) = clients.get(tag) {
             return Ok(endpoint.clone());
@@ -377,7 +387,7 @@ impl Engine {
         let endpoint = &endpoint;
         // api Subscribe*Status record: connecting until the
         // synchronous tunnel setup returns.
-        self.endpoint_status.lock().unwrap().insert(
+        self.service.endpoint_status.lock().unwrap().insert(
             tag.to_string(),
             service_runtime::EndpointStatusRecord {
                 state: "connecting".into(),
@@ -403,7 +413,8 @@ impl Engine {
                 _ => unreachable!(),
             }
             let broker = adapter::AuthChallengeBroker::new();
-            self.vpn_auth_brokers
+            self.service
+                .vpn_auth_brokers
                 .lock()
                 .unwrap()
                 .insert(tag.to_string(), broker.clone());
@@ -478,6 +489,7 @@ impl Engine {
                 // tag; stale generations must not overwrite
                 // the status record.
                 let current = engine
+                    .service
                     .vpn_auth_brokers
                     .lock()
                     .unwrap()
@@ -496,7 +508,7 @@ impl Engine {
                                     }
                                 }
                             }
-                            engine.endpoint_status.lock().unwrap().insert(
+                            engine.service.endpoint_status.lock().unwrap().insert(
                                 tag_owned.clone(),
                                 service_runtime::EndpointStatusRecord {
                                     state: "connected".into(),
@@ -512,7 +524,7 @@ impl Engine {
                     }
                     Err(error) => {
                         if current {
-                            engine.endpoint_status.lock().unwrap().insert(
+                            engine.service.endpoint_status.lock().unwrap().insert(
                                 tag_owned.clone(),
                                 service_runtime::EndpointStatusRecord {
                                     state: "error".into(),
@@ -683,7 +695,8 @@ impl Engine {
                             .iter()
                             .map(|ip| format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
                             .collect();
-                        self.tailscale_nodes
+                        self.proto_cache
+                            .tailscale_nodes
                             .lock()
                             .unwrap()
                             .insert(tag.to_string(), node.clone());
@@ -696,7 +709,7 @@ impl Engine {
         let (node, addresses, mtu) = match started {
             Ok(started) => started,
             Err(error) => {
-                self.endpoint_status.lock().unwrap().insert(
+                self.service.endpoint_status.lock().unwrap().insert(
                     tag.to_string(),
                     service_runtime::EndpointStatusRecord {
                         state: "error".into(),
@@ -723,7 +736,7 @@ impl Engine {
                 }
             }
         }
-        self.endpoint_status.lock().unwrap().insert(
+        self.service.endpoint_status.lock().unwrap().insert(
             tag.to_string(),
             service_runtime::EndpointStatusRecord {
                 state: "connected".into(),
@@ -759,6 +772,7 @@ impl Engine {
         // dial (deviation: official UpdateNodes starts them during
         // the update and rolls back on failure).
         let mut dynamic: Vec<String> = self
+            .group
             .dynamic_endpoints
             .lock()
             .unwrap()
@@ -795,7 +809,8 @@ impl Engine {
             return Err(msg(format!("endpoint is not Tailscale: {tag}")));
         }
         self.endpoint_node(tag).await?;
-        self.tailscale_nodes
+        self.proto_cache
+            .tailscale_nodes
             .lock()
             .unwrap()
             .get(tag)

@@ -85,7 +85,7 @@ impl Engine {
     /// Cached for a second like the official debounce.
     pub(crate) fn network_environment(&self) -> u64 {
         {
-            let cache = self.dns_state.network_env.lock().unwrap();
+            let cache = self.dns.dns_state.network_env.lock().unwrap();
             if let Some((at, value)) = *cache {
                 if at.elapsed() < Duration::from_secs(1) {
                     return value;
@@ -94,7 +94,7 @@ impl Engine {
         }
         let gateways = system_gateways();
         let (ssid, bssid) = {
-            let env = self.host_environment.lock().unwrap();
+            let env = self.route.host_environment.lock().unwrap();
             (env.wifi_ssid.clone(), env.wifi_bssid.clone())
         };
         let mut options: Vec<String> = Vec::new();
@@ -123,7 +123,7 @@ impl Engine {
         } else {
             environment_hash(&options, 0)
         };
-        *self.dns_state.network_env.lock().unwrap() = Some((Instant::now(), value));
+        *self.dns.dns_state.network_env.lock().unwrap() = Some((Instant::now(), value));
         value
     }
 
@@ -131,7 +131,7 @@ impl Engine {
     /// Config.Signature): server addresses then search
     /// domains, nothing else.
     pub(crate) fn resolv_signature(&self) -> Vec<String> {
-        self.dns_state.resolv_config().signature()
+        self.dns.dns_state.resolv_config().signature()
     }
 
     /// local.go Environment: the resolved scope signature
@@ -143,9 +143,16 @@ impl Engine {
     /// exchange, which only partitions the cache.
     pub(crate) fn local_environment(&self, prefer_go: bool) -> Vec<String> {
         if !prefer_go {
-            let config = self.dns_state.resolv_config();
+            let config = self.dns.dns_state.resolv_config();
             if config.systemd_resolved {
-                if let Some(set) = &self.dns_state.resolved_client.lock().unwrap().server_set {
+                if let Some(set) = &self
+                    .dns
+                    .dns_state
+                    .resolved_client
+                    .lock()
+                    .unwrap()
+                    .server_set
+                {
                     return set.signature.clone();
                 }
             }
@@ -166,7 +173,7 @@ impl Engine {
             DnsServerKind::Local { prefer_go, .. } => self.local_environment(*prefer_go),
             DnsServerKind::Dhcp { interface, .. } => {
                 let key = interface.as_deref().unwrap_or_default();
-                match self.dns_state.dhcp.lock().unwrap().get(key) {
+                match self.dns.dns_state.dhcp.lock().unwrap().get(key) {
                     Some(state) if state.error.is_none() => state
                         .servers
                         .iter()
@@ -187,7 +194,7 @@ impl Engine {
     /// resolved transport Environment (service/resolved/
     /// transport.go): per-link entries sorted by ifindex.
     pub(crate) fn resolved_environment(&self) -> Vec<String> {
-        let links = self.resolved_links.links.lock().unwrap();
+        let links = self.dns.resolved_links.links.lock().unwrap();
         let mut indexes: Vec<i32> = links.keys().copied().collect();
         indexes.sort_unstable();
         let mut entries = Vec::new();
@@ -262,7 +269,7 @@ impl Engine {
             .map(|q| q.name.trim_end_matches('.').to_ascii_lowercase())
             .unwrap_or_default();
         let selected: Option<ResolvedLinkState> = {
-            let links = self.resolved_links.links.lock().unwrap();
+            let links = self.dns.resolved_links.links.lock().unwrap();
             let mut best: Option<(usize, &ResolvedLinkState)> = None;
             for link in links.values() {
                 for (domain, routing_only) in &link.domains {
@@ -292,6 +299,7 @@ impl Engine {
                 Some((_, link)) => Some(link.clone()),
                 None if accept_default_resolvers => {
                     let sequence = self
+                        .dns
                         .resolved_links
                         .default_route_sequence
                         .lock()

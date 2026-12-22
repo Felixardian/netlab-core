@@ -103,7 +103,7 @@ impl Engine {
         // idle): the failure must not surface as a DNS error.
         for attempt in 0..2 {
             let pooled = if attempt == 0 {
-                let mut pool = self.dns_state.doh_pool.lock().unwrap();
+                let mut pool = self.dns.dns_state.doh_pool.lock().unwrap();
                 pool.get_mut(&pool_key).and_then(|idle| {
                     while let Some((since, stream)) = idle.pop() {
                         if since.elapsed() < Duration::from_secs(60) {
@@ -179,7 +179,7 @@ impl Engine {
                         return Err(msg("dns: https response question does not match query"));
                     }
                     if reusable {
-                        let mut pool = self.dns_state.doh_pool.lock().unwrap();
+                        let mut pool = self.dns.dns_state.doh_pool.lock().unwrap();
                         let idle = pool.entry(pool_key).or_default();
                         if idle.len() < 4 {
                             idle.push((Instant::now(), conn));
@@ -195,7 +195,12 @@ impl Engine {
                         // so each query does not burn one; the
                         // fresh retry dials again.
                         if error_class(&error.to_string()) == "timeout" {
-                            self.dns_state.doh_pool.lock().unwrap().remove(&pool_key);
+                            self.dns
+                                .dns_state
+                                .doh_pool
+                                .lock()
+                                .unwrap()
+                                .remove(&pool_key);
                         }
                         continue;
                     }

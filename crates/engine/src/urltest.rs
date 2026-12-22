@@ -582,6 +582,7 @@ fn endpoint_type_name(engine: &Engine, tag: &str) -> Option<&'static str> {
         return Some(endpoint.type_name());
     }
     engine
+        .group
         .dynamic_endpoints
         .lock()
         .unwrap()
@@ -726,7 +727,7 @@ impl Engine {
         members: &[String],
         network: &str,
     ) -> String {
-        if let Some(state) = self.urltest.get(tag) {
+        if let Some(state) = self.group.urltest.get(tag) {
             let selected = if network == "udp" {
                 state.selected_udp.lock().unwrap().clone()
             } else {
@@ -759,11 +760,11 @@ impl Engine {
     /// background loops run. Official Touch is per-group on dial; we do
     /// not track the dial path here, so all groups are touched.
     pub(crate) fn urltest_touch(self: &Arc<Self>) {
-        for (tag, state) in &self.urltest {
+        for (tag, state) in &self.group.urltest {
             *state.last_active.lock().unwrap() = Instant::now();
             self.urltest_ensure_loop(tag.clone(), state.clone(), true);
         }
-        for (tag, state) in &self.loadbalance {
+        for (tag, state) in &self.group.loadbalance {
             *state.last_active.lock().unwrap() = Instant::now();
             self.loadbalance_ensure_loop(tag.clone(), state.clone(), true);
         }
@@ -820,7 +821,7 @@ impl Engine {
         self: &Arc<Self>,
         group: &str,
     ) -> Result<HashMap<String, u16>, CoreError> {
-        if let Some(state) = self.urltest.get(group).cloned() {
+        if let Some(state) = self.group.urltest.get(group).cloned() {
             *state.last_active.lock().unwrap() = Instant::now();
             // Manual URLTest(ctx) is force=true with no overall
             // deadline (protocol/group/urltest.go URLTest).
@@ -847,7 +848,8 @@ impl Engine {
     }
 
     pub fn manual_delays(&self, group: &str) -> HashMap<String, u16> {
-        self.manual_delays
+        self.group
+            .manual_delays
             .lock()
             .unwrap()
             .get(group)
@@ -862,27 +864,30 @@ impl Engine {
     /// http included — is probed; only selector groups use
     /// the query url.
     pub(crate) fn group_test_link(&self, group: &str) -> Option<String> {
-        if let Some(state) = self.urltest.get(group) {
+        if let Some(state) = self.group.urltest.get(group) {
             return Some(state.url.clone());
         }
-        self.loadbalance.get(group).map(|s| s.url.clone())
+        self.group.loadbalance.get(group).map(|s| s.url.clone())
     }
 
     pub fn urltest_latencies(&self, group: &str) -> HashMap<String, u16> {
-        self.urltest
+        self.group
+            .urltest
             .get(group)
             .map(|s| s.latencies.lock().unwrap().clone())
             .unwrap_or_default()
     }
 
     pub fn urltest_selected(&self, group: &str) -> Option<String> {
-        self.urltest
+        self.group
+            .urltest
             .get(group)
             .and_then(|s| s.selected_tcp.lock().unwrap().clone())
     }
 
     pub fn urltest_selected_udp(&self, group: &str) -> Option<String> {
-        self.urltest
+        self.group
+            .urltest
             .get(group)
             .and_then(|s| s.selected_udp.lock().unwrap().clone())
     }
@@ -1259,7 +1264,7 @@ impl Engine {
                                     Arc::new(Mutex::new([group.clone()].into_iter().collect()));
                                 let (snapshot, outcomes) = match engine.kind_clone(&group) {
                                     Some(OutboundKind::UrlTest { .. }) => {
-                                        match engine.urltest.get(&group).cloned() {
+                                        match engine.group.urltest.get(&group).cloned() {
                                             Some(state)
                                                 if !state.checking.swap(true, Ordering::SeqCst) =>
                                             {
@@ -1275,7 +1280,7 @@ impl Engine {
                                             _ => (HashMap::new(), ProbeOutcomes::new()),
                                         }
                                     }
-                                    _ => match engine.loadbalance.get(&group).cloned() {
+                                    _ => match engine.group.loadbalance.get(&group).cloned() {
                                         Some(state)
                                             if !state.checking.swap(true, Ordering::SeqCst) =>
                                         {
@@ -1445,7 +1450,7 @@ impl Engine {
         let group_owned = group.to_string();
         let backfill = move |member: &str, delay: Option<u16>| {
             {
-                let mut manual = engine.manual_delays.lock().unwrap();
+                let mut manual = engine.group.manual_delays.lock().unwrap();
                 for key in [group_owned.as_str(), "__clash__"] {
                     let entry = manual.entry(key.to_string()).or_default();
                     match delay {
@@ -1458,7 +1463,7 @@ impl Engine {
                     }
                 }
             }
-            if let Some(state) = engine.urltest.get(&group_owned) {
+            if let Some(state) = engine.group.urltest.get(&group_owned) {
                 let mut latencies = state.latencies.lock().unwrap();
                 match delay {
                     Some(delay) => {
@@ -1469,7 +1474,7 @@ impl Engine {
                     }
                 }
             }
-            if let Some(state) = engine.loadbalance.get(&group_owned) {
+            if let Some(state) = engine.group.loadbalance.get(&group_owned) {
                 let mut latencies = state.latencies.lock().unwrap();
                 match delay {
                     Some(delay) => {
@@ -1481,14 +1486,14 @@ impl Engine {
                 }
             }
         };
-        let outcomes = if let Some(state) = self.urltest.get(group).cloned() {
+        let outcomes = if let Some(state) = self.group.urltest.get(group).cloned() {
             // Own configured link; the query url is ignored
             // for urltest groups (getGroupDelay URLTest(ctx)).
             let (_, outcomes) = self
                 .urltest_run(group, &state, true, deadline, Some(&backfill))
                 .await?;
             outcomes
-        } else if let Some(state) = self.loadbalance.get(group).cloned() {
+        } else if let Some(state) = self.group.loadbalance.get(group).cloned() {
             let (_, outcomes) = self
                 .loadbalance_run(group, &state, true, deadline, Some(&backfill))
                 .await?;
@@ -1582,6 +1587,7 @@ impl Engine {
         group: &str,
     ) -> Result<HashMap<String, u16>, CoreError> {
         let state = self
+            .group
             .loadbalance
             .get(group)
             .ok_or_else(|| msg(format!("{group} is not a loadbalance group")))?
@@ -1595,7 +1601,8 @@ impl Engine {
     }
 
     pub fn loadbalance_latencies(&self, group: &str) -> HashMap<String, u16> {
-        self.loadbalance
+        self.group
+            .loadbalance
             .get(group)
             .map(|s| s.latencies.lock().unwrap().clone())
             .unwrap_or_default()
@@ -1695,7 +1702,7 @@ impl Engine {
         network: &str,
         key: Option<&(String, String)>,
     ) -> String {
-        let Some(state) = self.loadbalance.get(tag) else {
+        let Some(state) = self.group.loadbalance.get(tag) else {
             return members[0].clone();
         };
         let latencies = state.latencies.lock().unwrap();
@@ -2066,7 +2073,7 @@ impl Engine {
     /// Selector persistence for the SBR host interface: export current
     /// selections (only explicitly selected groups).
     pub fn selections(&self) -> HashMap<String, String> {
-        self.selections.lock().unwrap().clone()
+        self.group.selections.lock().unwrap().clone()
     }
 
     /// Restore selections atomically: validate every entry first
@@ -2088,7 +2095,7 @@ impl Engine {
         if !problems.is_empty() {
             return Err(msg(problems.join("; ")));
         }
-        *self.selections.lock().unwrap() = selections;
+        *self.group.selections.lock().unwrap() = selections;
         Ok(())
     }
 }
@@ -2533,7 +2540,7 @@ mod probe_diag_tests {
              "url":"http://127.0.0.1:1/"}
         ]}"#,
         );
-        let state = engine.urltest.get("auto").cloned().unwrap();
+        let state = engine.group.urltest.get("auto").cloned().unwrap();
         state.checking.store(true, Ordering::SeqCst);
         let started = Instant::now();
         let (snapshot, outcomes) = engine
@@ -2554,7 +2561,7 @@ mod probe_diag_tests {
         ]}"#,
         );
         engine.record_urltest_history("direct", Some(42));
-        let state = engine.urltest.get("auto").cloned().unwrap();
+        let state = engine.group.urltest.get("auto").cloned().unwrap();
         let (snapshot, outcomes) = engine
             .urltest_run("auto", &state, false, None, None)
             .await

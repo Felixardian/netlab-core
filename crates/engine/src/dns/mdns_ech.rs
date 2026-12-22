@@ -200,6 +200,7 @@ impl Engine {
     ) -> Result<Vec<u8>, CoreError> {
         let name = query_name.trim_end_matches('.').to_string();
         if let Some((expiry, cached)) = self
+            .dns
             .dns_state
             .ech
             .lock()
@@ -262,7 +263,7 @@ impl Engine {
             }
             if let Some(ech) = parse_svcb_ech(&record.rdata) {
                 if !ech.is_empty() {
-                    self.dns_state.ech.lock().unwrap().insert(
+                    self.dns.dns_state.ech.lock().unwrap().insert(
                         name.to_ascii_lowercase(),
                         (
                             Instant::now() + Duration::from_secs(record.ttl as u64),
@@ -287,7 +288,7 @@ impl Engine {
             .iter()
             .find(|o| o.tag == tag)
             .cloned()
-            .or_else(|| self.dynamic.lock().unwrap().get(tag).cloned())?;
+            .or_else(|| self.group.dynamic.lock().unwrap().get(tag).cloned())?;
         option::outbound_domain_resolver_mut(&mut outbound.kind).and_then(|slot| slot.clone())
     }
 

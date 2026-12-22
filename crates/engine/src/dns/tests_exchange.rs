@@ -844,7 +844,7 @@ async fn local_prefer_go_and_detour_use_resolv_conf_raw() {
             r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],"dns":{{"servers":[{local}],"final":"local","disable_cache":true}}}}"#
         );
         let engine = Engine::new(option::parse(&config).unwrap());
-        *engine.dns_state.resolv.lock().unwrap() = Some(ResolvCache {
+        *engine.dns.dns_state.resolv.lock().unwrap() = Some(ResolvCache {
             config: Arc::new(ResolvConfig {
                 servers: vec![SocketAddr::from(([127, 0, 0, 1], upstream.port))],
                 attempts: 1,
@@ -921,7 +921,7 @@ async fn resolved_transport_selects_link_by_routing_domain() {
         "final":"r","disable_cache":true}}"#;
     let engine = Engine::new(option::parse(config).unwrap());
     {
-        let mut links = engine.resolved_links.links.lock().unwrap();
+        let mut links = engine.dns.resolved_links.links.lock().unwrap();
         links.insert(
             2,
             ResolvedLinkState {
@@ -967,7 +967,7 @@ async fn resolved_transport_dials_with_link_bind_interface() {
         "final":"r","disable_cache":true}}"#;
     let engine = Engine::new(option::parse(config).unwrap());
     let seed = |name: &str| {
-        let mut links = engine.resolved_links.links.lock().unwrap();
+        let mut links = engine.dns.resolved_links.links.lock().unwrap();
         links.insert(
             1,
             ResolvedLinkState {
@@ -1528,7 +1528,7 @@ fn per_instance_log_tags_reach_entries() {
 // ---- D27 local default resolver (local.go ExchangeAsync) ----
 
 fn seed_resolv(engine: &Engine, config: ResolvConfig) {
-    *engine.dns_state.resolv.lock().unwrap() = Some(ResolvCache {
+    *engine.dns.dns_state.resolv.lock().unwrap() = Some(ResolvCache {
         config: Arc::new(config),
         mod_time: None,
         checked: Instant::now(),
@@ -1765,7 +1765,7 @@ async fn local_resolved_scope_exchange_and_servfail_advance() {
         servers: vec![server(failing.port), server(working.port)],
     }]));
     {
-        let mut state = engine.dns_state.resolved_client.lock().unwrap();
+        let mut state = engine.dns.dns_state.resolved_client.lock().unwrap();
         state.bus_available = Some(true);
         state.server_set = Some(set.clone());
         state.seeded = true;

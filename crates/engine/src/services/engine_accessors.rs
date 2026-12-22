@@ -37,7 +37,12 @@ impl Engine {
             return common::instance_log_tag("outbound", kind.type_name(), tag);
         }
         if self.options.endpoints.iter().any(|e| e.tag == tag)
-            || self.dynamic_endpoints.lock().unwrap().contains_key(tag)
+            || self
+                .group
+                .dynamic_endpoints
+                .lock()
+                .unwrap()
+                .contains_key(tag)
         {
             return self.endpoint_log_tag(tag);
         }
@@ -48,7 +53,7 @@ impl Engine {
         if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
             return common::instance_log_tag("endpoint", endpoint.type_name(), tag);
         }
-        if let Some(endpoint) = self.dynamic_endpoints.lock().unwrap().get(tag) {
+        if let Some(endpoint) = self.group.dynamic_endpoints.lock().unwrap().get(tag) {
             return common::instance_log_tag("endpoint", endpoint.type_name(), tag);
         }
         format!("endpoint[{tag}]")
@@ -77,11 +82,11 @@ impl Engine {
 
     /// Current clash mode (experimental/clashmode Manager.Mode).
     pub fn clash_mode(&self) -> String {
-        self.clash_mode.lock().unwrap().clone()
+        self.service.clash_mode.lock().unwrap().clone()
     }
 
     pub fn clash_mode_list(&self) -> Vec<String> {
-        self.mode_list.clone()
+        self.service.mode_list.clone()
     }
 
     /// experimental/clashmode Manager.SetMode: unknown mode is a
@@ -89,6 +94,7 @@ impl Engine {
     /// and the mode persisted to cache_file when present.
     pub fn set_clash_mode(&self, new_mode: &str) {
         let canonical = self
+            .service
             .mode_list
             .iter()
             .find(|m| m.eq_ignore_ascii_case(new_mode))
@@ -97,7 +103,7 @@ impl Engine {
             return;
         };
         {
-            let mut mode = self.clash_mode.lock().unwrap();
+            let mut mode = self.service.clash_mode.lock().unwrap();
             if *mode == canonical {
                 return;
             }
@@ -119,7 +125,7 @@ impl Engine {
     }
 
     pub(crate) fn cache_file(&self) -> Option<Arc<CacheFile>> {
-        self.cache_file.lock().unwrap().clone()
+        self.service.cache_file.lock().unwrap().clone()
     }
 
     /// dns/router.go ClearCache: in-memory cache + reverse
@@ -129,7 +135,7 @@ impl Engine {
     /// switch, resolved FlushCaches, UI) goes through here
     /// so the persistent bucket is never left behind.
     pub fn clear_dns_cache(&self) {
-        self.dns_state.clear_cache();
+        self.dns.dns_state.clear_cache();
         if let Some(cache) = self.cache_file() {
             cache.clear_dns_cache();
         }
@@ -137,13 +143,13 @@ impl Engine {
 
     pub fn traffic_totals(&self) -> (u64, u64) {
         (
-            self.traffic_up.load(Ordering::Relaxed),
-            self.traffic_down.load(Ordering::Relaxed),
+            self.tunnel.traffic_up.load(Ordering::Relaxed),
+            self.tunnel.traffic_down.load(Ordering::Relaxed),
         )
     }
 
     pub fn ntp_status(&self) -> NtpStatus {
-        self.ntp_status.lock().unwrap().clone()
+        self.service.ntp_status.lock().unwrap().clone()
     }
 
     /// Upstream TimeService.TimeFunc (sing `common/ntp`
@@ -168,7 +174,7 @@ impl Engine {
     /// Bound clash_api address once started (external_controller
     /// may use port 0 in tests; upstream requires a real port).
     pub fn clash_api_addr(&self) -> Option<SocketAddr> {
-        *self.clash_api_addr.lock().unwrap()
+        *self.service.clash_api_addr.lock().unwrap()
     }
 
     /// Everything configured whose runtime is not ported yet.

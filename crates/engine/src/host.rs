@@ -145,7 +145,8 @@ impl Engine {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        self.urltest_history
+        self.group
+            .urltest_history
             .lock()
             .unwrap()
             .insert(tag.to_string(), delay.map(|d| (now_ms, d)));
@@ -154,12 +155,12 @@ impl Engine {
     /// `None` outer = never probed; `Some(None)` = last probe
     /// failed; `Some(Some((unix_ms, delay)))` = last success.
     pub(crate) fn urltest_history_entry(&self, tag: &str) -> Option<Option<(i64, u16)>> {
-        self.urltest_history.lock().unwrap().get(tag).copied()
+        self.group.urltest_history.lock().unwrap().get(tag).copied()
     }
 
     pub fn set_owner_finder(&self, finder: Option<OwnerFinder>) {
-        *self.owner_finder.lock().unwrap() = finder;
-        self.owner_cache.lock().unwrap().clear();
+        *self.platform.owner_finder.lock().unwrap() = finder;
+        self.platform.owner_cache.lock().unwrap().clear();
     }
 
     pub(crate) fn fire_clash_mode_hook(&self, mode: &str) {
@@ -186,7 +187,7 @@ impl Engine {
                 outbound_type: outbound_type_name(&o.kind).to_string(),
             })
             .collect();
-        let dynamic = self.dynamic.lock().unwrap();
+        let dynamic = self.group.dynamic.lock().unwrap();
         let mut nodes: Vec<OutboundInfo> = dynamic
             .values()
             .map(|o| OutboundInfo {
@@ -202,7 +203,7 @@ impl Engine {
                 outbound_type: endpoint.type_name().to_string(),
             });
         }
-        let dynamic_endpoints = self.dynamic_endpoints.lock().unwrap();
+        let dynamic_endpoints = self.group.dynamic_endpoints.lock().unwrap();
         let mut endpoint_nodes: Vec<OutboundInfo> = dynamic_endpoints
             .values()
             .map(|e| OutboundInfo {
@@ -229,6 +230,7 @@ impl Engine {
             let members = self.group_members(&outbound.tag);
             let selected = match group_type {
                 "selector" => self
+                    .group
                     .selections
                     .lock()
                     .unwrap()
@@ -323,7 +325,8 @@ impl Engine {
 
     /// Tracked connections (libbox `CommandConnections`).
     pub fn connections_info(&self) -> Vec<ConnectionSnapshot> {
-        self.connections
+        self.tunnel
+            .connections
             .lock()
             .unwrap()
             .values()
@@ -345,7 +348,7 @@ impl Engine {
     /// Close one tracked connection by id (libbox
     /// `CommandClient.CloseConnection`); false when unknown.
     pub fn close_connection(&self, id: &str) -> bool {
-        match self.connections.lock().unwrap().get(id) {
+        match self.tunnel.connections.lock().unwrap().get(id) {
             Some(info) => {
                 info.closed.store(true, Ordering::Relaxed);
                 true
@@ -355,7 +358,7 @@ impl Engine {
     }
 
     pub fn close_all_connections(&self) {
-        for info in self.connections.lock().unwrap().values() {
+        for info in self.tunnel.connections.lock().unwrap().values() {
             info.closed.store(true, Ordering::Relaxed);
         }
     }

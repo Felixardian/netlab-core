@@ -63,7 +63,7 @@ impl Engine {
         }
         let mut resp = query.response_to(0);
         {
-            let mut state = self.dns_state.fakeip.lock().unwrap();
+            let mut state = self.dns.dns_state.fakeip.lock().unwrap();
             let ip = state.allocate(domain, question.qtype, base, prefix, bits);
             match ip {
                 IpAddr::V4(ip) => resp.answers.push(Record::a(&question.name, 600, ip)),
@@ -74,7 +74,7 @@ impl Engine {
         // (experimental/cachefile/fakeip.go).
         if let Some(cache_file) = self.cache_file() {
             if cache_file.store_fakeip {
-                let (map, next4, next6) = self.dns_state.fakeip_snapshot();
+                let (map, next4, next6) = self.dns.dns_state.fakeip_snapshot();
                 cache_file.store_fakeip(&map, next4, next6);
             }
         }
