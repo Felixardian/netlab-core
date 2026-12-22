@@ -146,8 +146,7 @@ pub(crate) async fn api_stream_produce(
             let mut snapshots: HashMap<String, ApiConnSnapshot> = HashMap::new();
             let mut initial = Vec::new();
             {
-                let connections = engine.tunnel.connections.lock().unwrap();
-                let mut infos: Vec<_> = connections.values().cloned().collect();
+                let mut infos: Vec<_> = engine.tunnel.connections_snapshot();
                 infos.sort_by(|a, b| a.id.cmp(&b.id));
                 for info in infos {
                     let proto = api_connection_proto(&engine, &info);
@@ -173,8 +172,7 @@ pub(crate) async fn api_stream_produce(
                 // daemon buildTrafficUpdates.
                 let mut events: Vec<Vec<u8>> = Vec::new();
                 let infos: Vec<_> = {
-                    let connections = engine.tunnel.connections.lock().unwrap();
-                    let mut infos: Vec<_> = connections.values().cloned().collect();
+                    let mut infos: Vec<_> = engine.tunnel.connections_snapshot();
                     infos.sort_by(|a, b| a.id.cmp(&b.id));
                     infos
                 };

@@ -142,10 +142,7 @@ impl Engine {
     }
 
     pub fn traffic_totals(&self) -> (u64, u64) {
-        (
-            self.tunnel.traffic_up.load(Ordering::Relaxed),
-            self.tunnel.traffic_down.load(Ordering::Relaxed),
-        )
+        self.tunnel.traffic_totals()
     }
 
     pub fn ntp_status(&self) -> NtpStatus {

@@ -12,6 +12,7 @@ pub mod inbound;
 pub mod outbound;
 pub mod provider;
 pub mod route;
+pub mod tunnel;
 pub mod vpn_auth;
 
 pub use context::{BoxFuture, DialContext, HttpClientContext, ResolvedHttpClient};
@@ -43,6 +44,7 @@ pub use route::{
     NatBehavior, ReplySink, ReplySinkStats, ResolveRequest, RouteContext, RouteDecision, RoutePlan,
     SniffRequest,
 };
+pub use tunnel::{EndpointRegistrySession, EndpointStatus, TunnelContext, TunnelDataPlane};
 pub use vpn_auth::{
     AuthChallengeBroker, NoPendingChallenge, VpnAuthChallenge, VpnAuthForm, VpnAuthFormChoice,
     VpnAuthFormField, VpnAuthResponse, VpnBrowserRequest, VpnBrowserResult,

@@ -301,10 +301,8 @@ impl Engine {
     /// Tracked connections (libbox `CommandConnections`).
     pub fn connections_info(&self) -> Vec<ConnectionSnapshot> {
         self.tunnel
-            .connections
-            .lock()
-            .unwrap()
-            .values()
+            .connections_snapshot()
+            .iter()
             .map(|info| ConnectionSnapshot {
                 id: info.id.clone(),
                 inbound: info.inbound.clone(),
@@ -323,19 +321,11 @@ impl Engine {
     /// Close one tracked connection by id (libbox
     /// `CommandClient.CloseConnection`); false when unknown.
     pub fn close_connection(&self, id: &str) -> bool {
-        match self.tunnel.connections.lock().unwrap().get(id) {
-            Some(info) => {
-                info.closed.store(true, Ordering::Relaxed);
-                true
-            }
-            None => false,
-        }
+        self.tunnel.close_connection(id)
     }
 
     pub fn close_all_connections(&self) {
-        for info in self.tunnel.connections.lock().unwrap().values() {
-            info.closed.store(true, Ordering::Relaxed);
-        }
+        self.tunnel.close_all_connections();
     }
 
     /// Inbound tags by type, for host status display.

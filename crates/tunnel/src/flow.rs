@@ -30,18 +30,18 @@
 //!   domain resolver when configured, else the DNS router;
 //!   resolution failure accepts to L4 instead of dropping.
 
-use crate::Engine;
+use crate::manager::TunnelManager;
 use adapter::{FlowAction, FlowJudgeRequest, FlowPort, FlowVerdict, RouteDecision};
 use common::{msg, CoreError, Target};
 use option::OutboundKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
-impl Engine {
+impl TunnelManager {
     /// JudgeFlow entry (DialContext::judge_flow). Runs inside
     /// a group-chain scope so selector/urltest/loadbalance
     /// picks are recorded for interrupt registration.
-    pub(crate) async fn judge_flow(
+    pub async fn judge_flow(
         self: &Arc<Self>,
         request: &FlowJudgeRequest,
     ) -> Result<FlowVerdict, CoreError> {
@@ -58,14 +58,12 @@ impl Engine {
         }
         // Flow tracker interrupt registration needs the groups
         // resolved during the walk.
-        if verdict.tracker.is_some() {
-            if let Some(tracker) = verdict.tracker.as_ref().and_then(|tracker| {
-                tracker
-                    .as_any()
-                    .downcast_ref::<crate::services::EngineFlowTracker>()
-            }) {
-                tracker.set_interrupt(self.register_group_connection(&verdict.groups, true));
-            }
+        if let Some(tracker) = &verdict.tracker {
+            tracker.set_interrupt(
+                self.host()
+                    .register_group_connection(&verdict.groups, true)
+                    .map(|handle| handle as Arc<dyn adapter::FlowHandle>),
+            );
         }
         Ok(verdict)
     }
@@ -103,7 +101,7 @@ impl Engine {
             },
         };
         // FakeIP destinations route by their reverse domain.
-        if let Some(domain) = self.dns.dns_state.fakeip_reverse(dst_ip) {
+        if let Some(domain) = self.host().fakeip_reverse(dst_ip) {
             target.host = domain;
         }
         if request.network == "udp"
@@ -119,7 +117,7 @@ impl Engine {
         let mut collected_override_port = 0u16;
         let mut collected_options = option::RouteOptionsFields::default();
         let plan = loop {
-            let plan = self.route_plan(&target, from, true)?;
+            let plan = self.host().route_plan(&target, from, true)?;
             // Bypass without outbound returns at that rule,
             // before any later sniff/resolve/terminal action
             // in the same walk (route PreMatch).
@@ -149,7 +147,7 @@ impl Engine {
             plan.apply_override(&mut target);
             if let Some(req) = &plan.resolve {
                 let req = req.clone();
-                self.apply_resolve(&mut target, &req).await?;
+                self.host().apply_resolve(&mut target, &req).await?;
                 from = req.rule_index + 1;
                 continue;
             }
@@ -165,12 +163,13 @@ impl Engine {
                 }
                 // UDP: sniff the first packet payload and keep
                 // matching with the sniffed metadata.
-                let result =
-                    proto::inbound::server::sniff_packet(&request.first_payload, &sniff.sniffers);
-                if let Some(protocol) = result.protocol {
+                let (protocol, domain) = self
+                    .host()
+                    .sniff_packet(&request.first_payload, &sniff.sniffers);
+                if let Some(protocol) = protocol {
                     target.meta.protocol = Some(protocol);
                 }
-                if let Some(domain) = result.domain {
+                if let Some(domain) = domain {
                     target.meta.sniffed_domain = Some(domain);
                 }
                 from = sniff.rule_index + 1;
@@ -189,7 +188,7 @@ impl Engine {
         merged.merge(&plan.options);
         plan.options = merged;
         plan.apply_override(&mut target);
-        self.promote_route_only_addresses(&mut target, &plan);
+        self.host().promote_route_only_addresses(&mut target, &plan);
         let udp_timeout = plan.options.udp_timeout.filter(|t| !t.is_zero());
         let matched_rule = plan.matched_rule;
 
@@ -348,7 +347,7 @@ impl Engine {
             Ok(destination) => destination,
             Err(error) => {
                 self.log_tagged(
-                    common::LogLevel::Debug, &self.outbound_log_tag(&leaf),
+                    common::LogLevel::Debug, &self.host().outbound_log_tag(&leaf),
                     format!(
                         "pre-match flow destination {}:{} via {leaf} unresolved ({error}), accepting to L4",
                         target.host, target.port
@@ -358,7 +357,7 @@ impl Engine {
             }
         };
 
-        let tracker = self.new_flow_tracker(&target, &leaf, matched_rule);
+        let tracker = self.host().new_flow_tracker(&target, &leaf, matched_rule)?;
         let mut verdict = FlowVerdict::new(if bypass_outbound {
             FlowAction::Bypass
         } else {
@@ -396,6 +395,7 @@ impl Engine {
         // resolve through the leaf's domain resolver.
         let resolver = self.leaf_domain_resolver(leaf);
         let ips = self
+            .host()
             .resolve_domain(
                 &target.host,
                 resolver.as_ref().and_then(|r| r.server_tag()),
@@ -439,7 +439,7 @@ impl Engine {
         if dst.is_loopback() || dst.is_unspecified() {
             return true;
         }
-        let env = self.route.host_environment();
+        let env = self.host().host_environment();
         env.interface_addresses.contains(&dst)
             || env
                 .host_interfaces

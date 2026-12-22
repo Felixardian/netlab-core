@@ -16,10 +16,12 @@
 //! (Phase 3d; engine assembly in engine_group.rs). Route
 //! matching, rule-sets, geo and the reference manager:
 //! crates/route (Phase 3e; engine assembly in
-//! engine_route.rs). TUN
-//! inbound: see `tun.rs`. UDP data plane (packet
-//! connections, NAT/session table, SOCKS5 UDP
-//! ASSOCIATE): see `udp.rs`. Group selection switching
+//! engine_route.rs). Tunnel data plane (TUN JudgeFlow/
+//! dispatch/NAT, UDP NAT/session table, bridge, ping,
+//! endpoint lifecycle, connection statistics):
+//! crates/tunnel (Phase 3f; engine assembly in
+//! engine_tunnel.rs, proto keeps the TUN inbound thin
+//! shell). Group selection switching
 //! interrupts existing connections per common/interrupt
 //! (internal always, external only with
 //! interrupt_exist_connections).
@@ -29,20 +31,16 @@
 #[cfg(target_os = "linux")]
 pub mod auto_redirect;
 pub mod bbolt;
-pub mod bridge;
 pub mod cert_provider;
-pub mod flow;
 pub mod host;
 pub mod inbounds;
 #[cfg(target_os = "linux")]
 pub mod linux_tun;
 pub mod netns;
-pub mod ping;
 pub mod service_runtime;
 pub mod services;
 pub mod system_proxy;
 pub mod tor;
-pub mod udp;
 pub mod ui_nodes;
 pub mod ui_runtime;
 
@@ -56,7 +54,7 @@ use proto::outbound::{
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -78,7 +76,7 @@ mod engine_start;
 mod engine_state;
 mod engine_traits;
 mod engine_transport_dial;
-mod engine_tun_endpoint;
+mod engine_tunnel;
 
 #[allow(unused_imports)]
 pub use engine_construct::*;
@@ -111,7 +109,7 @@ pub use engine_traits::*;
 #[allow(unused_imports)]
 pub use engine_transport_dial::*;
 #[allow(unused_imports)]
-pub use engine_tun_endpoint::*;
+pub use engine_tunnel::*;
 
 #[cfg(test)]
 mod neighbor_tests;

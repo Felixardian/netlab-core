@@ -225,6 +225,7 @@ pub use pprof::*;
 pub use process_figures::*;
 #[allow(unused_imports)]
 pub use rule_string::*;
+pub(crate) use tunnel::ConnectionInfo;
 #[allow(unused_imports)]
 pub use types::*;
 #[allow(unused_imports)]

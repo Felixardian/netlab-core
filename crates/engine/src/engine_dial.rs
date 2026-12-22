@@ -193,18 +193,21 @@ impl Engine {
         }
     }
 
-    /// Dial an accepted TUN flow whose leaf pre-match already
-    /// resolved (handoff: no second rule walk/group pick).
-    pub(crate) async fn dial_accepted(
+    /// Dial an accepted TUN flow through its resolved
+    /// leaf (handoff: no second rule walk/group pick).
+    /// Phase 3f: the tunnel domain owns the dial_accepted
+    /// orchestration (leaf-None routed dial included);
+    /// route TLS fragment/spoof wrapping, leaf dial,
+    /// traffic tracking and group interrupt wrapping stay
+    /// engine assembly behind
+    /// `adapter::TunnelContext::accepted_dial_leaf`.
+    pub(crate) async fn dial_accepted_leaf_entry(
         self: &Arc<Self>,
         target: &Target,
-        leaf: Option<&str>,
+        leaf: &str,
         matched_rule: Option<usize>,
         groups: &[String],
     ) -> Result<BoxStream, CoreError> {
-        let Some(leaf) = leaf else {
-            return self.dial(target).await;
-        };
         self.urltest_touch();
         let route_tls = tls::tls::RouteTlsFragment {
             fragment: target.meta.tls_fragment,

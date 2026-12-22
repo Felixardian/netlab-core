@@ -47,7 +47,7 @@
 //! - IPv6 setup failure disables the IPv6 port instead of
 //!   failing the bridge, as upstream.
 
-use crate::Engine;
+use crate::manager::TunnelManager;
 use adapter::{FlowPort, FlowReturn};
 use common::{msg, CoreError};
 use option::OutboundKind;
@@ -55,11 +55,11 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
-impl Engine {
+impl TunnelManager {
     /// Start every bridge outbound backend (official Start
     /// stages: outbound lifecycle before inbounds). Idempotent.
-    pub(crate) fn start_bridges(&self) -> Result<(), CoreError> {
-        let mut started = self.tunnel.bridge_started.lock().unwrap();
+    pub fn start_bridges(&self) -> Result<(), CoreError> {
+        let mut started = self.bridge_started.lock().unwrap();
         if *started {
             return Ok(());
         }
@@ -70,11 +70,7 @@ impl Engine {
             .filter(|outbound| matches!(outbound.kind, OutboundKind::Bridge { .. }))
             .map(|outbound| (outbound.tag.clone(), outbound.kind.clone()))
             .collect();
-        for (tag, outbound) in self.dynamic_nodes.outbounds.lock().unwrap().iter() {
-            if matches!(outbound.kind, OutboundKind::Bridge { .. }) {
-                bridges.push((tag.clone(), outbound.kind.clone()));
-            }
-        }
+        bridges.extend(self.host().dynamic_bridge_outbounds());
         let mut ports: HashMap<String, Arc<dyn FlowPort>> = HashMap::new();
         for (tag, kind) in bridges {
             let OutboundKind::Bridge {
@@ -88,7 +84,7 @@ impl Engine {
                 continue;
             };
             match linux::start_bridge(
-                self.logger.clone(),
+                self.host().logger(),
                 &tag,
                 &interface,
                 &bridge_name,
@@ -106,7 +102,7 @@ impl Engine {
                 }
             }
         }
-        *self.tunnel.bridge_ports.lock().unwrap() = ports;
+        *self.bridge_ports.lock().unwrap() = ports;
         *started = true;
         Ok(())
     }
@@ -117,9 +113,8 @@ impl Engine {
     pub fn shutdown_bridges(&self) {
         // Allow a same-engine restart to start bridges again;
         // the latched flag otherwise skipped them silently.
-        *self.tunnel.bridge_started.lock().unwrap() = false;
+        *self.bridge_started.lock().unwrap() = false;
         let ports: Vec<Arc<dyn FlowPort>> = self
-            .tunnel
             .bridge_ports
             .lock()
             .unwrap()
@@ -131,15 +126,14 @@ impl Engine {
         }
     }
 
-    pub(crate) fn bridge_port(&self, tag: &str) -> Option<Arc<dyn FlowPort>> {
-        self.tunnel.bridge_ports.lock().unwrap().get(tag).cloned()
+    pub fn bridge_port(&self, tag: &str) -> Option<Arc<dyn FlowPort>> {
+        self.bridge_ports.lock().unwrap().get(tag).cloned()
     }
 
     /// Bridge TUN interface names for auto_redirect ingress
     /// return rules (networkManager.BridgeInterfaces).
-    pub(crate) fn bridge_interface_names(&self) -> Vec<String> {
-        self.tunnel
-            .bridge_ports
+    pub fn bridge_interface_names(&self) -> Vec<String> {
+        self.bridge_ports
             .lock()
             .unwrap()
             .values()

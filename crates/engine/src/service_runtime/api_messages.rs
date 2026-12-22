@@ -269,7 +269,7 @@ pub(crate) fn api_status_message(engine: &Engine, uplink: i64, downlink: i64) ->
     use proto_wire as pw;
     // daemon readStatus + SubscribeStatus delta accounting.
     let (up_total, down_total) = engine.traffic_totals();
-    let connections = engine.tunnel.connections.lock().unwrap().len() as i32;
+    let connections = engine.tunnel.connection_count() as i32;
     let mut out = Vec::new();
     pw::uint64(&mut out, 1, process_rss_bytes().unwrap_or(0));
     // goroutines (2): OS thread count, the NumGoroutine
@@ -285,10 +285,7 @@ pub(crate) fn api_status_message(engine: &Engine, uplink: i64, downlink: i64) ->
     out
 }
 
-pub(crate) fn api_connection_proto(
-    engine: &Engine,
-    info: &crate::services::ConnectionInfo,
-) -> Vec<u8> {
+pub(crate) fn api_connection_proto(engine: &Engine, info: &tunnel::ConnectionInfo) -> Vec<u8> {
     use proto_wire as pw;
     // daemon buildConnectionProto; fields this runtime does
     // not track (protocol/user/rule/processInfo) stay empty.
@@ -337,7 +334,7 @@ pub(crate) struct ApiConnSnapshot {
     pub(crate) uplink: i64,
     pub(crate) downlink: i64,
     pub(crate) had_traffic: bool,
-    pub(crate) info: Arc<crate::services::ConnectionInfo>,
+    pub(crate) info: Arc<tunnel::ConnectionInfo>,
 }
 
 pub(crate) fn api_connection_event(

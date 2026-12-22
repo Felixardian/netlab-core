@@ -241,10 +241,10 @@ impl Engine {
         // connections.go connectionsSnapshot: dns outbound
         // connections are filtered out.
         let (up, down) = self.traffic_totals();
-        let connections: Vec<Value> = self.tunnel.connections
-            .lock()
-            .unwrap()
-            .values()
+        let connections: Vec<Value> = self
+            .tunnel
+            .connections_snapshot()
+            .iter()
             .filter(|info| info.outbound_type != "dns")
             .map(|info| {
                 let process_path = if !info.process_path.is_empty() {

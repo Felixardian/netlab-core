@@ -134,7 +134,7 @@ impl Engine {
             "gauge",
             vec![format!(
                 "singbox_connections_active {}",
-                self.tunnel.connections.lock().unwrap().len()
+                self.tunnel.connection_count()
             )],
         );
         series(

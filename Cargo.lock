@@ -5021,6 +5021,7 @@ dependencies = [
  "sing-box-runtime",
  "sing-box-tls",
  "sing-box-transport",
+ "sing-box-tunnel",
  "tokio",
  "tokio-rustls",
  "x25519-dalek 2.0.1",
@@ -5149,6 +5150,7 @@ dependencies = [
  "sing-box-runtime",
  "sing-box-tls",
  "sing-box-transport",
+ "sing-box-tunnel",
  "tokio",
  "tokio-rustls",
  "tor-rtcompat",
@@ -5290,6 +5292,7 @@ dependencies = [
  "sing-box-runtime",
  "sing-box-tls",
  "sing-box-transport",
+ "sing-box-tunnel",
  "tokio",
  "tokio-rustls",
  "x25519-dalek 2.0.1",
@@ -5395,6 +5398,22 @@ dependencies = [
  "sing-box-quic",
  "sing-box-runtime",
  "sing-box-tls",
+ "tokio",
+]
+
+[[package]]
+name = "sing-box-tunnel"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "sing-box-adapter",
+ "sing-box-common",
+ "sing-box-net",
+ "sing-box-netstack",
+ "sing-box-option",
+ "sing-box-platform",
+ "sing-box-runtime",
  "tokio",
 ]
 

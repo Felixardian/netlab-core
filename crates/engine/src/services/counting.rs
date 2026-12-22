@@ -155,18 +155,15 @@ pub struct EngineFlowTracker {
     pub(crate) extra_down: Vec<Arc<AtomicU64>>,
     pub(crate) total_up: Arc<AtomicU64>,
     pub(crate) total_down: Arc<AtomicU64>,
-    pub(crate) interrupt: Mutex<Option<Arc<adapter::InterruptHandle>>>,
+    pub(crate) interrupt: Mutex<Option<Arc<dyn adapter::FlowHandle>>>,
     pub(crate) handle: Mutex<Option<Arc<dyn adapter::FlowHandle>>>,
     pub(crate) closed: Arc<AtomicBool>,
 }
 
-impl EngineFlowTracker {
-    pub(crate) fn set_interrupt(&self, interrupt: Option<Arc<adapter::InterruptHandle>>) {
+impl adapter::FlowTracker for EngineFlowTracker {
+    fn set_interrupt(&self, interrupt: Option<Arc<dyn adapter::FlowHandle>>) {
         *self.interrupt.lock().unwrap() = interrupt;
     }
-}
-
-impl adapter::FlowTracker for EngineFlowTracker {
     fn attach_flow(&self, handle: Arc<dyn adapter::FlowHandle>) {
         *self.handle.lock().unwrap() = Some(handle.clone());
         // Watch for group interrupt / clash API close and tear

@@ -24,10 +24,10 @@ oom-killer memory-pressure callback) and
 ## Data plane (userspace stack, all platforms)
 
 - Flow dispatcher in front of the stack
-  (`crates/proto/src/inbound/tun_dispatch.rs`, batch 1 of the 1:1
+  (`crates/tunnel/src/tun_dispatch.rs`, batch 1 of the 1:1
   order below): every TCP/UDP/ICMP-echo packet is keyed by
   4-tuple (+protocol) and judged once (JudgeFlow,
-  `crates/engine/src/flow.rs`); the verdict is cached
+  `crates/tunnel/src/flow.rs`); the verdict is cached
   (accept/flow/reject/drop/hijack-dns) with sing-tun timeouts
   — TCP established 2h4m, transitory 4m, closing (both FINs)
   10s, UDP 5m or route `udp_timeout`, ICMP 1m, tombstone 4m,
@@ -196,7 +196,7 @@ oom-killer memory-pressure callback) and
   only, IncludeAllNetworks has no sing-box config surface
   here so the system/mixed gate is unreachable):
   - `system`: accepted TCP is NAT-rewritten
-    (`crates/proto/src/inbound/tun_system.rs`) to
+    (`crates/tunnel/src/tun_system.rs`) to
     next-address:nat-port -> interface-address:listener-port
     and written back to the TUN, so the kernel TCP stack
     terminates it at a local listener (keepalive 2h/75s/9);
@@ -336,7 +336,7 @@ surface), system/mixed with netns (listener-in-netns).
 Stack system/mixed/gvisor run (batch 5; system/mixed get
 no GSO, multi_queue with them errors).
 
-Bridge outbound backend (`crates/engine/src/bridge.rs`, Linux):
+Bridge outbound backend (`crates/tunnel/src/bridge.rs`, Linux):
 second TUN (MTU 65535, name = bridge_name + next suffix),
 port addresses 192.0.2.1+index / 2001:db8::1+index (index
 0..253), nft inet table `sing-box-<tun>` (postrouting
@@ -680,7 +680,7 @@ state waits where a state source exists; the rest are timers
 whose interval *is* the semantics, with the reason stated.
 
 Converted:
-- Bridge egress resync thread (`crates/engine/src/bridge.rs`): was
+- Bridge egress resync thread (`crates/tunnel/src/bridge.rs`): was
   `sleep(5s)` then check `closed`; now `Condvar::wait_timeout`
   on the close signal — same 5s resync cadence, teardown wakes
   it immediately.
@@ -700,7 +700,7 @@ loop is the same shape (`crates/endpoint/src/stack.rs`).
 
 Kept, with reason:
 - `route_address_set` live update 1s poll
-  (`crates/engine/src/engine_tun_endpoint.rs`): rule-set contents
+  (`crates/tunnel/src/endpoint.rs`): rule-set contents
   change via the local-file watcher (itself 1s mtime polling,
   upstream fsnotify) and remote refresh; there is no change
   notification to wait on without touching every rule-set
@@ -712,7 +712,7 @@ Kept, with reason:
   notification is wired (netlink monitor is a platform batch,
   not a sleep conversion). Mirrors upstream retry cadence.
 - ICMP ping-socket receive error backoff 50ms
-  (`crates/engine/src/ping.rs`): `recv_from` is already the state
+  (`crates/tunnel/src/ping.rs`): `recv_from` is already the state
   wait; the sleep only rate-limits a persistent error so it
   cannot busy-loop.
 - Test `wait_for_stats` 5ms poll (`crates/box/tests/tun.rs`): stats

@@ -1,8 +1,68 @@
-// Split out of the former single-file module (move-only);
-// items are re-exported from the parent module.
+//! Endpoint lifecycle + TUN inbound start orchestration
+//! (official: endpoint registry Start/Close stages,
+//! `protocol/tun/inbound.go` Start with platform
+//! interface, `adapter/vpn.go` status/auth-pending
+//! shapes). Phase 3f: moved from the engine's
+//! engine_tun_endpoint.rs; concrete endpoint
+//! construction crosses the [`crate::host::TunnelHost`]
+//! factory, the running-endpoint registry/status/broker
+//! tables stay engine assembly behind
+//! `adapter::TunnelContext`, and the TUN stack core is
+//! `crate::tun` (proto keeps the inbound thin shell).
 
-#[allow(unused_imports)]
-use super::*;
+use crate::manager::TunnelManager;
+use adapter::{DialContext, PacketConn};
+use common::{msg, BoxStream, CoreError, Target, UdpAddr};
+use option::InboundKind;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+/// Packet connection through an endpoint that resolves
+/// domain destinations first (common/dialer
+/// NewInnerDNSQueryOptions: `inner_domain_resolver`
+/// forces the resolver for destinations dialed through
+/// the endpoint; unset follows DNS route rules). The
+/// inner stacks only accept IP destinations.
+pub(crate) struct InnerResolvingPacket {
+    pub(crate) inner: PacketConn,
+    pub(crate) host: std::sync::Weak<dyn crate::host::TunnelHost>,
+    pub(crate) resolver: Option<option::DomainResolver>,
+    pub(crate) inbound: String,
+}
+
+impl adapter::PacketConnection for InnerResolvingPacket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if dst.host.parse::<IpAddr>().is_ok() {
+                return self.inner.send_to(payload, dst).await;
+            }
+            let host = self.host.upgrade().ok_or_else(|| msg("engine is gone"))?;
+            let ips = host
+                .resolve_domain(
+                    &dst.host,
+                    self.resolver.as_ref().and_then(|r| r.server_tag()),
+                    self.resolver.as_ref().and_then(|r| r.strategy.as_deref()),
+                    &self.inbound,
+                    false,
+                )
+                .await?;
+            let ip = ips
+                .first()
+                .ok_or_else(|| msg(format!("no addresses for {}", dst.host)))?;
+            self.inner
+                .send_to(payload, &UdpAddr::new(ip.to_string(), dst.port))
+                .await
+        })
+    }
+    fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move { self.inner.recv_from().await })
+    }
+}
 
 /// Asynchronous VPN client endpoint (openconnect /
 /// openvpn-client): the connect/auth loop runs in the
@@ -90,7 +150,7 @@ impl adapter::Endpoint for AsyncVpnEndpoint {
     }
 }
 
-impl Engine {
+impl TunnelManager {
     /// Graceful endpoint teardown on shutdown (official
     /// endpoint Close): every started endpoint gets its
     /// protocol close (IKEv2 Delete on the current SA),
@@ -99,8 +159,9 @@ impl Engine {
     /// (lazy registry) have no session to terminate.
     pub async fn close_endpoints(&self) {
         let nodes: Vec<Arc<dyn adapter::Endpoint>> = {
-            let clients = self.proto_cache.wg_clients.lock().await;
-            clients.values().cloned().collect()
+            let host = self.host();
+            let clients = host.lock_endpoint_registry().await;
+            clients.values()
         };
         let mut tasks = Vec::new();
         for node in nodes {
@@ -111,14 +172,6 @@ impl Engine {
         for task in tasks {
             let _ = task.await;
         }
-    }
-
-    pub(crate) fn arc_self(&self) -> Result<Arc<Engine>, CoreError> {
-        self.weak
-            .lock()
-            .unwrap()
-            .upgrade()
-            .ok_or_else(|| msg("engine dropped"))
     }
 
     pub fn tun_options(&self, tag: &str) -> Option<option::TunOptions> {
@@ -137,7 +190,7 @@ impl Engine {
     pub async fn start_tun_with_platform(
         self: &Arc<Self>,
         platform: Arc<dyn adapter::TunPlatform>,
-    ) -> Result<HashMap<String, proto::inbound::tun::TunHandle>, CoreError> {
+    ) -> Result<HashMap<String, crate::tun::TunHandle>, CoreError> {
         self.scoped(Box::pin(self.start_tun_with_platform_entry(platform)))
             .await
     }
@@ -145,8 +198,8 @@ impl Engine {
     async fn start_tun_with_platform_entry(
         self: &Arc<Self>,
         platform: Arc<dyn adapter::TunPlatform>,
-    ) -> Result<HashMap<String, proto::inbound::tun::TunHandle>, CoreError> {
-        let mut handles: HashMap<String, proto::inbound::tun::TunHandle> = HashMap::new();
+    ) -> Result<HashMap<String, crate::tun::TunHandle>, CoreError> {
+        let mut handles: HashMap<String, crate::tun::TunHandle> = HashMap::new();
         // Official RegisterAutoRedirectOutputMark: only one
         // auto-redirect may be configured.
         let auto_redirect_count = self
@@ -167,7 +220,7 @@ impl Engine {
                     // protocol/tun/inbound.go: route_*_set tags
                     // resolve against loaded rule-sets; mark
                     // mode cannot be disabled with them.
-                    let (route_include, route_exclude) = self.route_address_set_prefixes(
+                    let (route_include, route_exclude) = self.host().route_address_set_prefixes(
                         &options.route_address_set,
                         &options.route_exclude_address_set,
                     )?;
@@ -184,7 +237,7 @@ impl Engine {
                         route_include: route_include.clone(),
                         route_exclude: route_exclude.clone(),
                         bridge_interfaces: self.bridge_interface_names(),
-                        logger: Some(self.logger.clone()),
+                        logger: Some(self.host().logger()),
                         ..Default::default()
                     };
                     if options.auto_redirect {
@@ -211,21 +264,23 @@ impl Engine {
                             .and_then(option::parse_duration)
                             .unwrap_or(std::time::Duration::from_secs(5 * 60));
                         let port = self
+                            .host()
                             .start_auto_redirect_listeners(&inbound.tag, want_v6, udp_timeout)
                             .await?;
                         context.port = port;
                         // nfqueue pre-match judge (sing-tun
                         // AutoRedirectHandler.JudgeFlow).
                         // Weak: the nfqueue handler owns this
-                        // closure; a strong Engine clone would
-                        // cycle engine -> platform state ->
-                        // judge -> engine and block teardown.
-                        let engine = Arc::downgrade(self);
+                        // closure; a strong manager clone
+                        // would cycle engine -> platform
+                        // state -> judge -> manager -> host
+                        // and block teardown.
+                        let manager = Arc::downgrade(self);
                         context.judge = Some(Arc::new(move |request| {
-                            let engine = engine.clone();
+                            let manager = manager.clone();
                             Box::pin(async move {
-                                match engine.upgrade() {
-                                    Some(engine) => engine.judge_flow(&request).await,
+                                match manager.upgrade() {
+                                    Some(manager) => manager.judge_flow(&request).await,
                                     None => Err(common::msg(
                                         "auto_redirect judge: engine shutting down",
                                     )),
@@ -252,10 +307,11 @@ impl Engine {
                         runtime::spawn_scoped(async move {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                                let Some(engine) = weak.upgrade() else {
+                                let Some(manager) = weak.upgrade() else {
                                     return;
                                 };
-                                let Ok(current) = engine
+                                let Ok(current) = manager
+                                    .host()
                                     .route_address_set_prefixes(&include_tags, &exclude_tags)
                                 else {
                                     continue;
@@ -265,7 +321,7 @@ impl Engine {
                                         .update_route_address_set(&current.0, &current.1)
                                     {
                                         Ok(()) => last = current,
-                                        Err(error) => engine.log_tagged(
+                                        Err(error) => manager.log_tagged(
                                             common::LogLevel::Error, "router",
                                             format!("update route address set: {error}"),
                                         ),
@@ -280,14 +336,15 @@ impl Engine {
                     // service is absent; ours stays None=0
                     // until the timer runs).
                     if channel.memory_pressure.is_none() {
-                        channel.memory_pressure = Some(self.service.oom_state.pressure.clone());
+                        channel.memory_pressure = Some(self.host().oom_pressure());
                     }
-                    let ctx: Arc<dyn DialContext> = self.clone();
-                    proto::inbound::tun::start_tun_platform_applied(
+                    let ctx: Arc<dyn DialContext> = self.host().dial_context()?;
+                    crate::tun::start_tun_stack(
                         ctx,
                         &inbound.tag,
                         (**options).clone(),
                         channel,
+                        true,
                         platform.handled_fields(),
                     )
                     .await
@@ -315,7 +372,7 @@ impl Engine {
         self: &Arc<Self>,
         tag: &str,
         channel: adapter::PacketChannel,
-    ) -> Result<proto::inbound::tun::TunHandle, CoreError> {
+    ) -> Result<crate::tun::TunHandle, CoreError> {
         self.scoped(Box::pin(self.start_tun_entry(tag, channel)))
             .await
     }
@@ -324,16 +381,16 @@ impl Engine {
         self: &Arc<Self>,
         tag: &str,
         mut channel: adapter::PacketChannel,
-    ) -> Result<proto::inbound::tun::TunHandle, CoreError> {
+    ) -> Result<crate::tun::TunHandle, CoreError> {
         if channel.memory_pressure.is_none() {
-            channel.memory_pressure = Some(self.service.oom_state.pressure.clone());
+            channel.memory_pressure = Some(self.host().oom_pressure());
         }
         let options = self
             .tun_options(tag)
             .ok_or_else(|| msg(format!("tun inbound not found: {tag}")))?;
         self.start_bridges()?;
-        let ctx: Arc<dyn DialContext> = self.clone();
-        proto::inbound::tun::start_tun(ctx, tag, options, channel).await
+        let ctx: Arc<dyn DialContext> = self.host().dial_context()?;
+        crate::tun::start_tun_stack(ctx, tag, options, channel, false, &[]).await
     }
 
     pub fn endpoint_options(&self, tag: &str) -> Option<option::WireGuardOptions> {
@@ -344,42 +401,43 @@ impl Engine {
     }
 
     /// Static or provider-injected endpoint by tag.
-    pub(crate) fn endpoint_clone(&self, tag: &str) -> Option<option::Endpoint> {
+    pub fn endpoint_clone(&self, tag: &str) -> Option<option::Endpoint> {
         if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
             return Some(endpoint.clone());
         }
-        self.dynamic_nodes
-            .endpoints
-            .lock()
-            .unwrap()
-            .get(tag)
-            .cloned()
+        self.host().dynamic_endpoint_clone(tag)
     }
 
-    pub(crate) fn is_endpoint(&self, tag: &str) -> bool {
+    pub fn is_endpoint(&self, tag: &str) -> bool {
         self.options.endpoints.iter().any(|e| e.tag == tag)
-            || self
-                .dynamic_nodes
-                .endpoints
-                .lock()
-                .unwrap()
-                .contains_key(tag)
+            || self.host().dynamic_endpoint_exists(tag)
+    }
+
+    /// Outbound kind by tag (static, provider-dynamic,
+    /// implicit Compatible/direct), via the host
+    /// contract.
+    pub fn kind_clone(&self, tag: &str) -> Option<option::OutboundKind> {
+        self.host().kind_clone(tag)
     }
 
     /// Lazily start (once) and return the endpoint node
     /// (official: endpoint registry construction at Start).
-    pub(crate) async fn endpoint_node(
+    pub async fn endpoint_node(
         self: &Arc<Self>,
         tag: &str,
     ) -> Result<Arc<dyn adapter::Endpoint>, CoreError> {
-        let mut clients = self.proto_cache.wg_clients.lock().await;
-        if self.group.take_stale_endpoint(tag) {
+        let host = self.host();
+        // The registry session lock is held across
+        // construction exactly as the former wg_clients
+        // table lock was.
+        let mut clients = host.lock_endpoint_registry().await;
+        if host.take_stale_endpoint(tag) {
             clients.remove(tag);
-            self.proto_cache.tailscale_nodes.lock().unwrap().remove(tag);
-            self.service.vpn_auth_brokers.lock().unwrap().remove(tag);
+            host.remove_tailscale_node(tag);
+            host.remove_vpn_auth_broker(tag);
         }
         if let Some(endpoint) = clients.get(tag) {
-            return Ok(endpoint.clone());
+            return Ok(endpoint);
         }
         let endpoint = self
             .endpoint_clone(tag)
@@ -387,9 +445,9 @@ impl Engine {
         let endpoint = &endpoint;
         // api Subscribe*Status record: connecting until the
         // synchronous tunnel setup returns.
-        self.service.endpoint_status.lock().unwrap().insert(
-            tag.to_string(),
-            service_runtime::EndpointStatusRecord {
+        host.record_endpoint_status(
+            tag,
+            adapter::EndpointStatus {
                 state: "connecting".into(),
                 ..Default::default()
             },
@@ -403,21 +461,9 @@ impl Engine {
             endpoint.kind,
             option::EndpointKind::OpenConnect(_) | option::EndpointKind::OpenVpnClient(_)
         ) {
-            match &endpoint.kind {
-                option::EndpointKind::OpenConnect(options) => {
-                    endpoint::openconnect::validate_client(tag, options)?
-                }
-                option::EndpointKind::OpenVpnClient(options) => {
-                    endpoint::openvpn::validate_client(tag, options)?
-                }
-                _ => unreachable!(),
-            }
+            host.validate_async_vpn(tag, endpoint)?;
             let broker = adapter::AuthChallengeBroker::new();
-            self.service
-                .vpn_auth_brokers
-                .lock()
-                .unwrap()
-                .insert(tag.to_string(), broker.clone());
+            host.register_vpn_auth_broker(tag, broker.clone());
             let (inner_tx, inner_rx) = tokio::sync::watch::channel(None);
             let placeholder = Arc::new(AsyncVpnEndpoint {
                 tag: tag.to_string(),
@@ -433,68 +479,21 @@ impl Engine {
             // the inner node when it becomes ready.
             adapter::Endpoint::set_keep_idle_connections(
                 &*placeholder,
-                self.endpoint_keep_idle(tag),
+                host.endpoint_keep_idle(tag),
             );
-            let engine = self.clone();
-            let ctx: Arc<dyn DialContext> = self.clone();
+            let host = host.clone();
             let tag_owned = tag.to_string();
             let kind = endpoint.kind.clone();
             let task_placeholder = placeholder.clone();
             runtime::spawn_scoped(async move {
-                #[allow(clippy::type_complexity)]
-                let started: Result<
-                    (Arc<dyn adapter::Endpoint>, Vec<String>, u32),
-                    CoreError,
-                > = match kind {
-                    option::EndpointKind::OpenConnect(options) => {
-                        endpoint::openconnect::start_client_with_auth(
-                            ctx,
-                            tag_owned.clone(),
-                            *options,
-                            broker.clone(),
-                        )
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                    }
-                    option::EndpointKind::OpenVpnClient(options) => {
-                        endpoint::openvpn::start_client_with_auth(
-                            ctx,
-                            tag_owned.clone(),
-                            *options,
-                            broker.clone(),
-                        )
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                    }
-                    _ => unreachable!(),
-                };
+                let started = host
+                    .start_async_vpn(tag_owned.clone(), kind, broker.clone())
+                    .await;
                 // Generation guard: a provider replacement
                 // may have registered a newer broker for this
                 // tag; stale generations must not overwrite
                 // the status record.
-                let current = engine
-                    .service
-                    .vpn_auth_brokers
-                    .lock()
-                    .unwrap()
-                    .get(&tag_owned)
-                    .is_some_and(|registered| Arc::ptr_eq(registered, &broker));
+                let current = host.vpn_auth_broker_current(&tag_owned, &broker);
                 match started {
                     Ok((node, addresses, mtu)) => {
                         node.set_keep_idle_connections(*task_placeholder.keep_idle.lock().unwrap());
@@ -508,11 +507,11 @@ impl Engine {
                                     }
                                 }
                             }
-                            engine.service.endpoint_status.lock().unwrap().insert(
-                                tag_owned.clone(),
-                                service_runtime::EndpointStatusRecord {
+                            host.record_endpoint_status(
+                                &tag_owned,
+                                adapter::EndpointStatus {
                                     state: "connected".into(),
-                                    connected_since: service_runtime::unix_now(),
+                                    connected_since: common::unix_now(),
                                     addresses,
                                     dns,
                                     mtu,
@@ -524,9 +523,9 @@ impl Engine {
                     }
                     Err(error) => {
                         if current {
-                            engine.service.endpoint_status.lock().unwrap().insert(
-                                tag_owned.clone(),
-                                service_runtime::EndpointStatusRecord {
+                            host.record_endpoint_status(
+                                &tag_owned,
+                                adapter::EndpointStatus {
                                     state: "error".into(),
                                     error: error.to_string(),
                                     last_error: error.to_string(),
@@ -540,178 +539,13 @@ impl Engine {
             });
             return Ok(placeholder as Arc<dyn adapter::Endpoint>);
         }
-        let ctx: Arc<dyn DialContext> = self.clone();
-        #[allow(clippy::type_complexity)]
-        let started: Result<(Arc<dyn adapter::Endpoint>, Vec<String>, u32), CoreError> =
-            match &endpoint.kind {
-                option::EndpointKind::WireGuard(options) => {
-                    // The transport UDP socket is created through the
-                    // endpoint dialer options (netns/bind/mark),
-                    // protocol/wireguard/endpoint.go ListenPacket.
-                    net::with_dialer_options(
-                        endpoint.dialer.clone(),
-                        endpoint::wireguard::start_endpoint(
-                            ctx,
-                            tag.to_string(),
-                            (**options).clone(),
-                        ),
-                    )
-                    .await
-                    .map(|node| (node as Arc<dyn adapter::Endpoint>, Vec::new(), 0))
-                }
-                option::EndpointKind::MasqueClient(options) => {
-                    endpoint::masque::start_client(ctx, tag.to_string(), (**options).clone())
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                }
-                option::EndpointKind::MasqueServer(options) => {
-                    endpoint::masque::start_server(ctx, tag.to_string(), (**options).clone())
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                }
-                option::EndpointKind::OpenVpnClient(options) => {
-                    endpoint::openvpn::start_client(ctx, tag.to_string(), (**options).clone())
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                }
-                option::EndpointKind::OpenVpnServer(options) => {
-                    endpoint::openvpn::start_server(ctx, tag.to_string(), (**options).clone())
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                }
-                option::EndpointKind::OpenConnect(options) => {
-                    endpoint::openconnect::start_client(ctx, tag.to_string(), (**options).clone())
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                }
-                option::EndpointKind::IkeV2Client(options) => {
-                    endpoint::ikev2::start_client(ctx, tag.to_string(), (**options).clone())
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                }
-                option::EndpointKind::IkeV2Server(options) => {
-                    endpoint::ikev2::start_server(ctx, tag.to_string(), (**options).clone())
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                }
-                option::EndpointKind::SstpClient(options) => {
-                    endpoint::sstp::start_client(ctx, tag.to_string(), (**options).clone())
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                }
-                option::EndpointKind::SstpServer(options) => {
-                    endpoint::sstp::start_server(ctx, tag.to_string(), (**options).clone())
-                        .await
-                        .map(|handle| {
-                            let addresses = handle
-                                .prefixes()
-                                .iter()
-                                .map(|(ip, bits)| format!("{ip}/{bits}"))
-                                .collect();
-                            let mtu = handle.mtu() as u32;
-                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
-                        })
-                }
-                option::EndpointKind::Tailscale(options) => {
-                    // protocol/tailscale/endpoint.go: the Go
-                    // tsnet stack runs in the on-demand sidecar
-                    // library (endpoint/tsnet-go); start does
-                    // not block on authentication.
-                    endpoint::tailscale::start_endpoint(
-                        ctx,
-                        tag.to_string(),
-                        (**options).clone(),
-                        endpoint.dialer.clone(),
-                    )
-                    .await
-                    .map(|node| {
-                        let addresses = node
-                            .cached_status()
-                            .ips
-                            .iter()
-                            .map(|ip| format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
-                            .collect();
-                        self.proto_cache
-                            .tailscale_nodes
-                            .lock()
-                            .unwrap()
-                            .insert(tag.to_string(), node.clone());
-                        // tsnet netstack MTU (tailscale
-                        // DefaultMTU 1280).
-                        (node as Arc<dyn adapter::Endpoint>, addresses, 1280)
-                    })
-                }
-            };
+        let started = host.build_endpoint(tag, endpoint).await;
         let (node, addresses, mtu) = match started {
             Ok(started) => started,
             Err(error) => {
-                self.service.endpoint_status.lock().unwrap().insert(
-                    tag.to_string(),
-                    service_runtime::EndpointStatusRecord {
+                host.record_endpoint_status(
+                    tag,
+                    adapter::EndpointStatus {
                         state: "error".into(),
                         error: error.to_string(),
                         last_error: error.to_string(),
@@ -736,11 +570,11 @@ impl Engine {
                 }
             }
         }
-        self.service.endpoint_status.lock().unwrap().insert(
-            tag.to_string(),
-            service_runtime::EndpointStatusRecord {
+        host.record_endpoint_status(
+            tag,
+            adapter::EndpointStatus {
                 state: "connected".into(),
-                connected_since: service_runtime::unix_now(),
+                connected_since: common::unix_now(),
                 addresses,
                 dns,
                 mtu,
@@ -749,7 +583,7 @@ impl Engine {
         );
         // Reference-manager keep-idle policy at registration
         // (on-demand endpoints suspend when unreferenced).
-        node.set_keep_idle_connections(self.endpoint_keep_idle(tag));
+        node.set_keep_idle_connections(host.endpoint_keep_idle(tag));
         clients.insert(tag.to_string(), node.clone());
         Ok(node)
     }
@@ -771,14 +605,7 @@ impl Engine {
         // arriving on later provider updates start lazily on first
         // dial (deviation: official UpdateNodes starts them during
         // the update and rolls back on failure).
-        let mut dynamic: Vec<String> = self
-            .dynamic_nodes
-            .endpoints
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
+        let mut dynamic: Vec<String> = self.host().dynamic_endpoint_tags();
         dynamic.sort();
         tags.extend(dynamic);
         for tag in tags {
@@ -787,38 +614,11 @@ impl Engine {
         // Reference manager initial update (route/reference.go
         // Start at StartStateStarted): unreferenced on-demand
         // endpoints suspend, referenced ones stay up.
-        self.update_references();
+        self.host().update_references();
         Ok(())
     }
 
-    /// Concrete tailscale endpoint by tag for the DNS
-    /// transport and certificate provider (official
-    /// endpointManager.Get + *Endpoint assertion in
-    /// protocol/tailscale/{dns_transport,certificate_provider}.go).
-    pub(crate) async fn tailscale_node(
-        self: &Arc<Self>,
-        tag: &str,
-    ) -> Result<Arc<endpoint::tailscale::TailscaleEndpoint>, CoreError> {
-        if tag.is_empty() {
-            return Err(msg("missing tailscale endpoint tag"));
-        }
-        let endpoint = self
-            .endpoint_clone(tag)
-            .ok_or_else(|| msg(format!("endpoint not found: {tag}")))?;
-        if !matches!(endpoint.kind, option::EndpointKind::Tailscale(_)) {
-            return Err(msg(format!("endpoint is not Tailscale: {tag}")));
-        }
-        self.endpoint_node(tag).await?;
-        self.proto_cache
-            .tailscale_nodes
-            .lock()
-            .unwrap()
-            .get(tag)
-            .cloned()
-            .ok_or_else(|| msg(format!("endpoint is not Tailscale: {tag}")))
-    }
-
-    pub(crate) async fn dial_endpoint(
+    pub async fn dial_endpoint(
         self: &Arc<Self>,
         tag: &str,
         target: &Target,
@@ -836,6 +636,7 @@ impl Engine {
             .find(|endpoint| endpoint.tag == tag)
             .and_then(|endpoint| endpoint.inner_domain_resolver().cloned());
         let ips = self
+            .host()
             .resolve_domain(
                 &target.host,
                 resolver.as_ref().and_then(|r| r.server_tag()),
@@ -857,7 +658,7 @@ impl Engine {
         Err(last_err)
     }
 
-    pub(crate) async fn listen_packet_endpoint(
+    pub async fn listen_packet_endpoint(
         self: &Arc<Self>,
         tag: &str,
     ) -> Result<PacketConn, CoreError> {
@@ -870,7 +671,7 @@ impl Engine {
             .and_then(|endpoint| endpoint.inner_domain_resolver().cloned());
         Ok(Arc::new(InnerResolvingPacket {
             inner: conn,
-            engine: Arc::downgrade(self),
+            host: self.host_weak(),
             resolver,
             inbound: tag.to_string(),
         }))

@@ -202,39 +202,17 @@ impl DialContext for Engine {
         payload: &'a [u8],
     ) -> adapter::BoxFuture<'a, Result<Option<Vec<u8>>, CoreError>> {
         self.scoped_box(async move {
-            let target = Target {
-                host: dst.to_string(),
-                port: 0,
-                network: "icmp".into(),
-                inbound: inbound.to_string(),
-                meta: common::TargetMeta {
-                    source_ip: Some(src),
-                    ..Default::default()
-                },
-            };
-            let tag = match self.route(&target)? {
-                RouteDecision::Outbound(tag) => tag,
-                _ => return Ok(None),
-            };
-            let leaf = self.resolve_group_network(&tag, 0, "icmp")?;
-            // Only a plain direct outbound carries ICMP (ping
-            // socket, sing-tun ping/destination.go); a detour
-            // or proxy/endpoint leaf cannot here, and no reply
-            // is faked.
-            match self.kind_clone(&leaf) {
-                Some(OutboundKind::Direct { detour: None, .. }) => {
-                    ping::icmp_echo(src, dst, identifier, sequence, payload).await
-                }
-                _ => {
-                    self.log_tagged(
-                        common::LogLevel::Debug, &self.outbound_log_tag(&leaf),
-                        format!(
-                            "icmp echo {dst} via outbound {leaf}: not carried (direct only), dropped"
-                        ),
-                    );
-                    Ok(None)
-                }
-            }
+            let engine = self.arc_self()?;
+            adapter::TunnelDataPlane::icmp_echo(
+                &*engine.tunnel,
+                inbound,
+                src,
+                dst,
+                identifier,
+                sequence,
+                payload,
+            )
+            .await
         })
     }
     fn judge_flow<'a>(
@@ -243,7 +221,7 @@ impl DialContext for Engine {
     ) -> adapter::BoxFuture<'a, Result<adapter::FlowVerdict, CoreError>> {
         self.scoped_box(async move {
             let engine = self.arc_self()?;
-            engine.judge_flow(request).await
+            adapter::TunnelDataPlane::judge_flow(&*engine.tunnel, request).await
         })
     }
     fn dial_accepted<'a>(
@@ -255,9 +233,14 @@ impl DialContext for Engine {
     ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
         self.scoped_box(async move {
             let engine = self.arc_self()?;
-            engine
-                .dial_accepted(target, leaf, matched_rule, groups)
-                .await
+            adapter::TunnelDataPlane::dial_accepted(
+                &*engine.tunnel,
+                target,
+                leaf,
+                matched_rule,
+                groups,
+            )
+            .await
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -280,24 +263,24 @@ impl DialContext for Engine {
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         self.scoped_box(async move {
             let engine = self.arc_self()?;
-            engine
-                .udp_forward_accepted(
-                    inbound,
-                    src,
-                    dst,
-                    payload,
-                    route_timeout,
-                    tun_timeout,
-                    mapping,
-                    filtering,
-                    nat_max,
-                    reply,
-                    leaf,
-                    matched_rule,
-                    groups,
-                    target,
-                )
-                .await
+            adapter::TunnelDataPlane::udp_forward_accepted(
+                &*engine.tunnel,
+                inbound,
+                src,
+                dst,
+                payload,
+                route_timeout,
+                tun_timeout,
+                mapping,
+                filtering,
+                nat_max,
+                reply,
+                leaf,
+                matched_rule,
+                groups,
+                target,
+            )
+            .await
         })
     }
     fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {
@@ -346,11 +329,19 @@ impl DialContext for Engine {
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         self.scoped_box(async move {
             let engine = self.arc_self()?;
-            engine
-                .udp_forward(
-                    inbound, src, dst, payload, timeout, mapping, filtering, nat_max, reply,
-                )
-                .await
+            adapter::TunnelDataPlane::udp_forward(
+                &*engine.tunnel,
+                inbound,
+                src,
+                dst,
+                payload,
+                timeout,
+                mapping,
+                filtering,
+                nat_max,
+                reply,
+            )
+            .await
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -367,11 +358,18 @@ impl DialContext for Engine {
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         self.scoped_box(async move {
             let engine = self.arc_self()?;
-            engine
-                .udp_forward_batch(
-                    inbound, src, packets, timeout, mapping, filtering, nat_max, reply,
-                )
-                .await
+            adapter::TunnelDataPlane::udp_forward_batch(
+                &*engine.tunnel,
+                inbound,
+                src,
+                packets,
+                timeout,
+                mapping,
+                filtering,
+                nat_max,
+                reply,
+            )
+            .await
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -390,11 +388,20 @@ impl DialContext for Engine {
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         self.scoped_box(async move {
             let engine = self.arc_self()?;
-            engine
-                .udp_forward_with_user(
-                    inbound, src, dst, payload, timeout, mapping, filtering, nat_max, reply, user,
-                )
-                .await
+            adapter::TunnelDataPlane::udp_forward_with_user(
+                &*engine.tunnel,
+                inbound,
+                src,
+                dst,
+                payload,
+                timeout,
+                mapping,
+                filtering,
+                nat_max,
+                reply,
+                user,
+            )
+            .await
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -412,11 +419,19 @@ impl DialContext for Engine {
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         self.scoped_box(async move {
             let engine = self.arc_self()?;
-            engine
-                .udp_forward_batch_with_user(
-                    inbound, src, packets, timeout, mapping, filtering, nat_max, reply, user,
-                )
-                .await
+            adapter::TunnelDataPlane::udp_forward_batch_with_user(
+                &*engine.tunnel,
+                inbound,
+                src,
+                packets,
+                timeout,
+                mapping,
+                filtering,
+                nat_max,
+                reply,
+                user,
+            )
+            .await
         })
     }
     fn dns_exchange_raw<'a>(

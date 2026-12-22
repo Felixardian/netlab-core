@@ -90,6 +90,15 @@ impl InterruptHandle {
     }
 }
 
+impl crate::flow::FlowHandle for InterruptHandle {
+    fn close_flow(&self) {
+        self.interrupt();
+    }
+    fn is_closed(&self) -> bool {
+        InterruptHandle::is_closed(self)
+    }
+}
+
 /// Stream wrapper carrying a group interrupt handle.
 pub struct InterruptStream {
     pub inner: BoxStream,

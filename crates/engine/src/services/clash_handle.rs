@@ -497,9 +497,7 @@ impl Engine {
                     .await;
             }
             ("DELETE", "/connections") => {
-                for info in self.tunnel.connections.lock().unwrap().values() {
-                    info.closed.store(true, Ordering::Relaxed);
-                }
+                self.tunnel.close_all_connections();
                 self.respond(&mut stream, api, 204, "text/plain", b"", "")
                     .await;
             }
@@ -555,9 +553,7 @@ impl Engine {
                     self.handle_proxy(&mut stream, api, &request, rest).await;
                 } else if let Some(id) = path.strip_prefix("/connections/") {
                     if request.method == "DELETE" {
-                        if let Some(info) = self.tunnel.connections.lock().unwrap().get(id) {
-                            info.closed.store(true, Ordering::Relaxed);
-                        }
+                        self.tunnel.close_connection(id);
                         self.respond(&mut stream, api, 204, "text/plain", b"", "")
                             .await;
                     } else {

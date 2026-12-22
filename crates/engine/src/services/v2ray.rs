@@ -6,13 +6,7 @@ use super::*;
 
 impl Engine {
     pub(crate) fn stat_counter(&self, name: &str) -> Arc<AtomicU64> {
-        self.tunnel
-            .stats_counters
-            .lock()
-            .unwrap()
-            .entry(name.to_string())
-            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-            .clone()
+        self.tunnel.stat_counter(name)
     }
 
     pub(crate) async fn start_v2ray_api(self: &Arc<Self>) -> Result<(), CoreError> {
@@ -126,13 +120,7 @@ impl Engine {
             "/v2ray.core.app.stats.command.StatsService/GetStats" => {
                 let name = get_string(1);
                 let reset = get_bool(2);
-                let counter = self
-                    .tunnel
-                    .stats_counters
-                    .lock()
-                    .unwrap()
-                    .get(&name)
-                    .cloned();
+                let counter = self.tunnel.stat_counter_existing(&name);
                 let Some(counter) = counter else {
                     return (2, Some(format!("{name} not found.")), None);
                 };
@@ -163,11 +151,7 @@ impl Engine {
                     }
                 }
                 let counters: Vec<(String, Arc<AtomicU64>)> = {
-                    let counters = self.tunnel.stats_counters.lock().unwrap();
-                    let mut rows: Vec<_> = counters
-                        .iter()
-                        .map(|(name, counter)| (name.clone(), counter.clone()))
-                        .collect();
+                    let mut rows = self.tunnel.stats_counters_snapshot();
                     rows.sort_by(|a, b| a.0.cmp(&b.0));
                     rows
                 };

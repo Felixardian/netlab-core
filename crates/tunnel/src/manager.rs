@@ -1,0 +1,284 @@
+//! Tunnel domain state and assembly.
+//!
+//! Reference (official sing-box, SagerNet/sing-box):
+//! - `protocol/tun/inbound.go` JudgeFlow + `route/route.go`
+//!   PreMatch (see `flow.rs`); sing-tun flow dispatch/NAT
+//!   (see `tun_dispatch.rs`, `tun.rs`).
+//! - `route/route.go` routeConnection /
+//!   routePacketConnection and `common/trafficcontrol`
+//!   connection tracking (see `data_plane.rs`,
+//!   `connection.rs`).
+//! - `protocol/bridge/` packet-forward backends (see
+//!   `bridge.rs`); sing-tun `ping/destination.go` ICMP
+//!   echo (see `ping.rs`); endpoint registry lifecycle
+//!   (see `endpoint.rs`).
+
+use crate::connection::ConnectionInfo;
+use crate::host::TunnelHost;
+use crate::udp::UdpSessions;
+use adapter::FlowPort;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+/// Tunnel domain state (Phase 3a TunnelState, 9 fields,
+/// moved whole in Phase 3f) plus the injected
+/// configuration snapshot and host contract. The engine
+/// owns the manager and injects itself weakly as
+/// [`TunnelHost`]; detached work that formerly captured
+/// `Arc<Engine>` (async VPN connect loops, route
+/// address-set polling) holds the host strong for its
+/// lifetime, preserving the old keep-alive semantics,
+/// while the auto-redirect judge closure holds the
+/// manager weakly and errors on shutdown, as the former
+/// weak-engine closure did.
+pub struct TunnelManager {
+    pub(crate) udp_sessions: Arc<UdpSessions>,
+    pub(crate) connections: Mutex<HashMap<String, Arc<ConnectionInfo>>>,
+    pub(crate) connection_seq: AtomicU64,
+    pub(crate) traffic_up: Arc<AtomicU64>,
+    pub(crate) traffic_down: Arc<AtomicU64>,
+    /// v2ray_api stats counters by v2ray counter name.
+    pub(crate) stats_counters: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    /// Closed connections retained for observability
+    /// recent queries (trafficcontrol closedConnections).
+    pub(crate) recent_connections: Mutex<VecDeque<Arc<ConnectionInfo>>>,
+    /// Bridge outbound backends by tag (protocol/bridge),
+    /// started before TUN inbounds.
+    pub(crate) bridge_ports: Mutex<HashMap<String, Arc<dyn FlowPort>>>,
+    pub(crate) bridge_started: Mutex<bool>,
+    /// Configuration snapshot injected at assembly
+    /// (transitional option dependency, registered in
+    /// Cargo.toml; same shape as the route manager's
+    /// snapshot): tun inbounds, bridge outbounds,
+    /// endpoints and route udp_timeout rules are scanned
+    /// from it, provider-dynamic nodes cross the host
+    /// contract instead.
+    pub(crate) options: option::Options,
+    host: Mutex<Option<Weak<dyn TunnelHost>>>,
+    /// Self weak reference for the
+    /// `adapter::TunnelDataPlane` trait entry points
+    /// (inherent data-plane methods take Arc<Self> for
+    /// GROUP_CHAIN scoping, as the former Engine methods
+    /// did).
+    self_weak: Mutex<Weak<TunnelManager>>,
+}
+
+impl TunnelManager {
+    /// Assemble the tunnel domain from the configuration
+    /// snapshot.
+    pub fn new(options: option::Options) -> Arc<Self> {
+        let manager = Arc::new(Self {
+            udp_sessions: Arc::new(UdpSessions::new()),
+            connections: Mutex::new(HashMap::new()),
+            connection_seq: AtomicU64::new(0),
+            traffic_up: Arc::new(AtomicU64::new(0)),
+            traffic_down: Arc::new(AtomicU64::new(0)),
+            stats_counters: Mutex::new(HashMap::new()),
+            recent_connections: Mutex::new(VecDeque::new()),
+            bridge_ports: Mutex::new(HashMap::new()),
+            bridge_started: Mutex::new(false),
+            options,
+            host: Mutex::new(None),
+            self_weak: Mutex::new(Weak::new()),
+        });
+        *manager.self_weak.lock().unwrap() = Arc::downgrade(&manager);
+        manager
+    }
+
+    /// Upgrade the self weak reference (data-plane trait
+    /// entry points).
+    pub(crate) fn arc_self(&self) -> Result<Arc<Self>, common::CoreError> {
+        self.self_weak
+            .lock()
+            .unwrap()
+            .upgrade()
+            .ok_or_else(|| common::msg("tunnel manager is gone"))
+    }
+
+    /// Install the host contract. Called by the engine
+    /// once, immediately after its own Arc exists and
+    /// before inline providers load, so no tunnel work
+    /// can observe a manager without a host.
+    pub fn set_host(&self, host: Weak<dyn TunnelHost>) {
+        *self.host.lock().unwrap() = Some(host);
+    }
+
+    /// The host contract. Panics only if the engine was
+    /// dropped while detached tunnel work still runs
+    /// without holding the host strong — every detached
+    /// capture site holds it, as the former Arc<Engine>
+    /// captures did.
+    pub fn host(&self) -> Arc<dyn TunnelHost> {
+        self.host_opt()
+            .expect("tunnel manager used after engine dropped")
+    }
+
+    pub(crate) fn host_opt(&self) -> Option<Arc<dyn TunnelHost>> {
+        self.host.lock().unwrap().as_ref().and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn host_weak(&self) -> Weak<dyn TunnelHost> {
+        self.host
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("tunnel manager used before host installed")
+    }
+
+    /// Run `future` with the engine's per-box scope
+    /// current (former Engine::scoped). The host is held
+    /// strong for the whole future, as the former
+    /// Arc<Engine> entry points kept the engine alive.
+    pub(crate) async fn scoped<T>(
+        &self,
+        future: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>,
+    ) -> T {
+        let host = self.host();
+        let scope = host.scope();
+        runtime::with_engine_scope(
+            scope,
+            Box::pin(async move {
+                let _host = host;
+                future.await
+            }),
+        )
+        .await
+    }
+
+    /// Tagged log point (former Engine::log_tagged shape).
+    pub fn log_tagged(&self, level: common::LogLevel, tag: &str, message: impl Into<String>) {
+        self.host().log_tagged(level, tag, message.into());
+    }
+
+    // -- Connection statistics (service read surface) --
+
+    /// Next connection sequence number (trafficcontrol
+    /// log ID), starting at 1.
+    pub fn next_connection_seq(&self) -> u64 {
+        self.connection_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Register a tracked connection in the active table.
+    pub fn insert_connection(&self, info: Arc<ConnectionInfo>) {
+        self.connections
+            .lock()
+            .unwrap()
+            .insert(info.id.clone(), info);
+    }
+
+    /// Remove a tracked connection from the active table,
+    /// stamp its closed time, and retain it in the recent
+    /// ring (trafficcontrol closed-connection retention:
+    /// `limit` entries, TTL pruning by closed time when
+    /// set), in the former unregister order.
+    pub fn finish_connection(
+        &self,
+        info: &Arc<ConnectionInfo>,
+        limit: usize,
+        ttl: Option<Duration>,
+        now_ms: u64,
+    ) {
+        self.connections.lock().unwrap().remove(&info.id);
+        info.closed_unix_ms.store(now_ms.max(1), Ordering::Relaxed);
+        let mut recent = self.recent_connections.lock().unwrap();
+        recent.push_back(info.clone());
+        if let Some(ttl) = ttl {
+            let cutoff = now_ms.saturating_sub(ttl.as_millis() as u64);
+            while recent
+                .front()
+                .is_some_and(|old| old.closed_unix_ms.load(Ordering::Relaxed) < cutoff)
+            {
+                recent.pop_front();
+            }
+        }
+        while recent.len() > limit {
+            recent.pop_front();
+        }
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.connections.lock().unwrap().len()
+    }
+
+    /// Active connections snapshot (Arc clones; the
+    /// records' counters stay live).
+    pub fn connections_snapshot(&self) -> Vec<Arc<ConnectionInfo>> {
+        self.connections.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Recent (closed) connections snapshot, oldest
+    /// first.
+    pub fn recent_connections_snapshot(&self) -> Vec<Arc<ConnectionInfo>> {
+        self.recent_connections
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn connection(&self, id: &str) -> Option<Arc<ConnectionInfo>> {
+        self.connections.lock().unwrap().get(id).cloned()
+    }
+
+    /// Close one tracked connection by id; false when
+    /// unknown.
+    pub fn close_connection(&self, id: &str) -> bool {
+        match self.connections.lock().unwrap().get(id) {
+            Some(info) => {
+                info.closed.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn close_all_connections(&self) {
+        for info in self.connections.lock().unwrap().values() {
+            info.closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Global traffic totals (upload, download).
+    pub fn traffic_totals(&self) -> (u64, u64) {
+        (
+            self.traffic_up.load(Ordering::Relaxed),
+            self.traffic_down.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Global traffic counter handles for counting
+    /// wrappers (upload, download).
+    pub fn traffic_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        (self.traffic_up.clone(), self.traffic_down.clone())
+    }
+
+    /// v2ray_api counter by name, created on first use.
+    pub fn stat_counter(&self, name: &str) -> Arc<AtomicU64> {
+        self.stats_counters
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    }
+
+    pub fn stat_counter_existing(&self, name: &str) -> Option<Arc<AtomicU64>> {
+        self.stats_counters.lock().unwrap().get(name).cloned()
+    }
+
+    pub fn stats_counters_snapshot(&self) -> Vec<(String, Arc<AtomicU64>)> {
+        self.stats_counters
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, counter)| (name.clone(), counter.clone()))
+            .collect()
+    }
+
+    pub fn udp_session_count(&self) -> usize {
+        self.udp_sessions.count()
+    }
+}

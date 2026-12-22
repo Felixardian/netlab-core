@@ -85,7 +85,7 @@ here.
 ### TUN
 
 Official `protocol/tun/inbound.go` + sing-tun vs
-`crates/proto/src/inbound/tun.rs`, `tun_dispatch.rs`,
+`crates/proto/src/inbound/tun.rs`, `crates/tunnel/src/tun_dispatch.rs`,
 `crates/transport/src/tcp_engine.rs`, `crates/engine/src/linux_tun.rs`.
 No new P0/P1 found this pass. Standing residuals (docs/TUN.md):
 P2 TCP RACK/FRTO, BBR pacing, kernel splice, MPTCP

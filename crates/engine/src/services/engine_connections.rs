@@ -12,7 +12,7 @@ impl Engine {
         leaf: &str,
         matched_rule: Option<usize>,
     ) -> Arc<ConnectionInfo> {
-        let seq = self.tunnel.connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = self.tunnel.next_connection_seq();
         let id = format!("{seq:016x}");
         let inbound_type = self
             .options
@@ -106,11 +106,7 @@ impl Engine {
         target: &Target,
         leaf: &str,
     ) -> (Vec<Arc<AtomicU64>>, Vec<Arc<AtomicU64>>) {
-        self.tunnel
-            .connections
-            .lock()
-            .unwrap()
-            .insert(info.id.clone(), info.clone());
+        self.tunnel.insert_connection(info.clone());
         let (mut extra_up, mut extra_down) = self.stats_counters_for(target, leaf);
         if let Some(observability) = self.observability_state() {
             let (up, down) = observability.connection_opened(info);
@@ -121,37 +117,22 @@ impl Engine {
     }
 
     pub(crate) fn unregister_connection(&self, info: &Arc<ConnectionInfo>) {
-        self.tunnel.connections.lock().unwrap().remove(&info.id);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        info.closed_unix_ms.store(now_ms.max(1), Ordering::Relaxed);
         // trafficcontrol closed-connection retention: default
         // limit 1000 with no TTL; observability overrides
         // both (manager.go Start). Retained even without
         // observability so enabling it later in the same
-        // process is not required for recent history.
+        // process is not required for recent history. The
+        // tunnel manager removes/stamps/retains in the
+        // former order.
         let (limit, ttl) = match self.observability_state() {
             Some(observability) => (observability.recent_limit, Some(observability.recent_ttl)),
             None => (1000, None),
         };
-        {
-            let mut recent = self.tunnel.recent_connections.lock().unwrap();
-            recent.push_back(info.clone());
-            if let Some(ttl) = ttl {
-                let cutoff = now_ms.saturating_sub(ttl.as_millis() as u64);
-                while recent
-                    .front()
-                    .is_some_and(|old| old.closed_unix_ms.load(Ordering::Relaxed) < cutoff)
-                {
-                    recent.pop_front();
-                }
-            }
-            while recent.len() > limit {
-                recent.pop_front();
-            }
-        }
+        self.tunnel.finish_connection(info, limit, ttl, now_ms);
         if let Some(observability) = self.observability_state() {
             observability.connection_closed(info);
         }
@@ -201,8 +182,8 @@ impl Engine {
             inner: stream,
             upload: info.upload.clone(),
             download: info.download.clone(),
-            total_up: self.tunnel.traffic_up.clone(),
-            total_down: self.tunnel.traffic_down.clone(),
+            total_up: self.tunnel.traffic_counters().0,
+            total_down: self.tunnel.traffic_counters().1,
             extra_up,
             extra_down,
             closed: info.closed.clone(),
@@ -282,8 +263,8 @@ impl Engine {
             inner: conn,
             upload: info.upload.clone(),
             download: info.download.clone(),
-            total_up: self.tunnel.traffic_up.clone(),
-            total_down: self.tunnel.traffic_down.clone(),
+            total_up: self.tunnel.traffic_counters().0,
+            total_down: self.tunnel.traffic_counters().1,
             extra_up,
             extra_down,
             closed: info.closed.clone(),
@@ -320,8 +301,8 @@ impl Engine {
             info,
             extra_up,
             extra_down,
-            total_up: self.tunnel.traffic_up.clone(),
-            total_down: self.tunnel.traffic_down.clone(),
+            total_up: self.tunnel.traffic_counters().0,
+            total_down: self.tunnel.traffic_counters().1,
             interrupt: Mutex::new(None),
             handle: Mutex::new(None),
             closed: Arc::new(AtomicBool::new(false)),

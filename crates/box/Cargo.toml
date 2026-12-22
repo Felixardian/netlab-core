@@ -57,6 +57,7 @@ endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
 dns = { path = "../dns", package = "sing-box-dns" }
 engine = { path = "../engine", package = "sing-box-engine" }
 route = { path = "../route", package = "sing-box-route" }
+tunnel = { path = "../tunnel", package = "sing-box-tunnel" }
 tokio = { workspace = true }
 sha2 = { workspace = true }
 

@@ -56,6 +56,12 @@ pub enum FlowCloseReason {
 /// flow down (sing-tun `FlowHandle`).
 pub trait FlowHandle: Send + Sync {
     fn close_flow(&self);
+    /// True once the handle has been closed/interrupted
+    /// (group interrupt handles; dispatcher handles close
+    /// synchronously and report false).
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 /// Per-flow accounting callbacks (sing-tun `FlowTracker`).
@@ -66,8 +72,11 @@ pub trait FlowTracker: Send + Sync {
     fn count_reverse(&self, bytes: usize);
     fn flow_established(&self);
     fn close_flow(&self, reason: FlowCloseReason);
-    /// Downcast hook for the engine's own tracker (group
-    /// interrupt registration after pre-match).
+    /// Group interrupt registration after pre-match
+    /// (Phase 3f contract; formerly a downcast to the
+    /// engine tracker). Default: no interrupt surface.
+    fn set_interrupt(&self, _interrupt: Option<Arc<dyn FlowHandle>>) {}
+    /// Downcast hook for the engine's own tracker.
     fn as_any(&self) -> &dyn std::any::Any {
         &()
     }

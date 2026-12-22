@@ -25,7 +25,7 @@ pub mod tun {
 }
 pub mod udp {
     pub use common::{socks_udp_decode, socks_udp_encode, UdpAddr};
-    pub use engine::udp::*;
+    pub use tunnel::udp::*;
 }
 
 pub mod srs {

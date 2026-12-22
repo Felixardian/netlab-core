@@ -194,7 +194,7 @@ impl Engine {
             "uptimeSeconds": state.started_at.elapsed().as_secs_f64(),
             "memoryBytes": process_memory_bytes(),
             "goroutines": process_thread_count(),
-            "activeConnections": self.tunnel.connections.lock().unwrap().len(),
+            "activeConnections": self.tunnel.connection_count(),
             "recentConnections": self.recent_in_window(state.recent_ttl).len(),
             "connectionsTotal": state.connections_total.load(Ordering::Relaxed),
             "uploadBytesTotal": up,
@@ -212,7 +212,7 @@ impl Engine {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let cutoff = now_ms.saturating_sub(window.as_millis() as u64);
-        let recent = self.tunnel.recent_connections.lock().unwrap();
+        let recent = self.tunnel.recent_connections_snapshot();
         let mut out = Vec::new();
         for info in recent.iter().rev() {
             if info.closed_unix_ms.load(Ordering::Relaxed) < cutoff {
@@ -240,13 +240,7 @@ impl Engine {
             let window = parse_obs_window(request, state.recent_ttl)?;
             self.recent_in_window(window)
         } else {
-            self.tunnel
-                .connections
-                .lock()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect()
+            self.tunnel.connections_snapshot()
         };
         let key = |info: &ConnectionInfo| {
             if recent {

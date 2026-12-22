@@ -150,22 +150,15 @@ impl Engine {
             static_find_process_level,
             needs_gateway_mac,
         );
+        // Phase 3f: tunnel domain assembled here, injected
+        // below once the engine Arc exists.
+        let tunnel_manager = tunnel::TunnelManager::new(options.clone());
         let engine = Arc::new(Self {
             dns: dns_router,
             group: group_manager,
             dynamic_nodes: DynamicNodeRegistryState::new(),
             route: route_manager,
-            tunnel: TunnelState {
-                udp_sessions: Arc::new(udp::UdpSessions::new()),
-                connections: Mutex::new(HashMap::new()),
-                connection_seq: AtomicU64::new(0),
-                traffic_up: Arc::new(AtomicU64::new(0)),
-                traffic_down: Arc::new(AtomicU64::new(0)),
-                stats_counters: Mutex::new(HashMap::new()),
-                recent_connections: Mutex::new(std::collections::VecDeque::new()),
-                bridge_ports: Mutex::new(HashMap::new()),
-                bridge_started: Mutex::new(false),
-            },
+            tunnel: tunnel_manager,
             proto_cache: ProtoCacheState {
                 anytls_clients: Mutex::new(HashMap::new()),
                 mux_clients: Mutex::new(HashMap::new()),
@@ -253,6 +246,14 @@ impl Engine {
         {
             let host: Arc<dyn route::RouteHost> = engine.clone();
             engine.route.set_host(Arc::downgrade(&host));
+        }
+        // Install the tunnel host contract before inline
+        // providers load (adapter::TunnelContext +
+        // tunnel::TunnelHost factory; weak, the engine
+        // owns the manager).
+        {
+            let host: Arc<dyn tunnel::TunnelHost> = engine.clone();
+            engine.tunnel.set_host(Arc::downgrade(&host));
         }
         // Inline providers hold their nodes from construction
         // (provider/local/lcoal.go NewProviderInline UpdateNodes).

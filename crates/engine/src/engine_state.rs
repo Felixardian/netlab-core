@@ -20,7 +20,7 @@ pub struct Engine {
     /// factory interface (Phase 3d).
     pub(crate) dynamic_nodes: DynamicNodeRegistryState,
     pub(crate) route: Arc<route::RouteManager>,
-    pub(crate) tunnel: TunnelState,
+    pub(crate) tunnel: Arc<tunnel::TunnelManager>,
     pub(crate) proto_cache: ProtoCacheState,
     pub(crate) http_client: http_client::HttpClientState<protocol::HttpClient>,
     pub(crate) service: ServiceState,
@@ -55,24 +55,6 @@ pub struct Engine {
     pub(crate) config_reload_notify: Arc<tokio::sync::Notify>,
     pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
     pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
-}
-
-/// tunnel domain state (Phase 3a; 9 fields).
-pub(crate) struct TunnelState {
-    pub(crate) udp_sessions: Arc<udp::UdpSessions>,
-    pub(crate) connections: Mutex<HashMap<String, Arc<services::ConnectionInfo>>>,
-    pub(crate) connection_seq: AtomicU64,
-    pub(crate) traffic_up: Arc<AtomicU64>,
-    pub(crate) traffic_down: Arc<AtomicU64>,
-    /// v2ray_api stats counters by v2ray counter name.
-    pub(crate) stats_counters: Mutex<HashMap<String, Arc<AtomicU64>>>,
-    /// Closed connections retained for observability recent
-    /// queries (trafficcontrol closedConnections).
-    pub(crate) recent_connections: Mutex<std::collections::VecDeque<Arc<services::ConnectionInfo>>>,
-    /// Bridge outbound backends by tag (protocol/bridge),
-    /// started before TUN inbounds.
-    pub(crate) bridge_ports: Mutex<HashMap<String, Arc<dyn adapter::FlowPort>>>,
-    pub(crate) bridge_started: Mutex<bool>,
 }
 
 /// proto_cache domain state (Phase 3a; 11 fields).
@@ -156,51 +138,6 @@ pub(crate) struct PlatformState {
 // so the dns crate and the engine dial path share one
 // recursion depth (cap 48, unchanged).
 
-/// Packet connection through an endpoint that resolves domain
-/// destinations first (common/dialer NewInnerDNSQueryOptions:
-/// `inner_domain_resolver` forces the resolver for destinations
-/// dialed through the endpoint; unset follows DNS route rules).
-/// The inner stacks only accept IP destinations.
-pub(crate) struct InnerResolvingPacket {
-    pub(crate) inner: PacketConn,
-    pub(crate) engine: std::sync::Weak<Engine>,
-    pub(crate) resolver: Option<option::DomainResolver>,
-    pub(crate) inbound: String,
-}
-
-impl adapter::PacketConnection for InnerResolvingPacket {
-    fn send_to<'a>(
-        &'a self,
-        payload: &'a [u8],
-        dst: &'a UdpAddr,
-    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
-        Box::pin(async move {
-            if dst.host.parse::<IpAddr>().is_ok() {
-                return self.inner.send_to(payload, dst).await;
-            }
-            let engine = self.engine.upgrade().ok_or_else(|| msg("engine is gone"))?;
-            let ips = engine
-                .resolve_domain(
-                    &dst.host,
-                    self.resolver.as_ref().and_then(|r| r.server_tag()),
-                    self.resolver.as_ref().and_then(|r| r.strategy.as_deref()),
-                    &self.inbound,
-                    false,
-                )
-                .await?;
-            let ip = ips
-                .first()
-                .ok_or_else(|| msg(format!("no addresses for {}", dst.host)))?;
-            self.inner
-                .send_to(payload, &UdpAddr::new(ip.to_string(), dst.port))
-                .await
-        })
-    }
-    fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
-        Box::pin(async move { self.inner.recv_from().await })
-    }
-}
-
 /// option/direct.go proxy_protocol: write PROXY protocol
 /// v1 (text) or v2 (binary) header for the inbound source.
 pub(crate) async fn write_proxy_protocol(
@@ -283,10 +220,6 @@ pub(crate) struct HttpParts {
     pub(crate) h3_congestion_control: String,
     pub(crate) connection_rotation_interval: Option<std::time::Duration>,
 }
-
-/// Pre-match handoff for an accepted UDP flow:
-/// (leaf, matched rule, groups, target).
-pub(crate) type AcceptedUdp = (String, Option<usize>, Vec<String>, Option<Target>);
 
 impl Drop for Engine {
     fn drop(&mut self) {
