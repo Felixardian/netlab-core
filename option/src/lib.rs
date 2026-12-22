@@ -1514,13 +1514,30 @@ pub fn parse_dialer_options(
         ("inet6_bind_address", &mut out.inet6_bind_address, true),
     ] {
         if let Some(text) = get_str(obj, key).filter(|v| !v.is_empty()) {
-            let ip: std::net::IpAddr = text
-                .parse()
-                .map_err(|_| invalid(format!("{what}: invalid {key}: {text}")))?;
-            if ip.is_ipv6() != v6 {
-                return Err(invalid(format!("{what}: invalid {key}: {text}")));
+            // option/outbound.go BindAddress: bare address or
+            // CIDR prefix (single-IP prefix = exact address).
+            let bind = common::BindAddress::parse(&text)
+                .ok_or_else(|| invalid(format!("{what}: invalid {key}: {text}")))?;
+            // common/dialer/default.go family checks (upstream
+            // at dialer construction; here at config parse,
+            // like the previous exact-address check). Note
+            // inet6 uses Unmap().Is4(), so a 4-in-6 address is
+            // rejected there and a plain IPv6 in inet4 too.
+            let family_ok = if v6 {
+                match bind.addr() {
+                    std::net::IpAddr::V6(v6addr) => v6addr.to_ipv4_mapped().is_none(),
+                    std::net::IpAddr::V4(_) => false,
+                }
+            } else {
+                bind.addr().is_ipv4()
+            };
+            if !family_ok {
+                let family = if v6 { "IPv6" } else { "IPv4" };
+                return Err(invalid(format!(
+                    "{what}: {key} requires an {family} address or prefix"
+                )));
             }
-            *slot = Some(ip);
+            *slot = Some(bind);
         }
     }
     out.bind_address_no_port = get_bool(obj, "bind_address_no_port");
@@ -3864,5 +3881,171 @@ mod tests {
                              {"type":"direct","tag":"d"}]}"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn beta4_gateway_mac_address_parse() {
+        // Route + DNS rules accept gateway_mac_address
+        // (option/rule.go, option/rule_dns.go); listable.
+        let options = parse(
+            r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                "route":{"rules":[{"gateway_mac_address":"AA:BB:CC:DD:EE:FF","outbound":"d"},
+                                  {"gateway_mac_address":["aa-bb-cc-dd-ee-ff"],"outbound":"d"}]},
+                "dns":{"servers":[{"type":"local","tag":"l"}],
+                       "rules":[{"gateway_mac_address":["aabb.ccdd.eeff"],"server":"l"}]}}"#,
+        )
+        .unwrap();
+        match &options.route.rules[0] {
+            Rule::Default { conditions, .. } => {
+                assert_eq!(conditions.gateway_mac_address, ["AA:BB:CC:DD:EE:FF"])
+            }
+            other => panic!("{other:?}"),
+        }
+        // Invalid MAC is NOT a config error upstream
+        // (newMACAddressMap keeps the raw string; it simply
+        // never matches).
+        parse(
+            r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                "route":{"rules":[{"gateway_mac_address":"not-a-mac","outbound":"d"}]}}"#,
+        )
+        .unwrap();
+        // Headless (rule-set) rules do not carry it upstream.
+        let err = parse(
+            r#"{"route":{"rule_set":[{"type":"inline","tag":"s",
+                "rules":[{"gateway_mac_address":"aa:bb:cc:dd:ee:ff"}]}]}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("gateway_mac_address"), "{err}");
+    }
+
+    #[test]
+    fn beta4_bind_address_cidr_parse() {
+        let options = parse(
+            r#"{"outbounds":[{"type":"direct","tag":"d",
+                "inet4_bind_address":"192.168.1.10/24",
+                "inet6_bind_address":"2001:db8::1/32"}]}"#,
+        )
+        .unwrap();
+        let dialer = &options.outbounds[0].dialer;
+        assert_eq!(
+            dialer.inet4_bind_address,
+            Some(common::BindAddress::Prefix {
+                network: "192.168.1.0".parse().unwrap(),
+                bits: 24
+            })
+        );
+        assert_eq!(
+            dialer.inet6_bind_address,
+            Some(common::BindAddress::Prefix {
+                network: "2001:db8::".parse().unwrap(),
+                bits: 32
+            })
+        );
+        // Single-IP prefix collapses to exact; bare IP exact.
+        let options = parse(
+            r#"{"outbounds":[{"type":"direct","tag":"d",
+                "inet4_bind_address":"192.168.1.10/32"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            options.outbounds[0].dialer.inet4_bind_address,
+            Some(common::BindAddress::Addr("192.168.1.10".parse().unwrap()))
+        );
+        // Family mismatches keep the upstream messages.
+        for (config, needle) in [
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d","inet4_bind_address":"2001:db8::/32"}]}"#,
+                "inet4_bind_address requires an IPv4 address or prefix",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d","inet6_bind_address":"192.168.0.0/24"}]}"#,
+                "inet6_bind_address requires an IPv6 address or prefix",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d","inet6_bind_address":"::ffff:192.168.1.1"}]}"#,
+                "inet6_bind_address requires an IPv6 address or prefix",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d","inet4_bind_address":"192.168.1.10/33"}]}"#,
+                "invalid inet4_bind_address",
+            ),
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains(needle), "{config} -> {err}");
+        }
+    }
+
+    #[test]
+    fn beta4_vpn_server_user_address_pools() {
+        let user = |name: &str, address: &[&str]| VpnUser {
+            username: name.into(),
+            password: "p".into(),
+            address: address.iter().map(|a| a.to_string()).collect(),
+        };
+        let server = vec!["10.88.0.1/24".to_string()];
+        // Happy path + identical duplicate collapses.
+        let pools = build_vpn_address_pools(
+            &[
+                user("alice", &["10.88.0.10/32"]),
+                user("alice", &["10.88.0.10/32"]),
+                user("bob", &["10.88.0.16/28"]),
+                user("carol", &[]),
+            ],
+            &server,
+        )
+        .unwrap();
+        assert_eq!(pools.len(), 2);
+        assert_eq!(pools["alice"], ["10.88.0.10/32"]);
+        for (users, needle) in [
+            (vec![user("", &["10.88.0.10/32"])], "requires a username"),
+            (
+                vec![
+                    user("alice", &["10.88.0.10/32"]),
+                    user("alice", &["10.88.0.11/32"]),
+                ],
+                "conflicts with another entry",
+            ),
+            (
+                vec![user("alice", &["10.88.0.10/24"])],
+                "expected a network prefix",
+            ),
+            (
+                vec![user("alice", &["10.99.0.10/32"])],
+                "outside the server address pools",
+            ),
+            (
+                vec![
+                    user("alice", &["10.88.0.0/25"]),
+                    user("bob", &["10.88.0.64/26"]),
+                ],
+                "overlapping user address pools",
+            ),
+        ] {
+            let err = build_vpn_address_pools(&users, &server).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+        }
+        // All four servers accept users[].address now
+        // (openvpn/ikev2 previously rejected the field);
+        // bare IPs normalize to host prefixes.
+        for config in [
+            r#"{"endpoints":[{"type":"openvpn-server","tag":"s","listen":"127.0.0.1",
+                "listen_port":1194,"address":["10.8.0.1/24"],
+                "users":[{"username":"alice","password":"p","address":["10.8.0.10/32"]}]}]}"#,
+            r#"{"endpoints":[{"type":"ikev2-server","tag":"s","listen":"127.0.0.1",
+                "listen_port":500,"address":["10.8.0.1/24"],"pre_shared_key":"k",
+                "users":[{"username":"alice","password":"p","address":"10.8.0.10"}]}]}"#,
+        ] {
+            parse(config).unwrap();
+        }
+        // Pool validation runs at parse for every server.
+        let err = parse(
+            r#"{"endpoints":[{"type":"openvpn-server","tag":"s","listen":"127.0.0.1",
+                "listen_port":1194,"address":["10.8.0.1/24"],
+                "users":[{"username":"alice","password":"p","address":["10.9.0.10/32"]}]}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("outside the server address pools"), "{err}");
     }
 }

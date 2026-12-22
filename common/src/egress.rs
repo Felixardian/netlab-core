@@ -262,4 +262,161 @@ mod tests {
         assert!(!is_global_unicast("169.254.1.1".parse().unwrap()));
         assert!(!is_global_unicast("fe80::1".parse().unwrap()));
     }
+
+    #[test]
+    fn select_source_address_prefix_lookup() {
+        let addr = |name: &str, ip: &str, preferred: bool| InterfaceAddress {
+            interface_name: name.into(),
+            addr: ip.parse().unwrap(),
+            preferred,
+        };
+        let table = vec![
+            addr("eth0", "192.168.1.10", false),
+            addr("eth0", "192.168.1.11", true),
+            addr("wlan0", "192.168.1.12", true),
+            addr("eth0", "10.0.0.5", true),
+            addr("eth0", "224.0.0.1", true),
+        ];
+        // Preferred wins inside the prefix.
+        let picked =
+            select_source_address(&table, "192.168.1.0".parse().unwrap(), 24, None).unwrap();
+        assert_eq!(picked.addr.to_string(), "192.168.1.11");
+        // bind_interface restricts the candidates.
+        let picked =
+            select_source_address(&table, "192.168.1.0".parse().unwrap(), 24, Some("wlan0"))
+                .unwrap();
+        assert_eq!(picked.addr.to_string(), "192.168.1.12");
+        // No candidate in prefix / on interface.
+        assert!(select_source_address(&table, "172.16.0.0".parse().unwrap(), 12, None).is_none());
+        assert!(
+            select_source_address(&table, "192.168.1.0".parse().unwrap(), 24, Some("eth1"))
+                .is_none()
+        );
+        // Multicast is not an eligible source.
+        assert!(select_source_address(&table, "224.0.0.0".parse().unwrap(), 4, None).is_none());
+    }
+}
+
+/// One interface address for bind-prefix source selection
+/// (common/sourceaddr address): interface name, address, and
+/// the preferred flag (non-secondary / non-temporary where
+/// the platform exposes it; getifaddrs does not, so Unix
+/// enumeration marks every address preferred and lifetime
+/// ordering is unavailable — a recorded deviation from the
+/// Linux netlink / darwin / windows tables upstream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceAddress {
+    pub interface_name: String,
+    pub addr: IpAddr,
+    pub preferred: bool,
+}
+
+/// common/sourceaddr Table.Lookup: among addresses inside
+/// `prefix` (masked network + bits), optionally restricted
+/// to `interface_name`, keep global-unicast / link-local /
+/// loopback candidates and pick by preferOver (global
+/// unicast first, then preferred). None = upstream's
+/// "no source address matching ..." error.
+pub fn select_source_address(
+    addresses: &[InterfaceAddress],
+    network: IpAddr,
+    bits: u8,
+    interface_name: Option<&str>,
+) -> Option<InterfaceAddress> {
+    let mut best: Option<&InterfaceAddress> = None;
+    for candidate in addresses {
+        if interface_name.is_some_and(|name| candidate.interface_name != name) {
+            continue;
+        }
+        if !prefix_contains(network, bits as u32, candidate.addr) {
+            continue;
+        }
+        let eligible = is_global_unicast(candidate.addr)
+            || candidate.addr.is_loopback()
+            || match candidate.addr {
+                IpAddr::V4(v4) => v4.is_link_local(),
+                IpAddr::V6(v6) => v6.is_unicast_link_local(),
+            };
+        if !eligible {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(current) => {
+                let candidate_global = is_global_unicast(candidate.addr);
+                let current_global = is_global_unicast(current.addr);
+                if candidate_global != current_global {
+                    candidate_global
+                } else {
+                    candidate.preferred && !current.preferred
+                }
+            }
+        };
+        if better {
+            best = Some(candidate);
+        }
+    }
+    best.cloned()
+}
+
+/// Up-interface addresses via getifaddrs (Unix). Unlike the
+/// egress classification table this keeps loopback and
+/// point-to-point interfaces: sourceaddr's snapshot only
+/// filters on the up flag. Non-Unix returns empty, so a
+/// bind prefix there errors like an unmatched lookup.
+#[cfg(unix)]
+pub fn interface_addresses() -> Vec<InterfaceAddress> {
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs allocates the list; freed below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return out;
+    }
+    let mut cursor = head;
+    while !cursor.is_null() {
+        // SAFETY: cursor walks the getifaddrs list.
+        let entry = unsafe { &*cursor };
+        cursor = entry.ifa_next;
+        if entry.ifa_flags as i32 & libc::IFF_UP == 0
+            || entry.ifa_addr.is_null()
+            || entry.ifa_name.is_null()
+        {
+            continue;
+        }
+        // SAFETY: ifa_name is a NUL-terminated string.
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: family checked before casting sockaddr.
+        let addr = unsafe {
+            match (*entry.ifa_addr).sa_family as i32 {
+                libc::AF_INET => {
+                    let sin = &*(entry.ifa_addr as *const libc::sockaddr_in);
+                    Some(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                        sin.sin_addr.s_addr,
+                    ))))
+                }
+                libc::AF_INET6 => {
+                    let sin = &*(entry.ifa_addr as *const libc::sockaddr_in6);
+                    Some(IpAddr::V6(std::net::Ipv6Addr::from(sin.sin6_addr.s6_addr)))
+                }
+                _ => None,
+            }
+        };
+        if let Some(addr) = addr {
+            out.push(InterfaceAddress {
+                interface_name: name,
+                addr,
+                preferred: true,
+            });
+        }
+    }
+    // SAFETY: head came from getifaddrs.
+    unsafe { libc::freeifaddrs(head) };
+    out
+}
+
+#[cfg(not(unix))]
+pub fn interface_addresses() -> Vec<InterfaceAddress> {
+    Vec::new()
 }

@@ -89,6 +89,20 @@ pub(crate) fn headless_find_process_level(rule: &option::HeadlessRule) -> u8 {
     }
 }
 
+pub(crate) fn rule_needs_gateway_mac(rule: &option::Rule) -> bool {
+    match rule {
+        option::Rule::Default { conditions, .. } => !conditions.gateway_mac_address.is_empty(),
+        option::Rule::Logical { rules, .. } => rules.iter().any(rule_needs_gateway_mac),
+    }
+}
+
+pub(crate) fn dns_rule_needs_gateway_mac(rule: &option::DnsRule) -> bool {
+    match rule {
+        option::DnsRule::Default { conditions, .. } => !conditions.gateway_mac_address.is_empty(),
+        option::DnsRule::Logical { rules, .. } => rules.iter().any(dns_rule_needs_gateway_mac),
+    }
+}
+
 pub struct Engine {
     pub(crate) weak: Mutex<std::sync::Weak<Engine>>,
     pub(crate) options: Options,
@@ -217,6 +231,10 @@ pub struct Engine {
     /// plus the loaded rule-sets' level (updateRuleSetFindProcessLevel).
     pub(crate) static_find_process_level: u8,
     pub(crate) rule_set_find_process_level: std::sync::atomic::AtomicU8,
+    /// Any route/DNS rule carries gateway_mac_address, so
+    /// with_host_environment resolves the system gateway
+    /// MACs (route/network_environment.go update loop).
+    pub(crate) needs_gateway_mac: bool,
     pub(crate) provider_load_error: Mutex<Option<String>>,
     pub(crate) udp_sessions: Arc<udp::UdpSessions>,
     pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<dyn adapter::Endpoint>>>,

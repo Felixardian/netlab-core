@@ -110,6 +110,10 @@ pub(crate) fn conditions_description(c: &option::Conditions) -> String {
         &c.default_interface_address,
     ));
     push(item_description(
+        "gateway_mac_address",
+        &c.gateway_mac_address,
+    ));
+    push(item_description(
         "source_mac_address",
         &c.source_mac_address,
     ));

@@ -1281,6 +1281,49 @@ pub fn parse_addresses(values: &[String]) -> Vec<(IpAddr, u8)> {
         .collect()
 }
 
+/// First assignable address inside a per-user address pool
+/// prefix (option/vpn.go BuildVPNAddressPools pools, handed
+/// to each protocol server as UserAddressPools): a host
+/// prefix is that exact address; a wider prefix allocates
+/// first-fit over its host range, skipping assigned and
+/// gateway addresses. None when the pool is exhausted.
+pub fn user_pool_candidate(
+    prefix: (IpAddr, u8),
+    assigned: &std::collections::HashSet<IpAddr>,
+    gateways: &[IpAddr],
+) -> Option<IpAddr> {
+    let (network, bits) = prefix;
+    let max = if network.is_ipv4() { 32 } else { 128 };
+    if bits >= max {
+        return (!assigned.contains(&network) && !gateways.contains(&network)).then_some(network);
+    }
+    match network {
+        IpAddr::V4(v4) => {
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits)
+            };
+            let base = u32::from(v4) & mask;
+            let broadcast = base | !mask;
+            (base + 1..broadcast)
+                .map(|raw| IpAddr::V4(std::net::Ipv4Addr::from(raw)))
+                .find(|ip| !assigned.contains(ip) && !gateways.contains(ip))
+        }
+        IpAddr::V6(v6) => {
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits)
+            };
+            let base = u128::from(v6) & mask;
+            (1..=4096u128)
+                .map(|offset| IpAddr::V6(std::net::Ipv6Addr::from(base + offset)))
+                .find(|ip| !assigned.contains(ip) && !gateways.contains(ip))
+        }
+    }
+}
+
 #[cfg(test)]
 mod on_demand_tests {
     use super::*;

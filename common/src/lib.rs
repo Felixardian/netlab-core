@@ -14,12 +14,13 @@ pub mod time;
 pub use addr::{
     build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_fragment_time_exceeded,
     build_icmp_info_reply, build_icmp_packet, build_icmp_protocol_unreachable,
-    build_icmp_unreachable, build_udp_packet, is_ip, parse_socksaddr, socks_udp_decode,
-    socks_udp_encode, socksaddr, split_host_port, HostEnvironment, Target, TargetMeta, UdpAddr,
+    build_icmp_unreachable, build_udp_packet, is_ip, normalize_mac_address, parse_socksaddr,
+    socks_udp_decode, socks_udp_encode, socksaddr, split_host_port, HostEnvironment, Target,
+    TargetMeta, UdpAddr,
 };
 pub use egress::{
     classify_egress, classify_in, egress_class_alive, egress_prefixes, egress_snapshot,
-    is_global_unicast, EgressPrefix,
+    interface_addresses, is_global_unicast, select_source_address, EgressPrefix, InterfaceAddress,
 };
 pub use error::{msg, CoreError};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
@@ -38,8 +39,8 @@ pub use platform::{
     set_socket_protector, set_vpn_lifecycle, set_vpn_starting_wait_timeout, socket_protector,
     udp_gso_disabled, udp_gso_groups, update_network_namespace_path, vpn_lifecycle,
     with_dialer_options, with_route_destination_ips, with_route_dialer_override, with_udp_connect,
-    ConnectionOwner, DefaultInterface, DialerOptions, HostInterface, RouteDialerOverride,
-    SocketProtector, VpnLifecycle, VpnProtectState,
+    BindAddress, ConnectionOwner, DefaultInterface, DialerOptions, HostInterface,
+    RouteDialerOverride, SocketProtector, VpnLifecycle, VpnProtectState,
 };
 pub use stream::{
     box_stream_raw_fd, current_vision_splice, preserve_raw_fd, set_tcp_brutal, tag_stream,

@@ -3450,7 +3450,13 @@ pub async fn start_server(
                     Ok(wrap) => wrap,
                     Err(_) => return,
                 };
-                // Assign address.
+                // Assign address. Recorded gap (beta.4):
+                // users[].address pools are parsed and
+                // validated (option/vpn.go
+                // BuildVPNAddressPools) but not yet used for
+                // allocation here — assignment happens before
+                // the username is known, upstream allocates
+                // from the authenticated user's pool.
                 let assigned_address = {
                     let mut assigned = assigned.lock().await;
                     addresses.first().map(|(gateway, bits)| {

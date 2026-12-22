@@ -598,13 +598,134 @@ impl VpnCommon {
     }
 }
 
+/// option/vpn.go VPNServerUser (beta.4, shared by the
+/// ikev2/openvpn/masque/sstp servers).
 #[derive(Debug, Clone, Default)]
 pub struct VpnUser {
     pub username: String,
     pub password: String,
-    /// MASQUE server reserved addresses (option/masque.go
-    /// MASQUEServerUser.address); empty for other endpoints.
+    /// Per-user address pool prefixes (normalized masked
+    /// "ip/bits" strings; a bare IP is accepted as a host
+    /// prefix, the pre-beta.4 masque/sstp extension form).
+    /// Validated against the server `address` pools by
+    /// [`build_vpn_address_pools`].
     pub address: Vec<String>,
+}
+
+/// option/vpn.go BuildVPNAddressPools: group user address
+/// prefixes by username, rejecting address-without-username,
+/// conflicting entries for one username, non-masked
+/// prefixes, prefixes outside the server address pools, and
+/// overlapping user pools. Identical duplicate entries for
+/// one username collapse. Returns username -> prefixes.
+/// Upstream runs this at server construction; callers here
+/// run it at config parse (same errors, earlier).
+pub fn build_vpn_address_pools(
+    users: &[VpnUser],
+    server_addresses: &[String],
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let pools_of = |text: &str| -> Option<(std::net::IpAddr, u8)> {
+        let (addr, bits) = text.split_once('/')?;
+        let addr: std::net::IpAddr = addr.parse().ok()?;
+        let bits: u8 = bits.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        (bits <= max).then_some((addr, bits))
+    };
+    let masked = |(addr, bits): (std::net::IpAddr, u8)| -> std::net::IpAddr {
+        match addr {
+            std::net::IpAddr::V4(v4) => {
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - bits)
+                };
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from(v4) & mask))
+            }
+            std::net::IpAddr::V6(v6) => {
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - bits)
+                };
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & mask))
+            }
+        }
+    };
+    let contains = |(network, bits): (std::net::IpAddr, u8), addr: std::net::IpAddr| -> bool {
+        addr.is_ipv4() == network.is_ipv4() && masked((addr, bits)) == masked((network, bits))
+    };
+    let server: Vec<(std::net::IpAddr, u8)> = server_addresses
+        .iter()
+        .filter_map(|a| pools_of(a))
+        .collect();
+    let mut pools: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut prefixes: Vec<(std::net::IpAddr, u8)> = Vec::new();
+    for (user_index, user) in users.iter().enumerate() {
+        if user.address.is_empty() {
+            continue;
+        }
+        if user.username.is_empty() {
+            return Err(format!("users[{user_index}].address requires a username"));
+        }
+        if let Some(previous) = pools.get(&user.username) {
+            if previous != &user.address {
+                return Err(format!(
+                    "users[{user_index}].address conflicts with another entry for the same username"
+                ));
+            }
+            continue;
+        }
+        for (prefix_index, text) in user.address.iter().enumerate() {
+            let prefix = pools_of(text).ok_or_else(|| {
+                format!("users[{user_index}].address[{prefix_index}]: invalid prefix: {text}")
+            })?;
+            if masked(prefix) != prefix.0 {
+                return Err(format!(
+                    "users[{user_index}].address[{prefix_index}]: expected a network prefix, got {text}"
+                ));
+            }
+            if !server
+                .iter()
+                .any(|pool| pool.1 <= prefix.1 && contains(*pool, prefix.0))
+            {
+                return Err(format!(
+                    "users[{user_index}].address[{prefix_index}]: {text} is outside the server address pools"
+                ));
+            }
+            prefixes.push(prefix);
+        }
+        pools.insert(user.username.clone(), user.address.clone());
+    }
+    // Overlap check on address-ordered prefixes (upstream
+    // sorts by netip.Prefix.Compare then checks neighbours;
+    // same-family neighbours are what can overlap).
+    let mut ordered = prefixes.clone();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    for pair in ordered.windows(2) {
+        let (first, second) = (pair[0], pair[1]);
+        let overlaps = first.0.is_ipv4() == second.0.is_ipv4()
+            && (contains(first, second.0) || contains(second, first.0));
+        if overlaps {
+            return Err(format!(
+                "overlapping user address pools: {}/{} and {}/{}",
+                first.0, first.1, second.0, second.1
+            ));
+        }
+    }
+    Ok(pools)
+}
+
+/// Validate one server's users against its address pools,
+/// recording the BuildVPNAddressPools error as a problem.
+fn vpn_user_pools(
+    problems: &mut Vec<String>,
+    what: &str,
+    users: &[VpnUser],
+    server_addresses: &[String],
+) {
+    if let Err(error) = build_vpn_address_pools(users, server_addresses) {
+        problems.push(format!("{what} endpoint: {error}"));
+    }
 }
 
 /// `option/masque.go` MASQUEClientEndpointOptions.
@@ -1239,7 +1360,6 @@ fn parse_vpn_users(
     obj: &Map<String, Value>,
     what: &str,
     problems: &mut Vec<String>,
-    allow_address: bool,
 ) -> Vec<VpnUser> {
     let mut users = Vec::new();
     if let Some(values) = obj.get("users").filter(|v| !v.is_null()) {
@@ -1253,28 +1373,50 @@ fn parse_vpn_users(
                         }
                         Some(user) => {
                             for key in user.keys() {
-                                let known = key == "username"
-                                    || key == "password"
-                                    || (allow_address && key == "address");
-                                if !known {
+                                if !matches!(key.as_str(), "username" | "password" | "address") {
                                     problems.push(format!(
                                         "{what} endpoint: users[{i}]: unknown field: {key}"
                                     ));
                                 }
                             }
-                            let address = if allow_address {
-                                let address = get_str_list(user, "address");
-                                for value in &address {
-                                    if value.parse::<std::net::IpAddr>().is_err() {
-                                        problems.push(format!(
-                                            "{what} endpoint: users[{i}]: invalid address: {value}"
-                                        ));
+                            // option/vpn.go VPNServerUser.address:
+                            // Listable[netip.Prefix]. A bare IP is
+                            // also accepted as a host prefix (the
+                            // pre-beta.4 masque/sstp extension
+                            // form); stored normalized "ip/bits",
+                            // unmasked prefixes kept as written so
+                            // BuildVPNAddressPools reports them.
+                            let mut address = Vec::new();
+                            for value in get_str_list(user, "address") {
+                                match value.split_once('/') {
+                                    Some((addr, bits)) => {
+                                        let parsed = addr
+                                            .parse::<std::net::IpAddr>()
+                                            .ok()
+                                            .zip(bits.parse::<u8>().ok());
+                                        match parsed {
+                                            Some((ip, bits))
+                                                if bits
+                                                    <= if ip.is_ipv4() { 32 } else { 128 } =>
+                                            {
+                                                address.push(format!("{ip}/{bits}"))
+                                            }
+                                            _ => problems.push(format!(
+                                                "{what} endpoint: users[{i}]: invalid address prefix: {value}"
+                                            )),
+                                        }
                                     }
+                                    None => match value.parse::<std::net::IpAddr>() {
+                                        Ok(ip) => address.push(format!(
+                                            "{ip}/{}",
+                                            if ip.is_ipv4() { 32 } else { 128 }
+                                        )),
+                                        Err(_) => problems.push(format!(
+                                            "{what} endpoint: users[{i}]: invalid address: {value}"
+                                        )),
+                                    },
                                 }
-                                address
-                            } else {
-                                Vec::new()
-                            };
+                            }
                             users.push(VpnUser {
                                 username: get_str(user, "username").unwrap_or_default(),
                                 password: get_str(user, "password").unwrap_or_default(),
@@ -1539,7 +1681,7 @@ pub(crate) fn parse_masque_server(
     let mut problems = vpn_problems(obj, what, &allowed, &[]);
     let mut out = MasqueServerOptions {
         common: parse_vpn_common(obj, what, &mut problems, true),
-        users: parse_vpn_users(obj, what, &mut problems, true),
+        users: parse_vpn_users(obj, what, &mut problems),
         path: get_str(obj, "path").unwrap_or_default(),
         address: get_str_list(obj, "address"),
         advertise_routes: get_str_list(obj, "advertise_routes"),
@@ -1607,33 +1749,7 @@ pub(crate) fn parse_masque_server(
         Err(e) => problems.push(e.to_string()),
     }
     out.h3_congestion_control = validate_h3_congestion(obj, what, &versions, &mut problems);
-    // Reserved user addresses (protocol/masque/server.go).
-    {
-        let mut reserved_users: Vec<&str> = Vec::new();
-        for user in &out.users {
-            if user.address.is_empty() {
-                continue;
-            }
-            if user.username.is_empty() {
-                problems
-                    .push("masque user with reserved address requires a non-empty username".into());
-            }
-            if reserved_users.contains(&user.username.as_str())
-                || out
-                    .users
-                    .iter()
-                    .filter(|other| other.username == user.username)
-                    .count()
-                    > 1
-            {
-                problems.push(format!(
-                    "duplicate username with reserved address: {}",
-                    user.username
-                ));
-            }
-            reserved_users.push(&user.username);
-        }
-    }
+    vpn_user_pools(&mut problems, what, &out.users, &out.address);
     if out.address.is_empty() {
         problems.push(format!("{what} endpoint: missing address"));
     }
@@ -2076,7 +2192,7 @@ pub(crate) fn parse_openvpn_server(
         network: get_str(obj, "network").unwrap_or_default(),
         address: get_str_list(obj, "address"),
         peer_address: get_str(obj, "peer_address").unwrap_or_default(),
-        users: parse_vpn_users(obj, what, &mut problems, false),
+        users: parse_vpn_users(obj, what, &mut problems),
         static_key: get_str_list(obj, "static_key"),
         static_key_path: get_str(obj, "static_key_path").unwrap_or_default(),
         key_direction: get_str(obj, "key_direction").unwrap_or_default(),
@@ -2251,6 +2367,7 @@ pub(crate) fn parse_openvpn_server(
     }
     vpn_prefixes(&mut problems, what, "address", &out.address);
     vpn_prefixes(&mut problems, what, "push.routes", &out.push_routes);
+    vpn_user_pools(&mut problems, what, &out.users, &out.address);
     finish(problems, out)
 }
 
@@ -2764,7 +2881,7 @@ pub(crate) fn parse_ikev2_server(
         key: get_str_list(obj, "key"),
         key_path: get_str(obj, "key_path").unwrap_or_default(),
         pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
-        users: parse_vpn_users(obj, what, &mut problems, false),
+        users: parse_vpn_users(obj, what, &mut problems),
         client_certificate: get_str_list(obj, "client_certificate"),
         client_certificate_path: get_str(obj, "client_certificate_path").unwrap_or_default(),
         eap_tls: parse_ikev2_server_eap_tls(obj, what, &mut problems),
@@ -2803,6 +2920,7 @@ pub(crate) fn parse_ikev2_server(
             problems.push(format!("{what} endpoint: invalid dns address: {dns}"));
         }
     }
+    vpn_user_pools(&mut problems, what, &out.users, &out.address);
     finish(problems, out)
 }
 
@@ -2902,7 +3020,7 @@ pub(crate) fn parse_sstp_server(
     let mut problems = vpn_problems(obj, what, &allowed, &[]);
     let mut out = SstpServerOptions {
         common: parse_vpn_common(obj, what, &mut problems, true),
-        users: parse_vpn_users(obj, what, &mut problems, true),
+        users: parse_vpn_users(obj, what, &mut problems),
         authentication: parse_sstp_authentication(obj, what, &mut problems),
         address: get_str_list(obj, "address"),
         advertise_routes: get_str_list(obj, "advertise_routes"),
@@ -2935,6 +3053,7 @@ pub(crate) fn parse_sstp_server(
             problems.push(format!("{what} endpoint: invalid dns address: {dns}"));
         }
     }
+    vpn_user_pools(&mut problems, what, &out.users, &out.address);
     finish(problems, out)
 }
 

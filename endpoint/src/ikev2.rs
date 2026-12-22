@@ -7347,6 +7347,12 @@ async fn final_auth_response(
     certs: Vec<IkePayload>,
     auth: IkePayload,
 ) -> Result<Vec<IkePayload>, CoreError> {
+    // Recorded gap (beta.4): users[].address pools are
+    // parsed and validated (option/vpn.go
+    // BuildVPNAddressPools) but not yet used for allocation
+    // here — the authenticated username is not threaded
+    // into this response; upstream allocates from the
+    // user's pool.
     let mut client_addresses: Vec<(IpAddr, u8)> = Vec::new();
     {
         let mut assigned = assigned.lock().await;
