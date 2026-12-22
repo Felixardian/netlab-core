@@ -1884,7 +1884,7 @@ mod probe_diag_tests {
             {"type":"vless","tag":"m1","server":"a.example","server_port":443,
              "uuid":"00000000-0000-0000-0000-000000000001","detour":"front-a"},
             {"type":"anytls","tag":"m2","server":"b.example","server_port":443,
-             "password":"x","detour":"front-b"},
+             "password":"x","tls":{"enabled":true},"detour":"front-b"},
             {"type":"shadowsocks","tag":"m3","server":"c.example","server_port":8388,
              "method":"aes-128-gcm","password":"x","detour":"mid"},
             {"type":"direct","tag":"m4","detour":"fronts"},
