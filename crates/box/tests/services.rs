@@ -304,8 +304,10 @@ async fn clash_api_http_chain() {
     assert_eq!(&got, b"ping");
     let (status, body) = http(api, "GET", "/connections", Some("s3cret"), None).await;
     assert_eq!(status, 200);
-    // trafficcontrol tracker Chain = full OutboundChain tags.
-    assert!(body.contains("\"chains\":[\"sel\",\"direct\"]"), "{body}");
+    // B-T3: trafficcontrol tracker Chain is the reversed
+    // OutboundChain (common/trafficcontrol/tracker.go
+    // slices.Reverse): leaf first, then groups outward.
+    assert!(body.contains("\"chains\":[\"direct\",\"sel\"]"), "{body}");
     assert!(body.contains("\"upload\":4"), "{body}");
     drop(stream);
 

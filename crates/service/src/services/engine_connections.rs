@@ -21,12 +21,15 @@ impl ServiceManager {
             .find(|inbound| inbound.tag == target.inbound)
             .map(|inbound| inbound.type_name().to_string())
             .unwrap_or_default();
-        // trafficcontrol Chain: groups resolved during the
-        // dial, leaf last (route/route.go OutboundChain).
+        // B-T3: trafficcontrol Chain is the reversed
+        // OutboundChain (common/trafficcontrol/tracker.go
+        // newTrackerMetadata slices.Reverse): leaf first,
+        // then the groups resolved during the dial outward.
         let mut chain = adapter::group_chain_snapshot();
         if chain.last().map(String::as_str) != Some(leaf) {
             chain.push(leaf.to_string());
         }
+        chain.reverse();
         let rule = matched_rule.and_then(|index| {
             self.options.route.rules.get(index).map(|rule| {
                 format!(
