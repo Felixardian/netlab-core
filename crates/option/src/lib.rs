@@ -2548,12 +2548,15 @@ pub(crate) fn parse_multiplex(
         // common/mux/client.go: brutal speeds below the minimum are
         // rejected (BrutalMinSpeedBPS = 65536 B/s).
         if out.brutal_enabled {
-            if out.brutal_up_mbps * 125_000 < 65_536 {
+            // C-TR-9: saturating — a huge configured mbps
+            // must not overflow i64 (debug panic / release
+            // wrap to a negative that fails the minimum).
+            if out.brutal_up_mbps.saturating_mul(125_000) < 65_536 {
                 return Err(invalid(format!(
                     "{what} multiplex: brutal: invalid upload speed"
                 )));
             }
-            if out.brutal_down_mbps * 125_000 < 65_536 {
+            if out.brutal_down_mbps.saturating_mul(125_000) < 65_536 {
                 return Err(invalid(format!(
                     "{what} multiplex: brutal: invalid download speed"
                 )));
@@ -4199,5 +4202,29 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("outside the server address pools"), "{err}");
+    }
+    #[test]
+    fn brutal_huge_mbps_does_not_overflow() {
+        // C-TR-9: up_mbps * 125_000 overflowed i64 for a
+        // huge configured speed (panic in debug builds).
+        let config = format!(
+            r#"{{"outbounds":[{{"type":"vmess","tag":"v","server":"example.com","server_port":443,
+                "uuid":"00000000-0000-0000-0000-000000000000",
+                "multiplex":{{"enabled":true,"brutal":{{"enabled":true,
+                "up_mbps":{},"down_mbps":{}}}}}}}]}}"#,
+            i64::MAX,
+            i64::MAX
+        );
+        parse(&config).unwrap();
+        // Below-minimum speeds still reject.
+        let err = parse(
+            r#"{"outbounds":[{"type":"vmess","tag":"v","server":"example.com","server_port":443,
+                "uuid":"00000000-0000-0000-0000-000000000000",
+                "multiplex":{"enabled":true,"brutal":{"enabled":true,
+                "up_mbps":0,"down_mbps":100}}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid upload speed"), "{err}");
     }
 }
