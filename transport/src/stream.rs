@@ -130,6 +130,16 @@ async fn ws_handshake(
     early_header: &str,
     first: &[u8],
 ) -> Result<(BoxStream, Vec<u8>), CoreError> {
+    // Official v2raywebsocket EarlyWebsocketConn.writeRequest:
+    // empty early_data_header_name appends the base64url early
+    // data to the request path; a named header carries it.
+    let path_owned;
+    let path = if !first.is_empty() && early_header.is_empty() {
+        path_owned = format!("{path}{}", base64_url_encode(first));
+        &path_owned
+    } else {
+        path
+    };
     let key = base64_encode(&random_bytes(16));
     // Header order and User-Agent as Go http.Request.Write emits
     // them (official v2raywebsocket); some ws servers gate on UA.
@@ -137,9 +147,9 @@ async fn ws_handshake(
         ("Upgrade".to_string(), "websocket".to_string()),
         ("Connection".to_string(), "Upgrade".to_string()),
         ("Sec-WebSocket-Version".to_string(), "13".to_string()),
-        ("Sec-WebSocket-Key".to_string(), key),
+        ("Sec-WebSocket-Key".to_string(), key.clone()),
     ];
-    if !first.is_empty() {
+    if !first.is_empty() && !early_header.is_empty() {
         extra.push((early_header.to_string(), base64_url_encode(first)));
     }
     let mut headers = headers.to_vec();
@@ -163,7 +173,29 @@ async fn ws_handshake(
             head.lines().next().unwrap_or("")
         )));
     }
+    // RFC 6455 §4.1: the server must prove it understood the
+    // upgrade via Sec-WebSocket-Accept = base64(sha1(key+GUID))
+    // (sagernet/ws Upgrade verifies it; a plain HTTP 101 from a
+    // non-websocket endpoint must not be treated as upgraded).
+    let expected_accept = ws_accept_key(&key);
+    let accept_ok = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("sec-websocket-accept")
+                && value.trim() == expected_accept
+        })
+    });
+    if !accept_ok {
+        return Err(msg("websocket: invalid Sec-WebSocket-Accept"));
+    }
     Ok((stream, leftover))
+}
+
+/// Sec-WebSocket-Accept for a client key (RFC 6455 §1.3).
+pub fn ws_accept_key(key: &str) -> String {
+    use sha1::Digest;
+    base64_encode(&sha1::Sha1::digest(
+        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+    ))
 }
 
 /// Inbound WebSocket frame payload cap. Without it a peer can
@@ -233,7 +265,9 @@ fn ws_pump(
             };
             let (opcode, payload) = frame;
             match opcode {
-                0x0..=0x2 => {
+                // Binary + continuation only; text frames are
+                // discarded (official WebsocketConn.Read).
+                0x0 | 0x2 => {
                     if app_wr.write_all(&payload).await.is_err() {
                         break;
                     }
@@ -272,9 +306,10 @@ fn ws_bridge(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
 
 /// transport/v2raywebsocket client: HTTP upgrade + masked binary
 /// frames. max_early_data: the first write (up to the limit) is
-/// sent base64url in the early-data header (default
-/// Sec-WebSocket-Protocol), like official; the handshake therefore
-/// waits briefly for the first write.
+/// sent base64url appended to the path (empty
+/// early_data_header_name) or in the named header, like
+/// official; the handshake therefore waits briefly for the
+/// first write.
 /// fd-passthrough wrapper: the underlay TCP fd (multiplex
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
@@ -317,11 +352,10 @@ async fn ws_wrap_inner(
     };
     let headers = headers.to_vec();
     let host = host.to_string();
-    let early_header = if early_data_header_name.is_empty() {
-        "Sec-WebSocket-Protocol".to_string()
-    } else {
-        early_data_header_name.to_string()
-    };
+    // Empty name = path-suffix early data (official); the
+    // Sec-WebSocket-Protocol form is selected by naming it
+    // (clash/mihomo provider conversion does so explicitly).
+    let early_header = early_data_header_name.to_string();
     // Without early data the upgrade handshake completes before
     // returning, so failures surface as dial errors (official
     // v2raywebsocket DialContext) instead of a silent hang.
@@ -476,12 +510,28 @@ async fn httpupgrade_wrap_inner(
             ("Upgrade".to_string(), "websocket".to_string()),
         ],
     );
-    stream.write_all(req.as_bytes()).await?;
-    let (head, leftover) = read_http_head(&mut stream).await?;
-    let lower = head.to_ascii_lowercase();
+    // Official DialContext bounds the whole upgrade by
+    // C.TCPTimeout (15s).
+    let handshake = async {
+        stream.write_all(req.as_bytes()).await?;
+        read_http_head(&mut stream).await
+    };
+    let (head, leftover) = tokio::time::timeout(std::time::Duration::from_secs(15), handshake)
+        .await
+        .map_err(|_| msg("v2ray-http-upgrade: handshake timeout"))??;
+    let header_has_token = |name: &str, token: &str| {
+        head.lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case(name)
+                    && value
+                        .split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case(token))
+            })
+        })
+    };
     if !head.starts_with("HTTP/1.1 101")
-        || !lower.contains("connection: upgrade")
-        || !lower.contains("upgrade: websocket")
+        || !header_has_token("connection", "upgrade")
+        || !header_has_token("upgrade", "websocket")
     {
         return Err(msg(format!(
             "v2ray-http-upgrade: unexpected status: {}",
@@ -640,43 +690,86 @@ pub fn grpc_frame(payload: &[u8]) -> bytes::Bytes {
     bytes::Bytes::from(out)
 }
 
+/// gRPC message cap: grpc-go's default max receive message
+/// size is 4 MiB; without a cap a peer declaring a huge
+/// message grows `pending` without bound.
+const MAX_GRPC_MESSAGE: usize = 4 * 1024 * 1024;
+
 pub fn grpc_unframe(pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>, CoreError> {
     if pending.len() < 5 {
         return Ok(None);
     }
+    if pending[0] != 0 {
+        // Compressed-flag set: no compressor is negotiated on
+        // the Tun method (grpc-go rejects it likewise).
+        return Err(msg("grpc transport: compressed message not supported"));
+    }
     let len = u32::from_be_bytes([pending[1], pending[2], pending[3], pending[4]]) as usize;
+    if len > MAX_GRPC_MESSAGE {
+        return Err(msg("grpc transport: message too large"));
+    }
     if pending.len() < 5 + len {
         return Ok(None);
     }
     let message: Vec<u8> = pending.drain(..5 + len).skip(5).collect();
-    // Parse protobuf Hunk: field 1, wire type 2.
+    // Parse protobuf Hunk: field 1, wire type 2. Unknown
+    // fields are skipped (protobuf semantics), malformed
+    // varints/lengths are errors, never panics.
     let mut pos = 0;
     let mut payload = Vec::new();
-    while pos < message.len() {
-        let tag = message[pos];
-        pos += 1;
-        if tag != 0x0a {
-            return Err(msg("grpc transport: unexpected hunk field"));
-        }
-        let mut shift = 0;
-        let mut field_len = 0usize;
-        loop {
+    let read_varint = |message: &[u8], pos: &mut usize| -> Result<u64, CoreError> {
+        let mut value: u64 = 0;
+        for i in 0..10 {
             let byte = *message
-                .get(pos)
+                .get(*pos)
                 .ok_or_else(|| msg("grpc transport: truncated hunk"))?;
-            pos += 1;
-            field_len |= ((byte & 0x7f) as usize) << shift;
-            shift += 7;
+            *pos += 1;
+            if i == 9 && byte > 1 {
+                return Err(msg("grpc transport: hunk varint overflow"));
+            }
+            value |= u64::from(byte & 0x7f) << (7 * i);
             if byte & 0x80 == 0 {
-                break;
+                return Ok(value);
             }
         }
-        let end = pos + field_len;
-        if end > message.len() {
-            return Err(msg("grpc transport: truncated hunk"));
+        Err(msg("grpc transport: hunk varint overflow"))
+    };
+    while pos < message.len() {
+        let tag = read_varint(&message, &mut pos)?;
+        let (field, wire) = (tag >> 3, tag & 7);
+        if field == 0 {
+            return Err(msg("grpc transport: invalid hunk field"));
         }
-        payload.extend_from_slice(&message[pos..end]);
-        pos = end;
+        match wire {
+            0 => {
+                read_varint(&message, &mut pos)?;
+            }
+            1 => {
+                pos = pos
+                    .checked_add(8)
+                    .filter(|end| *end <= message.len())
+                    .ok_or_else(|| msg("grpc transport: truncated hunk"))?;
+            }
+            2 => {
+                let field_len = usize::try_from(read_varint(&message, &mut pos)?)
+                    .map_err(|_| msg("grpc transport: hunk field too large"))?;
+                let end = pos
+                    .checked_add(field_len)
+                    .filter(|end| *end <= message.len())
+                    .ok_or_else(|| msg("grpc transport: truncated hunk"))?;
+                if field == 1 {
+                    payload.extend_from_slice(&message[pos..end]);
+                }
+                pos = end;
+            }
+            5 => {
+                pos = pos
+                    .checked_add(4)
+                    .filter(|end| *end <= message.len())
+                    .ok_or_else(|| msg("grpc transport: truncated hunk"))?;
+            }
+            _ => return Err(msg("grpc transport: invalid hunk wire type")),
+        }
     }
     Ok(Some(payload))
 }
@@ -845,6 +938,7 @@ pub async fn http_wrap(
     idle_timeout: &str,
     ping_timeout: &str,
     authority: &str,
+    tls_enabled: bool,
 ) -> Result<BoxStream, CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     Ok(common::preserve_raw_fd(
@@ -857,6 +951,7 @@ pub async fn http_wrap(
             idle_timeout,
             ping_timeout,
             authority,
+            tls_enabled,
         )
         .await?,
         underlay_fd,
@@ -873,10 +968,18 @@ async fn http_wrap_inner(
     idle_timeout: &str,
     ping_timeout: &str,
     authority: &str,
+    tls_enabled: bool,
 ) -> Result<BoxStream, CoreError> {
-    let mut send_request = h2_client(stream, idle_timeout, ping_timeout).await?;
+    // Official v2rayhttp NewClient: no TLS = HTTP/1.1 conn
+    // (request head + raw body, 200 response head stripped);
+    // TLS = HTTP/2. Default host with TLS is www.example.com,
+    // without TLS the server address (authority here).
     let host = if hosts.is_empty() {
-        authority.to_string()
+        if tls_enabled {
+            "www.example.com".to_string()
+        } else {
+            authority.to_string()
+        }
     } else {
         hosts[(random_bytes(1)[0] as usize) % hosts.len()].clone()
     };
@@ -888,6 +991,86 @@ async fn http_wrap_inner(
         format!("/{path}")
     };
     let method = if method.is_empty() { "PUT" } else { method };
+    if !tls_enabled {
+        // HTTP1Conn: request head is written with the first
+        // payload write and the 200 response head is stripped
+        // on first read (lazy both ways, official conn.go);
+        // eagerly waiting for the response would deadlock
+        // against servers that answer after the first bytes.
+        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        let mut has_host = false;
+        for (key, value) in headers {
+            if key.eq_ignore_ascii_case("host") {
+                has_host = true;
+            }
+            req.push_str(&format!("{key}: {value}\r\n"));
+        }
+        if !has_host {
+            req.push_str(&format!("Host: {host}\r\n"));
+        }
+        req.push_str("\r\n");
+        let (app, bridge) = tokio::io::duplex(64 * 1024);
+        let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        common::spawn_scoped(async move {
+            let mut buf = [0u8; 16 * 1024];
+            let mut head_pending = Some(req.into_bytes());
+            loop {
+                match app_rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Some(head) = head_pending.take() {
+                            if wr.write_all(&head).await.is_err() {
+                                break;
+                            }
+                        }
+                        if wr.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Even with no payload, a half-close must surface
+            // the request so the server can answer/close.
+            if let Some(head) = head_pending.take() {
+                let _ = wr.write_all(&head).await;
+            }
+            let _ = wr.shutdown().await;
+        });
+        common::spawn_scoped(async move {
+            // Strip the response head (must be 200).
+            let mut pending: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 16 * 1024];
+            let leftover = loop {
+                if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&pending[..pos + 4]).into_owned();
+                    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+                        let _ = app_wr.shutdown().await;
+                        return;
+                    }
+                    break pending.split_off(pos + 4);
+                }
+                if pending.len() > 64 * 1024 {
+                    let _ = app_wr.shutdown().await;
+                    return;
+                }
+                match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => {
+                        let _ = app_wr.shutdown().await;
+                        return;
+                    }
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                }
+            };
+            if !leftover.is_empty() && app_wr.write_all(&leftover).await.is_err() {
+                return;
+            }
+            let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
+            let _ = app_wr.shutdown().await;
+        });
+        return Ok(Box::pin(app));
+    }
+    let mut send_request = h2_client(stream, idle_timeout, ping_timeout).await?;
     let mut builder = http::Request::builder()
         .method(method)
         .uri(format!("https://{host}{path}"));
@@ -975,6 +1158,7 @@ pub async fn http_serve(
     hosts: &[String],
     path: &str,
     method: &str,
+    headers: &[(String, String)],
     handler: H2StreamHandler,
 ) -> Result<(), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
@@ -985,7 +1169,10 @@ pub async fn http_serve(
     } else {
         format!("/{path}")
     };
-    let expected_method = if method.is_empty() { "PUT" } else { method };
+    // Official ServeHTTP: empty method accepts any method,
+    // path is a prefix match, host compares the full Host
+    // header (including port).
+    let expected_method = method;
     let mut connection = h2::server::handshake(stream)
         .await
         .map_err(|e| msg(format!("http transport server handshake: {e}")))?;
@@ -996,9 +1183,9 @@ pub async fn http_serve(
             || request
                 .uri()
                 .authority()
-                .is_some_and(|a| hosts.iter().any(|h| h == a.host()));
-        if request.method().as_str() != expected_method
-            || request.uri().path() != expected_path
+                .is_some_and(|a| hosts.iter().any(|h| h == a.as_str()));
+        if (!expected_method.is_empty() && request.method().as_str() != expected_method)
+            || !request.uri().path().starts_with(&expected_path)
             || !host_ok
         {
             let response = http::Response::builder()
@@ -1008,10 +1195,13 @@ pub async fn http_serve(
             let _ = respond.send_response(response, true);
             continue;
         }
-        let response = http::Response::builder()
+        let mut builder = http::Response::builder()
             .status(http::StatusCode::OK)
-            .body(())
-            .unwrap();
+            .header("cache-control", "no-store");
+        for (key, value) in sanitize_h2_headers(headers) {
+            builder = builder.header(key.as_str(), value.as_str());
+        }
+        let response = builder.body(()).unwrap();
         let send_stream = respond
             .send_response(response, false)
             .map_err(|e| msg(format!("http transport server response: {e}")))?;
@@ -1155,14 +1345,13 @@ async fn wrap_tls_transport_inner(
         if t.enabled && t.alpn.is_empty() {
             let default_alpn: &[&str] = match tr {
                 Transport::Grpc { .. } | Transport::Http { .. } => &["h2"],
-                Transport::HttpUpgrade { .. } => &["http/1.1"],
+                Transport::HttpUpgrade { .. } | Transport::WebSocket { .. } => &["http/1.1"],
                 Transport::Quic => &["h3"],
                 // xhttp decided h2 with empty ALPN offers
                 // ["h2", "http/1.1"] (client.go); decided h1
                 // here means no TLS or ALPN ["http/1.1"], the
                 // latter never reaches the empty-ALPN branch.
                 Transport::XHttp(_) => &["h2", "http/1.1"],
-                Transport::WebSocket { .. } => &[],
             };
             if !default_alpn.is_empty() {
                 let mut cloned = t.clone();
@@ -1241,6 +1430,7 @@ async fn wrap_tls_transport_inner(
                     idle_timeout,
                     ping_timeout,
                     &host,
+                    tls.is_some_and(|t| t.enabled),
                 )
                 .await?
             }
@@ -1263,7 +1453,10 @@ async fn wrap_tls_transport_inner(
 
 #[cfg(test)]
 mod upgrade_request_tests {
-    use super::{sanitize_h2_headers, try_parse_frame, upgrade_request, ws_bridge, MAX_WS_FRAME};
+    use super::{
+        grpc_frame, grpc_unframe, http_wrap, sanitize_h2_headers, try_parse_frame, upgrade_request,
+        ws_accept_key, ws_bridge, ws_wrap, MAX_WS_FRAME,
+    };
 
     #[test]
     fn h2_headers_drop_connection_specific() {
@@ -1371,5 +1564,144 @@ mod upgrade_request_tests {
             .unwrap()
             .unwrap();
         assert_eq!(n, 0, "oversized frame must end the app stream");
+    }
+
+    #[test]
+    fn ws_accept_key_rfc6455_vector() {
+        assert_eq!(
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn grpc_unframe_caps_and_skips_unknown_fields() {
+        // Declared length above the 4 MiB cap errors from the
+        // header alone.
+        let mut pending = vec![0u8];
+        pending.extend_from_slice(&((4 * 1024 * 1024 + 1) as u32).to_be_bytes());
+        assert!(grpc_unframe(&mut pending).is_err());
+        // Compressed flag is rejected.
+        let mut pending = grpc_frame(b"hi").to_vec();
+        pending[0] = 1;
+        assert!(grpc_unframe(&mut pending).is_err());
+        // Unknown protobuf fields are skipped, field 1 kept.
+        let mut message = vec![0x10u8, 0x2a]; // field 2 varint 42
+        message.extend_from_slice(&[0x0a, 2, b'h', b'i']);
+        let mut pending = vec![0u8];
+        pending.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        pending.extend_from_slice(&message);
+        assert_eq!(grpc_unframe(&mut pending).unwrap(), Some(b"hi".to_vec()));
+        // Overlong varint errors instead of panicking.
+        let mut pending = vec![0u8, 0, 0, 0, 11, 0x0a];
+        pending.extend_from_slice(&[0xff; 10]);
+        assert!(grpc_unframe(&mut pending).is_err());
+    }
+
+    #[tokio::test]
+    async fn ws_early_data_appends_to_path_by_default() {
+        // Official: empty early_data_header_name appends the
+        // base64url first write to the request path.
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_wrap(
+            Box::pin(client_side),
+            Some("/ws"),
+            &[],
+            1024,
+            "",
+            "example.com",
+        )
+        .await
+        .unwrap();
+        app.write_all(b"hello").await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                server_side.read(&mut chunk),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            request.extend_from_slice(&chunk[..n]);
+            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let request = String::from_utf8_lossy(&request).into_owned();
+        assert!(
+            request.starts_with(&format!(
+                "GET /ws{} HTTP/1.1",
+                super::base64_url_encode(b"hello")
+            )),
+            "unexpected request: {request}"
+        );
+        assert!(!request.contains("Sec-WebSocket-Protocol"));
+        // Answer with a correct Accept; app stream stays open.
+        let key = request
+            .lines()
+            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap()
+            .trim()
+            .to_string();
+        server_side
+            .write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    ws_accept_key(&key)
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        server_side.write_all(&[0x82, 2, b'y', b'o']).await.unwrap();
+        let mut data = [0u8; 2];
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data, b"yo");
+    }
+
+    #[tokio::test]
+    async fn http_transport_plaintext_is_http1() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = http_wrap(
+            Box::pin(client_side),
+            &[],
+            "/path",
+            "",
+            &[],
+            "",
+            "",
+            "203.0.113.1:80",
+            false,
+        )
+        .await
+        .unwrap();
+        app.write_all(b"ping").await.unwrap();
+        let mut request = [0u8; 256];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server_side.read(&mut request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = String::from_utf8_lossy(&request[..n]).into_owned();
+        assert!(request.starts_with("PUT /path HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains("Host: 203.0.113.1:80\r\n"), "{request}");
+        assert!(request.ends_with("ping"), "{request}");
+        server_side
+            .write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\npong")
+            .await
+            .unwrap();
+        let mut data = [0u8; 4];
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data, b"pong");
     }
 }

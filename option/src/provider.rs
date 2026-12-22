@@ -1870,11 +1870,14 @@ fn clash_transport(proxy: &YMap) -> Option<Map<String, Value>> {
                     if max_early != 0 {
                         tr.insert("max_early_data".into(), Value::from(max_early));
                     }
-                    set_str(
-                        &mut tr,
-                        "early_data_header_name",
-                        y_str(opts, "early-data-header-name"),
-                    );
+                    // mihomo ws-opts: early data rides
+                    // Sec-WebSocket-Protocol unless
+                    // early-data-header-name overrides it;
+                    // sing-box's empty name means path-suffix,
+                    // so name the header explicitly here.
+                    let early_header = y_str(opts, "early-data-header-name")
+                        .or_else(|| (max_early != 0).then(|| "Sec-WebSocket-Protocol".to_string()));
+                    set_str(&mut tr, "early_data_header_name", early_header);
                 }
             }
             if !headers.is_empty() {
@@ -2901,7 +2904,18 @@ impl Link {
                     .map(|h| vec![("Host".to_string(), h.to_string())])
                     .unwrap_or_default(),
                 max_early_data: self.param("ed").and_then(|v| v.parse().ok()).unwrap_or(0),
-                early_data_header_name: String::new(),
+                // Share-link `ed` is the clash/xray form:
+                // early data in Sec-WebSocket-Protocol.
+                early_data_header_name: if self
+                    .param("ed")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0)
+                    > 0
+                {
+                    "Sec-WebSocket-Protocol".to_string()
+                } else {
+                    String::new()
+                },
             })),
             "grpc" => Ok(Some(Transport::Grpc {
                 service_name: self.param("serviceName").unwrap_or_default().to_string(),

@@ -1617,18 +1617,33 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// WebSocket server accept (transport/v2raywebsocket server):
-/// 101 upgrade, binary frames, early data via
-/// Sec-WebSocket-Protocol base64url when present.
+/// 101 upgrade, binary frames. Early data (official
+/// ServeHTTP): empty `early_data_header_name` reads base64url
+/// appended to the request URI after the configured path;
+/// a named header carries it instead. Decoded early data
+/// above `max_early_data` (when nonzero) and undecodable
+/// early data are 400s, never silently dropped. A plain
+/// Sec-WebSocket-Protocol subprotocol is not early data.
 /// fd-passthrough wrapper: the underlay TCP fd (multiplex
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_websocket(
     stream: BoxStream,
     expected_path: Option<&str>,
+    headers: &[(String, String)],
+    max_early_data: u32,
+    early_data_header_name: &str,
 ) -> Result<BoxStream, CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     Ok(common::preserve_raw_fd(
-        accept_websocket_inner(stream, expected_path).await?,
+        accept_websocket_inner(
+            stream,
+            expected_path,
+            headers,
+            max_early_data,
+            early_data_header_name,
+        )
+        .await?,
         underlay_fd,
     ))
 }
@@ -1636,44 +1651,82 @@ pub async fn accept_websocket(
 async fn accept_websocket_inner(
     mut stream: BoxStream,
     expected_path: Option<&str>,
+    headers: &[(String, String)],
+    max_early_data: u32,
+    early_data_header_name: &str,
 ) -> Result<BoxStream, CoreError> {
-    let (head, leftover) = read_http_head(&mut stream).await?;
+    // Official http.Server ReadHeaderTimeout = C.TCPTimeout.
+    let (head, leftover) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_http_head(&mut stream),
+    )
+    .await
+    .map_err(|_| msg("websocket: handshake timeout"))??;
     let request_line = head.lines().next().unwrap_or_default();
-    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
-    if let Some(expected) = expected_path {
-        let expected = if expected.starts_with('/') {
+    let uri = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let expected = expected_path.map(|expected| {
+        if expected.starts_with('/') {
             expected.to_string()
         } else {
             format!("/{expected}")
-        };
-        if path.split('?').next() != Some(expected.as_str()) {
-            stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                .await?;
-            return Err(msg(format!("websocket: unexpected path {path}")));
         }
+    });
+    // Resolve early data before upgrading (official order:
+    // bad path 404, bad early data 400, then upgrade).
+    let mut early: Vec<u8> = Vec::new();
+    if early_data_header_name.is_empty() {
+        if let Some(expected) = &expected {
+            match uri.strip_prefix(expected.as_str()) {
+                Some(rest) if max_early_data > 0 => {
+                    if !rest.is_empty() {
+                        early = transport::tls::base64_decode_url(rest)
+                            .ok_or_else(|| msg("websocket: decode early data failed"))?;
+                    }
+                }
+                Some("") => {}
+                _ => {
+                    stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await?;
+                    return Err(msg(format!("websocket: unexpected path {uri}")));
+                }
+            }
+        }
+    } else {
+        if let Some(expected) = &expected {
+            if uri.split('?').next() != Some(expected.as_str()) {
+                stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+                return Err(msg(format!("websocket: unexpected path {uri}")));
+            }
+        }
+        if let Some(value) = header_value(&head, early_data_header_name) {
+            if !value.is_empty() {
+                early = transport::tls::base64_decode_url(value)
+                    .ok_or_else(|| msg("websocket: decode early data failed"))?;
+            }
+        }
+    }
+    if max_early_data > 0 && early.len() > max_early_data as usize {
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Err(msg("websocket: early data too large"));
     }
     let key = header_value(&head, "sec-websocket-key")
         .ok_or_else(|| msg("websocket: missing Sec-WebSocket-Key"))?;
-    use sha1::Digest;
-    let accept = transport::stream::base64_encode(&sha1::Sha1::digest(
-        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
-    ));
-    stream
-        .write_all(
-            format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await?;
-    // Early data (max_early_data): base64url in the protocol header.
-    let mut early: Vec<u8> = Vec::new();
-    if let Some(proto) = header_value(&head, "sec-websocket-protocol") {
-        if let Some(decoded) = transport::tls::base64_decode_url(proto) {
-            early = decoded;
-        }
+    let accept = transport::stream::ws_accept_key(key);
+    // Configured transport headers ride the 101 response
+    // (official upgrader Header = options.Headers).
+    let mut response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
+    );
+    for (name, value) in headers {
+        response.push_str(&format!("{name}: {value}\r\n"));
     }
+    response.push_str("\r\n");
+    stream.write_all(response.as_bytes()).await?;
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let (mut rd, wr) = tokio::io::split(prefixed(leftover, stream));
@@ -1691,8 +1744,12 @@ async fn accept_websocket_inner(
         let mut chunk = [0u8; 16 * 1024];
         'outer: loop {
             let frame = loop {
-                if let Some(f) = try_parse_ws_frame(&mut pending) {
-                    break f;
+                match try_parse_ws_frame(&mut pending) {
+                    Ok(Some(f)) => break f,
+                    // Malformed/oversized: drop the connection
+                    // instead of buffering without bound.
+                    Err(()) => break 'outer,
+                    Ok(None) => {}
                 }
                 match rd.read(&mut chunk).await {
                     Ok(0) | Err(_) => break 'outer,
@@ -1701,12 +1758,21 @@ async fn accept_websocket_inner(
             };
             let (opcode, payload) = frame;
             match opcode {
-                0x0..=0x2 => {
+                // Binary + continuation; text discarded
+                // (official WebsocketConn.Read).
+                0x0 | 0x2 => {
                     if app_wr.write_all(&payload).await.is_err() {
                         break;
                     }
                 }
-                0x8 => break,
+                0x8 => {
+                    // Echo close (RFC 6455 §5.5.1, wsutil
+                    // control handler), then end.
+                    let mut frame = vec![0x88u8, payload.len().min(125) as u8];
+                    frame.extend_from_slice(&payload[..payload.len().min(125)]);
+                    let _ = pong_wr.lock().await.write_all(&frame).await;
+                    break;
+                }
                 0x9 => {
                     // Pong echoing the payload, unmasked
                     // (server frame).
@@ -1759,30 +1825,43 @@ async fn accept_websocket_inner(
     Ok(Box::pin(app))
 }
 
-fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+/// Parse one client frame. Err = malformed/oversized
+/// (declared length above the 4 MiB cap, fragmented or
+/// oversized control frame): the connection must drop
+/// rather than buffer toward an absurd length.
+fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
+    const MAX_WS_FRAME: usize = 4 * 1024 * 1024;
     if buf.len() < 2 {
-        return None;
+        return Ok(None);
     }
+    let fin = buf[0] & 0x80 != 0;
     let opcode = buf[0] & 0x0F;
     let masked = buf[1] & 0x80 != 0;
     let mut len = (buf[1] & 0x7F) as usize;
     let mut pos = 2;
     if len == 126 {
         if buf.len() < pos + 2 {
-            return None;
+            return Ok(None);
         }
         len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
         pos += 2;
     } else if len == 127 {
         if buf.len() < pos + 8 {
-            return None;
+            return Ok(None);
         }
-        len = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+        let len64 = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap());
+        if len64 > MAX_WS_FRAME as u64 {
+            return Err(());
+        }
+        len = len64 as usize;
         pos += 8;
+    }
+    if len > MAX_WS_FRAME || (opcode >= 0x8 && (!fin || len > 125)) {
+        return Err(());
     }
     let mask = if masked {
         if buf.len() < pos + 4 {
-            return None;
+            return Ok(None);
         }
         let m: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
         pos += 4;
@@ -1791,7 +1870,7 @@ fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
         None
     };
     if buf.len() < pos + len {
-        return None;
+        return Ok(None);
     }
     let mut payload: Vec<u8> = buf.drain(..pos + len).skip(pos).collect();
     if let Some(mask) = mask {
@@ -1799,7 +1878,7 @@ fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
             *b ^= mask[i % 4];
         }
     }
-    Some((opcode, payload))
+    Ok(Some((opcode, payload)))
 }
 
 /// HTTPUpgrade server accept (transport/v2rayhttpupgrade).
@@ -1808,20 +1887,27 @@ fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_httpupgrade(
     stream: BoxStream,
+    expected_host: &str,
     expected_path: &str,
 ) -> Result<BoxStream, CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     Ok(common::preserve_raw_fd(
-        accept_httpupgrade_inner(stream, expected_path).await?,
+        accept_httpupgrade_inner(stream, expected_host, expected_path).await?,
         underlay_fd,
     ))
 }
 
 async fn accept_httpupgrade_inner(
     mut stream: BoxStream,
+    expected_host: &str,
     expected_path: &str,
 ) -> Result<BoxStream, CoreError> {
-    let (head, leftover) = read_http_head(&mut stream).await?;
+    let (head, leftover) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_http_head(&mut stream),
+    )
+    .await
+    .map_err(|_| msg("httpupgrade: handshake timeout"))??;
     let request_line = head.lines().next().unwrap_or_default();
     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
     let expected = if expected_path.is_empty() {
@@ -1837,11 +1923,96 @@ async fn accept_httpupgrade_inner(
             .await?;
         return Err(msg(format!("httpupgrade: unexpected path {path}")));
     }
+    // Official ServeHTTP: configured host must match the
+    // Host header (400), method must be GET, Connection /
+    // Upgrade must equal upgrade/websocket, and a real
+    // websocket request (Sec-WebSocket-Key present) is
+    // rejected; all but host are 404. Configured headers
+    // are stored but not emitted by official.
+    let request_method = request_line.split_whitespace().next().unwrap_or_default();
+    if !expected_host.is_empty() && header_value(&head, "host") != Some(expected_host) {
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Err(msg("httpupgrade: bad host"));
+    }
+    let header_eq = |name: &str, value: &str| {
+        header_value(&head, name).is_some_and(|v| v.eq_ignore_ascii_case(value))
+    };
+    if request_method != "GET"
+        || !header_eq("connection", "upgrade")
+        || !header_eq("upgrade", "websocket")
+        || header_value(&head, "sec-websocket-key").is_some()
+    {
+        stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Err(msg("httpupgrade: not an upgrade request"));
+    }
     stream
         .write_all(
-            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
         )
         .await?;
+    Ok(prefixed(leftover, stream))
+}
+
+/// HTTP/1.1 v2rayhttp server accept (transport/v2rayhttp
+/// ServeHTTP hijack path): host exact (with port), path
+/// prefix, empty method accepts any; 200 + Cache-Control:
+/// no-store + configured headers, then raw stream. A
+/// Content-Length request body already buffered is replayed
+/// first (official reads it before hijacking).
+pub async fn accept_http_h1(
+    mut stream: BoxStream,
+    hosts: &[String],
+    path: &str,
+    method: &str,
+    headers: &[(String, String)],
+) -> Result<BoxStream, CoreError> {
+    let (head, leftover) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_http_head(&mut stream),
+    )
+    .await
+    .map_err(|_| msg("v2ray-http: handshake timeout"))??;
+    let request_line = head.lines().next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let request_method = parts.next().unwrap_or_default();
+    let uri = parts.next().unwrap_or("/");
+    let expected_path = if path.is_empty() {
+        "/".to_string()
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let host_ok = hosts.is_empty()
+        || header_value(&head, "host").is_some_and(|host| hosts.iter().any(|h| h == host));
+    if !host_ok {
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Err(msg("v2ray-http: bad host"));
+    }
+    if !uri
+        .split('?')
+        .next()
+        .unwrap_or(uri)
+        .starts_with(&expected_path)
+        || (!method.is_empty() && request_method != method)
+    {
+        stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Err(msg(format!("v2ray-http: bad path or method {uri}")));
+    }
+    let mut response = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n".to_string();
+    for (name, value) in headers {
+        response.push_str(&format!("{name}: {value}\r\n"));
+    }
+    response.push_str("\r\n");
+    stream.write_all(response.as_bytes()).await?;
     Ok(prefixed(leftover, stream))
 }
 
@@ -1865,10 +2036,24 @@ async fn accept_transport_inner(
 ) -> Result<BoxStream, CoreError> {
     match transport {
         None => Ok(stream),
-        Some(option::Transport::WebSocket { path, .. }) => {
-            accept_websocket(stream, path.as_deref()).await
+        Some(option::Transport::WebSocket {
+            path,
+            headers,
+            max_early_data,
+            early_data_header_name,
+        }) => {
+            accept_websocket(
+                stream,
+                path.as_deref(),
+                headers,
+                *max_early_data,
+                early_data_header_name,
+            )
+            .await
         }
-        Some(option::Transport::HttpUpgrade { path, .. }) => accept_httpupgrade(stream, path).await,
+        Some(option::Transport::HttpUpgrade { host, path, .. }) => {
+            accept_httpupgrade(stream, host, path).await
+        }
         Some(other) => Err(msg(format!(
             "inbound transport {} requires accept_transport_handler",
             other.type_name()
@@ -1891,8 +2076,23 @@ pub async fn accept_transport_handler(
             transport::stream::grpc_serve(stream, service_name, handler).await
         }
         Some(option::Transport::Http {
-            host, path, method, ..
-        }) => transport::stream::http_serve(stream, host, path, method, handler).await,
+            host,
+            path,
+            method,
+            headers,
+            ..
+        }) => {
+            // Official http.Server serves h2 only when ALPN
+            // negotiated it; otherwise HTTP/1.1 (plaintext or
+            // http/1.1 ALPN) with the hijack semantics.
+            if negotiated_alpn == Some("h2") {
+                transport::stream::http_serve(stream, host, path, method, headers, handler).await
+            } else {
+                let stream = accept_http_h1(stream, host, path, method, headers).await?;
+                handler(stream).await;
+                Ok(())
+            }
+        }
         Some(option::Transport::XHttp(options)) => {
             // Boxed: xhttp_serve's future is ~70KB; inlining it
             // inflates every dispatch_conn future (vless/vmess/
@@ -3856,5 +4056,68 @@ mod tests {
         bad[0] = b'X';
         assert_eq!(sniff_packet(&bad, &[]).protocol, None);
         assert_eq!(sniff_packet(&disco[..40], &[]).protocol, None);
+    }
+
+    #[tokio::test]
+    async fn ws_server_early_data_from_path_suffix() {
+        // Official: max_early_data with empty header name
+        // decodes base64url appended to the path; a plain
+        // subprotocol header is not early data.
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let early = transport::stream::base64_url_encode(b"hello");
+        client_side
+            .write_all(
+                format!(
+                    "GET /ws{early} HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // Keep the client half alive in a task reading 101.
+        let accept = tokio::spawn(async move {
+            accept_websocket(Box::pin(server_side), Some("/ws"), &[], 1024, "").await
+        });
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client_side.read(&mut chunk),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            head.extend_from_slice(&chunk[..n]);
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
+        let mut app = accept.await.unwrap().unwrap();
+        let mut data = [0u8; 5];
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data, b"hello");
+    }
+
+    #[tokio::test]
+    async fn httpupgrade_server_rejects_real_websocket() {
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        client_side
+            .write_all(b"GET /up HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: abc\r\n\r\n")
+            .await
+            .unwrap();
+        let result = accept_httpupgrade(Box::pin(server_side), "", "/up").await;
+        assert!(result.is_err());
+        let mut response = [0u8; 64];
+        let n = client_side.read(&mut response).await.unwrap();
+        assert!(String::from_utf8_lossy(&response[..n]).starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn ws_server_frame_length_capped() {
+        let mut buf = vec![0x82u8, 127];
+        buf.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(try_parse_ws_frame(&mut buf).is_err());
     }
 }
