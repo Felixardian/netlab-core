@@ -228,7 +228,7 @@ impl TunnelManager {
     pub fn close_connection(&self, id: &str) -> bool {
         match self.connections.lock().unwrap().get(id) {
             Some(info) => {
-                info.closed.store(true, Ordering::Relaxed);
+                info.request_close();
                 true
             }
             None => false,
@@ -237,7 +237,7 @@ impl TunnelManager {
 
     pub fn close_all_connections(&self) {
         for info in self.connections.lock().unwrap().values() {
-            info.closed.store(true, Ordering::Relaxed);
+            info.request_close();
         }
     }
 

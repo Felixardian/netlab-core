@@ -60,6 +60,7 @@ impl ServiceManager {
             upload: Arc::new(AtomicU64::new(0)),
             download: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
+            close_notify: Arc::new(tokio::sync::Notify::new()),
             inbound_type,
             source_ip: target.meta.source_ip,
             source_port: target.meta.source_port,
@@ -187,6 +188,9 @@ impl ServiceManager {
             extra_up,
             extra_down,
             closed: info.closed.clone(),
+            close_notify: info.close_notify.clone(),
+            read_notified: None,
+            write_notified: None,
             on_drop: Some(Box::new(move || {
                 if let Some(engine) = weak.upgrade() {
                     engine.unregister_connection(&info_on_drop);
@@ -274,6 +278,7 @@ impl ServiceManager {
             extra_up,
             extra_down,
             closed: info.closed.clone(),
+            close_notify: info.close_notify.clone(),
             on_drop: Mutex::new(Some(Box::new(move || {
                 if let Some(engine) = weak.upgrade() {
                     engine.unregister_connection(&info_on_drop);

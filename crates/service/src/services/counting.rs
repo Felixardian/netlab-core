@@ -15,7 +15,45 @@ pub(crate) struct CountingStream {
     pub(crate) extra_up: Vec<Arc<AtomicU64>>,
     pub(crate) extra_down: Vec<Arc<AtomicU64>>,
     pub(crate) closed: Arc<AtomicBool>,
+    /// Force-close wakeup (B-T1): registered by pending
+    /// reads/writes so close_connection/close_all interrupt
+    /// them immediately, like official trafficcontrol Close
+    /// closing the underlying connection.
+    pub(crate) close_notify: Arc<tokio::sync::Notify>,
+    /// Kept across polls: dropping a Notified deregisters
+    /// its waker, so each direction owns one registration.
+    pub(crate) read_notified: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    pub(crate) write_notified: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
     pub(crate) on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl CountingStream {
+    /// True when force-closed. Registers the current task on
+    /// `notified` before re-checking the flag, so a close
+    /// racing this poll either is seen by the re-check or
+    /// wakes the registered waker (request_close stores the
+    /// flag before notify_waiters).
+    fn poll_closed(
+        closed: &AtomicBool,
+        close_notify: &Arc<tokio::sync::Notify>,
+        notified: &mut Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+        cx: &mut Context<'_>,
+    ) -> bool {
+        use std::future::Future as _;
+        if closed.load(Ordering::SeqCst) {
+            return true;
+        }
+        let notified =
+            notified.get_or_insert_with(|| Box::pin(close_notify.clone().notified_owned()));
+        if notified.as_mut().poll(cx).is_ready() {
+            return true;
+        }
+        closed.load(Ordering::SeqCst)
+    }
+
+    fn closed_error() -> io::Error {
+        io::Error::new(io::ErrorKind::BrokenPipe, "connection closed via clash_api")
+    }
 }
 
 impl AsyncRead for CountingStream {
@@ -24,8 +62,18 @@ impl AsyncRead for CountingStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Ok(()));
+        // Force-close is an error, not EOF: copy_bidirectional
+        // treats EOF as half-close and would keep relaying
+        // (and keep the connection tracked) while the client
+        // side stays idle-open.
+        let this = self.as_mut().get_mut();
+        if Self::poll_closed(
+            &this.closed,
+            &this.close_notify,
+            &mut this.read_notified,
+            cx,
+        ) {
+            return Poll::Ready(Err(Self::closed_error()));
         }
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
@@ -47,11 +95,14 @@ impl AsyncWrite for CountingStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "connection closed via clash_api",
-            )));
+        let this = self.as_mut().get_mut();
+        if Self::poll_closed(
+            &this.closed,
+            &this.close_notify,
+            &mut this.write_notified,
+            cx,
+        ) {
+            return Poll::Ready(Err(Self::closed_error()));
         }
         let result = Pin::new(&mut self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &result {
@@ -65,6 +116,15 @@ impl AsyncWrite for CountingStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if Self::poll_closed(
+            &this.closed,
+            &this.close_notify,
+            &mut this.write_notified,
+            cx,
+        ) {
+            return Poll::Ready(Err(Self::closed_error()));
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
@@ -93,6 +153,7 @@ pub(crate) struct CountingPacket {
     pub(crate) extra_up: Vec<Arc<AtomicU64>>,
     pub(crate) extra_down: Vec<Arc<AtomicU64>>,
     pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) close_notify: Arc<tokio::sync::Notify>,
     pub(crate) on_drop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -111,10 +172,21 @@ impl adapter::PacketConnection for CountingPacket {
         dst: &'a common::UdpAddr,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
-            if self.closed.load(Ordering::Relaxed) {
+            // Register before checking the flag so a racing
+            // force-close cannot be lost (B-T1).
+            let notified = self.close_notify.clone().notified_owned();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.closed.load(Ordering::SeqCst) {
                 return Err(msg("connection closed via clash_api"));
             }
-            self.inner.send_to(payload, dst).await?;
+            tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    return Err(msg("connection closed via clash_api"));
+                }
+                result = self.inner.send_to(payload, dst) => result?,
+            }
             let n = payload.len() as u64;
             self.upload.fetch_add(n, Ordering::Relaxed);
             self.total_up.fetch_add(n, Ordering::Relaxed);
@@ -128,10 +200,19 @@ impl adapter::PacketConnection for CountingPacket {
         &'a self,
     ) -> adapter::BoxFuture<'a, Result<(common::UdpAddr, Vec<u8>), CoreError>> {
         Box::pin(async move {
-            if self.closed.load(Ordering::Relaxed) {
+            let notified = self.close_notify.clone().notified_owned();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.closed.load(Ordering::SeqCst) {
                 return Err(msg("connection closed via clash_api"));
             }
-            let (source, payload) = self.inner.recv_from().await?;
+            let (source, payload) = tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    return Err(msg("connection closed via clash_api"));
+                }
+                result = self.inner.recv_from() => result?,
+            };
             let n = payload.len() as u64;
             self.download.fetch_add(n, Ordering::Relaxed);
             self.total_down.fetch_add(n, Ordering::Relaxed);
@@ -171,6 +252,7 @@ impl adapter::FlowTracker for EngineFlowTracker {
         // trafficcontrol close).
         let interrupt = self.interrupt.lock().unwrap().clone();
         let closed_flag = self.info.closed.clone();
+        let close_notify = self.info.close_notify.clone();
         let tracker_closed = self.closed.clone();
         runtime::spawn_scoped(async move {
             loop {
@@ -178,11 +260,22 @@ impl adapter::FlowTracker for EngineFlowTracker {
                     return;
                 }
                 let interrupted = interrupt.as_ref().is_some_and(|handle| handle.is_closed());
-                if interrupted || closed_flag.load(Ordering::Relaxed) {
+                if interrupted || closed_flag.load(Ordering::SeqCst) {
                     handle.close_flow();
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                // Wake immediately on force-close (B-T1); the
+                // interval still polls the group-interrupt flag.
+                let notified = close_notify.clone().notified_owned();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if closed_flag.load(Ordering::SeqCst) {
+                    continue;
+                }
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
             }
         });
     }
@@ -213,5 +306,89 @@ impl adapter::FlowTracker for EngineFlowTracker {
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Inner stream whose reads and writes never complete.
+    struct PendingStream;
+
+    impl AsyncRead for PendingStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for PendingStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn counting_stream() -> (CountingStream, Arc<AtomicBool>, Arc<tokio::sync::Notify>) {
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_notify = Arc::new(tokio::sync::Notify::new());
+        let stream = CountingStream {
+            inner: Box::pin(PendingStream),
+            upload: Arc::new(AtomicU64::new(0)),
+            download: Arc::new(AtomicU64::new(0)),
+            total_up: Arc::new(AtomicU64::new(0)),
+            total_down: Arc::new(AtomicU64::new(0)),
+            extra_up: Vec::new(),
+            extra_down: Vec::new(),
+            closed: closed.clone(),
+            close_notify: close_notify.clone(),
+            read_notified: None,
+            write_notified: None,
+            on_drop: None,
+        };
+        (stream, closed, close_notify)
+    }
+
+    /// B-T1: a pending read and a pending write both wake
+    /// and fail when the connection is force-closed.
+    #[tokio::test]
+    async fn force_close_wakes_pending_read_and_write() {
+        let (mut stream, closed, close_notify) = counting_stream();
+        let read = tokio::spawn(async move {
+            let mut byte = [0u8; 1];
+            stream.read(&mut byte).await
+        });
+        let (mut stream, closed_write, close_notify_write) = counting_stream();
+        let write = tokio::spawn(async move { stream.write_all(b"x").await });
+        // Let both tasks park inside poll_read/poll_write.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!read.is_finished() && !write.is_finished());
+        for (closed, notify) in [(closed, close_notify), (closed_write, close_notify_write)] {
+            closed.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
+        }
+        let read = tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .expect("pending read woke on force-close")
+            .unwrap();
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        let write = tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .expect("pending write woke on force-close")
+            .unwrap();
+        assert_eq!(write.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 }

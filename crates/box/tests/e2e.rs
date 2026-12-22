@@ -237,3 +237,89 @@ async fn socks4_and_4a_outbound() {
     .to_string();
     assert!(err.contains("unknown version: 6"), "{err}");
 }
+
+/// B-T1: close_connection / close_all_connections must wake
+/// pending reads/writes so idle tracked connections actually
+/// disconnect (official trafficcontrol Close closes the
+/// underlying connection), not just set a flag checked on the
+/// next byte.
+#[tokio::test]
+async fn close_connection_wakes_idle_relay() {
+    let echo = echo_server().await;
+    let (engine, proxy) = engine_from(
+        r#"{
+          "inbounds": [{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+          "outbounds": [{"type":"direct","tag":"direct"}]
+        }"#,
+    )
+    .await;
+    async fn idle_socks5(proxy: SocketAddr, target: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut resp = [0u8; 2];
+        stream.read_exact(&mut resp).await.unwrap();
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        match target.ip() {
+            std::net::IpAddr::V4(ip) => req.extend_from_slice(&ip.octets()),
+            _ => unreachable!(),
+        }
+        req.extend_from_slice(&target.port().to_be_bytes());
+        stream.write_all(&req).await.unwrap();
+        let mut head = [0u8; 10];
+        stream.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[1], 0x00, "socks connect failed: {head:?}");
+        stream
+    }
+    async fn assert_disconnected(stream: &mut TcpStream, what: &str) {
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut byte))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: idle connection not disconnected"));
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "{what}: expected EOF/reset, got {read:?}"
+        );
+    }
+    let mut first = idle_socks5(proxy, echo).await;
+    // The relay is now idle: pending reads on both sides.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let ids: Vec<String> = engine
+        .connections_info()
+        .into_iter()
+        .map(|info| info.id)
+        .collect();
+    assert_eq!(ids.len(), 1, "tracked connections: {ids:?}");
+    assert!(engine.close_connection(&ids[0]));
+    assert_disconnected(&mut first, "close_connection").await;
+    // A fresh connection is untouched by the earlier close
+    // and still relays; close_all then disconnects it too.
+    let mut second = idle_socks5(proxy, echo).await;
+    second.write_all(b"alive").await.unwrap();
+    let mut got = [0u8; 5];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        second.read_exact(&mut got),
+    )
+    .await
+    .expect("second connection still relays")
+    .unwrap();
+    assert_eq!(&got, b"alive");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    engine.close_all_connections();
+    assert_disconnected(&mut second, "close_all_connections").await;
+    // Relay tasks exited and unregistered both connections.
+    for _ in 0..50 {
+        if engine.connections_info().is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!(
+        "connections still tracked after close_all: {:?}",
+        engine
+            .connections_info()
+            .into_iter()
+            .map(|info| info.id)
+            .collect::<Vec<_>>()
+    );
+}
