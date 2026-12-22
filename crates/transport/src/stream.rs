@@ -103,12 +103,44 @@ fn upgrade_request(
     host: &str,
     headers: &[(String, String)],
     extra: &[(String, String)],
-) -> String {
+) -> Result<String, CoreError> {
+    // C-TR-5: path/host/headers come from subscription
+    // config and were spliced raw — a CRLF in any of them
+    // injected arbitrary request lines. Go's http.Request
+    // write rejects invalid header fields and URLs with
+    // control characters; validate the same surface here.
+    fn valid_field(value: &str) -> bool {
+        !value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    }
+    fn valid_token(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    }
+    if path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err(msg(format!("invalid upgrade request path: {path:?}")));
+    }
     let effective_host = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
         .map(|(_, v)| v.as_str())
         .unwrap_or(host);
+    if effective_host.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err(msg(format!(
+            "invalid upgrade request host: {effective_host:?}"
+        )));
+    }
+    for (k, v) in extra.iter().chain(headers.iter()) {
+        if !valid_token(k) {
+            return Err(msg(format!("invalid header field name {k:?}")));
+        }
+        if !valid_field(v) {
+            return Err(msg(format!("invalid header field value for {k:?}")));
+        }
+    }
     let mut req = format!("GET {path} HTTP/1.1\r\nHost: {effective_host}\r\n");
     for (k, v) in extra {
         req.push_str(&format!("{k}: {v}\r\n"));
@@ -119,7 +151,7 @@ fn upgrade_request(
         }
     }
     req.push_str("\r\n");
-    req
+    Ok(req)
 }
 
 async fn ws_handshake(
@@ -159,7 +191,7 @@ async fn ws_handshake(
     {
         headers.push(("User-Agent".to_string(), "Go-http-client/1.1".to_string()));
     }
-    let req = upgrade_request(path, host, &headers, &extra);
+    let req = upgrade_request(path, host, &headers, &extra)?;
     let handshake = async {
         stream.write_all(req.as_bytes()).await?;
         read_http_head(&mut stream).await
@@ -521,7 +553,7 @@ async fn httpupgrade_wrap_inner(
             ("Connection".to_string(), "Upgrade".to_string()),
             ("Upgrade".to_string(), "websocket".to_string()),
         ],
-    );
+    )?;
     // Official DialContext bounds the whole upgrade by
     // C.TCPTimeout (15s).
     let handshake = async {
@@ -1498,10 +1530,28 @@ mod upgrade_request_tests {
             ("Host".to_string(), "cdn.example.com".to_string()),
             ("X-Test".to_string(), "1".to_string()),
         ];
-        let req = upgrade_request("/", "203.0.113.1", &headers, &[]);
+        let req = upgrade_request("/", "203.0.113.1", &headers, &[]).unwrap();
         assert_eq!(req.matches("Host:").count(), 1);
         assert!(req.contains("Host: cdn.example.com\r\n"));
         assert!(req.contains("X-Test: 1\r\n"));
+    }
+
+    #[test]
+    fn upgrade_request_rejects_crlf_injection() {
+        // C-TR-5: subscription-controlled path/host/headers
+        // must not inject request lines.
+        let bad_headers = vec![("X-Test".to_string(), "ok\r\nInjected: evil".to_string())];
+        assert!(upgrade_request("/", "example.com", &bad_headers, &[]).is_err());
+        let bad_name = vec![("X Test".to_string(), "ok".to_string())];
+        assert!(upgrade_request("/", "example.com", &bad_name, &[]).is_err());
+        assert!(upgrade_request("/ws\r\nInjected: evil", "example.com", &[], &[]).is_err());
+        assert!(upgrade_request("/", "example.com\r\nInjected: evil", &[], &[]).is_err());
+        let host_inject = vec![(
+            "Host".to_string(),
+            "example.com\r\nInjected: evil".to_string(),
+        )];
+        assert!(upgrade_request("/", "example.com", &host_inject, &[]).is_err());
+        assert!(upgrade_request("/ws?ed=abc", "example.com", &[], &[]).is_ok());
     }
 
     #[test]

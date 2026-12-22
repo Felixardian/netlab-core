@@ -56,6 +56,15 @@ pub(crate) fn effective_headers(
     spec: &RequestSpec,
 ) -> Result<EffectiveHeaders, CoreError> {
     let mut headers = spec.headers.clone();
+    // C-TR-5: request-level headers are spliced into the
+    // HTTP/1.1 request head; validate them like client
+    // headers so a CRLF cannot inject request lines (Go
+    // net/http rejects invalid header fields on write).
+    for (name, values) in &headers {
+        for value in values {
+            validate_header(name, value)?;
+        }
+    }
     let mut host = None;
     let mut client_accept_encoding = false;
     // Group client headers by canonical name, preserving order.
