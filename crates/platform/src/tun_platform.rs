@@ -42,11 +42,11 @@
 //! aarch64-apple-darwin / x86_64-pc-windows-msvc plus the
 //! plan unit tests on Linux.
 
-use crate::{FlowPort, FlowReturn};
+use common::flow::{FlowPort, FlowReturn};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use crate::{PacketChannel, TunPlatform};
+use common::inbound::{PacketChannel, TunPlatform};
+use common::TunOptions;
 use common::{msg, CoreError};
-use option::TunOptions;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

@@ -4,6 +4,7 @@
 
 pub mod egress;
 pub mod platform;
+pub mod tun_platform;
 
 pub use egress::{
     classify_egress, classify_in, egress_class_alive, egress_prefixes, egress_snapshot,

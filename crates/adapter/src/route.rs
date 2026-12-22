@@ -12,7 +12,7 @@ pub enum RouteDecision {
     /// protection already applied by the engine). Packet inbounds
     /// (tun) answer per method; stream inbounds just close.
     Reject {
-        method: option::RejectMethod,
+        method: common::RejectMethod,
         no_drop: bool,
     },
     HijackDns,
@@ -21,7 +21,7 @@ pub enum RouteDecision {
 impl RouteDecision {
     pub fn reject_default() -> Self {
         RouteDecision::Reject {
-            method: option::RejectMethod::Default,
+            method: common::RejectMethod::Default,
             no_drop: false,
         }
     }
@@ -76,7 +76,7 @@ pub struct RoutePlan {
     /// Merged RawRouteOptionsActionOptions from every matched
     /// route/route-options/bypass action (route/route.go
     /// matchRule metadata assignments).
-    pub options: option::RouteOptionsFields,
+    pub options: common::RouteOptionsFields,
     /// A bypass action without outbound matched: normal matching
     /// continued to a terminal decision (official matchRule).
     /// TUN pre-match returns PreMatchBypass at that rule instead

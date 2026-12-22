@@ -1279,12 +1279,8 @@ impl PacketConnKind {
         direct: &DirectPacket,
         dst: &UdpAddr,
     ) -> Result<std::net::SocketAddr, CoreError> {
-        let resolver = direct.resolver.as_ref().or(direct
-            .engine
-            .options()
-            .route
-            .default_domain_resolver
-            .as_ref());
+        let default_resolver = direct.engine.default_domain_resolver();
+        let resolver = direct.resolver.as_ref().or(default_resolver.as_ref());
         let ips = if !direct.destination_ips.is_empty()
             && dst.host.eq_ignore_ascii_case(&direct.resolved_host)
         {

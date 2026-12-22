@@ -8,12 +8,11 @@ pub mod endpoint;
 pub mod flow;
 pub mod inbound;
 pub mod outbound;
-pub mod platform_tun;
 pub mod provider;
 pub mod route;
 pub mod vpn_auth;
 
-pub use context::{BoxFuture, DialContext};
+pub use context::{BoxFuture, DialContext, ResolvedHttpClient};
 pub use endpoint::{Endpoint, EndpointDnsConfig, EndpointDnsResolver};
 pub use flow::{
     FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn, FlowTracker,

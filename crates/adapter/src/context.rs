@@ -7,16 +7,50 @@
 use crate::flow::{FlowJudgeRequest, FlowVerdict};
 use crate::route::{NatBehavior, ReplySink, RouteDecision, RoutePlan};
 use common::{BoxStream, CoreError, LogLevel, Target, UdpAddr};
-use option::Options;
-use std::future::Future;
 use std::net::IpAddr;
-use std::pin::Pin;
 use std::time::Duration;
 
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub use common::BoxFuture;
+
+/// Runtime view of a resolved http_client (Phase 1b narrow
+/// interface): the engine converts its option::HttpClient
+/// into this stable type; adapter never sees option types.
+/// Fields are exactly what data-plane consumers (realm
+/// control HTTP) need.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedHttpClient {
+    pub tag: String,
+    pub engine: Option<String>,
+    pub version: i64,
+    pub disable_version_fallback: bool,
+    pub headers: Vec<(String, String)>,
+    pub tls: Option<common::TlsOptions>,
+    pub detour: Option<String>,
+    pub domain_resolver: Option<common::DomainResolver>,
+    pub dialer: platform::DialerOptions,
+}
 
 pub trait DialContext: Send + Sync {
-    fn options(&self) -> &Options;
+    /// route.default_domain_resolver as a narrow value
+    /// (Phase 1b: replaces options()).
+    fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
+        None
+    }
+    /// Look up a named http_client as a runtime value.
+    fn http_client_by_tag(&self, _tag: &str) -> Option<ResolvedHttpClient> {
+        None
+    }
+    /// Validate a resolved http_client's detour / domain
+    /// resolver references against the config (engine side;
+    /// error strings unchanged from the former proto check).
+    fn validate_http_client(&self, _client: &ResolvedHttpClient) -> Result<(), CoreError> {
+        Ok(())
+    }
+    /// True when `tag` is an empty direct outbound (detour
+    /// to it is meaningless, common/dialer/detour.go).
+    fn detour_is_empty_direct(&self, _tag: &str) -> bool {
+        false
+    }
     /// This engine's per-box scope (certificate store +
     /// NTP TimeService, box.go context registrations).
     /// Long-lived components started with this context

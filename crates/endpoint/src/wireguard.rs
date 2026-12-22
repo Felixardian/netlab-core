@@ -1190,11 +1190,6 @@ mod tests {
 
     struct NullContext;
     impl DialContext for NullContext {
-        fn options(&self) -> &option::Options {
-            // Leaked once for the test; never read.
-            static OPTIONS: std::sync::OnceLock<option::Options> = std::sync::OnceLock::new();
-            OPTIONS.get_or_init(option::Options::default)
-        }
         fn resolve_domain<'a>(
             &'a self,
             _host: &'a str,

@@ -3365,14 +3365,9 @@ mod tests {
         .is_err());
     }
 
-    struct StubEngine {
-        options: option::Options,
-    }
+    struct StubEngine {}
 
     impl DialContext for StubEngine {
-        fn options(&self) -> &option::Options {
-            &self.options
-        }
         fn resolve_domain<'a>(
             &'a self,
             host: &'a str,
@@ -3464,9 +3459,7 @@ mod tests {
         let port = probe.local_addr().unwrap().port();
         drop(probe);
 
-        let engine: Arc<dyn DialContext> = Arc::new(StubEngine {
-            options: option::Options::default(),
-        });
+        let engine: Arc<dyn DialContext> = Arc::new(StubEngine {});
         let mut server_options = SstpServerOptions {
             users: vec![option::VpnUser {
                 username: "alice".into(),

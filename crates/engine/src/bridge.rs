@@ -37,7 +37,7 @@
 //!   kernels masquerade. No platform bridge session
 //!   (Android/host-provided fd). Darwin (utun + pf NAT) and
 //!   Windows (wintun + netsh NAT, RRAS required) backends
-//!   live in `adapter::platform_tun`; other OSes error
+//!   live in `platform::tun_platform`; other OSes error
 //!   explicitly at start.
 //!   Packet IO is burst-batched (batch 4); GSO stays off —
 //!   the bridge MTU is 65535, above the upstream
@@ -146,7 +146,7 @@ impl Engine {
     }
 }
 
-/// Non-Linux bridge backends (adapter::platform_tun):
+/// Non-Linux bridge backends (platform::tun_platform):
 /// darwin utun + pf NAT + forwarding, windows wintun +
 /// netsh NAT (RRAS required, explicit failure without it).
 /// Instance indexes share the Linux allocation scheme via a
@@ -172,11 +172,11 @@ mod linux {
         }
         #[cfg(target_os = "macos")]
         {
-            adapter::platform_tun::darwin_start_bridge(tag, interface, bridge_name, index)
+            platform::tun_platform::darwin_start_bridge(tag, interface, bridge_name, index)
         }
         #[cfg(target_os = "windows")]
         {
-            adapter::platform_tun::windows_start_bridge(tag, interface, bridge_name, index)
+            platform::tun_platform::windows_start_bridge(tag, interface, bridge_name, index)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {

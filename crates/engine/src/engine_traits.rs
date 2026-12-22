@@ -11,8 +11,72 @@ impl adapter::ProviderMembers for Engine {
 }
 
 impl DialContext for Engine {
-    fn options(&self) -> &Options {
-        &self.options
+    fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
+        self.options.route.default_domain_resolver.clone()
+    }
+    fn http_client_by_tag(&self, tag: &str) -> Option<adapter::ResolvedHttpClient> {
+        self.options
+            .http_clients
+            .iter()
+            .find(|c| c.tag == tag)
+            .map(|c| adapter::ResolvedHttpClient {
+                tag: c.tag.clone(),
+                engine: c.engine.clone(),
+                version: c.version,
+                disable_version_fallback: c.disable_version_fallback,
+                headers: c.headers.clone(),
+                tls: c.tls.clone(),
+                detour: c.detour.clone(),
+                domain_resolver: c.domain_resolver.clone(),
+                dialer: c.dialer.clone(),
+            })
+    }
+    fn validate_http_client(&self, client: &adapter::ResolvedHttpClient) -> Result<(), CoreError> {
+        let options = &self.options;
+        if let Some(detour) = &client.detour {
+            let provider_node = detour.split_once('/').is_some_and(|(provider, node)| {
+                !node.is_empty() && options.providers.iter().any(|p| p.tag == provider)
+            });
+            let known = options.outbounds.iter().any(|o| &o.tag == detour)
+                || options.endpoints.iter().any(|e| &e.tag == detour)
+                || provider_node
+                || (detour == "Compatible" && !options.providers.is_empty())
+                || (detour == "direct" && options.outbounds.is_empty());
+            if !known {
+                return Err(common::msg(format!(
+                    "http_client detour references unknown outbound: {detour}"
+                )));
+            }
+        }
+        if let Some(tag) = client.domain_resolver.as_ref().and_then(|r| r.server_tag()) {
+            if !options.dns.servers.iter().any(|s| s.tag == tag) {
+                return Err(common::msg(format!(
+                    "http_client domain_resolver references unknown dns server: {tag}"
+                )));
+            }
+        }
+        Ok(())
+    }
+    fn detour_is_empty_direct(&self, tag: &str) -> bool {
+        self.options
+            .outbounds
+            .iter()
+            .find(|o| o.tag == tag)
+            .is_some_and(|outbound| {
+                matches!(
+                    &outbound.kind,
+                    option::OutboundKind::Direct {
+                        detour: inner,
+                        domain_resolver,
+                        ..
+                    } if inner.is_none()
+                        && domain_resolver
+                            .as_ref()
+                            .is_none_or(|r| r.server.is_none() && r.strategy.is_none())
+                        && outbound.dialer.is_empty()
+                        && outbound.network.is_empty()
+                )
+            })
     }
     fn engine_scope(&self) -> Option<runtime::EngineScope> {
         Some(self.scope.clone())

@@ -1,4 +1,5 @@
 use crate::*;
+pub use common::DomainResolver;
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Default)]
@@ -192,22 +193,6 @@ impl RemoteDns {
         }
         tls
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct DomainResolver {
-    /// DNS server tag; `None` when only a strategy was given
-    /// (legacy dialer `domain_strategy`, option/outbound.go:
-    /// deprecated, migrated to domain resolver) — resolution then
-    /// uses `route.default_domain_resolver`'s server, else the
-    /// DNS final/rules.
-    pub server: Option<String>,
-    pub strategy: Option<String>,
-    pub disable_cache: bool,
-    pub rewrite_ttl: Option<u32>,
-    pub timeout: Option<String>,
-    pub disable_optimistic_cache: bool,
-    pub client_subnet: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -483,12 +468,6 @@ pub(crate) fn opt_resolver(
         }
     }
     Ok(resolver)
-}
-
-impl DomainResolver {
-    pub fn server_tag(&self) -> Option<&str> {
-        self.server.as_deref().filter(|s| !s.is_empty())
-    }
 }
 
 /// badoption.Prefixable client_subnet: "1.2.3.0/24" or a bare IP

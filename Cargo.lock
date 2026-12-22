@@ -4970,7 +4970,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sing-box-common",
- "sing-box-option",
  "sing-box-platform",
  "sing-box-runtime",
  "tokio",

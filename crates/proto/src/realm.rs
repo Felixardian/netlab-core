@@ -13,8 +13,9 @@
 //! versions with fallback use HTTP/1.1.
 
 use adapter::DialContext;
+use adapter::ResolvedHttpClient;
 use common::{msg, BoxStream, CoreError, LogLevel, Target};
-use option::{HttpClient, HttpClientRef, Hy2Realm};
+use option::{HttpClientRef, Hy2Realm};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -29,19 +30,25 @@ use transport::realm::{
 fn resolve_http_client(
     engine: &Arc<dyn DialContext>,
     realm: &Hy2Realm,
-) -> Result<HttpClient, CoreError> {
+) -> Result<ResolvedHttpClient, CoreError> {
     // common/httpclient ResolveTransport: an empty client is a
     // fresh direct transport; the route default does not apply.
-    let options = engine.options();
     let client = match &realm.http_client {
-        Some(HttpClientRef::Tag(tag)) => options
-            .http_clients
-            .iter()
-            .find(|c| &c.tag == tag)
-            .cloned()
+        Some(HttpClientRef::Tag(tag)) => engine
+            .http_client_by_tag(tag)
             .ok_or_else(|| msg(format!("http_client not found: {tag}")))?,
-        Some(HttpClientRef::Inline(client)) => (**client).clone(),
-        None => HttpClient::default(),
+        Some(HttpClientRef::Inline(client)) => ResolvedHttpClient {
+            tag: client.tag.clone(),
+            engine: client.engine.clone(),
+            version: client.version,
+            disable_version_fallback: client.disable_version_fallback,
+            headers: client.headers.clone(),
+            tls: client.tls.clone(),
+            detour: client.detour.clone(),
+            domain_resolver: client.domain_resolver.clone(),
+            dialer: client.dialer.clone(),
+        },
+        None => ResolvedHttpClient::default(),
     };
     // Construction validation is lazy (H5): parse keeps a
     // broken referenced client inert until this resolve.
@@ -50,28 +57,7 @@ fn resolve_http_client(
             return Err(msg(format!("unknown HTTP engine: {engine}")));
         }
     }
-    if let Some(detour) = &client.detour {
-        let provider_node = detour.split_once('/').is_some_and(|(provider, node)| {
-            !node.is_empty() && options.providers.iter().any(|p| p.tag == provider)
-        });
-        let known = options.outbounds.iter().any(|o| &o.tag == detour)
-            || options.endpoints.iter().any(|e| &e.tag == detour)
-            || provider_node
-            || (detour == "Compatible" && !options.providers.is_empty())
-            || (detour == "direct" && options.outbounds.is_empty());
-        if !known {
-            return Err(msg(format!(
-                "http_client detour references unknown outbound: {detour}"
-            )));
-        }
-    }
-    if let Some(tag) = client.domain_resolver.as_ref().and_then(|r| r.server_tag()) {
-        if !options.dns.servers.iter().any(|s| s.tag == tag) {
-            return Err(msg(format!(
-                "http_client domain_resolver references unknown dns server: {tag}"
-            )));
-        }
-    }
+    engine.validate_http_client(&client)?;
     if client.engine.as_deref() == Some("apple") {
         return Err(msg(
             "Apple HTTP engine is not available on non-Apple platforms \
@@ -115,25 +101,8 @@ pub fn control_client(
                 // common/dialer/detour.go: detour to an empty
                 // direct outbound errors (explicit http_client
                 // detours are not exempt).
-                if let Some(outbound) = engine.options().outbounds.iter().find(|o| &o.tag == detour)
-                {
-                    if let option::OutboundKind::Direct {
-                        detour: inner,
-                        domain_resolver,
-                        ..
-                    } = &outbound.kind
-                    {
-                        let resolver_empty = domain_resolver
-                            .as_ref()
-                            .is_none_or(|r| r.server.is_none() && r.strategy.is_none());
-                        if inner.is_none()
-                            && resolver_empty
-                            && outbound.dialer.is_empty()
-                            && outbound.network.is_empty()
-                        {
-                            return Err(msg("detour to an empty direct outbound makes no sense"));
-                        }
-                    }
+                if engine.detour_is_empty_direct(detour) {
+                    return Err(msg("detour to an empty direct outbound makes no sense"));
                 }
                 // Detour with a domain_resolver resolves first,
                 // then dials the IP through the detour.
@@ -164,7 +133,8 @@ pub fn control_client(
                 }
             } else {
                 let resolver = client.domain_resolver.as_ref();
-                let default_resolver = engine.options().route.default_domain_resolver.as_ref();
+                let default_resolver = engine.default_domain_resolver();
+                let default_resolver = default_resolver.as_ref();
                 let server = resolver
                     .and_then(|r| r.server_tag())
                     .or_else(|| default_resolver.and_then(|r| r.server_tag()));

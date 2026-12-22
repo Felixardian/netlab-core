@@ -313,9 +313,8 @@ async fn connect(
     ),
     CoreError,
 > {
-    let resolver = p
-        .domain_resolver
-        .or(engine.options().route.default_domain_resolver.as_ref());
+    let default_resolver = engine.default_domain_resolver();
+    let resolver = p.domain_resolver.or(default_resolver.as_ref());
     let ips = engine
         .resolve_domain(
             p.server,

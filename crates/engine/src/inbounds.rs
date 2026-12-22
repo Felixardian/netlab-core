@@ -1522,8 +1522,17 @@ struct DetourContext {
 }
 
 impl DialContext for DetourContext {
-    fn options(&self) -> &option::Options {
-        DialContext::options(&*self.engine)
+    fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
+        DialContext::default_domain_resolver(&*self.engine)
+    }
+    fn http_client_by_tag(&self, tag: &str) -> Option<adapter::ResolvedHttpClient> {
+        DialContext::http_client_by_tag(&*self.engine, tag)
+    }
+    fn validate_http_client(&self, client: &adapter::ResolvedHttpClient) -> Result<(), CoreError> {
+        DialContext::validate_http_client(&*self.engine, client)
+    }
+    fn detour_is_empty_direct(&self, tag: &str) -> bool {
+        DialContext::detour_is_empty_direct(&*self.engine, tag)
     }
     fn engine_scope(&self) -> Option<runtime::EngineScope> {
         DialContext::engine_scope(&*self.engine)

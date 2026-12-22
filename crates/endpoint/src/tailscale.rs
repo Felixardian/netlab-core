@@ -1839,14 +1839,9 @@ mod tests {
         }
     }
 
-    struct StubEngine {
-        options: option::Options,
-    }
+    struct StubEngine {}
 
     impl DialContext for StubEngine {
-        fn options(&self) -> &option::Options {
-            &self.options
-        }
         fn resolve_domain<'a>(
             &'a self,
             host: &'a str,
@@ -1963,9 +1958,7 @@ mod tests {
             }
         });
 
-        let engine: Arc<dyn DialContext> = Arc::new(StubEngine {
-            options: option::Options::default(),
-        });
+        let engine: Arc<dyn DialContext> = Arc::new(StubEngine {});
         let endpoint = start_endpoint(
             engine,
             "ts".into(),

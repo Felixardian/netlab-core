@@ -3,9 +3,15 @@
 
 pub mod addr;
 pub mod error;
+pub mod flow;
+pub mod inbound;
 pub mod local_dns;
 pub mod log;
+pub mod packet;
+pub mod route_types;
 pub mod stream;
+pub mod tls_options;
+pub mod tun_options;
 
 pub use addr::{
     build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_fragment_time_exceeded,
@@ -50,3 +56,12 @@ pub fn base64_encode(data: &[u8]) -> String {
     }
     out
 }
+
+pub use packet::{
+    channel_pair, BoxFuture, ConnectedPacket, DatagramTransport, PacketConn, PacketConnection,
+};
+pub use route_types::{RejectMethod, RouteOptionsFields};
+pub use tls_options::{
+    DomainResolver, EchOptions, QuicOptions, RealityOptions, TlsOptions, UtlsOptions,
+};
+pub use tun_options::{TunHttpProxyOptions, TunOptions, TunPlatformOptions};

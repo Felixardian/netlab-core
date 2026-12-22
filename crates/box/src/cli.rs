@@ -360,11 +360,11 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
         );
         #[cfg(target_os = "macos")]
         let platform_ref: Option<std::sync::Arc<dyn adapter::TunPlatform>> = Some(
-            std::sync::Arc::new(adapter::platform_tun::DarwinTunPlatform),
+            std::sync::Arc::new(platform::tun_platform::DarwinTunPlatform),
         );
         #[cfg(target_os = "windows")]
         let platform_ref: Option<std::sync::Arc<dyn adapter::TunPlatform>> = Some(
-            std::sync::Arc::new(adapter::platform_tun::WindowsTunPlatform),
+            std::sync::Arc::new(platform::tun_platform::WindowsTunPlatform),
         );
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let platform_ref: Option<std::sync::Arc<dyn adapter::TunPlatform>> = None;

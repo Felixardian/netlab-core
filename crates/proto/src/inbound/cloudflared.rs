@@ -4493,16 +4493,11 @@ mod tests {
     // Cloudflare edge is contacted).
     // ------------------------------------------------------------
 
-    struct TestContext {
-        options: option::Options,
-    }
+    struct TestContext {}
 
     impl DialContext for TestContext {
         fn log(&self, level: LogLevel, message: String) {
             eprintln!("[{level:?}] {message}");
-        }
-        fn options(&self) -> &option::Options {
-            &self.options
         }
         fn resolve_domain<'a>(
             &'a self,
@@ -4584,9 +4579,7 @@ mod tests {
     }
 
     fn test_context() -> Arc<dyn DialContext> {
-        Arc::new(TestContext {
-            options: option::Options::default(),
-        })
+        Arc::new(TestContext {})
     }
 
     /// Tiny HTTP origin answering every request with a
