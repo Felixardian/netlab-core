@@ -39,6 +39,14 @@ pub struct TargetMeta {
     pub network_is_constrained: Option<bool>,
     pub wifi_ssid: Option<String>,
     pub wifi_bssid: Option<String>,
+    /// Default-route gateway MACs, normalized lowercase colon
+    /// form (adapter.NetworkManager.GatewayMACAddresses,
+    /// route/network_environment.go): neighbor-table hardware
+    /// addresses of the default interface's gateways. Empty
+    /// when the platform cannot resolve them (official stub
+    /// platforms / no neighbor entry), which simply never
+    /// matches `gateway_mac_address`.
+    pub gateway_mac_addresses: Vec<String>,
     pub source_mac_address: Option<String>,
     pub source_hostname: Option<String>,
     /// DNS query type when matching DNS/headless rules.
@@ -120,6 +128,10 @@ pub struct HostEnvironment {
     pub network_is_constrained: Option<bool>,
     pub wifi_ssid: Option<String>,
     pub wifi_bssid: Option<String>,
+    /// Host-pushed gateway MACs (Android/platform layer);
+    /// the engine also fills them from the system neighbor
+    /// table on Linux when empty.
+    pub gateway_mac_addresses: Vec<String>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
     pub package_name: Option<String>,
@@ -151,6 +163,9 @@ impl TargetMeta {
         }
         if self.wifi_bssid.is_none() {
             self.wifi_bssid = env.wifi_bssid.clone();
+        }
+        if self.gateway_mac_addresses.is_empty() {
+            self.gateway_mac_addresses = env.gateway_mac_addresses.clone();
         }
         if self.process_name.is_none() {
             self.process_name = env.process_name.clone();
@@ -840,5 +855,80 @@ mod icmp_generation_tests {
         assert_eq!(info[20], 16);
         assert!(build_icmp_info_reply(&v4_packet(1, &[17, 0, 0, 0, 0, 1, 0, 2])).is_empty());
         assert!(build_icmp_info_reply(&v4_packet(1, &[8, 0, 0, 0, 0, 1, 0, 2])).is_empty());
+    }
+}
+
+/// Go `net.ParseMAC` + `HardwareAddr.String()` normalization
+/// (route/rule/rule_item_source_mac_address.go
+/// newMACAddressMap, shared by gateway/source MAC items):
+/// colon-, hyphen- and dot-separated forms of 6/8/20 bytes
+/// parse; the canonical form is lowercase colon-separated.
+/// Unparseable input returns None — upstream keeps the raw
+/// string in the match map, so it simply never matches
+/// (no config error).
+pub fn normalize_mac_address(text: &str) -> Option<String> {
+    let bytes: Vec<u8> = if text.contains(':') || text.contains('-') {
+        let sep = if text.contains(':') { ':' } else { '-' };
+        let parts: Vec<&str> = text.split(sep).collect();
+        if !matches!(parts.len(), 6 | 8 | 20) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            if part.len() != 2 {
+                return None;
+            }
+            out.push(u8::from_str_radix(part, 16).ok()?);
+        }
+        out
+    } else if text.contains('.') {
+        // Cisco dotted form: 3/4/10 groups of 4 hex digits.
+        let parts: Vec<&str> = text.split('.').collect();
+        if !matches!(parts.len(), 3 | 4 | 10) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(parts.len() * 2);
+        for part in parts {
+            if part.len() != 4 {
+                return None;
+            }
+            out.push(u8::from_str_radix(&part[..2], 16).ok()?);
+            out.push(u8::from_str_radix(&part[2..], 16).ok()?);
+        }
+        out
+    } else {
+        return None;
+    };
+    Some(
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
+}
+
+#[cfg(test)]
+mod mac_tests {
+    use super::normalize_mac_address;
+
+    #[test]
+    fn normalize_mac_address_go_forms() {
+        assert_eq!(
+            normalize_mac_address("AA:BB:CC:DD:EE:FF").as_deref(),
+            Some("aa:bb:cc:dd:ee:ff")
+        );
+        assert_eq!(
+            normalize_mac_address("aa-bb-cc-dd-ee-ff").as_deref(),
+            Some("aa:bb:cc:dd:ee:ff")
+        );
+        assert_eq!(
+            normalize_mac_address("aabb.ccdd.eeff").as_deref(),
+            Some("aa:bb:cc:dd:ee:ff")
+        );
+        assert_eq!(normalize_mac_address("not-a-mac"), None);
+        assert_eq!(normalize_mac_address("aa:bb:cc:dd:ee"), None);
+        assert_eq!(normalize_mac_address("aa:bb:cc:dd:ee:gg"), None);
+        assert_eq!(normalize_mac_address("a:b:c:d:e:f"), None);
     }
 }

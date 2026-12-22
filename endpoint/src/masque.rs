@@ -43,7 +43,9 @@
 //! (plain HTTP/1.1 otherwise); users[].address reserves client
 //! addresses; warp peer_public_key pins the peer SPKI.
 
-use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle, StackOptions};
+use crate::stack::{
+    parse_addresses, start_stack, user_pool_candidate, Forwarder, StackHandle, StackOptions,
+};
 use adapter::DialContext;
 use common::{msg, CoreError};
 use option::{MasqueClientOptions, MasqueServerOptions};
@@ -2592,30 +2594,31 @@ async fn assign_client_addresses(
     assigned: &Arc<Mutex<HashSet<IpAddr>>>,
     username: &str,
 ) -> Vec<(u64, IpAddr, u8)> {
-    // users[].address reserves addresses for that user
-    // (option/masque.go); otherwise first-fit from prefixes.
-    let reserved: Vec<IpAddr> = options
+    // users[].address is the user's address pool
+    // (option/vpn.go VPNServerUser, validated against the
+    // server pools at parse); otherwise first-fit from the
+    // server prefixes.
+    let reserved: Vec<(IpAddr, u8)> = options
         .users
         .iter()
         .find(|user| user.username == username)
-        .map(|user| {
-            user.address
-                .iter()
-                .filter_map(|a| a.parse::<IpAddr>().ok())
-                .collect()
-        })
+        .map(|user| parse_addresses(&user.address))
         .unwrap_or_default();
     let mut client_addresses = Vec::new();
     let mut assigned = assigned.lock().await;
     if !reserved.is_empty() {
-        for (index, ip) in reserved.iter().enumerate() {
+        let gateways: Vec<IpAddr> = addresses.iter().map(|(gateway, _)| *gateway).collect();
+        for prefix in &reserved {
+            let Some(ip) = user_pool_candidate(*prefix, &assigned, &gateways) else {
+                continue;
+            };
             let bits = addresses
                 .iter()
                 .find(|(gateway, _)| gateway.is_ipv4() == ip.is_ipv4())
                 .map(|(_, bits)| *bits)
                 .unwrap_or(if ip.is_ipv6() { 128 } else { 32 });
-            assigned.insert(*ip);
-            client_addresses.push((index as u64, *ip, bits));
+            assigned.insert(ip);
+            client_addresses.push((client_addresses.len() as u64, ip, bits));
         }
         return client_addresses;
     }

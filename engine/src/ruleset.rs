@@ -1229,6 +1229,20 @@ impl Engine {
                     .is_some_and(|s| c.wifi_bssid.iter().any(|w| w.eq_ignore_ascii_case(s))),
             );
         }
+        if !c.gateway_mac_address.is_empty() {
+            // route/rule/rule_item_gateway_mac_address.go:
+            // any current gateway MAC in the configured set,
+            // both sides normalized via net.ParseMAC (an
+            // unparseable configured value never matches;
+            // no gateway MACs resolved = no match).
+            check(meta.gateway_mac_addresses.iter().any(|mac| {
+                common::normalize_mac_address(mac).is_some_and(|mac| {
+                    c.gateway_mac_address.iter().any(|wanted| {
+                        common::normalize_mac_address(wanted).as_deref() == Some(mac.as_str())
+                    })
+                })
+            }));
+        }
         if !c.source_mac_address.is_empty() {
             check(meta.source_mac_address.as_ref().is_some_and(|m| {
                 c.source_mac_address
@@ -1390,3 +1404,41 @@ fn adguard_match(line: &str, host: &str) -> bool {
 }
 
 pub(crate) type RuleSetsState = std::sync::Mutex<HashMap<String, RuleSetState>>;
+
+#[cfg(test)]
+mod gateway_mac_tests {
+    use super::*;
+
+    #[test]
+    fn gateway_mac_address_match_and_no_match() {
+        let engine = Engine::new(option::parse("{}").unwrap());
+        let conditions = Conditions {
+            gateway_mac_address: vec!["AA-BB-CC-DD-EE-FF".into(), "not-a-mac".into()],
+            ..Default::default()
+        };
+        let mut target = Target {
+            host: "example.com".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: "in".into(),
+            meta: Default::default(),
+        };
+        // No gateway MACs resolved (unsupported platform /
+        // empty neighbor table): never matches.
+        assert!(!engine.conditions_match(&conditions, &target, false));
+        // Normalized equality across MAC spellings.
+        target.meta.gateway_mac_addresses = vec!["aa:bb:cc:dd:ee:ff".into()];
+        assert!(engine.conditions_match(&conditions, &target, false));
+        // A different gateway does not match.
+        target.meta.gateway_mac_addresses = vec!["00:11:22:33:44:55".into()];
+        assert!(!engine.conditions_match(&conditions, &target, false));
+        // Host-environment injection feeds the same field.
+        let env = common::HostEnvironment {
+            gateway_mac_addresses: vec!["aa:bb:cc:dd:ee:ff".into()],
+            ..Default::default()
+        };
+        target.meta.gateway_mac_addresses.clear();
+        target.meta.apply_host_environment(&env);
+        assert!(engine.conditions_match(&conditions, &target, false));
+    }
+}

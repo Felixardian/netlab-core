@@ -338,6 +338,92 @@ fn bind_to_interface(_fd: i32, _name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// option/outbound.go BindAddress (beta.4): an exact source
+/// address, or a prefix meaning "pick a host source address
+/// inside this prefix at dial time" (common/sourceaddr
+/// Lookup via common/dialer/default.go localAddress).
+/// A single-IP prefix (/32, /128) collapses to the exact
+/// address; wider prefixes are stored masked, exactly like
+/// BindAddress.UnmarshalText.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindAddress {
+    Addr(IpAddr),
+    Prefix { network: IpAddr, bits: u8 },
+}
+
+impl BindAddress {
+    pub fn parse(text: &str) -> Option<BindAddress> {
+        match text.split_once('/') {
+            None => text.parse::<IpAddr>().ok().map(BindAddress::Addr),
+            Some((addr, bits)) => {
+                let addr: IpAddr = addr.parse().ok()?;
+                let bits: u8 = bits.parse().ok()?;
+                let max = if addr.is_ipv4() { 32 } else { 128 };
+                if bits > max {
+                    return None;
+                }
+                if bits == max {
+                    return Some(BindAddress::Addr(addr));
+                }
+                let network = match addr {
+                    IpAddr::V4(v4) => {
+                        let mask = if bits == 0 {
+                            0
+                        } else {
+                            u32::MAX << (32 - bits)
+                        };
+                        IpAddr::V4(std::net::Ipv4Addr::from(u32::from(v4) & mask))
+                    }
+                    IpAddr::V6(v6) => {
+                        let mask = if bits == 0 {
+                            0
+                        } else {
+                            u128::MAX << (128 - bits)
+                        };
+                        IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & mask))
+                    }
+                };
+                Some(BindAddress::Prefix { network, bits })
+            }
+        }
+    }
+
+    /// The address part (netip Addr / Prefix.Addr()).
+    pub fn addr(&self) -> IpAddr {
+        match *self {
+            BindAddress::Addr(addr) => addr,
+            BindAddress::Prefix { network, .. } => network,
+        }
+    }
+
+    pub fn is_ipv6(&self) -> bool {
+        self.addr().is_ipv6()
+    }
+}
+
+impl std::fmt::Display for BindAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BindAddress::Addr(addr) => write!(f, "{addr}"),
+            BindAddress::Prefix { network, bits } => write!(f, "{network}/{bits}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn interface_index(name: &str) -> u32 {
+    match std::ffi::CString::new(name) {
+        // SAFETY: NUL-terminated name; returns 0 on failure.
+        Ok(c_name) => unsafe { libc::if_nametoindex(c_name.as_ptr()) },
+        Err(_) => 0,
+    }
+}
+
+#[cfg(not(unix))]
+fn interface_index(_name: &str) -> u32 {
+    0
+}
+
 /// DialerOptions socket-level fields (option/outbound.go
 /// AbstractDialerOptions), threaded to egress socket creation via
 /// a task-local set by the engine per outbound leaf. Wire behavior
@@ -355,8 +441,8 @@ fn bind_to_interface(_fd: i32, _name: &str) -> io::Result<()> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DialerOptions {
     pub bind_interface: Option<String>,
-    pub inet4_bind_address: Option<IpAddr>,
-    pub inet6_bind_address: Option<IpAddr>,
+    pub inet4_bind_address: Option<BindAddress>,
+    pub inet6_bind_address: Option<BindAddress>,
     pub bind_address_no_port: bool,
     pub protect_path: Option<String>,
     pub routing_mark: u32,
@@ -404,13 +490,53 @@ impl DialerOptions {
     pub fn effective_netns_path(&self) -> Option<String> {
         self.netns.as_deref().map(resolve_netns_path)
     }
-    fn bind_address(&self, addr: SocketAddr) -> Option<SocketAddr> {
-        let ip = if addr.is_ipv6() {
+    /// common/dialer/default.go localAddress: exact bind
+    /// address as-is; a bind prefix resolves through the
+    /// source-address table (host interface addresses,
+    /// restricted to bind_interface when set) and errors
+    /// when nothing matches. A link-local IPv6 pick carries
+    /// the interface scope id (upstream WithZone).
+    /// Deviation: enumeration is not netns-scoped (upstream
+    /// bypasses the manager table under netns but still
+    /// enumerates host interfaces in that case).
+    fn bind_address(&self, addr: SocketAddr) -> io::Result<Option<SocketAddr>> {
+        let bind = if addr.is_ipv6() {
             self.inet6_bind_address
         } else {
             self.inet4_bind_address
-        }?;
-        Some(SocketAddr::new(ip, 0))
+        };
+        let Some(bind) = bind else {
+            return Ok(None);
+        };
+        match bind {
+            BindAddress::Addr(ip) => Ok(Some(SocketAddr::new(ip, 0))),
+            BindAddress::Prefix { network, bits } => {
+                let addresses = crate::egress::interface_addresses();
+                let picked = crate::egress::select_source_address(
+                    &addresses,
+                    network,
+                    bits,
+                    self.bind_interface.as_deref(),
+                )
+                .ok_or_else(|| {
+                    let message = match &self.bind_interface {
+                        Some(interface) => {
+                            format!("no source address matching {bind} on {interface}")
+                        }
+                        None => format!("no source address matching {bind}"),
+                    };
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, message)
+                })?;
+                let socket = match picked.addr {
+                    IpAddr::V6(v6) if v6.is_unicast_link_local() => {
+                        let scope = interface_index(&picked.interface_name);
+                        SocketAddr::V6(std::net::SocketAddrV6::new(v6, 0, 0, scope))
+                    }
+                    ip => SocketAddr::new(ip, 0),
+                };
+                Ok(Some(socket))
+            }
+        }
     }
 }
 
@@ -1331,7 +1457,7 @@ pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::n
         Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
     })?;
     let fd = stream.as_raw_fd();
-    if let Some(bind) = options.bind_address(addr) {
+    if let Some(bind) = options.bind_address(addr)? {
         // Best-effort parity with connect_tcp_with's bind.
         let (storage, len) = sockaddr_storage(bind);
         // SAFETY: storage holds a valid sockaddr of length len.
@@ -1485,7 +1611,7 @@ async fn connect_tcp_with(
             }
         };
         let socket = with_netns(options, make_socket)?;
-        if let Some(bind) = options.bind_address(addr) {
+        if let Some(bind) = options.bind_address(addr)? {
             socket.bind(bind)?;
         }
         apply_dialer_options(raw_fd(&socket), options, true)?;
@@ -1751,7 +1877,7 @@ pub async fn bind_udp_exact(addr: SocketAddr) -> io::Result<tokio::net::UdpSocke
 /// requires.
 pub fn bind_udp_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let options = current_dialer_options();
-    let bind_addr = options.bind_address(addr).unwrap_or(addr);
+    let bind_addr = options.bind_address(addr)?.unwrap_or(addr);
     let make = || std::net::UdpSocket::bind(bind_addr);
     let socket = with_netns(&options, make)?;
     socket.set_nonblocking(true)?;
@@ -2274,6 +2400,76 @@ pub async fn recv_tproxy_udp(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI32, Ordering};
+
+    #[test]
+    fn bind_address_parse_official_forms() {
+        // Bare address stays exact.
+        assert_eq!(
+            BindAddress::parse("192.168.1.10"),
+            Some(BindAddress::Addr("192.168.1.10".parse().unwrap()))
+        );
+        // Single-IP prefix collapses to the exact address.
+        assert_eq!(
+            BindAddress::parse("192.168.1.10/32"),
+            Some(BindAddress::Addr("192.168.1.10".parse().unwrap()))
+        );
+        assert_eq!(
+            BindAddress::parse("2001:db8::1/128"),
+            Some(BindAddress::Addr("2001:db8::1".parse().unwrap()))
+        );
+        // Wider prefixes are masked.
+        assert_eq!(
+            BindAddress::parse("192.168.1.10/24"),
+            Some(BindAddress::Prefix {
+                network: "192.168.1.0".parse().unwrap(),
+                bits: 24
+            })
+        );
+        assert_eq!(
+            BindAddress::parse("2001:db8::1/32").unwrap().to_string(),
+            "2001:db8::/32"
+        );
+        assert_eq!(BindAddress::parse("192.168.1.10/33"), None);
+        assert_eq!(BindAddress::parse("2001:db8::1/129"), None);
+        assert_eq!(BindAddress::parse("not-an-ip"), None);
+        assert_eq!(BindAddress::parse("192.168.1.10/x"), None);
+    }
+
+    #[test]
+    fn bind_address_prefix_without_source_errors() {
+        // TEST-NET-3 prefix no host interface owns: dial-time
+        // error, not a silent unbound socket.
+        let options = DialerOptions {
+            inet4_bind_address: BindAddress::parse("203.0.113.0/24"),
+            ..Default::default()
+        };
+        let error = options
+            .bind_address("198.51.100.1:443".parse().unwrap())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no source address matching 203.0.113.0/24"),
+            "{error}"
+        );
+        // Exact bind and unset bind keep the old behavior.
+        let options = DialerOptions {
+            inet4_bind_address: BindAddress::parse("192.0.2.5"),
+            ..Default::default()
+        };
+        assert_eq!(
+            options
+                .bind_address("198.51.100.1:443".parse().unwrap())
+                .unwrap(),
+            Some("192.0.2.5:0".parse().unwrap())
+        );
+        assert_eq!(
+            DialerOptions::default()
+                .bind_address("198.51.100.1:443".parse().unwrap())
+                .unwrap(),
+            None
+        );
+    }
 
     /// Process-wide registry: this is the only test touching it,
     /// and it restores the defaults at the end.

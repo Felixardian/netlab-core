@@ -64,6 +64,8 @@ impl Engine {
                 .max()
                 .unwrap_or(0)
         };
+        let needs_gateway_mac = options.route.rules.iter().any(rule_needs_gateway_mac)
+            || options.dns.rules.iter().any(dns_rule_needs_gateway_mac);
         // box.New: netns manager construction validates declared
         // namespaces and publishes the ResolvePath table.
         let netns_error = netns::construct_network_namespaces(&options);
@@ -151,6 +153,7 @@ impl Engine {
             dns_rule_disabled,
             static_find_process_level,
             rule_set_find_process_level: std::sync::atomic::AtomicU8::new(0),
+            needs_gateway_mac,
             provider_load_error: Mutex::new(None),
             udp_sessions: Arc::new(udp::UdpSessions::new()),
             wg_clients: tokio::sync::Mutex::new(HashMap::new()),
@@ -451,6 +454,19 @@ impl Engine {
         let mut target = target.clone();
         let env = self.host_environment.lock().unwrap().clone();
         target.meta.apply_host_environment(&env);
+        // gateway_mac_address (route/rule/
+        // rule_item_gateway_mac_address.go): the network
+        // manager's gateway MACs — default-interface
+        // gateways' neighbor hardware addresses. Host-pushed
+        // values win; otherwise Linux reads /proc/net/route
+        // + /proc/net/arp (dns::cache helpers). Platforms
+        // without a neighbor source leave it empty, which
+        // never matches (official stub behavior). IPv6
+        // gateways are not resolved yet (recorded gap).
+        if self.needs_gateway_mac && target.meta.gateway_mac_addresses.is_empty() {
+            target.meta.gateway_mac_addresses =
+                crate::dns::gateway_macs(&crate::dns::system_gateways());
+        }
         // route/rule/rule_item_clash_mode.go reads the clash mode
         // manager; it exists when clash_api is configured.
         if target.meta.clash_mode.is_none() && self.options.experimental.clash_api.is_some() {

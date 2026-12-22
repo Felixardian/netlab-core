@@ -65,8 +65,9 @@ pub unsafe extern "C" fn sbffi_clear_logs(
 
 /// Push host environment values as JSON (any subset):
 /// `{network_type, network_is_expensive, network_is_constrained,
-/// wifi_ssid, wifi_bssid, process_name, process_path,
-/// package_name, user, user_id, interface_addresses[]}`.
+/// wifi_ssid, wifi_bssid, gateway_mac_addresses[],
+/// process_name, process_path, package_name, user,
+/// user_id, interface_addresses[]}`.
 /// Null clears a field. Feeds route/DNS platform conditions.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_update_host_environment(
@@ -112,6 +113,20 @@ pub unsafe extern "C" fn sbffi_update_host_environment(
                     "user_id" => {
                         env.user_id = field.as_i64().map(|v| v as i32);
                     }
+                    "gateway_mac_addresses" => match field.as_array() {
+                        Some(items) => {
+                            let mut macs = Vec::new();
+                            for item in items {
+                                match item.as_str() {
+                                    Some(mac) => macs.push(mac.to_string()),
+                                    None => problems
+                                        .push(format!("invalid gateway MAC address: {item}")),
+                                }
+                            }
+                            env.gateway_mac_addresses = macs;
+                        }
+                        None => problems.push("gateway_mac_addresses must be an array".to_string()),
+                    },
                     "interface_addresses" => match field.as_array() {
                         Some(items) => {
                             let mut addresses = Vec::new();

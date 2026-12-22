@@ -73,6 +73,10 @@ pub struct Conditions {
     pub network_is_constrained: bool,
     pub wifi_ssid: Vec<String>,
     pub wifi_bssid: Vec<String>,
+    /// option/rule.go + option/rule_dns.go GatewayMACAddress
+    /// (beta.4): default-route gateway MACs. Route/DNS rules
+    /// only — headless rules do not carry it upstream.
+    pub gateway_mac_address: Vec<String>,
     pub source_mac_address: Vec<String>,
     pub source_hostname: Vec<String>,
     pub rule_set: Vec<String>,
@@ -167,6 +171,7 @@ pub(crate) const ROUTE_CONDITION_KEYS: &[&str] = &[
     "interface_address",
     "network_interface_address",
     "default_interface_address",
+    "gateway_mac_address",
     "source_mac_address",
     "source_hostname",
     "preferred_by",
@@ -245,6 +250,7 @@ pub(crate) const DNS_CONDITION_KEYS: &[&str] = &[
     "interface_address",
     "network_interface_address",
     "default_interface_address",
+    "gateway_mac_address",
     "source_mac_address",
     "source_hostname",
     "preferred_by",
@@ -526,6 +532,7 @@ pub(crate) fn parse_conditions(
         network_is_constrained: get_bool(obj, "network_is_constrained"),
         wifi_ssid: get_str_list(obj, "wifi_ssid"),
         wifi_bssid: get_str_list(obj, "wifi_bssid"),
+        gateway_mac_address: get_str_list(obj, "gateway_mac_address"),
         source_mac_address: get_str_list(obj, "source_mac_address"),
         source_hostname: get_str_list(obj, "source_hostname"),
         rule_set: get_str_list(obj, "rule_set"),

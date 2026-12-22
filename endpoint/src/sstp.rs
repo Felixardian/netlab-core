@@ -52,7 +52,7 @@
 //! the other endpoint clients here).
 
 use crate::ikev2_auth::{mschapv2, MsChapV2Result};
-use crate::stack::{start_stack, Forwarder, StackHandle, StackOptions};
+use crate::stack::{start_stack, user_pool_candidate, Forwarder, StackHandle, StackOptions};
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError, Target};
 use option::{SstpClientOptions, SstpServerOptions};
@@ -661,14 +661,21 @@ impl AddressPool {
         for prefix in self.prefixes.clone() {
             let mut chosen = None;
             for value in reserved {
-                let ip = parse_prefix(value)
-                    .map(|(ip, _)| ip)
-                    .or_else(|| value.parse::<IpAddr>().ok());
-                if let Some(ip) = ip {
-                    if prefix_contains(prefix, ip) && ip != prefix.0 && !self.assigned.contains(&ip)
-                    {
-                        chosen = Some(ip);
-                        break;
+                // Per-user pool prefix (option/vpn.go): host
+                // prefix = exact address, wider = first-fit
+                // inside the pool; bare IPs are host prefixes.
+                let pool = parse_prefix(value).or_else(|| {
+                    value
+                        .parse::<IpAddr>()
+                        .ok()
+                        .map(|ip| (ip, if ip.is_ipv6() { 128 } else { 32 }))
+                });
+                if let Some(pool) = pool {
+                    if let Some(ip) = user_pool_candidate(pool, &self.assigned, &[prefix.0]) {
+                        if prefix_contains(prefix, ip) {
+                            chosen = Some(ip);
+                            break;
+                        }
                     }
                 }
             }
