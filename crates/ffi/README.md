@@ -127,11 +127,18 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
   `script_notification` never fires (scripts were removed);
   subscribing is accepted so hosts need no special case.
 - `tun.adoptFd` with `{"service":id,"tag":"tun-in","fd_handle":h}`
-  attaches an adopted descriptor to a service; start uses
+  attaches an adopted descriptor to a stopped service
+  (the tag must name a TUN inbound in its config; on
+  refusal the descriptor stays pending); start uses
   it for that inbound tag instead of the `open_tun`
   callback (the host already applied the TunOptions when it
   created the descriptor). The descriptor is dup'd per
-  start and closed when the service is destroyed.
+  start and closed when the service is destroyed or the
+  tag is re-adopted (`"replaced": true`).
+  `tun.releaseFd` with `{"fd_handle":h}` closes a pending
+  descriptor without attaching it. At most 64 descriptors
+  may be pending; adopting the same fd number twice is
+  refused without closing the first adoption.
 - `core.hello` returns version, ABI/hub versions, the full
   method list, event topics and limits.
 
@@ -283,7 +290,8 @@ Byte payloads travel base64 (`data_base64`,
 | `core.hello` | — | version/methods/topics/limits | (hub-native) |
 | `events.watch` | `topics, service?, interval_ms?` | `{topics}` | (hub-native; replaces on_log/on_clash_mode/on_select) |
 | `events.unwatch` | `topics` | `{topics}` | (hub-native) |
-| `tun.adoptFd` | `service, tag, fd_handle` | `{tag}` | (hub-native; with `sbffi_hub_adopt_fd`) |
+| `tun.adoptFd` | `service, tag, fd_handle` | `{tag, replaced}` | (hub-native; with `sbffi_hub_adopt_fd`) |
+| `tun.releaseFd` | `fd_handle` | `{released}` | (hub-native) |
 
 Migration status: all 89 former functions mapped (above),
 SBR client on the hub, JNI reduced to hub entries, shim
