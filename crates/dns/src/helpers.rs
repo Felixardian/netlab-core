@@ -70,6 +70,17 @@ pub fn mark_tc_if_oversize(query: &Message, payload_len: usize, resp: &mut Messa
 
 /// UDP exchange; destination is the configured server address
 /// (`dns/transport/udp.go`).
+///
+/// A1 response identity: only a datagram that decodes and
+/// passes [`validate_remote_response`] (ID + QR + exact
+/// Question) is returned. Malformed datagrams are discarded
+/// and the exchange keeps waiting within the same deadline
+/// (official `dns/transport/udp.go` readResponse returns
+/// nil,nil on unpack failure; `dns/transport/multiplexer.go`
+/// recvLoop drops responses matching no pending query ID).
+/// A mismatched packet therefore never reaches the caller
+/// or the cache; if no valid response arrives, the exchange
+/// times out.
 pub async fn udp_exchange(
     addr: SocketAddr,
     query: &Message,
@@ -86,19 +97,35 @@ pub async fn udp_exchange(
     // +1 byte detects datagrams larger than advertised size.
     let size = udp_recv_size(query);
     let mut buf = vec![0u8; size + 1];
-    let n = tokio::time::timeout(timeout, socket.recv(&mut buf))
-        .await
-        .map_err(|_| msg("dns: udp timeout"))??;
-    if n > size {
-        // Truncated by our buffer: synthesize TC response
-        // for TCP fallback at the caller.
-        let mut resp = query.response_to(0);
-        resp.flags |= 0x0200;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(msg("dns: udp timeout"));
+        }
+        let n = tokio::time::timeout(remaining, socket.recv(&mut buf))
+            .await
+            .map_err(|_| msg("dns: udp timeout"))??;
+        if n > size {
+            // Truncated by our buffer: synthesize TC response
+            // for TCP fallback at the caller. The identity of
+            // an oversize datagram cannot be checked from a
+            // truncated copy, but the synthesized response
+            // carries no answer data (nothing to cache); it
+            // only forces the TCP retry, which validates.
+            let mut resp = query.response_to(0);
+            resp.flags |= 0x0200;
+            return Ok(resp);
+        }
+        let Ok(mut resp) = Message::decode(&buf[..n]) else {
+            continue; // malformed: discard, keep waiting
+        };
+        if validate_remote_response(query, &resp).is_err() {
+            continue; // wrong ID/QR/Question: discard
+        }
+        mark_tc_if_oversize(query, n, &mut resp);
         return Ok(resp);
     }
-    let mut resp = Message::decode(&buf[..n])?;
-    mark_tc_if_oversize(query, n, &mut resp);
-    Ok(resp)
 }
 
 /// 160: length-prefixed framing, >65535 rejected pre-write.

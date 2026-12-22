@@ -892,6 +892,82 @@ fn review_162_udp_recv_size() {
     assert!(resp.flags & 0x0200 == 0);
 }
 
+#[tokio::test]
+async fn a1_udp_exchange_discards_wrong_packets_and_keeps_waiting() {
+    // A1: direct UDP exchange must validate response
+    // identity (ID + QR + Question) and discard malformed /
+    // mismatched datagrams, continuing to wait for the real
+    // answer within the same deadline -- official
+    // dns/transport/udp.go readResponse discards malformed
+    // packets (returns nil,nil) and multiplexer.go recvLoop
+    // drops responses whose ID matches no pending query.
+    // A wrong packet must never be returned (and so never
+    // reach the cache).
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let query = Message::query(42, "example.com", TYPE_A);
+    let good = {
+        let mut resp = query.response_to(0);
+        resp.answers = vec![Record::a("example.com", 60, Ipv4Addr::new(1, 2, 3, 4))];
+        resp
+    };
+    let wrong_id = {
+        let mut resp = good.clone();
+        resp.id = 43;
+        resp.answers = vec![Record::a("example.com", 60, Ipv4Addr::new(6, 6, 6, 6))];
+        resp
+    };
+    let no_qr = {
+        let mut resp = good.clone();
+        resp.flags &= !0x8000;
+        resp
+    };
+    let wrong_question = {
+        let mut resp = good.clone();
+        resp.questions[0].name = "evil.example".into();
+        resp
+    };
+    let wrong_type = {
+        let mut resp = good.clone();
+        resp.questions[0].qtype = TYPE_AAAA;
+        resp
+    };
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let (_n, peer) = server.recv_from(&mut buf).await.unwrap();
+        server.connect(peer).await.unwrap();
+        // Malformed, then every identity mismatch, then good.
+        server.send(&[0xff, 0x00, 0x01]).await.unwrap();
+        for resp in [&wrong_id, &no_qr, &wrong_question, &wrong_type, &good] {
+            server.send(&resp.encode()).await.unwrap();
+        }
+    });
+    let resp = udp_exchange(addr, &query, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(resp.id, 42);
+    assert_eq!(resp.answers.len(), 1);
+    assert_eq!(resp.answers[0].rdata, vec![1, 2, 3, 4]);
+
+    // Only wrong packets: the exchange times out instead of
+    // accepting (and caching) a mismatched response.
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let (_n, peer) = server.recv_from(&mut buf).await.unwrap();
+        server.connect(peer).await.unwrap();
+        let mut resp = Message::query(42, "example.com", TYPE_A).response_to(0);
+        resp.id = 99;
+        server.send(&resp.encode()).await.unwrap();
+    });
+    let err = udp_exchange(addr, &query, Duration::from_millis(300))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("timeout"), "{err}");
+}
+
 #[test]
 fn review_163_dhcp_option119_split() {
     let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];

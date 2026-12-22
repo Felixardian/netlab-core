@@ -318,8 +318,12 @@ impl DnsRouter {
                 let (_src, payload) = tokio::time::timeout(remaining, conn.recv_from())
                     .await
                     .map_err(|_| msg("dns: udp timeout"))??;
+                // A1: same identity validation as the direct
+                // path (ID + QR + Question), not ID alone;
+                // malformed/mismatched datagrams are discarded
+                // and the wait continues to the deadline.
                 if let Ok(mut resp) = Message::decode(&payload) {
-                    if resp.id == query.id {
+                    if validate_remote_response(query, &resp).is_ok() {
                         mark_tc_if_oversize(query, payload.len(), &mut resp);
                         return Ok(resp);
                     }
