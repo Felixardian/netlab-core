@@ -583,3 +583,84 @@ async fn remote_rule_set_hung_fetch_times_out_and_releases_gate() {
     engine.refresh_rule_set("remote-set").await.unwrap();
     std::env::remove_var("SING_BOX_RULE_SET_UPDATE_TIMEOUT_MS");
 }
+
+/// A7: remote rule-set update scheduling aligns to
+/// lastUpdated (route/rule/rule_set_updater.go loopUpdate:
+/// next = lastUpdated + updateInterval), not to process
+/// start. A cache fetched 1.2s ago with a 2s interval is
+/// due 0.8s after restart, not a full interval later.
+#[tokio::test]
+async fn remote_rule_set_update_aligns_to_last_updated() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    {
+        let hits = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"version":3,"rules":[{"domain_suffix":"remote.test"}]}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+    }
+    let dir = std::env::temp_dir().join(format!("sbrs-a7-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache_path = dir.join("cache.db");
+    let json = format!(
+        r#"{{
+          "experimental": {{"cache_file": {{"enabled": true, "path": "{}"}}}},
+          "outbounds": [{{"type":"direct","tag":"direct"}}],
+          "route": {{
+            "rule_set": [
+              {{"type":"remote","tag":"remote-set","format":"source",
+                "url":"http://{http_addr}/geo.json","update_interval":"2s",
+                "download_detour":"direct"}}
+            ],
+            "final": "direct"
+          }}
+        }}"#,
+        cache_path.display()
+    );
+    // First start fetches and stamps lastUpdated in cache_file.
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert!(engine.rule_set_loaded("remote-set"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    engine.close_tasks();
+    let _ = engine.wait_tasks(std::time::Duration::from_secs(2)).await;
+    drop(engine);
+
+    // Restart 1.2s after the fetch: due in ~0.8s.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let restarted = std::time::Instant::now();
+    engine.start_inbounds().await.unwrap();
+    assert!(engine.rule_set_loaded("remote-set"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while hits.load(Ordering::SeqCst) < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "update not aligned to lastUpdated: hits={} after {:?}",
+            hits.load(Ordering::SeqCst),
+            restarted.elapsed()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    engine.close_tasks();
+    let _ = std::fs::remove_dir_all(&dir);
+}

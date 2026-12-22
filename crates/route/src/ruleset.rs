@@ -186,7 +186,6 @@ impl RouteManager {
                 }
                 RuleSetKind::Remote { .. } => {
                     for tag in &set.tags {
-                        self.spawn_remote_rule_set_updater(tag.clone());
                         let manager = self.clone();
                         // Hold the host strong for the detached
                         // load, as the former Arc<Engine>
@@ -204,6 +203,18 @@ impl RouteManager {
         for join in joins {
             join.await
                 .map_err(|e| msg(format!("initial rule-set task: {e}")))??;
+        }
+        // RuleSetUpdater.Start runs after the initial loads
+        // (route/rule/rule_set_updater.go): lastUpdated is
+        // known by then, so the first due time aligns to it
+        // instead of to process start (A7). A failed initial
+        // load spawns no updater.
+        for set in &self.options.route.rule_sets {
+            if matches!(set.kind, RuleSetKind::Remote { .. }) {
+                for tag in &set.tags {
+                    self.spawn_remote_rule_set_updater(tag.clone());
+                }
+            }
         }
         self.update_rule_set_find_process_level();
         Ok(())
@@ -418,9 +429,14 @@ impl RouteManager {
                                 rules,
                                 etag: String::new(),
                                 loaded: true,
-                                last_updated: std::fs::metadata(&seed)
-                                    .and_then(|m| m.modified())
-                                    .ok(),
+                                // rule_set_remote.go: an
+                                // initial_path seed leaves
+                                // lastUpdated zero, so the
+                                // updater's first due time
+                                // (zero + interval) is already
+                                // past and it refreshes
+                                // immediately in the background.
+                                last_updated: None,
                             },
                         )?;
                         seeded = true;
@@ -436,38 +452,13 @@ impl RouteManager {
             }
         }
         if seeded {
-            // Cached rules are usable immediately; a synchronous
-            // revalidation here made every restart wait on the
-            // download detour/DNS even with a fresh cache (the
-            // "cached but startup still stuck" report). Refresh
-            // in the background only when older than the update
-            // interval; the periodic updater covers the rest.
-            let interval = match &kind {
-                RuleSetKind::Remote {
-                    update_interval, ..
-                } => update_interval
-                    .filter(|d| !d.is_zero())
-                    .unwrap_or(std::time::Duration::from_secs(24 * 3600)),
-                _ => std::time::Duration::from_secs(24 * 3600),
-            };
-            let age = self
-                .rule_set_last_updated(tag)
-                .and_then(|t| t.elapsed().ok());
-            if age.is_none_or(|age| age >= interval) {
-                let manager = self.clone();
-                let host = self.host();
-                let tag = tag.to_string();
-                runtime::spawn_scoped(async move {
-                    let _host = host;
-                    if let Err(error) = manager.refresh_rule_set(&tag).await {
-                        manager.log_tagged(
-                            common::LogLevel::Warn,
-                            "router",
-                            format!("rule-set {tag} background refresh failed: {error}"),
-                        );
-                    }
-                });
-            }
+            // Cached/initial rules are usable immediately; a
+            // synchronous revalidation here made every restart
+            // wait on the download detour/DNS even with a fresh
+            // cache. The updater (spawned after initial loads)
+            // refreshes at lastUpdated + update_interval —
+            // immediately when that is already past (stale
+            // cache, initial_path seed), as loopUpdate does.
             return Ok(());
         }
         // Unseeded initial fetch: fail-closed (module note).
@@ -498,10 +489,31 @@ impl RouteManager {
         };
         let weak = Arc::downgrade(self);
         runtime::spawn_scoped(async move {
+            // A7: route/rule/rule_set_updater.go loopUpdate —
+            // next due = lastUpdated + updateInterval (zero
+            // lastUpdated is already due); after each attempt
+            // the next due is attempt time + interval, success
+            // or failure. A manual refresh that advanced
+            // lastUpdated while sleeping pushes the due time
+            // out instead of double-fetching.
+            let mut next_due: Option<std::time::SystemTime> = None;
             loop {
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let due = match next_due {
+                    Some(due) => Some(due),
+                    None => manager
+                        .rule_set_last_updated(&tag)
+                        .map(|updated| updated + interval),
+                };
+                let wait = due
+                    .and_then(|due| due.duration_since(std::time::SystemTime::now()).ok())
+                    .unwrap_or_default();
+                drop(manager);
                 tokio::select! {
                     _ = cancel.notified() => return,
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
                 let Some(manager) = weak.upgrade() else {
                     return;
@@ -509,7 +521,18 @@ impl RouteManager {
                 let Some(_host) = manager.host_opt() else {
                     return;
                 };
+                if let Some(updated) = manager.rule_set_last_updated(&tag) {
+                    let aligned_due = updated + interval;
+                    if aligned_due > std::time::SystemTime::now()
+                        && next_due.is_some_and(|due| aligned_due > due)
+                    {
+                        next_due = Some(aligned_due);
+                        continue;
+                    }
+                }
+                let attempt = std::time::SystemTime::now();
                 let _ = manager.refresh_rule_set(&tag).await;
+                next_due = Some(attempt + interval);
             }
         });
     }
