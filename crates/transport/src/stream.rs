@@ -1259,7 +1259,7 @@ pub async fn quic_transport_dial(
                 quinn::EndpointConfig::default(),
                 None,
                 std::sync::Arc::new(crate::quic::UdpSocketWrapper(std::sync::Arc::new(
-                    platform::bind_udp(bind).await?,
+                    net::bind_udp(bind).await?,
                 ))),
                 runtime,
             )

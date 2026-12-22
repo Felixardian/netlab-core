@@ -4994,7 +4994,7 @@ pub async fn start_client(
         .await?;
         (Arc::new(IkeTransport::Detour(conn)), bind)
     } else {
-        let socket = platform::bind_udp(bind)
+        let socket = net::bind_udp(bind)
             .await
             .map_err(|e| msg(format!("ikev2-client bind: {e}")))?;
         let bound = socket.local_addr().unwrap();
@@ -6207,7 +6207,7 @@ pub async fn start_server(
     }
     let bind: SocketAddr = options.listen.udp_socket_addr();
     let socket = Arc::new(
-        platform::bind_udp_listener(bind, &options.listen.dialer)
+        net::bind_udp_listener(bind, &options.listen.dialer)
             .await
             .map_err(|e| msg(format!("ikev2-server bind: {e}")))?,
     );

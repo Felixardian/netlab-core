@@ -21,18 +21,18 @@
 //! with `tcp_congestion_control` (reno/cubic/bbr) applied
 //! there. GSO uses IFF_VNET_HDR + TUNSETOFFLOAD: kernel
 //! aggregates are split before encapsulation
-//! (`transport::packet_io::gso_split`), decapsulated batches
+//! (`net::packet_io::gso_split`), decapsulated batches
 //! are GRO-coalesced on write (`gro_coalesce`).
 //!
 //! Non-Linux platforms have no system device here and error
 //! explicitly at start (never silently userspace).
 
 use common::{msg, CoreError};
+use net::packet_io::{gro_coalesce, gso_split, VirtioNetHdr, VIRTIO_NET_HDR_LEN};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use transport::packet_io::{gro_coalesce, gso_split, VirtioNetHdr, VIRTIO_NET_HDR_LEN};
 
 /// Resolved `system`/`name`/`gso` device options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,7 +422,7 @@ mod tests {
         let frames = write_frames(vec![a, b], true, true);
         assert_eq!(frames.len(), 1);
         let hdr = VirtioNetHdr::decode(&frames[0][..VIRTIO_NET_HDR_LEN]).unwrap();
-        assert_ne!(hdr.gso_type, transport::packet_io::VIRTIO_NET_HDR_GSO_NONE);
+        assert_ne!(hdr.gso_type, net::packet_io::VIRTIO_NET_HDR_GSO_NONE);
         let segments = split_frame(&frames[0], true);
         assert_eq!(segments.len(), 2);
         assert!(segments[0].ends_with(&[b'a'; 100]));

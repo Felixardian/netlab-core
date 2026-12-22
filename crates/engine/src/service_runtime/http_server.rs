@@ -313,7 +313,7 @@ where
     // Listen dialer options (netns/bind/mark) apply to the
     // service listener, as inbound listeners already do.
     let listener =
-        platform::bind_tcp_listener_str_with_options(&format!("{host}:{port}"), &listen.dialer)
+        net::bind_tcp_listener_str_with_options(&format!("{host}:{port}"), &listen.dialer)
             .await
             .map_err(|e| {
                 msg(format!(

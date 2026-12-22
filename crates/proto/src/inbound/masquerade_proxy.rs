@@ -130,7 +130,7 @@ async fn proxy_inner(
     .map_err(|_| msg("masquerade proxy: dns timeout"))?
     .map_err(|e| msg(format!("masquerade proxy: dns: {e}")))?
     .collect();
-    let tcp = tokio::time::timeout(DIAL_TIMEOUT, platform::connect_tcp_any(&addrs))
+    let tcp = tokio::time::timeout(DIAL_TIMEOUT, net::connect_tcp_any(&addrs))
         .await
         .map_err(|_| msg("masquerade proxy: dial timeout"))?
         .map_err(|e| msg(format!("masquerade proxy: dial: {e}")))?;

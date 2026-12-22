@@ -142,14 +142,14 @@ pub async fn quic_endpoint_and_config(
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match (obfs_password, xplus_password) {
         (Some(password), _) => Arc::new(transport::quic::SalamanderSocket::new(
             Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
-                platform::bind_udp(bind).await?,
+                net::bind_udp(bind).await?,
             ))),
             password.as_bytes().to_vec(),
             gecko,
         )),
         (None, Some(password)) => Arc::new(transport::quic::XPlusSocket {
             socket: Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
-                platform::bind_udp(bind).await?,
+                net::bind_udp(bind).await?,
             ))),
             key: password.as_bytes().to_vec(),
         }),
@@ -157,8 +157,7 @@ pub async fn quic_endpoint_and_config(
             // Listener socket: honor the listen options the
             // caller scoped (netns/bind_interface/mark), like
             // common/listener ListenPacket; no egress protect.
-            let socket =
-                platform::bind_udp_listener(bind, &platform::current_dialer_options()).await?;
+            let socket = net::bind_udp_listener(bind, &net::current_dialer_options()).await?;
             Arc::new(crate::outbound::quic::StdUdpSocket(socket))
         }
     };

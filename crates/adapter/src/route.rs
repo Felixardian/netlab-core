@@ -236,6 +236,13 @@ pub fn record_stream_udp_packet_failed() {
     STREAM_UDP_PACKET_FAILED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// SOCKS batch reply failure (the batch send itself lives
+/// in the caller since Phase 2a; counters stay here).
+pub fn record_socks_batch_failed(packets: usize) {
+    SOCKS_BATCH_FAILED.fetch_add(1, Ordering::Relaxed);
+    SOCKS_BATCH_FAILED_PACKETS.fetch_add(packets as u64, Ordering::Relaxed);
+}
+
 pub fn reply_sink_stats() -> ReplySinkStats {
     ReplySinkStats {
         tun_full_dropped: TUN_FULL_DROPPED.load(Ordering::Relaxed),
@@ -311,41 +318,6 @@ impl ReplySink {
             }
             ReplySink::Callback(callback) => {
                 callback(source.clone(), payload.to_vec());
-            }
-        }
-    }
-
-    /// Batch reply delivery (packetConnectionCopy batch
-    /// drain): the SOCKS relay socket sends one sendmmsg,
-    /// GSO-coalesced unless the inbound set `udp_gso:
-    /// false`; other sinks deliver per packet.
-    pub async fn deliver_batch(&self, packets: &[(UdpAddr, Vec<u8>)]) {
-        match self {
-            ReplySink::Socks {
-                socket,
-                client,
-                disable_gso,
-            } if packets.len() > 1 => {
-                let encoded: Vec<Vec<u8>> = packets
-                    .iter()
-                    .map(|(source, payload)| socks_udp_encode(source, payload))
-                    .collect();
-                let batch: Vec<(SocketAddr, &[u8])> = encoded
-                    .iter()
-                    .map(|packet| (*client, packet.as_slice()))
-                    .collect();
-                if platform::send_udp_batch(socket, &batch, *disable_gso)
-                    .await
-                    .is_err()
-                {
-                    SOCKS_BATCH_FAILED.fetch_add(1, Ordering::Relaxed);
-                    SOCKS_BATCH_FAILED_PACKETS.fetch_add(packets.len() as u64, Ordering::Relaxed);
-                }
-            }
-            _ => {
-                for (source, payload) in packets {
-                    self.deliver(source, payload).await;
-                }
             }
         }
     }

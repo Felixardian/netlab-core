@@ -4,6 +4,7 @@ members = [
     "crates/common",
     "crates/runtime",
     "crates/platform",
+    "crates/net",
     "crates/option",
     "crates/adapter",
     "crates/transport",

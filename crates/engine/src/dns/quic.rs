@@ -260,11 +260,13 @@ impl Engine {
         // apply before any packet leaves; Endpoint::client
         // would create an unprotected socket that loops into
         // the tun.
-        let socket = platform::with_dialer_options(remote.dialer.clone(), async move {
-            platform::bind_udp_std(bind)
-        })
-        .await
-        .map_err(|e| msg(format!("dns quic socket: {e}")))?;
+        let socket =
+            net::with_dialer_options(
+                remote.dialer.clone(),
+                async move { net::bind_udp_std(bind) },
+            )
+            .await
+            .map_err(|e| msg(format!("dns quic socket: {e}")))?;
         let runtime = quinn::default_runtime().ok_or_else(|| msg("dns quic: no async runtime"))?;
         let mut endpoint =
             quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)

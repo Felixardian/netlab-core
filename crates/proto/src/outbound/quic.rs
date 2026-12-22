@@ -425,7 +425,7 @@ async fn make_endpoint(
             // routing_mark) + protect: a bare bind+protect left
             // hy2/tuic egress on the wrong interface whenever the
             // node or route pinned one.
-            let socket = platform::bind_udp_std(local)?;
+            let socket = net::bind_udp_std(local)?;
             Arc::new(StdUdpSocket(tokio::net::UdpSocket::from_std(socket)?))
         }
     };

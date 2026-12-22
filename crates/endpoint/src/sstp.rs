@@ -2832,7 +2832,7 @@ pub async fn start_server(
         listen.listen_port = DEFAULT_PORT;
     }
     let bind = listen.tcp_socket_addr();
-    let listener = platform::bind_tcp_listener(bind, &listen.dialer)
+    let listener = net::bind_tcp_listener(bind, &listen.dialer)
         .await
         .map_err(|e| msg(format!("sstp-server listen {bind}: {e}")))?;
     let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);

@@ -245,6 +245,43 @@ impl Drop for CreateLockGuard {
     }
 }
 
+/// Batch reply delivery (packetConnectionCopy batch drain),
+/// moved up from `adapter::ReplySink::deliver_batch` in
+/// Phase 2a so the contract crate does no socket IO: the
+/// SOCKS relay socket sends one sendmmsg, GSO-coalesced
+/// unless the inbound set `udp_gso: false`; other sinks
+/// deliver per packet. Order, batch boundary, error
+/// counting and backpressure are unchanged from the
+/// adapter implementation.
+async fn deliver_reply_batch(reply: &ReplySink, packets: &[(UdpAddr, Vec<u8>)]) {
+    match reply {
+        ReplySink::Socks {
+            socket,
+            client,
+            disable_gso,
+        } if packets.len() > 1 => {
+            let encoded: Vec<Vec<u8>> = packets
+                .iter()
+                .map(|(source, payload)| common::socks_udp_encode(source, payload))
+                .collect();
+            let batch: Vec<(std::net::SocketAddr, &[u8])> = encoded
+                .iter()
+                .map(|packet| (*client, packet.as_slice()))
+                .collect();
+            if net::send_udp_batch(socket, &batch, *disable_gso)
+                .await
+                .is_err()
+            {
+                adapter::record_socks_batch_failed(packets.len());
+            }
+        }
+        _ => {
+            for (source, payload) in packets {
+                reply.deliver(source, payload).await;
+            }
+        }
+    }
+}
 impl UdpSessions {
     pub fn new() -> Self {
         Self {
@@ -710,7 +747,7 @@ impl UdpSessions {
                                 if !batch.is_empty() {
                                     session.touch();
                                     let reply = session.reply.lock().unwrap().clone();
-                                    reply.deliver_batch(&batch).await;
+                                    deliver_reply_batch(&reply, &batch).await;
                                 }
                             }
                             Ok(Err(_)) => break,

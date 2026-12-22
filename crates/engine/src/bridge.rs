@@ -486,7 +486,7 @@ mod linux {
                     continue;
                 }
                 // Burst drain (fd is nonblocking).
-                for _ in 0..transport::packet_io::PACKET_BATCH_SIZE {
+                for _ in 0..net::packet_io::PACKET_BATCH_SIZE {
                     match read_file.read(&mut buf) {
                         Ok(0) => return,
                         Ok(n) => {

@@ -21,7 +21,7 @@ impl Engine {
         let Some(listen) = &api.listen else {
             return Ok(());
         };
-        let listener = platform::bind_tcp_listener_str(listen)
+        let listener = net::bind_tcp_listener_str(listen)
             .await
             .map_err(|e| msg(format!("v2ray_api listen {listen}: {e}")))?;
         self.service_addrs

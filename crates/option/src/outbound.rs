@@ -9,7 +9,7 @@ pub struct Outbound {
     /// empty = all networks the outbound supports.
     pub network: Vec<String>,
     /// AbstractDialerOptions socket fields.
-    pub dialer: platform::DialerOptions,
+    pub dialer: common::DialerOptions,
 }
 
 impl Outbound {
@@ -2042,7 +2042,7 @@ fn parse_outbound_kind(
     ) {
         // No DialerOptions on these types; unknown dialer
         // fields are ignored, not applied.
-        dialer = platform::DialerOptions::default();
+        dialer = common::DialerOptions::default();
     }
     Ok(Outbound {
         tag,

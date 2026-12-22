@@ -132,9 +132,9 @@ pub(crate) async fn derp_mesh_session(
         let mut last_err = msg("derp mesh host did not resolve");
         let mut connected = None;
         for ip in ips {
-            match platform::with_dialer_options(
+            match net::with_dialer_options(
                 mesh.dialer.clone(),
-                platform::connect_tcp(SocketAddr::new(ip, port)),
+                net::connect_tcp(SocketAddr::new(ip, port)),
             )
             .await
             {
@@ -341,7 +341,7 @@ pub(crate) async fn start_derp(
     if service.stun_enabled {
         let listen = service.stun_listen.clone().unwrap_or_default();
         let (host, port) = listen.udp_bind();
-        let socket = platform::bind_udp_listener_host_with_options(&host, port, &listen.dialer)
+        let socket = net::bind_udp_listener_host_with_options(&host, port, &listen.dialer)
             .await
             .map_err(|e| msg(format!("derp stun listen error: {e}")))?;
         runtime::spawn_scoped(async move {

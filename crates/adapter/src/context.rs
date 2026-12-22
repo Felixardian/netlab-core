@@ -27,7 +27,7 @@ pub struct ResolvedHttpClient {
     pub tls: Option<common::TlsOptions>,
     pub detour: Option<String>,
     pub domain_resolver: Option<common::DomainResolver>,
-    pub dialer: platform::DialerOptions,
+    pub dialer: common::DialerOptions,
 }
 
 pub trait DialContext: Send + Sync {

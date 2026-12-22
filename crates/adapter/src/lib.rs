@@ -26,10 +26,10 @@ pub use outbound::{
 };
 pub use provider::ProviderMembers;
 pub use route::{
-    record_dns_hijack_failed, record_ss_udp_concurrency_dropped, record_ss_udp_forward_failed,
-    record_stream_udp_packet_failed, record_vless_udp_reply_encode_failed,
-    record_vmess_udp_reply_encode_failed, reply_sink_stats, NatBehavior, ReplySink, ReplySinkStats,
-    ResolveRequest, RouteDecision, RoutePlan, SniffRequest,
+    record_dns_hijack_failed, record_socks_batch_failed, record_ss_udp_concurrency_dropped,
+    record_ss_udp_forward_failed, record_stream_udp_packet_failed,
+    record_vless_udp_reply_encode_failed, record_vmess_udp_reply_encode_failed, reply_sink_stats,
+    NatBehavior, ReplySink, ReplySinkStats, ResolveRequest, RouteDecision, RoutePlan, SniffRequest,
 };
 pub use vpn_auth::{
     AuthChallengeBroker, NoPendingChallenge, VpnAuthChallenge, VpnAuthForm, VpnAuthFormChoice,

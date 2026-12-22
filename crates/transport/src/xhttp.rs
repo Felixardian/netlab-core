@@ -244,7 +244,7 @@ pub async fn xhttp_h3_dial(
     let socket: std::sync::Arc<dyn quinn::AsyncUdpSocket> = match packet {
         Some(packet) => std::sync::Arc::new(crate::quic::PacketConnSocket::new(packet, bind)),
         None => std::sync::Arc::new(crate::quic::UdpSocketWrapper(std::sync::Arc::new(
-            platform::bind_udp(bind).await?,
+            net::bind_udp(bind).await?,
         ))),
     };
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(

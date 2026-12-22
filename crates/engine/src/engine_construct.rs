@@ -811,7 +811,7 @@ impl Engine {
     /// AbstractDialerOptions for a leaf tag, with route
     /// default_network_* filling unset network selection
     /// (common/dialer/default.go DefaultOptions).
-    pub(crate) fn dialer_for(&self, tag: &str) -> platform::DialerOptions {
+    pub(crate) fn dialer_for(&self, tag: &str) -> common::DialerOptions {
         let mut dialer =
             if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
                 outbound.dialer.clone()
@@ -820,7 +820,7 @@ impl Engine {
             } else if let Some(endpoint) = self.endpoint_clone(tag) {
                 endpoint.dialer.clone()
             } else {
-                platform::DialerOptions::default()
+                common::DialerOptions::default()
             };
         // `netns` references resolve at socket creation through
         // the manager's ResolvePath table (platform::resolve_netns);
@@ -840,7 +840,7 @@ impl Engine {
         }
         // Route-action network_strategy/fallback_delay
         // (metadata) wins over outbound and route defaults.
-        let route_override = platform::current_route_dialer_override();
+        let route_override = net::current_route_dialer_override();
         if route_override.network_strategy.is_some() {
             dialer.network_strategy = route_override.network_strategy;
         }

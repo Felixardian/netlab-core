@@ -68,7 +68,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
         })));
     }
     set(Running, false);
-    let stream = platform::connect_tcp(addr).await.unwrap();
+    let stream = net::connect_tcp(addr).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(
         !accepted_at_protect.load(Ordering::SeqCst),
@@ -81,11 +81,11 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     //    sees no connection. Missing protector also blocks.
     ok.store(false, Ordering::SeqCst);
     platform::set_socket_protector(Some(protector(calls.clone(), ok.clone())));
-    let error = platform::connect_tcp(addr).await.unwrap_err();
+    let error = net::connect_tcp(addr).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(listener.accept().is_err(), "blocked dial reached listener");
     platform::set_socket_protector(None);
-    assert!(platform::connect_tcp(addr).await.is_err());
+    assert!(net::connect_tcp(addr).await.is_err());
     assert!(listener.accept().is_err());
 
     // 3. RUNNING + protect false: UDP egress blocked at bind,
@@ -93,7 +93,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     receiver.set_nonblocking(true).unwrap();
     platform::set_socket_protector(Some(protector(calls.clone(), ok.clone())));
-    assert!(platform::bind_udp_std("127.0.0.1:0".parse().unwrap()).is_err());
+    assert!(net::bind_udp_std("127.0.0.1:0".parse().unwrap()).is_err());
     let mut buf = [0u8; 8];
     assert!(receiver.recv_from(&mut buf).is_err());
 
@@ -112,7 +112,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
         })
     };
     let started = Instant::now();
-    let stream = platform::connect_tcp(addr).await.unwrap();
+    let stream = net::connect_tcp(addr).await.unwrap();
     assert!(started.elapsed() >= Duration::from_millis(100));
     flip.join().unwrap();
     let (_accepted, _) = listener.accept().unwrap();
@@ -120,13 +120,13 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     ok.store(false, Ordering::SeqCst);
     set(Starting, false);
     let started = Instant::now();
-    assert!(platform::connect_tcp(addr).await.is_err());
+    assert!(net::connect_tcp(addr).await.is_err());
     assert!(started.elapsed() >= Duration::from_millis(300));
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(listener.accept().is_err());
     let before = calls.load(Ordering::SeqCst);
     set(Starting, true);
-    let stream = platform::connect_tcp(addr).await.unwrap();
+    let stream = net::connect_tcp(addr).await.unwrap();
     assert_eq!(
         calls.load(Ordering::SeqCst),
         before,
@@ -140,7 +140,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     ok.store(true, Ordering::SeqCst);
     set(Stopping, false);
     let before = calls.load(Ordering::SeqCst);
-    assert!(platform::connect_tcp(addr).await.is_err());
+    assert!(net::connect_tcp(addr).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), before);
     assert!(listener.accept().is_err());
 
@@ -149,11 +149,11 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     for lifecycle in [Stopped, Revoked] {
         set(lifecycle, false);
         let before = calls.load(Ordering::SeqCst);
-        assert!(platform::connect_tcp(addr).await.is_err(), "{lifecycle:?}");
+        assert!(net::connect_tcp(addr).await.is_err(), "{lifecycle:?}");
         assert_eq!(calls.load(Ordering::SeqCst), before);
         assert!(listener.accept().is_err());
         set(lifecycle, true);
-        let stream = platform::connect_tcp(addr).await.unwrap();
+        let stream = net::connect_tcp(addr).await.unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             before,
@@ -185,7 +185,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     set(Running, false);
     let mut set_tasks = tokio::task::JoinSet::new();
     for _ in 0..16 {
-        set_tasks.spawn(async move { platform::connect_tcp(addr).await.map(|_| ()) });
+        set_tasks.spawn(async move { net::connect_tcp(addr).await.map(|_| ()) });
     }
     let mut succeeded = 0;
     let mut failed = 0;

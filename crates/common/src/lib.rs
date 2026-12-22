@@ -2,6 +2,7 @@
 //! (official: `common/`, `adapter/` address types).
 
 pub mod addr;
+pub mod dialer;
 pub mod error;
 pub mod flow;
 pub mod inbound;
@@ -57,6 +58,7 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+pub use dialer::{BindAddress, DialerOptions};
 pub use packet::{
     channel_pair, BoxFuture, ConnectedPacket, DatagramTransport, PacketConn, PacketConnection,
 };

@@ -181,7 +181,7 @@ impl DialContext for Engine {
                     // VpnService.protect) must run before each
                     // SYN, else it loops into the tun; addresses
                     // race staggered instead of serial 5s waits.
-                    match platform::connect_tcp_any(&addrs).await {
+                    match net::connect_tcp_any(&addrs).await {
                         Ok(stream) => {
                             let _ = stream.set_nodelay(true);
                             Ok(Box::pin(stream) as BoxStream)

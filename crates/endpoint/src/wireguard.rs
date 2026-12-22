@@ -459,7 +459,7 @@ pub async fn start_endpoint(
         } else {
             format!("0.0.0.0:{}", options.listen_port).parse().unwrap()
         };
-        Some(Arc::new(platform::bind_udp(bind).await?))
+        Some(Arc::new(net::bind_udp(bind).await?))
     };
 
     let addresses: Vec<IpAddr> = options

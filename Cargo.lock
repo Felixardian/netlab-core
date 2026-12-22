@@ -4970,7 +4970,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sing-box-common",
- "sing-box-platform",
  "sing-box-runtime",
  "tokio",
 ]
@@ -5011,6 +5010,7 @@ dependencies = [
  "sing-box-common",
  "sing-box-endpoint",
  "sing-box-engine",
+ "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-proto",
@@ -5060,6 +5060,7 @@ dependencies = [
  "signature 3.0.0",
  "sing-box-adapter",
  "sing-box-common",
+ "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-runtime",
@@ -5099,6 +5100,7 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-endpoint",
+ "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-proto",
@@ -5121,10 +5123,21 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-engine",
+ "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-proto",
  "sing-box-runtime",
+ "tokio",
+]
+
+[[package]]
+name = "sing-box-net"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sing-box-common",
+ "sing-box-platform",
  "tokio",
 ]
 
@@ -5137,7 +5150,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sing-box-common",
- "sing-box-platform",
  "thiserror 2.0.21",
 ]
 
@@ -5184,6 +5196,7 @@ dependencies = [
  "sha3 0.10.9",
  "sing-box-adapter",
  "sing-box-common",
+ "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-runtime",
@@ -5237,6 +5250,7 @@ dependencies = [
  "sha2 0.10.9",
  "sing-box-adapter",
  "sing-box-common",
+ "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-runtime",

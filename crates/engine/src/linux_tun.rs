@@ -51,6 +51,10 @@
 use crate::auto_redirect::{self, RedirectState};
 use adapter::{AutoRedirectContext, PacketChannel, PacketQueue, TunPlatform};
 use common::{msg, CoreError};
+use net::packet_io::{
+    gro_coalesce, gso_split, SlabPool, VirtioNetHdr, GSO_MAX_SIZE, PACKET_BATCH_SIZE,
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
+};
 use option::TunOptions;
 use std::io::Write;
 use std::net::IpAddr;
@@ -59,10 +63,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use transport::packet_io::{
-    gro_coalesce, gso_split, SlabPool, VirtioNetHdr, GSO_MAX_SIZE, PACKET_BATCH_SIZE,
-    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
-};
 use transport::tcp_engine::BufferProfile;
 
 /// sing-tun `tun.go` DefaultIPRoute2TableIndex.
@@ -1048,7 +1048,7 @@ fn probe_transmit_offload(file: &std::fs::File) -> bool {
     }
     packet[36..38].copy_from_slice(&(pseudo as u16).to_be_bytes());
     let hdr = VirtioNetHdr {
-        flags: transport::packet_io::VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        flags: net::packet_io::VIRTIO_NET_HDR_F_NEEDS_CSUM,
         gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
         hdr_len: 40,
         gso_size: segment as u16,
@@ -1434,7 +1434,7 @@ fn open_tun_inner(
                         } else {
                             packets
                                 .into_iter()
-                                .map(|packet| transport::packet_io::GroPacket {
+                                .map(|packet| net::packet_io::GroPacket {
                                     packet,
                                     hdr: None,
                                     coalesced: 1,

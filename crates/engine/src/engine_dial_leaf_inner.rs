@@ -125,7 +125,7 @@ impl Engine {
                 // Race addresses (staggered): serial connects
                 // burned 5s per blackholed IP and starved
                 // urltest probes of their budget.
-                match platform::connect_tcp_any(&addrs).await {
+                match net::connect_tcp_any(&addrs).await {
                     Ok(stream) => {
                         // 140: PROXY header dst = actually
                         // connected peer, not addrs[0].

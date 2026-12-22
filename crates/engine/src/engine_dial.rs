@@ -149,8 +149,8 @@ impl Engine {
                     spoof_method: target.meta.tls_spoof_method.clone(),
                     spoof_consumed: Default::default(),
                 };
-                let stream = platform::with_route_dialer_override(
-                    platform::RouteDialerOverride {
+                let stream = net::with_route_dialer_override(
+                    net::RouteDialerOverride {
                         network_strategy: target.meta.route_network_strategy.clone(),
                         fallback_delay: target.meta.route_fallback_delay,
                     },
@@ -215,8 +215,8 @@ impl Engine {
             spoof_method: target.meta.tls_spoof_method.clone(),
             spoof_consumed: Default::default(),
         };
-        let stream = platform::with_route_dialer_override(
-            platform::RouteDialerOverride {
+        let stream = net::with_route_dialer_override(
+            net::RouteDialerOverride {
                 network_strategy: target.meta.route_network_strategy.clone(),
                 fallback_delay: target.meta.route_fallback_delay,
             },
@@ -257,10 +257,10 @@ impl Engine {
             ));
         }
         let dst = UdpAddr::new(target.host.clone(), target.port);
-        let conn = platform::with_udp_connect(
+        let conn = net::with_udp_connect(
             target.meta.udp_connect,
-            platform::with_route_dialer_override(
-                platform::RouteDialerOverride {
+            net::with_route_dialer_override(
+                net::RouteDialerOverride {
                     network_strategy: target.meta.route_network_strategy.clone(),
                     fallback_delay: target.meta.route_fallback_delay,
                 },

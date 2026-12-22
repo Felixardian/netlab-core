@@ -1528,9 +1528,9 @@ async fn accept_reality(
         .map_err(|e| msg(format!("reality: resolve handshake server: {e}")))?
         .next()
         .ok_or_else(|| msg("reality: handshake server did not resolve"))?;
-    let dest = platform::with_dialer_options(
+    let dest = net::with_dialer_options(
         reality.handshake_dialer.clone(),
-        platform::connect_tcp(dest_addr),
+        net::connect_tcp(dest_addr),
     )
     .await
     .map_err(|e| msg(format!("reality: failed to dial dest: {e}")))?;
@@ -2336,7 +2336,7 @@ pub async fn handle_shadowsocks_destinations(
             .ok_or_else(|| msg("shadowsocks destination: resolve failed"))?,
         destination.server_port,
     );
-    let upstream = platform::connect_tcp(server_addr).await?;
+    let upstream = net::connect_tcp(server_addr).await?;
     let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), None);
     let mut upstream = crate::outbound::protocol::shadowsocks_dial(
         Box::pin(upstream),
@@ -2430,7 +2430,7 @@ pub async fn serve_shadowsocks_udp_destinations(
                     *seen = std::time::Instant::now();
                     relay.clone()
                 } else {
-                    let Ok(relay) = platform::bind_udp(if source.is_ipv6() {
+                    let Ok(relay) = net::bind_udp(if source.is_ipv6() {
                         "[::]:0".parse().unwrap()
                     } else {
                         "0.0.0.0:0".parse().unwrap()
@@ -2993,7 +2993,7 @@ pub async fn handle_trojan(
     });
     let Some(user) = user else {
         if let Some((server, port)) = fallback {
-            let mut upstream = platform::connect_tcp(
+            let mut upstream = net::connect_tcp(
                 tokio::net::lookup_host((server.as_str(), port))
                     .await?
                     .next()
@@ -3268,7 +3268,7 @@ pub async fn handle_anytls(
         // traffic is relayed to the fallback server with the
         // peeked auth bytes replayed.
         if let Some((server, port)) = fallback {
-            let mut upstream = platform::connect_tcp(
+            let mut upstream = net::connect_tcp(
                 tokio::net::lookup_host((server.as_str(), port))
                     .await?
                     .next()

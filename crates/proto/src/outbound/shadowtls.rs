@@ -259,7 +259,7 @@ pub async fn shadowtls_accept(
         .map(|(_, host, port)| (host.clone(), *port))
         .or(handshake)
         .ok_or_else(|| msg("shadowtls: no handshake server configured"))?;
-    let handshake_stream = platform::connect_tcp_resolved(&target.0, target.1)
+    let handshake_stream = net::connect_tcp_resolved(&target.0, target.1)
         .await
         .map_err(|e| msg(format!("shadowtls handshake dial: {e}")))?;
     let (mut server_rd, mut server_wr) = tokio::io::split(handshake_stream);
@@ -407,7 +407,7 @@ async fn dial_handshake(
         .map(|(_, host, port)| (host.clone(), *port))
         .or(handshake)
         .ok_or_else(|| msg("shadowtls: no handshake server configured"))?;
-    platform::connect_tcp_resolved(&target.0, target.1)
+    net::connect_tcp_resolved(&target.0, target.1)
         .await
         .map_err(|e| msg(format!("shadowtls handshake dial: {e}")))
 }

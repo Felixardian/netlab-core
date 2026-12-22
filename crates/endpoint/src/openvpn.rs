@@ -3064,7 +3064,7 @@ async fn start_client_attempt(
             "0.0.0.0:0".parse().unwrap()
         };
         let socket = Arc::new(
-            platform::bind_udp(bind)
+            net::bind_udp(bind)
                 .await
                 .map_err(|e| msg(format!("openvpn-client bind: {e}")))?,
         );
@@ -3342,7 +3342,7 @@ pub async fn start_server(
         };
         if network.starts_with("tcp") {
             let bind_addr: SocketAddr = options.listen.tcp_socket_addr();
-            let listener = platform::bind_tcp_listener(bind_addr, &options.listen.dialer)
+            let listener = net::bind_tcp_listener(bind_addr, &options.listen.dialer)
                 .await
                 .map_err(|e| msg(format!("openvpn-server listen: {e}")))?;
             let sessions = sessions.clone();
@@ -3376,7 +3376,7 @@ pub async fn start_server(
         } else {
             let bind: SocketAddr = options.listen.udp_socket_addr();
             let socket = Arc::new(
-                platform::bind_udp_listener(bind, &options.listen.dialer)
+                net::bind_udp_listener(bind, &options.listen.dialer)
                     .await
                     .map_err(|e| msg(format!("openvpn-server bind: {e}")))?,
             );
@@ -3538,7 +3538,7 @@ pub async fn start_server(
 
     if network.starts_with("tcp") {
         let bind_addr: SocketAddr = options.listen.tcp_socket_addr();
-        let listener = platform::bind_tcp_listener(bind_addr, &options.listen.dialer)
+        let listener = net::bind_tcp_listener(bind_addr, &options.listen.dialer)
             .await
             .map_err(|e| msg(format!("openvpn-server listen: {e}")))?;
         runtime::spawn_scoped(async move {
@@ -3550,7 +3550,7 @@ pub async fn start_server(
         // UDP server: demultiplex by peer address into sessions.
         let bind: SocketAddr = options.listen.udp_socket_addr();
         let socket = Arc::new(
-            platform::bind_udp_listener(bind, &options.listen.dialer)
+            net::bind_udp_listener(bind, &options.listen.dialer)
                 .await
                 .map_err(|e| msg(format!("openvpn-server bind: {e}")))?,
         );

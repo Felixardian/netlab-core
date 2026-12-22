@@ -1787,7 +1787,7 @@ async fn dial_origin(
         match &dialer.detour {
             Some(detour) => shared.ctx.dial_detour(Some(detour), &target).await,
             None => {
-                platform::with_dialer_options(
+                net::with_dialer_options(
                     dialer.dialer.clone(),
                     shared.ctx.dial_detour(None, &target),
                 )
@@ -2444,9 +2444,9 @@ impl UdpSessions {
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
-        let socket = platform::with_dialer_options(
+        let socket = net::with_dialer_options(
             self.shared.options.tunnel_dialer.dialer.clone(),
-            platform::bind_udp(bind),
+            net::bind_udp(bind),
         )
         .await
         .map_err(|e| format!("cloudflared: bind UDP session socket: {e}"))?;
@@ -3138,9 +3138,9 @@ async fn serve_quic_connection(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let socket = platform::with_dialer_options(
+    let socket = net::with_dialer_options(
         shared.options.control_dialer.dialer.clone(),
-        platform::bind_udp(bind),
+        net::bind_udp(bind),
     )
     .await
     .map_err(|e| ConnFailure::new(format!("bind UDP socket for edge: {e}")))?;
@@ -3430,7 +3430,7 @@ async fn serve_http2_connection(
         match &dialer.detour {
             Some(detour) => shared.ctx.dial_detour(Some(detour), &target).await,
             None => {
-                platform::with_dialer_options(
+                net::with_dialer_options(
                     dialer.dialer.clone(),
                     shared.ctx.dial_detour(None, &target),
                 )

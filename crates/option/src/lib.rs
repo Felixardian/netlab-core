@@ -311,7 +311,7 @@ pub struct XHttpDownloadOptions {
     pub tls: Option<TlsOptions>,
     pub detour: Option<String>,
     pub domain_resolver: Option<DomainResolver>,
-    pub dialer: platform::DialerOptions,
+    pub dialer: common::DialerOptions,
     pub options: XHttpOptions,
 }
 
@@ -1445,8 +1445,8 @@ pub(crate) fn collect_unimpl(
 pub fn parse_dialer_options(
     obj: &Map<String, Value>,
     what: &str,
-) -> Result<platform::DialerOptions, ConfigError> {
-    let mut out = platform::DialerOptions {
+) -> Result<common::DialerOptions, ConfigError> {
+    let mut out = common::DialerOptions {
         bind_interface: get_str(obj, "bind_interface").filter(|v| !v.is_empty()),
         ..Default::default()
     };
@@ -1457,7 +1457,7 @@ pub fn parse_dialer_options(
         if let Some(text) = get_str(obj, key).filter(|v| !v.is_empty()) {
             // option/outbound.go BindAddress: bare address or
             // CIDR prefix (single-IP prefix = exact address).
-            let bind = platform::BindAddress::parse(&text)
+            let bind = common::BindAddress::parse(&text)
                 .ok_or_else(|| invalid(format!("{what}: invalid {key}: {text}")))?;
             // common/dialer/default.go family checks (upstream
             // at dialer construction; here at config parse,
@@ -4013,14 +4013,14 @@ mod tests {
         let dialer = &options.outbounds[0].dialer;
         assert_eq!(
             dialer.inet4_bind_address,
-            Some(platform::BindAddress::Prefix {
+            Some(common::BindAddress::Prefix {
                 network: "192.168.1.0".parse().unwrap(),
                 bits: 24
             })
         );
         assert_eq!(
             dialer.inet6_bind_address,
-            Some(platform::BindAddress::Prefix {
+            Some(common::BindAddress::Prefix {
                 network: "2001:db8::".parse().unwrap(),
                 bits: 32
             })
@@ -4033,7 +4033,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             options.outbounds[0].dialer.inet4_bind_address,
-            Some(platform::BindAddress::Addr("192.168.1.10".parse().unwrap()))
+            Some(common::BindAddress::Addr("192.168.1.10".parse().unwrap()))
         );
         // Family mismatches keep the upstream messages.
         for (config, needle) in [

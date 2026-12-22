@@ -23,7 +23,6 @@ path = "src/lib.rs"
 
 [dependencies]
 common = { path = "../common", package = "sing-box-common" }
-platform = { path = "../platform", package = "sing-box-platform" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

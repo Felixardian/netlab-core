@@ -252,7 +252,7 @@ oom-killer memory-pressure callback) and
     handleLoopbackHairpin / system+gVisor rewrite).
     Checksums are fixed on rewrite (go hairpin leaves
     them to the write path).
-- Packet IO (batch 4, `crates/transport/src/packet_io.rs`):
+- Packet IO (batch 4, `crates/net/src/packet_io.rs`):
   ingress drains in profile `readBatch` batches, one
   TCP engine per device
   queue with symmetric flow hashing (a flow and its

@@ -633,7 +633,7 @@ pub fn sidecar_config(
     }))
 }
 
-fn dialer_problems(dialer: &platform::DialerOptions) -> Vec<String> {
+fn dialer_problems(dialer: &common::DialerOptions) -> Vec<String> {
     let mut problems = Vec::new();
     if dialer.bind_interface.is_some() {
         problems.push("bind_interface".into());
@@ -1375,7 +1375,7 @@ pub async fn start_endpoint(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: TailscaleOptions,
-    dialer: platform::DialerOptions,
+    dialer: common::DialerOptions,
 ) -> Result<Arc<TailscaleEndpoint>, CoreError> {
     let problems = dialer_problems(&dialer);
     if !problems.is_empty() {
@@ -1967,7 +1967,7 @@ mod tests {
                 state_directory: "/tmp/sb-tsnet-mock-state".into(),
                 ..Default::default()
             },
-            platform::DialerOptions::default(),
+            common::DialerOptions::default(),
         )
         .await
         .unwrap();

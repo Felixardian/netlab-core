@@ -74,7 +74,7 @@ pub struct ProviderOverrides {
     /// override_dialer.domain_strategy (deprecated, migrated to
     /// domain resolver strategy on each node).
     pub dialer_domain_strategy: Option<String>,
-    pub dialer_options: platform::DialerOptions,
+    pub dialer_options: common::DialerOptions,
     pub dialer_keys: Vec<String>,
     pub tls_enabled: Option<bool>,
     pub tls_disable_sni: Option<bool>,

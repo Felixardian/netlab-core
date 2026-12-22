@@ -249,11 +249,11 @@ pub(crate) async fn mdns_exchange_target(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let dialer = platform::DialerOptions {
+    let dialer = common::DialerOptions {
         bind_interface: Some(target.iface.clone()),
         ..Default::default()
     };
-    let socket = platform::with_dialer_options(dialer, platform::bind_udp(bind_addr))
+    let socket = net::with_dialer_options(dialer, net::bind_udp(bind_addr))
         .await
         .map_err(|e| {
             msg(format!(

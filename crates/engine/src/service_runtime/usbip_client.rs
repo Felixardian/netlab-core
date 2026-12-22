@@ -35,7 +35,7 @@ pub(crate) async fn usbip_client_connect(
             inbound: service.tag.clone(),
             meta: Default::default(),
         };
-        let dial = platform::with_dialer_options(
+        let dial = net::with_dialer_options(
             service.dialer.clone(),
             engine.dial_detour(service.detour.as_deref(), &target),
         );

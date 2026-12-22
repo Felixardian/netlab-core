@@ -344,7 +344,7 @@ impl Engine {
             detour: detour.map(str::to_string),
             domain_resolver: None,
             tls: None,
-            dialer: platform::DialerOptions::default(),
+            dialer: common::DialerOptions::default(),
         };
         let mut stream = self.dial_remote(&remote, 53, ctx).await?;
         tcp_exchange(&mut stream, query, self.ctx_remaining(ctx)).await

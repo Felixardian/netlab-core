@@ -109,7 +109,7 @@ impl Engine {
                     .as_ref());
                 // 141: route resolve result wins over
                 // re-resolving (TCP direct parity).
-                let routed_ips = platform::current_route_destination_ips();
+                let routed_ips = net::current_route_destination_ips();
                 let ips = if !routed_ips.is_empty() {
                     routed_ips.clone()
                 } else {
@@ -128,11 +128,11 @@ impl Engine {
                 } else {
                     "0.0.0.0:0".parse().unwrap()
                 };
-                let socket = platform::bind_udp(local).await?;
+                let socket = net::bind_udp(local).await?;
                 // Route-options udp_connect (route/conn.go):
                 // DialContext connects the socket to the
                 // destination instead of ListenPacket.
-                let connected = if platform::current_udp_connect() {
+                let connected = if net::current_udp_connect() {
                     let ip = ips
                         .first()
                         .copied()
@@ -152,9 +152,7 @@ impl Engine {
                         connected,
                         resolved_host: dst.host.clone(),
                         destination_ips: routed_ips,
-                        disable_gso: platform::udp_gso_disabled(
-                            platform::current_dialer_options().udp_gso,
-                        ),
+                        disable_gso: net::udp_gso_disabled(net::current_dialer_options().udp_gso),
                     }),
                 )))
             }

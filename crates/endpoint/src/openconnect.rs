@@ -933,7 +933,7 @@ async fn establish_dtls(
                     .parse()
                     .unwrap()
             };
-            let socket = platform::bind_udp(bind)
+            let socket = net::bind_udp(bind)
                 .await
                 .map_err(|e| msg(format!("openconnect DTLS bind: {e}")))?;
             Box::new(crate::dtls::UdpPeer {

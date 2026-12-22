@@ -52,8 +52,8 @@ impl Engine {
                                 .await
                         }
                         None => {
-                            platform::with_dialer_options(
-                                platform::DialerOptions::default(),
+                            net::with_dialer_options(
+                                common::DialerOptions::default(),
                                 udp_exchange(addr, &fanout, timeout),
                             )
                             .await
@@ -194,7 +194,7 @@ impl Engine {
         } else {
             "0.0.0.0:68".parse().unwrap()
         };
-        let dialer = platform::DialerOptions {
+        let dialer = common::DialerOptions {
             bind_interface: Some(iface.name.clone()),
             reuse_addr: true,
             ..Default::default()
@@ -202,8 +202,7 @@ impl Engine {
         let mut socket = None;
         let mut last_err = None;
         for attempt in 0..5 {
-            match platform::with_dialer_options(dialer.clone(), platform::bind_udp(bind_addr)).await
-            {
+            match net::with_dialer_options(dialer.clone(), net::bind_udp(bind_addr)).await {
                 Ok(bound) => {
                     socket = Some(bound);
                     break;

@@ -346,9 +346,9 @@ impl Engine {
             .map_err(|_| msg("ntp: sync timeout"))?
         } else {
             let ip = self.ntp_resolve(server).await?;
-            let socket = platform::with_dialer_options(
+            let socket = net::with_dialer_options(
                 self.options.ntp.dialer.clone(),
-                platform::bind_udp(
+                net::bind_udp(
                     if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
                         .parse()
                         .unwrap(),

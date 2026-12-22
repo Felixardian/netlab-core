@@ -1341,7 +1341,7 @@ impl PacketConnKind {
                     };
                     resolved.push((peer, payload.as_slice()));
                 }
-                platform::send_udp_batch(&direct.socket, &resolved, direct.disable_gso).await?;
+                net::send_udp_batch(&direct.socket, &resolved, direct.disable_gso).await?;
                 Ok(())
             }
             PacketConnKind::Generic(conn) => Box::pin(conn.send_batch(packets)).await,

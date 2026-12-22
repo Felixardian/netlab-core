@@ -36,6 +36,7 @@ path = "src/lib.rs"
 [dependencies]
 common = { path = "../common", package = "sing-box-common" }
 platform = { path = "../platform", package = "sing-box-platform" }
+net = { path = "../net", package = "sing-box-net" }
 runtime = { path = "../runtime", package = "sing-box-runtime" }
 option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }

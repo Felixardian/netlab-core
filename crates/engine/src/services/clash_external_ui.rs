@@ -291,7 +291,7 @@ impl Engine {
         // that cannot tolerate that set the timeout instead of
         // the kernel deviating to a background download.
         self.start_external_ui(&api).await;
-        let listener = platform::bind_tcp_listener_str(&controller)
+        let listener = net::bind_tcp_listener_str(&controller)
             .await
             .map_err(|e| msg(format!("external controller listen error: {e}")))?;
         let addr = listener.local_addr()?;

@@ -1699,7 +1699,7 @@ async fn connect_client_attempt(
         Arc::new(transport::quic::PacketConnSocket::new(conn, bind))
     } else {
         Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
-            platform::bind_udp(bind).await?,
+            net::bind_udp(bind).await?,
         )))
     };
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -1912,7 +1912,7 @@ pub async fn start_server(
                 quinn::EndpointConfig::default(),
                 Some(server_config),
                 Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
-                    platform::bind_udp_listener(bind, &options.listen.dialer).await?,
+                    net::bind_udp_listener(bind, &options.listen.dialer).await?,
                 ))),
                 quinn::default_runtime().ok_or_else(|| msg("masque-server: no runtime"))?,
             )
@@ -1924,7 +1924,7 @@ pub async fn start_server(
     let tcp_listener = if versions.contains(&1) || versions.contains(&2) {
         let tcp_bind: SocketAddr = options.listen.tcp_socket_addr();
         Some(
-            platform::bind_tcp_listener(tcp_bind, &options.listen.dialer)
+            net::bind_tcp_listener(tcp_bind, &options.listen.dialer)
                 .await
                 .map_err(|e| msg(format!("masque-server tcp listen: {e}")))?,
         )

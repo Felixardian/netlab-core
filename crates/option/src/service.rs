@@ -107,7 +107,7 @@ pub struct NtpOptions {
     pub domain_resolver: Option<String>,
     /// Legacy dialer domain_strategy / domain_resolver.strategy.
     pub domain_strategy: Option<String>,
-    pub dialer: platform::DialerOptions,
+    pub dialer: common::DialerOptions,
 }
 
 impl NtpOptions {
@@ -920,7 +920,7 @@ pub struct HttpClient {
     pub tls: Option<TlsOptions>,
     pub detour: Option<String>,
     pub domain_resolver: Option<DomainResolver>,
-    pub dialer: platform::DialerOptions,
+    pub dialer: common::DialerOptions,
     /// Internal (option/http.go DefaultOutbound): the implicit
     /// default client dials through the default outbound
     /// (route.final, else first outbound, else implicit
@@ -1219,7 +1219,7 @@ pub struct DerpMeshWith {
     pub tls: Option<TlsOptions>,
     pub detour: Option<String>,
     pub domain_resolver: Option<DomainResolver>,
-    pub dialer: platform::DialerOptions,
+    pub dialer: common::DialerOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -1279,7 +1279,7 @@ pub struct Service {
     /// usbip-client full DialerOptions (`option/usbip.go`
     /// USBIPClientServiceOptions embeds DialerOptions); applied
     /// to the server dial like `service/usbip/client.go`.
-    pub dialer: platform::DialerOptions,
+    pub dialer: common::DialerOptions,
     /// ccm/ocm (SBR `option/ccm.go`, `option/ocm.go`).
     pub credential_path: Option<String>,
     pub users: Vec<(String, String)>,

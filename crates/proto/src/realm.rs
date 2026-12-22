@@ -147,9 +147,9 @@ pub fn control_client(
                 let mut last_err = msg("realm control host did not resolve");
                 let mut connected = None;
                 for ip in ips {
-                    match platform::with_dialer_options(
+                    match net::with_dialer_options(
                         client.dialer.clone(),
-                        platform::connect_tcp(SocketAddr::new(ip, port)),
+                        net::connect_tcp(SocketAddr::new(ip, port)),
                     )
                     .await
                     {
@@ -370,7 +370,7 @@ pub async fn realm_dial(
 }
 
 async fn bind_family(addr: SocketAddr) -> Result<Arc<tokio::net::UdpSocket>, CoreError> {
-    let socket = platform::bind_udp_exact_std(addr)?;
+    let socket = net::bind_udp_exact_std(addr)?;
     Ok(Arc::new(tokio::net::UdpSocket::from_std(socket)?))
 }
 

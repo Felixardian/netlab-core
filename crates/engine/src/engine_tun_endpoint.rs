@@ -536,7 +536,7 @@ impl Engine {
                     // The transport UDP socket is created through the
                     // endpoint dialer options (netns/bind/mark),
                     // protocol/wireguard/endpoint.go ListenPacket.
-                    platform::with_dialer_options(
+                    net::with_dialer_options(
                         endpoint.dialer.clone(),
                         endpoint::wireguard::start_endpoint(
                             ctx,

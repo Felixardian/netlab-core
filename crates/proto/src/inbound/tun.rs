@@ -168,6 +168,7 @@ use common::{
     build_icmp_echo_reply, build_icmp_fragment_time_exceeded, build_icmp_protocol_unreachable,
     build_udp_packet, msg, CoreError, Target,
 };
+use net::packet_io::{flow_hash, SlabPool, PACKET_BATCH_SIZE};
 use option::TunOptions;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -176,7 +177,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
-use transport::packet_io::{flow_hash, SlabPool, PACKET_BATCH_SIZE};
 use transport::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 use transport::tcp_engine::{BufferProfile, ConnId, MemoryPressure, TcpEngine, TcpEngineConfig};
 
@@ -2917,18 +2917,18 @@ pub async fn start_tun_platform_applied(
 /// interface address (sing-tun `stack_system.go` start),
 /// retrying transient failures 3 times. With `netns` the
 /// socket is created inside that namespace (Linux setns in
-/// `platform::bind_tcp_listener`; non-Linux errors explicitly).
+/// `net::bind_tcp_listener`; non-Linux errors explicitly).
 async fn bind_system_listener(
     interface: IpAddr,
     netns: Option<&str>,
 ) -> Result<tokio::net::TcpListener, CoreError> {
-    let dialer = platform::DialerOptions {
+    let dialer = common::DialerOptions {
         netns: netns.map(str::to_string),
         ..Default::default()
     };
     let mut last_error = None;
     for _ in 0..3 {
-        match platform::bind_tcp_listener(std::net::SocketAddr::new(interface, 0), &dialer).await {
+        match net::bind_tcp_listener(std::net::SocketAddr::new(interface, 0), &dialer).await {
             Ok(listener) => return Ok(listener),
             Err(error) => {
                 // retryableListenError: only EADDRNOTAVAIL
@@ -2991,7 +2991,7 @@ async fn start_tun_inner(
     // named namespace (upstream listenNetworkNamespace via
     // common/listener), so it only sees the tun interface
     // there. Non-Linux netns errors explicitly in
-    // platform::bind_tcp_listener; a host platform that does not
+    // net::bind_tcp_listener; a host platform that does not
     // declare `netns` handled already errored above.
     let mut system_listeners: Vec<(bool, tokio::net::TcpListener)> = Vec::new();
     let system = if kind.kernel_tcp() {

@@ -352,7 +352,7 @@ impl Engine {
         if servers.is_empty() {
             return Ok(query.response_to(3));
         }
-        let dialer = platform::DialerOptions {
+        let dialer = common::DialerOptions {
             bind_interface: (!link.interface_name.is_empty()).then(|| link.interface_name.clone()),
             ..Default::default()
         };
@@ -394,7 +394,7 @@ impl Engine {
                         Err(e) => Err(e),
                     }
                 } else {
-                    platform::with_dialer_options(
+                    net::with_dialer_options(
                         dialer.clone(),
                         udp_exchange(SocketAddr::new(*ip, *port), query, timeout),
                     )

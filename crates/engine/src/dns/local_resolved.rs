@@ -1062,7 +1062,7 @@ impl Engine {
         if timeout.is_zero() {
             return Err(msg("dns: exchange timeout"));
         }
-        let dialer = platform::DialerOptions {
+        let dialer = common::DialerOptions {
             bind_interface: Some(scope.spec.interface_name.clone()),
             udp_fragment_default: true,
             ..Default::default()
@@ -1099,8 +1099,7 @@ impl Engine {
         // Link-local IPv6 servers dial with the interface
         // zone; the bind_interface dialer option carries
         // the same scope for the socket.
-        let result =
-            platform::with_dialer_options(dialer, udp_exchange(addr, query, timeout)).await;
+        let result = net::with_dialer_options(dialer, udp_exchange(addr, query, timeout)).await;
         match result {
             // UDPRaw truncation retry over TCP
             // (dns/transport/udp.go).
@@ -1111,7 +1110,7 @@ impl Engine {
                     detour: None,
                     domain_resolver: None,
                     tls: None,
-                    dialer: platform::DialerOptions {
+                    dialer: common::DialerOptions {
                         bind_interface: Some(scope.spec.interface_name.clone()),
                         udp_fragment_default: true,
                         ..Default::default()

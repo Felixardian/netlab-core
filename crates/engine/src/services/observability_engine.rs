@@ -51,7 +51,7 @@ impl Engine {
         let Some(listen) = &debug.listen else {
             return Ok(());
         };
-        let listener = platform::bind_tcp_listener_str(listen)
+        let listener = net::bind_tcp_listener_str(listen)
             .await
             .map_err(|e| msg(format!("listen debug HTTP server: {e}")))?;
         let addr = listener.local_addr()?;

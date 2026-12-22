@@ -156,11 +156,9 @@ impl Engine {
                 if addrs.is_empty() {
                     return Err(msg("http client host did not resolve"));
                 }
-                let stream = platform::with_dialer_options(
-                    client.dialer.clone(),
-                    platform::connect_tcp_any(&addrs),
-                )
-                .await?;
+                let stream =
+                    net::with_dialer_options(client.dialer.clone(), net::connect_tcp_any(&addrs))
+                        .await?;
                 Box::pin(stream)
             }
         };

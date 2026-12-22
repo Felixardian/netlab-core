@@ -55,7 +55,7 @@ impl Engine {
             let dialer = self.dialer_for(tag);
             return transport::tls::with_ech_config_query(
                 ech_query,
-                Box::pin(platform::with_dialer_options(
+                Box::pin(net::with_dialer_options(
                     dialer,
                     Box::pin(self.dial_leaf_inner(tag, target, depth)),
                 )),
@@ -69,7 +69,7 @@ impl Engine {
                 chain.clone(),
                 transport::tls::with_ech_config_query(
                     ech_query,
-                    Box::pin(platform::with_dialer_options(
+                    Box::pin(net::with_dialer_options(
                         dialer,
                         Box::pin(self.dial_leaf_inner(tag, target, depth)),
                     )),

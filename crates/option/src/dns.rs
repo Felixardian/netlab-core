@@ -157,7 +157,7 @@ pub struct RemoteDns {
     /// tls/https/quic/h3 transports carry it; udp/tcp have
     /// no `tls` field upstream and reject it at parse.
     pub tls: Option<TlsOptions>,
-    pub dialer: platform::DialerOptions,
+    pub dialer: common::DialerOptions,
 }
 
 impl RemoteDns {

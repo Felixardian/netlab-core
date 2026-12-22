@@ -327,8 +327,8 @@ impl Engine {
                 } else {
                     "0.0.0.0:0".parse().unwrap()
                 };
-                let socket = platform::with_dialer_options(client.dialer.clone(), async move {
-                    platform::bind_udp_std(bind)
+                let socket = net::with_dialer_options(client.dialer.clone(), async move {
+                    net::bind_udp_std(bind)
                 })
                 .await
                 .map_err(|e| msg(format!("http3 socket: {e}")))?;

@@ -35,7 +35,7 @@ pub async fn handle_mixed(
     source: SocketAddr,
     local: SocketAddr,
     domain_resolver: Option<&option::DomainResolver>,
-    listen_dialer: &platform::DialerOptions,
+    listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
     let mut first = [0u8; 1];
     stream.read_exact(&mut first).await?;
@@ -71,7 +71,7 @@ pub async fn handle_socks(
     source: SocketAddr,
     local: SocketAddr,
     domain_resolver: Option<&option::DomainResolver>,
-    listen_dialer: &platform::DialerOptions,
+    listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
     let mut first = [0u8; 1];
     stream.read_exact(&mut first).await?;
@@ -166,7 +166,7 @@ async fn handle_socks5(
     source: SocketAddr,
     local: SocketAddr,
     domain_resolver: Option<&option::DomainResolver>,
-    listen_dialer: &platform::DialerOptions,
+    listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
@@ -292,13 +292,13 @@ async fn handle_socks5_udp_associate(
     inbound_tag: &str,
     udp_timeout: std::time::Duration,
     local: SocketAddr,
-    listen_dialer: &platform::DialerOptions,
+    listen_dialer: &common::DialerOptions,
     auth_user: Option<String>,
 ) -> Result<(), CoreError> {
     // The relay socket is a listen socket: inbound listen
     // options (netns/bind/mark) apply, like the TCP listener.
     let socket =
-        Arc::new(platform::bind_udp_listener(SocketAddr::new(local.ip(), 0), listen_dialer).await?);
+        Arc::new(net::bind_udp_listener(SocketAddr::new(local.ip(), 0), listen_dialer).await?);
     let bound = socket.local_addr()?;
     // Reply with the relay bind address (unspecified listen IPs
     // are reported as-is; clients on the same host substitute the
@@ -317,7 +317,7 @@ async fn handle_socks5_udp_associate(
     reply.extend_from_slice(&bound.port().to_be_bytes());
     stream.write_all(&reply).await?;
 
-    let disable_gso = platform::udp_gso_disabled(listen_dialer.udp_gso);
+    let disable_gso = net::udp_gso_disabled(listen_dialer.udp_gso);
     let relay = {
         let engine = engine.clone();
         let socket = socket.clone();
