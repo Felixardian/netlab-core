@@ -745,10 +745,38 @@ pub(crate) fn service_ref<'a>(service: *mut SbService) -> Result<&'a SbService, 
     Ok(unsafe { &*service })
 }
 
+/// Impl-layer error with its legacy code (E15 mapping:
+/// SBFFI_INVALID for caller-argument failures — null/
+/// unknown handle, unknown enum/mode, malformed fields;
+/// SBFFI_ERROR for runtime/state failures and config
+/// content errors). Plain strings convert to SBFFI_ERROR.
+pub(crate) struct FfiError {
+    pub(crate) code: i32,
+    pub(crate) message: String,
+}
+
+impl FfiError {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        FfiError {
+            code: SBFFI_INVALID,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for FfiError {
+    fn from(message: String) -> Self {
+        FfiError {
+            code: SBFFI_ERROR,
+            message,
+        }
+    }
+}
+
 pub(crate) fn with_service(
     service: *mut SbService,
     err_out: *mut *mut c_char,
-    body: impl FnOnce(&mut ServiceInner) -> Result<Option<String>, String>,
+    body: impl FnOnce(&mut ServiceInner) -> Result<Option<String>, FfiError>,
     out: *mut *mut c_char,
 ) -> i32 {
     guard(err_out, || {
@@ -763,7 +791,7 @@ pub(crate) fn with_service(
                 SBFFI_OK
             }
             Ok(None) => SBFFI_OK,
-            Err(message) => fail(err_out, SBFFI_ERROR, message),
+            Err(error) => fail(err_out, error.code, error.message),
         }
     })
 }

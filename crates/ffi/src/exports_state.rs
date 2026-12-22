@@ -203,7 +203,7 @@ pub(crate) unsafe fn impl_close_connection(
             if engine.close_connection(&id) {
                 Ok(None)
             } else {
-                Err(format!("connection not found: {id}"))
+                Err(FfiError::from(format!("connection not found: {id}")))
             }
         },
         std::ptr::null_mut(),

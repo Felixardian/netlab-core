@@ -124,16 +124,23 @@ impl HubError {
         )
     }
 
+    /// JSON-RPC code by kind (E15): the standard codes for
+    /// parse/invalid-request/method-not-found/invalid-params
+    /// (`invalid_argument` is a params-class failure: null
+    /// or unknown handle, unknown enum value) and internal
+    /// error; server-error range for the hub-specific
+    /// unavailable/payload/cancelled kinds. `legacy_code`
+    /// stays the shim's SBFFI_* code for the same failure.
     fn rpc_code(&self) -> i64 {
         match self.kind {
             "parse_error" => -32700,
             "invalid_request" => -32600,
             "method_not_found" => -32601,
-            "invalid_params" => -32602,
+            "invalid_params" | "invalid_argument" => -32602,
             "unavailable" => -32000,
             "payload_too_large" => -32001,
             "cancelled" => -32002,
-            _ => -32003,
+            _ => -32603,
         }
     }
 

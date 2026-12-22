@@ -164,7 +164,7 @@ pub(crate) unsafe fn impl_update_host_environment(
                 }
             }
             if !problems.is_empty() {
-                return Err(problems.join("; "));
+                return Err(FfiError::invalid(problems.join("; ")));
             }
             inner.host_environment = env.clone();
             if let Some(engine) = &inner.engine {
@@ -285,10 +285,9 @@ pub(crate) unsafe fn impl_send_notification(
         service,
         err_out,
         |inner| {
-            let send = inner
-                .callbacks
-                .send_notification
-                .ok_or_else(|| "host did not register a send_notification callback".to_string())?;
+            let send = inner.callbacks.send_notification.ok_or_else(|| {
+                FfiError::from("host did not register a send_notification callback".to_string())
+            })?;
             let cfields: Vec<CString> = fields
                 .iter()
                 .map(|f| CString::new(f.replace('\0', " ")).unwrap_or_default())
@@ -308,7 +307,9 @@ pub(crate) unsafe fn impl_send_notification(
             if code == 0 {
                 Ok(None)
             } else {
-                Err(format!("host send_notification failed (code {code})"))
+                Err(FfiError::from(format!(
+                    "host send_notification failed (code {code})"
+                )))
             }
         },
         std::ptr::null_mut(),

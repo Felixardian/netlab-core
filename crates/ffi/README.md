@@ -38,7 +38,7 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
 ```json
 {"jsonrpc":"2.0","id":1,"method":"service.status","params":{"service":1}}
 {"jsonrpc":"2.0","id":1,"result":"<status JSON text>"}
-{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"...","data":{"kind":"error","legacy_code":1}}}
+{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"...","data":{"kind":"error","legacy_code":1}}}
 {"jsonrpc":"2.0","method":"events.log","params":{"service":1,"level":4,"message":"..."}}
 ```
 
@@ -77,7 +77,13 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
   request still gets this one error response and the session
   goes on), `error`; `data.legacy_code` is the `SBFFI_*`
   code the deprecated shim returns for the same failure
-  (0 ok / 1 error / 2 invalid argument).
+  (0 ok / 1 error / 2 invalid argument). Mapping (E15):
+  caller-argument failures (null/unknown handle, unknown
+  enum/mode, malformed fields) are `invalid_argument` /
+  legacy 2 / JSON-RPC -32602; runtime/state failures and
+  config-content errors are `error` / legacy 1 / -32603;
+  `unavailable`/`payload_too_large`/`cancelled` use the
+  server-error range -32000/-32001/-32002.
 - Handles: `service.create` returns `{"service": id}`,
   task creates return `{"task": id}`; pass the id back as
   the `service`/`task` param. Destroy retires the handle

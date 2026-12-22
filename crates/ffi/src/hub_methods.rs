@@ -470,8 +470,9 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
                 .map_or(std::ptr::null(), |c| c as *const SbPlatformCallbacks);
             let mut err: *mut c_char = std::ptr::null_mut();
             // SAFETY: args converted above; err is a local out slot.
-            let created = unsafe { impl_service_create(config.as_ptr(), callbacks_ptr, &mut err) };
-            finish_service_create(created, err, ctx)
+            let (created, code) =
+                unsafe { impl_service_create_with_code(config.as_ptr(), callbacks_ptr, &mut err) };
+            finish_service_create(created, code, err, ctx)
         }
         "service.destroy" => destroy_service(params, ctx),
         "service.groups" => {
@@ -1454,6 +1455,11 @@ fn take_out_string(ptr: *mut c_char) -> String {
     text
 }
 
+/// Map an impl failure code to a hub error (E15):
+/// SBFFI_INVALID is `invalid_argument`, everything else
+/// (including a bogus SBFFI_OK from a null task pointer)
+/// is `error` with legacy SBFFI_ERROR — never legacy 0,
+/// which the shim would read as success.
 fn finish_error(code: i32, err: *mut c_char) -> HubError {
     let message = take_out_string(err);
     let message = if message.is_empty() {
@@ -1464,7 +1470,7 @@ fn finish_error(code: i32, err: *mut c_char) -> HubError {
     if code == SBFFI_INVALID {
         HubError::invalid_argument(message)
     } else {
-        HubError::new("error", message, code)
+        HubError::new("error", message, SBFFI_ERROR)
     }
 }
 
@@ -1481,11 +1487,7 @@ fn finish_code(code: i32) -> HubResult {
     if code == SBFFI_OK {
         Ok(json!({}))
     } else {
-        Err(HubError::new(
-            "error",
-            format!("sing-box ffi error (code {code})"),
-            code,
-        ))
+        Err(finish_error(code, std::ptr::null_mut()))
     }
 }
 
@@ -1561,9 +1563,14 @@ fn create_callbacks(
     }
 }
 
-fn finish_service_create(created: *mut SbService, err: *mut c_char, ctx: &CallCtx) -> HubResult {
+fn finish_service_create(
+    created: *mut SbService,
+    code: i32,
+    err: *mut c_char,
+    ctx: &CallCtx,
+) -> HubResult {
     if created.is_null() {
-        return Err(finish_error(SBFFI_ERROR, err));
+        return Err(finish_error(code, err));
     }
     take_out_string(err);
     // Wire the hub handle and event sink BEFORE registering
@@ -2190,5 +2197,67 @@ mod param_strictness_tests {
         fn deliver(&mut self, _message: Vec<u8>) -> bool {
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+
+    /// E15: one failure, one mapping — kind, legacy code
+    /// and JSON-RPC code agree across hub and shim.
+    #[test]
+    fn error_mapping_is_consistent() {
+        let ctx = CallCtx::default();
+        // Unknown method.
+        let error = dispatch("no.suchMethod", &json!({}), &ctx).expect_err("unknown method");
+        assert_eq!(error.kind, "method_not_found");
+        assert_eq!(error.legacy_code, SBFFI_INVALID);
+        // Missing param shape.
+        let error = dispatch("config.check", &json!({}), &ctx).expect_err("missing config");
+        assert_eq!(error.kind, "invalid_params");
+        assert_eq!(error.legacy_code, SBFFI_INVALID);
+        // Config content error: error/1, not invalid.
+        let error = dispatch("config.check", &json!({"config": "not json"}), &ctx)
+            .expect_err("bad config content");
+        assert_eq!(error.kind, "error");
+        assert_eq!(error.legacy_code, SBFFI_ERROR);
+        // Unknown handle: invalid_argument/2.
+        let error = dispatch("service.status", &json!({"service": 999_999}), &ctx)
+            .expect_err("unknown handle");
+        assert_eq!(error.kind, "invalid_argument");
+        assert_eq!(error.legacy_code, SBFFI_INVALID);
+        // Unknown clash mode: invalid_argument/2 (was
+        // flattened to error/1 by with_service).
+        let created = dispatch(
+            "service.create",
+            &json!({"config": "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}", "platform": "none"}),
+            &ctx,
+        )
+        .expect("service.create");
+        let service_id = created["service"].as_u64().unwrap();
+        let error = dispatch(
+            "service.setClashMode",
+            &json!({"service": service_id, "mode": "no-such-mode"}),
+            &ctx,
+        )
+        .expect_err("unknown clash mode");
+        assert_eq!(error.kind, "invalid_argument", "{}", error.message);
+        assert_eq!(error.legacy_code, SBFFI_INVALID);
+        dispatch("service.destroy", &json!({"service": service_id}), &ctx)
+            .expect("service.destroy");
+        // A null task pointer with an OK code is an error
+        // with legacy SBFFI_ERROR, never legacy 0 (which
+        // the shim would read as success).
+        let error = finish_task_reserved(
+            SBFFI_OK,
+            0,
+            std::ptr::null_mut(),
+            HandleKind::HttpTask,
+            reserve_handle_id(),
+        )
+        .expect_err("null task must error");
+        assert_eq!(error.kind, "error");
+        assert_eq!(error.legacy_code, SBFFI_ERROR);
     }
 }

@@ -13,8 +13,20 @@ pub(crate) unsafe fn impl_service_create(
     callbacks: *const SbPlatformCallbacks,
     err_out: *mut *mut c_char,
 ) -> *mut SbService {
+    // SAFETY: same contract as impl_service_create_with_code.
+    unsafe { impl_service_create_with_code(config, callbacks, err_out).0 }
+}
+
+/// Create plus the failure code, so hub dispatch maps the
+/// error kind from the impl's actual code instead of
+/// assuming SBFFI_ERROR for every create failure (E15).
+pub(crate) unsafe fn impl_service_create_with_code(
+    config: *const c_char,
+    callbacks: *const SbPlatformCallbacks,
+    err_out: *mut *mut c_char,
+) -> (*mut SbService, i32) {
     let mut result: *mut SbService = std::ptr::null_mut();
-    guard(err_out, || {
+    let code = guard(err_out, || {
         let config = match cstr_to_string(config) {
             Ok(config) => config,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
@@ -53,14 +65,17 @@ pub(crate) unsafe fn impl_service_create(
         }));
         SBFFI_OK
     });
-    result
+    (result, code)
 }
 
 pub(crate) unsafe fn impl_service_start(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
     with_service(
         service,
         err_out,
-        |inner| inner.start().map(|_| None),
+        |inner| {
+            inner.start()?;
+            Ok(None)
+        },
         std::ptr::null_mut(),
     )
 }
@@ -81,7 +96,8 @@ pub(crate) unsafe fn impl_service_stop(service: *mut SbService, err_out: *mut *m
                 Err(format!(
                     "service stopped with incomplete teardown (timed out): {}",
                     timeouts.join("; ")
-                ))
+                )
+                .into())
             }
         },
         std::ptr::null_mut(),
@@ -120,7 +136,8 @@ pub(crate) unsafe fn impl_service_reload(
                 // (fresh host gate) as before.
                 let _timeouts = inner.stop();
                 inner.config = config;
-                inner.start().map(|_| None)
+                inner.start()?;
+                Ok(None)
             },
             std::ptr::null_mut(),
         )
@@ -186,7 +203,7 @@ pub(crate) unsafe fn impl_select_outbound(
             engine
                 .select(&group, &member)
                 .map(|_| None)
-                .map_err(|e| e.to_string())
+                .map_err(|e| FfiError::from(e.to_string()))
         },
         std::ptr::null_mut(),
     )
@@ -236,10 +253,10 @@ pub(crate) unsafe fn impl_set_clash_mode(
                 .iter()
                 .any(|m| m.eq_ignore_ascii_case(&mode))
             {
-                return Err(format!(
+                return Err(FfiError::invalid(format!(
                     "unknown clash mode: {mode} (available: {})",
                     engine.clash_mode_list().join(", ")
-                ));
+                )));
             }
             engine.set_clash_mode(&mode);
             // Clash-mode change clears the kernel DNS cache
