@@ -1407,28 +1407,63 @@ fn destroy_service(params: &Value, ctx: &CallCtx) -> HubResult {
 }
 
 fn destroy_task(params: &Value, ctx: &CallCtx, kind: HandleKind) -> HubResult {
-    let ptr = if ctx.raw_task != 0 {
-        retire_handle_ptr(ctx.raw_task, kind)
-            .ok_or_else(|| HubError::invalid_argument("unknown or destroyed task handle"))?
+    // Resolve the target first so it can be cancelled
+    // before retire waits for in-flight calls to drain
+    // (E21): retiring first meant destroy blocked behind
+    // a running register/profileGet/run it could not
+    // cancel, and the operation ran to completion.
+    enum Target {
+        None,
+        Raw(usize),
+        Id(u64),
+    }
+    let target = if ctx.raw_task != 0 {
+        Target::Raw(ctx.raw_task)
     } else {
         match params.get("task") {
-            None | Some(Value::Null) => 0,
+            None | Some(Value::Null) => Target::None,
             Some(value) => {
                 let id = value
                     .as_u64()
                     .ok_or_else(|| HubError::invalid_params("param task must be a handle id"))?;
                 if id == 0 {
-                    0
+                    Target::None
                 } else {
-                    retire_handle(id, kind).ok_or_else(|| {
-                        HubError::invalid_argument(format!("unknown task handle: {id}"))
-                    })?
+                    Target::Id(id)
                 }
             }
         }
     };
+    let ptr = match target {
+        Target::None => 0,
+        Target::Raw(raw) => {
+            // Acquire (validates through the registry),
+            // cancel, release our slot, then retire: retire
+            // drains the now-cancelled in-flight call.
+            let guard = acquire_handle_ptr(raw, kind)
+                .ok_or_else(|| HubError::invalid_argument("unknown or destroyed task handle"))?;
+            // SAFETY: acquired above, so the pointer is a
+            // live task of this kind for the guard's life.
+            unsafe { close_task(raw, kind) };
+            drop(guard);
+            retire_handle_ptr(raw, kind)
+                .ok_or_else(|| HubError::invalid_argument("unknown or destroyed task handle"))?
+        }
+        Target::Id(id) => {
+            let (raw, guard) = acquire_handle(id, kind)
+                .ok_or_else(|| HubError::invalid_argument(format!("unknown task handle: {id}")))?;
+            // SAFETY: acquired above, so the pointer is a
+            // live task of this kind for the guard's life.
+            unsafe { close_task(raw, kind) };
+            drop(guard);
+            retire_handle(id, kind)
+                .ok_or_else(|| HubError::invalid_argument(format!("unknown task handle: {id}")))?
+        }
+    };
     if ptr != 0 {
         // SAFETY: retired above; destroyed exactly once.
+        // The impl destroy cancels again (idempotent) for
+        // direct/shim-created paths.
         unsafe {
             match kind {
                 HandleKind::WarpTask => impl_ui_warp_task_destroy(ptr as *mut SbWarpTask),
@@ -1441,6 +1476,23 @@ fn destroy_task(params: &Value, ctx: &CallCtx, kind: HandleKind) -> HubResult {
         }
     }
     Ok(json!({}))
+}
+
+/// Cancel a task through its close entry point. The caller
+/// holds an in-flight guard on the handle, so `ptr` is a
+/// live task of `kind`.
+unsafe fn close_task(ptr: usize, kind: HandleKind) {
+    // SAFETY: caller contract above.
+    unsafe {
+        match kind {
+            HandleKind::WarpTask => impl_ui_warp_task_close(ptr as *mut SbWarpTask),
+            HandleKind::HttpTask => impl_ui_http_task_close(ptr as *mut SbHttpTask),
+            HandleKind::RuleSetUpdateTask => {
+                impl_ui_rule_set_update_task_close(ptr as *mut SbRuleSetUpdateTask)
+            }
+            HandleKind::Service => unreachable!(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -2398,5 +2450,70 @@ mod adopt_fd_tests {
         drop(read_end);
         dispatch("service.destroy", &json!({"service": service_id}), &ctx)
             .expect("service.destroy");
+    }
+}
+
+#[cfg(test)]
+mod task_destroy_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// E21: task destroy only dropped the handle Arc; the
+    /// task's cancelled flag stayed false, so work holding
+    /// its own Arc (in-flight register/profileGet) ran on
+    /// ownerless, and hub destroy blocked in retire behind
+    /// the very call it should cancel.
+    #[test]
+    fn destroy_cancels_http_and_warp_tasks() {
+        let ctx = CallCtx::default();
+        let created = dispatch("httpTask.create", &json!({}), &ctx).expect("httpTask.create");
+        let id = created["task"].as_u64().unwrap();
+        let (ptr, guard) = acquire_handle(id, HandleKind::HttpTask).unwrap();
+        // SAFETY: acquired above; flag cloned before destroy.
+        let flag = unsafe { &*(ptr as *mut SbHttpTask) }.task.cancelled_flag();
+        drop(guard);
+        assert!(!flag.load(Ordering::SeqCst));
+        dispatch("httpTask.destroy", &json!({"task": id}), &ctx).expect("httpTask.destroy");
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "http task destroy must cancel the task"
+        );
+
+        let created = dispatch("warpTask.create", &json!({}), &ctx).expect("warpTask.create");
+        let id = created["task"].as_u64().unwrap();
+        let (ptr, guard) = acquire_handle(id, HandleKind::WarpTask).unwrap();
+        // SAFETY: acquired above; flag cloned before destroy.
+        let flag = unsafe { &*(ptr as *mut SbWarpTask) }.task.cancelled_flag();
+        drop(guard);
+        dispatch("warpTask.destroy", &json!({"task": id}), &ctx).expect("warpTask.destroy");
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "warp task destroy must cancel the task"
+        );
+    }
+
+    #[test]
+    fn destroy_cancels_rule_set_task() {
+        let ctx = CallCtx::default();
+        let state = Arc::new(Mutex::new(RuleSetTaskState {
+            cancelled: false,
+            done: false,
+            error: None,
+            handle: None,
+        }));
+        let task = Box::new(SbRuleSetUpdateTask {
+            state: state.clone(),
+            used: std::sync::atomic::AtomicBool::new(false),
+        });
+        let id = crate::hub::register_handle(
+            Box::into_raw(task) as usize,
+            HandleKind::RuleSetUpdateTask,
+        );
+        dispatch("ruleSetUpdateTask.destroy", &json!({"task": id}), &ctx)
+            .expect("ruleSetUpdateTask.destroy");
+        assert!(
+            state.lock().unwrap().cancelled,
+            "rule-set task destroy must set cancelled before joining"
+        );
     }
 }

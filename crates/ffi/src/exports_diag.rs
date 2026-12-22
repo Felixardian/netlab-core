@@ -274,9 +274,12 @@ pub(crate) unsafe fn impl_ui_rule_set_update_task_join(task: *mut SbRuleSetUpdat
 
 pub(crate) unsafe fn impl_ui_rule_set_update_task_destroy(task: *mut SbRuleSetUpdateTask) {
     if !task.is_null() {
-        // SAFETY: handle from create, destroyed once. Join first
-        // so the worker never outlives the handle.
+        // SAFETY: handle from create, destroyed once. Cancel
+        // first (E21: destroy used to join without setting
+        // cancelled, so a not-yet-started fetch still ran),
+        // then join so the worker never outlives the handle.
         let task = unsafe { Box::from_raw(task) };
+        task.state.lock().unwrap().cancelled = true;
         rule_set_task_join(&task);
         drop(task);
     }

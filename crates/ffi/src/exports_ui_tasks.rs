@@ -201,7 +201,12 @@ pub(crate) unsafe fn impl_ui_warp_task_close(task: *mut SbWarpTask) {
 pub(crate) unsafe fn impl_ui_warp_task_destroy(task: *mut SbWarpTask) {
     if !task.is_null() {
         // SAFETY: handle from a create function, destroyed once.
-        drop(unsafe { Box::from_raw(task) });
+        let task = unsafe { Box::from_raw(task) };
+        // Destroy cancels (E21): an in-flight register on
+        // another thread holds its own Arc and must observe
+        // cancellation, not run to completion ownerless.
+        task.task.close();
+        drop(task);
     }
 }
 
@@ -268,7 +273,10 @@ pub(crate) unsafe fn impl_ui_http_task_close(task: *mut SbHttpTask) {
 pub(crate) unsafe fn impl_ui_http_task_destroy(task: *mut SbHttpTask) {
     if !task.is_null() {
         // SAFETY: handle from sbffi_ui_http_task_create.
-        drop(unsafe { Box::from_raw(task) });
+        let task = unsafe { Box::from_raw(task) };
+        // Destroy cancels (E21), as for the WARP task.
+        task.task.close();
+        drop(task);
     }
 }
 
