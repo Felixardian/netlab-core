@@ -11,10 +11,10 @@ coverage evidence and is not cited here.
 
 | Side | Locked reference |
 |---|---|
-| Official | SagerNet/sing-box **v1.15.0-beta.1** |
-| SBR extensions | Felixardian/sing-box branch `SBR`, commit `ca1dd3b1` (base v1.15.0-beta.1); local checkout `~/workspace/ref/sb-sbr` at migration time |
+| Official | SagerNet/sing-box **v1.15.0-beta.4** (`cabe4b2`, migrated from beta.1 on 2026-12-22; see beta.4 migration section below) |
+| SBR extensions | Felixardian/sing-box branch `SBR`, commit `ca1dd3b1` (base v1.15.0-beta.1); local checkout `~/workspace/ref/sb-sbr` at migration time (since deleted) |
 | Rust at inventory time | `07bf3de` (deviation discovery); per-item entries note later fix commits |
-| Rust at migration | `2d10e29` (main, 2026-12-20) |
+| Rust at migration | `2d10e29` (main, 2026-12-20); beta.4 migration at `f9ee547` (2026-12-22) |
 
 Rules: compare against the locked baseline first; SBR-only extensions
 are labelled as such; reference implementations are compared for
@@ -24,8 +24,13 @@ official-binary interop ≠ real server/device). Bumping the baseline
 requires re-running the inventory against the new tag and updating
 this table in the same commit.
 
-Out of scope by user decision (explicit error, not silently accepted):
-tailscale, cloudflared, tailcat. The ebpf inbound and the
+Out of scope by user decision (explicit error, not silently
+accepted): tailcat inbound. (Tailscale/cloudflared were in
+this list until the user overturned the decision on
+2026-12-21; both are implemented, real tailnet/edge
+unverified. SSTP was pending until batch 12; implemented,
+field set re-verified against beta.4 option/sstp.go in the
+migration section below.) The ebpf inbound and the
 mitm/http_rewrite/scripts/modules extension were removed
 2026-12-20 (explicit parse errors; deliberate deviations
 from the SBR baseline, see diff-inbounds IN-11/IN-12 and
@@ -939,3 +944,165 @@ question echo are stricter than some lenient servers.
   (Go []string/Listable): StrList/ArrStr/Headers
   validation, get_str_list, parse_headers and transport
   headers; a null header value remains an empty list.
+
+## Beta.4 baseline migration (2026-12-22)
+
+Official baseline migrated **v1.15.0-beta.1 -> v1.15.0-beta.4**
+(`cabe4b2`) at Rust HEAD `f9ee547`. Method: full
+`diff -ru` of official `option/` beta.1 vs beta.4 (19 files
+differ, 2 added, 2 removed), each change checked against the
+Rust tree at `f9ee547`. Version strings synced in the same
+change: interop/parity-smoke workflow
+`OFFICIAL_SINGBOX_VERSION`, `box/tests/interop.rs` image,
+INTEROP.md, PARITY.md header, FINAL-COMPATIBILITY-REPORT
+migration note, PR template, `tools/parity_inventory.py`
+(also endpoint category gains sstp.go/vpn.go),
+`scripts/difftest/run_difftest.py`. The clash_api `/version`
+string was already build-injected (not hard-coded beta.1);
+the two `assert_ne!` guards now name beta.4. Historical
+records (diff-*.md bodies, difftest-results.md rows, the
+FINAL report audit body, addenda above) keep their beta.1
+wording; only current-baseline declarations were changed.
+PARITY.md counts were generated against beta.1 + SBR and
+are pending regeneration (SBR option/ checkout deleted).
+
+### Beta.1 -> beta.4 changes and status
+
+| Change (official) | Status at `f9ee547` |
+|---|---|
+| SSTP endpoint added (option/sstp.go, sstp-client/server + dns type sstp) | Implemented (batch 12, before beta.4); field set mismatch found in this pass, see new gaps N8 |
+| `gateway_mac_address` rule + DNS rule condition (rule.go, rule_dns.go) | Not implemented (unknown-field error); parallel line fixing — 修复中, not accepted |
+| `connection_rotation_interval` (http.go HTTPClientTransportOptions; http_client, http outbound, masque-client; naive) + version=1 rejection | Absent everywhere; parallel line fixing — 修复中, not accepted |
+| TLS fragment method enum segment/disorder/record (tls.go TLSFragment, rule_action.go); legacy bool/record_fragment deprecated-merged | tls.fragment parse done, disorder explicit error, no disorder transport; route `tls_fragment` still bool-only; parallel line fixing — 修复中, not accepted |
+| Bind address CIDR (outbound.go BindAddress: inet4/6_bind_address accepts prefix, single-IP prefix collapses, masked pool) | Prefix form rejected by IP parse; parallel line fixing — 修复中, not accepted |
+| VPNServerUser (vpn.go): users[].address prefix pools for ikev2/openvpn/masque/sstp servers, pool validation | ikev2/openvpn reject `address`; masque/sstp accept single IPs only, no pool validation; parallel line fixing — 修复中, not accepted |
+| Naive fields (naive.go): +connection_receive_window, +connection_rotation_interval; quic_session_receive_window deprecated (schema-omit, **not deleted**) | connection_receive_window + rotation missing keys; quic_session still accepted (matches deprecated-accept); see N6 |
+| Sniff wireguard + tailscale-disco (rule.go/rule_dns.go protocol enum, rule_action.go sniffer enum) | Done (option review 123, `80248a2`) |
+| Resolve `route_only` (rule_action.go) | Done (option review 122, `80248a2`), distinct from SBR match_only |
+| ccm/ocm services removed (ccm.go/ocm.go deleted; service.go explicit "removed in sing-box 1.14.10" error, schema union excludes them) | Ours still accepts and implements both (SBR extension); decision pending, see N7 |
+
+### Option diff, file by file
+
+- `ccm.go` / `ocm.go` removed: see N7.
+- `dns.go`: legacy fakeip/server error text gains
+  `/en/docs/migration/` URL. Ours lacks the URL suffix
+  entirely (pre-existing vs beta.1 too): N9.
+- `http.go`: ReceiveWindowOptions split out (keys
+  unchanged: stream/connection_receive_window, already in
+  our QUIC_KEYS for http_client/http/masque);
+  HTTPClientTransportOptions adds rotation (above);
+  version=1 + rotation explicit error (with rotation fix).
+- `ikev2.go` / `openvpn.go` / `masque.go` (server): users
+  type auth.User -> VPNServerUser (above). masque-client
+  embeds HTTPClientTransportOptions (rotation).
+- `inbound.go`: legacy-fields error URL `/en/docs/` —
+  already followed in our tree.
+- `naive.go`: see table / N6.
+- `outbound.go`: BindAddress CIDR (above).
+- `rule.go` / `rule_dns.go`: protocol enum +wireguard,
+  +tailscale-disco (done); +gateway_mac_address (修复中).
+- `rule_action.go`: tls_fragment bool -> TLSFragment enum,
+  tls_record_fragment legacy-merged (route side 修复中);
+  sniff enum (done); resolve route_only (done).
+- `rule_nested.go`: legacy route-action key set follows
+  the fragment merge; no new keys.
+- `service.go`: ccm/ocm removed errors + schema exclusion
+  (N7; we have no equivalent schema surface recorded).
+- `simple.go`: http outbound embeds
+  HTTPClientTransportOptions (rotation).
+- `sstp.go` added: see N8.
+- `tls.go`: fragment enum + deprecated legacy bool /
+  record_fragment merge. Parse followed; deprecated
+  reporting not modeled: N11.
+- `vpn.go` added: VPNServerUser + BuildVPNAddressPools
+  validation (username required, masked prefix, inside
+  server pools, no overlap): with VPN users fix.
+
+### A-class 5, enumerated
+
+The batch-15 line "21 (5/0/16/0)" never enumerated the 5.
+Reconstructed by eliminating every A sub-item closed in
+batches 2-11 and the reF1nd baseline pass from the
+40-item A list above; exactly 5 remain, so this is the
+enumeration, not a guess:
+
+1. GEN-03 provider `w`/`y` durations — decision-retained
+   2026-12-22 (user), closed, not a residual.
+2. OUT-03 `del_host` extension — decision-retained
+   2026-12-22 (user nodes), closed, not a residual.
+3. OUT-09 anytls `client_metadata` default — fixed
+   2026-12-22 (empty default), closed.
+4. R5 host protect mandatory + lifecycle fail-closed —
+   decision-retained 2026-12-22 (intentional safety
+   deviation), closed, not a residual; device timing
+   evidence stays in C.
+5. S8 ssm/ccm/ocm per-field deep-check corners — still
+   open; ccm/ocm half now also beta.4-removed (N7).
+
+Ledger arithmetic flaw recorded: items 1-4 closed on
+2026-12-22 but batches 14/15 kept A=5, so "21" overstated
+open A by 4. External-review items 62-166 are hardening
+fixes outside the 164/21 accounting and are **not**
+subtracted from 21.
+
+### Residual recount (2026-12-22, at `f9ee547`)
+
+Open residual deviations from the 21: **17** = 1 real
+difference + 16 device/privilege evidence. The other 4
+of the 21 are closed (3 decision-retained, 1 fixed).
+Beta.4 new gaps (N1-N11 below) are listed separately and
+not folded into 17. NOT zero.
+
+| Category | Count | Items |
+|---|---:|---|
+| 已修复验收 (CI/Interop; device layer noted per item) | 1 | OUT-09 anytls metadata default (parse + Settings-frame tests, AnyTLS Interop; no device claim) |
+| 已修复缺验收 (code landed, evidence layer missing; not counted in 17) | 6 | R2 tls_spoof real injection (no CAP_NET_RAW in sandbox); S2 tailscale ssh/taildrop real tailnet; S4 DERP verify real tailnet; H6 http_client engine=apple Darwin runtime; OUT-12/IN-32 darwin/windows backends real-device; X4 legacy TLS 1.0/1.1 device (CI + Android compile verified) |
+| 真实差异 | 1 | S8 ssm/ccm/ocm deep-check corners |
+| 有意保留 (decision-retained, closed) | 3 | GEN-03 w/y, OUT-03 del_host, R5 protect fail-closed |
+| 设备待验证 / 特权 / 异 OS (C) | 16 | NN1 netns creation; C1 Android KeyStore/NSC + Windows store; C3 real ACME issuance; EP7/EP8 real IKEv2/OpenConnect (CI real-servers jobs exist, first green not recorded in repo); IN-33 Android ping; IN-35/OUT-21 TCP Brutal module; S3 real D-Bus resolve1 + Android no-bus; S5 usbip hardware; R5 macOS/Windows self-listen + Android protect timing; R7 override_android_vpn; R8 find-process level; H15 interface-change self-listen; N3 macOS/Windows write_to_system; TUN Android matrix/GSO-GRO/nfqueue/bridge/IPv6-exit/perf (Linux VM portion closed); OUT-12 bridge root gateway; E1 cache lock off-unix |
+| 误报证伪 (not in 21, recorded so they are not re-raised) | — | Review 142 revoked by reviewer; SS2022 0x3FFF cap was classic-SS, SIP022 sends 16384; inline-provider secret excluded from key by design; 78/84/88/89/96 not defects; Vision Finished-direct root cause falsified on device (probe diag landed, device retest pending — separate from 21) |
+
+### Beta.4 new gaps (separate from the 17)
+
+- N1 gateway_mac_address condition + matcher data source
+  (route + DNS rules). 修复中 (parallel line).
+- N2 connection_rotation_interval on http_client, http
+  outbound, masque-client, naive + HTTP/1 rejection.
+  修复中 (parallel line).
+- N3 TLS fragment disorder transport; route action
+  `tls_fragment` string methods segment/disorder/record
+  (currently bool-only, string = type error). 修复中
+  (parallel line). tls.fragment disorder is explicit
+  error today, never silent.
+- N4 inet4/6_bind_address CIDR prefix form + pool
+  semantics. 修复中 (parallel line).
+- N5 users[].address prefix pools: ikev2/openvpn accept,
+  masque/sstp prefix semantics + BuildVPNAddressPools
+  validation (masked, in-pool, non-overlapping, username
+  required). 修复中 (parallel line).
+- N6 naive connection_receive_window key missing
+  (unknown-field error); rotation under N2.
+  quic_session_receive_window is deprecated-accepted
+  upstream, ours matches; no deletion to follow.
+- N7 ccm/ocm: official removed with explicit error; ours
+  implements them as SBR extension. Needs a decision:
+  follow removal (explicit "removed" error) or retain as
+  documented superset. Until decided it is a real
+  difference vs beta.4, tied to S8.
+- N8 SSTP field set vs beta.4 option/sstp.go: official
+  `auth_methods` (ours: non-official `authentication`),
+  client `host`/`identity`/`eap_tls`/`mppe`, server
+  `search_domains`/`wins`/`eap_tls`/`mppe` missing; our
+  sstp-client `address` is non-official. Batch 12 had
+  recorded the field set as unverified; now verified
+  divergent.
+- N9 legacy DNS fakeip/server error text missing the
+  migration URL suffix (beta.4 URL is `/en/docs/...`).
+- N10 PARITY.md field counts pending regeneration
+  against beta.4 (script updated; SBR option/ gone, so
+  regeneration needs the SBR tree or a baseline-only run
+  with relabelled counts).
+- N11 legacy fragment bool / record_fragment accepted
+  without official deprecated reporting (tls.go
+  deprecated.Report); route tls_fragment/tls_record_fragment
+  likewise once N3 lands.

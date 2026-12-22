@@ -1,7 +1,8 @@
 # FINAL-COMPATIBILITY-REPORT — 功能级覆盖审计
 
-审计日期 2026-12-21，树 HEAD `149c893`。基线：官方 SagerNet/sing-box
-**v1.15.0-beta.1**；扩展对照 reF1nd `reF1nd-testing@33ab127` 与 SBR
+审计日期 2026-12-21，树 HEAD `149c893`。基线（审计时）：官方
+SagerNet/sing-box **v1.15.0-beta.1**；扩展对照 reF1nd
+`reF1nd-testing@33ab127` 与 SBR
 扩展（cns/loadbalance/pass 单列）。依据 `docs/parity/` 台账（164 项 +
 X1–X14 + 90 残留复盘核于 `38519fb`）并抽查代码枚举与分发。
 
@@ -13,6 +14,12 @@ X1–X14 + 90 残留复盘核于 `38519fb`）并抽查代码枚举与分发。
 证据分层：mock 自洽 ≠ CI loopback ≠ 官方二进制 Interop ≠ 真实
 服务端 ≠ Android 真机。真机矩阵 M1–M8 未正式跑（`device-matrix.md`），
 发布门禁 G2 未满足；prism 真机零散反馈不计入台账证据。
+
+> **基线迁移注记（2026-12-22）**：官方基准已由 v1.15.0-beta.1
+> 迁移到 **v1.15.0-beta.4**（`cabe4b2`）。本报告正文是
+> 2026-12-21 对 beta.1 基线的审计记录，数值未按 beta.4 重算，
+> 不得当作 beta.4 现状引用；beta.4 变化清单、残余重算与未覆盖
+> 缺口见 `docs/parity/README.md` 的 beta.4 迁移节。
 
 ## 一、总仪表盘
 

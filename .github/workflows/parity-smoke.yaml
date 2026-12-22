@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.1"
+  OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.4"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 

@@ -1,6 +1,9 @@
 # INTEROP — official test alignment inventory
 
-Reference: SagerNet/sing-box `v1.15.0-beta.1` `test/` directory
+Reference: SagerNet/sing-box `v1.15.0-beta.4` `test/` directory
+(baseline migrated beta.1 -> beta.4 on 2026-12-22; the
+inventory below was taken against beta.1 and the beta.4
+test/ delta has not been re-inventoried yet)
 (read-only text inventory: `func Test*` names + docker image
 constants; no official test files copied, cases rewritten by
 semantics). Official suite: 135 Test functions in 47 files.
@@ -54,8 +57,10 @@ nginx:stable, plus locally built openvpn/openconnect images.
   vs official; TCP small + 256 KiB + UDP roundtrip. First run
   3/4 (ss2022 inbound UDP codec bug, fixed), second run 4/4
   (dispatch 50008821135).
-- Official image: ghcr.io/sagernet/sing-box:v1.15.0-beta.1
-  (tag verified present 2026-12-17). Official binary and peer
+- Official image: ghcr.io/sagernet/sing-box:v1.15.0-beta.4
+  (beta.1 tag verified present 2026-12-17; beta.4 tag
+  presence is verified by the first interop CI pull,
+  not yet re-verified at migration time). Official binary and peer
   images are actions/cache-cached (restore-hit verified).
 
 - Real third-party servers (workflow job `real-servers`,

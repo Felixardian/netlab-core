@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const IMAGE_SINGBOX: &str = "ghcr.io/sagernet/sing-box:v1.15.0-beta.1";
+const IMAGE_SINGBOX: &str = "ghcr.io/sagernet/sing-box:v1.15.0-beta.4";
 const IMAGE_SSSERVER: &str = "ghcr.io/shadowsocks/ssserver-rust:latest";
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const PASSWORD: &str = "interop-password";
