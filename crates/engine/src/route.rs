@@ -273,11 +273,7 @@ impl Engine {
                 }
                 let picked = self
                     .group
-                    .selections
-                    .lock()
-                    .unwrap()
-                    .get(tag)
-                    .cloned()
+                    .selection(tag)
                     .filter(|member| members.contains(member))
                     .or_else(|| default.filter(|member| members.contains(member)))
                     .unwrap_or_else(|| members[0].clone());

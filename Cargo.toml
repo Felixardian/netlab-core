@@ -13,6 +13,7 @@ members = [
     "crates/transport",
     "crates/http-client",
     "crates/dns",
+    "crates/group",
     "crates/proto",
     "crates/endpoint",
     "crates/engine",

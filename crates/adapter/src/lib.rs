@@ -5,7 +5,9 @@
 pub mod context;
 pub mod dns;
 pub mod endpoint;
+pub mod experimental;
 pub mod flow;
+pub mod group;
 pub mod inbound;
 pub mod outbound;
 pub mod provider;
@@ -18,9 +20,14 @@ pub use dns::{
     EXCHANGE_DIAL_DEPTH, EXCHANGE_DIAL_MAX_DEPTH,
 };
 pub use endpoint::{Endpoint, EndpointDnsConfig, EndpointDnsResolver};
+pub use experimental::SavedBinary;
 pub use flow::{
     FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn, FlowTracker,
     FlowVerdict,
+};
+pub use group::{
+    group_chain_snapshot, record_group_chain, GroupConnectionRegistry, GroupContext,
+    InterruptHandle, InterruptPacket, InterruptStream, GROUP_CHAIN,
 };
 pub use inbound::{
     AutoRedirectContext, AutoRedirectJudge, PacketChannel, PacketQueue, TunPlatform,

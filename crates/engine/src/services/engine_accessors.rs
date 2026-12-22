@@ -38,8 +38,8 @@ impl Engine {
         }
         if self.options.endpoints.iter().any(|e| e.tag == tag)
             || self
-                .group
-                .dynamic_endpoints
+                .dynamic_nodes
+                .endpoints
                 .lock()
                 .unwrap()
                 .contains_key(tag)
@@ -53,7 +53,7 @@ impl Engine {
         if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
             return common::instance_log_tag("endpoint", endpoint.type_name(), tag);
         }
-        if let Some(endpoint) = self.group.dynamic_endpoints.lock().unwrap().get(tag) {
+        if let Some(endpoint) = self.dynamic_nodes.endpoints.lock().unwrap().get(tag) {
             return common::instance_log_tag("endpoint", endpoint.type_name(), tag);
         }
         format!("endpoint[{tag}]")

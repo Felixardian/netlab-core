@@ -15,11 +15,11 @@ impl Engine {
         // Routed inbound connection: external for interrupt
         // purposes (route/route.go). Nested dials inside an
         // existing scope keep that scope's classification.
-        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+        if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
             return self.dial_routed(target).await;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), true)));
-        let stream = GROUP_CHAIN
+        let stream = adapter::GROUP_CHAIN
             .scope(chain.clone(), self.dial_routed(target))
             .await?;
         let groups = chain.lock().unwrap().0.clone();

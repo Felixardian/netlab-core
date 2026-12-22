@@ -137,27 +137,6 @@ impl Engine {
         self.config_reload_notify.notify_one();
     }
 
-    /// common/urltest HistoryStorage store/delete: success
-    /// records (now, delay), failure leaves a tombstone so
-    /// clash history empties and `alive` flips false.
-    pub(crate) fn record_urltest_history(&self, tag: &str, delay: Option<u16>) {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        self.group
-            .urltest_history
-            .lock()
-            .unwrap()
-            .insert(tag.to_string(), delay.map(|d| (now_ms, d)));
-    }
-
-    /// `None` outer = never probed; `Some(None)` = last probe
-    /// failed; `Some(Some((unix_ms, delay)))` = last success.
-    pub(crate) fn urltest_history_entry(&self, tag: &str) -> Option<Option<(i64, u16)>> {
-        self.group.urltest_history.lock().unwrap().get(tag).copied()
-    }
-
     pub fn set_owner_finder(&self, finder: Option<OwnerFinder>) {
         *self.platform.owner_finder.lock().unwrap() = finder;
         self.platform.owner_cache.lock().unwrap().clear();
@@ -187,7 +166,7 @@ impl Engine {
                 outbound_type: outbound_type_name(&o.kind).to_string(),
             })
             .collect();
-        let dynamic = self.group.dynamic.lock().unwrap();
+        let dynamic = self.dynamic_nodes.outbounds.lock().unwrap();
         let mut nodes: Vec<OutboundInfo> = dynamic
             .values()
             .map(|o| OutboundInfo {
@@ -203,7 +182,7 @@ impl Engine {
                 outbound_type: endpoint.type_name().to_string(),
             });
         }
-        let dynamic_endpoints = self.group.dynamic_endpoints.lock().unwrap();
+        let dynamic_endpoints = self.dynamic_nodes.endpoints.lock().unwrap();
         let mut endpoint_nodes: Vec<OutboundInfo> = dynamic_endpoints
             .values()
             .map(|e| OutboundInfo {
@@ -231,11 +210,7 @@ impl Engine {
             let selected = match group_type {
                 "selector" => self
                     .group
-                    .selections
-                    .lock()
-                    .unwrap()
-                    .get(&outbound.tag)
-                    .cloned()
+                    .selection(&outbound.tag)
                     .filter(|m| members.contains(m))
                     .or_else(|| default.filter(|d| members.contains(d)))
                     .or_else(|| members.first().cloned()),

@@ -90,8 +90,8 @@ pub(crate) fn api_all_outbound_tags(engine: &Engine) -> Vec<String> {
         .map(|o| o.tag.clone())
         .collect();
     let mut dynamic: Vec<String> = engine
-        .group
-        .dynamic
+        .dynamic_nodes
+        .outbounds
         .lock()
         .unwrap()
         .keys()
@@ -172,11 +172,7 @@ pub(crate) fn api_groups_message(engine: &Engine) -> Vec<u8> {
                 let members = engine.group_members(&tag);
                 let selected = engine
                     .group
-                    .selections
-                    .lock()
-                    .unwrap()
-                    .get(&tag)
-                    .cloned()
+                    .selection(&tag)
                     .filter(|m| members.contains(m))
                     .or_else(|| default.clone().filter(|d| members.contains(d)))
                     .or_else(|| members.first().cloned())
@@ -253,8 +249,8 @@ pub(crate) fn api_outbounds_message(engine: &Engine) -> Vec<u8> {
         }
     }
     let mut dynamic_tags: Vec<String> = engine
-        .group
-        .dynamic_endpoints
+        .dynamic_nodes
+        .endpoints
         .lock()
         .unwrap()
         .keys()

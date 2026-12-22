@@ -22,8 +22,13 @@ impl Engine {
                 tls.inner.acme_provider_key = Some(crate::cert_provider::inline_key(provider));
             }
         }
-        let urltest = Self::build_urltest_states(&options);
-        let loadbalance = Self::build_loadbalance_states(&options);
+        // Phase 3d: group domain assembled here, host
+        // contract injected below once the engine Arc
+        // exists.
+        let group_manager = group::GroupManager::new(
+            &options.outbounds,
+            options.experimental.urltest_unified_delay,
+        );
         // log/log.go New: build logger from log options; a bad
         // output path fails startup (start_services), not silently.
         let observable = options
@@ -124,26 +129,8 @@ impl Engine {
         );
         let engine = Arc::new(Self {
             dns: dns_router,
-            group: GroupState {
-                selections: Mutex::new(HashMap::new()),
-                manual_delays: Mutex::new(HashMap::new()),
-                urltest_history: Mutex::new(HashMap::new()),
-                urltest,
-                loadbalance,
-                group_connections: Mutex::new(HashMap::new()),
-                dynamic: Mutex::new(HashMap::new()),
-                dynamic_endpoints: Mutex::new(HashMap::new()),
-                stale_endpoints: Mutex::new(HashSet::new()),
-                providers_state: Mutex::new(HashMap::new()),
-                providers_updating: Mutex::new(HashMap::new()),
-                providers_started: std::sync::atomic::AtomicBool::new(false),
-                providers_initial_loaded: std::sync::atomic::AtomicBool::new(false),
-                providers_initial_notify: tokio::sync::Notify::new(),
-                providers_cancel: Mutex::new(Arc::new(provider::ProviderCancel::new())),
-                provider_ticker_resets: Mutex::new(HashMap::new()),
-                provider_tasks: Mutex::new(Vec::new()),
-                provider_load_error: Mutex::new(None),
-            },
+            group: group_manager,
+            dynamic_nodes: DynamicNodeRegistryState::new(),
             route: RouteState {
                 geo_db: Mutex::new(geo::GeoDb::load(
                     options
@@ -253,6 +240,14 @@ impl Engine {
                     })
                 }),
             );
+        }
+        // Install the group host contract before inline
+        // providers load (adapter::GroupContext +
+        // group::GroupHost registry/factory; weak, the
+        // engine owns the manager).
+        {
+            let host: Arc<dyn group::GroupHost> = engine.clone();
+            engine.group.set_host(Arc::downgrade(&host));
         }
         // Inline providers hold their nodes from construction
         // (provider/local/lcoal.go NewProviderInline UpdateNodes).
@@ -417,61 +412,6 @@ impl Engine {
     /// /restart is not mounted for platform hosts.
     pub fn set_platform_host(&self, present: bool) {
         self.platform_host.store(present, Ordering::Relaxed);
-    }
-
-    pub fn select(&self, group: &str, member: &str) -> Result<(), CoreError> {
-        match self.kind_clone(group) {
-            Some(OutboundKind::Selector {
-                default,
-                interrupt_exist_connections,
-                ..
-            }) => {
-                let members = self.group_members(group);
-                if !members.iter().any(|m| m == member) {
-                    return Err(msg(format!("{member} is not a member of {group}")));
-                }
-                // selector.go SelectOutbound: swapping to the same
-                // member returns without interrupting; a real
-                // change interrupts existing connections (external
-                // only with interrupt_exist_connections).
-                let previous = self
-                    .group
-                    .selections
-                    .lock()
-                    .unwrap()
-                    .get(group)
-                    .cloned()
-                    .filter(|m| members.contains(m))
-                    .or_else(|| default.clone().filter(|d| members.contains(d)))
-                    .or_else(|| members.first().cloned());
-                self.group
-                    .selections
-                    .lock()
-                    .unwrap()
-                    .insert(group.to_string(), member.to_string());
-                if previous.as_deref() != Some(member) {
-                    self.interrupt_group_connections(group, interrupt_exist_connections);
-                }
-                // protocol/group/selector.go SelectOutbound stores
-                // to cache_file when present.
-                if let Some(cache) = self.cache_file() {
-                    cache.store_selected(group, member);
-                }
-                self.log_tagged(
-                    common::LogLevel::Info,
-                    &common::instance_log_tag("outbound", "selector", group),
-                    format!("selector {group} selected {member}"),
-                );
-                self.fire_select_hook(group, member);
-                // Reference manager: selection change may
-                // unreference an on-demand endpoint
-                // (route/reference.go history/mode hooks).
-                self.update_references();
-                Ok(())
-            }
-            Some(_) => Err(msg(format!("{group} is not a selector"))),
-            None => Err(msg(format!("unknown outbound: {group}"))),
-        }
     }
 
     /// Inject host environment values (clash mode, network type,
@@ -666,152 +606,11 @@ impl Engine {
         self.update_rule_set_find_process_level();
     }
 
-    /// common/interrupt.Group.Interrupt(flag): internal
-    /// connections always close; external only when flag is set.
-    pub(crate) fn interrupt_group_connections(&self, group: &str, interrupt_external: bool) {
-        let mut handles = Vec::new();
-        {
-            let mut all = self.group.group_connections.lock().unwrap();
-            if let Some(connections) = all.get_mut(group) {
-                connections.retain(|conn| match conn.handle.upgrade() {
-                    None => false,
-                    Some(handle) => {
-                        if !conn.external || interrupt_external {
-                            handles.push(handle);
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                });
-            }
-        }
-        for handle in handles {
-            handle.interrupt();
-        }
-    }
-
-    pub(crate) fn register_group_connection(
-        &self,
-        groups: &[String],
-        external: bool,
-    ) -> Option<Arc<InterruptHandle>> {
-        if groups.is_empty() {
-            return None;
-        }
-        let handle = InterruptHandle::new();
-        let mut all = self.group.group_connections.lock().unwrap();
-        for group in groups {
-            let connections = all.entry(group.clone()).or_default();
-            connections.retain(|conn| conn.handle.strong_count() > 0);
-            connections.push(GroupConnection {
-                handle: Arc::downgrade(&handle),
-                external,
-            });
-        }
-        Some(handle)
-    }
-
-    pub(crate) fn wrap_group_stream(
-        &self,
-        stream: BoxStream,
-        groups: &[String],
-        external: bool,
-    ) -> BoxStream {
-        match self.register_group_connection(groups, external) {
-            Some(handle) => Box::pin(InterruptStream {
-                inner: stream,
-                handle,
-            }),
-            None => stream,
-        }
-    }
-
-    pub(crate) fn wrap_group_packet(
-        &self,
-        conn: PacketConn,
-        groups: &[String],
-        external: bool,
-    ) -> PacketConn {
-        match self.register_group_connection(groups, external) {
-            Some(handle) => Arc::new(InterruptPacket {
-                inner: conn,
-                handle,
-            }),
-            None => conn,
-        }
-    }
-
-    pub(crate) fn resolve_group(&self, tag: &str, depth: usize) -> Result<String, CoreError> {
-        self.resolve_group_network(tag, depth, "tcp")
-    }
-
-    pub(crate) fn resolve_group_network(
-        &self,
-        tag: &str,
-        depth: usize,
-        network: &str,
-    ) -> Result<String, CoreError> {
-        self.resolve_group_network_key(tag, depth, network, None)
-    }
-
-    /// `key` = (source, destination host) for loadbalance
-    /// consistent-hashing/sticky-sessions (getKey /
-    /// getKeyWithSrcAndDst in protocol/group/loadbalance.go).
-    pub(crate) fn resolve_group_network_key(
-        &self,
-        tag: &str,
-        depth: usize,
-        network: &str,
-        key: Option<&(String, String)>,
-    ) -> Result<String, CoreError> {
-        if depth > 16 {
-            return Err(msg("outbound group nesting too deep (cycle?)"));
-        }
-        if self.is_endpoint(tag) {
-            return Ok(tag.to_string());
-        }
-        let kind = self
-            .kind_clone(tag)
-            .ok_or_else(|| msg(format!("unknown outbound: {tag}")))?;
-        match &kind {
-            OutboundKind::Selector { default, .. } => {
-                record_group_chain(tag);
-                // selector.go outboundSelect: explicit selection, then
-                // default, then first member (Compatible if empty).
-                let members = self.group_members(tag);
-                let picked = self
-                    .group
-                    .selections
-                    .lock()
-                    .unwrap()
-                    .get(tag)
-                    .cloned()
-                    .filter(|m| members.contains(m))
-                    .or_else(|| default.clone().filter(|d| members.contains(d)))
-                    .unwrap_or_else(|| members[0].clone());
-                self.resolve_group_network_key(&picked, depth + 1, network, key)
-            }
-            OutboundKind::UrlTest { .. } => {
-                record_group_chain(tag);
-                let members = self.group_members(tag);
-                let picked = self.urltest_pick_network(tag, &members, network);
-                self.resolve_group_network_key(&picked, depth + 1, network, key)
-            }
-            OutboundKind::LoadBalance { .. } => {
-                let members = self.group_members(tag);
-                let picked = self.loadbalance_pick(tag, &members, network, key);
-                self.resolve_group_network_key(&picked, depth + 1, network, key)
-            }
-            _ => Ok(tag.to_string()),
-        }
-    }
-
     pub(crate) fn kind_clone(&self, tag: &str) -> Option<OutboundKind> {
         if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
             return Some(outbound.kind.clone());
         }
-        if let Some(outbound) = self.group.dynamic.lock().unwrap().get(tag) {
+        if let Some(outbound) = self.dynamic_nodes.outbounds.lock().unwrap().get(tag) {
             return Some(outbound.kind.clone());
         }
         if tag == "Compatible" && !self.options.providers.is_empty() {
@@ -879,7 +678,7 @@ impl Engine {
         let mut dialer =
             if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
                 outbound.dialer.clone()
-            } else if let Some(outbound) = self.group.dynamic.lock().unwrap().get(tag) {
+            } else if let Some(outbound) = self.dynamic_nodes.outbounds.lock().unwrap().get(tag) {
                 outbound.dialer.clone()
             } else if let Some(endpoint) = self.endpoint_clone(tag) {
                 endpoint.dialer.clone()
@@ -920,7 +719,7 @@ impl Engine {
         if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
             return outbound.network.clone();
         }
-        if let Some(outbound) = self.group.dynamic.lock().unwrap().get(tag) {
+        if let Some(outbound) = self.dynamic_nodes.outbounds.lock().unwrap().get(tag) {
             return outbound.network.clone();
         }
         Vec::new()

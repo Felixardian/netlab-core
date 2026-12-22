@@ -478,8 +478,14 @@ impl Engine {
                     .iter()
                     .map(|o| o.tag.clone())
                     .collect();
-                let mut dynamic: Vec<String> =
-                    self.group.dynamic.lock().unwrap().keys().cloned().collect();
+                let mut dynamic: Vec<String> = self
+                    .dynamic_nodes
+                    .outbounds
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect();
                 dynamic.sort();
                 tags.extend(dynamic);
                 let groups: Vec<Value> = tags

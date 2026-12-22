@@ -155,13 +155,13 @@ pub struct EngineFlowTracker {
     pub(crate) extra_down: Vec<Arc<AtomicU64>>,
     pub(crate) total_up: Arc<AtomicU64>,
     pub(crate) total_down: Arc<AtomicU64>,
-    pub(crate) interrupt: Mutex<Option<Arc<crate::InterruptHandle>>>,
+    pub(crate) interrupt: Mutex<Option<Arc<adapter::InterruptHandle>>>,
     pub(crate) handle: Mutex<Option<Arc<dyn adapter::FlowHandle>>>,
     pub(crate) closed: Arc<AtomicBool>,
 }
 
 impl EngineFlowTracker {
-    pub(crate) fn set_interrupt(&self, interrupt: Option<Arc<crate::InterruptHandle>>) {
+    pub(crate) fn set_interrupt(&self, interrupt: Option<Arc<adapter::InterruptHandle>>) {
         *self.interrupt.lock().unwrap() = interrupt;
     }
 }

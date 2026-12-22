@@ -69,47 +69,6 @@ impl Engine {
         )
     }
 
-    /// protocol/group/selector.go RealTag: follow group
-    /// selections to the leaf (loadbalance keeps its own tag,
-    /// it has no single selection).
-    pub(crate) fn real_tag(&self, tag: &str) -> String {
-        let mut current = tag.to_string();
-        for _ in 0..16 {
-            match self.kind_clone(&current) {
-                Some(OutboundKind::Selector { default, .. }) => {
-                    let members = self.group_members(&current);
-                    let picked = self
-                        .group
-                        .selections
-                        .lock()
-                        .unwrap()
-                        .get(&current)
-                        .cloned()
-                        .filter(|m| members.contains(m))
-                        .or_else(|| default.filter(|d| members.contains(d)))
-                        .or_else(|| members.first().cloned());
-                    match picked {
-                        Some(next) => current = next,
-                        None => return String::new(),
-                    }
-                }
-                Some(OutboundKind::UrlTest { .. }) => {
-                    let members = self.group_members(&current);
-                    let picked = self
-                        .urltest_selected(&current)
-                        .filter(|m| members.contains(m))
-                        .or_else(|| members.first().cloned());
-                    match picked {
-                        Some(next) => current = next,
-                        None => return String::new(),
-                    }
-                }
-                _ => return current,
-            }
-        }
-        current
-    }
-
     pub(crate) fn proxy_info_json(&self, tag: &str) -> Option<Value> {
         let type_name = self.outbound_type_name(tag)?;
         // proxies.go proxyInfo: history is the single
@@ -184,11 +143,7 @@ impl Engine {
                     .unwrap_or_default(),
                 Some(OutboundKind::Selector { default, .. }) => self
                     .group
-                    .selections
-                    .lock()
-                    .unwrap()
-                    .get(tag)
-                    .cloned()
+                    .selection(tag)
                     .filter(|m| members.contains(m))
                     .or_else(|| default.filter(|d| members.contains(d)))
                     .or_else(|| members.first().cloned())
@@ -211,13 +166,20 @@ impl Engine {
             .iter()
             .map(|o| o.tag.clone())
             .collect();
-        let mut dynamic: Vec<String> = self.group.dynamic.lock().unwrap().keys().cloned().collect();
+        let mut dynamic: Vec<String> = self
+            .dynamic_nodes
+            .outbounds
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
         dynamic.sort();
         tags.extend(dynamic);
         tags.extend(self.options.endpoints.iter().map(|e| e.tag.clone()));
         let mut dynamic_endpoints: Vec<String> = self
-            .group
-            .dynamic_endpoints
+            .dynamic_nodes
+            .endpoints
             .lock()
             .unwrap()
             .keys()
@@ -363,12 +325,7 @@ impl Engine {
         match self.probe_timeout(name, &url, timeout).await {
             Ok(delay) => {
                 self.group
-                    .manual_delays
-                    .lock()
-                    .unwrap()
-                    .entry("__clash__".to_string())
-                    .or_default()
-                    .insert(name.to_string(), delay);
+                    .record_manual_delay("__clash__", name, Some(delay));
                 let real = self.real_tag(name);
                 self.record_urltest_history(&real, Some(delay));
                 if real != name {
@@ -383,19 +340,11 @@ impl Engine {
                     "clash-api",
                     format!(
                         "urltest probe failed {} {}",
-                        crate::urltest::member_descriptor(self, name),
-                        crate::urltest::probe_error_summary(&error.to_string())
+                        group::member_descriptor(&self.group, name),
+                        group::probe_error_summary(&error.to_string())
                     ),
                 );
-                if let Some(entry) = self
-                    .group
-                    .manual_delays
-                    .lock()
-                    .unwrap()
-                    .get_mut("__clash__")
-                {
-                    entry.remove(name);
-                }
+                self.group.record_manual_delay("__clash__", name, None);
                 let real = self.real_tag(name);
                 self.record_urltest_history(&real, None);
                 if real != name {
@@ -484,14 +433,7 @@ impl Engine {
     /// Last known delay for a node from any source: manual
     /// checks, urltest/loadbalance groups, provider health.
     pub(crate) fn known_delay(&self, tag: &str) -> Option<u16> {
-        if let Some(delay) = self
-            .group
-            .manual_delays
-            .lock()
-            .unwrap()
-            .values()
-            .find_map(|group| group.get(tag).copied())
-        {
+        if let Some(delay) = self.group.manual_delay_any(tag) {
             return Some(delay);
         }
         for outbound in &self.options.outbounds {

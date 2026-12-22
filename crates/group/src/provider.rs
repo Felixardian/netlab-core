@@ -68,13 +68,14 @@
 //! and writes no cache, so a stopped/reloaded old engine cannot
 //! overwrite the new engine's cache.
 
-use crate::Engine;
+use crate::host::{DynamicNodeRegistry, PreparedDynamicNode};
+use crate::manager::GroupManager;
 use common::{msg, CoreError};
 use option::{
-    apply_endpoint_overrides, apply_provider_overrides, outbound_detour,
-    outbound_domain_resolver_mut, parse_duration, parse_signed_duration, parse_subscription_nodes,
-    rewrite_inline_detour, rewrite_inline_endpoint_detour, Endpoint, FailedSubscriptionNode,
-    GroupProviders, HealthCheck, HttpClientRef, Outbound, OutboundKind, ProviderKind,
+    apply_endpoint_overrides, apply_provider_overrides, outbound_domain_resolver_mut,
+    parse_duration, parse_signed_duration, parse_subscription_nodes, rewrite_inline_detour,
+    rewrite_inline_endpoint_detour, Endpoint, FailedSubscriptionNode, GroupProviders, HealthCheck,
+    HttpClientRef, Outbound, OutboundKind, ProviderKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -96,15 +97,22 @@ pub struct ProviderCancel {
     notify: tokio::sync::Notify,
 }
 
+impl Default for ProviderCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProviderCancel {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
         }
     }
 
-    fn cancel(&self) {
+    #[doc(hidden)]
+    pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
@@ -140,17 +148,13 @@ pub struct ProviderState {
     pub last_raw_content: String,
 }
 
-impl Engine {
+impl GroupManager {
     pub(crate) fn provider_kind(&self, tag: &str) -> Option<ProviderKind> {
-        self.options
-            .providers
-            .iter()
-            .find(|p| p.tag == tag)
-            .map(|p| p.kind.clone())
+        self.host().provider_kind(tag)
     }
 
     fn providers_cancel_token(&self) -> Arc<ProviderCancel> {
-        self.group.providers_cancel.lock().unwrap().clone()
+        self.providers_cancel.lock().unwrap().clone()
     }
 
     /// Stop provider background work (remote.go Close): cancel
@@ -161,10 +165,8 @@ impl Engine {
     /// afterwards installs a fresh generation.
     pub fn close_providers(&self) {
         self.providers_cancel_token().cancel();
-        self.group.providers_started.store(false, Ordering::SeqCst);
-        self.group
-            .providers_initial_loaded
-            .store(false, Ordering::SeqCst);
+        self.providers_started.store(false, Ordering::SeqCst);
+        self.providers_initial_loaded.store(false, Ordering::SeqCst);
     }
 
     /// close_providers plus a join barrier: cancel (the
@@ -176,7 +178,7 @@ impl Engine {
     pub async fn close_providers_joined(&self, timeout: Duration) -> bool {
         self.close_providers();
         let handles: Vec<tokio::task::JoinHandle<()>> =
-            std::mem::take(&mut *self.group.provider_tasks.lock().unwrap());
+            std::mem::take(&mut *self.provider_tasks.lock().unwrap());
         let deadline = tokio::time::Instant::now() + timeout;
         let mut joined = true;
         for mut handle in handles {
@@ -193,7 +195,7 @@ impl Engine {
     }
 
     fn register_provider_task(&self, handle: tokio::task::JoinHandle<()>) {
-        let mut tasks = self.group.provider_tasks.lock().unwrap();
+        let mut tasks = self.provider_tasks.lock().unwrap();
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
     }
@@ -203,15 +205,15 @@ impl Engine {
     /// construction; local/remote nodes only exist after
     /// this). NTP first sync waits on it when its detour
     /// resolves through provider nodes.
-    pub(crate) fn providers_initial_loaded(&self) -> bool {
-        self.group.providers_initial_loaded.load(Ordering::SeqCst)
+    pub fn providers_initial_loaded(&self) -> bool {
+        self.providers_initial_loaded.load(Ordering::SeqCst)
     }
 
-    pub(crate) async fn wait_providers_initial_loaded(&self) {
+    pub async fn wait_providers_initial_loaded(&self) {
         loop {
             // Register before checking so a completion between
             // the check and the wait cannot be missed.
-            let notified = self.group.providers_initial_notify.notified();
+            let notified = self.providers_initial_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.providers_initial_loaded() {
@@ -222,15 +224,12 @@ impl Engine {
     }
 
     fn mark_providers_initial_loaded(&self) {
-        self.group
-            .providers_initial_loaded
-            .store(true, Ordering::SeqCst);
-        self.group.providers_initial_notify.notify_waiters();
+        self.providers_initial_loaded.store(true, Ordering::SeqCst);
+        self.providers_initial_notify.notify_waiters();
     }
 
     fn provider_ticker_reset(&self, tag: &str) -> Arc<tokio::sync::Notify> {
-        self.group
-            .provider_ticker_resets
+        self.provider_ticker_resets
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -241,7 +240,7 @@ impl Engine {
     /// Members of a group outbound: direct tags, then bound provider
     /// nodes (collectProviderOutbounds). Empty -> ["Compatible"].
     pub fn group_members(&self, tag: &str) -> Vec<String> {
-        let Some(kind) = self.kind_clone(tag) else {
+        let Some(kind) = self.host().kind_clone(tag) else {
             return Vec::new();
         };
         let (direct, group): (&[String], &GroupProviders) = match &kind {
@@ -258,8 +257,8 @@ impl Engine {
         };
         let mut members: Vec<String> = direct.to_vec();
         let provider_tags: Vec<String> = if group.use_all_providers {
-            self.options
-                .providers
+            self.host()
+                .providers()
                 .iter()
                 .map(|p| p.tag.clone())
                 .collect()
@@ -274,7 +273,7 @@ impl Engine {
             .include
             .as_deref()
             .and_then(|p| regex::Regex::new(p).ok());
-        let states = self.group.providers_state.lock().unwrap();
+        let states = self.providers_state.lock().unwrap();
         for provider_tag in &provider_tags {
             let Some(state) = states.get(provider_tag) else {
                 continue;
@@ -299,8 +298,7 @@ impl Engine {
     }
 
     pub fn provider_nodes(&self, tag: &str) -> Vec<String> {
-        self.group
-            .providers_state
+        self.providers_state
             .lock()
             .unwrap()
             .get(tag)
@@ -309,8 +307,7 @@ impl Engine {
     }
 
     pub fn provider_updated_at(&self, tag: &str) -> Option<SystemTime> {
-        self.group
-            .providers_state
+        self.providers_state
             .lock()
             .unwrap()
             .get(tag)
@@ -318,8 +315,7 @@ impl Engine {
     }
 
     pub fn provider_subscription_info(&self, tag: &str) -> Option<SubscriptionInfo> {
-        self.group
-            .providers_state
+        self.providers_state
             .lock()
             .unwrap()
             .get(tag)
@@ -351,6 +347,7 @@ impl Engine {
         endpoints: Vec<Endpoint>,
         failed: Vec<FailedSubscriptionNode>,
     ) -> Result<Vec<String>, CoreError> {
+        let host = self.host();
         let resolve = |raw: &str, index: usize, endpoint: bool, seen: &mut HashSet<String>| {
             let base = if raw.is_empty() {
                 if endpoint {
@@ -370,7 +367,7 @@ impl Engine {
             if tag != base {
                 self.log_tagged(
                     common::LogLevel::Warn,
-                    &self.provider_log_tag(provider_tag),
+                    &host.provider_log_tag(provider_tag),
                     format!(
                         "duplicate {} tag {base} in provider, renamed to {tag}",
                         if endpoint { "endpoint" } else { "outbound" }
@@ -406,24 +403,37 @@ impl Engine {
                 (tag, f)
             })
             .collect();
+        // Build every node through the engine-injected
+        // factory: bodies become opaque prepared nodes and
+        // are never stored in this crate (Phase 3d). The
+        // fingerprint/dependencies the factory extracts
+        // are exactly the former Debug-form identity and
+        // detour/member dependency list.
+        let prepared_out: Vec<PreparedDynamicNode> = named
+            .into_iter()
+            .map(|node| host.prepare_outbound(node))
+            .collect();
+        let prepared_ep: Vec<PreparedDynamicNode> = named_endpoints
+            .into_iter()
+            .map(|endpoint| host.prepare_endpoint(endpoint))
+            .collect();
 
-        // Dependency ordering validation (UpdateNodes visit):
-        // detour + group members, internal deps recursed,
-        // cycles and missing/removed deps reject wholesale.
-        // A dep on a failed node is satisfied by its retained
-        // previous incarnation when one exists.
         let old_nodes: Vec<String> = self
-            .group
             .providers_state
             .lock()
             .unwrap()
             .get(provider_tag)
             .map(|s| s.nodes.clone())
             .unwrap_or_default();
-        let internal: HashSet<String> = named
+        // Dependency ordering validation (UpdateNodes visit):
+        // detour + group members, internal deps recursed,
+        // cycles and missing/removed deps reject wholesale.
+        // A dep on a failed node is satisfied by its retained
+        // previous incarnation when one exists.
+        let internal: HashSet<String> = prepared_out
             .iter()
-            .map(|n| n.tag.clone())
-            .chain(named_endpoints.iter().map(|e| e.tag.clone()))
+            .map(|n| n.tag().to_string())
+            .chain(prepared_ep.iter().map(|e| e.tag().to_string()))
             .chain(
                 failed
                     .iter()
@@ -431,31 +441,11 @@ impl Engine {
                     .filter(|tag| old_nodes.contains(tag)),
             )
             .collect();
-        let dependencies = |tag: &str| -> Vec<String> {
-            let mut deps = Vec::new();
-            if let Some(node) = named.iter().find(|n| n.tag == tag) {
-                if let Some(detour) = outbound_detour(&node.kind) {
-                    if !detour.is_empty() {
-                        deps.push(detour.to_string());
-                    }
-                }
-                match &node.kind {
-                    OutboundKind::Selector { outbounds, .. }
-                    | OutboundKind::UrlTest { outbounds, .. }
-                    | OutboundKind::LoadBalance { outbounds, .. } => {
-                        deps.extend(outbounds.iter().cloned())
-                    }
-                    _ => {}
-                }
-            } else if let Some(endpoint) = named_endpoints.iter().find(|e| e.tag == tag) {
-                if let Some(detour) = endpoint.detour() {
-                    if !detour.is_empty() {
-                        deps.push(detour.to_string());
-                    }
-                }
-            }
-            deps
-        };
+        let dep_map: HashMap<String, Vec<String>> = prepared_out
+            .iter()
+            .chain(prepared_ep.iter())
+            .map(|node| (node.tag().to_string(), node.dependencies().to_vec()))
+            .collect();
         fn visit(
             tag: &str,
             internal: &HashSet<String>,
@@ -494,182 +484,173 @@ impl Engine {
             visited.insert(tag.to_string());
             Ok(())
         }
-        {
-            let dynamic = self.group.dynamic.lock().unwrap();
-            let dynamic_endpoints = self.group.dynamic_endpoints.lock().unwrap();
-            let exists = |tag: &str| {
-                tag == "Compatible"
-                    || self.options.outbounds.iter().any(|o| o.tag == tag)
-                    || self.options.endpoints.iter().any(|e| e.tag == tag)
-                    || dynamic.contains_key(tag)
-                    || dynamic_endpoints.contains_key(tag)
-            };
-            let mut visiting = HashSet::new();
-            let mut visited = HashSet::new();
-            for tag in named
-                .iter()
-                .map(|n| n.tag.clone())
-                .chain(named_endpoints.iter().map(|e| e.tag.clone()))
+        // One registry session for validation + apply: the
+        // engine registry locks are held across both, as
+        // the former dynamic-map locks were held across
+        // the apply. `applied` distinguishes a wholesale
+        // validation reject (no reference update, as
+        // before) from an applied update with aggregated
+        // per-node errors (reference update still runs).
+        let mut applied = false;
+        let result = host.with_dynamic_registry(Box::new(|registry| {
             {
-                visit(
-                    &tag,
-                    &internal,
-                    &dependencies,
-                    &exists,
-                    &old_nodes,
-                    &mut visiting,
-                    &mut visited,
-                )?;
-            }
-        }
-
-        let mut errors: Vec<String> = Vec::new();
-        let mut kept_out: Vec<String> = Vec::new();
-        let mut kept_ep: Vec<String> = Vec::new();
-        let mut retained_out: Vec<String> = Vec::new();
-        let mut retained_ep: Vec<String> = Vec::new();
-        let mut dynamic = self.group.dynamic.lock().unwrap();
-        let mut dynamic_endpoints = self.group.dynamic_endpoints.lock().unwrap();
-        let mut states = self.group.providers_state.lock().unwrap();
-        let state = states.entry(provider_tag.to_string()).or_default();
-        let mut stale = self.group.stale_endpoints.lock().unwrap();
-        let conflict = |tag: &str,
-                        owned: bool,
-                        dynamic: &HashMap<String, Outbound>,
-                        dynamic_endpoints: &HashMap<String, Endpoint>|
-         -> Option<String> {
-            if owned {
-                return None;
-            }
-            if self.options.outbounds.iter().any(|o| o.tag == tag) || dynamic.contains_key(tag) {
-                Some(format!(
-                    "provider node tag conflicts with existing outbound: {tag}"
-                ))
-            } else if self.options.endpoints.iter().any(|e| e.tag == tag)
-                || dynamic_endpoints.contains_key(tag)
-            {
-                Some(format!(
-                    "provider node tag conflicts with existing endpoint: {tag}"
-                ))
-            } else {
-                None
-            }
-        };
-        for node in named {
-            let tag = node.tag.clone();
-            let owned_out = old_nodes.contains(&tag) && dynamic.contains_key(&tag);
-            let owned_ep = old_nodes.contains(&tag) && dynamic_endpoints.contains_key(&tag);
-            if let Some(error) = conflict(&tag, owned_out || owned_ep, &dynamic, &dynamic_endpoints)
-            {
-                errors.push(error);
-                continue;
-            }
-            if owned_out
-                && dynamic
-                    .get(&tag)
-                    .is_some_and(|old| format!("{old:?}") == format!("{node:?}"))
-            {
-                // Unchanged: keep the existing node (and its
-                // connections) instead of replacing it.
-                kept_out.push(tag);
-                continue;
-            }
-            dynamic.insert(tag.clone(), node);
-            if owned_ep && dynamic_endpoints.remove(&tag).is_some() {
-                stale.insert(tag.clone());
-            }
-            kept_out.push(tag);
-        }
-        for endpoint in named_endpoints {
-            let tag = endpoint.tag.clone();
-            let owned_out = old_nodes.contains(&tag) && dynamic.contains_key(&tag);
-            let owned_ep = old_nodes.contains(&tag) && dynamic_endpoints.contains_key(&tag);
-            if let Some(error) = conflict(&tag, owned_out || owned_ep, &dynamic, &dynamic_endpoints)
-            {
-                errors.push(error);
-                continue;
-            }
-            if owned_ep
-                && dynamic_endpoints
-                    .get(&tag)
-                    .is_some_and(|old| format!("{old:?}") == format!("{endpoint:?}"))
-            {
-                // Unchanged endpoint: not restarted.
-                kept_ep.push(tag);
-                continue;
-            }
-            if dynamic_endpoints.insert(tag.clone(), endpoint).is_some() {
-                // A replaced endpoint restarts on next dial.
-                stale.insert(tag.clone());
-            }
-            if owned_out {
-                dynamic.remove(&tag);
-            }
-            kept_ep.push(tag);
-        }
-        for (tag, failure) in failed {
-            match tag {
-                Some(tag)
-                    if old_nodes.contains(&tag)
-                        && (dynamic.contains_key(&tag) || dynamic_endpoints.contains_key(&tag))
-                        && !kept_out.contains(&tag)
-                        && !kept_ep.contains(&tag)
-                        && !retained_out.contains(&tag)
-                        && !retained_ep.contains(&tag) =>
+                let dependencies =
+                    |tag: &str| -> Vec<String> { dep_map.get(tag).cloned().unwrap_or_default() };
+                let exists = |tag: &str| registry.node_exists(tag);
+                let mut visiting = HashSet::new();
+                let mut visited = HashSet::new();
+                for tag in prepared_out
+                    .iter()
+                    .map(|n| n.tag().to_string())
+                    .chain(prepared_ep.iter().map(|e| e.tag().to_string()))
                 {
-                    // Build failure retains the previous node.
-                    if dynamic.contains_key(&tag) {
-                        retained_out.push(tag.clone());
-                    } else {
-                        retained_ep.push(tag.clone());
+                    visit(
+                        &tag,
+                        &internal,
+                        &dependencies,
+                        &exists,
+                        &old_nodes,
+                        &mut visiting,
+                        &mut visited,
+                    )?;
+                }
+            }
+            applied = true;
+            let mut errors: Vec<String> = Vec::new();
+            let mut kept_out: Vec<String> = Vec::new();
+            let mut kept_ep: Vec<String> = Vec::new();
+            let mut retained_out: Vec<String> = Vec::new();
+            let mut retained_ep: Vec<String> = Vec::new();
+            let mut states = self.providers_state.lock().unwrap();
+            let state = states.entry(provider_tag.to_string()).or_default();
+            let mut stale = self.stale_endpoints.lock().unwrap();
+            let conflict = |tag: &str,
+                            owned: bool,
+                            registry: &dyn DynamicNodeRegistry|
+             -> Option<String> {
+                if owned {
+                    return None;
+                }
+                if registry.static_outbound_exists(tag) || registry.contains_outbound(tag) {
+                    Some(format!(
+                        "provider node tag conflicts with existing outbound: {tag}"
+                    ))
+                } else if registry.static_endpoint_exists(tag) || registry.contains_endpoint(tag) {
+                    Some(format!(
+                        "provider node tag conflicts with existing endpoint: {tag}"
+                    ))
+                } else {
+                    None
+                }
+            };
+            for node in prepared_out {
+                let tag = node.tag().to_string();
+                let owned_out = old_nodes.contains(&tag) && registry.contains_outbound(&tag);
+                let owned_ep = old_nodes.contains(&tag) && registry.contains_endpoint(&tag);
+                if let Some(error) = conflict(&tag, owned_out || owned_ep, registry) {
+                    errors.push(error);
+                    continue;
+                }
+                if owned_out
+                    && registry
+                        .outbound_fingerprint(&tag)
+                        .is_some_and(|old| old == node.fingerprint())
+                {
+                    // Unchanged: keep the existing node (and its
+                    // connections) instead of replacing it.
+                    kept_out.push(tag);
+                    continue;
+                }
+                registry.install_outbound(node);
+                if owned_ep && registry.remove_endpoint(&tag) {
+                    stale.insert(tag.clone());
+                }
+                kept_out.push(tag);
+            }
+            for endpoint in prepared_ep {
+                let tag = endpoint.tag().to_string();
+                let owned_out = old_nodes.contains(&tag) && registry.contains_outbound(&tag);
+                let owned_ep = old_nodes.contains(&tag) && registry.contains_endpoint(&tag);
+                if let Some(error) = conflict(&tag, owned_out || owned_ep, registry) {
+                    errors.push(error);
+                    continue;
+                }
+                if owned_ep
+                    && registry
+                        .endpoint_fingerprint(&tag)
+                        .is_some_and(|old| old == endpoint.fingerprint())
+                {
+                    // Unchanged endpoint: not restarted.
+                    kept_ep.push(tag);
+                    continue;
+                }
+                if registry.install_endpoint(endpoint) {
+                    // A replaced endpoint restarts on next dial.
+                    stale.insert(tag.clone());
+                }
+                if owned_out {
+                    registry.remove_outbound(&tag);
+                }
+                kept_ep.push(tag);
+            }
+            for (tag, failure) in failed {
+                match tag {
+                    Some(tag)
+                        if old_nodes.contains(&tag)
+                            && (registry.contains_outbound(&tag)
+                                || registry.contains_endpoint(&tag))
+                            && !kept_out.contains(&tag)
+                            && !kept_ep.contains(&tag)
+                            && !retained_out.contains(&tag)
+                            && !retained_ep.contains(&tag) =>
+                    {
+                        // Build failure retains the previous node.
+                        if registry.contains_outbound(&tag) {
+                            retained_out.push(tag.clone());
+                        } else {
+                            retained_ep.push(tag.clone());
+                        }
+                        errors.push(format!("{tag}: {}", failure.error));
                     }
-                    errors.push(format!("{tag}: {}", failure.error));
-                }
-                Some(tag) => errors.push(format!("{tag}: {}", failure.error)),
-                None => errors.push(failure.error),
-            }
-        }
-        let mut tags: Vec<String> = Vec::new();
-        tags.extend(kept_out);
-        tags.extend(retained_out);
-        tags.extend(kept_ep);
-        tags.extend(retained_ep);
-        for old in &old_nodes {
-            if !tags.contains(old) {
-                dynamic.remove(old);
-                if dynamic_endpoints.remove(old).is_some() {
-                    stale.insert(old.clone());
+                    Some(tag) => errors.push(format!("{tag}: {}", failure.error)),
+                    None => errors.push(failure.error),
                 }
             }
-        }
-        // Node definitions may have changed (server/detour):
-        // drop tag-keyed session pools so AnyTLS/mux/http do
-        // not reuse sessions dialed via the old detour/server
-        // (false-positive ping after provider update).
-        {
-            let mut anytls = self.proto_cache.anytls_clients.lock().unwrap();
-            let mut mux = self.proto_cache.mux_clients.lock().unwrap();
-            let mut http = self.http_client.http_clients.lock().unwrap();
-            for t in old_nodes.iter().chain(tags.iter()) {
-                anytls.remove(t);
-                mux.remove(t);
-                http.remove(t);
+            let mut tags: Vec<String> = Vec::new();
+            tags.extend(kept_out);
+            tags.extend(retained_out);
+            tags.extend(kept_ep);
+            tags.extend(retained_ep);
+            for old in &old_nodes {
+                if !tags.contains(old) {
+                    registry.remove_outbound(old);
+                    if registry.remove_endpoint(old) {
+                        stale.insert(old.clone());
+                    }
+                }
             }
+            // Node definitions may have changed (server/detour):
+            // drop tag-keyed session pools so AnyTLS/mux/http do
+            // not reuse sessions dialed via the old detour/server
+            // (false-positive ping after provider update).
+            let evict: Vec<String> = old_nodes.iter().chain(tags.iter()).cloned().collect();
+            registry.evict_session_pools(&evict);
+            state.nodes = tags.clone();
+            let result = if errors.is_empty() {
+                Ok(tags)
+            } else {
+                Err(msg(errors.join("; ")))
+            };
+            drop(stale);
+            drop(states);
+            result
+        }));
+        if applied {
+            // Reference manager: provider nodes changed the
+            // reference graph (route/reference.go
+            // UpdateDomainResolvers / provider update hook).
+            host.update_references();
         }
-        state.nodes = tags.clone();
-        let result = if errors.is_empty() {
-            Ok(tags)
-        } else {
-            Err(msg(errors.join("; ")))
-        };
-        drop(stale);
-        drop(states);
-        drop(dynamic_endpoints);
-        drop(dynamic);
-        // Reference manager: provider nodes changed the
-        // reference graph (route/reference.go
-        // UpdateDomainResolvers / provider update hook).
-        self.update_references();
         result
     }
 
@@ -699,8 +680,7 @@ impl Engine {
             rewrite_inline_endpoint_detour(endpoint, tag, &node_tags);
         }
         self.apply_provider_nodes(tag, nodes, endpoint_nodes, Vec::new())?;
-        self.group
-            .providers_state
+        self.providers_state
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -709,8 +689,8 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn load_inline_providers(&self) {
-        for provider in &self.options.providers {
+    pub fn load_inline_providers(&self) {
+        for provider in &self.host().providers() {
             if let ProviderKind::Inline {
                 outbounds,
                 endpoints,
@@ -718,7 +698,7 @@ impl Engine {
             } = &provider.kind
             {
                 if let Err(e) = self.load_inline_provider(&provider.tag, outbounds, endpoints) {
-                    *self.group.provider_load_error.lock().unwrap() =
+                    *self.provider_load_error.lock().unwrap() =
                         Some(format!("provider/inline[{}]: {e}", provider.tag));
                 }
             }
@@ -740,7 +720,7 @@ impl Engine {
         for note in parsed.notes {
             self.log_tagged(
                 common::LogLevel::Warn,
-                &self.provider_log_tag(provider_tag),
+                &self.host().provider_log_tag(provider_tag),
                 format!("provider[{provider_tag}]: {note}"),
             );
         }
@@ -780,16 +760,10 @@ impl Engine {
         );
         for endpoint in &mut endpoints {
             apply_endpoint_overrides(endpoint, provider_tag, &node_tags, overrides);
-            if let Some(default_server) = self
-                .options
-                .route
-                .default_domain_resolver
-                .as_ref()
-                .and_then(|r| r.server.as_deref())
-            {
+            if let Some(default_server) = self.host().default_domain_resolver_server() {
                 if let Some(Some(resolver)) = endpoint.domain_resolver_mut() {
                     if resolver.server.is_none() {
-                        resolver.server = Some(default_server.to_string());
+                        resolver.server = Some(default_server);
                     }
                 }
             }
@@ -800,16 +774,10 @@ impl Engine {
             // so fill a strategy-only resolver's server from
             // route.default_domain_resolver here, matching the
             // top-level fill in option::parse.
-            if let Some(default_server) = self
-                .options
-                .route
-                .default_domain_resolver
-                .as_ref()
-                .and_then(|r| r.server.as_deref())
-            {
+            if let Some(default_server) = self.host().default_domain_resolver_server() {
                 if let Some(Some(resolver)) = outbound_domain_resolver_mut(&mut node.kind) {
                     if resolver.server.is_none() {
-                        resolver.server = Some(default_server.to_string());
+                        resolver.server = Some(default_server);
                     }
                 }
             }
@@ -835,14 +803,13 @@ impl Engine {
             .and_then(|m| m.modified())
             .unwrap_or_else(|_| SystemTime::now());
         if only_if_changed {
-            let states = self.group.providers_state.lock().unwrap();
+            let states = self.providers_state.lock().unwrap();
             if states
                 .get(tag)
                 .is_some_and(|s| !s.last_content.is_empty() && s.last_content == content)
             {
                 drop(states);
-                self.group
-                    .providers_state
+                self.providers_state
                     .lock()
                     .unwrap()
                     .entry(tag.to_string())
@@ -851,8 +818,7 @@ impl Engine {
                 return Ok(());
             }
         }
-        self.group
-            .providers_state
+        self.providers_state
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -860,8 +826,7 @@ impl Engine {
             .updated_at = Some(mtime);
         let text = String::from_utf8_lossy(&content).into_owned();
         self.apply_subscription(tag, &text, overrides, None, None)?;
-        self.group
-            .providers_state
+        self.providers_state
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -878,21 +843,21 @@ impl Engine {
     }
 
     async fn start_providers_entry(self: &Arc<Self>) -> Result<(), CoreError> {
-        if self.group.providers_started.swap(true, Ordering::SeqCst) {
+        if self.providers_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
         // Restart after close_providers: fresh cancellation
         // generation; tasks still holding the old one stay
         // cancelled and cannot write back.
         {
-            let mut token = self.group.providers_cancel.lock().unwrap();
+            let mut token = self.providers_cancel.lock().unwrap();
             if token.is_cancelled() {
                 *token = Arc::new(ProviderCancel::new());
             }
         }
         let result = self.start_providers_inner().await;
         if result.is_err() {
-            self.group.providers_started.store(false, Ordering::SeqCst);
+            self.providers_started.store(false, Ordering::SeqCst);
         }
         // Initial load is over either way: waiters (NTP first
         // sync) proceed against whatever nodes loaded instead
@@ -902,14 +867,14 @@ impl Engine {
     }
 
     async fn start_providers_inner(self: &Arc<Self>) -> Result<(), CoreError> {
-        if let Some(error) = self.group.provider_load_error.lock().unwrap().clone() {
+        if let Some(error) = self.provider_load_error.lock().unwrap().clone() {
             return Err(msg(error));
         }
         // Providers start sequentially (manager.go Start
         // iterates in order); an uncached remote provider's
         // initial fetch is synchronous and fatal (remote.go
         // StartContext).
-        for provider in self.options.providers.clone() {
+        for provider in self.host().providers() {
             match &provider.kind {
                 ProviderKind::Inline { health_check, .. } => {
                     self.spawn_health_loop(provider.tag.clone(), health_check.clone());
@@ -934,7 +899,7 @@ impl Engine {
                     if path.is_some() && initial_path.is_some() {
                         return Err(msg("provider path and initial_path are mutually exclusive"));
                     }
-                    if initial_path.is_some() && self.cache_file().is_none() {
+                    if initial_path.is_some() && !self.host().cache_file_exists() {
                         return Err(msg("provider initial_path requires cache_file"));
                     }
                     // remote.go loadCacheFile: a URL-hash mismatch
@@ -943,16 +908,14 @@ impl Engine {
                     // be loaded, the subscription is refetched.
                     // (Loading the path file anyway kept the old
                     // subscription's nodes after a URL change.)
-                    let url_hash = crate::services::sha256_hash(url.as_bytes());
-                    let saved_raw = self
-                        .cache_file()
-                        .and_then(|cache| cache.load_subscription(&provider.tag));
+                    let url_hash = common::sha256_hash(url.as_bytes());
+                    let saved_raw = self.host().cache_load_subscription(&provider.tag);
                     let url_mismatch = saved_raw.as_ref().is_some_and(|saved| {
                         !saved.url_hash.is_empty() && saved.url_hash != url_hash
                     });
                     if url_mismatch {
                         self.log_tagged(
-                            common::LogLevel::Info, &self.provider_log_tag(&provider.tag),
+                            common::LogLevel::Info, &self.host().provider_log_tag(&provider.tag),
                             "cached outbound provider was downloaded from another URL, will refetch",
                         );
                     }
@@ -967,15 +930,13 @@ impl Engine {
                     } else if let Some(cache_path) = path {
                         if let Ok(content) = std::fs::read_to_string(cache_path) {
                             let valid = match &saved {
-                                Some(saved) => {
-                                    crate::services::md5_hash(content.as_bytes()) == saved.hash
-                                }
+                                Some(saved) => common::md5_hash(content.as_bytes()) == saved.hash,
                                 None => true,
                             };
                             if !valid {
                                 self.log_tagged(
                                     common::LogLevel::Warn,
-                                    &self.provider_log_tag(&provider.tag),
+                                    &self.host().provider_log_tag(&provider.tag),
                                     "load outbound provider cache file failed: validation failed",
                                 );
                             } else {
@@ -985,7 +946,7 @@ impl Engine {
                                         cache_is_raw = is_raw;
                                     }
                                     Err(error) => self.log_tagged(
-                                        common::LogLevel::Warn, &self.provider_log_tag(&provider.tag),
+                                        common::LogLevel::Warn, &self.host().provider_log_tag(&provider.tag),
                                         format!("restore cached outbound provider, will refetch: {error}"),
                                     ),
                                 }
@@ -1001,7 +962,7 @@ impl Engine {
                                 }
                                 Err(error) => self.log_tagged(
                                     common::LogLevel::Warn,
-                                    &self.provider_log_tag(&provider.tag),
+                                    &self.host().provider_log_tag(&provider.tag),
                                     format!(
                                         "restore cached outbound provider, will refetch: {error}"
                                     ),
@@ -1013,7 +974,7 @@ impl Engine {
                         // remote.go: raw cache restores
                         // lastUpdated/lastEtag; legacy processed
                         // cache zeroes both (unconditional refresh).
-                        let mut states = self.group.providers_state.lock().unwrap();
+                        let mut states = self.providers_state.lock().unwrap();
                         let state = states.entry(provider.tag.clone()).or_default();
                         if cache_is_raw {
                             if let Some(saved) = &saved {
@@ -1048,13 +1009,13 @@ impl Engine {
                                 // loadInitialPath leaves lastUpdated
                                 // zero: loopUpdate refreshes
                                 // immediately.
-                                let mut states = self.group.providers_state.lock().unwrap();
+                                let mut states = self.providers_state.lock().unwrap();
                                 states.entry(provider.tag.clone()).or_default().updated_at = None;
                             }
                             Err(error) => {
                                 self.log_tagged(
                                     common::LogLevel::Warn,
-                                    &self.provider_log_tag(&provider.tag),
+                                    &self.host().provider_log_tag(&provider.tag),
                                     format!("load outbound provider initial path failed: {error}"),
                                 );
                             }
@@ -1102,7 +1063,7 @@ impl Engine {
             exclude.as_deref(),
             include.as_deref(),
         )?;
-        let mut states = self.group.providers_state.lock().unwrap();
+        let mut states = self.providers_state.lock().unwrap();
         let state = states.entry(tag.to_string()).or_default();
         if info.is_some() {
             state.subscription = info;
@@ -1113,10 +1074,10 @@ impl Engine {
     }
 
     /// remote.go loopUpdate: ticker fetch until Close. Holds
-    /// only a Weak engine reference so a dropped engine ends
+    /// only a Weak manager reference so a dropped engine ends
     /// the loop even without close_providers; a successful
     /// manual update resets the ticker to a full interval.
-    fn spawn_remote_update_loop(self: &Arc<Self>, tag: String, interval: Duration) {
+    pub fn spawn_remote_update_loop(self: &Arc<Self>, tag: String, interval: Duration) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -1131,8 +1092,10 @@ impl Engine {
             loop {
                 let delay = if first {
                     first = false;
-                    let Some(engine) = weak.upgrade() else { return };
-                    match engine.provider_updated_at(&tag) {
+                    let Some(manager) = weak.upgrade() else {
+                        return;
+                    };
+                    match manager.provider_updated_at(&tag) {
                         Some(updated) => updated
                             .elapsed()
                             .map(|age| interval.saturating_sub(age))
@@ -1148,14 +1111,19 @@ impl Engine {
                     _ = reset.notified() => continue,
                     _ = tokio::time::sleep(delay) => {}
                 }
-                let Some(engine) = weak.upgrade() else { return };
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
                 if cancel.is_cancelled() {
                     return;
                 }
-                if let Err(error) = engine.fetch_remote(&tag, false).await {
-                    engine.log_tagged(
+                if let Err(error) = manager.fetch_remote(&tag, false).await {
+                    manager.log_tagged(
                         common::LogLevel::Error,
-                        &engine.provider_log_tag(&tag),
+                        &manager.host().provider_log_tag(&tag),
                         format!("update outbound provider: {error}"),
                     );
                 }
@@ -1180,14 +1148,17 @@ impl Engine {
                     _ = cancel.cancelled() => return,
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
-                let Some(engine) = weak.upgrade() else {
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
                     return;
                 };
                 if cancel.is_cancelled() {
                     return;
                 }
                 // ReloadFileIfChanged; errors keep old nodes.
-                let _ = engine.load_local_provider(&tag, &path, &overrides, true);
+                let _ = manager.load_local_provider(&tag, &path, &overrides, true);
             }
         }));
     }
@@ -1201,14 +1172,17 @@ impl Engine {
         let cancel = self.providers_cancel_token();
         self.register_provider_task(runtime::spawn_scoped(async move {
             loop {
-                let Some(engine) = weak.upgrade() else {
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
                     return;
                 };
                 tokio::select! {
                     _ = cancel.cancelled() => return,
-                    _ = engine.provider_health_check(&tag) => {}
+                    _ = manager.provider_health_check(&tag) => {}
                 }
-                drop(engine);
+                drop(manager);
                 tokio::select! {
                     _ = cancel.cancelled() => return,
                     _ = tokio::time::sleep(interval) => {}
@@ -1279,11 +1253,11 @@ impl Engine {
         // backfill (same as urltest): chunk barriers + end-only
         // store made large providers show no delays for the
         // whole run.
-        let engine = self.clone();
+        let manager = self.clone();
         let tag_owned = tag.to_string();
         let results = self
             .probe_members(&nodes, &url, timeout, &move |node, delay| {
-                let mut states = engine.group.providers_state.lock().unwrap();
+                let mut states = manager.providers_state.lock().unwrap();
                 let health = &mut states.entry(tag_owned.clone()).or_default().health;
                 match delay {
                     Some(delay) => {
@@ -1299,8 +1273,7 @@ impl Engine {
             .into_iter()
             .filter_map(|(node, delay)| delay.map(|d| (node, d)))
             .collect();
-        self.group
-            .providers_state
+        self.providers_state
             .lock()
             .unwrap()
             .entry(tag.to_string())
@@ -1310,8 +1283,7 @@ impl Engine {
     }
 
     pub fn provider_health(&self, tag: &str) -> HashMap<String, u16> {
-        self.group
-            .providers_state
+        self.providers_state
             .lock()
             .unwrap()
             .get(tag)
@@ -1346,15 +1318,14 @@ impl Engine {
         // (60s); prism.11's 10s bound made slow-but-alive
         // subscriptions fail initial fetch and kill startup.
         struct UpdatingGuard<'a> {
-            engine: &'a Engine,
+            manager: &'a GroupManager,
             tag: &'a str,
         }
         impl Drop for UpdatingGuard<'_> {
             fn drop(&mut self) {
                 // Poison-safe: panicking in Drop during unwind
                 // would abort the process.
-                self.engine
-                    .group
+                self.manager
                     .providers_updating
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1362,7 +1333,7 @@ impl Engine {
             }
         }
         {
-            let mut updating = self.group.providers_updating.lock().unwrap();
+            let mut updating = self.providers_updating.lock().unwrap();
             if updating
                 .insert(tag.to_string(), std::time::Instant::now())
                 .is_some()
@@ -1370,7 +1341,7 @@ impl Engine {
                 return Err(msg("provider is updating"));
             }
         }
-        let _guard = UpdatingGuard { engine: self, tag };
+        let _guard = UpdatingGuard { manager: self, tag };
         // Test hook only: shorten the bound in regression tests.
         let bound = std::env::var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS")
             .ok()
@@ -1411,7 +1382,8 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn fetch_remote_inner(
+    #[doc(hidden)]
+    pub async fn fetch_remote_inner(
         self: &Arc<Self>,
         tag: &str,
         url: &str,
@@ -1426,17 +1398,18 @@ impl Engine {
         is_start: bool,
     ) -> Result<(), CoreError> {
         let etag = self
-            .group
             .providers_state
             .lock()
             .unwrap()
             .get(tag)
             .map(|s| s.etag.clone())
             .unwrap_or_default();
-        let client = self.resolve_http_client(http_client, download_detour)?;
+        let client = self
+            .host()
+            .resolve_http_client(http_client, download_detour)?;
         self.log_tagged(
             common::LogLevel::Info,
-            &self.provider_log_tag(tag),
+            &self.host().provider_log_tag(tag),
             format!(
                 "provider {tag} fetch start: download_detour={} http_client={}",
                 download_detour.unwrap_or("<default>"),
@@ -1447,7 +1420,7 @@ impl Engine {
                 }
             ),
         );
-        let response = self.http_get(url, user_agent, &etag, &client).await;
+        let response = self.host().http_get(url, user_agent, &etag, &client).await;
         // remote.go fetch: non-start fetches CloseIdleConnections.
         if !is_start {
             client.close_idle();
@@ -1474,7 +1447,7 @@ impl Engine {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             {
-                let mut states = self.group.providers_state.lock().unwrap();
+                let mut states = self.providers_state.lock().unwrap();
                 let state = states.entry(tag.to_string()).or_default();
                 if response.subscription.is_some() {
                     state.subscription = response.subscription;
@@ -1487,7 +1460,6 @@ impl Engine {
             // file are returned.
             if let Some(cache_path) = cache_path {
                 let raw = self
-                    .group
                     .providers_state
                     .lock()
                     .unwrap()
@@ -1511,12 +1483,10 @@ impl Engine {
                 std::fs::write(cache_path, &cached)
                     .map_err(|e| msg(format!("save outbound provider cache file: {e}")))?;
             }
-            if let Some(cache) = self.cache_file() {
-                if let Some(mut saved) = cache.load_subscription(tag) {
-                    saved.last_updated_unix = now_unix;
-                    saved.url_hash = crate::services::sha256_hash(url.as_bytes()).to_vec();
-                    cache.save_subscription(tag, &saved);
-                }
+            if let Some(mut saved) = self.host().cache_load_subscription(tag) {
+                saved.last_updated_unix = now_unix;
+                saved.url_hash = common::sha256_hash(url.as_bytes()).to_vec();
+                self.host().cache_save_subscription(tag, &saved);
             }
             return Ok(());
         }
@@ -1532,7 +1502,7 @@ impl Engine {
         // Parse/apply first: a bad update keeps the old nodes.
         self.apply_subscription(tag, body, overrides, exclude, include)?;
         {
-            let mut states = self.group.providers_state.lock().unwrap();
+            let mut states = self.providers_state.lock().unwrap();
             let state = states.entry(tag.to_string()).or_default();
             state.etag = response.etag.clone();
             state.last_raw_content = body.to_string();
@@ -1562,16 +1532,16 @@ impl Engine {
             std::fs::write(cache_path, &cached)
                 .map_err(|e| msg(format!("save outbound provider cache file: {e}")))?;
         }
-        if let Some(cache) = self.cache_file() {
+        if self.host().cache_file_exists() {
             let now_unix = SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            cache.save_subscription(
+            self.host().cache_save_subscription(
                 tag,
-                &crate::services::SavedBinary {
+                &adapter::SavedBinary {
                     hash: if cache_path.is_some() {
-                        crate::services::md5_hash(cached.as_bytes())
+                        common::md5_hash(cached.as_bytes())
                     } else {
                         [0; 16]
                     },
@@ -1582,7 +1552,7 @@ impl Engine {
                     },
                     last_updated_unix: now_unix,
                     last_etag: response.etag.clone(),
-                    url_hash: crate::services::sha256_hash(url.as_bytes()).to_vec(),
+                    url_hash: common::sha256_hash(url.as_bytes()).to_vec(),
                 },
             );
         }
@@ -1629,224 +1599,4 @@ fn health_interval(health_check: &HealthCheck) -> Duration {
         .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(600));
     interval.max(Duration::from_secs(60))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum Mode {
-        Serve,
-        Hang,
-    }
-
-    struct Server {
-        addr: std::net::SocketAddr,
-        requests: Arc<AtomicUsize>,
-        mode: Arc<std::sync::Mutex<Mode>>,
-        body: Arc<std::sync::Mutex<String>>,
-    }
-
-    async fn subscription_server(body: String) -> Server {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let mode = Arc::new(std::sync::Mutex::new(Mode::Serve));
-        let body = Arc::new(std::sync::Mutex::new(body));
-        let (req, md, bd) = (requests.clone(), mode.clone(), body.clone());
-        runtime::spawn_scoped(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let (req, md, bd) = (req.clone(), md.clone(), bd.clone());
-                runtime::spawn_scoped(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf).await;
-                    req.fetch_add(1, AtomicOrdering::SeqCst);
-                    if *md.lock().unwrap() == Mode::Hang {
-                        std::future::pending::<()>().await;
-                    }
-                    let body = bd.lock().unwrap().clone();
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                });
-            }
-        });
-        Server {
-            addr,
-            requests,
-            mode,
-            body,
-        }
-    }
-
-    fn subscription(tag: &str) -> String {
-        format!(
-            r#"{{"outbounds":[{{"type":"socks","tag":"{tag}","server":"127.0.0.1","server_port":9}}]}}"#
-        )
-    }
-
-    fn remote_engine(server: &Server, cache_path: &std::path::Path) -> Arc<Engine> {
-        let json = format!(
-            r#"{{
-              "outbounds": [{{"type":"direct","tag":"direct"}}],
-              "providers": [{{"type":"remote","tag":"p",
-                              "url":"http://{}/sub",
-                              "path":{},
-                              "update_interval":"-1s",
-                              "health_check":{{"enabled":false}},
-                              "download_detour":"direct"}}],
-              "route": {{"final":"direct"}}
-            }}"#,
-            server.addr,
-            serde_json::to_string(&cache_path.to_string_lossy()).unwrap()
-        );
-        Engine::new(option::parse(&json).unwrap())
-    }
-
-    fn temp_cache(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "singbox-rust-provider-cancel-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        path
-    }
-
-    async fn wait_requests(server: &Server, at_least: usize) {
-        for _ in 0..200 {
-            if server.requests.load(AtomicOrdering::SeqCst) >= at_least {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!(
-            "expected {at_least} requests, saw {}",
-            server.requests.load(AtomicOrdering::SeqCst)
-        );
-    }
-
-    /// close_providers cancels a stalled fetch immediately
-    /// (not after the 60s bound), keeps nodes/cache, and a
-    /// restart installs a fresh generation that fetches again.
-    #[tokio::test]
-    async fn close_cancels_inflight_fetch_and_restart_recovers() {
-        let server = subscription_server(subscription("node")).await;
-        let cache_path = temp_cache("cancel.txt");
-        let engine = remote_engine(&server, &cache_path);
-        engine.start_providers().await.unwrap();
-        assert_eq!(engine.provider_nodes("p"), ["p/node"]);
-        let cache_before = std::fs::read_to_string(&cache_path).unwrap();
-
-        *server.mode.lock().unwrap() = Mode::Hang;
-        *server.body.lock().unwrap() = subscription("other");
-        let before = server.requests.load(AtomicOrdering::SeqCst);
-        let refreshing = {
-            let engine = engine.clone();
-            runtime::spawn_scoped(async move { engine.refresh_provider("p").await })
-        };
-        wait_requests(&server, before + 1).await;
-        engine.close_providers();
-        let result = tokio::time::timeout(Duration::from_secs(2), refreshing)
-            .await
-            .expect("cancelled fetch must return promptly, not wait out the bound")
-            .unwrap();
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("cancelled"), "{error}");
-        assert_eq!(engine.provider_nodes("p"), ["p/node"]);
-        assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), cache_before);
-
-        // Restart: fresh generation, manual update works again.
-        *server.mode.lock().unwrap() = Mode::Serve;
-        engine.start_providers().await.unwrap();
-        engine.refresh_provider("p").await.unwrap();
-        assert_eq!(engine.provider_nodes("p"), ["p/other"]);
-        engine.close_providers();
-        let _ = std::fs::remove_file(&cache_path);
-    }
-
-    /// A fetch whose response lands after cancellation applies
-    /// nothing and writes no cache (old engine must not
-    /// overwrite the new engine's cache on reload).
-    #[tokio::test]
-    async fn cancelled_fetch_writes_no_cache() {
-        let server = subscription_server(subscription("node")).await;
-        let cache_path = temp_cache("guard.txt");
-        let engine = remote_engine(&server, &cache_path);
-        engine.start_providers().await.unwrap();
-        assert_eq!(engine.provider_nodes("p"), ["p/node"]);
-        let cache_before = std::fs::read_to_string(&cache_path).unwrap();
-
-        *server.body.lock().unwrap() = subscription("stale");
-        let cancel = ProviderCancel::new();
-        cancel.cancel();
-        let url = format!("http://{}/sub", server.addr);
-        let error = engine
-            .fetch_remote_inner(
-                "p",
-                &url,
-                Some(cache_path.to_str().unwrap()),
-                None,
-                None,
-                None,
-                &option::ProviderOverrides::default(),
-                Some("direct"),
-                &None,
-                &cancel,
-                false,
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("cancelled"), "{error}");
-        assert_eq!(engine.provider_nodes("p"), ["p/node"]);
-        assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), cache_before);
-        engine.close_providers();
-        let _ = std::fs::remove_file(&cache_path);
-    }
-
-    /// Successful manual update resets the update ticker: the
-    /// next automatic fetch is a full interval after the
-    /// manual one. close_providers ends the loop.
-    #[tokio::test]
-    async fn manual_update_resets_ticker() {
-        let server = subscription_server(subscription("node")).await;
-        let cache_path = temp_cache("ticker.txt");
-        let engine = remote_engine(&server, &cache_path);
-        engine.start_providers().await.unwrap();
-        server.requests.store(0, AtomicOrdering::SeqCst);
-
-        engine.spawn_remote_update_loop("p".to_string(), Duration::from_millis(600));
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        engine.refresh_provider("p").await.unwrap();
-        assert_eq!(server.requests.load(AtomicOrdering::SeqCst), 1);
-        // Past the original 600ms tick, before the reset tick
-        // (manual + 600ms): no automatic fetch yet.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(
-            server.requests.load(AtomicOrdering::SeqCst),
-            1,
-            "ticker was not reset by the manual update"
-        );
-        // The reset tick fires a full interval after manual.
-        wait_requests(&server, 2).await;
-
-        engine.close_providers();
-        let settled = server.requests.load(AtomicOrdering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        assert_eq!(
-            server.requests.load(AtomicOrdering::SeqCst),
-            settled,
-            "update loop kept fetching after close"
-        );
-        let _ = std::fs::remove_file(&cache_path);
-    }
 }

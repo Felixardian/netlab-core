@@ -416,11 +416,7 @@ impl Engine {
                     let members = self.group_members(&tag);
                     let picked = self
                         .group
-                        .selections
-                        .lock()
-                        .unwrap()
-                        .get(&tag)
-                        .cloned()
+                        .selection(&tag)
                         .filter(|member| members.contains(member))
                         .or_else(|| default.clone().filter(|member| members.contains(member)))
                         .or_else(|| members.first().cloned());
@@ -472,8 +468,8 @@ impl Engine {
     pub(crate) fn all_endpoints(&self) -> Vec<option::Endpoint> {
         let mut endpoints = self.options.endpoints.clone();
         let mut dynamic: Vec<option::Endpoint> = self
-            .group
-            .dynamic_endpoints
+            .dynamic_nodes
+            .endpoints
             .lock()
             .unwrap()
             .values()

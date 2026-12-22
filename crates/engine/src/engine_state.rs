@@ -113,7 +113,11 @@ pub(crate) fn dns_rule_needs_gateway_mac(rule: &option::DnsRule) -> bool {
 /// concurrency/cancellation semantics unchanged.
 pub struct Engine {
     pub(crate) dns: Arc<dns::DnsRouter>,
-    pub(crate) group: GroupState,
+    pub(crate) group: Arc<group::GroupManager>,
+    /// Provider-injected dynamic nodes, built/stored by
+    /// the engine registry behind the group domain's
+    /// factory interface (Phase 3d).
+    pub(crate) dynamic_nodes: DynamicNodeRegistryState,
     pub(crate) route: RouteState,
     pub(crate) tunnel: TunnelState,
     pub(crate) proto_cache: ProtoCacheState,
@@ -150,61 +154,6 @@ pub struct Engine {
     pub(crate) config_reload_notify: Arc<tokio::sync::Notify>,
     pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
     pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
-}
-
-/// group domain state (Phase 3a; 18 fields).
-pub(crate) struct GroupState {
-    pub(crate) selections: Mutex<HashMap<String, String>>,
-    /// Manual URLTest delays for selector/loadbalance groups
-    /// (libbox URLTest probes any group; history shown in UI).
-    pub(crate) manual_delays: Mutex<HashMap<String, HashMap<String, u16>>>,
-    /// common/urltest HistoryStorage: last probe per tag,
-    /// `Some((unix_ms, delay))` on success, `None` when the
-    /// last probe failed (history deleted upstream; the
-    /// tombstone keeps clash `alive` truthful). Absent =
-    /// never probed.
-    pub(crate) urltest_history: Mutex<HashMap<String, Option<(i64, u16)>>>,
-    pub(crate) urltest: HashMap<String, Arc<urltest::UrlTestState>>,
-    pub(crate) loadbalance: HashMap<String, Arc<urltest::LoadBalanceState>>,
-    /// Existing connections per selector/urltest group, for
-    /// interrupt_exist_connections (common/interrupt.Group).
-    pub(crate) group_connections: Mutex<HashMap<String, Vec<GroupConnection>>>,
-    /// Provider-injected nodes by full tag (`<provider>/<node>`).
-    pub(crate) dynamic: Mutex<HashMap<String, option::Outbound>>,
-    /// Provider-injected endpoints by full tag (adapter/provider
-    /// DynamicEndpointManager; wireguard/masque/openvpn/openconnect/
-    /// ikev2 client endpoints from subscriptions/inline providers).
-    pub(crate) dynamic_endpoints: Mutex<HashMap<String, option::Endpoint>>,
-    /// Provider endpoint tags whose running node must be dropped
-    /// on next use (replaced/removed by a provider update; the
-    /// update path is synchronous and cannot take wg_clients).
-    pub(crate) stale_endpoints: Mutex<HashSet<String>>,
-    pub(crate) providers_state: Mutex<HashMap<String, provider::ProviderState>>,
-    pub(crate) providers_updating: Mutex<HashMap<String, std::time::Instant>>,
-    pub(crate) providers_started: std::sync::atomic::AtomicBool,
-    /// Set when start_providers finishes its initial load
-    /// (success or failure); NTP first sync through a
-    /// provider-dependent detour waits on this instead of
-    /// resolving against not-yet-loaded provider nodes.
-    /// Reset by close_providers for the next generation.
-    pub(crate) providers_initial_loaded: std::sync::atomic::AtomicBool,
-    pub(crate) providers_initial_notify: tokio::sync::Notify,
-    /// Cancellation generation for provider background tasks and
-    /// in-flight fetches (reF1nd remote.go ctx/cancel on Close).
-    /// close_providers cancels the current generation; a later
-    /// start_providers installs a fresh one, so tasks from the
-    /// old generation stay cancelled and cannot write back
-    /// nodes/cache after stop or reload.
-    pub(crate) providers_cancel: Mutex<Arc<provider::ProviderCancel>>,
-    /// Per-provider ticker reset signals: a successful manual
-    /// update resets the remote update ticker (remote.go
-    /// Update -> ticker.Reset).
-    pub(crate) provider_ticker_resets: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
-    /// Join handles of provider background loops (update /
-    /// watcher / health / initial retry), so close can join
-    /// them instead of only cancelling and hoping.
-    pub(crate) provider_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    pub(crate) provider_load_error: Mutex<Option<String>>,
 }
 
 /// route domain state (Phase 3a; 14 fields).
@@ -337,162 +286,13 @@ pub(crate) struct PlatformState {
     pub(crate) owner_cache: Mutex<HashMap<host::OwnerCacheKey, host::OwnerCacheValue>>,
 }
 
-// ---- group connection interruption (common/interrupt) ----
-//
-// selector.go SelectOutbound / urltest.go performUpdateCheck call
-// interruptGroup.Interrupt(interruptExternalConnections) when the
-// selection changes. common/interrupt.Group.Interrupt closes
-// internal connections always and external ones only when the flag
-// is set. External = routed inbound connections (route/route.go
-// marks them); DNS client and adapter-internal dials are internal.
-//
-// Here every dial runs inside a GROUP_CHAIN task-local scope that
-// records the selector/urltest groups resolved along the way; the
-// resulting stream/packet conn is wrapped in an InterruptStream /
-// InterruptPacket registered under each group. Interrupting sets
-// the handle: reads see EOF, writes/sends fail, pending packet
-// receives wake with an error.
-
-pub(crate) struct GroupConnection {
-    pub(crate) handle: std::sync::Weak<InterruptHandle>,
-    pub(crate) external: bool,
-}
-
-pub(crate) struct InterruptHandle {
-    pub(crate) closed: AtomicBool,
-    pub(crate) notify: tokio::sync::Notify,
-}
-
-impl InterruptHandle {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            closed: AtomicBool::new(false),
-            notify: tokio::sync::Notify::new(),
-        })
-    }
-    pub(crate) fn interrupt(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
-    }
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
-    }
-}
-
-tokio::task_local! {
-    /// (groups resolved in this dial, external flag). Arc<Mutex>
-    /// keeps the scope Send across await points.
-    pub(crate) static GROUP_CHAIN: Arc<Mutex<(Vec<String>, bool)>>;
-}
-
-// EXCHANGE_DIAL_DEPTH / with_exchange_dial_guard live in
-// adapter (Phase 3c) so the dns crate and the engine dial
-// path share one recursion depth (cap 48, unchanged).
-
-pub(crate) fn group_chain_snapshot() -> Vec<String> {
-    GROUP_CHAIN
-        .try_with(|chain| chain.lock().unwrap().0.clone())
-        .unwrap_or_default()
-}
-
-pub(crate) fn record_group_chain(tag: &str) {
-    let _ = GROUP_CHAIN.try_with(|chain| {
-        let mut chain = chain.lock().unwrap();
-        if !chain.0.iter().any(|g| g == tag) {
-            chain.0.push(tag.to_string());
-        }
-    });
-}
-
-pub(crate) struct InterruptStream {
-    pub(crate) inner: BoxStream,
-    pub(crate) handle: Arc<InterruptHandle>,
-}
-
-impl tokio::io::AsyncRead for InterruptStream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        if self.handle.is_closed() {
-            return std::task::Poll::Ready(Ok(())); // EOF
-        }
-        // Register for interrupt wakeup; without this a switch
-        // never wakes a blocked read (notify_waiters with no
-        // registered waiter is lost).
-        {
-            let handle = self.handle.clone();
-            let notified = handle.notify.notified();
-            tokio::pin!(notified);
-            if std::future::Future::poll(notified.as_mut(), cx).is_ready() || handle.is_closed() {
-                return std::task::Poll::Ready(Ok(()));
-            }
-        }
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl tokio::io::AsyncWrite for InterruptStream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        if self.handle.is_closed() {
-            return std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "connection interrupted by group switch",
-            )));
-        }
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-pub(crate) struct InterruptPacket {
-    pub(crate) inner: PacketConn,
-    pub(crate) handle: Arc<InterruptHandle>,
-}
-
-impl adapter::PacketConnection for InterruptPacket {
-    fn send_to<'a>(
-        &'a self,
-        payload: &'a [u8],
-        dst: &'a UdpAddr,
-    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
-        Box::pin(async move {
-            if self.handle.is_closed() {
-                return Err(msg("connection interrupted by group switch"));
-            }
-            self.inner.send_to(payload, dst).await
-        })
-    }
-    fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
-        Box::pin(async move {
-            if self.handle.is_closed() {
-                return Err(msg("connection interrupted by group switch"));
-            }
-            tokio::select! {
-                _ = self.handle.notify.notified() => {
-                    Err(msg("connection interrupted by group switch"))
-                }
-                result = self.inner.recv_from() => result,
-            }
-        })
-    }
-}
+// Group connection interruption types and the
+// GROUP_CHAIN task-local live in adapter::group
+// (Phase 3d); the per-group connection table lives in
+// the group crate. EXCHANGE_DIAL_DEPTH /
+// with_exchange_dial_guard live in adapter (Phase 3c)
+// so the dns crate and the engine dial path share one
+// recursion depth (cap 48, unchanged).
 
 /// Packet connection through an endpoint that resolves domain
 /// destinations first (common/dialer NewInnerDNSQueryOptions:

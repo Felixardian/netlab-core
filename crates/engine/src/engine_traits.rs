@@ -143,7 +143,7 @@ impl DialContext for Engine {
             let engine = self.arc_self()?;
             match detour {
                 Some(detour) => {
-                    if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+                    if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
                         let leaf = engine.resolve_group(detour, 0)?;
                         return engine.dial_leaf(&leaf, target, 0).await;
                     }
@@ -151,7 +151,7 @@ impl DialContext for Engine {
                     let engine2 = engine.clone();
                     let detour = detour.to_string();
                     let target = target.clone();
-                    let stream = GROUP_CHAIN
+                    let stream = adapter::GROUP_CHAIN
                         .scope(chain.clone(), async move {
                             let leaf = engine2.resolve_group(&detour, 0)?;
                             engine2.dial_leaf(&leaf, &target, 0).await

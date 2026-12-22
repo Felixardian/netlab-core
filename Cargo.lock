@@ -5031,6 +5031,8 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
+ "md-5",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -5133,6 +5135,7 @@ dependencies = [
  "sing-box-common",
  "sing-box-dns",
  "sing-box-endpoint",
+ "sing-box-group",
  "sing-box-http-client",
  "sing-box-net",
  "sing-box-netstack",
@@ -5165,6 +5168,22 @@ dependencies = [
  "sing-box-platform",
  "sing-box-proto",
  "sing-box-runtime",
+ "tokio",
+]
+
+[[package]]
+name = "sing-box-group"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde_json",
+ "sing-box-adapter",
+ "sing-box-common",
+ "sing-box-engine",
+ "sing-box-http-client",
+ "sing-box-option",
+ "sing-box-runtime",
+ "sing-box-tls",
  "tokio",
 ]
 

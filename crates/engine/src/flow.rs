@@ -45,11 +45,11 @@ impl Engine {
         self: &Arc<Self>,
         request: &FlowJudgeRequest,
     ) -> Result<FlowVerdict, CoreError> {
-        if crate::GROUP_CHAIN.try_with(|_| ()).is_ok() {
+        if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
             return self.judge_flow_inner(request).await;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), true)));
-        let mut verdict = crate::GROUP_CHAIN
+        let mut verdict = adapter::GROUP_CHAIN
             .scope(chain.clone(), self.judge_flow_inner(request))
             .await?;
         verdict.groups = chain.lock().unwrap().0.clone();

@@ -348,8 +348,8 @@ impl Engine {
         if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
             return Some(endpoint.clone());
         }
-        self.group
-            .dynamic_endpoints
+        self.dynamic_nodes
+            .endpoints
             .lock()
             .unwrap()
             .get(tag)
@@ -359,8 +359,8 @@ impl Engine {
     pub(crate) fn is_endpoint(&self, tag: &str) -> bool {
         self.options.endpoints.iter().any(|e| e.tag == tag)
             || self
-                .group
-                .dynamic_endpoints
+                .dynamic_nodes
+                .endpoints
                 .lock()
                 .unwrap()
                 .contains_key(tag)
@@ -373,7 +373,7 @@ impl Engine {
         tag: &str,
     ) -> Result<Arc<dyn adapter::Endpoint>, CoreError> {
         let mut clients = self.proto_cache.wg_clients.lock().await;
-        if self.group.stale_endpoints.lock().unwrap().remove(tag) {
+        if self.group.take_stale_endpoint(tag) {
             clients.remove(tag);
             self.proto_cache.tailscale_nodes.lock().unwrap().remove(tag);
             self.service.vpn_auth_brokers.lock().unwrap().remove(tag);
@@ -772,8 +772,8 @@ impl Engine {
         // dial (deviation: official UpdateNodes starts them during
         // the update and rolls back on failure).
         let mut dynamic: Vec<String> = self
-            .group
-            .dynamic_endpoints
+            .dynamic_nodes
+            .endpoints
             .lock()
             .unwrap()
             .keys()

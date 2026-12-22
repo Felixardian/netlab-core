@@ -150,3 +150,45 @@ pub fn unix_now() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// Error class for desensitized diagnostics: never log raw
+/// errors here, they embed node names, domains and
+/// addresses. Moved here from the dns crate (Phase 3d) so
+/// the group domain's probe diagnostics share it without
+/// depending on dns; `dns::error_class` re-exports it.
+pub fn error_class(error: &str) -> &'static str {
+    let e = error.to_ascii_lowercase();
+    if e.contains("cannot decrypt") {
+        "tls-decrypt"
+    } else if e.contains("timeout") || e.contains("timed out") {
+        "timeout"
+    } else if e.contains("connection refused") {
+        "refused"
+    } else if e.contains("no route") || e.contains("unreachable") {
+        "unreachable"
+    } else if e.contains("eof") {
+        "eof"
+    } else if e.contains("certificate") || e.contains("tls") {
+        "tls"
+    } else if e.contains("dns") || e.contains("resolve") || e.contains("no such host") {
+        "dns"
+    } else {
+        "other"
+    }
+}
+
+/// MD5 digest (common/hash; cache_file SavedBinary hash
+/// and provider cache-file validation). Moved here from
+/// the engine service state (Phase 3d) so the group
+/// domain shares it without depending on the engine.
+pub fn md5_hash(data: &[u8]) -> [u8; 16] {
+    use md5::Digest;
+    md5::Md5::digest(data).into()
+}
+
+/// SHA-256 digest (provider cache URL hash). Moved here
+/// with [`md5_hash`] (Phase 3d).
+pub fn sha256_hash(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).into()
+}

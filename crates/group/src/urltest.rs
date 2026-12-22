@@ -78,7 +78,7 @@
 //! history) instead of only freshly probed members, for the
 //! client UI; clash group delay filters to probed delays.
 
-use crate::Engine;
+use crate::manager::GroupManager;
 use common::{msg, CoreError, Target};
 use option::{parse_duration, OutboundKind, TlsOptions};
 use std::collections::HashMap;
@@ -124,6 +124,14 @@ impl Drop for LoopGuard<'_> {
 }
 
 impl UrlTestState {
+    /// The checking flag (protocol/group/urltest.go
+    /// checking): exposed for the checking-conflict
+    /// regression test.
+    #[doc(hidden)]
+    pub fn checking_flag(&self) -> &AtomicBool {
+        &self.checking
+    }
+
     fn from_kind(kind: &OutboundKind) -> Option<Self> {
         let OutboundKind::UrlTest {
             url,
@@ -191,8 +199,8 @@ fn transport_name(transport: Option<&option::Transport>) -> String {
         .unwrap_or_else(|| "tcp".to_string())
 }
 
-pub(crate) fn member_descriptor(engine: &Engine, member: &str) -> String {
-    let leaf = engine
+pub fn member_descriptor(manager: &GroupManager, member: &str) -> String {
+    let leaf = manager
         .resolve_group(member, 0)
         .unwrap_or_else(|_| member.to_string());
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -200,7 +208,7 @@ pub(crate) fn member_descriptor(engine: &Engine, member: &str) -> String {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    let kind = engine.kind_clone(&leaf);
+    let kind = manager.host().kind_clone(&leaf);
     let descriptor = match &kind {
         Some(OutboundKind::Vless {
             flow,
@@ -236,24 +244,24 @@ pub(crate) fn member_descriptor(engine: &Engine, member: &str) -> String {
 /// error text (which embeds domains/addresses). No retry:
 /// the reported phase/class is the single measured pass (or
 /// the multiplex warm-up pass that failed it).
-pub(crate) fn probe_error_summary(error: &str) -> String {
+pub fn probe_error_summary(error: &str) -> String {
     let phase = ["dial", "tls", "head-write", "head-read", "head"]
         .iter()
         .find(|phase| error.starts_with(&format!("{phase}:")))
         .copied()
         .unwrap_or("probe");
-    format!("phase={phase} class={}", dns::error_class(error))
+    format!("phase={phase} class={}", common::error_class(error))
 }
 
 /// Protocol bucket for batch failure counting, so AnyTLS /
 /// Shadowsocks / direct / VMess timeouts are never lumped
 /// into a Vision count (and vice versa): only VLESS with
 /// the vision flow buckets as vless-vision.
-pub(crate) fn member_bucket(engine: &Engine, member: &str) -> String {
-    let leaf = engine
+pub fn member_bucket(manager: &GroupManager, member: &str) -> String {
+    let leaf = manager
         .resolve_group(member, 0)
         .unwrap_or_else(|_| member.to_string());
-    match engine.kind_clone(&leaf) {
+    match manager.host().kind_clone(&leaf) {
         Some(OutboundKind::Vless { flow, .. }) => {
             if flow.as_deref() == Some("xtls-rprx-vision") {
                 "vless-vision".to_string()
@@ -462,14 +470,14 @@ impl ProbeMarks {
 /// leaves are not probed, and a cancelled batch context
 /// returns without appending to the deleted list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProbeOutcome {
+pub enum ProbeOutcome {
     Delay(u16),
     Failed,
     Skipped(Option<u16>),
 }
 
 impl ProbeOutcome {
-    pub(crate) fn delay(self) -> Option<u16> {
+    pub fn delay(self) -> Option<u16> {
         match self {
             ProbeOutcome::Delay(delay) => Some(delay),
             _ => None,
@@ -488,7 +496,7 @@ impl ProbeOutcome {
     }
 }
 
-pub(crate) type ProbeOutcomes = HashMap<String, ProbeOutcome>;
+pub type ProbeOutcomes = HashMap<String, ProbeOutcome>;
 
 /// Incremental per-member result callback (delay or failure).
 pub(crate) type ProbeCallback = dyn Fn(&str, Option<u16>) + Send + Sync;
@@ -577,26 +585,17 @@ pub(crate) fn endpoint_multiplex_enabled(type_name: &str) -> bool {
     matches!(type_name, "wireguard" | "tailscale")
 }
 
-fn endpoint_type_name(engine: &Engine, tag: &str) -> Option<&'static str> {
-    if let Some(endpoint) = engine.options.endpoints.iter().find(|e| e.tag == tag) {
-        return Some(endpoint.type_name());
-    }
-    engine
-        .group
-        .dynamic_endpoints
-        .lock()
-        .unwrap()
-        .get(tag)
-        .map(|endpoint| endpoint.type_name())
+fn endpoint_type_name(manager: &GroupManager, tag: &str) -> Option<&'static str> {
+    manager.host().endpoint_type_name(tag)
 }
 
 /// MultiplexEnabled of the probed outbound itself: a group
 /// does not implement OutboundWithMultiplex, so probing a
 /// group directly (clash single-node delay) never warms up,
 /// even when its selected leaf would.
-pub(crate) fn member_multiplex_enabled(engine: &Engine, member: &str, leaf: &str) -> bool {
+pub fn member_multiplex_enabled(manager: &GroupManager, member: &str, leaf: &str) -> bool {
     if matches!(
-        engine.kind_clone(member),
+        manager.host().kind_clone(member),
         Some(
             OutboundKind::Selector { .. }
                 | OutboundKind::UrlTest { .. }
@@ -605,10 +604,11 @@ pub(crate) fn member_multiplex_enabled(engine: &Engine, member: &str, leaf: &str
     ) {
         return false;
     }
-    if let Some(type_name) = endpoint_type_name(engine, leaf) {
+    if let Some(type_name) = endpoint_type_name(manager, leaf) {
         return endpoint_multiplex_enabled(type_name);
     }
-    engine
+    manager
+        .host()
         .kind_clone(leaf)
         .is_some_and(|kind| multiplex_enabled(&kind))
 }
@@ -679,8 +679,8 @@ pub(crate) fn fresh_history_delay(
     (age_ms >= 0 && (age_ms as u128) < interval.as_millis()).then_some(delay)
 }
 
-fn history_delay(engine: &Engine, tag: &str) -> Option<u16> {
-    engine
+pub fn history_delay(manager: &GroupManager, tag: &str) -> Option<u16> {
+    manager
         .urltest_history_entry(tag)
         .flatten()
         .map(|(_, delay)| delay)
@@ -707,12 +707,11 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-impl Engine {
+impl GroupManager {
     pub(crate) fn build_urltest_states(
-        options: &option::Options,
+        outbounds: &[option::Outbound],
     ) -> HashMap<String, Arc<UrlTestState>> {
-        options
-            .outbounds
+        outbounds
             .iter()
             .filter_map(|o| UrlTestState::from_kind(&o.kind).map(|s| (o.tag.clone(), Arc::new(s))))
             .collect()
@@ -727,7 +726,7 @@ impl Engine {
         members: &[String],
         network: &str,
     ) -> String {
-        if let Some(state) = self.group.urltest.get(tag) {
+        if let Some(state) = self.urltest.get(tag) {
             let selected = if network == "udp" {
                 state.selected_udp.lock().unwrap().clone()
             } else {
@@ -744,14 +743,14 @@ impl Engine {
                 state.tolerance,
                 state.fallback_enabled,
                 state.fallback_max_delay_ms,
-                |m| self.member_supports_network(m, network),
+                |m| self.host().member_supports_network(m, network),
             ) {
                 return picked;
             }
         }
         members
             .iter()
-            .find(|m| self.member_supports_network(m, network))
+            .find(|m| self.host().member_supports_network(m, network))
             .cloned()
             .unwrap_or_else(|| members[0].clone())
     }
@@ -759,12 +758,12 @@ impl Engine {
     /// Touch all urltest groups (dial activity) and make sure their
     /// background loops run. Official Touch is per-group on dial; we do
     /// not track the dial path here, so all groups are touched.
-    pub(crate) fn urltest_touch(self: &Arc<Self>) {
-        for (tag, state) in &self.group.urltest {
+    pub fn urltest_touch(self: &Arc<Self>) {
+        for (tag, state) in &self.urltest {
             *state.last_active.lock().unwrap() = Instant::now();
             self.urltest_ensure_loop(tag.clone(), state.clone(), true);
         }
-        for (tag, state) in &self.group.loadbalance {
+        for (tag, state) in &self.loadbalance {
             *state.last_active.lock().unwrap() = Instant::now();
             self.loadbalance_ensure_loop(tag.clone(), state.clone(), true);
         }
@@ -782,9 +781,10 @@ impl Engine {
         if state.loop_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Weak: the loop must not keep the engine alive
-        // (strong Arc here formed an engine<->loop cycle that
-        // only idle_timeout eventually broke).
+        // Weak: the loop must not keep the manager (and
+        // through it the engine assembly) alive (strong Arc
+        // here formed a manager<->loop cycle that only
+        // idle_timeout eventually broke).
         let weak = Arc::downgrade(self);
         runtime::spawn_scoped(async move {
             let _loop_guard = LoopGuard(&state.loop_started);
@@ -793,17 +793,27 @@ impl Engine {
             // A loop started by a manual check skips the
             // initial check: the manual run just probed.
             if initial_check {
-                let Some(engine) = weak.upgrade() else { return };
-                let _ = engine.urltest_run(&tag, &state, false, None, None).await;
-                drop(engine);
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                let _ = manager.urltest_run(&tag, &state, false, None, None).await;
+                drop(manager);
             }
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
                     return;
                 }
-                let Some(engine) = weak.upgrade() else { return };
-                let _ = engine.urltest_run(&tag, &state, false, None, None).await;
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                let _ = manager.urltest_run(&tag, &state, false, None, None).await;
             }
         });
     }
@@ -821,7 +831,7 @@ impl Engine {
         self: &Arc<Self>,
         group: &str,
     ) -> Result<HashMap<String, u16>, CoreError> {
-        if let Some(state) = self.group.urltest.get(group).cloned() {
+        if let Some(state) = self.urltest.get(group).cloned() {
             *state.last_active.lock().unwrap() = Instant::now();
             // Manual URLTest(ctx) is force=true with no overall
             // deadline (protocol/group/urltest.go URLTest).
@@ -838,7 +848,7 @@ impl Engine {
         // URLTestOutbounds with the service ctx, force=true, no
         // overall deadline); delays are stored for the group
         // UI. Only a non-group outbound errors.
-        match self.kind_clone(group) {
+        match self.host().kind_clone(group) {
             Some(OutboundKind::Selector { .. } | OutboundKind::LoadBalance { .. }) => {}
             Some(_) => return Err(msg(format!("{group} is not a group"))),
             None => return Err(msg(format!("unknown outbound: {group}"))),
@@ -847,9 +857,13 @@ impl Engine {
             .await
     }
 
+    /// URLTest group state by tag, if configured.
+    pub fn urltest_state(&self, group: &str) -> Option<Arc<UrlTestState>> {
+        self.urltest.get(group).cloned()
+    }
+
     pub fn manual_delays(&self, group: &str) -> HashMap<String, u16> {
-        self.group
-            .manual_delays
+        self.manual_delays
             .lock()
             .unwrap()
             .get(group)
@@ -863,31 +877,28 @@ impl Engine {
     /// panel query url is ignored and the group link —
     /// http included — is probed; only selector groups use
     /// the query url.
-    pub(crate) fn group_test_link(&self, group: &str) -> Option<String> {
-        if let Some(state) = self.group.urltest.get(group) {
+    pub fn group_test_link(&self, group: &str) -> Option<String> {
+        if let Some(state) = self.urltest.get(group) {
             return Some(state.url.clone());
         }
-        self.group.loadbalance.get(group).map(|s| s.url.clone())
+        self.loadbalance.get(group).map(|s| s.url.clone())
     }
 
     pub fn urltest_latencies(&self, group: &str) -> HashMap<String, u16> {
-        self.group
-            .urltest
+        self.urltest
             .get(group)
             .map(|s| s.latencies.lock().unwrap().clone())
             .unwrap_or_default()
     }
 
     pub fn urltest_selected(&self, group: &str) -> Option<String> {
-        self.group
-            .urltest
+        self.urltest
             .get(group)
             .and_then(|s| s.selected_tcp.lock().unwrap().clone())
     }
 
     pub fn urltest_selected_udp(&self, group: &str) -> Option<String> {
-        self.group
-            .urltest
+        self.urltest
             .get(group)
             .and_then(|s| s.selected_udp.lock().unwrap().clone())
     }
@@ -896,7 +907,7 @@ impl Engine {
     /// checking conflict returns an empty result immediately
     /// (no waiting for the in-flight run). Returns the group
     /// latency snapshot plus per-member outcomes.
-    async fn urltest_run(
+    pub async fn urltest_run(
         self: &Arc<Self>,
         group: &str,
         state: &Arc<UrlTestState>,
@@ -922,7 +933,10 @@ impl Engine {
         on_result: Option<&ProbeCallback>,
         visited: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) -> Result<(HashMap<String, u16>, ProbeOutcomes), CoreError> {
-        if !matches!(self.kind_clone(group), Some(OutboundKind::UrlTest { .. })) {
+        if !matches!(
+            self.host().kind_clone(group),
+            Some(OutboundKind::UrlTest { .. })
+        ) {
             return Err(msg(format!("{group} is not a urltest group")));
         }
         let members = self.group_members(group);
@@ -992,7 +1006,7 @@ impl Engine {
                 state.tolerance,
                 state.fallback_enabled,
                 state.fallback_max_delay_ms,
-                |m| self.member_supports_network(m, network),
+                |m| self.host().member_supports_network(m, network),
             );
             if current.is_some() && picked != current {
                 updated = true;
@@ -1007,7 +1021,7 @@ impl Engine {
         // Reference manager: urltest selection change may
         // unreference an on-demand endpoint
         // (route/reference.go urltest history hook).
-        self.update_references();
+        self.host().update_references();
         Ok((snapshot, results))
     }
 
@@ -1076,7 +1090,7 @@ impl Engine {
                 Nested(String),
             }
             fn collect(
-                engine: &Engine,
+                manager: &GroupManager,
                 members: &[String],
                 force: bool,
                 interval: Duration,
@@ -1093,10 +1107,10 @@ impl Engine {
                     if results.contains_key(member) || queued || selectors.contains(member) {
                         continue;
                     }
-                    match engine.kind_clone(member) {
+                    match manager.host().kind_clone(member) {
                         Some(OutboundKind::Selector { .. }) => {
                             if !visited.lock().unwrap().insert(member.clone()) {
-                                let delay = history_delay(engine, member);
+                                let delay = history_delay(manager, member);
                                 if let Some(delay) = delay {
                                     on_result(member, Some(delay));
                                 }
@@ -1104,15 +1118,15 @@ impl Engine {
                                 continue;
                             }
                             selectors.push(member.clone());
-                            let nested = engine.group_members(member);
+                            let nested = manager.group_members(member);
                             collect(
-                                engine, &nested, force, interval, visited, tasks, selectors,
+                                manager, &nested, force, interval, visited, tasks, selectors,
                                 results, on_result,
                             );
                         }
                         Some(OutboundKind::UrlTest { .. } | OutboundKind::LoadBalance { .. }) => {
                             if !visited.lock().unwrap().insert(member.clone()) {
-                                let delay = history_delay(engine, member);
+                                let delay = history_delay(manager, member);
                                 if let Some(delay) = delay {
                                     on_result(member, Some(delay));
                                 }
@@ -1123,7 +1137,7 @@ impl Engine {
                         }
                         _ => {
                             if visited.lock().unwrap().contains(member) {
-                                let delay = history_delay(engine, member);
+                                let delay = history_delay(manager, member);
                                 if let Some(delay) = delay {
                                     on_result(member, Some(delay));
                                 }
@@ -1132,7 +1146,7 @@ impl Engine {
                             }
                             if !force {
                                 if let Some(delay) = fresh_history_delay(
-                                    engine.urltest_history_entry(member),
+                                    manager.urltest_history_entry(member),
                                     interval,
                                     now_unix_ms(),
                                 ) {
@@ -1171,7 +1185,10 @@ impl Engine {
             let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
             let mut set = tokio::task::JoinSet::new();
             for task in tasks {
-                let engine = self.clone();
+                let manager = self.clone();
+                // Hold the host strong for the probe, as the
+                // former Arc<Engine> capture did.
+                let host = self.host();
                 let url = url.to_string();
                 let semaphore = semaphore.clone();
                 // Nested groups run their own batch with a
@@ -1187,6 +1204,7 @@ impl Engine {
                 set.spawn(runtime::with_engine_scope_opt(
                     scope,
                     Box::pin(async move {
+                        let _host = host;
                         let _permit = semaphore.acquire_owned().await.ok();
                         match task {
                             Task::Leaf(member) => {
@@ -1200,7 +1218,7 @@ impl Engine {
                                         None,
                                     );
                                 };
-                                match engine.probe_timeout(&member, &url, budget).await {
+                                match manager.probe_timeout(&member, &url, budget).await {
                                     Ok(delay) => (
                                         member,
                                         ProbeOutcome::Delay(delay),
@@ -1224,15 +1242,15 @@ impl Engine {
                                         )
                                     }
                                     Err(error) => {
-                                        let descriptor = member_descriptor(&engine, &member);
+                                        let descriptor = member_descriptor(&manager, &member);
                                         let summary = format!(
                                             "{} {}",
-                                            member_bucket(&engine, &member),
+                                            member_bucket(&manager, &member),
                                             probe_error_summary(&error.to_string())
                                         );
-                                        engine.log_tagged(
+                                        manager.log_tagged(
                                             common::LogLevel::Warn,
-                                            &engine.outbound_log_tag(&member),
+                                            &manager.host().outbound_log_tag(&member),
                                             format!("urltest probe failed {descriptor} {summary}"),
                                         );
                                         (
@@ -1246,7 +1264,7 @@ impl Engine {
                             }
                             Task::Nested(group) => {
                                 if probe_budget(deadline, Instant::now()).is_none() {
-                                    let delay = history_delay(&engine, &group);
+                                    let delay = history_delay(&manager, &group);
                                     return (
                                         group,
                                         ProbeOutcome::Skipped(delay),
@@ -1262,14 +1280,14 @@ impl Engine {
                                 // immediately (nested.group.urlTest).
                                 let visited =
                                     Arc::new(Mutex::new([group.clone()].into_iter().collect()));
-                                let (snapshot, outcomes) = match engine.kind_clone(&group) {
+                                let (snapshot, outcomes) = match manager.host().kind_clone(&group) {
                                     Some(OutboundKind::UrlTest { .. }) => {
-                                        match engine.group.urltest.get(&group).cloned() {
+                                        match manager.urltest.get(&group).cloned() {
                                             Some(state)
                                                 if !state.checking.swap(true, Ordering::SeqCst) =>
                                             {
                                                 let _guard = CheckingGuard(&state.checking);
-                                                engine
+                                                manager
                                                     .urltest_run_inner(
                                                         &group, &state, force, deadline, None,
                                                         &visited,
@@ -1280,12 +1298,12 @@ impl Engine {
                                             _ => (HashMap::new(), ProbeOutcomes::new()),
                                         }
                                     }
-                                    _ => match engine.group.loadbalance.get(&group).cloned() {
+                                    _ => match manager.loadbalance.get(&group).cloned() {
                                         Some(state)
                                             if !state.checking.swap(true, Ordering::SeqCst) =>
                                         {
                                             let _guard = CheckingGuard(&state.checking);
-                                            engine
+                                            manager
                                                 .loadbalance_run_inner(
                                                     &group, &state, force, deadline, None, &visited,
                                                 )
@@ -1298,7 +1316,7 @@ impl Engine {
                                 let ran = outcomes.values().any(|outcome| {
                                     matches!(outcome, ProbeOutcome::Delay(_) | ProbeOutcome::Failed)
                                 });
-                                let delay = engine
+                                let delay = manager
                                     .urltest_selected(&group)
                                     .and_then(|selected| snapshot.get(&selected).copied())
                                     .or_else(|| snapshot.values().min().copied());
@@ -1309,7 +1327,7 @@ impl Engine {
                                 } else if outcomes.is_empty() {
                                     // Checking conflict: resolve
                                     // from recorded history.
-                                    ProbeOutcome::Skipped(history_delay(&engine, &group))
+                                    ProbeOutcome::Skipped(history_delay(&manager, &group))
                                 } else {
                                     ProbeOutcome::Skipped(delay)
                                 };
@@ -1437,7 +1455,7 @@ impl Engine {
         url: &str,
         deadline: Option<Instant>,
     ) -> Result<HashMap<String, u16>, CoreError> {
-        match self.kind_clone(group) {
+        match self.host().kind_clone(group) {
             Some(
                 OutboundKind::Selector { .. }
                 | OutboundKind::UrlTest { .. }
@@ -1446,11 +1464,11 @@ impl Engine {
             Some(_) => return Err(msg(format!("{group} is not a group"))),
             None => return Err(msg(format!("unknown outbound: {group}"))),
         }
-        let engine = self.clone();
+        let manager = self.clone();
         let group_owned = group.to_string();
         let backfill = move |member: &str, delay: Option<u16>| {
             {
-                let mut manual = engine.group.manual_delays.lock().unwrap();
+                let mut manual = manager.manual_delays.lock().unwrap();
                 for key in [group_owned.as_str(), "__clash__"] {
                     let entry = manual.entry(key.to_string()).or_default();
                     match delay {
@@ -1463,7 +1481,7 @@ impl Engine {
                     }
                 }
             }
-            if let Some(state) = engine.group.urltest.get(&group_owned) {
+            if let Some(state) = manager.urltest.get(&group_owned) {
                 let mut latencies = state.latencies.lock().unwrap();
                 match delay {
                     Some(delay) => {
@@ -1474,7 +1492,7 @@ impl Engine {
                     }
                 }
             }
-            if let Some(state) = engine.group.loadbalance.get(&group_owned) {
+            if let Some(state) = manager.loadbalance.get(&group_owned) {
                 let mut latencies = state.latencies.lock().unwrap();
                 match delay {
                     Some(delay) => {
@@ -1486,14 +1504,14 @@ impl Engine {
                 }
             }
         };
-        let outcomes = if let Some(state) = self.group.urltest.get(group).cloned() {
+        let outcomes = if let Some(state) = self.urltest.get(group).cloned() {
             // Own configured link; the query url is ignored
             // for urltest groups (getGroupDelay URLTest(ctx)).
             let (_, outcomes) = self
                 .urltest_run(group, &state, true, deadline, Some(&backfill))
                 .await?;
             outcomes
-        } else if let Some(state) = self.group.loadbalance.get(group).cloned() {
+        } else if let Some(state) = self.loadbalance.get(group).cloned() {
             let (_, outcomes) = self
                 .loadbalance_run(group, &state, true, deadline, Some(&backfill))
                 .await?;
@@ -1521,10 +1539,9 @@ impl Engine {
     // ---- loadbalance (protocol/group/loadbalance.go) ----
 
     pub(crate) fn build_loadbalance_states(
-        options: &option::Options,
+        outbounds: &[option::Outbound],
     ) -> HashMap<String, Arc<LoadBalanceState>> {
-        options
-            .outbounds
+        outbounds
             .iter()
             .filter_map(|o| {
                 LoadBalanceState::from_kind(&o.kind).map(|s| (o.tag.clone(), Arc::new(s)))
@@ -1549,23 +1566,33 @@ impl Engine {
             let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart initial check, Touch ticker every interval,
             // stop when idle beyond idle_timeout. Weak like
-            // urltest: no engine<->loop strong cycle. A loop
+            // urltest: no manager<->loop strong cycle. A loop
             // started by a manual check skips the initial
             // check: the manual run just probed.
             if initial_check {
-                let Some(engine) = weak.upgrade() else { return };
-                let _ = engine
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                let _ = manager
                     .loadbalance_run(&tag, &state, false, None, None)
                     .await;
-                drop(engine);
+                drop(manager);
             }
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
                     return;
                 }
-                let Some(engine) = weak.upgrade() else { return };
-                let _ = engine
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                let _ = manager
                     .loadbalance_run(&tag, &state, false, None, None)
                     .await;
             }
@@ -1587,7 +1614,6 @@ impl Engine {
         group: &str,
     ) -> Result<HashMap<String, u16>, CoreError> {
         let state = self
-            .group
             .loadbalance
             .get(group)
             .ok_or_else(|| msg(format!("{group} is not a loadbalance group")))?
@@ -1601,8 +1627,7 @@ impl Engine {
     }
 
     pub fn loadbalance_latencies(&self, group: &str) -> HashMap<String, u16> {
-        self.group
-            .loadbalance
+        self.loadbalance
             .get(group)
             .map(|s| s.latencies.lock().unwrap().clone())
             .unwrap_or_default()
@@ -1637,7 +1662,7 @@ impl Engine {
         visited: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) -> Result<(HashMap<String, u16>, ProbeOutcomes), CoreError> {
         if !matches!(
-            self.kind_clone(group),
+            self.host().kind_clone(group),
             Some(OutboundKind::LoadBalance { .. })
         ) {
             return Err(msg(format!("{group} is not a loadbalance group")));
@@ -1702,12 +1727,13 @@ impl Engine {
         network: &str,
         key: Option<&(String, String)>,
     ) -> String {
-        let Some(state) = self.group.loadbalance.get(tag) else {
+        let Some(state) = self.loadbalance.get(tag) else {
             return members[0].clone();
         };
         let latencies = state.latencies.lock().unwrap();
-        let alive =
-            |m: &String| latencies.contains_key(m) && self.member_supports_network(m, network);
+        let alive = |m: &String| {
+            latencies.contains_key(m) && self.host().member_supports_network(m, network)
+        };
         let any_alive = members.iter().any(&alive);
         if any_alive {
             match state.strategy.as_str() {
@@ -1785,7 +1811,7 @@ impl Engine {
         drop(latencies);
         let candidates: Vec<&String> = members
             .iter()
-            .filter(|m| self.member_supports_network(m, network))
+            .filter(|m| self.host().member_supports_network(m, network))
             .collect();
         if candidates.is_empty() {
             return members[0].clone();
@@ -1815,7 +1841,7 @@ impl Engine {
             .unwrap_or_default();
         self.log_tagged(
             common::LogLevel::Warn,
-            &self.outbound_log_tag(member),
+            &self.host().outbound_log_tag(member),
             format!(
                 "urltest probe diag {} attempt={attempt} {summary} {} {vision}",
                 member_descriptor(self, member),
@@ -1831,7 +1857,7 @@ impl Engine {
     /// then runs on the warmed pooled session. Both passes
     /// share the caller's budget (the batch testCtx /
     /// clash panel ctx). No failure retry.
-    pub(crate) async fn probe_timeout(
+    pub async fn probe_timeout(
         self: &Arc<Self>,
         member: &str,
         url: &str,
@@ -1876,7 +1902,7 @@ impl Engine {
         // common/urltest unified delay (extension): second
         // HEAD on the same connection, delay counts only the
         // second leg.
-        let unified = self.options.experimental.urltest_unified_delay;
+        let unified = self.urltest_unified_delay;
         let attempt_start = Instant::now();
         let phase = Arc::new(Mutex::new("dial"));
         let probe_phase = phase.clone();
@@ -1892,7 +1918,7 @@ impl Engine {
         let probe = async {
             let mut stream = common::with_vision_splice_capture(
                 probe_capture,
-                self.dial_leaf(&leaf_owned, &target, 0),
+                self.host().dial_leaf(&leaf_owned, &target),
             )
             .await
             .map_err(|e| msg(format!("dial: {e}")))?;
@@ -1901,6 +1927,7 @@ impl Engine {
             // NeedHandshakeForWrite start reset (urltest.go):
             // trojan/shadowsocks/anytls/snell only.
             let measure_start = if self
+                .host()
                 .kind_clone(&leaf_owned)
                 .is_some_and(|kind| need_handshake_for_write(&kind))
             {
@@ -2046,7 +2073,7 @@ impl Engine {
             .unwrap_or_default();
         self.log_tagged(
             common::LogLevel::Debug,
-            &self.outbound_log_tag(member),
+            &self.host().outbound_log_tag(member),
             format!(
                 "urltest probe diag {} attempt={attempt} phase=done class=ok {} {vision}",
                 member_descriptor(self, member),
@@ -2056,7 +2083,7 @@ impl Engine {
         if total_ms >= 1000 {
             self.log_tagged(
                 common::LogLevel::Info,
-                &self.outbound_log_tag(member),
+                &self.host().outbound_log_tag(member),
                 format!(
                     "urltest probe slow {} attempt={attempt} delay {total_ms}ms (dial {dial_ms}ms, tls {tls_ms}ms, head {}ms)",
                     member_descriptor(self, member),
@@ -2073,7 +2100,7 @@ impl Engine {
     /// Selector persistence for the SBR host interface: export current
     /// selections (only explicitly selected groups).
     pub fn selections(&self) -> HashMap<String, String> {
-        self.group.selections.lock().unwrap().clone()
+        self.selections.lock().unwrap().clone()
     }
 
     /// Restore selections atomically: validate every entry first
@@ -2082,7 +2109,7 @@ impl Engine {
     pub fn restore_selections(&self, selections: HashMap<String, String>) -> Result<(), CoreError> {
         let mut problems = Vec::new();
         for (group, member) in &selections {
-            match self.kind_clone(group) {
+            match self.host().kind_clone(group) {
                 Some(OutboundKind::Selector { .. }) => {
                     if !self.group_members(group).contains(member) {
                         problems.push(format!("{member} is not a member of {group}"));
@@ -2095,7 +2122,7 @@ impl Engine {
         if !problems.is_empty() {
             return Err(msg(problems.join("; ")));
         }
-        *self.group.selections.lock().unwrap() = selections;
+        *self.selections.lock().unwrap() = selections;
         Ok(())
     }
 }
@@ -2374,101 +2401,9 @@ mod probe_diag_tests {
         );
     }
 
-    fn engine_with(json: &str) -> Arc<Engine> {
-        Engine::new(option::parse(json).unwrap())
-    }
-
-    #[test]
-    fn multiplex_enabled_matrix() {
-        let engine = engine_with(
-            r#"{"outbounds":[
-            {"type":"direct","tag":"direct"},
-            {"type":"anytls","tag":"anytls","server":"a.example","server_port":443,
-             "password":"x","tls":{"enabled":true}},
-            {"type":"hysteria","tag":"hy","server":"a.example","server_port":443,
-             "up_mbps":10,"down_mbps":10,"tls":{"enabled":true}},
-            {"type":"hysteria2","tag":"hy2","server":"a.example","server_port":443,
-             "password":"x","tls":{"enabled":true}},
-            {"type":"tuic","tag":"tuic","server":"a.example","server_port":443,
-             "uuid":"00000000-0000-0000-0000-000000000001","password":"x",
-             "tls":{"enabled":true}},
-            {"type":"ssh","tag":"ssh","server":"a.example","server_port":22,"user":"u"},
-            {"type":"naive","tag":"naive","server":"a.example","server_port":443,
-             "username":"u","password":"x","tls":{"enabled":true}},
-            {"type":"snell","tag":"snell-reuse","server":"a.example","server_port":443,
-             "version":4,"psk":"x","reuse":true},
-            {"type":"snell","tag":"snell-plain","server":"a.example","server_port":443,
-             "version":4,"psk":"x"},
-            {"type":"shadowsocks","tag":"ss-mux","server":"a.example","server_port":8388,
-             "method":"aes-128-gcm","password":"x","multiplex":{"enabled":true}},
-            {"type":"shadowsocks","tag":"ss-plain","server":"a.example","server_port":8388,
-             "method":"aes-128-gcm","password":"x"},
-            {"type":"vless","tag":"vless-ws","server":"a.example","server_port":443,
-             "uuid":"00000000-0000-0000-0000-000000000001",
-             "transport":{"type":"ws","path":"/x"}},
-            {"type":"vless","tag":"vless-http","server":"a.example","server_port":443,
-             "uuid":"00000000-0000-0000-0000-000000000001",
-             "transport":{"type":"http","path":"/x"}},
-            {"type":"vmess","tag":"vmess-grpc","server":"a.example","server_port":443,
-             "uuid":"00000000-0000-0000-0000-000000000001",
-             "transport":{"type":"grpc","service_name":"x"}},
-            {"type":"trojan","tag":"trojan-mux","server":"a.example","server_port":443,
-             "password":"x","tls":{"enabled":true},"multiplex":{"enabled":true}},
-            {"type":"trojan","tag":"trojan-plain","server":"a.example","server_port":443,
-             "password":"x","tls":{"enabled":true}},
-            {"type":"shadowtls","tag":"shadowtls","server":"a.example","server_port":443,
-             "version":3,"password":"x","tls":{"enabled":true}},
-            {"type":"http","tag":"http-v1","server":"a.example","server_port":8080,
-             "version":1,"tls":{"enabled":true}},
-            {"type":"http","tag":"http-v2","server":"a.example","server_port":443,
-             "version":2,"tls":{"enabled":true}},
-            {"type":"http","tag":"http-v2-plain","server":"a.example","server_port":8080,
-             "version":2},
-            {"type":"http","tag":"http-auto","server":"a.example","server_port":443,
-             "tls":{"enabled":true}},
-            {"type":"http","tag":"http-path","server":"a.example","server_port":8080,
-             "path":"/x","tls":{"enabled":true}}
-        ]}"#,
-        );
-        for (tag, expected) in [
-            ("direct", false),
-            ("anytls", true),
-            ("hy", true),
-            ("hy2", true),
-            ("tuic", true),
-            ("ssh", true),
-            ("naive", true),
-            ("snell-reuse", true),
-            ("snell-plain", false),
-            ("ss-mux", true),
-            ("ss-plain", false),
-            ("vless-ws", false),
-            ("vless-http", true),
-            ("vmess-grpc", true),
-            ("trojan-mux", true),
-            ("trojan-plain", false),
-            ("shadowtls", false),
-            ("http-v1", false),
-            ("http-v2", true),
-            ("http-v2-plain", false),
-            ("http-auto", true),
-            ("http-path", false),
-        ] {
-            let kind = engine.kind_clone(tag).unwrap();
-            assert_eq!(multiplex_enabled(&kind), expected, "{tag}");
-        }
-        assert!(endpoint_multiplex_enabled("wireguard"));
-        assert!(endpoint_multiplex_enabled("tailscale"));
-        assert!(!endpoint_multiplex_enabled("masque-client"));
-        // Protocol buckets stay separate.
-        assert_eq!(member_bucket(&engine, "anytls"), "anytls");
-        assert_eq!(member_bucket(&engine, "ss-plain"), "shadowsocks");
-        assert_eq!(member_bucket(&engine, "direct"), "direct");
-    }
-
     #[test]
     fn need_handshake_for_write_official_list() {
-        let engine = engine_with(
+        let options = option::parse(
             r#"{"outbounds":[
             {"type":"trojan","tag":"trojan","server":"a.example","server_port":443,
              "password":"x","tls":{"enabled":true}},
@@ -2486,7 +2421,8 @@ mod probe_diag_tests {
              "version":3,"password":"x","tls":{"enabled":true}},
             {"type":"direct","tag":"direct"}
         ]}"#,
-        );
+        )
+        .unwrap();
         for (tag, expected) in [
             ("trojan", true),
             ("ss", true),
@@ -2498,7 +2434,14 @@ mod probe_diag_tests {
             ("direct", false),
         ] {
             assert_eq!(
-                need_handshake_for_write(&engine.kind_clone(tag).unwrap()),
+                need_handshake_for_write(
+                    &options
+                        .outbounds
+                        .iter()
+                        .find(|o| o.tag == tag)
+                        .unwrap()
+                        .kind,
+                ),
                 expected,
                 "{tag}"
             );
@@ -2529,100 +2472,5 @@ mod probe_diag_tests {
             Some(Duration::from_secs(3))
         );
         assert_eq!(probe_budget(Some(now), now), None);
-    }
-
-    #[tokio::test]
-    async fn checking_conflict_returns_empty_immediately() {
-        let engine = engine_with(
-            r#"{"outbounds":[
-            {"type":"direct","tag":"direct"},
-            {"type":"urltest","tag":"auto","outbounds":["direct"],
-             "url":"http://127.0.0.1:1/"}
-        ]}"#,
-        );
-        let state = engine.group.urltest.get("auto").cloned().unwrap();
-        state.checking.store(true, Ordering::SeqCst);
-        let started = Instant::now();
-        let (snapshot, outcomes) = engine
-            .urltest_run("auto", &state, true, None, None)
-            .await
-            .unwrap();
-        assert!(snapshot.is_empty() && outcomes.is_empty());
-        assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    #[tokio::test]
-    async fn force_false_skips_fresh_history() {
-        let engine = engine_with(
-            r#"{"outbounds":[
-            {"type":"direct","tag":"direct"},
-            {"type":"urltest","tag":"auto","outbounds":["direct"],
-             "url":"http://127.0.0.1:1/","interval":"3m"}
-        ]}"#,
-        );
-        engine.record_urltest_history("direct", Some(42));
-        let state = engine.group.urltest.get("auto").cloned().unwrap();
-        let (snapshot, outcomes) = engine
-            .urltest_run("auto", &state, false, None, None)
-            .await
-            .unwrap();
-        assert_eq!(snapshot.get("direct"), Some(&42));
-        assert_eq!(
-            outcomes.get("direct"),
-            Some(&ProbeOutcome::Skipped(Some(42)))
-        );
-    }
-
-    #[tokio::test]
-    async fn group_delay_overall_deadline_cancels_without_deleting_history() {
-        // Server accepts and never responds: 10 probes occupy
-        // the batch, 2 queue; the 400ms overall deadline must
-        // cancel all of them (queueing included) and keep
-        // recorded history.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                held.push(stream);
-            }
-        });
-        let mut outbounds = String::new();
-        let mut members = String::new();
-        for i in 0..12 {
-            outbounds.push_str(&format!(r#"{{"type":"direct","tag":"d{i}"}},"#));
-            members.push_str(&format!(r#""d{i}","#));
-        }
-        let json = format!(
-            r#"{{"outbounds":[{outbounds}
-            {{"type":"selector","tag":"group","outbounds":[{}]}}]}}"#,
-            members.trim_end_matches(',')
-        );
-        let engine = engine_with(&json);
-        for i in 0..12 {
-            engine.record_urltest_history(&format!("d{i}"), Some(42));
-        }
-        let started = Instant::now();
-        let delays = engine
-            .group_delay_check(
-                "group",
-                &format!("http://127.0.0.1:{port}/"),
-                Duration::from_millis(400),
-            )
-            .await
-            .unwrap();
-        assert!(delays.is_empty());
-        assert!(
-            started.elapsed() < Duration::from_millis(1500),
-            "overall deadline not honored: {:?}",
-            started.elapsed()
-        );
-        for i in 0..12 {
-            assert_eq!(
-                history_delay(&engine, &format!("d{i}")),
-                Some(42),
-                "cancelled probe deleted history for d{i}"
-            );
-        }
     }
 }

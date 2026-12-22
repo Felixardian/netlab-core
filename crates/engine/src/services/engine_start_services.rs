@@ -365,7 +365,7 @@ impl Engine {
                     restored.len()
                 ),
             );
-            self.group.selections.lock().unwrap().extend(restored);
+            self.group.extend_selections(restored);
         }
         if cache.store_fakeip {
             let (map, next4, next6) = cache.load_fakeip();

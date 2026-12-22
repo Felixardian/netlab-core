@@ -70,7 +70,7 @@ impl Engine {
             .filter(|outbound| matches!(outbound.kind, OutboundKind::Bridge { .. }))
             .map(|outbound| (outbound.tag.clone(), outbound.kind.clone()))
             .collect();
-        for (tag, outbound) in self.group.dynamic.lock().unwrap().iter() {
+        for (tag, outbound) in self.dynamic_nodes.outbounds.lock().unwrap().iter() {
             if matches!(outbound.kind, OutboundKind::Bridge { .. }) {
                 bridges.push((tag.clone(), outbound.kind.clone()));
             }

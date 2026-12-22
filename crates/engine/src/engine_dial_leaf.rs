@@ -51,7 +51,7 @@ impl Engine {
         // fetches the config list through this leaf's
         // domain_resolver via the DNS router (dns.rs).
         let ech_query = self.ech_config_query_handler(tag);
-        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+        if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
             let dialer = self.dialer_for(tag);
             return tls::tls::with_ech_config_query(
                 ech_query,
@@ -64,7 +64,7 @@ impl Engine {
         }
         let chain = Arc::new(Mutex::new((Vec::new(), false)));
         let dialer = self.dialer_for(tag);
-        let stream = GROUP_CHAIN
+        let stream = adapter::GROUP_CHAIN
             .scope(
                 chain.clone(),
                 tls::tls::with_ech_config_query(

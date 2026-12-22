@@ -278,7 +278,14 @@ impl adapter::DnsContext for Engine {
             .iter()
             .find(|o| o.tag == tag)
             .cloned()
-            .or_else(|| self.group.dynamic.lock().unwrap().get(tag).cloned())?;
+            .or_else(|| {
+                self.dynamic_nodes
+                    .outbounds
+                    .lock()
+                    .unwrap()
+                    .get(tag)
+                    .cloned()
+            })?;
         option::outbound_domain_resolver_mut(&mut outbound.kind).and_then(|slot| slot.clone())
     }
 

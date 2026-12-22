@@ -5,20 +5,23 @@
 //! - Mixed inbound dispatch (SOCKS/HTTP on one port): `protocol/mixed/inbound.go`.
 //! - Socks outbound handshake: `protocol/socks/outbound.go`.
 //! - Selector default/selection semantics: `protocol/group/selector.go`.
-//! - URLTest health checking: see `urltest.rs`
+//! - URLTest health checking: see crates/group/src/urltest.rs
 //!   (`common/urltest/urltest.go`, `protocol/group/urltest.go`).
 //! - Route rule matching order (first match wins, then final, then first
 //!   outbound): `route/route.go`, `route/rule/`.
 //! - Block outbound rejects dialing: `protocol/block/outbound.go`.
 //!
-//! DNS layer: see `dns.rs`. Provider injection (SBR extension): see
-//! `provider.rs`. TUN inbound: see `tun.rs`. UDP data plane
-//! (packet connections, NAT/session table, SOCKS5 UDP ASSOCIATE):
-//! see `udp.rs`. Group selection switching interrupts existing
-//! connections per common/interrupt (internal always, external
-//! only with interrupt_exist_connections); see urltest.rs.
+//! DNS layer: crates/dns. Group selection, URLTest and
+//! provider injection (SBR extension): crates/group
+//! (Phase 3d; engine assembly in engine_group.rs). TUN
+//! inbound: see `tun.rs`. UDP data plane (packet
+//! connections, NAT/session table, SOCKS5 UDP
+//! ASSOCIATE): see `udp.rs`. Group selection switching
+//! interrupts existing connections per common/interrupt
+//! (internal always, external only with
+//! interrupt_exist_connections).
 //! Deviation (explicit): detours pre-resolved outside dial_leaf
-//! in dns.rs/provider.rs do not register for interruption.
+//! in the dns/group domains do not register for interruption.
 
 #[cfg(target_os = "linux")]
 pub mod auto_redirect;
@@ -33,7 +36,6 @@ pub mod inbounds;
 pub mod linux_tun;
 pub mod netns;
 pub mod ping;
-pub mod provider;
 pub mod reference;
 pub mod route;
 pub mod ruleset;
@@ -45,7 +47,6 @@ pub mod tor;
 pub mod udp;
 pub mod ui_nodes;
 pub mod ui_runtime;
-pub mod urltest;
 
 pub use adapter::RouteDecision;
 
@@ -55,7 +56,7 @@ use option::{InboundKind, Options, OutboundKind};
 use proto::outbound::{
     anytls, cns, naive, protocol, quic, shadowtls, snell, ssh, udp as proto_udp, vmess,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,6 +69,7 @@ mod engine_dial;
 mod engine_dial_leaf;
 mod engine_dial_leaf_inner;
 mod engine_dns;
+mod engine_group;
 mod engine_http_dial;
 mod engine_http_manager;
 mod engine_misc;
@@ -87,6 +89,8 @@ pub use engine_dial::*;
 pub use engine_dial_leaf::*;
 #[allow(unused_imports)]
 pub use engine_dial_leaf_inner::*;
+#[allow(unused_imports)]
+pub use engine_group::*;
 #[allow(unused_imports)]
 pub use engine_http_dial::*;
 #[allow(unused_imports)]

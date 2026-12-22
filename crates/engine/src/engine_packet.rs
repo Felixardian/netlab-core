@@ -18,11 +18,11 @@ impl Engine {
         self: &Arc<Self>,
         target: &Target,
     ) -> Result<PacketConn, CoreError> {
-        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+        if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
             return self.listen_packet_routed(target).await;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), true)));
-        let conn = GROUP_CHAIN
+        let conn = adapter::GROUP_CHAIN
             .scope(chain.clone(), self.listen_packet_routed(target))
             .await?;
         let groups = chain.lock().unwrap().0.clone();
@@ -565,11 +565,11 @@ impl Engine {
             dialer,
             Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
         ));
-        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+        if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
             return tls::tls::with_ech_config_query(ech_query, inner).await;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), false)));
-        let conn = GROUP_CHAIN
+        let conn = adapter::GROUP_CHAIN
             .scope(
                 chain.clone(),
                 tls::tls::with_ech_config_query(ech_query, inner),

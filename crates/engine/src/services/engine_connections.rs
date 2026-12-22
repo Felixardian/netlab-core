@@ -23,7 +23,7 @@ impl Engine {
             .unwrap_or_default();
         // trafficcontrol Chain: groups resolved during the
         // dial, leaf last (route/route.go OutboundChain).
-        let mut chain = crate::group_chain_snapshot();
+        let mut chain = adapter::group_chain_snapshot();
         if chain.last().map(String::as_str) != Some(leaf) {
             chain.push(leaf.to_string());
         }

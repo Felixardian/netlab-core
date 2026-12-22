@@ -284,12 +284,7 @@ impl Engine {
                     .collect(),
             );
         }
-        let mut delays: Vec<(String, u16)> = Vec::new();
-        for members in self.group.manual_delays.lock().unwrap().values() {
-            for (tag, delay) in members {
-                delays.push((tag.clone(), *delay));
-            }
-        }
+        let mut delays: Vec<(String, u16)> = self.group.manual_delays_flat();
         delays.sort();
         delays.dedup();
         series(
@@ -306,11 +301,8 @@ impl Engine {
                 })
                 .collect(),
         );
-        let mut timestamps: Vec<(String, i64)> = self
-            .group
-            .urltest_history
-            .lock()
-            .unwrap()
+        let history = self.group.urltest_history_snapshot();
+        let mut timestamps: Vec<(String, i64)> = history
             .iter()
             .filter_map(|(tag, entry)| entry.map(|(unix_ms, _)| (tag.clone(), unix_ms / 1000)))
             .collect();
