@@ -1034,8 +1034,7 @@ fn parse_http_client_object(
     if version == 1
         && connection_rotation_interval
             .as_deref()
-            .and_then(parse_duration)
-            .is_some_and(|d| !d.is_zero())
+            .is_some_and(crate::duration_is_nonzero)
     {
         // option/http.go unmarshalVersionOptions.
         return Err(invalid(

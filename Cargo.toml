@@ -87,15 +87,3 @@ tokio-boring = "=5.6.1"
 # Direct pin only: boring 5.6.1 accepts boring-sys <6, which
 # would drift the bundled BoringSSL past the pinned release.
 boring-sys = "=5.6.1"
-# Optional TLS 1.0/1.1 legacy backend (transport feature
-# `legacy-tls`, default off; see crates/transport/src/legacy_tls.rs):
-# vendored OpenSSL 3 + tokio-openssl, pinned exactly. openssl
-# 0.10.82 -> openssl-sys 0.9.118 -> openssl-src 300.x (OpenSSL
-# 3.x, `legacy` algorithms enabled); newer openssl releases
-# move the vendored line to OpenSSL 4, hence the exact pin.
-openssl = { version = "=0.10.82", features = ["vendored"] }
-tokio-openssl = "=0.6.5"
-# Direct pin only: openssl 0.10.82 accepts openssl-sys
-# ^0.9.118, which would drift the vendored line to OpenSSL 4
-# (openssl-src 400.x); 0.9.118 keeps openssl-src 300.x.
-openssl-sys = "=0.9.118"

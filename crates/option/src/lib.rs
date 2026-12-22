@@ -1353,7 +1353,13 @@ pub(crate) fn parse_duration_field(
     match obj.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => {
-            if parse_duration(text).is_none() {
+            // D-08: a negative badoption.Duration decodes
+            // upstream; rotation only fires for > 0
+            // (managed_transport.go), so negative is
+            // set-but-disabled, uniformly at all four
+            // connection_rotation_interval sites.
+            let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+            if parse_duration(unsigned).is_none() {
                 return Err(invalid(format!("{what}: invalid {field}: {text}")));
             }
             Ok(Some(text.clone()))
@@ -1366,6 +1372,13 @@ pub(crate) fn parse_duration_field(
         }
         Some(_) => Err(invalid(format!("{what}: invalid {field}"))),
     }
+}
+
+/// Non-zero duration including negative (official
+/// `!= 0` checks on badoption.Duration).
+pub(crate) fn duration_is_nonzero(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    parse_duration(unsigned).is_some_and(|d| !d.is_zero())
 }
 
 pub(crate) fn parse_quic(obj: &Map<String, Value>, what: &str) -> Result<QuicOptions, ConfigError> {
@@ -4325,5 +4338,25 @@ mod tests {
             parse(r#"{"outbounds":[{"type":"direct","tag":"d","inet6_bind_address":""}]}"#)
                 .is_err()
         );
+    }
+    #[test]
+    fn negative_rotation_interval_consistent_at_four_sites() {
+        // D-08: negative decodes upstream, rotation fires
+        // only for > 0, version 1 rejects non-zero.
+        for ok in [
+            r#"{"http_clients":[{"tag":"h","version":2,"connection_rotation_interval":"-5m"}],"outbounds":[{"type":"direct","tag":"d"}]}"#,
+            r#"{"outbounds":[{"type":"http","tag":"h","server":"example.com","server_port":443,"version":2,"connection_rotation_interval":"-5m","tls":{"enabled":true}}]}"#,
+            r#"{"outbounds":[{"type":"naive","tag":"n","server":"example.com","server_port":443,"connection_rotation_interval":"-5m","tls":{"enabled":true}}]}"#,
+            r#"{"endpoints":[{"type":"masque-client","tag":"m","server":"example.com","server_port":443,"version":3,"connection_rotation_interval":"-5m","tls":{"enabled":true}}]}"#,
+        ] {
+            parse(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in [
+            r#"{"http_clients":[{"tag":"h","version":1,"connection_rotation_interval":"-5m"}],"outbounds":[{"type":"direct","tag":"d"}]}"#,
+            r#"{"outbounds":[{"type":"http","tag":"h","server":"example.com","server_port":8080,"version":1,"connection_rotation_interval":"-5m"}]}"#,
+            r#"{"endpoints":[{"type":"masque-client","tag":"m","server":"example.com","server_port":443,"version":1,"connection_rotation_interval":"-5m"}]}"#,
+        ] {
+            assert!(parse(bad).is_err(), "accepted: {bad}");
+        }
     }
 }

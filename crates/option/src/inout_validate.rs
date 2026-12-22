@@ -1090,7 +1090,13 @@ fn validate_obj(
             _ => false,
         };
         if negative_duration
-            && !matches!(*key, "hop_interval" | "hop_interval_max" | "sniff_timeout")
+            && !matches!(
+                *key,
+                "hop_interval"
+                    | "hop_interval_max"
+                    | "sniff_timeout"
+                    | "connection_rotation_interval"
+            )
         {
             cleaned.remove(*key);
             continue;

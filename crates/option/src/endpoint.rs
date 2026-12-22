@@ -1691,8 +1691,7 @@ pub(crate) fn parse_masque_client(
         && out
             .connection_rotation_interval
             .as_deref()
-            .and_then(crate::parse_duration)
-            .is_some_and(|d| !d.is_zero())
+            .is_some_and(crate::duration_is_nonzero)
     {
         problems.push("connection_rotation_interval requires HTTP/2 or HTTP/3".into());
     }

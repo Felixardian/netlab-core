@@ -16,17 +16,13 @@ with_quic = ["option/with_quic", "adapter/with_quic", "proto/with_quic", "endpoi
 with_ccm = ["option/with_ccm", "adapter/with_ccm", "proto/with_ccm", "endpoint/with_ccm", "engine/with_ccm"]
 with_ocm = ["option/with_ocm", "adapter/with_ocm", "proto/with_ocm", "endpoint/with_ocm", "engine/with_ocm"]
 with_usbip = ["option/with_usbip", "adapter/with_usbip", "proto/with_usbip", "endpoint/with_usbip", "engine/with_usbip"]
-# Optional TLS backends, forwarded so the shipped `sing-box`
-# binary can opt in (both default off; a default build links
-# neither OpenSSL nor BoringSSL):
-# - legacy-tls: vendored OpenSSL 3 TLS 1.0/1.1 backend,
-#   explicit 1.0/1.1 bounds only (crates/tls/src/legacy_tls.rs).
-# - boring-utls: BoringSSL Chrome/Edge uTLS shape.
-# The two are mutually exclusive in one binary (OpenSSL
-# and BoringSSL export the same SSL_*/EVP_* symbols;
-# transport compile_error!s if both are enabled).
+# Optional TLS backend, forwarded so the shipped `sing-box`
+# binary can opt in (default off; a default build does not
+# link BoringSSL):
+# - boring-utls: BoringSSL Chrome/Edge uTLS shape
 #   (crates/tls/src/boring_utls.rs).
-legacy-tls = ["tls/legacy-tls", "engine/legacy-tls"]
+# TLS 1.0/1.1 support was removed; explicit 1.0/1.1 bounds
+# error in the resolver (minimum TLS 1.2).
 boring-utls = ["tls/boring-utls", "engine/boring-utls"]
 
 [lib]

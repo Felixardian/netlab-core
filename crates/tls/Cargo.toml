@@ -9,12 +9,9 @@ default = []
 # Phase0 spike: BoringSSL Chrome/Edge uTLS (no REALITY/Vision;
 # those stay on the hand-written tls13 path). Default off.
 boring-utls = ["dep:boring", "dep:tokio-boring", "dep:boring-sys", "dep:brotli"]
-# Optional TLS 1.0/1.1 legacy backend (legacy_tls.rs):
-# vendored OpenSSL 3 + tokio-openssl; default off. Taken only
-# when min_version/max_version explicitly names 1.0/1.1; the
-# default minimum stays TLS 1.2 and a failed 1.2+ handshake
-# never retries here.
-legacy-tls = ["dep:openssl", "dep:tokio-openssl", "dep:openssl-sys"]
+# TLS 1.0/1.1 support was removed (user decision): an explicit
+# min_version/max_version of 1.0/1.1 errors in the resolver;
+# the minimum TLS version is 1.2.
 
 [lib]
 name = "tls"
@@ -42,9 +39,6 @@ boring = { workspace = true, optional = true }
 tokio-boring = { workspace = true, optional = true }
 boring-sys = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
-openssl = { workspace = true, optional = true }
-tokio-openssl = { workspace = true, optional = true }
-openssl-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 option = { path = "../option", package = "sing-box-option" }
