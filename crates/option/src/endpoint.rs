@@ -2458,6 +2458,24 @@ pub(crate) fn parse_openvpn_server(
         problems.push(format!("{what} endpoint: missing address"));
     }
     vpn_prefixes(&mut problems, what, "address", &out.address);
+    // D-11: protocol/openvpn/server.go validateServerAddresses:
+    // at most one IPv4 and one IPv6 server address pool.
+    let (mut v4_pools, mut v6_pools) = (0, 0);
+    for address in &out.address {
+        if let Some((addr, _)) = address.split_once('/') {
+            match addr.parse::<std::net::IpAddr>() {
+                Ok(ip) if ip.is_ipv4() => v4_pools += 1,
+                Ok(_) => v6_pools += 1,
+                Err(_) => {}
+            }
+        }
+    }
+    if v4_pools > 1 {
+        problems.push("multiple IPv4 server address pools are not supported".into());
+    }
+    if v6_pools > 1 {
+        problems.push("multiple IPv6 server address pools are not supported".into());
+    }
     vpn_prefixes(&mut problems, what, "push.routes", &out.push_routes);
     vpn_user_pools(&mut problems, what, &out.users, &out.address);
     finish(problems, out)

@@ -4359,4 +4359,20 @@ mod tests {
             assert!(parse(bad).is_err(), "accepted: {bad}");
         }
     }
+    #[test]
+    fn openvpn_server_multiple_pools_rejected() {
+        // D-11: validateServerAddresses.
+        let server = |address: &str| {
+            parse(&format!(
+                r#"{{"endpoints":[{{"type":"openvpn-server","tag":"s","listen_port":1194,"address":{address},"users":[{{"username":"u","password":"p"}}]}}]}}"#
+            ))
+        };
+        assert!(server(r#"["10.8.0.1/24","10.9.0.1/24"]"#).is_err());
+        assert!(server(r#"["fd00::1/64","fd01::1/64"]"#).is_err());
+        // One pool per family is fine (may fail on other
+        // required fields, but not the pool rule).
+        if let Err(e) = server(r#"["10.8.0.1/24","fd00::1/64"]"#) {
+            assert!(!e.to_string().contains("address pools"), "{e}");
+        }
+    }
 }

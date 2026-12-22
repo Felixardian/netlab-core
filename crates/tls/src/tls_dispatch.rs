@@ -18,13 +18,14 @@
 //!
 //! Backends (existing engines, architecture unchanged):
 //! rustls (default plain TLS + ECH), BoringSSL uTLS
-//! (chrome/edge, feature `boring-utls`), hand-written TLS 1.3
-//! (REALITY/Vision/other fingerprints, tls13.rs), and the
-//! optional OpenSSL legacy backend (feature `legacy-tls`,
-//! default off, legacy_tls.rs): an explicit TLS 1.0/1.1 bound
-//! resolves to it and either runs there or errors naming the
-//! feature — never a silent modern-backend substitute and
-//! never a downgrade retry after a failed handshake.
+//! (chrome/edge, feature `boring-utls`), and hand-written
+//! TLS 1.3 (REALITY/Vision/other fingerprints, tls13.rs).
+//! TLS 1.0/1.1 support was removed (user decision): an
+//! explicit `min_version`/`max_version` of 1.0/1.1 (either
+//! bound, below TLS 1.2) is an explicit resolver error on
+//! every entry — never silently raised to 1.2 and never a
+//! downgrade retry after a failed handshake. The default
+//! minimum stays TLS 1.2.
 
 use common::TlsOptions;
 use common::{msg, CoreError};
@@ -127,15 +128,12 @@ impl VersionRange {
             .filter(|version| self.contains(*version))
             .collect()
     }
-    /// Explicit TLS 1.0/1.1 in either bound is the only
-    /// legacy trigger (legacy_tls.rs): the config asked for a
-    /// range modern backends cannot fully honor (a 1.0 floor
-    /// must be able to negotiate 1.0 with a legacy-only peer),
-    /// so the whole range routes to the OpenSSL backend,
-    /// which also covers up to the configured ceiling. Empty
-    /// bounds never trigger it: the default minimum stays
-    /// TLS 1.2 and a failed 1.2+ handshake never retries here.
-    fn needs_legacy(&self) -> bool {
+    /// Explicit TLS 1.0/1.1 in either bound: support was
+    /// removed, so the resolver errors explicitly instead of
+    /// silently raising the bound to TLS 1.2. Empty bounds
+    /// never trigger it: the default minimum stays TLS 1.2
+    /// and a failed 1.2+ handshake never retries lower.
+    fn below_tls12(&self) -> bool {
         self.min.is_some_and(|min| min < TlsVersion::V12)
             || self.max.is_some_and(|max| max < TlsVersion::V12)
     }
@@ -146,9 +144,6 @@ pub enum TlsBackend {
     Rustls,
     BoringUtls,
     CustomTls13,
-    /// Optional OpenSSL backend, feature `legacy-tls`
-    /// (default off); explicit TLS 1.0/1.1 bounds only.
-    OpenSslLegacy,
 }
 
 impl TlsBackend {
@@ -157,19 +152,12 @@ impl TlsBackend {
             Self::Rustls => "rustls",
             Self::BoringUtls => "boringssl-utls",
             Self::CustomTls13 => "custom-tls13",
-            Self::OpenSslLegacy => "openssl-legacy",
         }
     }
     pub fn supported_versions(self) -> &'static [TlsVersion] {
         match self {
             Self::Rustls | Self::BoringUtls => &[TlsVersion::V13, TlsVersion::V12],
             Self::CustomTls13 => &[TlsVersion::V13],
-            Self::OpenSslLegacy => &[
-                TlsVersion::V13,
-                TlsVersion::V12,
-                TlsVersion::V11,
-                TlsVersion::V10,
-            ],
         }
     }
 }
@@ -499,7 +487,7 @@ pub fn resolve(
     // before any byte: ECH (rustls client, no secrets),
     // Vision splice (record-layer takeover), fragment (the
     // wrapping stream is not the bare TCP socket kTLS needs),
-    // the QUIC/config entry, legacy versions, non-Linux.
+    // the QUIC/config entry, non-Linux.
     let kernel = tls.kernel_tx || tls.kernel_rx;
     if kernel {
         if !cfg!(target_os = "linux") {
@@ -635,7 +623,7 @@ pub fn resolve(
     // Backend selection by capability. Deterministic and
     // total: the same config always lands on the same backend,
     // and a handshake failure never re-enters this function.
-    let mut backend = if entry == EntryKind::RustlsConfig {
+    let backend = if entry == EntryKind::RustlsConfig {
         TlsBackend::Rustls
     } else if reality || vision || utls || kernel {
         let boring_candidate = utls
@@ -651,10 +639,7 @@ pub fn resolve(
     } else {
         TlsBackend::Rustls
     };
-    if versions.needs_legacy() {
-        backend = TlsBackend::OpenSslLegacy;
-    }
-    if let Some(preference) = context.backend_preference {
+    let backend = if let Some(preference) = context.backend_preference {
         if preference != backend {
             problems.push(format!(
                 "backend {} requested but this config requires {} (no backend swap)",
@@ -662,11 +647,20 @@ pub fn resolve(
                 backend.name()
             ));
         }
-        backend = preference;
-    }
-    if versions.needs_legacy() {
-        // The legacy backend honors none of these; listing
-        // them together beats silently dropping one.
+        preference
+    } else {
+        backend
+    };
+    if versions.below_tls12() {
+        // TLS 1.0/1.1 support was removed: explicit error on
+        // every entry (TCP, QUIC/rustls-config, fingerprint,
+        // REALITY, Vision, ECH, kTLS), never a silent raise
+        // of the bound to 1.2. Conflicting fields are listed
+        // together with it instead of being dropped.
+        problems.push(
+            crate::tls::unsupported_tls_version_error(&tls.min_version, &tls.max_version)
+                .to_string(),
+        );
         for (field, present) in [
             ("ech", ech),
             ("utls", utls),
@@ -676,22 +670,9 @@ pub fn resolve(
         ] {
             if present {
                 problems.push(format!(
-                    "{field} cannot be combined with min_version/max_version 1.0/1.1 (legacy TLS backend)"
+                    "{field} cannot be combined with min_version/max_version 1.0/1.1 (TLS 1.0/1.1 unsupported, minimum TLS 1.2)"
                 ));
             }
-        }
-        if entry == EntryKind::RustlsConfig {
-            // QUIC/DTLS/synchronous rustls configs never reach
-            // the legacy backend, feature or not.
-            problems.push(
-                "min_version/max_version 1.0/1.1 unimplemented on the rustls/QUIC config path (minimum TLS 1.2; TLS 1.0/1.1 needs the `legacy-tls` Cargo feature (sing-box-transport, forwarded by sing-box-box/-ffi) and the TCP client path)"
-                    .into(),
-            );
-        } else if !cfg!(feature = "legacy-tls") {
-            problems.push(
-                crate::tls::legacy_tls_unavailable_error(&tls.min_version, &tls.max_version)
-                    .to_string(),
-            );
         }
     }
     if backend == TlsBackend::CustomTls13 {
@@ -835,21 +816,15 @@ pub fn resolve(
 }
 
 /// Server-side version resolution (inbound): same range
-/// rules; an explicit TLS 1.0/1.1 bound resolves to the
-/// legacy backend's versions when the feature is compiled
-/// in (the TCP accept path dispatches there) and errors
-/// naming the feature otherwise. The rustls server config
-/// path rejects legacy bounds separately.
+/// rules; an explicit TLS 1.0/1.1 bound errors explicitly
+/// (support removed, minimum TLS 1.2).
 pub fn resolve_server_versions(
     min_version: &str,
     max_version: &str,
 ) -> Result<Vec<TlsVersion>, CoreError> {
     let range = VersionRange::parse(min_version, max_version)?;
-    if range.needs_legacy() {
-        if cfg!(feature = "legacy-tls") {
-            return Ok(range.offered(TlsBackend::OpenSslLegacy.supported_versions()));
-        }
-        return Err(crate::tls::legacy_tls_unavailable_error(
+    if range.below_tls12() {
+        return Err(crate::tls::unsupported_tls_version_error(
             min_version,
             max_version,
         ));
@@ -873,6 +848,12 @@ pub fn resolve_reality_server_versions(
     max_version: &str,
 ) -> Result<Vec<TlsVersion>, CoreError> {
     let range = VersionRange::parse(min_version, max_version)?;
+    if range.below_tls12() {
+        return Err(crate::tls::unsupported_tls_version_error(
+            min_version,
+            max_version,
+        ));
+    }
     if range.max.is_some_and(|max| max < TlsVersion::V13) {
         return Err(msg(format!(
             "tls: max_version {} with reality server (TLS 1.3 only)",
@@ -1078,45 +1059,45 @@ mod tests {
     }
 
     #[test]
-    fn legacy_versions_resolve_to_openssl_backend() {
-        // An explicit 1.0/1.1 bound in either position hits
-        // the legacy backend: with the feature it resolves
-        // there (offered = configured range on OpenSSL),
-        // without it the pre-handshake error names the
-        // feature. Empty/default bounds never hit it.
-        for (options, offered) in [
-            (tls("", "1.1"), vec![TlsVersion::V11, TlsVersion::V10]),
-            (tls("1.0", "1.1"), vec![TlsVersion::V11, TlsVersion::V10]),
-            (
-                tls("1.0", "1.3"),
-                vec![
-                    TlsVersion::V13,
-                    TlsVersion::V12,
-                    TlsVersion::V11,
-                    TlsVersion::V10,
-                ],
-            ),
-            (
-                tls("1.1", ""),
-                vec![TlsVersion::V13, TlsVersion::V12, TlsVersion::V11],
-            ),
+    fn below_tls12_versions_error_explicitly() {
+        // TLS 1.0/1.1 support was removed: an explicit 1.0/1.1
+        // bound in either position is a pre-handshake error
+        // stating the minimum is TLS 1.2, with no hint to
+        // enable a feature and no silent raise to 1.2. Empty
+        // and 1.2/1.3 bounds resolve normally (default minimum
+        // stays TLS 1.2).
+        for (options, field) in [
+            (tls("", "1.1"), "max_version 1.1"),
+            (tls("1.0", "1.1"), "min_version 1.0"),
+            (tls("1.0", "1.3"), "min_version 1.0"),
+            (tls("1.1", ""), "min_version 1.1"),
+            (tls("1.0", "1.2"), "min_version 1.0"),
         ] {
-            if cfg!(feature = "legacy-tls") {
-                let resolved = resolve_tcp(&options).unwrap();
-                assert_eq!(resolved.backend, TlsBackend::OpenSslLegacy);
-                assert_eq!(resolved.offered_versions, offered);
-            } else {
-                let err = resolve_tcp(&options).unwrap_err().to_string();
-                assert!(err.contains("requires the `legacy-tls`"), "{err}");
-                assert!(err.contains("openssl-legacy"), "{err}");
-            }
+            let err = resolve_tcp(&options).unwrap_err().to_string();
+            assert!(err.contains(field), "{err}");
+            assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+            assert!(err.contains("minimum TLS version is 1.2"), "{err}");
+            assert!(!err.contains("legacy-tls"), "{err}");
+            assert!(!err.contains("Cargo feature"), "{err}");
         }
-        // Legacy conflicts error in both build flavors.
+        for (min, max, offered) in [
+            ("", "", vec![TlsVersion::V13, TlsVersion::V12]),
+            ("1.2", "1.3", vec![TlsVersion::V13, TlsVersion::V12]),
+            ("1.2", "1.2", vec![TlsVersion::V12]),
+            ("1.3", "1.3", vec![TlsVersion::V13]),
+            ("", "1.2", vec![TlsVersion::V12]),
+            ("1.2", "", vec![TlsVersion::V13, TlsVersion::V12]),
+        ] {
+            let resolved = resolve_tcp(&tls(min, max)).unwrap();
+            assert_eq!(resolved.offered_versions, offered, "{min}/{max}");
+        }
+        // Conflicts are listed together with the version error.
         let mut options = utls("chrome");
         options.min_version = "1.0".into();
         let err = resolve_tcp(&options).unwrap_err().to_string();
         assert!(err.contains("utls cannot be combined"), "{err}");
-        // The QUIC/rustls-config entry never reaches legacy.
+        assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+        // The QUIC/rustls-config entry errors the same way.
         let err = resolve(
             &tls("1.0", ""),
             "example.com",
@@ -1124,26 +1105,26 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("rustls/QUIC config path"), "{err}");
-        assert!(err.contains("legacy-tls"), "{err}");
-        // Server resolution follows the same feature gate.
-        if cfg!(feature = "legacy-tls") {
-            assert_eq!(
-                resolve_server_versions("", "1.1").unwrap(),
-                [TlsVersion::V11, TlsVersion::V10]
-            );
-        } else {
-            let err = resolve_server_versions("", "1.1").unwrap_err().to_string();
-            assert!(err.contains("requires the `legacy-tls`"), "{err}");
+        assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+        assert!(!err.contains("legacy-tls"), "{err}");
+        // Server and REALITY-server resolution error the same
+        // way; 1.2/1.3 server bounds resolve normally.
+        for (min, max) in [("", "1.1"), ("1.0", ""), ("1.0", "1.3")] {
+            let err = resolve_server_versions(min, max).unwrap_err().to_string();
+            assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+            let err = resolve_reality_server_versions(min, max)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
         }
-        // An explicit legacy preference without an explicit
-        // legacy bound is a swap request and errors.
-        let mut context = ResolveContext::tcp(false);
-        context.backend_preference = Some(TlsBackend::OpenSslLegacy);
-        let err = resolve(&tls("", ""), "example.com", &context)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no backend swap"), "{err}");
+        assert_eq!(
+            resolve_server_versions("", "").unwrap(),
+            [TlsVersion::V13, TlsVersion::V12]
+        );
+        assert_eq!(
+            resolve_server_versions("1.2", "1.2").unwrap(),
+            [TlsVersion::V12]
+        );
     }
 
     #[test]
@@ -1310,12 +1291,13 @@ mod tests {
         // 1.3/1.2 reject at config/resolve stage.
         let err = case("1.3", "1.2").unwrap_err().to_string();
         assert!(err.contains("greater than"), "{err}");
-        // 1.0/1.3 on the uTLS path reject: an explicit legacy
-        // bound routes to the OpenSSL backend, which cannot
-        // combine with a fingerprint (no silent drop, no
-        // backend swap). Plain 1.0/1.3 resolves to legacy.
+        // 1.0/1.3 rejects on every path: TLS 1.0/1.1 support
+        // was removed (no silent drop, no backend swap, no
+        // silent raise of the floor to 1.2).
         let err = case("1.0", "1.3").unwrap_err().to_string();
         assert!(err.contains("utls cannot be combined"), "{err}");
+        assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+        assert!(resolve_tcp(&tls("1.0", "1.3")).is_err());
     }
 
     #[test]
@@ -1449,31 +1431,19 @@ mod tests {
                 offered: &[TlsVersion::V13],
             },
             Row {
-                name: "legacy max1.1",
+                // TLS 1.0/1.1 support removed: explicit error.
+                name: "max1.1 unsupported",
                 options: tls("", "1.1"),
                 vision: false,
-                backend: if cfg!(feature = "legacy-tls") {
-                    Some(TlsBackend::OpenSslLegacy)
-                } else {
-                    None
-                },
-                offered: &[TlsVersion::V11, TlsVersion::V10],
+                backend: None,
+                offered: &[],
             },
             Row {
-                name: "min1.0 max1.3 legacy range",
+                name: "min1.0 max1.3 unsupported",
                 options: tls("1.0", "1.3"),
                 vision: false,
-                backend: if cfg!(feature = "legacy-tls") {
-                    Some(TlsBackend::OpenSslLegacy)
-                } else {
-                    None
-                },
-                offered: &[
-                    TlsVersion::V13,
-                    TlsVersion::V12,
-                    TlsVersion::V11,
-                    TlsVersion::V10,
-                ],
+                backend: None,
+                offered: &[],
             },
         ];
         for row in rows {
@@ -1521,20 +1491,12 @@ mod tests {
         options.spoof_method = "wrong-ack".into();
         if cfg!(any(target_os = "linux", target_os = "android")) {
             assert_eq!(resolve_tcp(&options).unwrap().backend, TlsBackend::Rustls);
-            // Legacy range + spoof: legacy backend, spoof
-            // still wraps its stream.
-            let mut legacy = options.clone();
-            legacy.min_version = "1.0".into();
-            if cfg!(feature = "legacy-tls") {
-                assert_eq!(
-                    resolve_tcp(&legacy).unwrap().backend,
-                    TlsBackend::OpenSslLegacy
-                );
-            } else {
-                let err = resolve_tcp(&legacy).unwrap_err().to_string();
-                assert!(err.contains("legacy-tls"), "{err}");
-                assert!(!err.contains("spoof"), "{err}");
-            }
+            // Below-1.2 range + spoof: explicit unsupported
+            // version error before any injection.
+            let mut below = options.clone();
+            below.min_version = "1.0".into();
+            let err = resolve_tcp(&below).unwrap_err().to_string();
+            assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
         } else {
             assert!(resolve_tcp(&options).is_err());
         }
