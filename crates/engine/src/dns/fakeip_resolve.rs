@@ -149,6 +149,7 @@ impl Engine {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve_domain_inner(
         self: &Arc<Self>,
         domain: &str,
