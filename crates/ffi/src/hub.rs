@@ -425,6 +425,29 @@ fn handle_message(session: &Arc<Session>, bytes: &[u8]) {
 // same registry, so destroy can wait for in-flight calls to
 // drain instead of freeing under them (the drain the JNI
 // layer used to do per handle).
+//
+// Ownership and concurrency rules (binding):
+// - Between `register_handle` and `retire_handle` the
+//   registry is the sole owner of the pointer. The host
+//   holds only the id (hub) or the raw pointer as a borrowed
+//   token (shim); it never frees the pointee itself.
+// - `acquire_handle` either takes an in-flight slot before
+//   retire marks the entry retired — retire then waits for
+//   that slot's guard to drop — or it fails. Checking
+//   `retired` and incrementing `in_flight` happen under the
+//   entry state lock, the same lock retire marks `retired`
+//   under, so there is no window where retire can observe a
+//   zero count while an acquisition is still landing.
+// - Exactly one `retire_handle` call claims destruction
+//   (removing the id from the registry); it marks the entry
+//   retired, waits for the in-flight count to drain to
+//   zero, and returns the pointer. Only that caller frees
+//   the pointee, exactly once. Every later acquire/retire
+//   on the id fails, so a second destroy cannot double-free.
+// - Re-registering a pointer that is still registered (the
+//   address was reused) supersedes the old entry: the old
+//   id stops acquiring and can no longer retire/free, while
+//   guards already held on it still drain normally.
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -435,20 +458,31 @@ pub(crate) enum HandleKind {
     RuleSetUpdateTask,
 }
 
+struct HandleState {
+    in_flight: usize,
+    retired: bool,
+}
+
 struct HandleEntry {
     ptr: usize,
     kind: HandleKind,
-    in_flight: Mutex<usize>,
+    state: Mutex<HandleState>,
     drained: Condvar,
+}
+
+impl HandleEntry {
+    fn mark_retired(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).retired = true;
+    }
 }
 
 pub(crate) struct InFlightGuard(Arc<HandleEntry>);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let mut count = self.0.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        *count -= 1;
-        if *count == 0 {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight -= 1;
+        if state.in_flight == 0 {
             self.0.drained.notify_all();
         }
     }
@@ -474,6 +508,11 @@ fn registry() -> &'static Mutex<Registry> {
 
 pub(crate) fn register_handle(ptr: usize, kind: HandleKind) -> u64 {
     let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old_id) = registry.by_ptr.get(&ptr).copied() {
+        if let Some(old) = registry.by_id.remove(&old_id) {
+            old.mark_retired();
+        }
+    }
     registry.next += 1;
     let id = registry.next;
     registry.by_id.insert(
@@ -481,7 +520,10 @@ pub(crate) fn register_handle(ptr: usize, kind: HandleKind) -> u64 {
         Arc::new(HandleEntry {
             ptr,
             kind,
-            in_flight: Mutex::new(0),
+            state: Mutex::new(HandleState {
+                in_flight: 0,
+                retired: false,
+            }),
             drained: Condvar::new(),
         }),
     );
@@ -499,7 +541,9 @@ pub(crate) fn handle_id_of_ptr(ptr: usize) -> Option<u64> {
 }
 
 /// Acquire an in-flight slot on a handle id. `None` = unknown
-/// id, wrong kind, or already retired for destroy.
+/// id, wrong kind, or already retired for destroy. While the
+/// guard lives, retire cannot return, so the pointer stays
+/// valid for the whole call.
 pub(crate) fn acquire_handle(id: u64, kind: HandleKind) -> Option<(usize, InFlightGuard)> {
     let entry = registry()
         .lock()
@@ -510,19 +554,32 @@ pub(crate) fn acquire_handle(id: u64, kind: HandleKind) -> Option<(usize, InFlig
     if entry.kind != kind {
         return None;
     }
-    *entry.in_flight.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.retired {
+        return None;
+    }
+    state.in_flight += 1;
+    drop(state);
     Some((entry.ptr, InFlightGuard(entry)))
 }
 
-/// Same, resolved from a raw pointer (C shim path).
+/// Same, resolved from a raw pointer (C shim path). The
+/// pointer is only a lookup token: unknown, retired, or
+/// wrong-kind pointers acquire nothing.
 pub(crate) fn acquire_handle_ptr(ptr: usize, kind: HandleKind) -> Option<InFlightGuard> {
     let id = handle_id_of_ptr(ptr)?;
-    acquire_handle(id, kind).map(|(_, guard)| guard)
+    let (acquired, guard) = acquire_handle(id, kind)?;
+    if acquired != ptr {
+        return None;
+    }
+    Some(guard)
 }
 
-/// Retire a handle for destroy: new acquisitions fail, then
-/// wait for in-flight calls to drain. Returns the pointer to
-/// free, or `None` for an unknown id / wrong kind.
+/// Retire a handle for destroy: claim destruction, refuse
+/// new acquisitions, then wait for in-flight calls to drain.
+/// Returns the pointer the caller must free (exactly once),
+/// or `None` for an unknown id / wrong kind / a handle
+/// another destroy already claimed.
 pub(crate) fn retire_handle(id: u64, kind: HandleKind) -> Option<usize> {
     let entry = {
         let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -531,12 +588,15 @@ pub(crate) fn retire_handle(id: u64, kind: HandleKind) -> Option<usize> {
             return None;
         }
         registry.by_id.remove(&id);
-        registry.by_ptr.remove(&entry.ptr);
+        if registry.by_ptr.get(&entry.ptr) == Some(&id) {
+            registry.by_ptr.remove(&entry.ptr);
+        }
         entry
     };
-    let mut count = entry.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-    while *count > 0 {
-        count = entry.drained.wait(count).unwrap_or_else(|e| e.into_inner());
+    let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.retired = true;
+    while state.in_flight > 0 {
+        state = entry.drained.wait(state).unwrap_or_else(|e| e.into_inner());
     }
     Some(entry.ptr)
 }
@@ -599,10 +659,138 @@ pub(crate) fn take_adopted_fd(id: u64) -> Option<Arc<std::os::fd::OwnedFd>> {
 /// The raw pointer behind a handle id, for the C shim
 /// returning `SbService*` / task pointers to legacy hosts.
 pub(crate) fn handle_ptr(id: u64) -> Option<usize> {
-    registry()
+    let entry = registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .by_id
         .get(&id)
-        .map(|entry| entry.ptr)
+        .cloned()?;
+    if entry
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retired
+    {
+        return None;
+    }
+    Some(entry.ptr)
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
+
+    /// Ownership rule: once `retire_handle` returns, the
+    /// caller may free the pointer, so no acquisition may
+    /// succeed (or still be held) after that point. Hammer
+    /// acquire from many threads while retiring: an
+    /// acquisition that observes the retired flag while
+    /// holding its guard proves retire returned under it.
+    #[test]
+    fn acquire_never_succeeds_after_retire_returns() {
+        for round in 0..200u32 {
+            let ptr = Box::into_raw(Box::new(round)) as usize;
+            let id = register_handle(ptr, HandleKind::HttpTask);
+            let retired = Arc::new(AtomicBool::new(false));
+            let violation = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::new(Barrier::new(17));
+            let mut threads = Vec::new();
+            for _ in 0..16 {
+                let retired = retired.clone();
+                let violation = violation.clone();
+                let barrier = barrier.clone();
+                threads.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    loop {
+                        match acquire_handle(id, HandleKind::HttpTask) {
+                            Some((acquired, _guard)) => {
+                                assert_eq!(acquired, ptr);
+                                // Retire cannot return while this
+                                // guard is held, so the flag must
+                                // stay clear for the whole hold.
+                                for _ in 0..2000 {
+                                    if retired.load(Ordering::SeqCst) {
+                                        violation.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
+                                    std::hint::spin_loop();
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }));
+            }
+            barrier.wait();
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            let freed = retire_handle(id, HandleKind::HttpTask);
+            retired.store(true, Ordering::SeqCst);
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(freed, Some(ptr), "round {round}");
+            // SAFETY: retired above and every guard dropped.
+            drop(unsafe { Box::from_raw(ptr as *mut u32) });
+            assert!(
+                !violation.load(Ordering::SeqCst),
+                "round {round}: acquisition held after retire returned (UAF window)"
+            );
+        }
+    }
+
+    #[test]
+    fn retire_waits_for_guards_and_claims_destroy_once() {
+        let ptr = Box::into_raw(Box::new(7u32)) as usize;
+        let id = register_handle(ptr, HandleKind::Service);
+        // Wrong kind neither acquires nor retires.
+        assert!(acquire_handle(id, HandleKind::HttpTask).is_none());
+        assert!(retire_handle(id, HandleKind::HttpTask).is_none());
+        let (acquired, guard) = acquire_handle(id, HandleKind::Service).unwrap();
+        assert_eq!(acquired, ptr);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let retirer = std::thread::spawn(move || {
+            let freed = retire_handle(id, HandleKind::Service);
+            done_tx.send(freed).unwrap();
+        });
+        // Retire must not return (and so the pointer must not
+        // be freed) while the guard is held.
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "retire returned while a guard was held"
+        );
+        drop(guard);
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Some(ptr)
+        );
+        retirer.join().unwrap();
+        // Destroy is claimed exactly once; later acquire and
+        // retire both fail instead of touching freed memory.
+        assert!(acquire_handle(id, HandleKind::Service).is_none());
+        assert!(retire_handle(id, HandleKind::Service).is_none());
+        // SAFETY: retired above and every guard dropped.
+        drop(unsafe { Box::from_raw(ptr as *mut u32) });
+    }
+
+    #[test]
+    fn reregistering_a_pointer_supersedes_the_old_id() {
+        let ptr = Box::into_raw(Box::new(9u32)) as usize;
+        let old_id = register_handle(ptr, HandleKind::HttpTask);
+        let new_id = register_handle(ptr, HandleKind::HttpTask);
+        assert_ne!(old_id, new_id);
+        assert!(acquire_handle(old_id, HandleKind::HttpTask).is_none());
+        assert!(retire_handle(old_id, HandleKind::HttpTask).is_none());
+        let (acquired, guard) = acquire_handle(new_id, HandleKind::HttpTask).unwrap();
+        assert_eq!(acquired, ptr);
+        drop(guard);
+        assert_eq!(retire_handle(new_id, HandleKind::HttpTask), Some(ptr));
+        // SAFETY: retired above and every guard dropped.
+        drop(unsafe { Box::from_raw(ptr as *mut u32) });
+    }
 }
