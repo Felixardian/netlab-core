@@ -127,7 +127,15 @@ typedef bool (*SbHubDeliverFn)(void *user_data, const uint8_t *data,
 /* Runs once when the core no longer holds the session. */
 typedef void (*SbHubReleaseFn)(void *user_data);
 
-/* Open a session delivering to a C callback. */
+/* Open a session delivering to a C callback, one message at
+ * a time in order on the session's delivery thread, no kernel
+ * lock held. The callback may reenter sbffi_hub_send/close
+ * (enqueue only) but must not block waiting for another
+ * message on its own session; blocking delays only this
+ * session's bounded queue (events drop past the bound, a
+ * response past the bound ends the session). Returning false
+ * ends the session; release runs on the delivery thread once
+ * the session ended and any delivery in progress returned. */
 uint64_t sbffi_hub_open_callback(SbHubDeliverFn deliver, void *user_data,
                                  SbHubReleaseFn release);
 
@@ -136,7 +144,8 @@ uint64_t sbffi_hub_open_callback(SbHubDeliverFn deliver, void *user_data,
  * payload_too_large with a null id; the session goes on. */
 int32_t sbffi_hub_send(uint64_t session, const uint8_t *data, size_t len);
 
-/* Close a session. Closing twice is harmless. */
+/* Close a session. Never blocks on the receiver; closing
+ * twice is harmless and closing inside the callback is safe. */
 void sbffi_hub_close(uint64_t session);
 
 #if defined(__unix__) || defined(__APPLE__)

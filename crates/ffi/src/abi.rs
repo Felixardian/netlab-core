@@ -237,10 +237,18 @@ pub extern "C" fn sbffi_hub_open(port: i64) -> u64 {
 }
 
 /// Open a session whose messages go to `deliver` with
-/// `user_data`, one at a time on a kernel thread; the bytes
-/// are valid only during the call. `deliver` returning false
-/// ends the session. `release`, when set, runs with
-/// `user_data` once the core no longer holds the session.
+/// `user_data`, one at a time in order on the session's own
+/// delivery thread, with no kernel lock held; the bytes are
+/// valid only during the call. `deliver` may reenter
+/// `sbffi_hub_send`/`sbffi_hub_close` (they only enqueue),
+/// but must not block waiting for another message on its
+/// own session. Blocking in `deliver` delays only this
+/// session: outgoing messages queue (bounded; events drop
+/// past the bound, a response past the bound ends the
+/// session). `deliver` returning false ends the session.
+/// `release`, when set, runs with `user_data` on the
+/// delivery thread once the session has ended and any
+/// delivery in progress has returned.
 ///
 /// # Safety
 /// The callbacks must be safe to call from any thread with
@@ -280,8 +288,10 @@ pub unsafe extern "C" fn sbffi_hub_send(session: u64, data: *const u8, len: usiz
     hub_guarded(move || i32::from(crate::hub::hub().send(session, message)))
 }
 
-/// Close a session: subscriptions drop, in-flight responses
-/// are discarded. Closing twice is harmless.
+/// Close a session: subscriptions drop, queued and
+/// in-flight responses are discarded. Never blocks on the
+/// receiver. Closing twice is harmless, and closing from
+/// inside the receiver is safe.
 #[no_mangle]
 pub extern "C" fn sbffi_hub_close(session: u64) {
     hub_guarded(|| crate::hub::hub().close(session));

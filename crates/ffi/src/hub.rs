@@ -24,7 +24,7 @@
 
 #[allow(unused_imports)]
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, OnceLock};
 
@@ -33,6 +33,14 @@ pub(crate) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// Most requests one session may have in flight at once;
 /// further requests are answered `unavailable` immediately.
 pub(crate) const MAX_INFLIGHT: usize = 64;
+/// Most outgoing messages queued for one session's receiver.
+/// Events past the bound are dropped; a response past the
+/// bound ends the session (the host is not consuming), so a
+/// slow receiver can neither block the engine nor grow
+/// memory without limit.
+pub(crate) const MAX_OUTBOX_MESSAGES: usize = 1024;
+/// Most outgoing bytes queued for one session's receiver.
+pub(crate) const MAX_OUTBOX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Event topics a session can subscribe to with `events.watch`.
 pub(crate) const EVENT_TOPICS: &[&str] = &[
@@ -46,6 +54,16 @@ pub(crate) const EVENT_TOPICS: &[&str] = &[
 /// Where one session's outgoing messages go. Returning `false`
 /// says the host is gone: the session ends and its
 /// subscriptions are dropped.
+///
+/// Delivery contract (binding): `deliver` runs serially on
+/// the session's own delivery thread, in enqueue order, with
+/// no kernel lock held. It may reenter the hub
+/// (`sbffi_hub_send` / `sbffi_hub_close` on any session,
+/// including its own): such calls only enqueue and return.
+/// It must not block waiting for another message on its own
+/// session — that message is queued behind this delivery.
+/// Blocking in `deliver` delays only this session's queue;
+/// senders, the engine, and other sessions never wait on it.
 pub trait Receiver: Send + 'static {
     fn deliver(&mut self, message: Vec<u8>) -> bool;
 }
@@ -132,30 +150,180 @@ pub(crate) struct CallCtx {
     pub(crate) script_handler: Option<(Option<SbScriptNotificationFn>, usize)>,
 }
 
+/// One session's outgoing queue. The session's delivery
+/// thread is the sole owner of the receiver and the only
+/// thread that calls it; everyone else only enqueues here,
+/// so no lock is ever held across a host callback and a
+/// slow receiver blocks only its own queue.
+struct Outbox {
+    state: Mutex<OutboxState>,
+    ready: Condvar,
+}
+
+struct OutboxState {
+    queue: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    closed: bool,
+}
+
+impl Outbox {
+    fn new() -> Arc<Outbox> {
+        Arc::new(Outbox {
+            state: Mutex::new(OutboxState {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
+    /// Enqueue a response/control message. `false` = the
+    /// session is closed, or the queue is full and the
+    /// session has been ended rather than dropping a
+    /// response silently or blocking the sender.
+    fn enqueue(&self, message: Vec<u8>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return false;
+        }
+        if state.queue.len() >= MAX_OUTBOX_MESSAGES
+            || state.queued_bytes + message.len() > MAX_OUTBOX_BYTES
+        {
+            state.closed = true;
+            state.queue.clear();
+            state.queued_bytes = 0;
+            self.ready.notify_all();
+            return false;
+        }
+        state.queued_bytes += message.len();
+        state.queue.push_back(message);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Enqueue an event notification. Events are lossy under
+    /// backpressure: past the bound the event is dropped and
+    /// the session stays alive. `false` only when closed.
+    fn enqueue_event(&self, message: Vec<u8>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return false;
+        }
+        if state.queue.len() < MAX_OUTBOX_MESSAGES
+            && state.queued_bytes + message.len() <= MAX_OUTBOX_BYTES
+        {
+            state.queued_bytes += message.len();
+            state.queue.push_back(message);
+            self.ready.notify_one();
+        }
+        true
+    }
+
+    /// End the session: queued messages are discarded, the
+    /// delivery thread exits after any delivery already in
+    /// progress, and the receiver (with its release callback)
+    /// is dropped on that thread.
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.queue.clear();
+        state.queued_bytes = 0;
+        self.ready.notify_all();
+    }
+
+    /// Next message for the delivery thread, or `None` once
+    /// the session is closed and the queue discarded.
+    fn next(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(message) = state.queue.pop_front() {
+                state.queued_bytes -= message.len();
+                return Some(message);
+            }
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 pub(crate) struct Session {
     id: u64,
-    receiver: Mutex<Box<dyn Receiver>>,
+    outbox: Arc<Outbox>,
     topics: Mutex<HashSet<String>>,
-    closed: AtomicBool,
     inflight: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl Session {
+    /// Create a session and start its delivery thread, which
+    /// takes sole ownership of `receiver`. `None` when the
+    /// thread cannot be spawned (the receiver is dropped,
+    /// running its release callback).
+    fn start(id: u64, mut receiver: Box<dyn Receiver>) -> Option<Arc<Session>> {
+        let outbox = Outbox::new();
+        let session = Arc::new(Session {
+            id,
+            outbox: outbox.clone(),
+            topics: Mutex::new(HashSet::new()),
+            inflight: Mutex::new(HashMap::new()),
+        });
+        let spawned = std::thread::Builder::new()
+            .name(format!("sbffi-hub-deliver-{id}"))
+            .spawn(move || loop {
+                let Some(message) = outbox.next() else {
+                    return;
+                };
+                // No lock is held here: the receiver may
+                // reenter the hub, and however long it blocks,
+                // only this session's queue waits. A panicking
+                // receiver ends the session like a `false`
+                // return instead of leaving a zombie queue.
+                let delivered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    receiver.deliver(message)
+                }));
+                if !matches!(delivered, Ok(true)) {
+                    outbox.shutdown();
+                    hub().close(id);
+                    return;
+                }
+            });
+        match spawned {
+            Ok(_) => Some(session),
+            Err(_) => None,
+        }
+    }
+
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        self.outbox.is_closed()
     }
 
-    /// Deliver one message; `false` when the host is gone.
+    /// Queue one response/control message for delivery;
+    /// never blocks on the receiver. `false` when the
+    /// session is closed or its queue overflowed (which
+    /// ends the session).
     pub(crate) fn deliver(&self, message: Vec<u8>) -> bool {
-        if self.is_closed() {
-            return false;
-        }
-        let mut receiver = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
-        receiver.deliver(message)
+        self.outbox.enqueue(message)
+    }
+
+    /// Queue one event notification; dropped under
+    /// backpressure instead of blocking or ending the
+    /// session. `false` only when the session is closed.
+    pub(crate) fn deliver_event(&self, message: Vec<u8>) -> bool {
+        self.outbox.enqueue_event(message)
+    }
+
+    fn shutdown(&self) {
+        self.outbox.shutdown();
     }
 
     pub(crate) fn topics(&self) -> Vec<String> {
@@ -203,17 +371,15 @@ pub fn hub() -> &'static Hub {
 }
 
 impl Hub {
-    /// Open a session delivering to `receiver`. The id is
-    /// never 0.
+    /// Open a session delivering to `receiver` on its own
+    /// delivery thread. The id is never 0; 0 means the
+    /// delivery thread could not be spawned and the
+    /// receiver was dropped (release ran).
     pub fn open(&self, receiver: Box<dyn Receiver>) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let session = Arc::new(Session {
-            id,
-            receiver: Mutex::new(receiver),
-            topics: Mutex::new(HashSet::new()),
-            closed: AtomicBool::new(false),
-            inflight: Mutex::new(HashMap::new()),
-        });
+        let Some(session) = Session::start(id, receiver) else {
+            return 0;
+        };
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -256,8 +422,12 @@ impl Hub {
         true
     }
 
-    /// End a session: subscriptions drop, in-flight responses
-    /// are discarded. Closing twice is harmless.
+    /// End a session: subscriptions drop, queued and
+    /// in-flight responses are discarded. Never blocks on
+    /// the receiver; a delivery already in progress finishes
+    /// first, then the receiver is dropped (release runs) on
+    /// the delivery thread. Closing twice is harmless, and
+    /// closing from inside the receiver is safe.
     pub fn close(&self, session_id: u64) {
         if let Some(session) = self
             .sessions
@@ -265,7 +435,7 @@ impl Hub {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session_id)
         {
-            session.closed.store(true, Ordering::SeqCst);
+            session.shutdown();
         }
     }
 
@@ -306,9 +476,9 @@ fn respond_error(session: &Session, id: &Value, error: &HubError) {
 }
 
 /// Emit an event notification to every subscribed session.
-/// Delivery happens outside every lock: a log sink calling
-/// this may run on an engine worker while the host's
-/// receiver queues work elsewhere.
+/// Enqueue-only: a log sink calling this on an engine
+/// worker never blocks on a host receiver, however slow;
+/// events past a session's queue bound are dropped.
 pub(crate) fn emit_event(topic: &str, params: Value) {
     let message = json!({
         "jsonrpc": "2.0",
@@ -318,7 +488,7 @@ pub(crate) fn emit_event(topic: &str, params: Value) {
     .to_string()
     .into_bytes();
     for session in hub().snapshot_sessions() {
-        if session.wants(topic) && !session.deliver(message.clone()) {
+        if session.wants(topic) && !session.deliver_event(message.clone()) {
             hub().close(session.id);
         }
     }
@@ -884,15 +1054,23 @@ mod dispatch_panic_tests {
         }
     }
 
+    fn wait_inbox(inbox: &Arc<Mutex<Vec<Value>>>, count: usize) -> Vec<Value> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            {
+                let inbox = inbox.lock().unwrap();
+                if inbox.len() >= count {
+                    return inbox.clone();
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "delivery timeout");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn test_session() -> (Arc<Session>, Arc<Mutex<Vec<Value>>>) {
         let inbox = Arc::new(Mutex::new(Vec::new()));
-        let session = Arc::new(Session {
-            id: u64::MAX,
-            receiver: Mutex::new(Box::new(Collect(inbox.clone()))),
-            topics: Mutex::new(HashSet::new()),
-            closed: AtomicBool::new(false),
-            inflight: Mutex::new(HashMap::new()),
-        });
+        let session = Session::start(u64::MAX, Box::new(Collect(inbox.clone()))).unwrap();
         (session, inbox)
     }
 
@@ -905,7 +1083,7 @@ mod dispatch_panic_tests {
             |_, _, _| panic!("kaboom"),
         );
         {
-            let inbox = inbox.lock().unwrap();
+            let inbox = wait_inbox(&inbox, 1);
             assert_eq!(inbox.len(), 1, "exactly one response: {inbox:?}");
             assert_eq!(inbox[0]["id"], 7);
             assert_eq!(inbox[0]["error"]["data"]["kind"], "internal");
@@ -930,7 +1108,7 @@ mod dispatch_panic_tests {
             br#"{"jsonrpc":"2.0","id":7,"method":"core.hello","params":{}}"#,
             |_, _, _| Ok(json!({"ok": true})),
         );
-        let inbox = inbox.lock().unwrap();
+        let inbox = wait_inbox(&inbox, 2);
         assert_eq!(inbox.len(), 2);
         assert_eq!(inbox[1]["id"], 7);
         assert_eq!(inbox[1]["result"], json!({"ok": true}));
@@ -946,5 +1124,130 @@ mod dispatch_panic_tests {
         );
         assert!(inbox.lock().unwrap().is_empty());
         assert!(session.inflight.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod outbox_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    struct Blocked {
+        entered: std::sync::mpsc::Sender<()>,
+        unblock: Mutex<std::sync::mpsc::Receiver<()>>,
+        dropped: Arc<AtomicBool>,
+        seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Receiver for Blocked {
+        fn deliver(&mut self, message: Vec<u8>) -> bool {
+            self.seen.lock().unwrap().push(message);
+            let _ = self.entered.send(());
+            let _ = self.unblock.lock().unwrap().recv();
+            true
+        }
+    }
+
+    impl Drop for Blocked {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !check() {
+            assert!(std::time::Instant::now() < deadline, "timeout: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn slow_receiver_events_drop_and_response_overflow_ends_session() {
+        let (entered_tx, entered) = channel::<()>();
+        let (unblock_tx, unblock_rx) = channel::<()>();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let session = Session::start(
+            u64::MAX - 1,
+            Box::new(Blocked {
+                entered: entered_tx,
+                unblock: Mutex::new(unblock_rx),
+                dropped: dropped.clone(),
+                seen: seen.clone(),
+            }),
+        )
+        .unwrap();
+        // First message occupies the delivery thread.
+        assert!(session.deliver(b"first".to_vec()));
+        entered
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        // Fill the queue with events: enqueue never blocks,
+        // events past the bound drop, session stays alive.
+        for _ in 0..MAX_OUTBOX_MESSAGES + 100 {
+            assert!(session.deliver_event(b"event".to_vec()));
+        }
+        assert!(!session.is_closed());
+        // A response that cannot queue ends the session
+        // explicitly instead of blocking or dropping silently.
+        assert!(!session.deliver(b"response".to_vec()));
+        assert!(session.is_closed());
+        assert!(!session.deliver_event(b"event".to_vec()));
+        // Release the blocked delivery: the queue was
+        // discarded, the receiver is dropped (release runs).
+        let _ = unblock_tx.send(());
+        wait_until("receiver dropped", || dropped.load(Ordering::SeqCst));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    struct Gone(Arc<AtomicBool>);
+
+    impl Receiver for Gone {
+        fn deliver(&mut self, _message: Vec<u8>) -> bool {
+            false
+        }
+    }
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct Panics(Arc<AtomicBool>);
+
+    impl Receiver for Panics {
+        fn deliver(&mut self, _message: Vec<u8>) -> bool {
+            panic!("receiver boom");
+        }
+    }
+
+    impl Drop for Panics {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn receiver_false_or_panic_ends_session_and_drops_receiver() {
+        let gone_dropped = Arc::new(AtomicBool::new(false));
+        let panic_dropped = Arc::new(AtomicBool::new(false));
+        let receivers: Vec<Box<dyn Receiver>> = vec![
+            Box::new(Gone(gone_dropped.clone())),
+            Box::new(Panics(panic_dropped.clone())),
+        ];
+        for (index, receiver) in receivers.into_iter().enumerate() {
+            let session = Session::start(u64::MAX - 2 - index as u64, receiver).unwrap();
+            assert!(session.deliver(b"hello".to_vec()));
+            wait_until("session closed by receiver", || session.is_closed());
+            assert!(!session.deliver(b"again".to_vec()));
+        }
+        wait_until("gone receiver dropped", || {
+            gone_dropped.load(Ordering::SeqCst)
+        });
+        wait_until("panicking receiver dropped", || {
+            panic_dropped.load(Ordering::SeqCst)
+        });
     }
 }

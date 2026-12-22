@@ -1452,7 +1452,7 @@ fn start_status_ticker(params: &Value, session: Arc<crate::hub::Session>) {
                     "method": "events.status",
                     "params": {"service": service, "status": status},
                 });
-                if !session.deliver(message.to_string().into_bytes()) {
+                if !session.deliver_event(message.to_string().into_bytes()) {
                     crate::hub::hub().close(session.id());
                     return;
                 }
@@ -1464,7 +1464,7 @@ fn start_status_ticker(params: &Value, session: Arc<crate::hub::Session>) {
                     "method": "events.status",
                     "params": {"service": service, "error": error.message},
                 });
-                let _ = session.deliver(message.to_string().into_bytes());
+                let _ = session.deliver_event(message.to_string().into_bytes());
                 session.set_topics(&[], &["status".to_string()]);
                 return;
             }

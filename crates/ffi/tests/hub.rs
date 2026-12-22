@@ -626,3 +626,210 @@ fn shim_raw_pointers_are_validated_through_the_registry() {
         unsafe { sbffi_free_string(err) };
     }
 }
+
+// --- E5: session delivery must not hold a lock across the
+// host receiver, and a slow receiver must not block senders.
+
+struct ReentrantState {
+    session: std::sync::atomic::AtomicU64,
+    reentered: std::sync::atomic::AtomicBool,
+    inbox: Sender<Value>,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+unsafe extern "C" fn reentrant_deliver(
+    user_data: *mut c_void,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    // SAFETY: user_data is the boxed ReentrantState.
+    let state = unsafe { &*(user_data as *const ReentrantState) };
+    // SAFETY: bytes valid for the call.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let value: Value = serde_json::from_slice(bytes).expect("hub message is JSON");
+    let _ = state.inbox.send(value);
+    if !state
+        .reentered
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        // Reenter the hub synchronously from inside the
+        // receiver: an oversized message is answered
+        // payload_too_large on this very call stack, which
+        // must enqueue behind the current delivery instead
+        // of deadlocking on a delivery lock.
+        let oversize = vec![b'x'; 64 * 1024 * 1024 + 1];
+        let session = state.session.load(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: oversize buffer valid for the call.
+        let ok = unsafe { sbffi_hub_send(session, oversize.as_ptr(), oversize.len()) };
+        assert_eq!(ok, 1);
+    }
+    true
+}
+
+unsafe extern "C" fn reentrant_release(user_data: *mut c_void) {
+    // SAFETY: the boxed ReentrantState, released once.
+    let state = unsafe { Box::from_raw(user_data as *mut ReentrantState) };
+    state
+        .released
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[test]
+fn hub_receiver_may_reenter_hub_send() {
+    let (inbox_tx, inbox) = channel::<Value>();
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Box::into_raw(Box::new(ReentrantState {
+        session: std::sync::atomic::AtomicU64::new(0),
+        reentered: std::sync::atomic::AtomicBool::new(false),
+        inbox: inbox_tx,
+        released: released.clone(),
+    }));
+    // SAFETY: callbacks + user_data per contract.
+    let session = unsafe {
+        sbffi_hub_open_callback(
+            reentrant_deliver,
+            state as *mut c_void,
+            Some(reentrant_release),
+        )
+    };
+    assert_ne!(session, 0);
+    // SAFETY: state lives until release runs.
+    unsafe { &*state }
+        .session
+        .store(session, std::sync::atomic::Ordering::SeqCst);
+    let hello =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "core.hello", "params": {}}).to_string();
+    // SAFETY: hello bytes valid for the call.
+    assert_eq!(
+        unsafe { sbffi_hub_send(session, hello.as_ptr(), hello.len()) },
+        1
+    );
+    let first = inbox
+        .recv_timeout(Duration::from_secs(10))
+        .expect("hello response (reentrant receiver deadlocked?)");
+    assert_eq!(first["id"], 1);
+    let second = inbox
+        .recv_timeout(Duration::from_secs(10))
+        .expect("payload_too_large from reentrant send");
+    assert!(second["id"].is_null());
+    assert_eq!(second["error"]["data"]["kind"], "payload_too_large");
+    // Session still alive and ordered after the reentry.
+    let version =
+        json!({"jsonrpc": "2.0", "id": 2, "method": "core.version", "params": {}}).to_string();
+    // SAFETY: version bytes valid for the call.
+    assert_eq!(
+        unsafe { sbffi_hub_send(session, version.as_ptr(), version.len()) },
+        1
+    );
+    let third = inbox
+        .recv_timeout(Duration::from_secs(10))
+        .expect("version response");
+    assert_eq!(third["id"], 2);
+    sbffi_hub_close(session);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !released.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "release never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct SlowState {
+    inbox: Sender<Value>,
+    entered: Sender<()>,
+    unblock: Mutex<Receiver<()>>,
+    blocked_once: std::sync::atomic::AtomicBool,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+unsafe extern "C" fn slow_deliver(user_data: *mut c_void, data: *const u8, len: usize) -> bool {
+    // SAFETY: user_data is the boxed SlowState.
+    let state = unsafe { &*(user_data as *const SlowState) };
+    // SAFETY: bytes valid for the call.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let value: Value = serde_json::from_slice(bytes).expect("hub message is JSON");
+    if !state
+        .blocked_once
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        let _ = state.entered.send(());
+        // Block inside the receiver until the test lets go.
+        let _ = state.unblock.lock().unwrap().recv();
+    }
+    let _ = state.inbox.send(value);
+    true
+}
+
+unsafe extern "C" fn slow_release(user_data: *mut c_void) {
+    // SAFETY: the boxed SlowState, released once.
+    let state = unsafe { Box::from_raw(user_data as *mut SlowState) };
+    state
+        .released
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[test]
+fn hub_slow_receiver_blocks_only_its_own_session() {
+    let (inbox_tx, inbox) = channel::<Value>();
+    let (entered_tx, entered) = channel::<()>();
+    let (unblock_tx, unblock_rx) = channel::<()>();
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Box::into_raw(Box::new(SlowState {
+        inbox: inbox_tx,
+        entered: entered_tx,
+        unblock: Mutex::new(unblock_rx),
+        blocked_once: std::sync::atomic::AtomicBool::new(false),
+        released: released.clone(),
+    }));
+    // SAFETY: callbacks + user_data per contract.
+    let session =
+        unsafe { sbffi_hub_open_callback(slow_deliver, state as *mut c_void, Some(slow_release)) };
+    assert_ne!(session, 0);
+    let hello =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "core.hello", "params": {}}).to_string();
+    // SAFETY: hello bytes valid for the call.
+    assert_eq!(
+        unsafe { sbffi_hub_send(session, hello.as_ptr(), hello.len()) },
+        1
+    );
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("receiver never entered");
+
+    // While this session's receiver is blocked, an oversized
+    // send (answered synchronously on the caller's stack)
+    // must return promptly instead of queueing behind the
+    // receiver lock.
+    let (done_tx, done) = channel::<i32>();
+    std::thread::spawn(move || {
+        let oversize = vec![b'x'; 64 * 1024 * 1024 + 1];
+        // SAFETY: oversize buffer valid for the call.
+        let ok = unsafe { sbffi_hub_send(session, oversize.as_ptr(), oversize.len()) };
+        let _ = done_tx.send(ok);
+    });
+    let prompt = done.recv_timeout(Duration::from_secs(5));
+    if prompt.is_err() {
+        let _ = unblock_tx.send(());
+        panic!("oversized send blocked behind slow receiver");
+    }
+    assert_eq!(prompt.unwrap(), 1);
+
+    // Another session is unaffected.
+    let other = Client::open();
+    other.call_ok("core.hello", json!({}));
+
+    // Close returns promptly; release runs once the blocked
+    // delivery returns and the delivery thread exits.
+    sbffi_hub_close(session);
+    let _ = unblock_tx.send(());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !released.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "release never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The blocked hello response was delivered before close
+    // discarded the queued oversize error.
+    let first = inbox
+        .recv_timeout(Duration::from_secs(5))
+        .expect("hello response after unblock");
+    assert_eq!(first["id"], 1);
+}

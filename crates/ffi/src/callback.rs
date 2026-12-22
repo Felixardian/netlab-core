@@ -6,12 +6,14 @@ use crate::hub::Receiver;
 
 /// Delivers one message; the bytes are valid only during the
 /// call. Return `false` once the host is gone, which ends the
-/// session. May run on any kernel thread.
+/// session. Runs serially on the session's delivery thread
+/// with no kernel lock held; may reenter hub send/close.
 pub type SbHubDeliverFn =
     unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize) -> bool;
 
-/// Runs once with `user_data` when the core no longer holds
-/// the session (including immediately when opening failed).
+/// Runs once with `user_data` on the delivery thread when
+/// the session has ended (including immediately when
+/// opening failed).
 pub type SbHubReleaseFn = unsafe extern "C" fn(user_data: *mut c_void);
 
 pub(crate) struct CallbackReceiver {

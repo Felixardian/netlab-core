@@ -8,9 +8,10 @@ use crate::hub::Receiver;
 use std::os::fd::FromRawFd;
 
 /// Session receiver backed by a Kotlin object with
-/// `fun onMessage(message: String): Boolean`. Called on
-/// kernel threads; attaches as daemon like the platform
-/// callbacks so worker threads stay attached.
+/// `fun onMessage(message: String): Boolean`. Called
+/// serially on the session's delivery thread; attaches as
+/// daemon like the platform callbacks so the thread stays
+/// attached.
 pub(crate) struct JniReceiver {
     vm: JavaVM,
     object: GlobalRef,

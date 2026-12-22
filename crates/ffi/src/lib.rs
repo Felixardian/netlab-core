@@ -63,6 +63,14 @@
 //!   (owner lookup only).
 //! - No Rust panic crosses the boundary; panics are caught
 //!   and reported as errors.
+//! - Hub delivery runs on a per-session thread owning the
+//!   receiver, serially and in order, with no kernel lock
+//!   held across the host callback. The receiver may
+//!   reenter hub send/close (enqueue only) but must not
+//!   block waiting for another message on its own session;
+//!   a slow receiver delays only its own bounded queue
+//!   (events drop past the bound, a response past the bound
+//!   ends the session), never the engine or other sessions.
 
 #![allow(clippy::missing_safety_doc)]
 

@@ -28,9 +28,9 @@ Entry points (the whole host surface):
 | `sbffi_hub_set_platform_host(callbacks)` | Register the reverse platform callbacks (`SbPlatformCallbacks`: protect, openTun, getInterfaces, readWifiState, findConnectionOwner, send/cancelNotification, clearDnsCache, local DNS) once per process; NULL clears. `service.create` uses it unless params say `"platform":"none"` |
 | `sbffi_hub_init_dart_api(data)` | `Dart_InitializeApiDL` with `NativeApi.initializeApiDLData`, before the first Dart session |
 | `sbffi_hub_open(port)` | Open a session posting messages to a Dart `ReceivePort` as `Uint8List` |
-| `sbffi_hub_open_callback(deliver, user_data, release)` | Open a session delivering to a C callback; `deliver` returning false ends it, `release` runs when the core drops the session |
+| `sbffi_hub_open_callback(deliver, user_data, release)` | Open a session delivering to a C callback on the session's delivery thread (see delivery contract below); `deliver` returning false ends it, `release` runs on that thread once the session ended |
 | `sbffi_hub_send(session, data, len)` | Send one JSON message; 0 = no such session |
-| `sbffi_hub_close(session)` | Close a session (subscriptions drop, in-flight responses discarded) |
+| `sbffi_hub_close(session)` | Close a session (subscriptions drop, queued/in-flight responses discarded; never blocks on the receiver) |
 | `sbffi_hub_adopt_fd(fd)` | Hand over a TUN descriptor (ownership moves to the kernel); the returned handle is named by `tun.adoptFd` |
 
 Messages are JSON-RPC-2.0-shaped, one per send/deliver:
@@ -50,6 +50,16 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
 - Dispatch runs on a per-request thread (methods block:
   start/stop/urltest/refresh), so one slow method never
   stalls other requests or event delivery on the session.
+- Delivery runs on a per-session thread that solely owns
+  the receiver: messages arrive serially in enqueue order,
+  no kernel lock is held across the host callback, and the
+  callback may reenter `sbffi_hub_send`/`sbffi_hub_close`
+  (enqueue only) but must not block waiting for another
+  message on its own session. Senders and the engine never
+  wait on a receiver: outgoing messages queue up to 1024
+  messages / 64 MiB per session, events drop past the
+  bound, and a response past the bound ends the session
+  explicitly instead of blocking or dropping silently.
   At most 64 requests in flight per session; further
   requests are answered `unavailable` under their own id.
   A reused in-flight id is refused `invalid_request` with a
