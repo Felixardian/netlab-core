@@ -139,12 +139,143 @@ pub(crate) fn dispatch(method: &str, params: &Value, ctx: &CallCtx) -> HubResult
     }
 }
 
+/// Documented params per method (ffi/README.md method
+/// table). Unknown params are invalid_params instead of
+/// silently ignored (E14): a typo'd key used to run the
+/// method with defaults. Inert/removed methods are exempt
+/// (their params are ignored entirely, E13), as are
+/// unknown methods (method_not_found).
+fn allowed_params(method: &str) -> Option<&'static [&'static str]> {
+    Some(match method {
+        "config.check" => &["config"],
+        "config.format" => &["config"],
+        "config.hasTunInbound" => &["config"],
+        "config.modules" => &["config"],
+        "config.needsMitmCa" => &["config"],
+        "core.abiVersion" => &[],
+        "core.freeString" => &[],
+        "core.hello" => &[],
+        "core.unimplemented" => &["feature"],
+        "core.version" => &[],
+        "events.unwatch" => &["topics", "service"],
+        "events.watch" => &["topics", "service", "interval_ms"],
+        "httpTask.close" => &["task"],
+        "httpTask.create" => &[],
+        "httpTask.destroy" => &["task"],
+        "httpTask.profileGet" => &["task", "url", "user_agent"],
+        "ruleSetUpdateTask.close" => &["task"],
+        "ruleSetUpdateTask.destroy" => &["task"],
+        "ruleSetUpdateTask.join" => &["task"],
+        "ruleSetUpdateTask.run" => &["task"],
+        "service.clashMode" => &["service"],
+        "service.clearLogs" => &["service"],
+        "service.closeConnection" => &["service", "id"],
+        "service.closeConnections" => &["service"],
+        "service.connections" => &["service"],
+        "service.create" => &["config", "platform"],
+        "service.destroy" => &["service"],
+        "service.groups" => &["service"],
+        "service.outbounds" => &["service"],
+        "service.providerHealthCheck" => &["service", "tag"],
+        "service.providers" => &["service"],
+        "service.refreshPlatformState" => &["service"],
+        "service.refreshProvider" => &["service", "tag"],
+        "service.refreshRuleSet" => &["service", "tag"],
+        "service.reload" => &["service", "config"],
+        "service.ruleSets" => &["service"],
+        "service.selectOutbound" => &["service", "group", "member"],
+        "service.sendNotification" => &[
+            "service",
+            "identifier",
+            "type_name",
+            "type_id",
+            "title",
+            "body",
+            "open_url",
+        ],
+        "service.setClashMode" => &["service", "mode"],
+        "service.setVpnLifecycle" => &["service", "state", "routes_withdrawn"],
+        "service.setWorkingDirectory" => &["service", "directory"],
+        "service.start" => &["service"],
+        "service.startedAt" => &["service"],
+        "service.status" => &["service"],
+        "service.stop" => &["service"],
+        "service.updateDefaultInterface" => &[
+            "service",
+            "interface_name",
+            "interface_index",
+            "interface_type",
+            "is_expensive",
+            "is_constrained",
+        ],
+        "service.updateHostEnvironment" => &["service", "environment_json"],
+        "service.urlTest" => &["service", "group"],
+        "service.writeLog" => &["service", "level", "message"],
+        "tun.adoptFd" => &["service", "tag", "fd_handle"],
+        "ui.addConfigNodes" => &["config", "nodes", "default_profile"],
+        "ui.applyProviderSubscription" => &["config", "provider", "groups"],
+        "ui.applySubscriptionNodes" => {
+            &["config", "subscription", "previous_tags", "default_profile"]
+        }
+        "ui.clearDnsCache" => &["service"],
+        "ui.decodeProfileContent" => &["data_base64"],
+        "ui.defaultConfig" => &[],
+        "ui.listConfigProviders" => &["config"],
+        "ui.listDnsTransports" => &["service"],
+        "ui.listProviders" => &["service"],
+        "ui.parseNodes" => &["content"],
+        "ui.preserveConfigNodes" => &["previous", "edited"],
+        "ui.probeEndpoint" => &["service", "request"],
+        "ui.queryDns" => &["service", "request"],
+        "ui.readLanProxyListeners" => &["config", "interface_addresses"],
+        "ui.removeConfigNodes" => &["config", "tags", "default_profile"],
+        "ui.removeProviderSubscription" => &["config", "tag"],
+        "ui.removeRetiredCaptureOptions" => &["config"],
+        "ui.retainSubscriptionNodes" => &["config", "tags"],
+        "ui.ruleSetUpdateTaskCreate" => &["service", "tag"],
+        "ui.serviceWarpTaskCreate" => &["service"],
+        "ui.setConfigNode" => &["config", "tag", "node"],
+        "ui.setLanProxyEnabled" => &["config", "enabled", "initial_port"],
+        "ui.testRouteMatch" => &["service", "request"],
+        "ui.updateProvider" => &["service", "tag"],
+        "warpTask.close" => &["task"],
+        "warpTask.create" => &[],
+        "warpTask.destroy" => &["task"],
+        "warpTask.register" => &["task", "name", "http_version"],
+        "warpTask.registerWireGuard" => &["task", "name"],
+        _ => return None,
+    })
+}
+
+fn validate_params(method: &str, params: &Value) -> Result<(), HubError> {
+    let Some(allowed) = allowed_params(method) else {
+        return Ok(());
+    };
+    let Some(object) = params.as_object() else {
+        return Ok(());
+    };
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(HubError::invalid_params(format!(
+                "unknown param {key} for method {method} (allowed: {})",
+                if allowed.is_empty() {
+                    "none".to_string()
+                } else {
+                    allowed.join(", ")
+                }
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
     if !params.is_object() && !params.is_null() {
         return Err(HubError::invalid_params("params must be an object"));
     }
     let empty = json!({});
     let params = if params.is_null() { &empty } else { params };
+    validate_params(method, params)?;
     match method {
         "core.hello" => Ok(json!({
             "version": cstr_to_string(impl_version()).unwrap_or_default(),
@@ -333,7 +464,7 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
         }
         "service.create" => {
             let config = p_cstring(params, "config")?;
-            let callbacks = create_callbacks(params, ctx);
+            let callbacks = create_callbacks(params, ctx)?;
             let callbacks_ptr = callbacks
                 .as_ref()
                 .map_or(std::ptr::null(), |c| c as *const SbPlatformCallbacks);
@@ -1062,7 +1193,15 @@ fn p_cstring(params: &Value, key: &str) -> Result<CString, HubError> {
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| HubError::invalid_params(format!("param {key} must be a string")))?;
-    CString::new(text.replace('\0', " "))
+    // A NUL in a string param used to be silently
+    // rewritten to a space, mutating configs/messages
+    // (E14); reject it instead.
+    if text.contains('\0') {
+        return Err(HubError::invalid_params(format!(
+            "param {key} contains a NUL character"
+        )));
+    }
+    CString::new(text)
         .map_err(|_| HubError::invalid_params(format!("param {key} is not valid text")))
 }
 
@@ -1078,7 +1217,9 @@ fn p_cstring_or_empty(params: &Value, key: &str) -> Result<CString, HubError> {
 
 fn p_i32(params: &Value, key: &str) -> Result<i32, HubError> {
     match params.get(key) {
-        Some(Value::Bool(value)) => Ok(i32::from(*value)),
+        // Booleans are not integers here: accepting `true`
+        // for an index/port silently mutated the param
+        // (E14). Boolean-ish fields take 0/1 like the shim.
         Some(value) => value
             .as_i64()
             .and_then(|n| i32::try_from(n).ok())
@@ -1138,29 +1279,30 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
+    // Strict padding (E14): `=` only as the final one or
+    // two bytes. Interior padding (`AB=C`, `AB==CD==`) used
+    // to decode into silently mutated bytes.
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 || bytes[..bytes.len() - padding].contains(&b'=') {
+        return None;
+    }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
-        let padding = chunk.iter().filter(|b| **b == b'=').count();
-        if padding > 2 {
-            return None;
-        }
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let chunk_padding = if index == bytes.len() / 4 - 1 {
+            padding
+        } else {
+            0
+        };
         let mut acc: u32 = 0;
-        for (index, byte) in chunk.iter().enumerate() {
-            let digit = if *byte == b'=' {
-                if index < 2 {
-                    return None;
-                }
-                0
-            } else {
-                value(*byte)?
-            };
+        for byte in chunk {
+            let digit = if *byte == b'=' { 0 } else { value(*byte)? };
             acc = (acc << 6) | digit;
         }
         out.push((acc >> 16) as u8);
-        if padding < 2 {
+        if chunk_padding < 2 {
             out.push((acc >> 8) as u8);
         }
-        if padding < 1 {
+        if chunk_padding < 1 {
             out.push(acc as u8);
         }
     }
@@ -1232,11 +1374,23 @@ fn destroy_service(params: &Value, ctx: &CallCtx) -> HubResult {
         retire_handle_ptr(ctx.raw_service, HandleKind::Service)
             .ok_or_else(|| HubError::invalid_argument("unknown or destroyed service handle"))?
     } else {
-        match params.get("service").and_then(Value::as_u64) {
-            None | Some(0) => 0,
-            Some(id) => retire_handle(id, HandleKind::Service).ok_or_else(|| {
-                HubError::invalid_argument(format!("unknown service handle: {id}"))
-            })?,
+        // A wrong-typed service param used to resolve to
+        // "no service" and destroy silently succeeded,
+        // leaking the service (E14).
+        match params.get("service") {
+            None | Some(Value::Null) => 0,
+            Some(value) => {
+                let id = value
+                    .as_u64()
+                    .ok_or_else(|| HubError::invalid_params("param service must be a handle id"))?;
+                if id == 0 {
+                    0
+                } else {
+                    retire_handle(id, HandleKind::Service).ok_or_else(|| {
+                        HubError::invalid_argument(format!("unknown service handle: {id}"))
+                    })?
+                }
+            }
         }
     };
     if ptr != 0 {
@@ -1252,10 +1406,20 @@ fn destroy_task(params: &Value, ctx: &CallCtx, kind: HandleKind) -> HubResult {
         retire_handle_ptr(ctx.raw_task, kind)
             .ok_or_else(|| HubError::invalid_argument("unknown or destroyed task handle"))?
     } else {
-        match params.get("task").and_then(Value::as_u64) {
-            None | Some(0) => 0,
-            Some(id) => retire_handle(id, kind)
-                .ok_or_else(|| HubError::invalid_argument(format!("unknown task handle: {id}")))?,
+        match params.get("task") {
+            None | Some(Value::Null) => 0,
+            Some(value) => {
+                let id = value
+                    .as_u64()
+                    .ok_or_else(|| HubError::invalid_params("param task must be a handle id"))?;
+                if id == 0 {
+                    0
+                } else {
+                    retire_handle(id, kind).ok_or_else(|| {
+                        HubError::invalid_argument(format!("unknown task handle: {id}"))
+                    })?
+                }
+            }
         }
     };
     if ptr != 0 {
@@ -1377,14 +1541,24 @@ fn finish_task_reserved(
     }
 }
 
-fn create_callbacks(params: &Value, ctx: &CallCtx) -> Option<SbPlatformCallbacks> {
+fn create_callbacks(
+    params: &Value,
+    ctx: &CallCtx,
+) -> Result<Option<SbPlatformCallbacks>, HubError> {
     if let Some(callbacks) = ctx.platform_callbacks {
-        return Some(callbacks);
+        return Ok(Some(callbacks));
     }
-    if params.get("platform").and_then(Value::as_str) == Some("none") {
-        return None;
+    // Only "none" (no platform) and "host"/absent (the
+    // registered platform host) are meaningful; a typo
+    // used to silently fall back to the host (E14).
+    match params.get("platform") {
+        None | Some(Value::Null) => Ok(platform_host()),
+        Some(Value::String(value)) if value == "none" => Ok(None),
+        Some(Value::String(value)) if value == "host" => Ok(platform_host()),
+        Some(other) => Err(HubError::invalid_params(format!(
+            "param platform must be \"none\" or \"host\", got {other}"
+        ))),
     }
-    platform_host()
 }
 
 fn finish_service_create(created: *mut SbService, err: *mut c_char, ctx: &CallCtx) -> HubResult {
@@ -1491,6 +1665,18 @@ fn events_watch(params: &Value, ctx: &CallCtx, watch: bool) -> HubResult {
         })?)),
     };
     if watch {
+        // interval_ms is validated, not silently defaulted
+        // or clamped (E14).
+        if let Some(interval) = params.get("interval_ms") {
+            match interval.as_u64() {
+                Some(ms) if (200..=60_000).contains(&ms) => {}
+                _ => {
+                    return Err(HubError::invalid_params(
+                        "param interval_ms must be an integer in 200..=60000",
+                    ))
+                }
+            }
+        }
         // A status ticker needs a service to report on;
         // without one it could only emit one error event
         // and die (E10). `*` alone does not start a ticker.
@@ -1909,5 +2095,100 @@ mod empty_param_tests {
         );
         dispatch("service.destroy", &json!({"service": service_id}), &ctx)
             .expect("service.destroy");
+    }
+}
+
+#[cfg(test)]
+mod param_strictness_tests {
+    use super::*;
+
+    /// E14: params were silently mutated (NUL -> space,
+    /// bool -> int, platform typo -> host, interval
+    /// clamped/defaulted, interior base64 padding decoded)
+    /// or ignored (unknown keys, wrong-typed destroy).
+    #[test]
+    fn params_are_not_silently_mutated_or_ignored() {
+        let ctx = CallCtx::default();
+        // Unknown param.
+        let error = dispatch(
+            "config.check",
+            &json!({"config": "{}", "confg": "{}"}),
+            &ctx,
+        )
+        .expect_err("unknown param must error");
+        assert_eq!(error.kind, "invalid_params");
+        assert!(error.message.contains("confg"), "{}", error.message);
+        // NUL in a string param.
+        assert!(
+            dispatch("config.check", &json!({"config": "{}\u{0}"}), &ctx).is_err(),
+            "NUL in config must error, not become a space"
+        );
+        // Bool where an integer belongs.
+        assert!(
+            dispatch(
+                "service.writeLog",
+                &json!({"service": 0, "level": true, "message": "x"}),
+                &ctx,
+            )
+            .is_err(),
+            "bool level must error"
+        );
+        // Platform typo.
+        let error = dispatch(
+            "service.create",
+            &json!({"config": "{}", "platform": "nonee"}),
+            &ctx,
+        )
+        .expect_err("platform typo must error");
+        assert_eq!(error.kind, "invalid_params");
+        // Wrong-typed destroy handle (used to silently
+        // succeed and leak the service).
+        assert!(
+            dispatch("service.destroy", &json!({"service": "1"}), &ctx).is_err(),
+            "string service destroy must error"
+        );
+        assert!(
+            dispatch("httpTask.destroy", &json!({"task": "1"}), &ctx).is_err(),
+            "string task destroy must error"
+        );
+        // Interior base64 padding.
+        assert!(
+            dispatch(
+                "ui.decodeProfileContent",
+                &json!({"data_base64": "AB=C"}),
+                &ctx
+            )
+            .is_err(),
+            "interior base64 padding must error"
+        );
+        assert_eq!(base64_decode("aGk="), Some(b"hi".to_vec()));
+        assert_eq!(base64_decode("aGk"), None);
+        // interval_ms out of range / wrong type (needs a
+        // session; validation runs before topic changes).
+        let inbox_session = crate::hub::hub().open(Box::new(NullReceiver));
+        assert_ne!(inbox_session, 0);
+        let watch_ctx = CallCtx {
+            session: Some(crate::hub::hub().session(inbox_session).unwrap()),
+            ..Default::default()
+        };
+        for interval in [json!(100), json!(60_001), json!("1000")] {
+            assert!(
+                dispatch(
+                    "events.watch",
+                    &json!({"topics": ["status"], "service": 1, "interval_ms": interval}),
+                    &watch_ctx,
+                )
+                .is_err(),
+                "interval_ms {interval} must error"
+            );
+        }
+        crate::hub::hub().close(inbox_session);
+    }
+
+    struct NullReceiver;
+    impl crate::hub::Receiver for NullReceiver {
+        fn deliver(&mut self, _message: Vec<u8>) -> bool {
+            true
+        }
     }
 }

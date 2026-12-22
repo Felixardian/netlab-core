@@ -98,43 +98,67 @@ pub(crate) unsafe fn impl_update_host_environment(
                     "process_path" => text_field(&mut env.process_path),
                     "package_name" => text_field(&mut env.package_name),
                     "user" => text_field(&mut env.user),
-                    "network_is_expensive" => {
-                        env.network_is_expensive = field.as_bool();
-                    }
-                    "network_is_constrained" => {
-                        env.network_is_constrained = field.as_bool();
-                    }
-                    "user_id" => {
-                        env.user_id = field.as_i64().map(|v| v as i32);
-                    }
-                    "gateway_mac_addresses" => match field.as_array() {
-                        Some(items) => {
-                            let mut macs = Vec::new();
-                            for item in items {
-                                match item.as_str() {
-                                    Some(mac) => macs.push(mac.to_string()),
-                                    None => problems
-                                        .push(format!("invalid gateway MAC address: {item}")),
-                                }
-                            }
-                            env.gateway_mac_addresses = macs;
-                        }
-                        None => problems.push("gateway_mac_addresses must be an array".to_string()),
+                    // Wrong-typed values used to silently
+                    // clear the field (as_bool/as_i64 None)
+                    // or truncate (i64 as i32) (E14).
+                    "network_is_expensive" => match field {
+                        Value::Null => env.network_is_expensive = None,
+                        Value::Bool(value) => env.network_is_expensive = Some(*value),
+                        _ => problems
+                            .push("network_is_expensive must be a boolean or null".to_string()),
                     },
-                    "interface_addresses" => match field.as_array() {
-                        Some(items) => {
-                            let mut addresses = Vec::new();
-                            for item in items {
-                                match item.as_str().and_then(|s| s.parse().ok()) {
-                                    Some(ip) => addresses.push(ip),
-                                    None => {
-                                        problems.push(format!("invalid interface address: {item}"))
+                    "network_is_constrained" => match field {
+                        Value::Null => env.network_is_constrained = None,
+                        Value::Bool(value) => env.network_is_constrained = Some(*value),
+                        _ => problems
+                            .push("network_is_constrained must be a boolean or null".to_string()),
+                    },
+                    "user_id" => match field {
+                        Value::Null => env.user_id = None,
+                        Value::Number(number) => {
+                            match number.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                                Some(value) => env.user_id = Some(value),
+                                None => problems
+                                    .push("user_id must be a 32-bit integer or null".to_string()),
+                            }
+                        }
+                        _ => problems.push("user_id must be a 32-bit integer or null".to_string()),
+                    },
+                    "gateway_mac_addresses" => match field {
+                        Value::Null => env.gateway_mac_addresses = Vec::new(),
+                        _ => match field.as_array() {
+                            Some(items) => {
+                                let mut macs = Vec::new();
+                                for item in items {
+                                    match item.as_str() {
+                                        Some(mac) => macs.push(mac.to_string()),
+                                        None => problems
+                                            .push(format!("invalid gateway MAC address: {item}")),
                                     }
                                 }
+                                env.gateway_mac_addresses = macs;
                             }
-                            env.interface_addresses = addresses;
-                        }
-                        None => problems.push("interface_addresses must be an array".to_string()),
+                            None => problems
+                                .push("gateway_mac_addresses must be an array or null".to_string()),
+                        },
+                    },
+                    "interface_addresses" => match field {
+                        Value::Null => env.interface_addresses = Vec::new(),
+                        _ => match field.as_array() {
+                            Some(items) => {
+                                let mut addresses = Vec::new();
+                                for item in items {
+                                    match item.as_str().and_then(|s| s.parse().ok()) {
+                                        Some(ip) => addresses.push(ip),
+                                        None => problems
+                                            .push(format!("invalid interface address: {item}")),
+                                    }
+                                }
+                                env.interface_addresses = addresses;
+                            }
+                            None => problems
+                                .push("interface_addresses must be an array or null".to_string()),
+                        },
                     },
                     other => problems.push(format!("unknown host environment field: {other}")),
                 }
