@@ -1505,12 +1505,13 @@ async fn accept_reality_inner(
     stream: BoxStream,
     tls: &option::InboundTlsOptions,
 ) -> Result<BoxStream, CoreError> {
-    // REALITY is a TLS 1.3 handshake; an explicit TLS 1.0/1.1
-    // range cannot be honored here (the legacy backend does
-    // not cover REALITY), so error instead of ignoring it.
-    if tls::tls::legacy_version_requested(&tls.min_version, &tls.max_version) {
-        return Err(msg(
-            "tls: min_version/max_version 1.0/1.1 cannot be combined with reality (legacy TLS backend)",
+    // REALITY is a TLS 1.3 handshake and TLS 1.0/1.1 support
+    // was removed; an explicit below-1.2 bound errors instead
+    // of being ignored.
+    if tls::tls::below_tls12_requested(&tls.min_version, &tls.max_version) {
+        return Err(tls::tls::unsupported_tls_version_error(
+            &tls.min_version,
+            &tls.max_version,
         ));
     }
     // C-TLS-2 defense for programmatic construction that

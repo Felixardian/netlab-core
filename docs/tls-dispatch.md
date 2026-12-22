@@ -44,18 +44,20 @@ is the unified entry + validation + backend selection:
 | rustls | plain TLS, ECH | 1.2–1.3 |
 | BoringSSL uTLS | chrome/edge fingerprint, feature `boring-utls`, no roots/pins/client-cert/cipher/curve overrides | 1.2–1.3 |
 | Custom TLS 1.3 (tls13.rs) | REALITY, Vision splice, other fingerprints | 1.3 only |
-| OpenSSL legacy | explicit `min_version`/`max_version` 1.0/1.1 (either bound) | 1.0–1.3 within bounds; feature `legacy-tls` (default off) — without it the resolver errors naming the feature; ECH/uTLS/REALITY/Vision and QUIC/DTLS entries error explicitly; never a downgrade retry |
+| (none) | explicit `min_version`/`max_version` 1.0/1.1 (either bound) | TLS 1.0/1.1 support was removed (user decision): explicit resolver error on every entry (TCP, QUIC/DTLS config, server, ECH/uTLS/REALITY/Vision), minimum TLS 1.2; never silently raised to 1.2, never a downgrade retry |
 
 Version semantics: `min_version` is a floor and `max_version`
-a ceiling (max 1.2 must never negotiate 1.3); an explicit
-1.0/1.1 bound in either position routes the whole range to
-the OpenSSL legacy backend, the only engine that can honor
-the legacy end of it (min 1.0 / max 1.3 may negotiate 1.3
-there, and 1.0 with a legacy-only peer). Empty bounds never
-trigger legacy: the default minimum stays TLS 1.2 and a
-failed 1.2+ handshake is never retried at a lower version.
-`min > max` is a config-stage error on every entry, client
-and server.
+a ceiling (max 1.2 must never negotiate 1.3). TLS 1.0/1.1
+support was removed (user decision, deviation from official
+Go TLS which can negotiate them when explicitly configured):
+an explicit 1.0/1.1 bound in either position — including a
+1.0–1.3 range — is an explicit pre-handshake error
+(`tls: min_version 1.0 is unsupported: TLS 1.0/1.1 support
+was removed and the minimum TLS version is 1.2; ...`), not a
+silent raise of the bound to 1.2. Empty bounds keep the
+default minimum at TLS 1.2 and a failed 1.2+ handshake is
+never retried at a lower version. `min > max` is a
+config-stage error on every entry, client and server.
 
 Entries routed through the resolver: TCP client
 (`tls_wrap`/`tls_wrap_alpn`/`tls_wrap_exporter`), synchronous
@@ -81,30 +83,18 @@ certificate-pin are checked even with `insecure`; bare
 in config. The validator rejects a handshake whose backend
 reports verification was skipped under any other policy.
 
-Legacy security-level scope: the OpenSSL legacy backend
-lowers the security level to 0 on its per-connection context
-so TLS 1.0/1.1 can negotiate, but a legacy range that
-actually negotiates TLS 1.3 must not inherit that
-relaxation — weak peer keys/signatures (RSA < 2048,
-EC < 256-bit, MD5/SHA1/SHA224 chain signatures) are rejected
-at negotiated TLS 1.3 in every verification mode, including
-`insecure` and correct-pin. The feature is forwarded through engine/box/ffi (both
-`legacy-tls` and `boring-utls`, default off; a default
-build links neither backend) and gated in CI by the
-tls-contract `legacy-tls`, `legacy-boring-both`
-(`legacy-tls` and `boring-utls` are mutually exclusive --
-vendored OpenSSL and BoringSSL export the same
-SSL_*/EVP_* symbols and cannot link into one binary,
-verified by duplicate-symbol link failure; enabling both
-is an explicit compile error, gated by that job together
-with the forwarding + default-off zero-increment guard)
-and `android-legacy-tls`
-(aarch64-linux-android ffi `.so` build+link with vendored
-OpenSSL) jobs; its status is
-`IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`
-(CI + Android compile/link verified; a legacy connection
-on a real device is unverified; see
-docs/parity/diff-external-corners.md X4).
+The former optional OpenSSL legacy backend (`legacy-tls`
+feature, vendored OpenSSL 3) and its tls-contract CI jobs
+(`legacy-tls`, `legacy-boring-both`, `android-legacy-tls`)
+were deleted with it; no build links OpenSSL for TLS. The
+remaining optional backend is `boring-utls` (default off,
+forwarded through engine/box/ffi; a default build does not
+link BoringSSL), gated by the tls-contract `boring-utls`
+job and the `boring-forwarding-default-off` guard (default
+build links neither OpenSSL nor BoringSSL; opting into
+boring-utls pulls BoringSSL through the forwarding chain).
+See docs/parity/diff-external-corners.md X4 for the recorded
+deviation.
 
 Audit evidence for why this layer exists:
 docs/tls13-version-audit.md. Consistency matrix:

@@ -64,82 +64,54 @@ the appdata-based data-plane switch; strict_mode semantics
 also differ). dial_v3 silently ignores several tls fields —
 close that in the same batch.
 
-## X4 TLS 1.0/1.1 — optional legacy backend (default off)
+## X4 TLS 1.0/1.1 — removed (user decision)
 
-Status: `IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`
-— implemented behind the opt-in feature; the tls-contract
-`legacy-tls` CI job is green (including the weak-certificate
-guard), the feature is forwarded through engine/box/ffi so
-the shipped binary and the Android ffi can opt in (default
-off; a default build links neither OpenSSL nor BoringSSL),
-`legacy-boring-both` gates the verified mutual exclusion
-of the two optional backends (vendored OpenSSL and
-BoringSSL export the same SSL_*/EVP_* symbols; linking
-both fails with duplicate-symbol errors, so enabling both
-features is an explicit compile error) plus the
-forwarding/default-off guard, and
-`android-legacy-tls` cross-compiles and links the ffi `.so`
-for aarch64-linux-android with vendored OpenSSL under the
-NDK. A legacy TLS connection on a real Android device is
-still unverified; that part of the token stays until then.
+Status: `REMOVED_BY_USER_DECISION` — TLS 1.0/1.1 support was
+deleted, including the former optional OpenSSL legacy
+backend (`legacy-tls` feature, vendored OpenSSL 3,
+`crates/tls/src/legacy_tls.rs`), its engine/box/ffi feature
+forwarding, the workspace openssl/tokio-openssl/openssl-sys
+dependencies, and the tls-contract `legacy-tls`,
+`legacy-boring-both`, and `android-legacy-tls` CI jobs. (The
+boring-utls forwarding + default-off guard from
+`legacy-boring-both` is retained as the tls-contract
+`boring-forwarding-default-off` job; a default build links
+neither OpenSSL nor BoringSSL.) Historical note: that
+backend previously passed CI loopback + `openssl s_server`
+interop and Android aarch64 compile/link; none of that is a
+current capability.
 
 Official: `min_version`/`max_version` accept `1.0,1.1,1.2,1.3`
 (`option/tls.go` enum, `common/tls/config.go` ParseTLSVersion maps
 to Go `VersionTLS10/11`); the Go stack can negotiate them when
 explicitly configured.
-Rust: explicit 1.0/1.1 (either bound) dispatches to the
-optional OpenSSL 3 legacy backend (`crates/transport/src/legacy_tls.rs`,
-feature `legacy-tls` of sing-box-transport, forwarded
-through sing-box-engine/-box/-ffi, default off everywhere;
-vendored openssl `=0.10.82` + tokio-openssl, security level
-lowered only on that connection's fresh context). The
-BoringSSL fingerprint backend stays 1.2+ (its pinned 5.6.1
-was verified to still negotiate 1.0/1.1, but legacy does
-not run there by design). Client and TCP server both run
-there; certificate verification reuses the rustls-path
-roots/pins/name semantics post-handshake. Without the
-feature the config errors naming `legacy-tls`. The default
-minimum stays TLS 1.2 and a failed 1.2+ handshake is never
-retried on the legacy backend (no downgrade). Remaining
-explicit errors: ECH/uTLS/REALITY/Vision or
-certificate_provider/acme combined with 1.0/1.1, QUIC/DTLS
-and ShadowTLS camouflage (TLS 1.2+ by construction).
-Impact: default builds behave exactly as before (explicit
-error); legacy-server configs negotiate only in builds that
-opt into the feature.
-Evidence/gate: `.github/workflows/tls-contract.yaml` jobs
-`legacy-tls` (clippy + tls_contract + full transport lib
-tests with `--features legacy-tls`; the openssl s_server
-interop row is forced, not skippable, via
-`NC_REQUIRE_OPENSSL_S_SERVER=1`), `legacy-boring-both`
-(both-features compile_error mutual-exclusion check,
-engine/box/ffi forwarding check for each feature alone,
-default-build cargo-tree guard proving neither backend
-is linked by default) and
-`android-legacy-tls` (NDK aarch64-linux-android
-`cargo build -p sing-box-ffi --features legacy-tls`,
-`.so` link verified; compile/link evidence only). Test rows
-(`crates/transport/src/legacy_tls.rs`): TLS 1.0/1.1 client+server
-loopback with CBC suite and data flow, system
-`openssl s_server -tls1/-tls1_1` interop, legacy range
-(1.0-1.3 / 1.0-unbounded / 1.1-1.3) negotiating TLS 1.3
-(insecure and roots-verified), wrong-certificate rejection
-(untrusted CA and name mismatch at 1.1 and negotiated 1.3),
-certificate-pin rejection with `insecure` set (both pin
-forms; correct pin accepts), and the security-level scope
-row: a weak certificate (RSA-1024/SHA1) accepted at
-explicit TLS 1.0 is rejected when a 1.0-1.3 range actually
-negotiates TLS 1.3 — in insecure, correct-pin, and roots
-modes, and likewise RSA-2048/SHA1-signed and
-RSA-1024/SHA256-signed peers — because security level 0
-exists for TLS 1.0/1.1 and must not relax a TLS 1.3
-handshake (guard: `reject_weak_peer_chain_at_tls13`;
-negotiated 1.0-1.2 keeps the explicitly configured legacy
-tolerance). Evidence layer: Linux CI loopback +
-s_server interop, both-features duplicate-symbol link
-failure (hence the compile_error mutual exclusion), and
-Android aarch64 compile/link; not official-binary
-interop, not a real-device legacy connection.
+Rust (current, stated deviation): an explicit 1.0/1.1 bound
+in either position — including a 1.0–1.3 range — errors
+explicitly before any handshake byte on every entry (TCP
+client, QUIC/rustls-config, inbound server, ECH server,
+REALITY client/server, uTLS/Vision/kTLS combinations):
+`tls: min_version 1.0 is unsupported: TLS 1.0/1.1 support
+was removed and the minimum TLS version is 1.2; set
+min_version/max_version to 1.2 or 1.3 (or leave them
+unset)` (field/value name the offending bound). The bound
+is never silently raised to 1.2, the default minimum stays
+TLS 1.2, and a failed 1.2+ handshake is never retried at a
+lower version. Config parsing still accepts the `1.0`/`1.1`
+enum values (layer 1); the capability resolver rejects them
+(layer 2).
+Impact: configs that explicitly set 1.0/1.1 (e.g. for a
+legacy-only peer) no longer connect in any build; remove
+the bound or set it within 1.2–1.3. Default and 1.2/1.3
+configs are unchanged.
+Evidence/gate: resolver/contract/unit tests assert the
+explicit error for 1.0/1.1 in either bound (client, server,
+REALITY-server, QUIC-config, fingerprint combinations) and
+normal resolution for empty/1.2/1.3 bounds
+(`below_tls12_versions_error_explicitly`,
+`below_tls12_bounds_error_explicitly`,
+`below_tls12_wrap_errors_pre_handshake`, tls_contract
+version matrix + capability rows), gated by the
+tls-contract workflow.
 
 ## X5 curve_preferences — partial
 
@@ -277,7 +249,7 @@ TLS/REALITY handshakes, unlike official.
 
 | Class | Items |
 |---|---|
-| True gap | X1 QPACK dynamic, X2 REALITY HRR, X3 ShadowTLS 1.2 fallback, X8 vless decryption, X9 v2ray-plugin quic, X14 N4 consumers (X4 TLS 1.0/1.1 since closed behind the optional `legacy-tls` feature, see X4) |
+| True gap | X1 QPACK dynamic, X2 REALITY HRR, X3 ShadowTLS 1.2 fallback, X8 vless decryption, X9 v2ray-plugin quic, X14 N4 consumers (X4 TLS 1.0/1.1 removed by user decision, explicit error, see X4) |
 | Partial | X5 curve_preferences, X11 vmess link (provider), X12 predefined record types |
 | Aligned | X7 SSH host_key_algorithms, X13 fakeip +2 |
 | Official-unsupported | X10 script gRPC streaming |
@@ -341,7 +313,7 @@ stated deviation, never a silent drop.
 | X1 QPACK dynamic | closed | dynamic-table codec + h3 wiring (s5-misc) |
 | X2 REALITY HRR | outcome-aligned explicit error | official also fails HRR under REALITY; plain HRR hazards noted in X2 |
 | X3 ShadowTLS v3 TLS 1.2 fallback | **Resolved 2026-12-21** | hand-written TLS 1.2 client branch + inbound HMAC switch point (9f7b673/6d7a2f3/3a27b30, CI 50767928097 green); limits: HRR/CBC/P-521/client-cert explicit error, real camouflage servers unverified |
-| X4 TLS 1.0/1.1 | optional feature | `IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`: `legacy-tls` vendored OpenSSL 3 backend forwarded through engine/box/ffi, default off (default build links neither backend), gated by tls-contract `legacy-tls` + `legacy-boring-both` + `android-legacy-tls` (aarch64 ffi `.so` compile/link) CI jobs; explicit error naming the feature otherwise; real-device legacy connection unverified |
+| X4 TLS 1.0/1.1 | removed (user decision) | `REMOVED_BY_USER_DECISION`: former optional OpenSSL `legacy-tls` backend, feature forwarding, openssl dependencies and its three tls-contract CI jobs deleted; explicit 1.0/1.1 min/max bound errors pre-handshake on every entry (minimum TLS 1.2, no feature hint); boring forwarding/default-off guard retained |
 | X5 curve_preferences | partial, no silent narrowing | P521/MLKEM explicit error client+server (mixed lists too) |
 | X6 disable_sni | **Resolved 2026-12-21** | QUIC enable_sni=false; ECH+disable_sni QUIC explicit error (limit) |
 | X7 SSH host_key_algorithms | aligned | error timing/text only |
@@ -353,11 +325,11 @@ stated deviation, never a silent drop.
 | X13 fakeip +2 | aligned | no deviation |
 | X14 N4 NTP consumers | closed with stated deviation | process-global seam vs per-box TimeService |
 
-Remaining true gaps (X2/X9; X4 closed behind the optional
-`legacy-tls` feature) and partials
+Remaining true gaps (X2/X9; X4 removed by user decision,
+explicit error) and partials
 (X5, X12 residual) are deliberate explicit-error
 deviations, not silent acceptance. Closing any of them
 needs the named implementation work (uTLS-fork HRR
-semantics, TLS 1.2 ShadowTLS path, pre-1.2 TLS stack,
+semantics, TLS 1.2 ShadowTLS path,
 mlkem768x25519plus server, v2ray QUIC transport, QUIC
 SNI-less verification) — none is a doc-only fix.

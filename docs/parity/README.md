@@ -202,10 +202,10 @@ transports and external-process fields; OUT-14 http
 `udp_fast_open`; OUT-11 snell psk multi-user shaped;
 R2 `tls_spoof`; S2 tailscale ssh/taildrop send;
 S4 derp verify against real tailscale/tailcat;
-X2 REALITY HelloRetryRequest; X4 TLS 1.0/1.1 (optional
-`legacy-tls` feature, default off;
-`IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`, see
-diff-external-corners X4); X5 curve_preferences
+X2 REALITY HelloRetryRequest; X4 TLS 1.0/1.1 (removed by
+user decision: former optional `legacy-tls` OpenSSL backend
+deleted, explicit 1.0/1.1 bound errors, minimum TLS 1.2;
+see diff-external-corners X4); X5 curve_preferences
 P521/X25519MLKEM768 (mixed lists error naming them);
 X9 v2ray-plugin
 `mode=quic`; GEN-01 official fields Rust does not model
@@ -441,7 +441,9 @@ Linux/Android raw-socket injection, all five methods
 common/tlsspoof semantics; no CAP_NET_RAW in sandbox, so
 real injection/DPI visibility unverified, failure is
 explicit), X4 legacy TLS1.0/1.1 client+server public
-dispatch verified/completed, S2 tailscale SSH/taildrop
+dispatch verified/completed (historical; backend since
+deleted by user decision, explicit error now — see X4),
+S2 tailscale SSH/taildrop
 API via tsnet sidecar optional exports (mock e2e only,
 real tailnet unverified; ssh_server/taildrop_directory
 still explicit start error), S4 DERP verify_client
@@ -1077,7 +1079,7 @@ not folded into 17. NOT zero.
 | Category | Count | Items |
 |---|---:|---|
 | 已修复验收 (CI/Interop; device layer noted per item) | 1 | OUT-09 anytls metadata default (parse + Settings-frame tests, AnyTLS Interop; no device claim) |
-| 已修复缺验收 (code landed, evidence layer missing; not counted in 17) | 6 | R2 tls_spoof real injection (no CAP_NET_RAW in sandbox); S2 tailscale ssh/taildrop real tailnet; S4 DERP verify real tailnet; H6 http_client engine=apple Darwin runtime; OUT-12/IN-32 darwin/windows backends real-device; X4 legacy TLS 1.0/1.1 device (CI + Android compile verified) |
+| 已修复缺验收 (code landed, evidence layer missing; not counted in 17) | 6 | R2 tls_spoof real injection (no CAP_NET_RAW in sandbox); S2 tailscale ssh/taildrop real tailnet; S4 DERP verify real tailnet; H6 http_client engine=apple Darwin runtime; OUT-12/IN-32 darwin/windows backends real-device; X4 TLS 1.0/1.1 removed by user decision (explicit error; former backend deleted) |
 | 真实差异 | 1 | S8 ssm/ccm/ocm deep-check corners |
 | 有意保留 (decision-retained, closed) | 3 | GEN-03 w/y, OUT-03 del_host, R5 protect fail-closed |
 | 设备待验证 / 特权 / 异 OS (C) | 16 | NN1 netns creation; C1 Android KeyStore/NSC + Windows store; C3 real ACME issuance; EP7/EP8 real IKEv2/OpenConnect (CI real-servers jobs exist, first green not recorded in repo); IN-33 Android ping; IN-35/OUT-21 TCP Brutal module; S3 real D-Bus resolve1 + Android no-bus; S5 usbip hardware; R5 macOS/Windows self-listen + Android protect timing; R7 override_android_vpn; R8 find-process level; H15 interface-change self-listen; N3 macOS/Windows write_to_system; TUN Android matrix/GSO-GRO/nfqueue/bridge/IPv6-exit/perf (Linux VM portion closed); OUT-12 bridge root gateway; E1 cache lock off-unix |

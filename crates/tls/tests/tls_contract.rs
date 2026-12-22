@@ -61,21 +61,14 @@ fn negotiated(version: TlsVersion) -> NegotiatedTls {
 /// hand-written TLS 1.3 (uTLS) entry. min is a floor, max is
 /// a ceiling: max=1.2 must never negotiate 1.3, min>max is a
 /// config-stage error, and an explicit 1.0/1.1 bound in
-/// either position routes the plain entry to the OpenSSL
-/// legacy backend (feature `legacy-tls`; without it the
-/// resolver errors naming the feature) while the uTLS entry
-/// rejects it as a legacy conflict. Empty bounds never
-/// trigger legacy and a failed handshake never downgrades.
+/// either position errors explicitly on both entries (TLS
+/// 1.0/1.1 support removed, minimum TLS 1.2, no feature hint,
+/// no silent raise of the bound). Empty bounds keep the
+/// TLS 1.2 default minimum and a failed handshake never
+/// downgrades.
 #[test]
 fn version_matrix_six_cases() {
     // (min, max, plain backend+offered or None=error, tls13 ok?)
-    let legacy = |offered: &'static [TlsVersion]| {
-        if cfg!(feature = "legacy-tls") {
-            Some((TlsBackend::OpenSslLegacy, offered))
-        } else {
-            None
-        }
-    };
     type Case = (
         &'static str,
         &'static str,
@@ -101,24 +94,9 @@ fn version_matrix_six_cases() {
             Some((TlsBackend::Rustls, &[TlsVersion::V12])),
             false,
         ),
-        (
-            "1.0",
-            "1.2",
-            legacy(&[TlsVersion::V12, TlsVersion::V11, TlsVersion::V10]),
-            false,
-        ),
+        ("1.0", "1.2", None, false),
         ("1.3", "1.2", None, false),
-        (
-            "1.0",
-            "1.3",
-            legacy(&[
-                TlsVersion::V13,
-                TlsVersion::V12,
-                TlsVersion::V11,
-                TlsVersion::V10,
-            ]),
-            false,
-        ),
+        ("1.0", "1.3", None, false),
     ];
     for (min, max, plain, tls13_ok) in cases {
         match plain {
@@ -135,8 +113,12 @@ fn version_matrix_six_cases() {
             None => {
                 let err = tcp(&tls(min, max)).unwrap_err().to_string();
                 if min == "1.0" {
-                    // Feature-less legacy error names the feature.
-                    assert!(err.contains("legacy-tls"), "{min}/{max}: {err}");
+                    assert!(
+                        err.contains("TLS 1.0/1.1 support was removed"),
+                        "{min}/{max}: {err}"
+                    );
+                    assert!(err.contains("minimum TLS version is 1.2"), "{err}");
+                    assert!(!err.contains("legacy-tls"), "{err}");
                 }
             }
         }
@@ -214,9 +196,22 @@ fn seven_entries_one_contract() {
     assert!(resolve(&tls("", ""), "example.com", &quic).is_ok());
     assert!(resolve(&tls("", "1.2"), "example.com", &quic).is_err());
     assert!(resolve(&utls("chrome"), "example.com", &quic).is_err());
-    // Server entries: same bounds contract.
+    // Server entries: same bounds contract, including the
+    // explicit below-1.2 error and normal 1.2/1.3 bounds.
     assert!(resolve_server_versions("1.3", "1.2").is_err());
-    assert!(resolve_server_versions("", "").is_ok());
+    assert_eq!(
+        resolve_server_versions("", "").unwrap(),
+        [TlsVersion::V13, TlsVersion::V12]
+    );
+    assert_eq!(
+        resolve_server_versions("1.2", "1.3").unwrap(),
+        [TlsVersion::V13, TlsVersion::V12]
+    );
+    for (min, max) in [("1.0", ""), ("", "1.1"), ("1.0", "1.3")] {
+        let err = resolve_server_versions(min, max).unwrap_err().to_string();
+        assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+        assert!(resolve_reality_server_versions(min, max).is_err());
+    }
     assert!(resolve_reality_server_versions("", "1.2").is_err());
     assert!(resolve_reality_server_versions("", "").is_ok());
 }
@@ -268,29 +263,34 @@ fn handshake_validator_contract() {
 }
 
 /// Capability errors are explicit, never silent ignores:
-/// an explicit legacy bound hits the OpenSSL backend (or
-/// errors naming the `legacy-tls` feature), unknown versions
-/// and ignored-field combinations error, disable_sni keeps
-/// the verification name.
+/// an explicit 1.0/1.1 bound errors stating TLS 1.0/1.1
+/// support was removed (minimum TLS 1.2, no feature hint),
+/// unknown versions and ignored-field combinations error,
+/// disable_sni keeps the verification name.
 #[test]
 fn capability_errors_are_explicit() {
-    if cfg!(feature = "legacy-tls") {
-        let resolved = tcp(&tls("", "1.1")).unwrap();
-        assert_eq!(resolved.backend, TlsBackend::OpenSslLegacy);
-        assert_eq!(
-            resolved.offered_versions,
-            [TlsVersion::V11, TlsVersion::V10]
-        );
-    } else {
-        let legacy = tcp(&tls("", "1.1")).unwrap_err().to_string();
-        assert!(legacy.contains("openssl-legacy"), "{legacy}");
-        assert!(legacy.contains("legacy-tls"), "{legacy}");
+    for (min, max, field) in [
+        ("", "1.1", "max_version 1.1"),
+        ("1.0", "", "min_version 1.0"),
+        ("1.1", "1.3", "min_version 1.1"),
+    ] {
+        let err = tcp(&tls(min, max)).unwrap_err().to_string();
+        assert!(err.contains(field), "{err}");
+        assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+        assert!(err.contains("minimum TLS version is 1.2"), "{err}");
+        assert!(!err.contains("legacy-tls"), "{err}");
     }
-    // Legacy never combines with a fingerprint.
-    let mut legacy_utls = utls("chrome");
-    legacy_utls.min_version = "1.0".into();
-    let err = tcp(&legacy_utls).unwrap_err().to_string();
+    // 1.2/1.3 bounds resolve normally.
+    assert_eq!(
+        tcp(&tls("1.2", "1.3")).unwrap().offered_versions,
+        [TlsVersion::V13, TlsVersion::V12]
+    );
+    // Below-1.2 never combines with a fingerprint either.
+    let mut below_utls = utls("chrome");
+    below_utls.min_version = "1.0".into();
+    let err = tcp(&below_utls).unwrap_err().to_string();
     assert!(err.contains("utls cannot be combined"), "{err}");
+    assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
     assert!(tcp(&tls("9.9", "")).is_err());
     assert!(tcp(&tls("", "1.4")).is_err());
 

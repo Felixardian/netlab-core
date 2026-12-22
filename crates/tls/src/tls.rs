@@ -6,10 +6,9 @@
 //! capability != handshake succeeds != behavior is compatible,
 //! and each layer is verified separately. The resolver picks
 //! exactly one backend — rustls (plain + ECH), BoringSSL uTLS
-//! (chrome/edge, feature `boring-utls`), hand-written TLS 1.3
-//! (REALITY/Vision/other fingerprints) or the optional
-//! OpenSSL legacy backend (explicit TLS 1.0/1.1, feature
-//! `legacy-tls`) — and errors pre-handshake
+//! (chrome/edge, feature `boring-utls`), or hand-written
+//! TLS 1.3 (REALITY/Vision/other fingerprints) — and errors
+//! pre-handshake
 //! on any combination that backend cannot honor (ECH+uTLS,
 //! max_version 1.2 on the TLS-1.3-only path, min > max, ...).
 //! There is no failure fallback, downgrade retry or backend
@@ -29,21 +28,19 @@
 //! (kTLS, ktls.rs) route to the hand-written TLS 1.3 backend
 //! and install the traffic secrets into the Linux kernel on
 //! a bare TcpStream; combinations no backend honors together
-//! (ECH/Vision/fragment/legacy/QUIC path) error pre-handshake.
+//! (ECH/Vision/fragment/QUIC path) error pre-handshake.
 //!
-//! Explicit min_version/max_version 1.0/1.1 (either bound) is
-//! how a config reaches the OpenSSL 3 legacy backend
-//! (legacy_tls.rs, feature `legacy-tls`, default off): the
-//! resolver routes it there and errors naming the feature
-//! when the feature is not compiled in. The default minimum
-//! stays TLS 1.2; nothing retries a failed 1.2+ handshake on
-//! the legacy backend. ECH/uTLS/REALITY/Vision combined with
-//! 1.0/1.1 error explicitly instead of dropping a field.
+//! TLS 1.0/1.1 support was removed (user decision): explicit
+//! min_version/max_version 1.0/1.1 (either bound, below
+//! TLS 1.2) errors explicitly in the resolver on every entry,
+//! client and server. The default minimum stays TLS 1.2;
+//! nothing retries a failed 1.2+ handshake at a lower version
+//! and the bound is never silently raised to 1.2.
 //!
 //! rustls path honors: server_name/disable_sni (SNI omitted,
 //! verification against server_name like official
 //! InsecureServerNameToVerify), insecure, alpn, min/max_version
-//! (1.2/1.3 on this path; 1.0/1.1 dispatch to legacy above),
+//! (1.2/1.3; 1.0/1.1 error explicitly, see above),
 //! cipher_suites (Go names; TLS 1.3 suites are not configurable in
 //! Go either and unknown names error like official),
 //! curve_preferences (all five official values: X25519/P256/
@@ -325,56 +322,24 @@ fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreError> {
     }
 }
 
-/// True when min/max_version explicitly names TLS 1.0/1.1, the
-/// only trigger for the optional legacy backend
-/// (legacy_tls.rs). Empty (the default) never triggers it, so
-/// the default minimum stays TLS 1.2 on every other path.
-pub fn legacy_version_requested(min_version: &str, max_version: &str) -> bool {
+/// True when min/max_version explicitly names TLS 1.0/1.1
+/// (below TLS 1.2). Empty (the default) never does, so the
+/// default minimum stays TLS 1.2 on every path.
+pub fn below_tls12_requested(min_version: &str, max_version: &str) -> bool {
     matches!(min_version, "1.0" | "1.1") || matches!(max_version, "1.0" | "1.1")
 }
 
-fn tls_version_rank(value: &str) -> Option<u8> {
-    match value {
-        "1.0" => Some(0),
-        "1.1" => Some(1),
-        "1.2" => Some(2),
-        "1.3" => Some(3),
-        _ => None,
-    }
-}
-
-/// Validate a legacy-triggering min/max pair: both values must
-/// be known versions and min must not exceed max. (Option
-/// parsing already rejects unknown versions; programmatic
-/// TlsOptions can still carry them.)
-pub(crate) fn check_legacy_version_pair(
-    min_version: &str,
-    max_version: &str,
-) -> Result<(), CoreError> {
-    for (field, value) in [("min_version", min_version), ("max_version", max_version)] {
-        if !value.is_empty() && tls_version_rank(value).is_none() {
-            return Err(msg(format!("tls: unknown {field}: {value}")));
-        }
-    }
-    if let (Some(min), Some(max)) = (tls_version_rank(min_version), tls_version_rank(max_version)) {
-        if min > max {
-            return Err(msg("tls: min_version greater than max_version"));
-        }
-    }
-    Ok(())
-}
-
-/// Error for an explicit TLS 1.0/1.1 request in a build
-/// without the legacy backend. Names the feature so the fix
-/// is discoverable from the message alone.
-pub fn legacy_tls_unavailable_error(min_version: &str, max_version: &str) -> CoreError {
+/// Explicit error for a configured TLS 1.0/1.1 bound: support
+/// was removed (user decision), so this states the minimum
+/// and the fix instead of naming a feature to enable.
+pub fn unsupported_tls_version_error(min_version: &str, max_version: &str) -> CoreError {
     let (field, value) = if matches!(min_version, "1.0" | "1.1") {
         ("min_version", min_version)
     } else {
         ("max_version", max_version)
     };
     msg(format!(
-        "tls: {field} {value} requires the `legacy-tls` Cargo feature (sing-box-transport, forwarded by sing-box-box/-ffi) (optional TLS 1.0/1.1 legacy backend, default off); this build's minimum is TLS 1.2"
+        "tls: {field} {value} is unsupported: TLS 1.0/1.1 support was removed and the minimum TLS version is 1.2; set min_version/max_version to 1.2 or 1.3 (or leave them unset)"
     ))
 }
 
@@ -388,11 +353,11 @@ pub fn legacy_tls_unavailable_error(min_version: &str, max_version: &str) -> Cor
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsBackendCapability {
     /// Stable backend name: "rustls", "handwritten-tls13",
-    /// "boring-utls", or "legacy-openssl".
+    /// or "boring-utls".
     pub name: &'static str,
-    /// Lowest negotiable version, "1.0".."1.3".
+    /// Lowest negotiable version, "1.2".."1.3".
     pub min_version: &'static str,
-    /// Highest negotiable version, "1.0".."1.3".
+    /// Highest negotiable version, "1.2".."1.3".
     pub max_version: &'static str,
     pub client: bool,
     pub server: bool,
@@ -404,10 +369,10 @@ pub struct TlsBackendCapability {
     pub excludes: &'static [&'static str],
 }
 
-/// Capabilities of all four TLS backends in dispatch order
-/// (legacy is explicit-only and never a fallback; see
-/// `legacy_version_requested`).
-pub fn tls_backend_capabilities() -> [TlsBackendCapability; 4] {
+/// Capabilities of all three TLS backends in dispatch order.
+/// No backend negotiates below TLS 1.2 (see
+/// `below_tls12_requested`).
+pub fn tls_backend_capabilities() -> [TlsBackendCapability; 3] {
     [
         TlsBackendCapability {
             name: "rustls",
@@ -437,17 +402,7 @@ pub fn tls_backend_capabilities() -> [TlsBackendCapability; 4] {
             server: false,
             feature: Some("boring-utls"),
             available: cfg!(feature = "boring-utls"),
-            excludes: &["ech", "reality", "vision splice", "legacy version"],
-        },
-        TlsBackendCapability {
-            name: "legacy-openssl",
-            min_version: "1.0",
-            max_version: "1.3",
-            client: true,
-            server: true,
-            feature: Some("legacy-tls"),
-            available: cfg!(feature = "legacy-tls"),
-            excludes: &["ech", "utls", "reality", "vision splice", "quic", "dtls"],
+            excludes: &["ech", "reality", "vision splice", "TLS 1.0/1.1"],
         },
     ]
 }
@@ -484,40 +439,18 @@ async fn tls_wrap_alpn_inner(
     server: &str,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     // Capability resolution first: unsupported combinations
-    // error before ECH query, fragmentation or any handshake
-    // byte (tls_dispatch.rs). An explicit TLS 1.0/1.1 bound
-    // resolves to the OpenSSL legacy backend here (feature
-    // `legacy-tls`; without it the resolver already errored
-    // naming the feature) and runs only there — checked
-    // before the ECH query so a conflicting config fails
-    // without a DNS fetch, and never reached by retrying a
-    // failed TLS 1.2+ handshake (no downgrade).
+    // (including an explicit TLS 1.0/1.1 bound) error before
+    // ECH query, fragmentation or any handshake byte
+    // (tls_dispatch.rs) — checked before the ECH query so a
+    // conflicting config fails without a DNS fetch, and never
+    // reached by retrying a failed TLS 1.2+ handshake at a
+    // lower version (no downgrade).
     let vision = common::current_vision_splice().is_some();
-    let resolved_pre = crate::tls_dispatch::resolve(
+    crate::tls_dispatch::resolve(
         tls,
         server,
         &crate::tls_dispatch::ResolveContext::tcp(vision),
     )?;
-    if resolved_pre.backend == crate::tls_dispatch::TlsBackend::OpenSslLegacy {
-        #[cfg(not(feature = "legacy-tls"))]
-        return Err(legacy_tls_unavailable_error(
-            &tls.min_version,
-            &tls.max_version,
-        ));
-        #[cfg(feature = "legacy-tls")]
-        {
-            let stream = maybe_spoof(maybe_fragment(stream, tls)?, Some(tls))?;
-            let handshake = async {
-                let (stream, alpn, negotiated) =
-                    crate::legacy_tls::dial_legacy(stream, tls, server).await?;
-                resolved_pre.validate_handshake_result(&negotiated)?;
-                Ok((stream, alpn))
-            };
-            return tokio::time::timeout(resolved_pre.handshake_timeout, handshake)
-                .await
-                .map_err(|_| msg("tls: handshake timeout"))?;
-        }
-    }
     // Query-only ECH: fetch the config list from DNS HTTPS
     // before the handshake (common/tls/ech.go).
     let resolved_tls = resolve_ech_query(tls, server).await?;
@@ -556,24 +489,6 @@ async fn tls_wrap_alpn_inner(
                 let (stream, _alpn, _exported, negotiated, _peer_certificate) =
                     rustls_wrap_exporter(stream, tls, server, None).await?;
                 (stream, negotiated)
-            }
-            // The pre-ECH resolution above already dispatched
-            // legacy configs; reaching here means the ECH
-            // query result changed the bounds, which it must
-            // not do silently — run the same backend or error
-            // naming the feature, never a substitute.
-            #[cfg(feature = "legacy-tls")]
-            crate::tls_dispatch::TlsBackend::OpenSslLegacy => {
-                let (stream, _alpn, negotiated) =
-                    crate::legacy_tls::dial_legacy(stream, tls, server).await?;
-                (stream, negotiated)
-            }
-            #[cfg(not(feature = "legacy-tls"))]
-            crate::tls_dispatch::TlsBackend::OpenSslLegacy => {
-                return Err(legacy_tls_unavailable_error(
-                    &tls.min_version,
-                    &tls.max_version,
-                ));
             }
         };
         resolved.validate_handshake_result(&negotiated)?;
@@ -622,51 +537,81 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> Result<BoxStream, Core
     let route = ROUTE_TLS_FRAGMENT
         .try_with(|fragment| fragment.clone())
         .unwrap_or_default();
-    // Outbound and route methods are separate layers upstream
-    // (route wraps the user stream, outbound wraps its own
-    // ClientHello); this merged layer runs one method, with
-    // disorder taking precedence when both layers set one.
-    let disorder = tls.disorder_fragment || route.disorder_fragment;
-    let split_packet = !disorder && (tls.fragment || route.fragment);
-    let split_record = !disorder && (tls.record_fragment || route.record_fragment);
-    if disorder || split_packet || split_record {
-        // Keep the underlay fd reachable through the
-        // fragment layer (tls_spoof injects on it).
-        let underlay_fd = common::box_stream_raw_fd(&stream);
-        if disorder && underlay_fd.is_none() {
-            // common/tlsfragment NewConn: disorder needs the
-            // raw TCP socket to drop the first byte's TTL.
-            return Err(msg("TLS disorder requires a direct TCP connection"));
-        }
-        let delay = if let (true, Some(delay)) = (route.fragment, route.fallback_delay) {
-            delay
-        } else if tls.fragment_fallback_delay.is_empty() {
-            std::time::Duration::from_millis(500) // C.TLSFragmentFallbackDelay
-        } else {
-            common::parse_duration(&tls.fragment_fallback_delay)
-                .unwrap_or(std::time::Duration::from_millis(500))
-        };
-        Ok(common::preserve_raw_fd(
-            Box::pin(FragmentStream {
-                inner: stream,
-                split_packet,
-                split_record,
-                disorder,
-                fd: underlay_fd,
-                ttl_phase: 0,
-                ttl_restore: None,
-                delay,
-                done: false,
-                pending: Vec::new(),
-                pending_pos: 0,
-                accepted: None,
-                sleep: None,
-            }),
-            underlay_fd,
-        ))
+    // D-09: outbound and route methods are separate layers
+    // upstream (route wraps outside the outbound's own
+    // fragment conn); each fragments independently instead
+    // of merging into one method with disorder precedence.
+    let outbound_delay = if tls.fragment_fallback_delay.is_empty() {
+        std::time::Duration::from_millis(500) // C.TLSFragmentFallbackDelay
     } else {
-        Ok(stream)
+        common::parse_duration(&tls.fragment_fallback_delay)
+            .unwrap_or(std::time::Duration::from_millis(500))
+    };
+    let route_delay = route
+        .fallback_delay
+        .unwrap_or(std::time::Duration::from_millis(500));
+    let mut stream = fragment_layer(
+        stream,
+        tls.disorder_fragment,
+        tls.fragment,
+        tls.record_fragment,
+        outbound_delay,
+    )?;
+    stream = fragment_layer(
+        stream,
+        route.disorder_fragment,
+        route.fragment,
+        route.record_fragment,
+        route_delay,
+    )?;
+    Ok(stream)
+}
+
+fn fragment_layer(
+    stream: BoxStream,
+    disorder: bool,
+    split_packet: bool,
+    split_record: bool,
+    delay: std::time::Duration,
+) -> Result<BoxStream, CoreError> {
+    if !disorder && !split_packet && !split_record {
+        return Ok(stream);
     }
+    #[cfg(windows)]
+    if disorder {
+        // D-09 deviation: official disorder works on Windows
+        // (different split point, winsock TTL); our raw-fd
+        // plumbing is unix-only, so fail explicitly instead
+        // of silently skipping the TTL drop.
+        return Err(msg("TLS disorder is unsupported on Windows"));
+    }
+    // Keep the underlay fd reachable through the
+    // fragment layer (tls_spoof injects on it).
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    if disorder && underlay_fd.is_none() {
+        // common/tlsfragment NewConn: disorder needs the
+        // raw TCP socket to drop the first byte's TTL.
+        return Err(msg("TLS disorder requires a direct TCP connection"));
+    }
+    Ok(common::preserve_raw_fd(
+        Box::pin(FragmentStream {
+            inner: stream,
+            split_packet: split_packet && !disorder,
+            split_record: split_record && !disorder,
+            disorder,
+            fd: underlay_fd,
+            ttl_phase: 0,
+            ttl_restore: None,
+            delay,
+            hellos_written: 0,
+            dummy_ccs_written: false,
+            pending: Vec::new(),
+            pending_pos: 0,
+            accepted: None,
+            sleep: None,
+        }),
+        underlay_fd,
+    ))
 }
 
 /// common/tlsfragment: split the first ClientHello inside the SNI
@@ -703,7 +648,11 @@ struct FragmentStream {
     ttl_phase: u8,
     ttl_restore: Option<(i32, i32, i32)>,
     delay: std::time::Duration,
-    done: bool,
+    /// ClientHellos fragmented so far; official
+    /// tlsfragment fragments the first hello and the
+    /// HelloRetryRequest second hello, then passes through.
+    hellos_written: u8,
+    dummy_ccs_written: bool,
     pending: Vec<Vec<u8>>,
     pending_pos: usize,
     /// Length of the in-progress fragmented write already
@@ -714,7 +663,7 @@ struct FragmentStream {
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
-fn sni_split_points(hello: &[u8]) -> Option<Vec<usize>> {
+fn sni_split_point(hello: &[u8]) -> Option<usize> {
     // Locate SNI extension value in the ClientHello record.
     if hello.len() < 5 || hello[0] != 22 {
         return None;
@@ -744,18 +693,14 @@ fn sni_split_points(hello: &[u8]) -> Option<Vec<usize>> {
                 u16::from_be_bytes([*record.get(pos + 4 + 3)?, *record.get(pos + 4 + 4)?]) as usize;
             let name = record.get(name_start..name_start + name_len)?;
             let name_str = std::str::from_utf8(name).ok()?;
-            let mut splits = Vec::new();
-            let mut index = 5 + name_start;
-            for label in name_str.split('.') {
-                let at = if label.is_empty() {
-                    0
-                } else {
-                    (crate::tls13::rand_bytes(1)[0] as usize) % label.len()
-                };
-                splits.push(index + at);
-                index += label.len() + 1;
+            // D-09: official conn.go cuts once, at a random
+            // offset inside the first label only.
+            let label = name_str.split('.').next().unwrap_or_default();
+            if label.is_empty() {
+                return None;
             }
-            return Some(splits);
+            let at = (crate::tls13::rand_bytes(1)[0] as usize) % label.len();
+            return Some(5 + name_start + at);
         }
         pos += 4 + data_len;
     }
@@ -763,51 +708,45 @@ fn sni_split_points(hello: &[u8]) -> Option<Vec<usize>> {
 }
 
 impl FragmentStream {
-    fn fragment_hello(&self, buf: &[u8]) -> Option<Vec<Vec<u8>>> {
+    fn fragment_hello(&self, buf: &[u8], prefix_len: usize) -> Option<Vec<Vec<u8>>> {
+        let hello = &buf[prefix_len..];
         if self.disorder {
             // Only a TLS handshake record is disordered; any
-            // other first write passes through untouched.
-            if buf.len() <= 5 || buf[0] != 22 || buf[1] != 3 || buf[5] != 1 {
+            // other write passes through untouched.
+            if hello.len() <= 5 || hello[0] != 22 || hello[1] != 3 || hello[5] != 1 {
                 return None;
             }
-            return Some(vec![buf[..1].to_vec(), buf[1..].to_vec()]);
+            return Some(vec![
+                buf[..prefix_len + 1].to_vec(),
+                buf[prefix_len + 1..].to_vec(),
+            ]);
         }
-        let splits = sni_split_points(buf)?;
-        if splits.is_empty() {
+        let split = prefix_len + sni_split_point(hello)?;
+        let record_len = prefix_len + 5 + u16::from_be_bytes([hello[3], hello[4]]) as usize;
+        if split <= prefix_len + 5 || split >= record_len {
             return None;
         }
-        let record_len = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
-        let mut chunks = Vec::new();
         if self.split_record {
-            let mut prev = 5usize;
-            for (i, split) in splits.iter().enumerate() {
-                let end = if i + 1 == splits.len() {
-                    record_len
-                } else {
-                    splits[i + 1]
-                };
-                let _ = split;
-                let fragment = &buf[prev..end];
-                let mut chunk = vec![buf[0], buf[1], buf[2]];
-                chunk.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
-                chunk.extend_from_slice(fragment);
-                chunks.push(chunk);
-                prev = end;
-            }
+            // Two records: [prefix + first part with rewritten
+            // length][new header + rest of the hello record],
+            // trailing bytes after the record untouched.
+            let first = &buf[..split];
+            let mut chunk1 = first.to_vec();
+            let first_len = split - prefix_len - 5;
+            chunk1[prefix_len + 3..prefix_len + 5]
+                .copy_from_slice(&(first_len as u16).to_be_bytes());
+            let second_len = record_len - split;
+            let mut chunk2 = vec![hello[0], hello[1], hello[2]];
+            chunk2.extend_from_slice(&(second_len as u16).to_be_bytes());
+            chunk2.extend_from_slice(&buf[split..record_len]);
+            let mut chunks = vec![chunk1, chunk2];
             if buf.len() > record_len {
                 chunks.push(buf[record_len..].to_vec());
             }
+            Some(chunks)
         } else {
-            let mut prev = 0usize;
-            for split in &splits {
-                if *split > prev && *split < buf.len() {
-                    chunks.push(buf[prev..*split].to_vec());
-                    prev = *split;
-                }
-            }
-            chunks.push(buf[prev..].to_vec());
+            Some(vec![buf[..split].to_vec(), buf[split..].to_vec()])
         }
-        Some(chunks)
     }
 }
 
@@ -844,11 +783,32 @@ impl AsyncWrite for FragmentStream {
                 Poll::Pending => Poll::Pending,
             };
         }
-        if self.done {
+        if self.hellos_written >= 2 {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
-        self.done = true;
-        match self.fragment_hello(buf) {
+        // D-09: HelloRetryRequest flow (tlsfragment conn.go):
+        // a dummy ChangeCipherSpec may precede the second
+        // ClientHello, alone or prefixed to it; the second
+        // hello fragments too, then the layer passes through.
+        let is_dummy_ccs = buf.len() >= 6
+            && buf[0] == 20
+            && buf[1] == 3
+            && buf[3] == 0
+            && buf[4] == 1
+            && buf[5] == 1;
+        let mut prefix_len = 0;
+        if self.hellos_written == 1 && !self.dummy_ccs_written && is_dummy_ccs {
+            self.dummy_ccs_written = true;
+            if buf.len() == 6 {
+                return Pin::new(&mut self.inner).poll_write(cx, buf);
+            }
+            prefix_len = 6;
+        }
+        self.hellos_written += 1;
+        if self.disorder && self.ttl_phase == 3 {
+            self.ttl_phase = 0;
+        }
+        match self.fragment_hello(buf, prefix_len) {
             Some(chunks) => {
                 self.pending = chunks;
                 self.pending_pos = 0;
@@ -2011,17 +1971,16 @@ pub fn tls_server_config(
     } else {
         None
     };
-    if legacy_version_requested(&tls.min_version, &tls.max_version) {
-        // TCP inbounds dispatch to the legacy backend in
-        // ech_server::tls_accept_options before building this
-        // config; reaching here means QUIC/ECH or a
-        // feature-less build, where TLS 1.0/1.1 cannot run.
-        return Err(msg(
-            "tls: TLS 1.0/1.1 unimplemented on the rustls server config path (minimum TLS 1.2; TLS 1.0/1.1 needs the `legacy-tls` Cargo feature (sing-box-transport, forwarded by sing-box-box/-ffi) and a TCP inbound)",
+    if below_tls12_requested(&tls.min_version, &tls.max_version) {
+        // TLS 1.0/1.1 support was removed on every entry,
+        // including QUIC/ECH server configs.
+        return Err(unsupported_tls_version_error(
+            &tls.min_version,
+            &tls.max_version,
         ));
     }
     // Same unified range rules as the client: min > max and
-    // explicit legacy bounds error explicitly above
+    // explicit below-1.2 bounds error explicitly above
     // instead of one bound silently winning.
     let versions: Vec<&'static rustls::SupportedProtocolVersion> =
         crate::tls_dispatch::resolve_server_versions(&tls.min_version, &tls.max_version)?
@@ -2544,7 +2503,7 @@ mod dispatch_tests {
             &str,
             bool,
             Option<crate::tls_dispatch::TlsVersion>,
-        ); 5] = [
+        ); 6] = [
             (
                 "1.3",
                 "",
@@ -2570,14 +2529,17 @@ mod dispatch_tests {
                 true,
                 Some(crate::tls_dispatch::TlsVersion::V12),
             ),
-            // Explicit legacy bound: routes to the OpenSSL
-            // backend and negotiates 1.3 there; without the
-            // feature it errors pre-handshake naming it.
+            // Explicit below-1.2 bound: TLS 1.0/1.1 support
+            // was removed, so it errors pre-handshake even
+            // though the range includes 1.3 (no silent raise
+            // of the floor, no downgrade retry).
+            ("1.0", "1.3", "1.3", false, None),
+            // 1.2 floor against a 1.3 server negotiates 1.3.
             (
-                "1.0",
+                "1.2",
                 "1.3",
                 "1.3",
-                cfg!(feature = "legacy-tls"),
+                true,
                 Some(crate::tls_dispatch::TlsVersion::V13),
             ),
         ];
@@ -2651,26 +2613,25 @@ mod dispatch_tests {
         );
     }
     #[test]
-    fn legacy_dispatch_is_explicit_only() {
-        // Only an explicit 1.0/1.1 bound triggers legacy; the
-        // default (empty) and 1.2/1.3 never do.
-        assert!(!legacy_version_requested("", ""));
-        assert!(!legacy_version_requested("1.2", "1.3"));
-        assert!(!legacy_version_requested("", "1.2"));
-        assert!(legacy_version_requested("1.0", ""));
-        assert!(legacy_version_requested("1.1", "1.3"));
-        assert!(legacy_version_requested("", "1.1"));
-        // Pair validation: inverted and unknown ranges error.
-        assert!(check_legacy_version_pair("1.1", "1.0").is_err());
-        assert!(check_legacy_version_pair("1.0", "1.3").is_ok());
-        assert!(check_legacy_version_pair("", "1.1").is_ok());
-        assert!(check_legacy_version_pair("9.9", "").is_err());
-        // The feature-less error names the feature.
-        let err = legacy_tls_unavailable_error("1.0", "").to_string();
-        assert!(err.contains("legacy-tls"), "{err}");
-        assert!(err.contains("min_version 1.0"), "{err}");
-        let err = legacy_tls_unavailable_error("", "1.1").to_string();
-        assert!(err.contains("max_version 1.1"), "{err}");
+    fn below_tls12_bounds_error_explicitly() {
+        // Only an explicit 1.0/1.1 bound is below TLS 1.2; the
+        // default (empty) and 1.2/1.3 never are.
+        assert!(!below_tls12_requested("", ""));
+        assert!(!below_tls12_requested("1.2", "1.3"));
+        assert!(!below_tls12_requested("", "1.2"));
+        assert!(below_tls12_requested("1.0", ""));
+        assert!(below_tls12_requested("1.1", "1.3"));
+        assert!(below_tls12_requested("", "1.1"));
+        // The error states support was removed and the minimum
+        // is TLS 1.2; it never hints at enabling a feature.
+        let err = unsupported_tls_version_error("1.0", "").to_string();
+        assert!(err.contains("min_version 1.0 is unsupported"), "{err}");
+        assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+        assert!(err.contains("minimum TLS version is 1.2"), "{err}");
+        assert!(!err.contains("legacy-tls"), "{err}");
+        assert!(!err.contains("Cargo feature"), "{err}");
+        let err = unsupported_tls_version_error("", "1.1").to_string();
+        assert!(err.contains("max_version 1.1 is unsupported"), "{err}");
         // Conflicts are listed together by the resolver.
         let mut tls = utls("chrome");
         tls.enabled = true;
@@ -2692,50 +2653,77 @@ mod dispatch_tests {
                 "{field}: {err}"
             );
         }
-        // Default rustls client config builds (TLS 1.2+ only;
-        // the default-vs-1.1-only-peer handshake failure is
-        // covered by the legacy_tls tests).
+        assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+        // Default and 1.2/1.3 rustls client configs build.
         tls_client_config(&TlsOptions::default(), "localhost", None).unwrap();
-        // Explicit 1.0 on the rustls/QUIC config path errors
-        // naming the feature (TCP dispatch bypasses this).
-        let tls = TlsOptions {
-            min_version: "1.0".into(),
-            ..Default::default()
-        };
-        let err = tls_client_config(&tls, "localhost", None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("legacy-tls"), "{err}");
+        for (min, max) in [("1.2", "1.3"), ("1.2", "1.2"), ("1.3", "1.3")] {
+            let tls = TlsOptions {
+                min_version: min.into(),
+                max_version: max.into(),
+                ..Default::default()
+            };
+            tls_client_config(&tls, "localhost", None)
+                .unwrap_or_else(|e| panic!("{min}/{max}: {e}"));
+        }
+        // Explicit 1.0/1.1 on the rustls/QUIC config path
+        // errors the same way as the TCP path.
+        for (min, max) in [("1.0", ""), ("", "1.1"), ("1.0", "1.3")] {
+            let tls = TlsOptions {
+                min_version: min.into(),
+                max_version: max.into(),
+                ..Default::default()
+            };
+            let err = tls_client_config(&tls, "localhost", None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+            assert!(!err.contains("legacy-tls"), "{err}");
+        }
+        // Server config path errors the same way (with a real
+        // certificate, so the version error is what fires),
+        // while 1.2/1.3 server bounds build normally.
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        for (min, max) in [("1.0", ""), ("", "1.1"), ("1.0", "1.3")] {
+            let server_tls = common::InboundTlsOptions {
+                enabled: true,
+                certificate: vec![cert.cert.pem()],
+                key: vec![cert.key_pair.serialize_pem()],
+                min_version: min.into(),
+                max_version: max.into(),
+                ..Default::default()
+            };
+            let err = tls_server_config(&server_tls, &["h2"])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+        }
+        for (min, max) in [("", ""), ("1.2", "1.3"), ("1.2", "1.2")] {
+            let server_tls = common::InboundTlsOptions {
+                enabled: true,
+                certificate: vec![cert.cert.pem()],
+                key: vec![cert.key_pair.serialize_pem()],
+                min_version: min.into(),
+                max_version: max.into(),
+                ..Default::default()
+            };
+            tls_server_config(&server_tls, &["h2"])
+                .unwrap_or_else(|e| panic!("server {min}/{max}: {e}"));
+        }
     }
 
     #[test]
     fn backend_capabilities_shape() {
         let caps = tls_backend_capabilities();
         let names: Vec<_> = caps.iter().map(|c| c.name).collect();
-        assert_eq!(
-            names,
-            [
-                "rustls",
-                "handwritten-tls13",
-                "boring-utls",
-                "legacy-openssl"
-            ]
-        );
-        let legacy = caps[3];
-        assert_eq!(legacy.min_version, "1.0");
-        assert!(legacy.client && legacy.server);
-        assert_eq!(legacy.feature, Some("legacy-tls"));
-        assert_eq!(legacy.available, cfg!(feature = "legacy-tls"));
-        assert!(legacy.excludes.contains(&"reality"));
-        assert!(legacy.excludes.contains(&"quic"));
-        // No other backend claims TLS below 1.2.
-        assert!(caps[..3].iter().all(|c| c.min_version >= "1.2"));
+        assert_eq!(names, ["rustls", "handwritten-tls13", "boring-utls"]);
+        // No backend claims TLS below 1.2.
+        assert!(caps.iter().all(|c| c.min_version >= "1.2"));
+        assert!(caps.iter().all(|c| c.max_version <= "1.3"));
     }
 
     #[tokio::test]
-    async fn legacy_wrap_errors_without_feature_or_conflict() {
-        // Conflict wins over the feature check in both build
-        // flavors: utls + min 1.0 never silently drops either.
+    async fn below_tls12_wrap_errors_pre_handshake() {
+        // utls + min 1.0 never silently drops either field.
         let (client_io, _server_io) = tokio::io::duplex(4096);
         let mut tls = utls("chrome");
         tls.enabled = true;
@@ -2745,11 +2733,11 @@ mod dispatch_tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("utls"), "{err}");
-        // Plain explicit 1.0: without the feature the error
-        // names it; with the feature the dial is attempted
-        // (and fails here only because the peer went away).
-        let (client_io, server_io) = tokio::io::duplex(4096);
-        drop(server_io);
+        assert!(err.contains("TLS 1.0/1.1 support was removed"), "{err}");
+        // Plain explicit 1.0 errors before any handshake byte,
+        // even against a live peer (no dial is attempted on a
+        // substitute backend).
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
         let tls = TlsOptions {
             enabled: true,
             insecure: true,
@@ -2758,14 +2746,22 @@ mod dispatch_tests {
             ..Default::default()
         };
         let err = match tls_wrap(Box::pin(client_io), &tls, "localhost").await {
-            Ok(_) => panic!("dead peer must not handshake"),
+            Ok(_) => panic!("TLS 1.0 must error"),
             Err(e) => e.to_string(),
         };
-        if cfg!(feature = "legacy-tls") {
-            assert!(!err.contains("requires the `legacy-tls`"), "{err}");
-        } else {
-            assert!(err.contains("requires the `legacy-tls`"), "{err}");
-        }
+        assert!(err.contains("min_version 1.0 is unsupported"), "{err}");
+        assert!(!err.contains("legacy-tls"), "{err}");
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            server_io.read(&mut buf),
+        )
+        .await;
+        assert!(
+            matches!(read, Err(_) | Ok(Ok(0))),
+            "no ClientHello byte may be written: {read:?}"
+        );
     }
 
     #[test]
@@ -3227,7 +3223,8 @@ mod dispatch_tests {
             ttl_phase: 0,
             ttl_restore: None,
             delay: std::time::Duration::from_millis(delay_ms),
-            done: false,
+            hellos_written: 0,
+            dummy_ccs_written: false,
             pending: Vec::new(),
             pending_pos: 0,
             accepted: None,
@@ -3240,7 +3237,7 @@ mod dispatch_tests {
     async fn fragment_stream_drains_and_never_drops_next_write() {
         use tokio::io::AsyncWriteExt as _;
         let hello = fragment_test_hello();
-        assert!(sni_split_points(&hello).is_some());
+        assert!(sni_split_point(&hello).is_some());
         let (mut stream, written, shutdown) = gated_fragment(3, 4, 5);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             stream.write_all(&hello).await.unwrap();
@@ -3274,6 +3271,66 @@ mod dispatch_tests {
             .unwrap();
         assert_eq!(*written.lock().unwrap(), hello);
         assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn fragment_single_split_and_hrr_second_hello() {
+        // D-09: one cut inside the first SNI label; the
+        // HelloRetryRequest second hello (dummy CCS + hello)
+        // fragments again, later writes pass through.
+        use tokio::io::AsyncWriteExt as _;
+        let hello = fragment_test_hello();
+        let (mut stream, written, _shutdown) = gated_fragment(0, 1024, 1);
+        stream.split_packet = false;
+        stream.split_record = true;
+        stream.write_all(&hello).await.unwrap();
+        let mut second = vec![20u8, 3, 3, 0, 1, 1];
+        second.extend_from_slice(&hello);
+        stream.write_all(&second).await.unwrap();
+        stream.write_all(b"app-data").await.unwrap();
+        stream.flush().await.unwrap();
+        let written = written.lock().unwrap();
+        // Each fragmented hello gains exactly one 5-byte
+        // record header (single split, not per-label).
+        assert_eq!(written.len(), hello.len() + second.len() + 10 + 8);
+        assert!(written.ends_with(b"app-data"));
+    }
+
+    #[tokio::test]
+    async fn fragment_route_and_outbound_layers_both_apply() {
+        // D-09: route + outbound record fragment stack as
+        // two layers. The outer layer sees the inner
+        // layer's rewritten first record, whose handshake
+        // length no longer matches, so IndexTLSServerName
+        // (official index.go) finds no SNI and it passes
+        // through: exactly one extra record header, like
+        // upstream, instead of the old merged-method pick.
+        use tokio::io::AsyncWriteExt as _;
+        let hello = fragment_test_hello();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner: BoxStream = Box::pin(GatedStream {
+            written: written.clone(),
+            shutdown,
+            pending_polls: 0,
+            max_per_write: 1024,
+        });
+        let tls = TlsOptions {
+            enabled: true,
+            record_fragment: true,
+            ..Default::default()
+        };
+        let route = RouteTlsFragment {
+            record_fragment: true,
+            ..Default::default()
+        };
+        let mut stream =
+            with_route_tls_fragment(route, Box::pin(async move { maybe_fragment(inner, &tls) }))
+                .await
+                .unwrap();
+        stream.write_all(&hello).await.unwrap();
+        stream.flush().await.unwrap();
+        assert_eq!(written.lock().unwrap().len(), hello.len() + 5);
     }
 
     #[test]

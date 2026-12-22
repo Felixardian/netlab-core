@@ -6,6 +6,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/option/**"
+      - "crates/tls/**"
       - "crates/transport/**"
       - "crates/proto/**"
       - "crates/endpoint/**"
@@ -19,6 +20,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/option/**"
+      - "crates/tls/**"
       - "crates/transport/**"
       - "crates/proto/**"
       - "crates/endpoint/**"
@@ -66,69 +68,15 @@ jobs:
       - name: Compile and test BoringSSL-backed uTLS path
         run: cargo test -p sing-box-tls --lib --features boring-utls
 
-  legacy-tls:
-    # Optional TLS 1.0/1.1 backend (transport feature
-    # `legacy-tls`, default off; vendored OpenSSL 3). This
-    # job is the only CI gate that compiles that feature:
-    # the main CI clippy/test jobs run default features, so
-    # without it legacy_tls.rs can rot uncompiled. It covers
-    # TLS 1.0/1.1 client+server loopback, the legacy range
-    # negotiating up to TLS 1.3, wrong/weak certificate and
-    # certificate-pin rejection (including: a 1.0-1.3 range
-    # that actually negotiates 1.3 must not inherit the
-    # security-level-0 relaxation), and openssl s_server
-    # interop. This job is Linux-host only; the feature is
-    # forwarded through engine/box/ffi (default off) and the
-    # android-legacy-tls job below cross-compiles the ffi
-    # crate for aarch64-linux-android with it enabled.
-    # Android device connection is still unverified
-    # (docs/tls-parity.md).
-    name: Optional OpenSSL legacy TLS 1.0/1.1 contract
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tls-contract-legacy-tls
-      - name: Vendored OpenSSL build tools + s_server interop binary
-        # openssl-src builds vendored OpenSSL with perl/make/cc;
-        # the s_server interop test shells out to the system
-        # openssl binary and skips when it is missing, so fail
-        # loudly here instead of silently losing that row.
-        run: |
-          perl --version | head -2
-          make --version | head -1
-          cc --version | head -1
-          openssl version
-      - name: Clippy on legacy-tls feature (default-feature CI never sees it)
-        run: cargo clippy -p sing-box-tls --all-targets --features legacy-tls -- -D warnings
-      - name: Run TLS contract tests on OpenSSL legacy path
-        run: cargo test -p sing-box-tls --test tls_contract --features legacy-tls
-      - name: Compile and test OpenSSL legacy path (1.0/1.1, 1.3 range, weak/wrong cert, pin, s_server)
-        env:
-          # Turn the s_server test's missing-binary skip into
-          # a failure in CI (see legacy_tls.rs tests).
-          NC_REQUIRE_OPENSSL_S_SERVER: "1"
-        run: cargo test -p sing-box-tls --lib --features legacy-tls
-
-  legacy-boring-both:
-    # boring-utls + legacy-tls together: verified NOT to
-    # coexist in one binary -- vendored OpenSSL and
-    # BoringSSL export the same SSL_*/EVP_*/BN_* symbols and
-    # linking both fails with duplicate-symbol errors
-    # (first run of this job, transport lib test link).
-    # transport therefore compile_error!s when both features
-    # are enabled; this job gates that explicit error, the
-    # engine/box/ffi forwarding of each feature on its own,
-    # and the default-off zero increment (a default build of
-    # the shipped binary / Android ffi links neither
-    # backend). Lifting the exclusion needs symbol-prefixing
-    # one native library (unimplemented).
-    name: Optional legacy-tls + boring-utls mutual exclusion (forwarding, default-off)
+  boring-forwarding-default-off:
+    # boring-utls forwarding + default-off guard (retained
+    # from the former legacy-boring-both job after TLS
+    # 1.0/1.1 support was removed): the engine/box/ffi
+    # forwarding of boring-utls must actually pull BoringSSL
+    # in when opted into, and a default build of the shipped
+    # binary / Android ffi must link neither BoringSSL nor
+    # OpenSSL (the OpenSSL legacy backend is deleted).
+    name: Optional boring-utls forwarding (default-off guard)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -139,7 +87,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: tls-contract-legacy-boring
+          shared-key: tls-contract-boring-forwarding
       - name: Default build links neither OpenSSL nor BoringSSL (box + ffi)
         run: |
           for pkg in sing-box-box sing-box-ffi; do
@@ -149,80 +97,10 @@ jobs:
             fi
             echo "$pkg default: no openssl/boring dependency"
           done
-          # And opting in must actually pull each backend in
+          # And opting in must actually pull BoringSSL in
           # through the forwarding chain.
-          cargo tree -p sing-box-ffi --features legacy-tls --edges normal -i openssl
           cargo tree -p sing-box-ffi --features boring-utls --edges normal -i boring
-      - name: Enabling both backends fails with the explicit mutual-exclusion error
+      - name: Forwarded boring-utls feature checks on shipped binary and ffi crates
         run: |
-          if cargo check -p sing-box-tls --features legacy-tls,boring-utls 2>both-features.err; then
-            echo "::error::legacy-tls + boring-utls unexpectedly compiled together"
-            exit 1
-          fi
-          grep -F "mutually exclusive" both-features.err
-          grep -F "duplicate" both-features.err || grep -F "same SSL_" both-features.err
-      - name: Forwarded features check on shipped binary and ffi crates (each alone)
-        run: |
-          cargo check -p sing-box-box --features legacy-tls
-          cargo check -p sing-box-ffi --features legacy-tls
           cargo check -p sing-box-box --features boring-utls
           cargo check -p sing-box-ffi --features boring-utls
-
-  android-legacy-tls:
-    # Vendored-OpenSSL cross-compilation for Android: build
-    # (not just check, so the .so actually links) the ffi
-    # crate for aarch64-linux-android with legacy-tls
-    # forwarded through engine -> transport. This proves
-    # compile+link with the NDK only; a legacy TLS
-    # connection on a real device is still unverified.
-    name: Android aarch64 legacy-tls cross-compile (ffi .so link)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-      - uses: android-actions/setup-android@v4
-        with:
-          packages: "ndk;26.3.11579264"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tls-contract-android-legacy
-      - name: cargo build aarch64-linux-android ffi with legacy-tls (vendored OpenSSL)
-        run: |
-          NDK="$ANDROID_SDK_ROOT/ndk/26.3.11579264"
-          NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          ls "$NDK_BIN/aarch64-linux-android21-clang"
-          export ANDROID_NDK_ROOT="$NDK"
-          export ANDROID_NDK_HOME="$NDK"
-          export PATH="$NDK_BIN:$PATH"
-          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android21-clang"
-          export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android21-clang++"
-          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
-          export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android21-clang"
-          # openssl-src (vendored) builds OpenSSL with perl/make
-          # and the NDK clang; host tools stay on the host cc.
-          export HOST_CC=cc
-          perl --version | head -2
-          make --version | head -1
-          # rquickjs-sys bindgen needs the NDK libclang/sysroot
-          # (same setup as the CI android-check job).
-          NDK_LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
-          LIBCLANG_SO="$(find "$NDK_LLVM" -maxdepth 3 -name 'libclang.so*' -print -quit)"
-          if [[ -n "$LIBCLANG_SO" ]]; then
-            export LIBCLANG_PATH="$(dirname "$LIBCLANG_SO")"
-          else
-            sudo apt-get update
-            sudo apt-get install -y libclang-dev
-            export LIBCLANG_PATH="$(llvm-config --libdir)"
-          fi
-          ls "$LIBCLANG_PATH"/libclang.so*
-          export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-android21 --sysroot=$NDK_LLVM/sysroot"
-          cargo build -p sing-box-ffi --target aarch64-linux-android --features legacy-tls
-          ls -lh target/aarch64-linux-android/debug/libsingbox_ffi.so
-          file target/aarch64-linux-android/debug/libsingbox_ffi.so
