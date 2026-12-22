@@ -282,33 +282,70 @@ fn padding_wrap(stream: BoxStream) -> BoxStream {
 
 // ---- frame sessions (smux / yamux) ----
 
-/// yamux send window (hashicorp/yamux DefaultConfig
-/// MaxStreamWindowSize 256KiB): writers block until the peer
-/// grants window via type-1 frames.
+/// yamux per-stream window: both sides assume an initial
+/// 256KiB; SYN/ACK window updates carry only the delta
+/// beyond it (hashicorp/yamux mux.go DefaultConfig
+/// MaxStreamWindowSize = initialStreamWindow).
+const YAMUX_STREAM_WINDOW: usize = YAMUX_MAX_FRAME_LENGTH;
+
+/// Cap on accumulated send credit. A compliant peer grants
+/// only consumed bytes, so credit stays near the stream
+/// window; the cap keeps a peer flooding window updates
+/// from overflowing the counter (C-TR-8).
+const YAMUX_MAX_SEND_WINDOW: i64 = 16 * 1024 * 1024;
+
+/// Per-stream receive queue bounds (C-TR-8): at most this
+/// many frames and this many queued bytes per stream. The
+/// session reader blocks when either bound is hit, which
+/// backpressures the underlay instead of growing memory;
+/// legitimate data is never dropped to enforce the bound.
+/// The byte bound exceeds the yamux window, so a compliant
+/// yamux peer never stalls the reader; it binds smux, which
+/// has no window (sagernet/smux stream.go pushBytes likewise
+/// blocks the session receive loop on a full stream buffer).
+const MUX_STREAM_QUEUE_FRAMES: usize = 64;
+const MUX_STREAM_QUEUE_BYTES: usize = 512 * 1024;
+
+/// yamux send window: writers block until the peer grants
+/// window via type-1 frames. Closing the window (session
+/// teardown) wakes a blocked writer with 0 so its bridge
+/// task exits instead of leaking (C-TR-8 lifecycle).
 #[derive(Clone)]
 struct SendWindow {
-    inner: Arc<(Mutex<i64>, tokio::sync::Notify)>,
+    inner: Arc<(Mutex<(i64, bool)>, tokio::sync::Notify)>,
 }
 
 impl SendWindow {
     fn new() -> Self {
-        // yamux: both sides assume initial 256KiB; SYN/ACK
-        // window updates carry only delta beyond it.
         Self {
-            inner: Arc::new((Mutex::new(256 * 1024), tokio::sync::Notify::new())),
+            inner: Arc::new((
+                Mutex::new((YAMUX_STREAM_WINDOW as i64, false)),
+                tokio::sync::Notify::new(),
+            )),
         }
     }
     fn grant(&self, n: i64) {
-        *self.inner.0.lock().unwrap() += n;
-        self.inner.1.notify_waiters();
+        let mut guard = self.inner.0.lock().unwrap();
+        guard.0 = guard.0.saturating_add(n).min(YAMUX_MAX_SEND_WINDOW);
+        drop(guard);
+        // Single waiter per stream; notify_one also stores a
+        // permit when the waiter has not registered yet.
+        self.inner.1.notify_one();
+    }
+    fn close(&self) {
+        self.inner.0.lock().unwrap().1 = true;
+        self.inner.1.notify_one();
     }
     async fn take(&self, want: usize) -> usize {
         loop {
             {
                 let mut guard = self.inner.0.lock().unwrap();
-                if *guard > 0 {
-                    let take = want.min(*guard as usize);
-                    *guard -= take as i64;
+                if guard.1 {
+                    return 0;
+                }
+                if guard.0 > 0 {
+                    let take = want.min(guard.0 as usize);
+                    guard.0 -= take as i64;
                     return take;
                 }
             }
@@ -317,12 +354,153 @@ impl SendWindow {
     }
 }
 
-type FrameStreams = HashMap<u32, (mpsc::UnboundedSender<Option<Vec<u8>>>, SendWindow)>;
+/// yamux receive window accounting: data beyond the
+/// advertised window is a protocol error terminating the
+/// session (hashicorp/yamux stream.go readData,
+/// ErrRecvWindowExceeded). Credit is replenished only when
+/// the app side has consumed the data, and the counter is
+/// raised before the window-update frame is written so
+/// data sent against that credit never looks like a
+/// violation (C-TR-8: no early window updates).
+#[derive(Clone)]
+struct RecvWindow {
+    inner: Arc<Mutex<i64>>,
+}
+
+impl RecvWindow {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(YAMUX_STREAM_WINDOW as i64)),
+        }
+    }
+    fn try_consume(&self, n: usize) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if n as i64 > *guard {
+            return false;
+        }
+        *guard -= n as i64;
+        true
+    }
+    fn replenish(&self, n: usize) {
+        let mut guard = self.inner.lock().unwrap();
+        *guard = (*guard + n as i64).min(YAMUX_STREAM_WINDOW as i64);
+    }
+}
+
+/// One queued receive item: payload plus the queue-budget
+/// permit held until the consumer has written it to the app
+/// side. `None` is the stream FIN, queued in order.
+type FrameQueueItem = Option<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>;
+
+#[derive(Clone)]
+struct FrameStreamHandles {
+    sender: mpsc::Sender<FrameQueueItem>,
+    send_window: SendWindow,
+    recv_window: RecvWindow,
+    queue_budget: Arc<tokio::sync::Semaphore>,
+}
+
+type FrameStreams = HashMap<u32, FrameStreamHandles>;
+type FrameWriter = Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>>;
+
+/// Enqueue received data under the queue bounds; blocks
+/// (backpressure) while the stream queue is full. Errors
+/// only when the consumer is gone (app dropped the stream).
+async fn enqueue_frame_data(handles: &FrameStreamHandles, payload: Vec<u8>) -> Result<(), ()> {
+    // Frame caps (yamux 256KiB, smux u16 length) keep every
+    // payload below the byte budget, so this cannot wait on
+    // a size that can never be granted.
+    let permit = handles
+        .queue_budget
+        .clone()
+        .acquire_many_owned(payload.len() as u32)
+        .await
+        .map_err(|_| ())?;
+    handles
+        .sender
+        .send(Some((payload, permit)))
+        .await
+        .map_err(|_| ())
+}
+
+/// Remove `stream_id` only if it still holds this stream's
+/// queue budget, so a late cleanup cannot evict a new
+/// stream that reused the id. Identity is the budget Arc:
+/// the consumer must not hold a queue sender clone, or the
+/// channel would never close and the consumer would leak.
+fn remove_frame_stream(
+    streams: &Mutex<FrameStreams>,
+    stream_id: u32,
+    queue_budget: &Arc<tokio::sync::Semaphore>,
+) {
+    let mut guard = streams.lock().unwrap();
+    if guard
+        .get(&stream_id)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.queue_budget, queue_budget))
+    {
+        guard.remove(&stream_id);
+    }
+}
+
+/// Drain queued data into the app side. Yamux credit is
+/// granted after the write completes (consumption), never
+/// on receipt. On exit the stream entry is removed, so a
+/// dropped app or a finished stream cannot leak it.
+/// Consumer-side stream state. Deliberately holds no queue
+/// sender clone (see remove_frame_stream).
+struct FrameConsumer {
+    protocol: u8,
+    stream_id: u32,
+    recv_window: RecvWindow,
+    queue_budget: Arc<tokio::sync::Semaphore>,
+    writer: FrameWriter,
+    streams: Arc<Mutex<FrameStreams>>,
+}
+
+fn spawn_frame_consumer(
+    mut rx: mpsc::Receiver<FrameQueueItem>,
+    mut app_wr: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    consumer: FrameConsumer,
+) {
+    let FrameConsumer {
+        protocol,
+        stream_id,
+        recv_window,
+        queue_budget,
+        writer,
+        streams,
+    } = consumer;
+    runtime::spawn_scoped(async move {
+        while let Some(item) = rx.recv().await {
+            match item {
+                Some((data, permit)) => {
+                    let len = data.len();
+                    if app_wr.write_all(&data).await.is_err() {
+                        break;
+                    }
+                    drop(permit);
+                    if protocol == PROTO_YAMUX && len > 0 {
+                        recv_window.replenish(len);
+                        let mut header = vec![0u8, 1];
+                        header.extend_from_slice(&0u16.to_be_bytes());
+                        header.extend_from_slice(&stream_id.to_be_bytes());
+                        header.extend_from_slice(&(len as u32).to_be_bytes());
+                        let mut guard = writer.lock().await;
+                        let _ = guard.write_all(&header).await;
+                    }
+                }
+                None => break,
+            }
+        }
+        let _ = app_wr.shutdown().await;
+        remove_frame_stream(&streams, stream_id, &queue_budget);
+    });
+}
 
 struct FrameSession {
     protocol: u8,
-    writer: tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>,
-    streams: Mutex<FrameStreams>,
+    writer: FrameWriter,
+    streams: Arc<Mutex<FrameStreams>>,
     next_id: AtomicU32,
     closed: AtomicBool,
     active: AtomicUsize,
@@ -333,15 +511,15 @@ impl FrameSession {
         let (mut rd, wr) = tokio::io::split(stream);
         let session = Arc::new(Self {
             protocol,
-            writer: tokio::sync::Mutex::new(wr),
-            streams: Mutex::new(HashMap::new()),
+            writer: Arc::new(tokio::sync::Mutex::new(wr)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU32::new(1),
             closed: AtomicBool::new(false),
             active: AtomicUsize::new(0),
         });
         let reader_session = session.clone();
         runtime::spawn_scoped(async move {
-            loop {
+            'session: loop {
                 let frame = if protocol == PROTO_SMUX {
                     read_smux_frame(&mut rd).await
                 } else {
@@ -353,43 +531,46 @@ impl FrameSession {
                 match kind {
                     FrameKind::Data | FrameKind::DataFin => {
                         let is_fin = matches!(kind, FrameKind::DataFin);
-                        let sender = reader_session
+                        let handles = reader_session
                             .streams
                             .lock()
                             .unwrap()
                             .get(&stream_id)
-                            .map(|(tx, _)| tx.clone());
-                        if let Some(sender) = sender {
-                            let payload_len = payload.len();
-                            let _ = sender.send(Some(payload));
-                            if protocol == PROTO_YAMUX {
-                                // Window update for consumed bytes.
-                                let _ = reader_session
-                                    .write_yamux(1, 0, stream_id, payload_len as u32)
-                                    .await;
+                            .cloned();
+                        if let Some(handles) = handles {
+                            if protocol == PROTO_YAMUX
+                                && !handles.recv_window.try_consume(payload.len())
+                            {
+                                // Beyond the advertised window:
+                                // protocol error, session ends
+                                // (already-queued data still
+                                // drains to the app).
+                                break 'session;
                             }
+                            // Bounded queue: blocks here under
+                            // backpressure, never drops data.
+                            let _ = enqueue_frame_data(&handles, payload).await;
                             if is_fin {
-                                let _ = sender.send(None);
-                                reader_session.streams.lock().unwrap().remove(&stream_id);
+                                remove_frame_stream(
+                                    &reader_session.streams,
+                                    stream_id,
+                                    &handles.queue_budget,
+                                );
+                                let _ = handles.sender.send(None).await;
                             }
                         }
                     }
                     FrameKind::Fin => {
-                        let sender = reader_session
-                            .streams
-                            .lock()
-                            .unwrap()
-                            .remove(&stream_id)
-                            .map(|(tx, _)| tx);
-                        if let Some(sender) = sender {
-                            let _ = sender.send(None);
+                        let handles = reader_session.streams.lock().unwrap().remove(&stream_id);
+                        if let Some(handles) = handles {
+                            let _ = handles.sender.send(None).await;
                         }
                     }
                     FrameKind::WindowUpdate(length) => {
-                        if let Some((_, window)) =
+                        if let Some(handles) =
                             reader_session.streams.lock().unwrap().get(&stream_id)
                         {
-                            window.grant(length as i64);
+                            handles.send_window.grant(length as i64);
                         }
                     }
                     FrameKind::Ping => {
@@ -403,15 +584,19 @@ impl FrameSession {
                 }
             }
             reader_session.closed.store(true, Ordering::Relaxed);
-            let senders: Vec<_> = reader_session
+            // Wake window-blocked writers and drop the queue
+            // senders: consumers drain what is already queued,
+            // then see EOF. No FIN enqueue here, so teardown
+            // cannot block on a full queue.
+            let entries: Vec<_> = reader_session
                 .streams
                 .lock()
                 .unwrap()
                 .drain()
-                .map(|(_, s)| s)
+                .map(|(_, handles)| handles)
                 .collect();
-            for (sender, _) in senders {
-                let _ = sender.send(None);
+            for handles in entries {
+                handles.send_window.close();
             }
         });
         session
@@ -442,24 +627,36 @@ impl FrameSession {
             return Err(msg("mux session closed"));
         }
         let stream_id = self.next_id.fetch_add(2, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
-        let window = SendWindow::new();
+        let (tx, rx) = mpsc::channel::<FrameQueueItem>(MUX_STREAM_QUEUE_FRAMES);
+        let handles = FrameStreamHandles {
+            sender: tx,
+            send_window: SendWindow::new(),
+            recv_window: RecvWindow::new(),
+            queue_budget: Arc::new(tokio::sync::Semaphore::new(MUX_STREAM_QUEUE_BYTES)),
+        };
+        let window = handles.send_window.clone();
         self.streams
             .lock()
             .unwrap()
-            .insert(stream_id, (tx, window.clone()));
+            .insert(stream_id, handles.clone());
         self.active.fetch_add(1, Ordering::Relaxed);
-        // SYN
-        if self.protocol == PROTO_SMUX {
+        // SYN; a failed SYN must not leak the entry or the
+        // active count.
+        let syn = if self.protocol == PROTO_SMUX {
             let mut header = vec![1u8, 0]; // version 1, cmdSYN
             header.extend_from_slice(&0u16.to_le_bytes());
             header.extend_from_slice(&stream_id.to_le_bytes());
-            self.write_raw(&header).await?;
+            self.write_raw(&header).await
         } else {
-            self.write_yamux(1, 1, stream_id, 0).await?;
+            self.write_yamux(1, 1, stream_id, 0).await
+        };
+        if let Err(error) = syn {
+            remove_frame_stream(&self.streams, stream_id, &handles.queue_budget);
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            return Err(error);
         }
         let (app, bridge) = tokio::io::duplex(64 * 1024);
-        let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+        let (mut app_rd, app_wr) = tokio::io::split(bridge);
         let session = self.clone();
         runtime::spawn_scoped(async move {
             let mut buf = [0u8; 16 * 1024];
@@ -473,6 +670,12 @@ impl FrameSession {
                             let mut take = (n - offset).min(16 * 1024);
                             if session.protocol == PROTO_YAMUX {
                                 take = window.take(take).await;
+                                if take == 0 {
+                                    // Session torn down while
+                                    // waiting for credit.
+                                    failed = true;
+                                    break;
+                                }
                             }
                             let payload = &buf[offset..offset + take];
                             let result = if session.protocol == PROTO_SMUX {
@@ -512,19 +715,18 @@ impl FrameSession {
             }
             session.active.fetch_sub(1, Ordering::Relaxed);
         });
-        runtime::spawn_scoped(async move {
-            while let Some(item) = rx.recv().await {
-                match item {
-                    Some(data) => {
-                        if app_wr.write_all(&data).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-            let _ = app_wr.shutdown().await;
-        });
+        spawn_frame_consumer(
+            rx,
+            app_wr,
+            FrameConsumer {
+                protocol: self.protocol,
+                stream_id,
+                recv_window: handles.recv_window.clone(),
+                queue_budget: handles.queue_budget.clone(),
+                writer: self.writer.clone(),
+                streams: self.streams.clone(),
+            },
+        );
         Ok(Box::pin(app))
     }
 }
@@ -677,10 +879,13 @@ impl H2Session {
                 Ok(response) if response.status() == http::StatusCode::OK => {
                     let mut recv = response.into_body();
                     while let Some(Ok(data)) = recv.data().await {
-                        let _ = recv.flow_control().release_capacity(data.len());
+                        // Release flow-control capacity only
+                        // after consumption, not on receipt
+                        // (C-TR-8 early window update).
                         if app_wr.write_all(&data).await.is_err() {
                             break;
                         }
+                        let _ = recv.flow_control().release_capacity(data.len());
                     }
                 }
                 _ => {}
@@ -1058,10 +1263,9 @@ async fn serve_frame_session(
     handler: MuxHandler,
 ) -> Result<(), CoreError> {
     let (mut rd, wr) = tokio::io::split(stream);
-    let writer = Arc::new(tokio::sync::Mutex::new(wr));
-    let mut streams: FrameStreams = HashMap::new();
-    let mut acked: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    loop {
+    let writer: FrameWriter = Arc::new(tokio::sync::Mutex::new(wr));
+    let streams: Arc<Mutex<FrameStreams>> = Arc::new(Mutex::new(HashMap::new()));
+    'session: loop {
         let frame = if protocol == PROTO_SMUX {
             read_smux_frame(&mut rd).await
         } else {
@@ -1070,70 +1274,61 @@ async fn serve_frame_session(
         let Ok((kind, stream_id, payload)) = frame else {
             break;
         };
-        // smux cmdSYN / yamux SYN flag surface as Other with the
-        // stream id; data/fin for unknown ids are dropped.
+        // smux cmdSYN / yamux SYN flag surface as Other or
+        // WindowUpdate with the stream id; yamux clients may
+        // also piggyback data on the SYN frame, so data for
+        // an unknown id creates the stream. Stream 0 is the
+        // session itself and never carries stream data.
         match kind {
             FrameKind::Data | FrameKind::DataFin => {
+                if stream_id == 0 {
+                    continue;
+                }
                 let is_fin = matches!(kind, FrameKind::DataFin);
-                // yamux clients may piggyback data on the SYN
-                // frame: unknown id here is a new stream.
-                if !streams.contains_key(&stream_id) && stream_id != 0 {
-                    let sender = spawn_mux_server_stream(
-                        protocol,
-                        stream_id,
-                        &writer,
-                        &handler,
-                        &mut streams,
-                    );
-                    let _ = sender.send(Some(payload.clone()));
-                } else if let Some((sender, _)) = streams.get(&stream_id) {
-                    let _ = sender.send(Some(payload.clone()));
-                }
-                if protocol == PROTO_YAMUX && stream_id != 0 {
-                    // Window update; first one carries ACK (flag 2)
-                    // like hashicorp/yamux stream establishment.
-                    let (ack, grant) = if acked.insert(stream_id) {
-                        (2u16, payload.len() as u32)
-                    } else {
-                        (0, payload.len() as u32)
-                    };
-                    let mut header = vec![0u8, 1];
-                    header.extend_from_slice(&ack.to_be_bytes());
-                    header.extend_from_slice(&stream_id.to_be_bytes());
-                    header.extend_from_slice(&grant.to_be_bytes());
-                    let mut guard = writer.lock().await;
-                    let _ = guard.write_all(&header).await;
-                }
-                if is_fin {
-                    if let Some((sender, _)) = streams.remove(&stream_id) {
-                        let _ = sender.send(None);
+                let existing = streams.lock().unwrap().get(&stream_id).cloned();
+                let handles = match existing {
+                    Some(handles) => handles,
+                    None => {
+                        spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &streams)
+                            .await
                     }
+                };
+                if protocol == PROTO_YAMUX && !handles.recv_window.try_consume(payload.len()) {
+                    // Beyond the advertised window: protocol
+                    // error, session ends (queued data still
+                    // drains to the handler).
+                    break 'session;
+                }
+                // Bounded queue with backpressure; window
+                // credit follows consumption in the consumer,
+                // not receipt here (C-TR-8).
+                let _ = enqueue_frame_data(&handles, payload).await;
+                if is_fin {
+                    remove_frame_stream(&streams, stream_id, &handles.queue_budget);
+                    let _ = handles.sender.send(None).await;
                 }
             }
             FrameKind::Fin => {
-                if let Some((sender, _)) = streams.remove(&stream_id) {
-                    let _ = sender.send(None);
+                let handles = streams.lock().unwrap().remove(&stream_id);
+                if let Some(handles) = handles {
+                    let _ = handles.sender.send(None).await;
                 }
             }
             FrameKind::WindowUpdate(length) => {
-                // yamux SYN is a window-update frame: unknown id
-                // creates the stream and ACKs with initial window.
-                if !streams.contains_key(&stream_id) && stream_id != 0 {
-                    spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &mut streams);
-                    if let Some((_, window)) = streams.get(&stream_id) {
-                        window.grant(length as i64);
-                    }
-                    if acked.insert(stream_id) {
-                        let mut header = vec![0u8, 1];
-                        header.extend_from_slice(&2u16.to_be_bytes());
-                        header.extend_from_slice(&stream_id.to_be_bytes());
-                        header.extend_from_slice(&0u32.to_be_bytes());
-                        let mut guard = writer.lock().await;
-                        let _ = guard.write_all(&header).await;
-                    }
-                } else if let Some((_, window)) = streams.get(&stream_id) {
-                    window.grant(length as i64);
+                if stream_id == 0 {
+                    continue;
                 }
+                // yamux SYN is a window-update frame: unknown
+                // id creates the stream (ACK sent at creation).
+                let existing = streams.lock().unwrap().get(&stream_id).cloned();
+                let handles = match existing {
+                    Some(handles) => handles,
+                    None => {
+                        spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &streams)
+                            .await
+                    }
+                };
+                handles.send_window.grant(length as i64);
             }
             FrameKind::Ping => {
                 if protocol == PROTO_YAMUX {
@@ -1146,38 +1341,52 @@ async fn serve_frame_session(
                 }
             }
             FrameKind::Other => {
-                if streams.contains_key(&stream_id) || stream_id == 0 {
+                if stream_id == 0 || streams.lock().unwrap().contains_key(&stream_id) {
                     continue;
                 }
-                spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &mut streams);
-                if protocol == PROTO_YAMUX && acked.insert(stream_id) {
-                    let mut header = vec![0u8, 1];
-                    header.extend_from_slice(&2u16.to_be_bytes());
-                    header.extend_from_slice(&stream_id.to_be_bytes());
-                    header.extend_from_slice(&0u32.to_be_bytes());
-                    let mut guard = writer.lock().await;
-                    let _ = guard.write_all(&header).await;
-                }
+                spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &streams).await;
             }
         }
+    }
+    // Wake window-blocked writers and drop the queue
+    // senders: consumers drain queued data, then see EOF.
+    let entries: Vec<_> = streams
+        .lock()
+        .unwrap()
+        .drain()
+        .map(|(_, handles)| handles)
+        .collect();
+    for handles in entries {
+        handles.send_window.close();
     }
     Ok(())
 }
 
-fn spawn_mux_server_stream(
+/// Create a server stream: bounded receive queue, consumer
+/// granting yamux credit after consumption, writer bridge
+/// honoring the peer window, handler dispatch. For yamux
+/// the ACK (flag 2, zero delta beyond the assumed initial
+/// window, like hashicorp/yamux stream establishment) is
+/// sent once at creation; no per-stream ACK bookkeeping is
+/// retained afterwards (C-TR-8 lifecycle).
+async fn spawn_mux_server_stream(
     protocol: u8,
     stream_id: u32,
-    writer: &Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>>,
+    writer: &FrameWriter,
     handler: &MuxHandler,
-    streams: &mut FrameStreams,
-) -> mpsc::UnboundedSender<Option<Vec<u8>>> {
-    let writer = writer.clone();
-    let handler = handler.clone();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
-    let window = SendWindow::new();
-    streams.insert(stream_id, (tx, window.clone()));
+    streams: &Arc<Mutex<FrameStreams>>,
+) -> FrameStreamHandles {
+    let (tx, rx) = mpsc::channel::<FrameQueueItem>(MUX_STREAM_QUEUE_FRAMES);
+    let handles = FrameStreamHandles {
+        sender: tx,
+        send_window: SendWindow::new(),
+        recv_window: RecvWindow::new(),
+        queue_budget: Arc::new(tokio::sync::Semaphore::new(MUX_STREAM_QUEUE_BYTES)),
+    };
+    let window = handles.send_window.clone();
+    streams.lock().unwrap().insert(stream_id, handles.clone());
     let (app, bridge) = tokio::io::duplex(64 * 1024);
-    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let (mut app_rd, app_wr) = tokio::io::split(bridge);
     let write_writer = writer.clone();
     runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
@@ -1191,6 +1400,12 @@ fn spawn_mux_server_stream(
                         let mut take = (n - offset).min(16 * 1024);
                         if protocol == PROTO_YAMUX {
                             take = window.take(take).await;
+                            if take == 0 {
+                                // Session torn down while
+                                // waiting for credit.
+                                failed = true;
+                                break;
+                            }
                         }
                         let payload = &buf[offset..offset + take];
                         let frame = if protocol == PROTO_SMUX {
@@ -1228,29 +1443,36 @@ fn spawn_mux_server_stream(
         } else {
             let mut frame = vec![0u8, 0];
             frame.extend_from_slice(&4u16.to_be_bytes());
-            frame.extend_from_slice(&stream_id.to_be_bytes());
+            frame.extend_from_slice(&stream_id.to_le_bytes());
             frame.extend_from_slice(&0u32.to_be_bytes());
             frame
         };
         let mut guard = write_writer.lock().await;
         let _ = guard.write_all(&fin).await;
     });
-    runtime::spawn_scoped(async move {
-        while let Some(item) = rx.recv().await {
-            match item {
-                Some(data) => {
-                    if app_wr.write_all(&data).await.is_err() {
-                        break;
-                    }
-                }
-                None => break,
-            }
-        }
-        let _ = app_wr.shutdown().await;
-    });
+    spawn_frame_consumer(
+        rx,
+        app_wr,
+        FrameConsumer {
+            protocol,
+            stream_id,
+            recv_window: handles.recv_window.clone(),
+            queue_budget: handles.queue_budget.clone(),
+            writer: writer.clone(),
+            streams: streams.clone(),
+        },
+    );
     let handler = handler.clone();
     runtime::spawn_scoped(dispatch_mux_stream(Box::pin(app), handler));
-    streams.get(&stream_id).unwrap().0.clone()
+    if protocol == PROTO_YAMUX {
+        let mut header = vec![0u8, 1];
+        header.extend_from_slice(&2u16.to_be_bytes());
+        header.extend_from_slice(&stream_id.to_be_bytes());
+        header.extend_from_slice(&0u32.to_be_bytes());
+        let mut guard = writer.lock().await;
+        let _ = guard.write_all(&header).await;
+    }
+    handles
 }
 
 async fn serve_h2_session(stream: BoxStream, handler: MuxHandler) -> Result<(), CoreError> {
@@ -1291,10 +1513,12 @@ async fn serve_h2_session(stream: BoxStream, handler: MuxHandler) -> Result<(), 
         });
         runtime::spawn_scoped(async move {
             while let Some(Ok(data)) = recv.data().await {
-                let _ = recv.flow_control().release_capacity(data.len());
+                // Release flow-control capacity only after
+                // consumption, not on receipt (C-TR-8).
                 if app_wr.write_all(&data).await.is_err() {
                     break;
                 }
+                let _ = recv.flow_control().release_capacity(data.len());
             }
             let _ = app_wr.shutdown().await;
         });
@@ -1504,5 +1728,196 @@ mod mux_hardening_tests {
         assert_eq!(data.len(), 256 * 1024);
         assert!(data.iter().all(|b| *b == 0x5a));
         let _peer = writer.await.unwrap();
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        check()
+    }
+
+    /// C-TR-8: the per-stream receive queue is bounded, so a
+    /// fast peer and a stalled app produce backpressure on
+    /// the underlay instead of unbounded queue growth, and
+    /// no legitimate data is lost once the app drains.
+    /// Old code queued into an unbounded channel: the peer
+    /// write of 2MiB completed while the app never read.
+    #[tokio::test]
+    async fn smux_bounded_queue_backpressure_no_loss() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_SMUX);
+        let mut app = session.open().await.unwrap();
+        let mut syn = [0u8; 8];
+        peer.read_exact(&mut syn).await.unwrap();
+        const FRAMES: usize = 128;
+        const FRAME_LEN: usize = 16 * 1024;
+        let writer = tokio::spawn(async move {
+            for i in 0..FRAMES {
+                let mut frame = vec![1u8, 2];
+                frame.extend_from_slice(&(FRAME_LEN as u16).to_le_bytes());
+                frame.extend_from_slice(&1u32.to_le_bytes());
+                frame.extend_from_slice(&vec![i as u8; FRAME_LEN]);
+                peer.write_all(&frame).await.unwrap();
+            }
+            peer
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !writer.is_finished(),
+            "peer must be backpressured while the app is not reading"
+        );
+        let mut received = vec![0u8; FRAMES * FRAME_LEN];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.read_exact(&mut received),
+        )
+        .await
+        .expect("drain must not hang")
+        .unwrap();
+        for i in 0..FRAMES {
+            assert!(
+                received[i * FRAME_LEN..(i + 1) * FRAME_LEN]
+                    .iter()
+                    .all(|b| *b == i as u8),
+                "frame {i} corrupted or lost"
+            );
+        }
+        let _peer = writer.await.unwrap();
+    }
+
+    /// C-TR-8: yamux window credit is granted only after the
+    /// app side consumed the data, not on receipt. Old code
+    /// sent the window update as soon as the frame arrived,
+    /// defeating flow control entirely.
+    #[tokio::test]
+    async fn yamux_window_update_only_after_consumption() {
+        let (mut peer, local) = tokio::io::duplex(512 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_YAMUX);
+        let mut app = session.open().await.unwrap();
+        let mut syn = [0u8; 12];
+        peer.read_exact(&mut syn).await.unwrap();
+        let payload = vec![0xabu8; 128 * 1024];
+        peer.write_all(&yamux_header(0, 0, 1, payload.len() as u32))
+            .await
+            .unwrap();
+        peer.write_all(&payload).await.unwrap();
+        // App has not read anything: no window update may
+        // arrive yet (the 64KiB app duplex cannot absorb the
+        // whole 128KiB frame either).
+        let mut header = [0u8; 12];
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            peer.read_exact(&mut header),
+        )
+        .await;
+        assert!(early.is_err(), "window update sent before consumption");
+        let mut received = vec![0u8; 128 * 1024];
+        app.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer.read_exact(&mut header),
+        )
+        .await
+        .expect("window update must follow consumption")
+        .unwrap();
+        assert_eq!(header[1], 1, "window update frame type");
+        assert_eq!(
+            u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
+            1
+        );
+        assert_eq!(
+            u32::from_be_bytes([header[8], header[9], header[10], header[11]]),
+            128 * 1024
+        );
+    }
+
+    /// C-TR-8: data beyond the advertised receive window is
+    /// a protocol error terminating the session (hashicorp/
+    /// yamux stream.go readData ErrRecvWindowExceeded), while
+    /// the legitimately received prefix is still delivered.
+    /// Old code queued it all and granted more window.
+    #[tokio::test]
+    async fn yamux_recv_window_violation_terminates_session() {
+        let (mut peer, local) = tokio::io::duplex(512 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_YAMUX);
+        let mut app = session.open().await.unwrap();
+        let mut syn = [0u8; 12];
+        peer.read_exact(&mut syn).await.unwrap();
+        // Fill the whole 256KiB window, then send 1 byte more
+        // without waiting for credit (app never reads, so no
+        // credit is granted).
+        peer.write_all(&yamux_header(0, 0, 1, 256 * 1024))
+            .await
+            .unwrap();
+        peer.write_all(&vec![0x11u8; 256 * 1024]).await.unwrap();
+        peer.write_all(&yamux_header(0, 0, 1, 1)).await.unwrap();
+        peer.write_all(&[0x22]).await.unwrap();
+        let closed = wait_until(|| session.closed.load(Ordering::Relaxed)).await;
+        assert!(closed, "session must terminate on window violation");
+        let mut received = vec![0u8; 256 * 1024];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.read_exact(&mut received),
+        )
+        .await
+        .expect("legitimate prefix must be delivered")
+        .unwrap();
+        assert!(received.iter().all(|b| *b == 0x11));
+        let mut extra = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), app.read(&mut extra))
+            .await
+            .expect("stream must reach EOF after session termination")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// C-TR-8 lifecycle: when the app drops the stream, the
+    /// stream entry is removed once the receive side fails,
+    /// instead of leaking in the session map forever.
+    #[tokio::test]
+    async fn client_stream_entry_removed_after_app_drop() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_YAMUX);
+        let app = session.open().await.unwrap();
+        let mut syn = [0u8; 12];
+        peer.read_exact(&mut syn).await.unwrap();
+        drop(app);
+        peer.write_all(&yamux_header(0, 0, 1, 1024)).await.unwrap();
+        peer.write_all(&vec![0x33u8; 1024]).await.unwrap();
+        let cleaned = wait_until(|| {
+            session.streams.lock().unwrap().is_empty()
+                && session.active.load(Ordering::Relaxed) == 0
+        })
+        .await;
+        assert!(cleaned, "stream entry/active count leaked after app drop");
+    }
+
+    /// C-TR-8 lifecycle: a writer blocked on send window is
+    /// woken when the session dies, instead of leaking the
+    /// bridge task and the active-stream count forever.
+    #[tokio::test]
+    async fn session_close_wakes_window_waiter() {
+        let (mut peer, local) = tokio::io::duplex(4 * 1024 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_YAMUX);
+        let mut app = session.open().await.unwrap();
+        let mut syn = [0u8; 12];
+        peer.read_exact(&mut syn).await.unwrap();
+        // Write past the 256KiB window; the peer never grants
+        // credit, so the bridge blocks in window.take.
+        let writer = tokio::spawn(async move {
+            let _ = app.write_all(&vec![0x44u8; 512 * 1024]).await;
+            app
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(session.active.load(Ordering::Relaxed), 1);
+        drop(peer);
+        let cleaned = wait_until(|| session.active.load(Ordering::Relaxed) == 0).await;
+        assert!(cleaned, "window waiter leaked after session close");
+        let _app = writer.await.unwrap();
     }
 }
