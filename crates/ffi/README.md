@@ -67,7 +67,12 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
   and waits for in-flight calls on it to drain. A missing
   or 0 `service` is the legacy NULL (some methods are inert
   without a service, most error `invalid_argument`); an
-  unknown nonzero id errors `invalid_argument`.
+  unknown nonzero id errors `invalid_argument`. The
+  deprecated shim's raw pointers are borrowed tokens naming
+  the same registry entries: unknown, already-destroyed, or
+  wrong-kind pointers error `invalid_argument` (destroy is
+  then a no-op) instead of being dereferenced or freed, so
+  a double destroy cannot double-free.
 - Result shapes: a method whose C form returned a string
   through an out-parameter returns that exact string as the
   result — payloads are byte-identical to the shim's (JSON

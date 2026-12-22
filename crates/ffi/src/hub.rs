@@ -531,7 +531,7 @@ pub(crate) fn register_handle(ptr: usize, kind: HandleKind) -> u64 {
     id
 }
 
-pub(crate) fn handle_id_of_ptr(ptr: usize) -> Option<u64> {
+fn handle_id_of_ptr(ptr: usize) -> Option<u64> {
     registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -573,6 +573,18 @@ pub(crate) fn acquire_handle_ptr(ptr: usize, kind: HandleKind) -> Option<InFligh
         return None;
     }
     Some(guard)
+}
+
+/// Same, resolved from a raw pointer (C shim destroy). An
+/// unknown, already-destroyed, or wrong-kind pointer
+/// retires nothing and must not be freed by the caller.
+pub(crate) fn retire_handle_ptr(ptr: usize, kind: HandleKind) -> Option<usize> {
+    let id = handle_id_of_ptr(ptr)?;
+    let retired = retire_handle(id, kind)?;
+    if retired != ptr {
+        return None;
+    }
+    Some(retired)
 }
 
 /// Retire a handle for destroy: claim destruction, refuse

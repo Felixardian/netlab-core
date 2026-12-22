@@ -6,6 +6,12 @@
 // implementation. New hosts must not use these; they will be
 // removed once no host links them.
 //
+// Handle pointers handed to shim functions are borrowed
+// tokens naming registry entries (hub.rs ownership rules):
+// dispatch validates them through the registry, so unknown,
+// destroyed, or wrong-kind pointers error instead of being
+// dereferenced or freed.
+//
 // The three exceptions that do not dispatch: `sbffi_version`
 // / `sbffi_abi_version` return static values, and
 // `sbffi_free_string` frees strings this shim handed out

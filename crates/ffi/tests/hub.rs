@@ -549,3 +549,80 @@ fn hub_every_method_dispatches() {
         }
     }
 }
+
+#[test]
+fn shim_raw_pointers_are_validated_through_the_registry() {
+    // The shim's raw pointers are borrowed tokens naming a
+    // registry entry, never ownership: unknown, destroyed,
+    // or wrong-kind pointers must error / no-op instead of
+    // being dereferenced or freed.
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let mut task: *mut SbHttpTask = std::ptr::null_mut();
+    // SAFETY: C shim contract.
+    let code = unsafe { sbffi_ui_http_task_create(&mut task, &mut err) };
+    assert_eq!(code, SBFFI_OK);
+    assert!(!task.is_null());
+
+    // Wrong kind: a task pointer is not a service. Status
+    // must refuse it, and destroying it as a service must
+    // not free it.
+    let mut out: *mut c_char = std::ptr::null_mut();
+    // SAFETY: deliberately wrong-kind pointer; the shim must
+    // reject it through the registry, not dereference it.
+    let code = unsafe { sbffi_status(task as *mut SbService, &mut out, &mut err) };
+    assert_eq!(code, SBFFI_INVALID);
+    if !err.is_null() {
+        // SAFETY: err came from the shim.
+        unsafe { sbffi_free_string(err) };
+        err = std::ptr::null_mut();
+    }
+    // SAFETY: wrong-kind destroy must be a no-op.
+    unsafe { sbffi_service_destroy(task as *mut SbService) };
+
+    // A foreign allocation the registry never issued:
+    // destroying it must not free memory we still own.
+    let foreign = Box::into_raw(Box::new(0x5a5au64));
+    // SAFETY: foreign pointer; registry must reject it.
+    unsafe { sbffi_ui_http_task_destroy(foreign as *mut SbHttpTask) };
+    // SAFETY: still ours if the shim did not free it.
+    assert_eq!(unsafe { *foreign }, 0x5a5a);
+    // SAFETY: reclaiming our own allocation exactly once.
+    drop(unsafe { Box::from_raw(foreign) });
+
+    // Destroy once for real; a second destroy and any later
+    // use are refused, not double-free / use-after-free.
+    // SAFETY: C shim contract.
+    unsafe { sbffi_ui_http_task_destroy(task) };
+    // SAFETY: double destroy must be a no-op.
+    unsafe { sbffi_ui_http_task_destroy(task) };
+    let url = CString::new("https://example.com/").unwrap();
+    let ua = CString::new("test").unwrap();
+    // SAFETY: use after destroy must be refused.
+    let code = unsafe {
+        sbffi_ui_http_task_profile_get(task, url.as_ptr(), ua.as_ptr(), &mut out, &mut err)
+    };
+    assert_eq!(code, SBFFI_INVALID);
+    if !err.is_null() {
+        // SAFETY: err came from the shim.
+        unsafe { sbffi_free_string(err) };
+        err = std::ptr::null_mut();
+    }
+
+    // Same for services: use-after-destroy and double
+    // destroy through the shim are refused / no-op.
+    let config = CString::new(CONFIG).unwrap();
+    // SAFETY: C shim contract.
+    let service = unsafe { sbffi_service_create(config.as_ptr(), std::ptr::null(), &mut err) };
+    assert!(!service.is_null());
+    // SAFETY: C shim contract.
+    unsafe { sbffi_service_destroy(service) };
+    // SAFETY: double destroy must be a no-op.
+    unsafe { sbffi_service_destroy(service) };
+    // SAFETY: use after destroy must be refused.
+    let code = unsafe { sbffi_status(service, &mut out, &mut err) };
+    assert_eq!(code, SBFFI_INVALID);
+    if !err.is_null() {
+        // SAFETY: err came from the shim.
+        unsafe { sbffi_free_string(err) };
+    }
+}

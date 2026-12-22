@@ -16,9 +16,9 @@
 #[allow(unused_imports)]
 use super::*;
 use crate::hub::{
-    acquire_handle, acquire_handle_ptr, emit_event, handle_id_of_ptr, platform_host,
-    register_handle, retire_handle, CallCtx, HandleKind, HubError, HubResult, EVENT_TOPICS,
-    MAX_INFLIGHT, MAX_MESSAGE,
+    acquire_handle, acquire_handle_ptr, emit_event, platform_host, register_handle, retire_handle,
+    retire_handle_ptr, CallCtx, HandleKind, HubError, HubResult, EVENT_TOPICS, MAX_INFLIGHT,
+    MAX_MESSAGE,
 };
 
 /// Every method `dispatch` accepts, for `core.hello` and
@@ -1109,12 +1109,16 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------
 // Handle resolution. Hub hosts name handles by id in params
 // (`service` / `task`); the shim passes its raw pointer in
-// the call context. Either way the call holds an in-flight
-// slot so destroy drains instead of freeing under it. A
-// missing/0 id resolves to a null pointer and the impl
-// decides (some are inert with no service, most error
-// invalid_argument exactly like a null C handle); an unknown
-// nonzero id is invalid_argument here.
+// the call context. The raw pointer is only a borrowed
+// token naming a registry entry (see the ownership rules in
+// hub.rs): it is validated through the registry exactly
+// like an id, and an unknown, destroyed, or wrong-kind
+// pointer is invalid_argument here — never dereferenced and
+// never freed. Either way the call holds an in-flight slot
+// so destroy drains instead of freeing under it. A missing/0
+// id (or a null shim pointer) resolves to a null pointer and
+// the impl decides (some are inert with no service, most
+// error invalid_argument exactly like a null C handle).
 // ---------------------------------------------------------------------
 
 fn resolve_handle(
@@ -1124,7 +1128,11 @@ fn resolve_handle(
     kind: HandleKind,
 ) -> Result<(usize, Option<crate::hub::InFlightGuard>), HubError> {
     if raw != 0 {
-        return Ok((raw, acquire_handle_ptr(raw, kind)));
+        return acquire_handle_ptr(raw, kind)
+            .map(|guard| (raw, Some(guard)))
+            .ok_or_else(|| {
+                HubError::invalid_argument(format!("unknown or destroyed {key} handle"))
+            });
     }
     match params.get(key) {
         None | Some(Value::Null) => Ok((0, None)),
@@ -1160,10 +1168,8 @@ fn resolve_task(
 
 fn destroy_service(params: &Value, ctx: &CallCtx) -> HubResult {
     let ptr = if ctx.raw_service != 0 {
-        match handle_id_of_ptr(ctx.raw_service) {
-            Some(id) => retire_handle(id, HandleKind::Service).unwrap_or(0),
-            None => ctx.raw_service,
-        }
+        retire_handle_ptr(ctx.raw_service, HandleKind::Service)
+            .ok_or_else(|| HubError::invalid_argument("unknown or destroyed service handle"))?
     } else {
         match params.get("service").and_then(Value::as_u64) {
             None | Some(0) => 0,
@@ -1182,10 +1188,8 @@ fn destroy_service(params: &Value, ctx: &CallCtx) -> HubResult {
 
 fn destroy_task(params: &Value, ctx: &CallCtx, kind: HandleKind) -> HubResult {
     let ptr = if ctx.raw_task != 0 {
-        match handle_id_of_ptr(ctx.raw_task) {
-            Some(id) => retire_handle(id, kind).unwrap_or(0),
-            None => ctx.raw_task,
-        }
+        retire_handle_ptr(ctx.raw_task, kind)
+            .ok_or_else(|| HubError::invalid_argument("unknown or destroyed task handle"))?
     } else {
         match params.get("task").and_then(Value::as_u64) {
             None | Some(0) => 0,
