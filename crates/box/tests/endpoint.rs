@@ -261,8 +261,8 @@ fn endpoint_device_fields_validation() {
              "detour": "proxy", "on_demand": true}]}"#,
     );
     assert!(err.contains("on_demand"), "{err}");
-    // Reserved user addresses parse on masque-server (EP11),
-    // reject elsewhere.
+    // Reserved user addresses parse on VPN servers (beta.4
+    // VPNServerUser.address pools); out-of-pool rejects.
     option::parse(
         r#"{"endpoints": [{"type": "masque-server", "tag": "m",
              "listen_port": 443, "address": ["10.9.0.1/24"],
@@ -270,11 +270,18 @@ fn endpoint_device_fields_validation() {
                         "address": ["10.9.0.9"]}]}]}"#,
     )
     .unwrap();
+    option::parse(
+        r#"{"endpoints": [{"type": "openvpn-server", "tag": "o",
+             "listen_port": 1194, "address": ["10.8.0.1/24"],
+             "users": [{"username": "alice", "password": "secret",
+                        "address": ["10.8.0.9"]}]}]}"#,
+    )
+    .unwrap();
     assert!(parse_err(
         r#"{"endpoints": [{"type": "openvpn-server", "tag": "o",
              "listen_port": 1194, "address": ["10.8.0.1/24"],
              "users": [{"username": "alice", "password": "secret",
-                        "address": ["10.8.0.9"]}]}]}"#
+                        "address": ["10.9.0.9"]}]}]}"#
     )
     .contains("address"));
 

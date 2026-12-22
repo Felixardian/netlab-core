@@ -1046,8 +1046,8 @@ fn override_tls_fieldwise_all_fields() {
     use option::OutboundKind;
     // Every override_tls field applies field-wise
     // (overrideTLSOption), incl. pinning/ALPN/certs/fragment
-    // and cross-field clearing; fragment="disorder" errors
-    // explicitly. kernel_tx applies to the node (kTLS).
+    // and cross-field clearing; fragment="disorder" is a
+    // beta.4 method. kernel_tx applies to the node (kTLS).
     let pin = "ab".repeat(32);
     let config = format!(
         r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
@@ -1136,17 +1136,20 @@ fn override_tls_fieldwise_all_fields() {
         other => panic!("{other:?}"),
     }
 
-    // Unsupported fields error explicitly, all listed;
-    // kernel_tx=true alone parses and applies.
-    let err = option::parse(
+    // beta.4: kernel_tx + fragment="disorder" both parse
+    // and apply field-wise.
+    let options = option::parse(
         r#"{"outbounds":[{"type":"direct","tag":"direct"}],
             "providers":[{"type":"remote","tag":"p","url":"https://example.com/sub",
               "override_tls":{"kernel_tx":true,"fragment":"disorder"}}]}"#,
     )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("override_tls.fragment"), "{err}");
-    assert!(!err.contains("override_tls.kernel_tx"), "{err}");
+    .unwrap();
+    let overrides = match &options.providers[0].kind {
+        option::ProviderKind::Remote { overrides, .. } => overrides.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(overrides.tls_kernel_tx, Some(true));
+    assert!(overrides.tls_fragment.is_some(), "{overrides:?}");
 }
 
 #[test]

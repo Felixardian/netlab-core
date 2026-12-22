@@ -1641,11 +1641,11 @@ mod tests {
         // Invalid sub-fields error through the shared
         // parse_tls validation (unknown fragment method,
         // fragment+record_fragment mutual exclusion,
-        // disorder unimplemented, bad fingerprint).
+        // bad fingerprint).
         for tls in [
             r#"{"fragment":"bogus"}"#,
             r#"{"fragment":"segment","record_fragment":true}"#,
-            r#"{"fragment":"disorder"}"#,
+            r#"{"fragment":"disorder","record_fragment":true}"#,
             r#"{"utls":{"enabled":true,"fingerprint":"bogus"}}"#,
             r#"{"min_version":"9.9"}"#,
         ] {
