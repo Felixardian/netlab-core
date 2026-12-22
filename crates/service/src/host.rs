@@ -1,5 +1,4 @@
-//! Host contract for the service domain (Phase 3g-1,
-//! docs/architecture-phase3-audit.md §4/§5.3).
+//! Host contract for the service domain (Phase 3g-1).
 //!
 //! The primitive-typed tailscale node piece is
 //! `adapter::TailscaleServiceNode`; this trait carries

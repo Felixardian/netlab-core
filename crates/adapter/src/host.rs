@@ -3,8 +3,7 @@
 //! `PlatformInterface` callbacks; SBR branch adds provider /
 //! rule-set / module UI commands in `ui_*.go`).
 //!
-//! Phase 3g-2 (docs/architecture-phase3-audit.md §4/§5.3,
-//! Phase 0 freeze §3): the CommandServer contract the ffi
+//! Phase 3g-2: the CommandServer contract the ffi
 //! crate consumes lives in the contract layer. Snapshot
 //! records and host callback types are primitive-typed
 //! here (adapter sees no option/platform/http-client

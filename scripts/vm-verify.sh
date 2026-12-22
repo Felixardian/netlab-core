@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VM verification kit for netlab-core (docs/vm-verification.md).
+# VM verification kit for netlab-core.
 # Run inside the Parallels Ubuntu 24.04 arm64 VM:
 #   chmod +x vm-verify.sh
 #   ./vm-verify.sh --bin ./sing-box            # mixed smoke only (no root)

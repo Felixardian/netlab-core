@@ -2,7 +2,7 @@
 //! The raw-exchange entry point lives on
 //! [`crate::context::DialContext`] so inbounds need one handle.
 //!
-//! Phase 3c (docs/architecture-phase3-audit.md §4): the dns
+//! Phase 3c: the dns
 //! domain lives in `crates/dns`; everything it needs from the
 //! assembled engine — detour dials, group resolution, endpoint
 //! nodes, route rule-set metadata, host environment, the

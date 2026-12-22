@@ -1,4 +1,4 @@
-// Phase 3d assembly (docs/architecture-phase3-audit.md):
+// Phase 3d assembly:
 // the group domain lives in crates/group; the engine is
 // the composition root. It injects the configured
 // outbounds at construction, then itself as the host

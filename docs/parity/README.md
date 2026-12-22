@@ -84,7 +84,7 @@ polling, DHCP retry). No busy-poll loop was found that could
 be removed without changing behaviour; none were deleted
 blindly. The smoltcp TUN fallback was removed 2026-12-21
 at the user's direction; the real-device TUN matrix in
-`docs/vm-verification.md` gates the own engine directly.
+`docs/device-matrix.md` gates the own engine directly.
 
 ## Stage-3 residual re-inventory (2026-12-21)
 
@@ -230,7 +230,7 @@ override_android_vpn effect; R8 Android default owner
 find-process level; N3 macOS/Windows `write_to_system`;
 H15 OS interface-change self-listen (host callback
 wired); TUN real-device matrix (Linux VM portion closed
-2026-12-21, PASS=52 FAIL=0, `docs/vm-results.md`;
+2026-12-21, PASS=52 FAIL=0;
 remaining: Android device, GSO/GRO, nfqueue, bridge,
 IPv6 exit, perf bench);
 OUT-12 bridge Linux backend under root on a real
@@ -269,7 +269,7 @@ CI + Interop run ids recorded in the commit/PR thread
 for this change (not claimed here until green).
 Addendum 2026-12-21 (VM): Linux VM verification closed
 (Parallels Ubuntu 24.04 arm64, PASS=52 FAIL=0 SKIP=0,
-`docs/vm-results.md`). The C-class TUN matrix sub-item
+recorded in this ledger). The C-class TUN matrix sub-item
 stays counted: Android real-device matrix (gate G2),
 bridge, GSO/GRO, nfqueue, IPv6 exit and perf bench are
 not covered by the VM run. Residual total unchanged
@@ -976,8 +976,7 @@ differ, 2 added, 2 removed), each change checked against the
 Rust tree at `f9ee547`. Version strings synced in the same
 change: interop/parity-smoke workflow
 `OFFICIAL_SINGBOX_VERSION`, `crates/box/tests/interop.rs` image,
-docs/INTEROP.md, docs/PARITY.md header, FINAL-COMPATIBILITY-REPORT
-migration note, PR template, `tools/parity_inventory.py`
+docs/INTEROP.md, docs/PARITY.md header, PR template, `tools/parity_inventory.py`
 (also endpoint category gains sstp.go/vpn.go),
 `scripts/difftest/run_difftest.py`. The clash_api `/version`
 string was already build-injected (not hard-coded beta.1);

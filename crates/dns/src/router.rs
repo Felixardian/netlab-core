@@ -1,4 +1,4 @@
-// Phase 3c assembly (docs/architecture-phase3-audit.md):
+// Phase 3c assembly:
 // the dns domain state (former EngineDnsState, 6 fields)
 // plus the injected host contract. The engine is the
 // composition root: it constructs the router with the DNS

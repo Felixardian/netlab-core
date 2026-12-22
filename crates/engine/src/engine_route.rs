@@ -1,4 +1,4 @@
-// Phase 3e assembly (docs/architecture-phase3-audit.md):
+// Phase 3e assembly:
 // the route domain lives in crates/route; the engine is
 // the composition root. It injects the configuration
 // snapshot, rule UUID/disabled state and static

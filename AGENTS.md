@@ -5,7 +5,8 @@ kernel only.
 
 Layout: nine crates under `crates/` (common/option/adapter/transport/
 proto/endpoint/engine/box/ffi), reports under `docs/`, harnesses under
-`scripts/`, inventory tool under `tools/`; move map in `docs/layout.md`.
+`scripts/`, inventory tool under `tools/`; layout blueprint in
+`docs/architecture-concord-correspondence.md`.
 Path citations in docs/comments are repo-root relative
 (`crates/<crate>/src/...`).
 

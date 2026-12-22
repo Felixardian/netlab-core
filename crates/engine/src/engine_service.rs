@@ -1,5 +1,4 @@
-// Phase 3g-1 assembly (docs/architecture-phase3-audit.md
-// §4/§5.3/§6): the service domain (service runtimes,
+// Phase 3g-1 assembly: the service domain (service runtimes,
 // clash_api/cache_file/NTP/v2ray_api/observability,
 // certificate providers, bbolt cache layout) lives in
 // crates/service; the engine is the composition root.

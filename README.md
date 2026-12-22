@@ -24,7 +24,8 @@ Field-by-field official parity inventory: see `docs/PARITY.md`
 
 Nine crates under `crates/` (directory names carry no prefix; Cargo
 package names are `sing-box-<name>`, lib names are the short names;
-full old->new path mapping in `docs/layout.md`). Dependency direction:
+layout blueprint in
+`docs/architecture-concord-correspondence.md`). Dependency direction:
 common ← option/adapter ← transport ← proto/endpoint/engine ← box/ffi;
 the engine/provider ↔ proto construction cycle is broken through the
 adapter traits.
@@ -280,7 +281,7 @@ server), CI-gated real-UDP loopback, and the official-binary
 interop matrix (`docs/INTEROP.md`, 41 protocols x 2 directions
 plus docker peers). It is **not** real-device proof and not
 "1:1 equivalence"; the SBR client integration + real-device
-matrix (`docs/vm-verification.md`) is the remaining step.
+matrix (`docs/device-matrix.md`) is the remaining step.
 `docs/PARITY.md`'s 857/857 is a field-name count, not coverage.
 
 ## Explicit remaining list

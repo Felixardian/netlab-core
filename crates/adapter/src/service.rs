@@ -3,8 +3,7 @@
 //! `service/derp` admission, certificate-provider
 //! tailscale).
 //!
-//! Phase 3g-1 (docs/architecture-phase3-audit.md
-//! §4/§5.3/§6): the service domain (service runtimes,
+//! Phase 3g-1: the service domain (service runtimes,
 //! clash_api/cache_file/NTP/v2ray_api/observability,
 //! certificate providers) lives in `crates/service`.
 //! Everything it needs from the assembled engine that

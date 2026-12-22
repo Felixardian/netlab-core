@@ -1,5 +1,4 @@
-// Phase 3f assembly (docs/architecture-phase3-audit.md
-// §4/§5.2): the tunnel domain lives in crates/tunnel;
+// Phase 3f assembly: the tunnel domain lives in crates/tunnel;
 // the engine is the composition root. It injects the
 // configuration snapshot at construction, then itself
 // as the host contract — adapter::TunnelContext (route

@@ -1,4 +1,4 @@
-// Phase 3c assembly (docs/architecture-phase3-audit.md):
+// Phase 3c assembly:
 // the dns domain lives in crates/dns; the engine is the
 // composition root. It injects the DNS options, TUN
 // interface names and rule UUID/disabled state at

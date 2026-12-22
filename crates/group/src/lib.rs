@@ -16,8 +16,7 @@
 //!   `provider/{local,remote}/`, `protocol/group/
 //!   provider_members.go` (see `provider.rs`).
 //!
-//! Phase 3d assembly (docs/architecture-phase3-audit.md
-//! §4/§6/§7): the group state (former Engine GroupState,
+//! Phase 3d assembly: the group state (former Engine GroupState,
 //! 18 fields) plus urltest/provider moved whole into
 //! this crate as [`GroupManager`]; the engine is the
 //! composition root. It injects the configured outbounds

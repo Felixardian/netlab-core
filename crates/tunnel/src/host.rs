@@ -1,5 +1,4 @@
-//! Host contract for the tunnel domain (Phase 3f,
-//! docs/architecture-phase3-audit.md §4/§5.2).
+//! Host contract for the tunnel domain (Phase 3f).
 //!
 //! The primitive-typed half (route planning, FakeIP
 //! reverse mapping, sniffing, flow-tracker creation,

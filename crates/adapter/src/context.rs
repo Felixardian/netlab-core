@@ -347,9 +347,8 @@ pub trait DialContext: Send + Sync {
     ) -> BoxFuture<'a, Result<(), CoreError>>;
 }
 
-/// Narrow host contract for the http-client domain
-/// (Phase 3b extraction, docs/architecture-phase3-audit.md
-/// §4): everything `common/httpclient` needs from the
+/// Narrow host contract for the http-client domain:
+/// everything `common/httpclient` needs from the
 /// assembled engine — detour/default-outbound resolution,
 /// leaf dials (TCP + packet for HTTP/3), DNS resolution,
 /// logging, and config-reference existence queries for

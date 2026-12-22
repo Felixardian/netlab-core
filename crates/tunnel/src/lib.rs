@@ -23,8 +23,7 @@
 //!   `ping.rs`), endpoint registry Start/Close stages
 //!   (see `endpoint.rs`).
 //!
-//! Phase 3f assembly (docs/architecture-phase3-audit.md
-//! §4/§5.2/§6): the tunnel state (former Engine
+//! Phase 3f assembly: the tunnel state (former Engine
 //! TunnelState, 9 fields) plus
 //! udp/flow/bridge/ping/endpoint and the proto TUN
 //! judge/dispatch/NAT core moved whole into this crate

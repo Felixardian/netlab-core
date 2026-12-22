@@ -493,14 +493,14 @@ p99 2.369 / 1.802ms, RSS +13.7 / +13.9MiB, ingress unbatched
 engine in this harness; it was removed 2026-12-21 at the
 user's direction (numbers above are the historical record).
 Device matrix remains in
-`docs/vm-verification.md`, not these numbers.
+`docs/device-matrix.md`, not these numbers.
 tun-matrix in this sandbox (2026-12-20): 0 passed / 12
 failed / 3 skipped, every failure the same sandbox limit —
 `TUNSETIFF sbtun0: Operation not permitted` even inside
 user+netns; batch-6 nft/iptables cases skipped (peer netns
 or nft unavailable). That is an environment limit, not a
 matrix result: the matrix still only counts on CI (sudo) and
-the user VM/device run in `docs/vm-verification.md`.
+the user VM/device run in `docs/device-matrix.md`.
 
 ## sing-tun 1:1 gap list (batches 1-6 done; rest pending)
 

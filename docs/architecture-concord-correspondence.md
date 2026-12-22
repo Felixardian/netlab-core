@@ -62,7 +62,7 @@
 2. **platform 假依赖**：→adapter/option 基本 re-export 假依赖，真依赖仅 netns 一签名+两测试；摘后只剩 common+netstack，全批唯一实质依赖图改善（小重构单独提交）。
 3. **命名残留**：service/ui/batch3、tests_batch2/3、api_nq、resolve1、runtime/time（实为 scope）、platform/platform、ffi/exports_*（实为 methods）、engine/engine_* 前缀、tls/ech_server（实为 server 层）。改名 A 与拆分同批。
 4. **无机器守卫**：无 layers 白名单/ratchets 文件上限守卫，拆完会再堆回大文件。借 xtask 机制（C，独立提案）。
-5. **文档漂移**：AGENTS.md/docs/layout.md 仍写 nine crates；crates/ffi/crash.log 残留顶层。
+5. **文档漂移**：AGENTS.md 仍写 nine crates；crates/ffi/crash.log 残留顶层。
 
 ### P2 混合职责（<1500 行）
 transport/stream 1707 五合一（优先）、dns/rule_match 905 三合一、common/stream VisionSplice 承重件、ffi/hub 1248 三职责、engine 扁平 glob 伪模块、proto shadowtls #[path] hack。

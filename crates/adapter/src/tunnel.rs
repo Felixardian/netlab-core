@@ -4,7 +4,7 @@
 //! `common/interrupt`, sing-tun flow dispatch/NAT as seen
 //! from the assembled engine).
 //!
-//! Phase 3f (docs/architecture-phase3-audit.md §4/§5.2):
+//! Phase 3f:
 //! the tunnel domain (UDP NAT/session table, JudgeFlow
 //! pre-match, bridge backends, ICMP ping port, endpoint
 //! lifecycle, TUN flow dispatch/NAT/stack) lives in

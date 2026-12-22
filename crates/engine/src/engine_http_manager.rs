@@ -1,4 +1,4 @@
-// Phase 3b assembly (docs/architecture-phase3-audit.md):
+// Phase 3b assembly:
 // the http-client domain lives in crates/http-client; the
 // engine is the composition root. It injects the domain
 // state, the configured clients/default tag, and itself

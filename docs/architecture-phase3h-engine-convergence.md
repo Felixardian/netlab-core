@@ -1,7 +1,7 @@
 # Phase 3h engine 收敛 + platform 残留清尾（登记）
 
 基线 `main` `4ded3c5`（3g-2 完成），依据
-`docs/architecture-phase3-audit.md` §5.4/§5.5/§6 的 3h 项。
+Phase 3 审计的 3h 项。
 纯搬家，不改行为：错误文本、启动/停止顺序、锁的持有范围、
 holder 注册时机（pid 文件写之前）、guard 恢复顺序均不变。
 

@@ -3,8 +3,7 @@
 //! commands; SBR branch adds provider / rule-set UI
 //! commands in `ui_*.go`).
 //!
-//! Phase 3g-2 (docs/architecture-phase3-audit.md §4/§5.3,
-//! Phase 0 freeze §3): the contract records live in
+//! Phase 3g-2: the contract records live in
 //! `adapter::host`, this implementation lives in the
 //! service domain. Group/provider/rule-set/connection
 //! state is consumed read-only through the

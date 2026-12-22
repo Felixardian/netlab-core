@@ -95,4 +95,4 @@
 不做：quic、http-client、adapter 全部；shim/leaf_inner/engine_service 拆分；bins/、tests 迁出；
 DialContext 拆 trait、巨型 parse match 拆函数、PPP 合并、http3 opener 归位等 C 项另批评审。
 
-附带登记：AGENTS.md 与 docs/layout.md 仍写 nine crates，实际 21，文档漂移待修。
+附带登记：AGENTS.md 仍写 nine crates，实际 21，文档漂移待修。

@@ -1,5 +1,4 @@
-//! Host contract for the group domain (Phase 3d,
-//! docs/architecture-phase3-audit.md §4/§7).
+//! Host contract for the group domain (Phase 3d).
 //!
 //! The primitive-typed half (leaf dial, logging, scope,
 //! member network support) is `adapter::GroupContext`;

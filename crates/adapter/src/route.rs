@@ -1,7 +1,7 @@
 //! Route boundary (official: `route/` router, rule and
 //! rule-set as seen from the assembled engine).
 //!
-//! Phase 3e (docs/architecture-phase3-audit.md §4): the
+//! Phase 3e: the
 //! route domain (rule matching, rule-sets, geo databases,
 //! reference manager) lives in `crates/route`; everything
 //! it needs from the assembled engine that can be said

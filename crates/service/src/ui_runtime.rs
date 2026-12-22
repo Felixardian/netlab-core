@@ -31,8 +31,7 @@
 //!   creates a new engine, the task keeps the old one until it
 //!   finishes or is closed — Go cancels on instance change).
 //!
-//! Phase 3g-2 (docs/architecture-phase3-audit.md §4/§5.3,
-//! Phase 0 freeze §3): this runtime diagnostics surface
+//! Phase 3g-2: this runtime diagnostics surface
 //! lives in the service domain as `ServiceManager`
 //! methods, consuming dns/route/group/dial state through
 //! the [`crate::host::ServiceHost`] service context and

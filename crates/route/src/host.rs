@@ -1,5 +1,4 @@
-//! Host contract for the route domain (Phase 3e,
-//! docs/architecture-phase3-audit.md §4).
+//! Host contract for the route domain (Phase 3e).
 //!
 //! The primitive-typed half (group resolution, DNS
 //! queries, FakeIP reverse mapping, host-environment

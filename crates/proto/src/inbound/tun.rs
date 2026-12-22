@@ -1,5 +1,4 @@
-//! TUN inbound thin shell (Phase 3f,
-//! docs/architecture-phase3-audit.md §5.2): inbound
+//! TUN inbound thin shell (Phase 3f): inbound
 //! lifecycle/registration entry points stay in proto —
 //! `start_tun*`, the [`TunHandle`] wrapper, and the host
 //! fd packet channel — while judge/dispatch/NAT and the

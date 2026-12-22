@@ -18,8 +18,7 @@
 //!   `route/reference.go` + `route/reference_rule.go`
 //!   (see `reference.rs`).
 //!
-//! Phase 3e assembly (docs/architecture-phase3-audit.md
-//! §4/§6): the route state (former Engine RouteState,
+//! Phase 3e assembly: the route state (former Engine RouteState,
 //! 14 fields) plus route/ruleset/srs/geo/reference
 //! moved whole into this crate as [`RouteManager`]; the
 //! engine is the composition root. It injects the

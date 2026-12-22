@@ -71,7 +71,7 @@ pub(crate) fn extend_body_capped(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(),
     Ok(())
 }
 
-// Phase 3b (docs/architecture-phase3-audit.md): this crate
+// Phase 3b: this crate
 // is the former engine http_client module plus
 // HttpClientState, moved whole. The engine assembles it:
 // state + configured clients/default tag are passed in,

@@ -4,7 +4,7 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// Phase 3a (docs/architecture-phase3-audit.md §2/§5.1):
+/// Phase 3a:
 /// Engine's 97 fields split by ownership into domain State
 /// sub-structures. Engine holds only the eight domain handles
 /// plus instance-lifecycle/host-hook fields; every field

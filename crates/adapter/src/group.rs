@@ -2,7 +2,7 @@
 //! `common/interrupt`, `common/urltest` as seen from the
 //! assembled engine).
 //!
-//! Phase 3d (docs/architecture-phase3-audit.md §4): the
+//! Phase 3d: the
 //! group domain (selector/urltest/loadbalance selection,
 //! URLTest health checking, provider dynamic nodes) lives
 //! in `crates/group`; everything it needs from the
