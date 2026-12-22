@@ -748,6 +748,11 @@ pub struct MasqueClientOptions {
     pub http2_connect_mode: String,
     pub capsule_include_context_id: Option<bool>,
     pub address_mode: String,
+    /// option/http.go HTTPClientTransportOptions (embedded
+    /// in MASQUEClientEndpointOptions): the HTTP/2/3
+    /// connection stops taking new tunnels once this old;
+    /// resolved version 1 rejects non-zero at decode.
+    pub connection_rotation_interval: Option<String>,
     pub warp: Option<MasqueWarpOptions>,
     pub h3_congestion_control: String,
     /// Flattened QUICOptions/HTTP2Options (option/http.go),
@@ -1032,46 +1037,92 @@ pub struct IkeV2ServerOptions {
     pub split_dns_domains: Vec<String>,
 }
 
-/// `option/sstp.go` SSTPClientEndpointOptions (official
-/// 1.15 / reF1nd baseline; shared SSTPEndpointOptions device
-/// fields in `common`). PPP authentication methods accepted
-/// from the server, strongest first when empty:
-/// eap-mschapv2, mschapv2, pap. `address` optionally requests
-/// static IPv4/IPv6 prefixes in IPCP/IPv6CP instead of pure
-/// server assignment. TLS defaults to enabled (SSTP is PPP
-/// over HTTPS, port 443); `tls.enabled=false` is rejected at
-/// start because crypto binding needs the server certificate.
+/// `option/sstp.go` SSTPClientEAPTLSOptions: inner EAP-TLS
+/// credentials (protocol/sstp/tls.go clientEAPTLS). Parsed
+/// and validated; EAP-TLS/PEAP authentication itself is
+/// unimplemented (explicit start error when it is the only
+/// configured method, see endpoint sstp module).
+#[derive(Debug, Clone, Default)]
+pub struct SstpClientEapTlsOptions {
+    pub server_name: String,
+    pub insecure: bool,
+    pub certificate: Vec<String>,
+    pub certificate_path: String,
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: String,
+    pub client_key: Vec<String>,
+    pub client_key_path: String,
+}
+
+/// `option/sstp.go` SSTPServerEAPTLSOptions: client CA
+/// certificates for EAP-TLS (protocol/sstp/tls.go
+/// serverClientCAs; missing client certificate is an error
+/// upstream when `eap_tls` is present).
+#[derive(Debug, Clone, Default)]
+pub struct SstpServerEapTlsOptions {
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: Vec<String>,
+}
+
+/// `option/sstp.go` SSTPClientEndpointOptions (beta.4;
+/// shared SSTPEndpointOptions device fields in `common`,
+/// incl. `auth_methods` / `mppe`). PPP authentication
+/// methods accepted from the server; empty defaults to
+/// eap-mschapv2, mschapv2, pap (strongest first). Official
+/// enum: mschapv2, eap-mschapv2, peap, mschap, chap, pap,
+/// eap-tls, eap-md5 — peap/eap-tls are parsed but
+/// unimplemented (explicit start error if no implemented
+/// method remains). `host` overrides the HTTPS Host header,
+/// `identity` is the EAP identity (defaults to username).
+/// `address` is a non-official superset retained for
+/// compatibility: it optionally requests static IPv4/IPv6
+/// prefixes in IPCP/IPv6CP instead of pure server
+/// assignment. TLS defaults to enabled (SSTP is PPP over
+/// HTTPS, port 443); `tls.enabled=false` is rejected at
+/// start because crypto binding needs the server
+/// certificate.
 #[derive(Debug, Clone, Default)]
 pub struct SstpClientOptions {
     pub common: VpnCommon,
     pub server: String,
     /// 0 = 443 (HTTPS default).
     pub server_port: u16,
+    pub host: String,
     pub username: String,
     pub password: String,
-    pub authentication: Vec<String>,
+    pub identity: String,
+    pub auth_methods: Vec<String>,
+    pub mppe: bool,
+    pub eap_tls: Option<SstpClientEapTlsOptions>,
     pub tls: Option<TlsOptions>,
     pub address: Vec<String>,
 }
 
-/// `option/sstp.go` SSTPServerEndpointOptions. `address`
-/// prefixes: first host is the server/gateway address, the
-/// rest of each prefix is the client pool (per-user reserved
-/// addresses via `users[].address`, like the other VPN
-/// servers). `dns` resolvers are pushed in IPCP. The first
-/// `authentication` entry is offered in LCP (default
-/// mschapv2); EAP-TLS is not offered (explicit deviation in
-/// the endpoint module).
+/// `option/sstp.go` SSTPServerEndpointOptions (beta.4).
+/// `address` prefixes: first host is the server/gateway
+/// address, the rest of each prefix is the client pool
+/// (per-user reserved addresses via `users[].address`, like
+/// the other VPN servers). `dns` / `wins` resolvers are
+/// pushed in IPCP (options 129/131 and 130/132).
+/// `search_domains` is parsed and validated but its
+/// DHCP-Inform push is unimplemented (explicit start
+/// error). The first implemented `auth_methods` entry is
+/// offered in LCP (default eap-mschapv2); peap/eap-tls are
+/// parsed but unimplemented.
 #[derive(Debug, Clone, Default)]
 pub struct SstpServerOptions {
     pub common: VpnCommon,
     pub listen: ListenOptions,
     pub users: Vec<VpnUser>,
-    pub authentication: Vec<String>,
+    pub auth_methods: Vec<String>,
+    pub mppe: bool,
     pub tls: Option<InboundTlsOptions>,
     pub address: Vec<String>,
     pub advertise_routes: Vec<String>,
     pub dns: Vec<String>,
+    pub search_domains: Vec<String>,
+    pub wins: Vec<String>,
+    pub eap_tls: Option<SstpServerEapTlsOptions>,
 }
 
 /// `option/tailscale.go` TailscaleEndpointOptions. Runtime:
@@ -1516,6 +1567,7 @@ pub(crate) fn parse_masque_client(
         "address",
         "address_mode",
         "advertise_routes",
+        "connection_rotation_interval",
         "warp",
         "h3_congestion_control",
     ];
@@ -1602,6 +1654,22 @@ pub(crate) fn parse_masque_client(
     match parse_quic(obj, what) {
         Ok(quic) => out.quic = quic,
         Err(e) => problems.push(e.to_string()),
+    }
+    match crate::parse_duration_field(obj, "connection_rotation_interval", what) {
+        Ok(value) => out.connection_rotation_interval = value,
+        Err(e) => problems.push(e.to_string()),
+    }
+    // option/masque.go UnmarshalJSONContext runs
+    // unmarshalVersionOptions with ResolvedVersion (0 -> 3):
+    // version 1 rejects a non-zero rotation interval.
+    if resolved_version == 1
+        && out
+            .connection_rotation_interval
+            .as_deref()
+            .and_then(crate::parse_duration)
+            .is_some_and(|d| !d.is_zero())
+    {
+        problems.push("connection_rotation_interval requires HTTP/2 or HTTP/3".into());
     }
     out.h3_congestion_control =
         validate_h3_congestion(obj, what, &[resolved_version], &mut problems);
@@ -2924,38 +2992,123 @@ pub(crate) fn parse_ikev2_server(
     finish(problems, out)
 }
 
-fn parse_sstp_authentication(
+/// option/sstp.go SSTPEndpointOptions.auth_methods (enum
+/// mschapv2,eap-mschapv2,peap,mschap,chap,pap,eap-tls,
+/// eap-md5). The pre-beta.4 non-official `authentication`
+/// key is retained as a compatibility alias; specifying
+/// both with different values is an error.
+fn parse_sstp_auth_methods(
     obj: &Map<String, Value>,
     what: &str,
     problems: &mut Vec<String>,
 ) -> Vec<String> {
-    // Accept a single string or a list (badoption.Listable).
-    let values = match obj.get("authentication") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(value)) => vec![value.clone()],
-        Some(Value::Array(_)) => get_str_list(obj, "authentication"),
-        Some(_) => {
-            problems.push(format!(
-                "{what} endpoint: authentication must be a string or array of strings"
-            ));
-            Vec::new()
+    let read = |key: &str, problems: &mut Vec<String>| -> Option<Vec<String>> {
+        // Accept a single string or a list (badoption.Listable).
+        match obj.get(key) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(vec![value.clone()]),
+            Some(Value::Array(_)) => Some(get_str_list(obj, key)),
+            Some(_) => {
+                problems.push(format!(
+                    "{what} endpoint: {key} must be a string or array of strings"
+                ));
+                Some(Vec::new())
+            }
         }
+    };
+    let official = read("auth_methods", problems);
+    let legacy = read("authentication", problems);
+    let values = match (official, legacy) {
+        (Some(official), Some(legacy)) => {
+            if official != legacy {
+                problems.push(format!(
+                    "{what} endpoint: auth_methods and legacy authentication differ; specify only auth_methods"
+                ));
+            }
+            official
+        }
+        (Some(values), None) | (None, Some(values)) => values,
+        (None, None) => Vec::new(),
     };
     for value in &values {
         vpn_enum(
             problems,
             what,
-            "authentication",
+            "auth_methods",
             value,
-            &["eap-mschapv2", "mschapv2", "pap", "eap-tls"],
+            &[
+                "mschapv2",
+                "eap-mschapv2",
+                "peap",
+                "mschap",
+                "chap",
+                "pap",
+                "eap-tls",
+                "eap-md5",
+            ],
         );
-        if value == "eap-tls" {
-            problems.push(format!(
-                "{what} endpoint: unimplemented field: authentication=eap-tls"
-            ));
-        }
     }
     values
+}
+
+fn parse_sstp_client_eap_tls(
+    obj: &Map<String, Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Option<SstpClientEapTlsOptions> {
+    let eap = nested_obj(obj, "eap_tls", what, problems)?;
+    if let Err(e) = check_keys(
+        eap,
+        &[
+            "server_name",
+            "insecure",
+            "certificate",
+            "certificate_path",
+            "client_certificate",
+            "client_certificate_path",
+            "client_key",
+            "client_key_path",
+        ],
+        "sstp-client.eap_tls",
+    ) {
+        problems.push(e.to_string());
+    }
+    Some(SstpClientEapTlsOptions {
+        server_name: get_str(eap, "server_name").unwrap_or_default(),
+        insecure: get_bool(eap, "insecure"),
+        certificate: get_str_list(eap, "certificate"),
+        certificate_path: get_str(eap, "certificate_path").unwrap_or_default(),
+        client_certificate: get_str_list(eap, "client_certificate"),
+        client_certificate_path: get_str(eap, "client_certificate_path").unwrap_or_default(),
+        client_key: get_str_list(eap, "client_key"),
+        client_key_path: get_str(eap, "client_key_path").unwrap_or_default(),
+    })
+}
+
+fn parse_sstp_server_eap_tls(
+    obj: &Map<String, Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Option<SstpServerEapTlsOptions> {
+    let eap = nested_obj(obj, "eap_tls", what, problems)?;
+    if let Err(e) = check_keys(
+        eap,
+        &["client_certificate", "client_certificate_path"],
+        "sstp-server.eap_tls",
+    ) {
+        problems.push(e.to_string());
+    }
+    let out = SstpServerEapTlsOptions {
+        client_certificate: get_str_list(eap, "client_certificate"),
+        client_certificate_path: get_str_list(eap, "client_certificate_path"),
+    };
+    // protocol/sstp/tls.go serverClientCAs.
+    if out.client_certificate.is_empty() && out.client_certificate_path.is_empty() {
+        problems.push(format!(
+            "{what} endpoint: eap_tls: missing client certificate"
+        ));
+    }
+    Some(out)
 }
 
 pub(crate) fn parse_sstp_client(
@@ -2967,10 +3120,17 @@ pub(crate) fn parse_sstp_client(
         "tag",
         "server",
         "server_port",
+        "host",
         "username",
         "password",
+        "identity",
+        "auth_methods",
+        // Legacy non-official alias of auth_methods.
         "authentication",
+        "mppe",
+        "eap_tls",
         "tls",
+        // Non-official superset (static address request).
         "address",
     ];
     allowed.extend(VPN_DEVICE_KEYS);
@@ -2981,9 +3141,13 @@ pub(crate) fn parse_sstp_client(
         common: parse_vpn_common(obj, what, &mut problems, false),
         server: get_str(obj, "server").unwrap_or_default(),
         server_port: get_u16(obj, "server_port").unwrap_or(0),
+        host: get_str(obj, "host").unwrap_or_default(),
         username: get_str(obj, "username").unwrap_or_default(),
         password: get_str(obj, "password").unwrap_or_default(),
-        authentication: parse_sstp_authentication(obj, what, &mut problems),
+        identity: get_str(obj, "identity").unwrap_or_default(),
+        auth_methods: parse_sstp_auth_methods(obj, what, &mut problems),
+        mppe: get_bool(obj, "mppe"),
+        eap_tls: parse_sstp_client_eap_tls(obj, what, &mut problems),
         address: get_str_list(obj, "address"),
         ..Default::default()
     };
@@ -3009,11 +3173,17 @@ pub(crate) fn parse_sstp_server(
         "type",
         "tag",
         "users",
+        "auth_methods",
+        // Legacy non-official alias of auth_methods.
         "authentication",
+        "mppe",
         "tls",
         "address",
         "advertise_routes",
         "dns",
+        "search_domains",
+        "wins",
+        "eap_tls",
     ];
     allowed.extend(VPN_DEVICE_KEYS);
     allowed.extend(LISTEN_KEYS);
@@ -3021,10 +3191,14 @@ pub(crate) fn parse_sstp_server(
     let mut out = SstpServerOptions {
         common: parse_vpn_common(obj, what, &mut problems, true),
         users: parse_vpn_users(obj, what, &mut problems),
-        authentication: parse_sstp_authentication(obj, what, &mut problems),
+        auth_methods: parse_sstp_auth_methods(obj, what, &mut problems),
+        mppe: get_bool(obj, "mppe"),
         address: get_str_list(obj, "address"),
         advertise_routes: get_str_list(obj, "advertise_routes"),
         dns: get_str_list(obj, "dns"),
+        search_domains: get_str_list(obj, "search_domains"),
+        wins: get_str_list(obj, "wins"),
+        eap_tls: parse_sstp_server_eap_tls(obj, what, &mut problems),
         ..Default::default()
     };
     match parse_listen(obj, what) {
@@ -3051,6 +3225,22 @@ pub(crate) fn parse_sstp_server(
     for dns in &out.dns {
         if dns.parse::<std::net::IpAddr>().is_err() {
             problems.push(format!("{what} endpoint: invalid dns address: {dns}"));
+        }
+    }
+    for wins in &out.wins {
+        if wins.parse::<std::net::IpAddr>().is_err() {
+            problems.push(format!("{what} endpoint: invalid wins address: {wins}"));
+        }
+    }
+    for domain in &out.search_domains {
+        if domain.is_empty()
+            || domain
+                .chars()
+                .any(|c| c.is_whitespace() || c == '/' || c == ':')
+        {
+            problems.push(format!(
+                "{what} endpoint: invalid search_domains entry: {domain}"
+            ));
         }
     }
     vpn_user_pools(&mut problems, what, &out.users, &out.address);

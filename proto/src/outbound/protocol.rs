@@ -350,6 +350,13 @@ pub struct HttpClientParams {
     /// failure surfaces on the first read.
     pub udp_fast_open: bool,
     pub del_host: bool,
+    /// option/http.go ConnectionRotationInterval
+    /// (transport/http client_h2.go http2client /
+    /// client_h3.go rotateAt): the pooled HTTP/2 session
+    /// and cached HTTP/3 connection stop taking new
+    /// streams once this old; in-flight streams drain on
+    /// the rotated-out connection.
+    pub connection_rotation_interval: Option<std::time::Duration>,
     /// Proxy server authority (for extended CONNECT URI).
     pub authority: String,
     pub tls_enabled: bool,
@@ -418,7 +425,9 @@ struct HttpFlags {
 
 pub struct HttpClient {
     params: HttpClientParams,
-    h2: tokio::sync::Mutex<Option<h2::client::SendRequest<bytes::Bytes>>>,
+    /// Pooled HTTP/2 session + creation time (rotation
+    /// expiry, see HttpClientParams).
+    h2: tokio::sync::Mutex<Option<(h2::client::SendRequest<bytes::Bytes>, std::time::Instant)>>,
     flags: std::sync::Arc<std::sync::Mutex<HttpFlags>>,
 }
 
@@ -723,8 +732,18 @@ impl HttpClient {
         Fut: std::future::Future<Output = Result<BoxStream, CoreError>> + Send,
     {
         let mut guard = self.h2.lock().await;
-        if let Some(send_request) = guard.as_ref() {
-            return Ok((send_request.clone(), true));
+        if let Some((send_request, created)) = guard.as_ref() {
+            if !crate::outbound::naive::connection_expired(
+                *created,
+                std::time::Instant::now(),
+                self.params.connection_rotation_interval,
+            ) {
+                return Ok((send_request.clone(), true));
+            }
+            // Rotated out: dropping the pooled handle stops
+            // new streams on this session; in-flight streams
+            // hold their own halves and drain.
+            *guard = None;
         }
         let stream = connect(HttpAlpn::H2OrH1)
             .await
@@ -761,7 +780,7 @@ impl HttpClient {
         common::spawn_scoped(async move {
             let _ = connection.await;
         });
-        *guard = Some(send_request.clone());
+        *guard = Some((send_request.clone(), std::time::Instant::now()));
         Ok((send_request, false))
     }
 
@@ -2696,6 +2715,7 @@ mod ss_stream_tests {
             disable_version_fallback: false,
             udp_fast_open: false,
             del_host,
+            connection_rotation_interval: None,
             authority: "proxy.example:8080".into(),
             tls_enabled: true,
             quic: Default::default(),

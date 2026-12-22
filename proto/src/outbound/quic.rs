@@ -2094,6 +2094,11 @@ pub struct Http3Params<'a> {
     pub quic: &'a QuicOptions,
     pub domain_resolver: Option<&'a DomainResolver>,
     pub congestion: &'a str,
+    /// option/http.go ConnectionRotationInterval
+    /// (transport/http client_h3.go rotateAt): the cached
+    /// HTTP/3 connection stops taking new streams once
+    /// this old.
+    pub connection_rotation_interval: Option<std::time::Duration>,
 }
 
 pub enum Http3OpenError {
@@ -2120,10 +2125,17 @@ pub async fn http3_open(
     fast_open: bool,
 ) -> Result<BoxStream, Http3OpenError> {
     let mut guard = cache.established.lock().await;
-    if guard
-        .as_ref()
-        .is_none_or(|e| e.conn.close_reason().is_some())
-    {
+    if guard.as_ref().is_none_or(|e| {
+        e.conn.close_reason().is_some()
+            || crate::outbound::naive::connection_expired(
+                e.created_at,
+                std::time::Instant::now(),
+                params.connection_rotation_interval,
+            )
+    }) {
+        // Rotated-out connection: dropping the cache entry
+        // stops new streams; in-flight streams drain.
+        *guard = None;
         let dial = DialParams {
             server: params.server,
             server_port: params.server_port,

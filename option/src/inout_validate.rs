@@ -538,6 +538,7 @@ fn outbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
                 ("headers", Headers),
                 ("version", Int),
                 ("disable_version_fallback", Bool),
+                ("connection_rotation_interval", Dur),
                 ("h3_congestion_control", Str),
                 ("udp_fast_open", Bool),
                 ("del_host", Bool),

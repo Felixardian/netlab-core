@@ -374,6 +374,12 @@ pub enum OutboundKind {
         /// Host header from the HTTP/1 CONNECT request; combined
         /// with a path suffix on the CONNECT request line.
         del_host: bool,
+        /// option/http.go HTTPClientTransportOptions
+        /// (embedded in HTTPOutboundOptions): pooled HTTP/2
+        /// and cached HTTP/3 connections stop taking new
+        /// streams once this old; version 1 rejects non-zero
+        /// at decode (unmarshalVersionOptions).
+        connection_rotation_interval: Option<String>,
         h3_congestion_control: String,
         quic: QuicOptions,
         tls: Option<TlsOptions>,
@@ -1238,6 +1244,7 @@ fn parse_outbound_kind(
                 "del_host",
                 "version",
                 "disable_version_fallback",
+                "connection_rotation_interval",
                 "h3_congestion_control",
                 "udp_fast_open",
                 "tls",
@@ -1326,6 +1333,22 @@ fn parse_outbound_kind(
                     return Err(invalid("h3_congestion_control requires HTTP version 3"));
                 }
             }
+            let connection_rotation_interval =
+                crate::parse_duration_field(obj, "connection_rotation_interval", "http outbound")?;
+            // option/http.go unmarshalVersionOptions: raw
+            // version 1 rejects a non-zero rotation interval
+            // (version 0 resolving to HTTP/1 via path/Host is
+            // accepted upstream and the interval stays inert).
+            if version == 1
+                && connection_rotation_interval
+                    .as_deref()
+                    .and_then(crate::parse_duration)
+                    .is_some_and(|d| !d.is_zero())
+            {
+                return Err(invalid(
+                    "connection_rotation_interval requires HTTP/2 or HTTP/3",
+                ));
+            }
             collect_unimpl(obj, "http outbound", &[])?;
             let (server, server_port) = server_of(obj, "http outbound")?;
             OutboundKind::Http {
@@ -1339,6 +1362,7 @@ fn parse_outbound_kind(
                 disable_version_fallback,
                 udp_fast_open,
                 del_host,
+                connection_rotation_interval,
                 h3_congestion_control,
                 quic: parse_quic(obj, "http outbound")?,
                 tls,

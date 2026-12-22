@@ -3242,6 +3242,61 @@ mod tests {
     }
 
     #[test]
+    fn beta4_http_and_masque_rotation_parse() {
+        // HTTPClientTransportOptions embedded in the http
+        // outbound and masque-client (option/simple.go,
+        // option/masque.go).
+        let options = parse(
+            r#"{"outbounds":[
+                 {"type":"http","tag":"h","server":"example.com","server_port":443,
+                  "version":2,"connection_rotation_interval":"5m",
+                  "tls":{"enabled":true,"server_name":"example.com"}},
+                 {"type":"direct","tag":"direct"}],
+               "endpoints":[
+                 {"type":"masque-client","tag":"m","server":"example.com",
+                  "server_port":443,"version":3,
+                  "connection_rotation_interval":"10m",
+                  "tls":{"enabled":true,"server_name":"example.com"}}]}"#,
+        )
+        .unwrap();
+        let crate::OutboundKind::Http {
+            connection_rotation_interval,
+            ..
+        } = &options.outbounds[0].kind
+        else {
+            panic!("expected http outbound");
+        };
+        assert_eq!(connection_rotation_interval.as_deref(), Some("5m"));
+        let crate::EndpointKind::MasqueClient(masque) = &options.endpoints[0].kind else {
+            panic!("expected masque-client endpoint");
+        };
+        assert_eq!(masque.connection_rotation_interval.as_deref(), Some("10m"));
+        // Version 1 rejects a non-zero interval on both
+        // (unmarshalVersionOptions); masque version 0
+        // resolves to 3 and accepts it.
+        for bad in [
+            r#"{"outbounds":[{"type":"http","tag":"h","server":"example.com",
+              "server_port":8080,"version":1,
+              "connection_rotation_interval":"5m"}]}"#,
+            r#"{"endpoints":[{"type":"masque-client","tag":"m",
+              "server":"example.com","server_port":443,"version":1,
+              "connection_rotation_interval":"5m"}]}"#,
+        ] {
+            let err = parse(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("connection_rotation_interval requires HTTP/2 or HTTP/3"),
+                "{err}"
+            );
+        }
+        assert!(parse(
+            r#"{"endpoints":[{"type":"masque-client","tag":"m",
+              "server":"example.com","server_port":443,
+              "connection_rotation_interval":"5m"}]}"#
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn remote_dns_server_dialer_socket_fields_parse() {
         // Remote DNS servers embed DialerOptions: socket fields
         // parse into RemoteDns.dialer like an outbound's dialer.

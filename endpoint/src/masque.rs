@@ -1313,6 +1313,17 @@ async fn connect_client_with_fallback(
     Err(last_err)
 }
 
+/// connection_rotation_interval (option/http.go, embedded
+/// in the masque client): upstream the pooled HTTP/2/3
+/// connection stops taking new tunnels once the interval
+/// old (http2client rotateAt / client_h3.go acquire); the
+/// live tunnel stream is never rotated mid-session. Here
+/// every (re)connect already dials a fresh HTTP connection
+/// for its single tunnel, so a new tunnel never lands on a
+/// rotated-out connection; version 1 rejects the field at
+/// parse, and a fallback HTTP/1 session ignores it, as
+/// upstream.
+///
 /// Reconnect supervisor (transport/masque pool.go): owns the
 /// stack packet channels across sessions, enforces route
 /// advertisements in both directions, synthesizes ICMP errors

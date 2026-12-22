@@ -626,6 +626,7 @@ pub(crate) struct HttpParts {
     pub(crate) domain_resolver: Option<option::DomainResolver>,
     pub(crate) quic: option::QuicOptions,
     pub(crate) h3_congestion_control: String,
+    pub(crate) connection_rotation_interval: Option<std::time::Duration>,
 }
 
 /// Pre-match handoff for an accepted UDP flow:

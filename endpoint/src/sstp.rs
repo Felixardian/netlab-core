@@ -21,21 +21,34 @@
 //! RC4 with per-packet rekey) negotiated in CCP.
 //!
 //! Implemented: client (detour dial, TLS with peer
-//! certificate capture for crypto binding, LCP auth
-//! selection eap-mschapv2/mschapv2/pap, CCP MPPE, IPCP
-//! address + DNS, IPv6CP when a v6 address is configured,
+//! certificate capture for crypto binding, `host` Host
+//! header override, `identity` EAP identity, LCP auth
+//! selection over the beta.4 `auth_methods` enum —
+//! eap-mschapv2/mschapv2/mschap/chap/pap/eap-md5, CCP MPPE
+//! when `mppe: true` (official default off), IPCP address
+//! and DNS and WINS, IPv6CP when a v6 address is set,
 //! Call Connected crypto binding SHA-1/SHA-256, echo,
 //! inner-stack data plane, pushed DNS for the `sstp` DNS
 //! server) and server (HTTPS listener on the listen
 //! address, default port from `listen_port`, TLS required,
 //! users with optional reserved addresses, address pool
-//! from `address` prefixes, IPCP DNS push, crypto-binding
-//! verification, per-session inner-stack forwarding through
-//! the router with the endpoint tag as inbound).
+//! from `address` prefixes, IPCP DNS/WINS push,
+//! crypto-binding verification, per-session inner-stack
+//! forwarding through the router with the endpoint tag as
+//! inbound). The pre-beta.4 non-official `authentication`
+//! key is a compatibility alias of `auth_methods`, and
+//! client `address` is a retained non-official superset.
 //!
-//! Deviations (explicit, never silent): EAP-TLS
-//! authentication is unimplemented (parse/start error;
-//! a peer proposing it fails the handshake naming it);
+//! Deviations (explicit, never silent): EAP-TLS and PEAP
+//! authentication are unimplemented — `eap_tls` options
+//! are parsed and their certificates validated, but a
+//! config whose `auth_methods` has no implemented method
+//! fails at start naming them, and a peer proposing
+//! EAP-TLS/PEAP fails the handshake naming it; server
+//! `search_domains` is parsed/validated but the
+//! DHCP-Inform push is unimplemented (explicit start
+//! error), and the client does not send DHCP Inform, so
+//! pushed search domains are not received;
 //! MPPE is stateless 128-bit only (stateful or weaker
 //! offers are Nak'ed to stateless-128 and a peer that
 //! refuses fails explicitly; MPPC compression is not
@@ -51,7 +64,7 @@
 //! link-local address is used; no reconnect loop (same as
 //! the other endpoint clients here).
 
-use crate::ikev2_auth::{mschapv2, MsChapV2Result};
+use crate::ikev2_auth::{mschap, mschapv2, MsChapV2Result};
 use crate::stack::{start_stack, user_pool_candidate, Forwarder, StackHandle, StackOptions};
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError, Target};
@@ -115,7 +128,10 @@ const CODE_ECHO_REPLY: u8 = 10;
 enum AuthMethod {
     EapMsChapV2,
     MsChapV2,
+    MsChap,
+    Chap,
     Pap,
+    EapMd5,
 }
 
 impl AuthMethod {
@@ -123,25 +139,63 @@ impl AuthMethod {
         match value {
             "eap-mschapv2" => Some(Self::EapMsChapV2),
             "mschapv2" => Some(Self::MsChapV2),
+            "mschap" => Some(Self::MsChap),
+            "chap" => Some(Self::Chap),
             "pap" => Some(Self::Pap),
+            "eap-md5" => Some(Self::EapMd5),
+            // peap / eap-tls: parsed in option, unimplemented
+            // here (explicit start error when nothing else
+            // remains, see validate_client/validate_server).
             _ => None,
         }
     }
-    /// LCP Auth-Protocol option value.
+    fn name(self) -> &'static str {
+        match self {
+            Self::EapMsChapV2 => "eap-mschapv2",
+            Self::MsChapV2 => "mschapv2",
+            Self::MsChap => "mschap",
+            Self::Chap => "chap",
+            Self::Pap => "pap",
+            Self::EapMd5 => "eap-md5",
+        }
+    }
+    /// LCP Auth-Protocol option value (RFC 1661 §6.2):
+    /// EAP 0xc227; CHAP 0xc223 with algorithm 0x81 =
+    /// MS-CHAPv2, 0x80 = MS-CHAPv1, 5 = MD5; PAP 0xc023.
     fn lcp_value(self) -> Vec<u8> {
         match self {
-            // EAP (0xc227), no algorithm byte.
-            Self::EapMsChapV2 => vec![0xc2, 0x27],
-            // CHAP (0xc223) algorithm 5 = MS-CHAPv2.
-            Self::MsChapV2 => vec![0xc2, 0x23, 0x05],
+            Self::EapMsChapV2 | Self::EapMd5 => vec![0xc2, 0x27],
+            Self::MsChapV2 => vec![0xc2, 0x23, 0x81],
+            Self::MsChap => vec![0xc2, 0x23, 0x80],
+            Self::Chap => vec![0xc2, 0x23, 0x05],
             Self::Pap => vec![0xc0, 0x23],
         }
     }
-    fn from_lcp_value(value: &[u8]) -> Option<Self> {
+    /// Resolve an LCP Auth-Protocol value against the
+    /// configured methods. EAP is ambiguous on the wire, so
+    /// the first configured EAP method wins. CHAP algorithm
+    /// 5 is MD5, but pre-beta.4 builds of this endpoint
+    /// offered it for MS-CHAPv2, so it also resolves to
+    /// mschapv2 when chap is not configured.
+    fn from_lcp_value(value: &[u8], configured: &[AuthMethod]) -> Option<Self> {
+        let pick = |method: AuthMethod| configured.contains(&method).then_some(method);
         match value {
-            [0xc2, 0x27] => Some(Self::EapMsChapV2),
-            [0xc2, 0x23, 0x05] => Some(Self::MsChapV2),
-            [0xc0, 0x23] => Some(Self::Pap),
+            [0xc2, 0x27] => configured
+                .iter()
+                .copied()
+                .find(|m| matches!(m, Self::EapMsChapV2 | Self::EapMd5)),
+            [0xc2, 0x23, 0x81] => pick(Self::MsChapV2),
+            [0xc2, 0x23, 0x80] => pick(Self::MsChap),
+            [0xc2, 0x23, 0x05] => pick(Self::Chap).or_else(|| pick(Self::MsChapV2)),
+            [0xc0, 0x23] => pick(Self::Pap),
+            _ => None,
+        }
+    }
+    /// EAP type byte for EAP-family methods.
+    fn eap_type(self) -> Option<u8> {
+        match self {
+            Self::EapMsChapV2 => Some(26),
+            Self::EapMd5 => Some(4),
             _ => None,
         }
     }
@@ -159,6 +213,20 @@ fn auth_methods(configured: &[String]) -> Vec<AuthMethod> {
         .iter()
         .filter_map(|value| AuthMethod::parse(value))
         .collect()
+}
+
+/// Start-time check shared by client/server: a configured
+/// list with only unimplemented methods (peap/eap-tls) is
+/// an explicit error, never a silent fallback.
+fn auth_problems(configured: &[String]) -> Vec<String> {
+    if !configured.is_empty() && auth_methods(configured).is_empty() {
+        vec![format!(
+            "auth_methods [{}] unimplemented (peap/eap-tls are not supported)",
+            configured.join(", ")
+        )]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Security randomness (LCP Magic-Number, MS-CHAPv2 /
@@ -738,20 +806,31 @@ enum Role {
 struct SessionConfig {
     role: Role,
     username: String,
+    /// EAP identity (client `identity`, defaults to
+    /// username when empty).
+    identity: String,
     password: String,
     users: Vec<option::VpnUser>,
     auth: Vec<AuthMethod>,
+    /// option/sstp.go mppe: negotiate CCP MPPE (official
+    /// default off; requires MS-CHAP keying material).
+    mppe: bool,
     mtu: usize,
     /// Client: requested static prefixes. Server: gateway
     /// prefixes (first host is the server address).
     addresses: Vec<(IpAddr, u8)>,
     dns_push: Vec<Ipv4Addr>,
+    wins_push: Vec<Ipv4Addr>,
     pool: Option<Arc<Mutex<AddressPool>>>,
 }
 
 struct Established {
     addresses: Vec<(IpAddr, u8)>,
     dns: Vec<IpAddr>,
+    /// IPCP-pushed WINS servers (recorded; no NetBIOS
+    /// consumer in the inner stack).
+    #[allow(dead_code)]
+    wins: Vec<IpAddr>,
     mppe_send: Option<MppeCipher>,
     mppe_recv: Option<MppeCipher>,
     #[allow(dead_code)]
@@ -798,11 +877,17 @@ struct Negotiator {
     ipv6_enabled: bool,
     assigned: Vec<(IpAddr, u8)>,
     dns_received: Vec<IpAddr>,
+    wins_received: Vec<IpAddr>,
     requests_sent: usize,
 }
 
 impl Negotiator {
     fn new(config: SessionConfig) -> Result<Self, CoreError> {
+        if config.auth.is_empty() {
+            return Err(msg(
+                "sstp: no implemented auth_methods (peap/eap-tls are not supported)",
+            ));
+        }
         let mtu = config.mtu;
         let ipv6_enabled = config.addresses.iter().any(|(ip, _)| ip.is_ipv6());
         let mut lcp_options = vec![
@@ -851,6 +936,7 @@ impl Negotiator {
             ipv6_enabled,
             assigned: Vec::new(),
             dns_received: Vec::new(),
+            wins_received: Vec::new(),
             requests_sent: 0,
             config,
         })
@@ -943,6 +1029,7 @@ impl Negotiator {
         Ok(Established {
             addresses,
             dns: self.dns_received.clone(),
+            wins: self.wins_received.clone(),
             mppe_send: if mppe {
                 self.mppe_master_send.map(MppeCipher::new)
             } else {
@@ -1003,12 +1090,22 @@ impl Negotiator {
         }
         self.ncp_started = true;
         let mut frames = Vec::new();
-        if self.mppe_master_send.is_some() {
+        if self.config.mppe && self.mppe_master_send.is_none() {
+            // mppe: true with a keyless method (pap/chap/
+            // eap-md5) cannot be honored; fail explicitly
+            // instead of silently running unencrypted CCP.
+            return Err(msg(format!(
+                "sstp: mppe requires MS-CHAP keying material, negotiated {}",
+                self.auth_method.map(AuthMethod::name).unwrap_or("none")
+            )));
+        }
+        if self.config.mppe {
             self.ccp_options = vec![(18, MPPE_BITS.to_be_bytes().to_vec())];
             let options = self.ccp_options.clone();
             frames.push(self.conf_req(PPP_CCP, &options));
         } else {
-            // PAP: no MPPE keys; CCP is not attempted.
+            // mppe off (official default): CCP is not
+            // attempted and peer CCP requests are rejected.
             self.ccp_rejected = true;
         }
         // IPCP
@@ -1032,7 +1129,9 @@ impl Negotiator {
                     vec![
                         (3, requested.octets().to_vec()),
                         (129, vec![0, 0, 0, 0]),
+                        (130, vec![0, 0, 0, 0]),
                         (131, vec![0, 0, 0, 0]),
+                        (132, vec![0, 0, 0, 0]),
                     ]
                 }
                 Role::Server => {
@@ -1079,8 +1178,10 @@ impl Negotiator {
                     .lcp_options
                     .iter()
                     .find(|(kind, _)| *kind == 3)
-                    .and_then(|(_, value)| AuthMethod::from_lcp_value(value));
-                offered.unwrap_or(AuthMethod::MsChapV2)
+                    .and_then(|(_, value)| AuthMethod::from_lcp_value(value, &self.config.auth));
+                offered
+                    .or_else(|| self.config.auth.first().copied())
+                    .unwrap_or(AuthMethod::MsChapV2)
             }
             Role::Client => self.auth_method.unwrap_or(AuthMethod::MsChapV2),
         };
@@ -1094,7 +1195,25 @@ impl Negotiator {
                 let id = self.id();
                 vec![self.frame(PPP_CHAP, &control_packet(1, id, &data))]
             }
-            (Role::Server, AuthMethod::EapMsChapV2) => {
+            (Role::Server, AuthMethod::MsChap) => {
+                // RFC 2433: 8-byte challenge.
+                self.challenge = random_bytes()?;
+                let mut data = vec![8u8];
+                data.extend_from_slice(&self.challenge[..8]);
+                data.extend_from_slice(b"sstp-server");
+                let id = self.id();
+                vec![self.frame(PPP_CHAP, &control_packet(1, id, &data))]
+            }
+            (Role::Server, AuthMethod::Chap) => {
+                // RFC 1994 CHAP-MD5 challenge.
+                self.challenge = random_bytes()?;
+                let mut data = vec![16u8];
+                data.extend_from_slice(&self.challenge);
+                data.extend_from_slice(b"sstp-server");
+                let id = self.id();
+                vec![self.frame(PPP_CHAP, &control_packet(1, id, &data))]
+            }
+            (Role::Server, AuthMethod::EapMsChapV2 | AuthMethod::EapMd5) => {
                 let id = self.id();
                 vec![self.frame(PPP_EAP, &eap_packet(1, id, Some(1), b""))]
             }
@@ -1156,20 +1275,22 @@ impl Negotiator {
                         }
                         2 | 5 | 7 | 8 => {}
                         3 => match self.config.role {
-                            Role::Client => match AuthMethod::from_lcp_value(value) {
-                                Some(method) if self.config.auth.contains(&method) => {
-                                    peer_auth = Some(method);
+                            Role::Client => {
+                                match AuthMethod::from_lcp_value(value, &self.config.auth) {
+                                    Some(method) if self.config.auth.contains(&method) => {
+                                        peer_auth = Some(method);
+                                    }
+                                    _ => {
+                                        let preferred = self
+                                            .config
+                                            .auth
+                                            .first()
+                                            .copied()
+                                            .unwrap_or(AuthMethod::MsChapV2);
+                                        nak.push((3, preferred.lcp_value()));
+                                    }
                                 }
-                                _ => {
-                                    let preferred = self
-                                        .config
-                                        .auth
-                                        .first()
-                                        .copied()
-                                        .unwrap_or(AuthMethod::MsChapV2);
-                                    nak.push((3, preferred.lcp_value()));
-                                }
-                            },
+                            }
                             Role::Server => rej.push((*kind, value.clone())),
                         },
                         _ => rej.push((*kind, value.clone())),
@@ -1322,77 +1443,178 @@ impl Negotiator {
         let Some((code, id, data)) = parse_control_packet(payload) else {
             return Err(msg("sstp: truncated CHAP packet"));
         };
+        let method = self.auth_method.unwrap_or(AuthMethod::MsChapV2);
         match (self.config.role, code) {
             (Role::Client, 1) => {
                 // Challenge: value-size, value, name.
                 if data.is_empty() {
-                    return Err(msg("sstp: truncated MS-CHAPv2 challenge"));
+                    return Err(msg("sstp: truncated CHAP challenge"));
                 }
                 let value_len = data[0] as usize;
                 let challenge = data
                     .get(1..1 + value_len)
-                    .ok_or_else(|| msg("sstp: truncated MS-CHAPv2 challenge"))?;
-                let peer_challenge = random_bytes::<16>()?;
-                let result = mschapv2(
-                    &self.config.username,
-                    &self.config.password,
-                    challenge,
-                    &peer_challenge,
-                );
-                self.expected_authenticator = result.authenticator_response.clone();
-                self.store_auth_result(AuthMethod::MsChapV2, &result);
-                let mut value = Vec::with_capacity(49);
-                value.extend_from_slice(&peer_challenge);
-                value.extend_from_slice(&[0u8; 8]);
-                value.extend_from_slice(&result.nt_response);
-                value.push(0); // flags
-                let mut response = vec![49u8];
+                    .ok_or_else(|| msg("sstp: truncated CHAP challenge"))?
+                    .to_vec();
+                let value: Vec<u8> = match method {
+                    AuthMethod::Chap => {
+                        // RFC 1994: MD5(id || password ||
+                        // challenge). No keying material, so
+                        // the crypto binding uses a zero HLAK
+                        // (same limitation as PAP).
+                        use md5::Digest as _;
+                        let mut hasher = md5::Md5::new();
+                        hasher.update([id]);
+                        hasher.update(self.config.password.as_bytes());
+                        hasher.update(&challenge);
+                        self.hlak = Some([0u8; 32]);
+                        hasher.finalize().to_vec()
+                    }
+                    AuthMethod::MsChap => {
+                        // RFC 2433: 24-byte NT-Response + flag
+                        // byte (1 = NT response used).
+                        let result = mschap(&self.config.password, &challenge);
+                        self.store_auth_result(AuthMethod::MsChap, &result);
+                        let mut value = result.nt_response.to_vec();
+                        value.push(1);
+                        value
+                    }
+                    _ => {
+                        let peer_challenge = random_bytes::<16>()?;
+                        let result = mschapv2(
+                            &self.config.username,
+                            &self.config.password,
+                            &challenge,
+                            &peer_challenge,
+                        );
+                        self.expected_authenticator = result.authenticator_response.clone();
+                        self.store_auth_result(AuthMethod::MsChapV2, &result);
+                        let mut value = Vec::with_capacity(49);
+                        value.extend_from_slice(&peer_challenge);
+                        value.extend_from_slice(&[0u8; 8]);
+                        value.extend_from_slice(&result.nt_response);
+                        value.push(0); // flags
+                        value
+                    }
+                };
+                let mut response = vec![value.len() as u8];
                 response.extend_from_slice(&value);
                 response.extend_from_slice(self.config.username.as_bytes());
                 Ok(vec![self.frame(PPP_CHAP, &control_packet(2, id, &response))])
             }
             (Role::Server, 2) => {
-                if data.is_empty() || data[0] != 49 || data.len() < 50 {
-                    return Err(msg("sstp: invalid MS-CHAPv2 response"));
+                if data.is_empty() {
+                    return Err(msg("sstp: invalid CHAP response"));
                 }
-                let peer_challenge = &data[1..17];
-                let nt_response = &data[25..49];
-                let username = String::from_utf8_lossy(&data[50..]).into_owned();
-                let Some(password) = self.lookup_password(&username) else {
-                    let message =
-                        b"E=691 R=0 C=00000000000000000000000000000000 V=3 M=Access denied";
-                    return Ok(vec![self.frame(PPP_CHAP, &control_packet(4, id, message))]);
+                let value_len = data[0] as usize;
+                let value = data
+                    .get(1..1 + value_len)
+                    .ok_or_else(|| msg("sstp: invalid CHAP response"))?
+                    .to_vec();
+                let username = String::from_utf8_lossy(&data[1 + value_len..]).into_owned();
+                let password = self.lookup_password(&username);
+                let failure = |negotiator: &Self| {
+                    let message: &[u8] = match method {
+                        AuthMethod::MsChapV2 => {
+                            b"E=691 R=0 C=00000000000000000000000000000000 V=3 M=Access denied"
+                        }
+                        _ => b"Access denied",
+                    };
+                    vec![negotiator.frame(PPP_CHAP, &control_packet(4, id, message))]
                 };
-                let result = mschapv2(&username, &password, &self.challenge, peer_challenge);
-                if result.nt_response != nt_response {
-                    let message =
-                        b"E=691 R=0 C=00000000000000000000000000000000 V=3 M=Access denied";
-                    return Ok(vec![self.frame(PPP_CHAP, &control_packet(4, id, message))]);
+                let Some(password) = password else {
+                    return Ok(failure(self));
+                };
+                match method {
+                    AuthMethod::Chap => {
+                        use md5::Digest as _;
+                        let mut hasher = md5::Md5::new();
+                        hasher.update([id]);
+                        hasher.update(password.as_bytes());
+                        hasher.update(self.challenge);
+                        if value.as_slice() != hasher.finalize().as_slice() {
+                            return Ok(failure(self));
+                        }
+                        self.hlak = Some([0u8; 32]);
+                        self.auth_succeeded(username);
+                        Ok(vec![self.frame(
+                            PPP_CHAP,
+                            &control_packet(3, id, b"Access granted"),
+                        )])
+                    }
+                    AuthMethod::MsChap => {
+                        if value.len() < 24 {
+                            return Err(msg("sstp: invalid MS-CHAP response"));
+                        }
+                        let result = mschap(&password, &self.challenge[..8]);
+                        if result.nt_response != value[..24] {
+                            return Ok(failure(self));
+                        }
+                        self.store_auth_result(AuthMethod::MsChap, &result);
+                        self.auth_succeeded(username);
+                        Ok(vec![self.frame(
+                            PPP_CHAP,
+                            &control_packet(3, id, b"Access granted"),
+                        )])
+                    }
+                    _ => {
+                        if value.len() != 49 {
+                            return Err(msg("sstp: invalid MS-CHAPv2 response"));
+                        }
+                        let peer_challenge = &value[..16];
+                        let nt_response = &value[24..48];
+                        let result =
+                            mschapv2(&username, &password, &self.challenge, peer_challenge);
+                        if result.nt_response != nt_response {
+                            return Ok(failure(self));
+                        }
+                        self.store_auth_result(AuthMethod::MsChapV2, &result);
+                        let message = format!("{} M=Access granted", result.authenticator_response);
+                        self.auth_succeeded(username);
+                        Ok(vec![self.frame(
+                            PPP_CHAP,
+                            &control_packet(3, id, message.as_bytes()),
+                        )])
+                    }
                 }
-                self.store_auth_result(AuthMethod::MsChapV2, &result);
-                let message = format!("{} M=Access granted", result.authenticator_response);
-                self.auth_succeeded(username);
-                Ok(vec![self.frame(
-                    PPP_CHAP,
-                    &control_packet(3, id, message.as_bytes()),
-                )])
             }
             (Role::Client, 3) => {
-                let message = String::from_utf8_lossy(data).into_owned();
-                if !self.expected_authenticator.is_empty()
-                    && !message.contains(&self.expected_authenticator)
-                {
-                    return Err(msg("sstp: MS-CHAPv2 authenticator response mismatch"));
+                if method == AuthMethod::MsChapV2 {
+                    let message = String::from_utf8_lossy(data).into_owned();
+                    if !self.expected_authenticator.is_empty()
+                        && !message.contains(&self.expected_authenticator)
+                    {
+                        return Err(msg("sstp: MS-CHAPv2 authenticator response mismatch"));
+                    }
                 }
                 let username = self.config.username.clone();
                 self.auth_succeeded(username);
                 Ok(Vec::new())
             }
             (Role::Client, 4) => Err(msg(format!(
-                "sstp: MS-CHAPv2 authentication failed: {}",
+                "sstp: {} authentication failed: {}",
+                method.name(),
                 String::from_utf8_lossy(data)
             ))),
             _ => Ok(Vec::new()),
+        }
+    }
+
+    /// EAP challenge request for the negotiated EAP method
+    /// (server side, after Identity or a Nak switch).
+    fn eap_challenge_request(&self, id: u8) -> Vec<u8> {
+        match self.auth_method {
+            Some(AuthMethod::EapMd5) => {
+                let mut request = vec![16u8];
+                request.extend_from_slice(&self.challenge);
+                request.extend_from_slice(b"sstp-server");
+                self.frame(PPP_EAP, &eap_packet(1, id, Some(4), &request))
+            }
+            _ => {
+                let mut request = vec![1u8, 16];
+                request.extend_from_slice(&self.challenge);
+                request.extend_from_slice(b"sstp-server");
+                self.frame(PPP_EAP, &eap_packet(1, id, Some(26), &request))
+            }
         }
     }
 
@@ -1402,10 +1624,19 @@ impl Negotiator {
         };
         match self.config.role {
             Role::Client => match (code, eap_type) {
-                (1, Some(1)) => Ok(vec![self.frame(
-                    PPP_EAP,
-                    &eap_packet(2, id, Some(1), self.config.username.as_bytes()),
-                )]),
+                (1, Some(1)) => {
+                    // option/sstp.go identity: EAP identity,
+                    // defaulting to username.
+                    let identity = if self.config.identity.is_empty() {
+                        self.config.username.clone()
+                    } else {
+                        self.config.identity.clone()
+                    };
+                    Ok(vec![self.frame(
+                        PPP_EAP,
+                        &eap_packet(2, id, Some(1), identity.as_bytes()),
+                    )])
+                }
                 (1, Some(26)) => {
                     // EAP-MSCHAPv2 request: opcode, value-size,
                     // value, name.
@@ -1457,10 +1688,48 @@ impl Negotiator {
                         other => Err(msg(format!("sstp: unknown EAP-MSCHAPv2 opcode {other}"))),
                     }
                 }
+                (1, Some(4)) if self.config.auth.contains(&AuthMethod::EapMd5) => {
+                    // EAP-MD5-Challenge (RFC 3748 §5.4):
+                    // value-size, value, name; response value
+                    // is MD5(id || password || challenge).
+                    // No keying material: zero HLAK, as PAP.
+                    if data.is_empty() {
+                        return Err(msg("sstp: truncated EAP-MD5 request"));
+                    }
+                    let value_len = data[0] as usize;
+                    let challenge = data
+                        .get(1..1 + value_len)
+                        .ok_or_else(|| msg("sstp: truncated EAP-MD5 challenge"))?;
+                    use md5::Digest as _;
+                    let mut hasher = md5::Md5::new();
+                    hasher.update([id]);
+                    hasher.update(self.config.password.as_bytes());
+                    hasher.update(challenge);
+                    self.hlak = Some([0u8; 32]);
+                    self.auth_method = Some(AuthMethod::EapMd5);
+                    let mut response = vec![16u8];
+                    response.extend_from_slice(&hasher.finalize());
+                    response.extend_from_slice(self.config.username.as_bytes());
+                    Ok(vec![
+                        self.frame(PPP_EAP, &eap_packet(2, id, Some(4), &response))
+                    ])
+                }
                 (1, Some(13)) => Err(msg("sstp: EAP-TLS authentication unimplemented")),
-                (1, Some(other)) => Ok(vec![
-                    self.frame(PPP_EAP, &eap_packet(2, id, Some(3), &[26, other]))
-                ]),
+                (1, Some(25)) => Err(msg("sstp: PEAP authentication unimplemented")),
+                (1, Some(other)) => {
+                    // Nak with the preferred configured EAP
+                    // type (RFC 3748 §5.3).
+                    let preferred = self
+                        .config
+                        .auth
+                        .iter()
+                        .find_map(|method| method.eap_type())
+                        .unwrap_or(26);
+                    Ok(vec![self.frame(
+                        PPP_EAP,
+                        &eap_packet(2, id, Some(3), &[preferred, other]),
+                    )])
+                }
                 (3, _) => {
                     let username = self.config.username.clone();
                     if !self.auth_done {
@@ -1475,13 +1744,8 @@ impl Negotiator {
                 (2, Some(1)) => {
                     self.authenticated_user = String::from_utf8_lossy(data).into_owned();
                     self.challenge = random_bytes()?;
-                    let mut request = vec![1u8, 16];
-                    request.extend_from_slice(&self.challenge);
-                    request.extend_from_slice(b"sstp-server");
                     let id = self.id();
-                    Ok(vec![
-                        self.frame(PPP_EAP, &eap_packet(1, id, Some(26), &request))
-                    ])
+                    Ok(vec![self.eap_challenge_request(id)])
                 }
                 (2, Some(26)) => {
                     if data.is_empty() {
@@ -1534,9 +1798,62 @@ impl Negotiator {
                         _ => Ok(Vec::new()),
                     }
                 }
-                (2, Some(3)) => Err(msg(
-                    "sstp: peer rejected EAP-MSCHAPv2 (EAP-TLS unimplemented)",
-                )),
+                (2, Some(4)) => {
+                    // EAP-MD5 response: value-size, value, name.
+                    if data.is_empty() {
+                        return Err(msg("sstp: truncated EAP-MD5 response"));
+                    }
+                    let value_len = data[0] as usize;
+                    let value = data
+                        .get(1..1 + value_len)
+                        .ok_or_else(|| msg("sstp: invalid EAP-MD5 response"))?
+                        .to_vec();
+                    let username = String::from_utf8_lossy(&data[1 + value_len..]).into_owned();
+                    let username = if username.is_empty() {
+                        self.authenticated_user.clone()
+                    } else {
+                        username
+                    };
+                    let verified = self.lookup_password(&username).is_some_and(|password| {
+                        use md5::Digest as _;
+                        let mut hasher = md5::Md5::new();
+                        hasher.update([id]);
+                        hasher.update(password.as_bytes());
+                        hasher.update(self.challenge);
+                        value.as_slice() == hasher.finalize().as_slice()
+                    });
+                    let next_id = self.id();
+                    if verified {
+                        self.hlak = Some([0u8; 32]);
+                        self.auth_succeeded(username);
+                        Ok(vec![self.frame(PPP_EAP, &eap_packet(3, next_id, None, b""))])
+                    } else {
+                        Ok(vec![self.frame(PPP_EAP, &eap_packet(4, next_id, None, b""))])
+                    }
+                }
+                (2, Some(3)) => {
+                    // EAP Nak: switch to the peer's preferred
+                    // type when configured, else fail naming
+                    // the unimplemented methods.
+                    let wanted = data.first().copied();
+                    let method = self
+                        .config
+                        .auth
+                        .iter()
+                        .copied()
+                        .find(|method| method.eap_type() == wanted);
+                    match method {
+                        Some(method) if Some(method) != self.auth_method => {
+                            self.auth_method = Some(method);
+                            self.challenge = random_bytes()?;
+                            let id = self.id();
+                            Ok(vec![self.eap_challenge_request(id)])
+                        }
+                        _ => Err(msg(
+                            "sstp: peer rejected the offered EAP method (peap/eap-tls unimplemented)",
+                        )),
+                    }
+                }
                 _ => Ok(Vec::new()),
             },
         }
@@ -1553,7 +1870,12 @@ impl Negotiator {
                 let mut nak: Vec<PppOption> = Vec::new();
                 let mut rej: Vec<PppOption> = Vec::new();
                 for (kind, value) in &options {
-                    if *kind == 18 && value.len() == 4 {
+                    if !self.config.mppe || self.mppe_master_recv.is_none() {
+                        // mppe off (official default) or no
+                        // keying material: reject CCP options
+                        // instead of silently accepting MPPE.
+                        rej.push((*kind, value.clone()));
+                    } else if *kind == 18 && value.len() == 4 {
                         let bits = u32::from_be_bytes(value.clone().try_into().unwrap());
                         if bits & MPPE_128 != 0 && bits & MPPE_STATELESS != 0 {
                             // Accept; extra weaker bits are
@@ -1634,13 +1956,18 @@ impl Negotiator {
                 for (kind, value) in &options {
                     match (self.config.role, kind) {
                         (Role::Client, 3 | 129 | 130 | 131 | 132) => {
-                            if value.len() == 4 && (*kind == 129 || *kind == 131) {
+                            if value.len() == 4 {
                                 let ip =
                                     Ipv4Addr::from(<[u8; 4]>::try_from(value.as_slice()).unwrap());
-                                if !ip.is_unspecified()
-                                    && !self.dns_received.contains(&IpAddr::V4(ip))
-                                {
-                                    self.dns_received.push(IpAddr::V4(ip));
+                                let received = match kind {
+                                    129 | 131 => Some(&mut self.dns_received),
+                                    130 | 132 => Some(&mut self.wins_received),
+                                    _ => None,
+                                };
+                                if let Some(received) = received {
+                                    if !ip.is_unspecified() && !received.contains(&IpAddr::V4(ip)) {
+                                        received.push(IpAddr::V4(ip));
+                                    }
                                 }
                             }
                         }
@@ -1659,14 +1986,14 @@ impl Negotiator {
                                 _ => nak.push((3, vec![0, 0, 0, 0])),
                             }
                         }
-                        (Role::Server, 129 | 131) => {
-                            let index = if *kind == 129 { 0 } else { 1 };
-                            let pushed = self
-                                .config
-                                .dns_push
-                                .get(index)
-                                .copied()
-                                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                        (Role::Server, 129..=132) => {
+                            let (index, list) = match kind {
+                                129 => (0, &self.config.dns_push),
+                                131 => (1, &self.config.dns_push),
+                                130 => (0, &self.config.wins_push),
+                                _ => (1, &self.config.wins_push),
+                            };
+                            let pushed = list.get(index).copied().unwrap_or(Ipv4Addr::UNSPECIFIED);
                             if value.as_slice() != pushed.octets().as_slice() {
                                 nak.push((*kind, pushed.octets().to_vec()));
                             }
@@ -1706,6 +2033,12 @@ impl Negotiator {
                                     && !self.dns_received.contains(&IpAddr::V4(ip)) =>
                             {
                                 self.dns_received.push(IpAddr::V4(ip));
+                            }
+                            130 | 132
+                                if !ip.is_unspecified()
+                                    && !self.wins_received.contains(&IpAddr::V4(ip)) =>
+                            {
+                                self.wins_received.push(IpAddr::V4(ip));
                             }
                             _ => {}
                         }
@@ -2010,12 +2343,15 @@ async fn run_handshake(
         SessionConfig {
             role: Role::Client,
             username: String::new(),
+            identity: String::new(),
             password: String::new(),
             users: Vec::new(),
             auth: Vec::new(),
+            mppe: false,
             mtu: DEFAULT_MTU,
             addresses: Vec::new(),
             dns_push: Vec::new(),
+            wins_push: Vec::new(),
             pool: None,
         },
     );
@@ -2177,6 +2513,33 @@ async fn run_data_plane(
 
 // ---- Client endpoint ----
 
+/// Validate eap_tls certificate material the way
+/// protocol/sstp/tls.go builds it at construction: PEM
+/// blocks must parse and referenced files must read, even
+/// though EAP-TLS/PEAP authentication itself is
+/// unimplemented.
+fn eap_tls_pem_problems(
+    problems: &mut Vec<String>,
+    field: &str,
+    inline: &[String],
+    paths: &[String],
+    kind: &str,
+) {
+    if !inline.is_empty() && transport::tls::pem_blocks(&inline.join("\n"), kind).is_empty() {
+        problems.push(format!("eap_tls.{field}: invalid {kind} PEM"));
+    }
+    for path in paths.iter().filter(|path| !path.is_empty()) {
+        match std::fs::read_to_string(path) {
+            Ok(pem) => {
+                if transport::tls::pem_blocks(&pem, kind).is_empty() {
+                    problems.push(format!("eap_tls.{field}: invalid {kind} PEM in {path}"));
+                }
+            }
+            Err(e) => problems.push(format!("eap_tls.{field}: read {path}: {e}")),
+        }
+    }
+}
+
 pub fn validate_client(tag: &str, options: &SstpClientOptions) -> Result<(), CoreError> {
     let mut problems = options.common.start_problems("sstp-client");
     if options.username.is_empty() {
@@ -2186,6 +2549,41 @@ pub fn validate_client(tag: &str, options: &SstpClientOptions) -> Result<(), Cor
         if !tls.enabled {
             problems.push("tls.enabled=false (SSTP requires HTTPS)".into());
         }
+    }
+    problems.extend(auth_problems(&options.auth_methods));
+    if options.mppe
+        && !options.auth_methods.is_empty()
+        && !auth_methods(&options.auth_methods).iter().any(|m| {
+            matches!(
+                m,
+                AuthMethod::MsChapV2 | AuthMethod::EapMsChapV2 | AuthMethod::MsChap
+            )
+        })
+    {
+        problems.push("mppe (requires mschapv2/eap-mschapv2/mschap keying material)".into());
+    }
+    if let Some(eap) = &options.eap_tls {
+        eap_tls_pem_problems(
+            &mut problems,
+            "certificate",
+            &eap.certificate,
+            std::slice::from_ref(&eap.certificate_path),
+            "CERTIFICATE",
+        );
+        eap_tls_pem_problems(
+            &mut problems,
+            "client_certificate",
+            &eap.client_certificate,
+            std::slice::from_ref(&eap.client_certificate_path),
+            "CERTIFICATE",
+        );
+        eap_tls_pem_problems(
+            &mut problems,
+            "client_key",
+            &eap.client_key,
+            std::slice::from_ref(&eap.client_key_path),
+            "PRIVATE KEY",
+        );
     }
     if !problems.is_empty() {
         return Err(msg(format!(
@@ -2246,7 +2644,10 @@ pub async fn start_client(
             correlation[15],
         ])
     );
-    let host = if port == DEFAULT_PORT {
+    // option/sstp.go host overrides the HTTPS Host header.
+    let host = if !options.host.is_empty() {
+        options.host.clone()
+    } else if port == DEFAULT_PORT {
         options.server.clone()
     } else {
         format!("{}:{port}", options.server)
@@ -2284,12 +2685,15 @@ pub async fn start_client(
     let mut negotiator = Negotiator::new(SessionConfig {
         role: Role::Client,
         username: options.username.clone(),
+        identity: options.identity.clone(),
         password: options.password.clone(),
         users: Vec::new(),
-        auth: auth_methods(&options.authentication),
+        auth: auth_methods(&options.auth_methods),
+        mppe: options.mppe,
         mtu,
         addresses,
         dns_push: Vec::new(),
+        wins_push: Vec::new(),
         pool: None,
     })?;
     let result = run_handshake(
@@ -2354,6 +2758,22 @@ pub fn validate_server(tag: &str, options: &SstpServerOptions) -> Result<(), Cor
             "tls.certificate_provider/acme (crypto binding needs a static certificate)".into(),
         ),
         _ => {}
+    }
+    problems.extend(auth_problems(&options.auth_methods));
+    if !options.search_domains.is_empty() {
+        // Parsed/validated in option; the DHCP-Inform push
+        // is not implemented, so refuse explicitly instead
+        // of silently dropping the domains.
+        problems.push("search_domains (DHCP-Inform push unimplemented)".into());
+    }
+    if let Some(eap) = &options.eap_tls {
+        eap_tls_pem_problems(
+            &mut problems,
+            "client_certificate",
+            &eap.client_certificate,
+            &eap.client_certificate_path,
+            "CERTIFICATE",
+        );
     }
     if !problems.is_empty() {
         return Err(msg(format!(
@@ -2534,15 +2954,23 @@ async fn serve_connection(
         .iter()
         .filter_map(|value| value.parse::<Ipv4Addr>().ok())
         .collect();
+    let wins_push: Vec<Ipv4Addr> = options
+        .wins
+        .iter()
+        .filter_map(|value| value.parse::<Ipv4Addr>().ok())
+        .collect();
     let mut negotiator = Negotiator::new(SessionConfig {
         role: Role::Server,
         username: String::new(),
+        identity: String::new(),
         password: String::new(),
         users: options.users.clone(),
-        auth: auth_methods(&options.authentication),
+        auth: auth_methods(&options.auth_methods),
+        mppe: options.mppe,
         mtu,
         addresses,
         dns_push,
+        wins_push,
         pool: Some(pool.clone()),
     })?;
     let result = run_handshake(
@@ -2659,18 +3087,22 @@ mod tests {
         let client = Negotiator::new(SessionConfig {
             role: Role::Client,
             username: "alice".into(),
+            identity: String::new(),
             password: "secret".into(),
             users: Vec::new(),
             auth: auth_methods(&[auth.to_string()]),
+            mppe: matches!(auth, "mschapv2" | "eap-mschapv2" | "mschap"),
             mtu: DEFAULT_MTU,
             addresses: Vec::new(),
             dns_push: Vec::new(),
+            wins_push: Vec::new(),
             pool: None,
         })
         .unwrap();
         let server = Negotiator::new(SessionConfig {
             role: Role::Server,
             username: String::new(),
+            identity: String::new(),
             password: String::new(),
             users: vec![option::VpnUser {
                 username: "alice".into(),
@@ -2678,9 +3110,11 @@ mod tests {
                 address: Vec::new(),
             }],
             auth: auth_methods(&[auth.to_string()]),
+            mppe: matches!(auth, "mschapv2" | "eap-mschapv2" | "mschap"),
             mtu: DEFAULT_MTU,
             addresses: vec![("10.8.0.1".parse().unwrap(), 24)],
             dns_push: vec!["10.8.0.53".parse().unwrap()],
+            wins_push: vec!["10.8.0.54".parse().unwrap()],
             pool: Some(pool),
         })
         .unwrap();
@@ -2753,6 +3187,10 @@ mod tests {
             client_done.dns,
             vec!["10.8.0.53".parse::<IpAddr>().unwrap()]
         );
+        assert_eq!(
+            client_done.wins,
+            vec!["10.8.0.54".parse::<IpAddr>().unwrap()]
+        );
         assert!(client_done.mppe_send.is_some());
         let server_done = server.established().unwrap();
         assert_eq!(server_done.username, "alice");
@@ -2780,6 +3218,55 @@ mod tests {
     }
 
     #[test]
+    fn ppp_negotiation_chap_and_mschap_and_eap_md5() {
+        for auth in ["chap", "mschap", "eap-md5"] {
+            let (mut client, mut server) = negotiator_pair(auth);
+            drive(&mut client, &mut server);
+            let done = client.established().unwrap();
+            assert_eq!(done.addresses.len(), 1, "{auth}");
+            assert_eq!(done.dns.len(), 1, "{auth}");
+            // mschap derives MPPE keys; chap/eap-md5 do not.
+            assert_eq!(done.mppe_send.is_some(), auth == "mschap", "{auth}");
+            assert_eq!(server.established().unwrap().username, "alice", "{auth}");
+        }
+    }
+
+    #[test]
+    fn auth_methods_lcp_values_and_legacy_chap5() {
+        let all = auth_methods(&[
+            "mschapv2".into(),
+            "eap-mschapv2".into(),
+            "mschap".into(),
+            "chap".into(),
+            "pap".into(),
+            "eap-md5".into(),
+        ]);
+        assert_eq!(
+            AuthMethod::from_lcp_value(&[0xc2, 0x23, 0x81], &all),
+            Some(AuthMethod::MsChapV2)
+        );
+        assert_eq!(
+            AuthMethod::from_lcp_value(&[0xc2, 0x23, 0x80], &all),
+            Some(AuthMethod::MsChap)
+        );
+        assert_eq!(
+            AuthMethod::from_lcp_value(&[0xc2, 0x23, 0x05], &all),
+            Some(AuthMethod::Chap)
+        );
+        // Legacy pre-beta.4 peer offering CHAP algorithm 5
+        // for MS-CHAPv2 still resolves when chap is absent.
+        let legacy = auth_methods(&["mschapv2".into()]);
+        assert_eq!(
+            AuthMethod::from_lcp_value(&[0xc2, 0x23, 0x05], &legacy),
+            Some(AuthMethod::MsChapV2)
+        );
+        // peap/eap-tls only: explicit start problem.
+        assert_eq!(auth_problems(&["peap".into()]).len(), 1);
+        assert!(auth_problems(&["peap".into(), "pap".into()]).is_empty());
+        assert!(auth_problems(&[]).is_empty());
+    }
+
+    #[test]
     fn option_parse_client_server_and_dns() {
         let options = option::parse(
             r#"{"endpoints":[
@@ -2796,13 +3283,75 @@ mod tests {
         assert_eq!(options.endpoints[0].type_name(), "sstp-client");
         assert_eq!(options.endpoints[1].type_name(), "sstp-server");
         assert!(options.endpoints[0].on_demand());
-        // Unknown fields and eap-tls are explicit errors.
+        // Unknown fields are explicit errors.
         assert!(option::parse(
             r#"{"endpoints":[{"type":"sstp-client","tag":"c","server":"x","bogus":1}]}"#
         )
         .is_err());
+        // Beta.4 field set: auth_methods/host/identity/mppe/
+        // eap_tls on the client, search_domains/wins/eap_tls
+        // on the server all parse.
+        let beta4 = option::parse(
+            r#"{"endpoints":[
+                 {"type":"sstp-client","tag":"c","server":"vpn.example.com",
+                  "host":"host.example.com","username":"u","password":"p",
+                  "identity":"id@example.com",
+                  "auth_methods":["mschapv2","chap","eap-md5"],"mppe":true,
+                  "eap_tls":{"server_name":"vpn.example.com","insecure":true}},
+                 {"type":"sstp-server","tag":"s","listen":"127.0.0.1",
+                  "users":[{"username":"u","password":"p"}],
+                  "auth_methods":"mschap","mppe":true,
+                  "address":["10.8.0.1/24"],"dns":["10.8.0.53"],
+                  "search_domains":["example.com"],"wins":["10.8.0.54"],
+                  "eap_tls":{"client_certificate":["-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"]},
+                  "tls":{"enabled":true,"certificate_path":"c.pem","key_path":"k.pem"}}]}"#,
+        )
+        .unwrap();
+        let option::EndpointKind::SstpClient(client) = &beta4.endpoints[0].kind else {
+            panic!("sstp-client kind");
+        };
+        assert_eq!(client.host, "host.example.com");
+        assert_eq!(client.identity, "id@example.com");
+        assert_eq!(client.auth_methods, ["mschapv2", "chap", "eap-md5"]);
+        assert!(client.mppe);
+        assert_eq!(
+            client.eap_tls.as_ref().unwrap().server_name,
+            "vpn.example.com"
+        );
+        let option::EndpointKind::SstpServer(server) = &beta4.endpoints[1].kind else {
+            panic!("sstp-server kind");
+        };
+        assert_eq!(server.auth_methods, ["mschap"]);
+        assert_eq!(server.search_domains, ["example.com"]);
+        assert_eq!(server.wins, ["10.8.0.54"]);
+        assert!(server.eap_tls.is_some());
+        // search_domains push is unimplemented: explicit
+        // start error, not a silent drop.
+        assert!(validate_server("s", server).is_err());
+        // Legacy `authentication` alias still parses; a
+        // conflicting pair is an error.
         assert!(option::parse(
-            r#"{"endpoints":[{"type":"sstp-client","tag":"c","server":"x","authentication":"eap-tls"}]}"#
+            r#"{"endpoints":[{"type":"sstp-client","tag":"c","server":"x","authentication":"chap"}]}"#
+        )
+        .is_ok());
+        assert!(option::parse(
+            r#"{"endpoints":[{"type":"sstp-client","tag":"c","server":"x","auth_methods":"chap","authentication":"pap"}]}"#
+        )
+        .is_err());
+        // peap/eap-tls parse (official enum) but fail at
+        // start when no implemented method remains.
+        let eap_only = option::parse(
+            r#"{"endpoints":[{"type":"sstp-client","tag":"c","server":"x","username":"u","auth_methods":"eap-tls"}]}"#,
+        )
+        .unwrap();
+        let option::EndpointKind::SstpClient(client) = &eap_only.endpoints[0].kind else {
+            panic!("sstp-client kind");
+        };
+        assert!(validate_client("c", client).is_err());
+        // Server eap_tls without client certificate errors
+        // at parse (protocol/sstp/tls.go serverClientCAs).
+        assert!(option::parse(
+            r#"{"endpoints":[{"type":"sstp-server","tag":"s","users":[{"username":"u","password":"p"}],"address":["10.8.0.1/24"],"eap_tls":{}}]}"#
         )
         .is_err());
         // DNS server pointing at the server endpoint is a
@@ -2924,7 +3473,8 @@ mod tests {
                 password: "secret".into(),
                 address: Vec::new(),
             }],
-            authentication: vec!["mschapv2".into()],
+            auth_methods: vec!["mschapv2".into()],
+            mppe: true,
             address: vec!["10.8.0.1/24".into()],
             dns: vec!["10.8.0.53".into()],
             tls: Some(option::InboundTlsOptions {
@@ -2946,7 +3496,8 @@ mod tests {
             server_port: port,
             username: "alice".into(),
             password: "secret".into(),
-            authentication: vec!["mschapv2".into()],
+            auth_methods: vec!["mschapv2".into()],
+            mppe: true,
             tls: Some(option::TlsOptions {
                 enabled: true,
                 insecure: true,
@@ -2968,7 +3519,8 @@ mod tests {
             server_port: port,
             username: "alice".into(),
             password: "wrong".into(),
-            authentication: vec!["mschapv2".into()],
+            auth_methods: vec!["mschapv2".into()],
+            mppe: true,
             tls: Some(option::TlsOptions {
                 enabled: true,
                 insecure: true,

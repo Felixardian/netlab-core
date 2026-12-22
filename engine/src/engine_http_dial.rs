@@ -60,6 +60,7 @@ impl Engine {
             disable_version_fallback,
             udp_fast_open,
             del_host,
+            connection_rotation_interval,
             h3_congestion_control,
             quic: quic_options,
             tls,
@@ -83,6 +84,10 @@ impl Engine {
             disable_version_fallback: *disable_version_fallback,
             udp_fast_open: *udp_fast_open,
             del_host: *del_host,
+            connection_rotation_interval: connection_rotation_interval
+                .as_deref()
+                .and_then(option::parse_duration)
+                .filter(|d| !d.is_zero()),
             authority,
             tls_enabled: tls.as_ref().is_some_and(|t| t.enabled),
             quic: quic_options.clone(),
@@ -102,6 +107,10 @@ impl Engine {
             domain_resolver: domain_resolver.clone(),
             quic: quic_options.clone(),
             h3_congestion_control: h3_congestion_control.clone(),
+            connection_rotation_interval: connection_rotation_interval
+                .as_deref()
+                .and_then(option::parse_duration)
+                .filter(|d| !d.is_zero()),
         };
         (client, parts)
     }
@@ -252,6 +261,7 @@ impl Engine {
                         quic: &parts.quic,
                         domain_resolver: parts.domain_resolver.as_ref(),
                         congestion: &parts.h3_congestion_control,
+                        connection_rotation_interval: parts.connection_rotation_interval,
                     },
                     &inbound,
                     request,

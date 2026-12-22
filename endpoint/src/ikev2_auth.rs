@@ -1458,6 +1458,54 @@ pub fn mschapv2(
     }
 }
 
+/// MS-CHAPv1 computation (RFC 2433): NT-Response is the
+/// DES encryption of the raw 8-byte authenticator challenge
+/// under the NT password hash (no peer challenge / challenge
+/// hash as in v2). MPPE master keys follow RFC 3079 §3.3
+/// exactly as for v2, so `msk` has the same layout.
+/// `authenticator_response` is empty (v1 has none).
+pub fn mschap(password: &str, authenticator_challenge: &[u8]) -> MsChapV2Result {
+    let password_hash = nt_password_hash(password);
+    let mut challenge = [0u8; 8];
+    let take = authenticator_challenge.len().min(8);
+    challenge[..take].copy_from_slice(&authenticator_challenge[..take]);
+    let mut padded = [0u8; 21];
+    padded[..16].copy_from_slice(&password_hash);
+    let mut nt_response = [0u8; 24];
+    for i in 0..3 {
+        let encrypted = des_encrypt(&padded[i * 7..i * 7 + 7], &challenge);
+        nt_response[i * 8..i * 8 + 8].copy_from_slice(&encrypted);
+    }
+    let password_hash_hash = md4(&password_hash);
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(password_hash_hash);
+    hasher.update(nt_response);
+    hasher.update(b"This is the MPPE Master Key");
+    let master_key: [u8; 16] = hasher.finalize()[..16].try_into().unwrap();
+    let derive = |label: &[u8]| -> [u8; 16] {
+        let mut hasher = sha1::Sha1::new();
+        hasher.update(master_key);
+        hasher.update([0u8; 40]);
+        hasher.update(label);
+        hasher.update([0xf2u8; 40]);
+        hasher.finalize()[..16].try_into().unwrap()
+    };
+    let send_key = derive(
+        b"On the client side, this is the send key; on the server side, it is the receive key.",
+    );
+    let receive_key = derive(
+        b"On the client side, this is the receive key; on the server side, it is the send key.",
+    );
+    let mut msk = [0u8; 64];
+    msk[..16].copy_from_slice(&receive_key);
+    msk[16..32].copy_from_slice(&send_key);
+    MsChapV2Result {
+        nt_response,
+        authenticator_response: String::new(),
+        msk,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
