@@ -1419,12 +1419,28 @@ fn events_watch(params: &Value, ctx: &CallCtx, watch: bool) -> HubResult {
         }
     }
     if watch {
+        // A status ticker needs a service to report on;
+        // without one it could only emit one error event
+        // and die (E10). `*` alone does not start a ticker.
+        if topics.iter().any(|t| t == "status")
+            && params.get("service").and_then(Value::as_u64).is_none()
+        {
+            return Err(HubError::invalid_params(
+                "param service (handle id) is required for the status topic",
+            ));
+        }
         session.set_topics(&topics, &[]);
-        if topics.iter().any(|t| t == "status" || t == "*") {
-            start_status_ticker(params, session.clone());
+        if topics.iter().any(|t| t == "status")
+            || (topics.iter().any(|t| t == "*")
+                && params.get("service").and_then(Value::as_u64).is_some())
+        {
+            start_status_ticker(params, session.clone())?;
         }
     } else {
         session.set_topics(&[], &topics);
+        if !session.wants("status") {
+            session.stop_ticker();
+        }
     }
     Ok(json!({"topics": session.topics()}))
 }
@@ -1433,49 +1449,78 @@ fn events_watch(params: &Value, ctx: &CallCtx, watch: bool) -> HubResult {
 /// for one session, replacing any previous ticker. Stops
 /// when the session closes, the topic is unwatched, or the
 /// service goes away (one error event, then silence).
-fn start_status_ticker(params: &Value, session: Arc<crate::hub::Session>) {
+fn start_status_ticker(params: &Value, session: Arc<crate::hub::Session>) -> HubResult {
     let service = params.get("service").and_then(Value::as_u64).unwrap_or(0);
     let interval_ms = params
         .get("interval_ms")
         .and_then(Value::as_u64)
         .unwrap_or(1000)
         .clamp(200, 60_000);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(interval_ms));
-        if session.is_closed() || !session.wants("status") {
-            return;
-        }
-        let ctx = CallCtx {
-            session: Some(session.clone()),
-            ..Default::default()
-        };
-        match dispatch("service.status", &json!({"service": service}), &ctx) {
-            Ok(Value::String(text)) => {
-                let status: Value =
-                    serde_json::from_str(&text).unwrap_or_else(|_| json!({"text": text}));
-                let message = json!({
-                    "jsonrpc": "2.0",
-                    "method": "events.status",
-                    "params": {"service": service, "status": status},
-                });
-                if !session.deliver_event(message.to_string().into_bytes()) {
-                    crate::hub::hub().close(session.id());
+    // Replacing is the contract: claiming a new generation
+    // retires every earlier ticker for this session, so
+    // repeated events.watch calls cannot accumulate
+    // duplicate status pushes (E10).
+    let generation = session.next_ticker_generation();
+    let spawned = std::thread::Builder::new()
+        .name(format!("sbffi-hub-status-{}", session.id()))
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(interval_ms));
+            if session.is_closed()
+                || !session.ticker_is_current(generation)
+                || !session.wants("status")
+            {
+                return;
+            }
+            let ctx = CallCtx {
+                session: Some(session.clone()),
+                ..Default::default()
+            };
+            match dispatch("service.status", &json!({"service": service}), &ctx) {
+                Ok(Value::String(text)) => {
+                    // Replaced/unwatched while the status
+                    // call ran: do not deliver a stale push.
+                    if !session.ticker_is_current(generation) {
+                        return;
+                    }
+                    let status: Value =
+                        serde_json::from_str(&text).unwrap_or_else(|_| json!({"text": text}));
+                    let message = json!({
+                        "jsonrpc": "2.0",
+                        "method": "events.status",
+                        "params": {"service": service, "status": status},
+                    });
+                    if !session.deliver_event(message.to_string().into_bytes()) {
+                        crate::hub::hub().close(session.id());
+                        return;
+                    }
+                }
+                Ok(_) => return,
+                Err(error) => {
+                    if !session.ticker_is_current(generation) {
+                        return;
+                    }
+                    let message = json!({
+                        "jsonrpc": "2.0",
+                        "method": "events.status",
+                        "params": {"service": service, "error": error.message},
+                    });
+                    let _ = session.deliver_event(message.to_string().into_bytes());
+                    // One error event, then silence until the
+                    // host watches again: drop the explicit
+                    // topic so `topics` reflects reality.
+                    session.set_topics(&[], &["status".to_string()]);
                     return;
                 }
             }
-            Ok(_) => return,
-            Err(error) => {
-                let message = json!({
-                    "jsonrpc": "2.0",
-                    "method": "events.status",
-                    "params": {"service": service, "error": error.message},
-                });
-                let _ = session.deliver_event(message.to_string().into_bytes());
-                session.set_topics(&[], &["status".to_string()]);
-                return;
-            }
-        }
-    });
+        });
+    match spawned {
+        Ok(_) => Ok(json!({})),
+        Err(error) => Err(HubError::new(
+            "unavailable",
+            format!("status ticker thread could not be spawned: {error}"),
+            SBFFI_ERROR,
+        )),
+    }
 }
 
 fn tun_adopt_fd(params: &Value, ctx: &CallCtx) -> HubResult {
@@ -1515,5 +1560,89 @@ fn tun_adopt_fd(params: &Value, ctx: &CallCtx) -> HubResult {
             "tun.adoptFd is only available on unix hosts",
             SBFFI_ERROR,
         ))
+    }
+}
+
+#[cfg(test)]
+mod status_ticker_tests {
+    use super::*;
+    use crate::hub::{hub, Receiver};
+
+    struct Collect(Arc<Mutex<Vec<Value>>>);
+    impl Receiver for Collect {
+        fn deliver(&mut self, message: Vec<u8>) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&message).unwrap());
+            true
+        }
+    }
+
+    fn status_events(inbox: &Arc<Mutex<Vec<Value>>>) -> usize {
+        inbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message["method"] == "events.status")
+            .count()
+    }
+
+    /// E10: repeated events.watch(status) accumulated one
+    /// ticker per call, multiplying status pushes; unwatch
+    /// did not retire them reliably either.
+    #[test]
+    fn repeated_status_watch_replaces_ticker() {
+        let ctx = CallCtx::default();
+        let created = dispatch(
+            "service.create",
+            &json!({"config": "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}", "platform": "none"}),
+            &ctx,
+        )
+        .expect("service.create");
+        let service_id = created["service"].as_u64().unwrap();
+
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let session_id = hub().open(Box::new(Collect(inbox.clone())));
+        assert_ne!(session_id, 0);
+        let session = hub().session(session_id).unwrap();
+        let watch_ctx = CallCtx {
+            session: Some(session),
+            ..Default::default()
+        };
+        // Status without a service is refused up front
+        // instead of one error event then silence.
+        assert!(
+            dispatch("events.watch", &json!({"topics": ["status"]}), &watch_ctx).is_err(),
+            "status watch without service must error"
+        );
+        for _ in 0..3 {
+            dispatch(
+                "events.watch",
+                &json!({"topics": ["status"], "service": service_id, "interval_ms": 200}),
+                &watch_ctx,
+            )
+            .expect("events.watch status");
+        }
+        std::thread::sleep(Duration::from_millis(1050));
+        let count = status_events(&inbox);
+        assert!(
+            (3..=8).contains(&count),
+            "one ticker at 200ms for ~1s should push ~5 events, got {count} (ticker accumulation)"
+        );
+        dispatch("events.unwatch", &json!({"topics": ["status"]}), &watch_ctx)
+            .expect("events.unwatch status");
+        // A push already in flight may land; then silence.
+        std::thread::sleep(Duration::from_millis(300));
+        let settled = status_events(&inbox);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            status_events(&inbox),
+            settled,
+            "status pushes continued after unwatch"
+        );
+        hub().close(session_id);
+        dispatch("service.destroy", &json!({"service": service_id}), &ctx)
+            .expect("service.destroy");
     }
 }

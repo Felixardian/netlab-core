@@ -278,6 +278,11 @@ pub(crate) struct Session {
     /// `Hub::send` before spawning, so the thread count is
     /// bounded before the fact, not checked after spawn.
     dispatch: Mutex<(usize, usize)>,
+    /// Status ticker generation: starting a ticker bumps
+    /// it (replacing any previous ticker, E10), unwatched
+    /// status bumps it again so the sleeping ticker exits
+    /// without delivering.
+    ticker_generation: AtomicU64,
 }
 
 /// RAII dispatch slot: one per running dispatch thread.
@@ -319,6 +324,7 @@ impl Session {
             topics: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
             dispatch: Mutex::new((0, 0)),
+            ticker_generation: AtomicU64::new(0),
         });
         let spawned = std::thread::Builder::new()
             .name(format!("sbffi-hub-deliver-{id}"))
@@ -370,6 +376,7 @@ impl Session {
     }
 
     fn shutdown(&self) {
+        self.stop_ticker();
         self.outbox.shutdown();
     }
 
@@ -403,6 +410,21 @@ impl Session {
             session: self.clone(),
             notification,
         })
+    }
+
+    /// Claim the next status-ticker generation, retiring
+    /// any ticker still running for this session.
+    pub(crate) fn next_ticker_generation(&self) -> u64 {
+        self.ticker_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn ticker_is_current(&self, generation: u64) -> bool {
+        self.ticker_generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// Retire the current status ticker, if any.
+    pub(crate) fn stop_ticker(&self) {
+        self.ticker_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn topics(&self) -> Vec<String> {
@@ -472,7 +494,7 @@ impl Hub {
         id
     }
 
-    fn session(&self, id: u64) -> Option<Arc<Session>> {
+    pub(crate) fn session(&self, id: u64) -> Option<Arc<Session>> {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
