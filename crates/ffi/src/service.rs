@@ -24,38 +24,59 @@ impl ServiceInner {
 
     pub(crate) fn install_hooks(&self, engine: &Arc<Engine>) {
         let callbacks = self.callbacks;
-        if let Some(on_log) = callbacks.on_log {
-            let user_data = callbacks.user_data as usize;
+        // Hub-created services push these as events to
+        // subscribed sessions; the platform callbacks' on_*
+        // fields are then ignored. Shim-created services
+        // (no event sink) keep the C callbacks.
+        if let Some(sink) = &self.event_sink {
+            let log_sink = sink.clone();
             engine
                 .logger()
                 .set_host_sink(Some(Arc::new(move |level, message| {
-                    if let Ok(cmessage) = CString::new(message.replace('\0', " ")) {
-                        // SAFETY: host contract (user_data outlives service).
+                    log_sink("log", json!({"level": level as i32, "message": message}));
+                })));
+            let mode_sink = sink.clone();
+            engine.set_clash_mode_hook(Some(Arc::new(move |mode| {
+                mode_sink("clash_mode", json!({"mode": mode}));
+            })));
+            let select_sink = sink.clone();
+            engine.set_select_hook(Some(Arc::new(move |group, member| {
+                select_sink("select", json!({"group": group, "member": member}));
+            })));
+        } else {
+            if let Some(on_log) = callbacks.on_log {
+                let user_data = callbacks.user_data as usize;
+                engine
+                    .logger()
+                    .set_host_sink(Some(Arc::new(move |level, message| {
+                        if let Ok(cmessage) = CString::new(message.replace('\0', " ")) {
+                            // SAFETY: host contract (user_data outlives service).
+                            unsafe {
+                                on_log(user_data as *mut c_void, level as i32, cmessage.as_ptr())
+                            };
+                        }
+                    })));
+            }
+            if let Some(on_clash_mode) = callbacks.on_clash_mode {
+                let user_data = callbacks.user_data as usize;
+                engine.set_clash_mode_hook(Some(Arc::new(move |mode| {
+                    if let Ok(cmode) = CString::new(mode) {
+                        // SAFETY: host contract.
+                        unsafe { on_clash_mode(user_data as *mut c_void, cmode.as_ptr()) };
+                    }
+                })));
+            }
+            if let Some(on_select) = callbacks.on_select {
+                let user_data = callbacks.user_data as usize;
+                engine.set_select_hook(Some(Arc::new(move |group, member| {
+                    if let (Ok(cgroup), Ok(cmember)) = (CString::new(group), CString::new(member)) {
+                        // SAFETY: host contract.
                         unsafe {
-                            on_log(user_data as *mut c_void, level as i32, cmessage.as_ptr())
+                            on_select(user_data as *mut c_void, cgroup.as_ptr(), cmember.as_ptr())
                         };
                     }
                 })));
-        }
-        if let Some(on_clash_mode) = callbacks.on_clash_mode {
-            let user_data = callbacks.user_data as usize;
-            engine.set_clash_mode_hook(Some(Arc::new(move |mode| {
-                if let Ok(cmode) = CString::new(mode) {
-                    // SAFETY: host contract.
-                    unsafe { on_clash_mode(user_data as *mut c_void, cmode.as_ptr()) };
-                }
-            })));
-        }
-        if let Some(on_select) = callbacks.on_select {
-            let user_data = callbacks.user_data as usize;
-            engine.set_select_hook(Some(Arc::new(move |group, member| {
-                if let (Ok(cgroup), Ok(cmember)) = (CString::new(group), CString::new(member)) {
-                    // SAFETY: host contract.
-                    unsafe {
-                        on_select(user_data as *mut c_void, cgroup.as_ptr(), cmember.as_ptr())
-                    };
-                }
-            })));
+            }
         }
         if let Some(find_owner) = callbacks.find_connection_owner {
             let user_data = callbacks.user_data as usize;
@@ -279,6 +300,8 @@ impl ServiceInner {
         self.refresh_platform_state_locked(&engine);
         let platform: Arc<dyn adapter::TunPlatform> = Arc::new(CallbackTunPlatform {
             callbacks: self.callbacks,
+            #[cfg(unix)]
+            adopted_tun_fds: self.adopted_tun_fds.clone(),
         });
         let start_stage = std::time::Instant::now();
         let result = runtime.block_on(engine.start_with_platform(Some(platform)));

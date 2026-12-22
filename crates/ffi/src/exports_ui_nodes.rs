@@ -35,8 +35,7 @@ pub(crate) fn ui_string(
 }
 
 /// libbox `GetUIDefaultConfig`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_default_config(
+pub(crate) unsafe fn impl_ui_default_config(
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
@@ -48,8 +47,7 @@ pub unsafe extern "C" fn sbffi_ui_default_config(
 
 /// libbox `ParseUINodes`: result JSON
 /// {"format","nodes","skipped","hint"}.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_parse_nodes(
+pub(crate) unsafe fn impl_ui_parse_nodes(
     content: *const c_char,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -62,8 +60,7 @@ pub unsafe extern "C" fn sbffi_ui_parse_nodes(
 
 /// libbox `AddUIConfigNodes`: out JSON
 /// {"config","added","skipped"}.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_add_config_nodes(
+pub(crate) unsafe fn impl_ui_add_config_nodes(
     config: *const c_char,
     nodes: *const c_char,
     default_profile: i32,
@@ -92,8 +89,7 @@ pub unsafe extern "C" fn sbffi_ui_add_config_nodes(
 }
 
 /// libbox `SetUIConfigNode`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_set_config_node(
+pub(crate) unsafe fn impl_ui_set_config_node(
     config: *const c_char,
     tag: *const c_char,
     node: *const c_char,
@@ -121,8 +117,7 @@ pub unsafe extern "C" fn sbffi_ui_set_config_node(
 }
 
 /// libbox `RemoveUIConfigNodes` (tags is a JSON name array).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_remove_config_nodes(
+pub(crate) unsafe fn impl_ui_remove_config_nodes(
     config: *const c_char,
     tags: *const c_char,
     default_profile: i32,
@@ -143,8 +138,7 @@ pub unsafe extern "C" fn sbffi_ui_remove_config_nodes(
 }
 
 /// libbox `PreserveUIConfigNodes`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_preserve_config_nodes(
+pub(crate) unsafe fn impl_ui_preserve_config_nodes(
     previous: *const c_char,
     edited: *const c_char,
     out: *mut *mut c_char,
@@ -166,8 +160,7 @@ pub unsafe extern "C" fn sbffi_ui_preserve_config_nodes(
 /// libbox `ApplyUISubscriptionNodes`: out JSON
 /// {"config","tags","added","skipped","warnings"}
 /// (UISubscriptionNodeUpdate; tags is a JSON name array string).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_apply_subscription_nodes(
+pub(crate) unsafe fn impl_ui_apply_subscription_nodes(
     config: *const c_char,
     subscription: *const c_char,
     previous_tags: *const c_char,
@@ -213,8 +206,7 @@ pub unsafe extern "C" fn sbffi_ui_apply_subscription_nodes(
 }
 
 /// libbox `RetainUISubscriptionNodes` (tags is a JSON name array).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_retain_subscription_nodes(
+pub(crate) unsafe fn impl_ui_retain_subscription_nodes(
     config: *const c_char,
     tags: *const c_char,
     out: *mut *mut c_char,
@@ -235,8 +227,7 @@ pub unsafe extern "C" fn sbffi_ui_retain_subscription_nodes(
 
 /// libbox `ApplyUIProviderSubscription` (groups is a JSON name
 /// array of the checked groups).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_apply_provider_subscription(
+pub(crate) unsafe fn impl_ui_apply_provider_subscription(
     config: *const c_char,
     provider: *const c_char,
     groups: *const c_char,
@@ -264,8 +255,7 @@ pub unsafe extern "C" fn sbffi_ui_apply_provider_subscription(
 }
 
 /// libbox `RemoveUIProviderSubscription`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_remove_provider_subscription(
+pub(crate) unsafe fn impl_ui_remove_provider_subscription(
     config: *const c_char,
     tag: *const c_char,
     out: *mut *mut c_char,
@@ -286,8 +276,7 @@ pub unsafe extern "C" fn sbffi_ui_remove_provider_subscription(
 
 /// libbox `ListUIConfigProviders`: out JSON
 /// {"providers":[...],"groups":[...]} read from the document.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_list_config_providers(
+pub(crate) unsafe fn impl_ui_list_config_providers(
     config: *const c_char,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,

@@ -8,8 +8,7 @@ use super::*;
 /// plus config). `callbacks` may be NULL (no platform). The
 /// config is validated now; the engine starts on
 /// `sbffi_service_start`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_create(
+pub(crate) unsafe fn impl_service_create(
     config: *const c_char,
     callbacks: *const SbPlatformCallbacks,
     err_out: *mut *mut c_char,
@@ -44,6 +43,10 @@ pub unsafe extern "C" fn sbffi_service_create(
                 host_environment: HostEnvironment::default(),
                 working_directory: None,
                 installed_protector: None,
+                hub_handle: 0,
+                event_sink: None,
+                #[cfg(unix)]
+                adopted_tun_fds: HashMap::new(),
             }),
         }));
         SBFFI_OK
@@ -51,11 +54,7 @@ pub unsafe extern "C" fn sbffi_service_create(
     result
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_start(
-    service: *mut SbService,
-    err_out: *mut *mut c_char,
-) -> i32 {
+pub(crate) unsafe fn impl_service_start(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
     with_service(
         service,
         err_out,
@@ -65,11 +64,7 @@ pub unsafe extern "C" fn sbffi_service_start(
 }
 
 /// libbox `CloseService`. Idempotent.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_stop(
-    service: *mut SbService,
-    err_out: *mut *mut c_char,
-) -> i32 {
+pub(crate) unsafe fn impl_service_stop(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
     with_service(
         service,
         err_out,
@@ -88,8 +83,7 @@ pub unsafe extern "C" fn sbffi_service_stop(
 /// running untouched; only a start failure of an accepted
 /// config (e.g. a port taken meanwhile) leaves the service
 /// stopped with the new config stored.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_reload(
+pub(crate) unsafe fn impl_service_reload(
     service: *mut SbService,
     config: *const c_char,
     err_out: *mut *mut c_char,
@@ -119,8 +113,7 @@ pub unsafe extern "C" fn sbffi_service_reload(
 }
 
 /// Destroy the service (stops it first). NULL is a no-op.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_destroy(service: *mut SbService) {
+pub(crate) unsafe fn impl_service_destroy(service: *mut SbService) {
     if service.is_null() {
         return;
     }
@@ -137,8 +130,7 @@ pub unsafe extern "C" fn sbffi_service_destroy(service: *mut SbService) {
 
 /// Unix seconds when the service started, 0 when stopped
 /// (libbox `CommandClient.GetStartedAt`).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_started_at(
+pub(crate) unsafe fn impl_service_started_at(
     service: *mut SbService,
     out_started_at: *mut i64,
     err_out: *mut *mut c_char,
@@ -158,8 +150,7 @@ pub unsafe extern "C" fn sbffi_service_started_at(
 }
 
 /// libbox `CommandClient.SelectOutbound`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_select_outbound(
+pub(crate) unsafe fn impl_select_outbound(
     service: *mut SbService,
     group: *const c_char,
     member: *const c_char,
@@ -185,8 +176,7 @@ pub unsafe extern "C" fn sbffi_select_outbound(
 
 /// libbox `CommandClient.URLTest`: blocking probe of one urltest
 /// group; JSON object member -> delay ms (reachable only).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_urltest(
+pub(crate) unsafe fn impl_urltest(
     service: *mut SbService,
     group: *const c_char,
     out_json: *mut *mut c_char,
@@ -209,8 +199,7 @@ pub unsafe extern "C" fn sbffi_urltest(
 
 /// libbox `CommandClient.SetClashMode`. Unknown modes error
 /// explicitly here (the clashmode manager itself no-ops).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_set_clash_mode(
+pub(crate) unsafe fn impl_set_clash_mode(
     service: *mut SbService,
     mode: *const c_char,
     err_out: *mut *mut c_char,
@@ -248,8 +237,7 @@ pub unsafe extern "C" fn sbffi_set_clash_mode(
 }
 
 /// JSON `{mode, mode_list}` (libbox `InitializeClashMode`).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_clash_mode(
+pub(crate) unsafe fn impl_clash_mode(
     service: *mut SbService,
     out_json: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -274,8 +262,7 @@ pub unsafe extern "C" fn sbffi_clash_mode(
 /// JSON array of groups (libbox `CommandGroup`):
 /// `[{tag,type,selected,members:[{tag,delay_ms}]}]`,
 /// `delay_ms` is null when unknown/unreachable.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_groups(
+pub(crate) unsafe fn impl_groups(
     service: *mut SbService,
     out_json: *mut *mut c_char,
     err_out: *mut *mut c_char,

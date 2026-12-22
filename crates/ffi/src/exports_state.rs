@@ -6,8 +6,7 @@ use super::*;
 
 /// JSON array `[{tag,type}]` incl. provider nodes and endpoints
 /// (libbox `CommandOutbounds`).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_outbounds(
+pub(crate) unsafe fn impl_outbounds(
     service: *mut SbService,
     out_json: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -30,8 +29,7 @@ pub unsafe extern "C" fn sbffi_outbounds(
 
 /// JSON array of providers with nodes/subscription (SBR
 /// `ui_providers.go` runtime state).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_providers(
+pub(crate) unsafe fn impl_providers(
     service: *mut SbService,
     out_json: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -66,8 +64,7 @@ pub unsafe extern "C" fn sbffi_providers(
 }
 
 /// Refresh one provider now (blocking; failure keeps old nodes).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_refresh_provider(
+pub(crate) unsafe fn impl_refresh_provider(
     service: *mut SbService,
     tag: *const c_char,
     err_out: *mut *mut c_char,
@@ -85,8 +82,7 @@ pub unsafe extern "C" fn sbffi_refresh_provider(
 }
 
 /// Provider health check (blocking); JSON member -> delay ms.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_provider_health_check(
+pub(crate) unsafe fn impl_provider_health_check(
     service: *mut SbService,
     tag: *const c_char,
     out_json: *mut *mut c_char,
@@ -106,8 +102,7 @@ pub unsafe extern "C" fn sbffi_provider_health_check(
 
 /// JSON array of rule-sets with load state (SBR
 /// `ui_rule_set.go` runtime state).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_rule_sets(
+pub(crate) unsafe fn impl_rule_sets(
     service: *mut SbService,
     out_json: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -137,8 +132,7 @@ pub unsafe extern "C" fn sbffi_rule_sets(
 }
 
 /// Refresh one remote rule-set now (blocking).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_refresh_rule_set(
+pub(crate) unsafe fn impl_refresh_rule_set(
     service: *mut SbService,
     tag: *const c_char,
     err_out: *mut *mut c_char,
@@ -157,8 +151,7 @@ pub unsafe extern "C" fn sbffi_refresh_rule_set(
 
 /// JSON array of tracked connections (libbox
 /// `CommandConnections`).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_connections(
+pub(crate) unsafe fn impl_connections(
     service: *mut SbService,
     out_json: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -193,8 +186,7 @@ pub unsafe extern "C" fn sbffi_connections(
 }
 
 /// libbox `CommandClient.CloseConnection`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_close_connection(
+pub(crate) unsafe fn impl_close_connection(
     service: *mut SbService,
     id: *const c_char,
     err_out: *mut *mut c_char,
@@ -219,8 +211,7 @@ pub unsafe extern "C" fn sbffi_close_connection(
 }
 
 /// libbox `CommandClient.CloseConnections`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_close_connections(
+pub(crate) unsafe fn impl_close_connections(
     service: *mut SbService,
     err_out: *mut *mut c_char,
 ) -> i32 {
@@ -240,8 +231,7 @@ pub unsafe extern "C" fn sbffi_close_connections(
 /// `GetStartedAt`): started_at, clash mode, traffic totals,
 /// connection/udp-session counts, inbound listen addresses,
 /// NTP state.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_status(
+pub(crate) unsafe fn impl_status(
     service: *mut SbService,
     out_json: *mut *mut c_char,
     err_out: *mut *mut c_char,

@@ -18,8 +18,7 @@ pub(crate) const REMOVED_PROCESSING: &str =
     "MitM/http_rewrite/scripts/modules were removed from this kernel and are not supported";
 
 /// Removed: no MitM CA is generated anymore.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_mitm_generate_ca(
+pub(crate) unsafe fn impl_mitm_generate_ca(
     _out: *mut *mut c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
@@ -28,8 +27,7 @@ pub unsafe extern "C" fn sbffi_mitm_generate_ca(
 
 /// Removed extension: no config needs a MitM CA. Configs with
 /// non-empty removed fields fail at parse; report that error.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_needs_mitm_ca(
+pub(crate) unsafe fn impl_needs_mitm_ca(
     config: *const c_char,
     out_needs: *mut i32,
     err_out: *mut *mut c_char,
@@ -55,8 +53,7 @@ pub unsafe extern "C" fn sbffi_needs_mitm_ca(
 /// Inert: there is no MitM CA to supply. Accepted so hosts
 /// that unconditionally install a CA still start; a config
 /// enabling MitM fails at parse instead.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_set_mitm_ca(
+pub(crate) unsafe fn impl_service_set_mitm_ca(
     _service: *mut SbService,
     _cert_pem: *const c_char,
     _key_pem: *const c_char,
@@ -66,8 +63,7 @@ pub unsafe extern "C" fn sbffi_service_set_mitm_ca(
 }
 
 /// Inert: no script persistent store anymore.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_set_processing_directory(
+pub(crate) unsafe fn impl_service_set_processing_directory(
     _service: *mut SbService,
     _directory: *const c_char,
     _err_out: *mut *mut c_char,
@@ -76,8 +72,7 @@ pub unsafe extern "C" fn sbffi_service_set_processing_directory(
 }
 
 /// libbox SetupOptions.WorkingPath. Call before start.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_set_working_directory(
+pub(crate) unsafe fn impl_service_set_working_directory(
     service: *mut SbService,
     directory: *const c_char,
     err_out: *mut *mut c_char,
@@ -98,8 +93,7 @@ pub unsafe extern "C" fn sbffi_service_set_working_directory(
 }
 
 /// Inactive processing status shape (extension removed).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_processing_status(
+pub(crate) unsafe fn impl_processing_status(
     _service: *mut SbService,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -137,8 +131,7 @@ pub unsafe extern "C" fn sbffi_processing_status(
 
 /// Removed extension: the stored module list is always empty
 /// (a config with non-empty modules fails at parse).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_modules(
+pub(crate) unsafe fn impl_modules(
     config: *const c_char,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -159,8 +152,7 @@ pub unsafe extern "C" fn sbffi_modules(
 }
 
 /// Removed: modules are not supported.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_describe_module(
+pub(crate) unsafe fn impl_describe_module(
     _config: *const c_char,
     _id: *const c_char,
     _out: *mut *mut c_char,
@@ -170,8 +162,7 @@ pub unsafe extern "C" fn sbffi_describe_module(
 }
 
 /// Removed: modules are not supported.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_module_panels(
+pub(crate) unsafe fn impl_module_panels(
     _config: *const c_char,
     _out: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -180,8 +171,7 @@ pub unsafe extern "C" fn sbffi_module_panels(
 }
 
 /// Removed: script tasks are not supported.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_run_script_task(
+pub(crate) unsafe fn impl_run_script_task(
     _service: *mut SbService,
     _kind: *const c_char,
     _index: i32,
@@ -191,8 +181,7 @@ pub unsafe extern "C" fn sbffi_run_script_task(
 }
 
 /// Inert: script lifecycle events have no subscribers.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_notify_script_event(
+pub(crate) unsafe fn impl_notify_script_event(
     _service: *mut SbService,
     _event: *const c_char,
     _err_out: *mut *mut c_char,

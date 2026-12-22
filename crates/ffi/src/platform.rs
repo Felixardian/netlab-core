@@ -4,6 +4,9 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Hub event push: (topic, params) to subscribed sessions.
+pub(crate) type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
 pub(crate) struct ServiceInner {
     pub(crate) config: String,
     pub(crate) callbacks: SbPlatformCallbacks,
@@ -18,6 +21,20 @@ pub(crate) struct ServiceInner {
     /// process-wide slot; stop clears only its own (a reload's
     /// new service may already have installed a newer one).
     pub(crate) installed_protector: Option<common::SocketProtector>,
+    /// Hub handle id naming this service (0 until registered
+    /// by hub dispatch / the shim's service.create).
+    pub(crate) hub_handle: u64,
+    /// Hub-created services push log/clash_mode/select here
+    /// (topic, params) for subscribed sessions instead of the
+    /// platform callbacks' on_* fields. None for shim-created
+    /// services, which keep the C callbacks.
+    pub(crate) event_sink: Option<EventSink>,
+    /// TUN descriptors adopted via `tun.adoptFd`, by inbound
+    /// tag. Start uses these instead of the open_tun
+    /// callback for the named tag (the host already applied
+    /// the TunOptions when it created the descriptor).
+    #[cfg(unix)]
+    pub(crate) adopted_tun_fds: HashMap<String, Arc<std::os::fd::OwnedFd>>,
 }
 
 /// Opaque service handle (libbox `CommandServer`).
@@ -31,6 +48,10 @@ pub struct SbService {
 /// fd as a packet channel.
 pub(crate) struct CallbackTunPlatform {
     pub(crate) callbacks: SbPlatformCallbacks,
+    /// Descriptors adopted via `tun.adoptFd`, by inbound tag;
+    /// these win over the open_tun callback for their tag.
+    #[cfg(unix)]
+    pub(crate) adopted_tun_fds: HashMap<String, Arc<std::os::fd::OwnedFd>>,
 }
 
 /// Effective TUN DNS server addresses (libbox
@@ -144,6 +165,14 @@ pub(crate) fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
 
 impl TunPlatform for CallbackTunPlatform {
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
+        #[cfg(unix)]
+        if let Some(fd) = self.adopted_tun_fds.get(tag) {
+            use std::os::fd::AsRawFd;
+            // packet_channel_from_fd dups, so the adopted
+            // descriptor stays owned by the service and can
+            // serve the next start too.
+            return proto::inbound::tun::packet_channel_from_fd(fd.as_raw_fd());
+        }
         let open_tun = self.callbacks.open_tun.ok_or_else(|| {
             common::msg(format!(
                 "tun inbound {tag}: host did not register an open_tun callback \

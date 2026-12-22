@@ -1,8 +1,15 @@
-# ffi — SBR host interface (libbox equivalent)
+# ffi — SBR host interface (libbox equivalent, hub mode)
 
-C-ABI (`sbffi_*`, see `include/singbox_ffi.h`) + Android JNI thin
-layer (`src/jni.rs`, `#[cfg(target_os = "android")]`, `jni` crate).
-Builds `cdylib` (`.so`) + `staticlib` + `rlib` (tests).
+Hosts talk to the kernel through a **hub session**: a handful
+of C entry points plus JSON message dispatch, organized like
+the Concord ffi crate (`abi`/`callback`/`dart`/`hub` files,
+session semantics reimplemented for this kernel). The former
+89 `sbffi_*` functions are hub methods; the C names remain
+only as a deprecated shim forwarding through the same
+dispatch (see "Compatibility decision" below). Header:
+`include/singbox_ffi.h`. Android adds a thin JNI layer
+(`src/jni/`, android-only) exposing the same hub entries to
+the SBR Kotlin client.
 
 Reference: official `SagerNet/sing-box` `experimental/libbox/`
 (`platform.go`, `command_server.go`, `command_client.go`,
@@ -11,6 +18,238 @@ Reference: official `SagerNet/sing-box` `experimental/libbox/`
 `Felixardian/sing-box` (same files plus `ui_*.go` extensions).
 Note the official reference checkout is the `testing` branch,
 newer than the SBR base; SBR-only surface is marked below.
+
+## Hub interface
+
+Entry points (the whole host surface):
+
+| Function | Purpose |
+| --- | --- |
+| `sbffi_hub_set_platform_host(callbacks)` | Register the reverse platform callbacks (`SbPlatformCallbacks`: protect, openTun, getInterfaces, readWifiState, findConnectionOwner, send/cancelNotification, clearDnsCache, local DNS) once per process; NULL clears. `service.create` uses it unless params say `"platform":"none"` |
+| `sbffi_hub_init_dart_api(data)` | `Dart_InitializeApiDL` with `NativeApi.initializeApiDLData`, before the first Dart session |
+| `sbffi_hub_open(port)` | Open a session posting messages to a Dart `ReceivePort` as `Uint8List` |
+| `sbffi_hub_open_callback(deliver, user_data, release)` | Open a session delivering to a C callback; `deliver` returning false ends it, `release` runs when the core drops the session |
+| `sbffi_hub_send(session, data, len)` | Send one JSON message; 0 = no such session |
+| `sbffi_hub_close(session)` | Close a session (subscriptions drop, in-flight responses discarded) |
+| `sbffi_hub_adopt_fd(fd)` | Hand over a TUN descriptor (ownership moves to the kernel); the returned handle is named by `tun.adoptFd` |
+
+Messages are JSON-RPC-2.0-shaped, one per send/deliver:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"service.status","params":{"service":1}}
+{"jsonrpc":"2.0","id":1,"result":"<status JSON text>"}
+{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"...","data":{"kind":"error","legacy_code":1}}}
+{"jsonrpc":"2.0","method":"events.log","params":{"service":1,"level":4,"message":"..."}}
+```
+
+- A request without `id` is a notification: it runs, no
+  response. `{"method":"$/cancel","params":{"id":…}}`
+  marks an in-flight request cancelled (best effort: the
+  blocking operation is not interrupted, its response is
+  dropped).
+- Dispatch runs on a per-request thread (methods block:
+  start/stop/urltest/refresh), so one slow method never
+  stalls other requests or event delivery on the session.
+  At most 64 requests in flight per session; further
+  requests are answered `unavailable` under their own id.
+  A reused in-flight id is refused `invalid_request` with a
+  null id. Messages over 64 MiB are answered
+  `payload_too_large` with a null id; the session goes on.
+- Error `data.kind` is one of `parse_error`,
+  `invalid_request`, `method_not_found`, `invalid_params`,
+  `invalid_argument`, `unavailable`, `payload_too_large`,
+  `cancelled`, `error`; `data.legacy_code` is the `SBFFI_*`
+  code the deprecated shim returns for the same failure
+  (0 ok / 1 error / 2 invalid argument).
+- Handles: `service.create` returns `{"service": id}`,
+  task creates return `{"task": id}`; pass the id back as
+  the `service`/`task` param. Destroy retires the handle
+  and waits for in-flight calls on it to drain. A missing
+  or 0 `service` is the legacy NULL (some methods are inert
+  without a service, most error `invalid_argument`); an
+  unknown nonzero id errors `invalid_argument`.
+- Result shapes: a method whose C form returned a string
+  through an out-parameter returns that exact string as the
+  result — payloads are byte-identical to the shim's (JSON
+  text for snapshots and config documents alike; hosts parse
+  it as before, no re-serialization drift in stored
+  configs). Boolean outs return `{"value": bool}`, void
+  methods `{}`.
+- Events: `events.watch` with
+  `{"topics":["log","clash_mode","select","status","script_notification"], "service":id, "interval_ms":1000}`
+  subscribes the session; `events.unwatch` drops topics.
+  `log`/`clash_mode`/`select` replace the platform
+  callbacks' `on_*` fields for hub-created services (the
+  fields are ignored there). `status` pushes
+  `events.status` with the parsed status snapshot (traffic
+  totals included) every `interval_ms` (default 1000,
+  clamped 200..60000) for the named service.
+  `script_notification` never fires (scripts were removed);
+  subscribing is accepted so hosts need no special case.
+- `tun.adoptFd` with `{"service":id,"tag":"tun-in","fd_handle":h}`
+  attaches an adopted descriptor to a service; start uses
+  it for that inbound tag instead of the `open_tun`
+  callback (the host already applied the TunOptions when it
+  created the descriptor). The descriptor is dup'd per
+  start and closed when the service is destroyed.
+- `core.hello` returns version, ABI/hub versions, the full
+  method list, event topics and limits.
+
+### B-box shell (Flutter / dart:ffi)接入
+
+B-box 壳不在本仓，按 hub 接口接：
+
+1. `DynamicLibrary.open` 加载本 crate 的 cdylib
+   （`libsingbox_ffi.so` / `.dylib` / `.dll`），lookup 上表
+   7 个入口。不要再 lookup 任何 `sbffi_*` 旧函数。
+2. 启动时 `sbffi_hub_init_dart_api(NativeApi.initializeApiDLData)`，
+   建 `ReceivePort`，`sbffi_hub_open(port.nativePort)` 开
+   session；port 上收到的是 `Uint8List`（UTF-8 JSON），
+   按 id 完成 Future，`events.*` 分发到状态层。
+3. 平台回调走 `sbffi_hub_set_platform_host`：protect /
+   openTun / interfaces / wifi / owner / local DNS 是
+   同步反向调用，必须是 native 侧实现（Android 上由壳的
+   Kotlin/Java 层经 JNI 注册，或 C 回调里转发到平台
+   代码），不能在 Dart isolate 里同步等待。MitM/模块/
+   脚本/改写入口在壳里隐藏：内核已删除这些功能，
+   对应 method 只会显式报错或 inert，不要做错误页。
+4. TUN：壳的 VpnService 建好 fd 后二选一——经 openTun
+   回调按 TunOptions JSON 现建（借 fd，壳保留所有权），
+   或 `sbffi_hub_adopt_fd(fd)` 交给内核再
+   `tun.adoptFd` 按 tag 挂到 service（所有权转移）。
+5. 生命周期：`service.create` → `service.start` /
+   `service.reload` / `service.stop` → `service.destroy`；
+   日志/模式/选择/状态流量用 `events.watch` 订阅，不要
+   轮询。进程内只跑一个 service。
+
+## Compatibility decision
+
+Direct switch for the known hosts, deprecated shim for the
+rest. SBR (the only in-tree host) moved to the hub in the
+same change: its Kotlin `SingBoxNative` API is unchanged
+for call sites but implemented over hub messages, and the
+kernel JNI surface shrank from 74 `native*` functions to
+the five hub entries. The 89 `sbffi_*` C functions remain
+as a **deprecated shim** (`src/shim.rs`, header marks them
+`SBFFI_DEPRECATED`) so unknown C hosts keep linking; every
+shim function builds the method params and calls the same
+`hub_methods::dispatch` — there is no second implementation
+to drift. The three exceptions are `sbffi_version` /
+`sbffi_abi_version` (static values) and `sbffi_free_string`
+(frees strings the shim itself handed out; hub messages are
+owned by the receiver). Shim-created services keep the
+platform callbacks' `on_log`/`on_clash_mode`/`on_select`
+pushes; hub-created services push events instead. The shim
+is removed once no host links it; do not add new shim
+functions.
+
+## Method table
+
+Params are snake_case; `service`/`task` are handle ids.
+Byte payloads travel base64 (`data_base64`,
+`public_key_der_base64`).
+
+| Method | Params | Result | Former C function |
+| --- | --- | --- | --- |
+| `config.check` | `config` | {} | `sbffi_check_config` |
+| `config.describeModule` | `config, id` | string (JSON text) | `sbffi_describe_module` |
+| `config.format` | `config` | string (JSON text) | `sbffi_format_config` |
+| `config.hasTunInbound` | `config` | {value: bool} | `sbffi_has_tun_inbound` |
+| `config.modulePanels` | `config` | string (JSON text) | `sbffi_module_panels` |
+| `config.modules` | `config` | string (JSON text) | `sbffi_modules` |
+| `config.needsMitmCa` | `config` | {value: bool} | `sbffi_needs_mitm_ca` |
+| `core.abiVersion` | `—` | {abi_version} | `sbffi_abi_version` |
+| `core.freeString` | `—` | {} | `sbffi_free_string` |
+| `core.unimplemented` | `feature` | {} | `sbffi_unimplemented` |
+| `core.version` | `—` | {version, abi_version} | `sbffi_version` |
+| `httpTask.close` | `task` | {} | `sbffi_ui_http_task_close` |
+| `httpTask.create` | `—` | {task} | `sbffi_ui_http_task_create` |
+| `httpTask.destroy` | `task` | {} | `sbffi_ui_http_task_destroy` |
+| `httpTask.profileGet` | `task, url, user_agent` | string (JSON text) | `sbffi_ui_http_task_profile_get` |
+| `ruleSetUpdateTask.close` | `task` | {} | `sbffi_ui_rule_set_update_task_close` |
+| `ruleSetUpdateTask.destroy` | `task` | {} | `sbffi_ui_rule_set_update_task_destroy` |
+| `ruleSetUpdateTask.join` | `task` | {} | `sbffi_ui_rule_set_update_task_join` |
+| `ruleSetUpdateTask.run` | `task` | {} | `sbffi_ui_rule_set_update_task_run` |
+| `service.clashMode` | `service` | string (JSON text) | `sbffi_clash_mode` |
+| `service.clearLogs` | `service` | {} | `sbffi_clear_logs` |
+| `service.closeConnection` | `service, id` | {} | `sbffi_close_connection` |
+| `service.closeConnections` | `service` | {} | `sbffi_close_connections` |
+| `service.connections` | `service` | string (JSON text) | `sbffi_connections` |
+| `service.create` | `config, platform?` | {service} | `sbffi_service_create` |
+| `service.destroy` | `service` | {} | `sbffi_service_destroy` |
+| `service.groups` | `service` | string (JSON text) | `sbffi_groups` |
+| `service.mitmGenerateCa` | `—` | string (JSON text) | `sbffi_mitm_generate_ca` |
+| `service.notifyScriptEvent` | `service, event` | {} | `sbffi_notify_script_event` |
+| `service.outbounds` | `service` | string (JSON text) | `sbffi_outbounds` |
+| `service.processingStatus` | `service` | string (JSON text) | `sbffi_processing_status` |
+| `service.providerHealthCheck` | `service, tag` | string (JSON text) | `sbffi_provider_health_check` |
+| `service.providers` | `service` | string (JSON text) | `sbffi_providers` |
+| `service.refreshPlatformState` | `service` | {} | `sbffi_refresh_platform_state` |
+| `service.refreshProvider` | `service, tag` | {} | `sbffi_refresh_provider` |
+| `service.refreshRuleSet` | `service, tag` | {} | `sbffi_refresh_rule_set` |
+| `service.reload` | `service, config` | {} | `sbffi_service_reload` |
+| `service.ruleSets` | `service` | string (JSON text) | `sbffi_rule_sets` |
+| `service.runScriptTask` | `service, kind, index` | {} | `sbffi_run_script_task` |
+| `service.selectOutbound` | `service, group, member` | {} | `sbffi_select_outbound` |
+| `service.sendNotification` | `service, identifier, type_name, type_id, title, body, open_url` | {} | `sbffi_send_notification` |
+| `service.setClashMode` | `service, mode` | {} | `sbffi_set_clash_mode` |
+| `service.setMitmCa` | `service, cert_pem, key_pem` | {} | `sbffi_service_set_mitm_ca` |
+| `service.setProcessingDirectory` | `service, directory` | {} | `sbffi_service_set_processing_directory` |
+| `service.setVpnLifecycle` | `service, state, routes_withdrawn` | {} | `sbffi_set_vpn_lifecycle` |
+| `service.setWorkingDirectory` | `service, directory` | {} | `sbffi_service_set_working_directory` |
+| `service.start` | `service` | {} | `sbffi_service_start` |
+| `service.startedAt` | `service` | {started_at} | `sbffi_service_started_at` |
+| `service.status` | `service` | string (JSON text) | `sbffi_status` |
+| `service.stop` | `service` | {} | `sbffi_service_stop` |
+| `service.updateDefaultInterface` | `service, interface_name, interface_index, interface_type, is_expensive, is_constrained` | {} | `sbffi_update_default_interface` |
+| `service.updateHostEnvironment` | `service, environment_json` | {} | `sbffi_update_host_environment` |
+| `service.urlTest` | `service, group` | string (JSON text) | `sbffi_urltest` |
+| `service.writeLog` | `service, level, message` | {} | `sbffi_write_log` |
+| `ui.addConfigNodes` | `config, nodes, default_profile` | string (JSON text) | `sbffi_ui_add_config_nodes` |
+| `ui.applyProviderSubscription` | `config, provider, groups` | string (JSON text) | `sbffi_ui_apply_provider_subscription` |
+| `ui.applySubscriptionNodes` | `config, subscription, previous_tags, default_profile` | string (JSON text) | `sbffi_ui_apply_subscription_nodes` |
+| `ui.clearDnsCache` | `service` | {} | `sbffi_service_ui_clear_dns_cache` |
+| `ui.decodeProfileContent` | `data_base64` | string (JSON text) | `sbffi_ui_decode_profile_content` |
+| `ui.defaultConfig` | `—` | string (JSON text) | `sbffi_ui_default_config` |
+| `ui.describeProfileModule` | `config, id` | string (JSON text) | `sbffi_ui_describe_profile_module` |
+| `ui.describeProfileModulePanels` | `config` | string (JSON text) | `sbffi_ui_describe_profile_module_panels` |
+| `ui.generateCaptureCa` | `public_key_der_base64` | string (JSON text) | `sbffi_ui_generate_capture_ca` |
+| `ui.listConfigProviders` | `config` | string (JSON text) | `sbffi_ui_list_config_providers` |
+| `ui.listDnsTransports` | `service` | string (JSON text) | `sbffi_service_ui_list_dns_transports` |
+| `ui.listProviders` | `service` | string (JSON text) | `sbffi_service_ui_list_providers` |
+| `ui.parseNodes` | `content` | string (JSON text) | `sbffi_ui_parse_nodes` |
+| `ui.preserveConfigNodes` | `previous, edited` | string (JSON text) | `sbffi_ui_preserve_config_nodes` |
+| `ui.probeEndpoint` | `service, request` | string (JSON text) | `sbffi_service_ui_probe_endpoint` |
+| `ui.queryDns` | `service, request` | string (JSON text) | `sbffi_service_ui_query_dns` |
+| `ui.readCaptureStatus` | `service` | string (JSON text) | `sbffi_ui_read_capture_status` |
+| `ui.readLanProxyListeners` | `config, interface_addresses` | string (JSON text) | `sbffi_ui_read_lan_proxy_listeners` |
+| `ui.removeConfigNodes` | `config, tags, default_profile` | string (JSON text) | `sbffi_ui_remove_config_nodes` |
+| `ui.removeProviderSubscription` | `config, tag` | string (JSON text) | `sbffi_ui_remove_provider_subscription` |
+| `ui.removeRetiredCaptureOptions` | `config` | string (JSON text) | `sbffi_ui_remove_retired_capture_options` |
+| `ui.retainSubscriptionNodes` | `config, tags` | string (JSON text) | `sbffi_ui_retain_subscription_nodes` |
+| `ui.ruleSetUpdateTaskCreate` | `service, tag` | {task} | `sbffi_service_ui_rule_set_update_task_create` |
+| `ui.serviceWarpTaskCreate` | `service` | {task} | `sbffi_service_ui_warp_task_create` |
+| `ui.setConfigNode` | `config, tag, node` | string (JSON text) | `sbffi_ui_set_config_node` |
+| `ui.setLanProxyEnabled` | `config, enabled, initial_port` | string (JSON text) | `sbffi_ui_set_lan_proxy_enabled` |
+| `ui.setScriptNotificationHandler` | `service` | {} | `sbffi_ui_set_script_notification_handler` |
+| `ui.stopCapture` | `—` | {} | `sbffi_ui_stop_capture` |
+| `ui.testRouteMatch` | `service, request` | string (JSON text) | `sbffi_service_ui_test_route_match` |
+| `ui.updateProvider` | `service, tag` | {} | `sbffi_service_ui_update_provider` |
+| `warpTask.close` | `task` | {} | `sbffi_ui_warp_task_close` |
+| `warpTask.create` | `—` | {task} | `sbffi_ui_warp_task_create` |
+| `warpTask.destroy` | `task` | {} | `sbffi_ui_warp_task_destroy` |
+| `warpTask.register` | `task, name, http_version` | string (JSON text) | `sbffi_ui_warp_task_register` |
+| `warpTask.registerWireGuard` | `task, name` | string (JSON text) | `sbffi_ui_warp_task_register_wireguard` |
+| `core.hello` | — | version/methods/topics/limits | (hub-native) |
+| `events.watch` | `topics, service?, interval_ms?` | `{topics}` | (hub-native; replaces on_log/on_clash_mode/on_select) |
+| `events.unwatch` | `topics` | `{topics}` | (hub-native) |
+| `tun.adoptFd` | `service, tag, fd_handle` | `{tag}` | (hub-native; with `sbffi_hub_adopt_fd`) |
+
+Migration status: all 89 former functions mapped (above),
+SBR client on the hub, JNI reduced to hub entries, shim
+deprecated and forwarding. Not yet: B-box shell itself
+(separate repo;接入方式 above), shim removal (after no
+host links it), device verification of the hub build.
 
 ## Inventory: implemented
 
@@ -28,13 +267,13 @@ newer than the SBR base; SBR-only surface is marked below.
 | `CommandConnections`, `CloseConnection(s)` | `sbffi_connections`, `sbffi_close_connection(s)` |
 | `CommandStatus`, `GetStartedAt` | `sbffi_status`, `sbffi_service_started_at` |
 | `CommandLog`, `WriteMessage`, `ClearLogs` | `on_log` push, `sbffi_write_log`, `sbffi_clear_logs` |
-| `PlatformInterface.AutoDetectInterfaceControl` + `route.auto_detect_interface` | `protect_socket` callback, wired into every egress dial (TCP pre-connect, UDP pre-send; direct/server/DNS/provider/NTP/QUIC/WireGuard) — a registered protector always applies, even without `route.auto_detect_interface` (R5 intentional safety deviation: gating on the flag looped direct/DoH dials into the TUN); without a protect callback, egress sockets bind to the host-pushed default interface (`sbffi_update_default_interface` name, SO_BINDTODEVICE on Linux/Android) when auto-detect is on |
+| `PlatformInterface.AutoDetectInterfaceControl` + `route.auto_detect_interface` | `protect_socket` callback, wired into every egress dial (TCP pre-connect, UDP pre-send; direct/server/DNS/provider/NTP/QUIC/WireGuard) — a registered protector always applies, even without `route.auto_detect_interface` (R5 intentional safety deviation: gating on the flag looped direct/DoH dials into the TUN); without a protect callback, egress sockets bind to the host-pushed default interface (`service.updateDefaultInterface` name, SO_BINDTODEVICE on Linux/Android) when auto-detect is on |
 | VPN lifecycle protect gate (R5, no libbox equivalent) | `sbffi_set_vpn_lifecycle` / JNI `nativeSetVpnLifecycle(state, routesWithdrawn)`: host reports starting/running/stopping/stopped/revoked; running requires per-socket protect success (false/missing aborts the dial, no direct fallback), stopping refuses new dials, stopped/revoked allow direct only after routes-withdrawn confirmation, starting waits boundedly through transient protect failure when routes already capture egress (direct when routes confirmed absent, e.g. provider downloads before first establish). No service lock: safe inside `open_tun` and during blocking start/stop. Hosts that never report keep legacy behaviour |
 | `PlatformInterface.OpenTun` + `TunOptions` | `open_tun` callback: full options JSON (address, mtu/effective_mtu, dns_mode/address, auto_route, strict_route, route/exclude address, include/exclude package, http_proxy, stack, udp_*), host returns fd |
 | `PlatformInterface.GetInterfaces` / `NetworkInterface` | `get_interfaces` callback (JSON), addresses feed interface conditions |
 | `PlatformInterface.ReadWIFIState` / `WIFIState` | `read_wifi_state` callback → wifi_ssid/bssid conditions |
 | `PlatformInterface.FindConnectionOwner` / `ConnectionOwner` | `find_connection_owner` callback, per-flow cached, fills process/package/user for route conditions |
-| `InterfaceUpdateListener.UpdateDefaultInterface` | `sbffi_update_default_interface` (host pushes) |
+| `InterfaceUpdateListener.UpdateDefaultInterface` | `service.updateDefaultInterface` (host pushes) |
 | `PlatformInterface.SendNotification`/`CancelNotification` | callbacks + `sbffi_send_notification` passthrough |
 | `PlatformInterface.ClearDNSCache` | callback, fired on clash-mode change |
 | `Version()` | `sbffi_version` / `sbffi_abi_version` |
@@ -81,8 +320,8 @@ yet and must not be assumed:
   subscriptions (the endpoint types themselves are implemented
   in the kernel; only the libbox status surface is missing).
 - `PlatformInterface` remainder: default-interface monitor start/stop + `RegisterMyInterface`
-  (host pushes via `sbffi_update_default_interface` /
-  `sbffi_refresh_platform_state` instead), neighbor monitor
+  (host pushes via `service.updateDefaultInterface` /
+  `service.refreshPlatformState` instead), neighbor monitor
   (`NeighborEntry` subscription), shell sessions / SFTP / system
   SSH host key / `LookupUser` / `TailscaleHostname`, bridge
   sessions, auto-redirect sessions, `UnderNetworkExtension` /
@@ -130,11 +369,12 @@ yet and must not be assumed:
   protected unconditionally).
 - `SetClashMode` with an unknown mode errors; the clashmode
   manager itself no-ops.
-- Status/group/connection data is pull-based JSON snapshots plus
-  log/mode/select pushes; upstream streams `StatusMessage` /
-  `WriteGroups` / connection events on an interval.
+- Status/group/connection data is JSON snapshots (pull, or
+  `events.status` interval push) plus log/mode/select event
+  pushes; upstream streams `StatusMessage` / `WriteGroups` /
+  connection events on an interval.
 - Wifi/interface state is pulled at start and on
-  `sbffi_refresh_platform_state`; upstream runs platform monitors.
+  `service.refreshPlatformState`; upstream runs platform monitors.
 - One started service per process (process-wide socket protector,
   like libbox's single platform interface).
 - Stop destroys engine+runtime; restart rebuilds from config
@@ -148,9 +388,9 @@ yet and must not be assumed:
   engine it started with across a service reload (Go cancels
   on instance change).
 - JNI callback interface is defined by this crate
-  (`com.sbr.box.core.PlatformCallbacks`, see `src/jni.rs`); the
-  SBR client implements it in Kotlin. This increment does not
-  modify the SBR client.
+  (`com.sbr.box.core.PlatformCallbacks` + `HubReceiver`, see
+  `src/jni/`); the SBR client implements it in Kotlin over
+  the hub.
 
 ## Android build
 

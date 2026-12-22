@@ -7,8 +7,7 @@ use super::*;
 /// libbox `ReadUICaptureStatus`: processing state JSON. Service
 /// may be NULL (not running) — then the inactive shape Go's
 /// global status reports.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_read_capture_status(
+pub(crate) unsafe fn impl_ui_read_capture_status(
     service: *mut SbService,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -45,7 +44,7 @@ pub unsafe extern "C" fn sbffi_ui_read_capture_status(
         });
     }
     // SAFETY: same contract as sbffi_processing_status.
-    unsafe { sbffi_processing_status(service, out, err_out) }
+    unsafe { impl_processing_status(service, out, err_out) }
 }
 
 /// Host signer callback for `GenerateUICaptureCA` (libbox
@@ -64,8 +63,7 @@ pub type SbCaptureSignFn = unsafe extern "C" fn(
 /// libbox `GenerateUICaptureCA`: build the SBR Root CA
 /// certificate around a platform-held P-256 key; out is the
 /// certificate PEM. The private key never crosses the boundary.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_generate_capture_ca(
+pub(crate) unsafe fn impl_ui_generate_capture_ca(
     _public_key_der: *const u8,
     _public_key_len: usize,
     _sign: Option<SbCaptureSignFn>,
@@ -94,8 +92,7 @@ pub(crate) static SCRIPT_NOTIFICATION_HANDLER: Mutex<Option<(usize, SbScriptNoti
 /// Go. Pass NULL callback to clear. If `service` is non-NULL the
 /// handler is also applied to its (possibly running) engine;
 /// services created later pick it up at engine creation.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_set_script_notification_handler(
+pub(crate) unsafe fn impl_ui_set_script_notification_handler(
     service: *mut SbService,
     callback: Option<SbScriptNotificationFn>,
     user_data: *mut c_void,

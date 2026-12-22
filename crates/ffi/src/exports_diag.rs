@@ -57,8 +57,7 @@ pub(crate) fn with_running_engine(
 /// `{"providers":[{tag,type,nodeCount,nodes:[{tag,type}],
 /// updatedAt,canUpdate,upload?,download?,total?,expire?,
 /// hasSubscriptionInfo?}]}` (updatedAt is Unix milliseconds).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_ui_list_providers(
+pub(crate) unsafe fn impl_service_ui_list_providers(
     service: *mut SbService,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -107,8 +106,7 @@ pub unsafe extern "C" fn sbffi_service_ui_list_providers(
 
 /// libbox `UpdateUIProvider` (remote providers only, as Go's
 /// ProviderUpdater check).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_ui_update_provider(
+pub(crate) unsafe fn impl_service_ui_update_provider(
     service: *mut SbService,
     tag: *const c_char,
     err_out: *mut *mut c_char,
@@ -150,8 +148,7 @@ pub(crate) struct RuleSetTaskState {
 }
 
 /// libbox `NewUIRuleSetUpdateTask`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_ui_rule_set_update_task_create(
+pub(crate) unsafe fn impl_service_ui_rule_set_update_task_create(
     service: *mut SbService,
     tag: *const c_char,
     out_task: *mut *mut SbRuleSetUpdateTask,
@@ -227,8 +224,7 @@ pub(crate) fn rule_set_task_join(task: &SbRuleSetUpdateTask) {
 }
 
 /// libbox `UIRuleSetUpdateTask.Run`: wait, report error once.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_rule_set_update_task_run(
+pub(crate) unsafe fn impl_ui_rule_set_update_task_run(
     task: *mut SbRuleSetUpdateTask,
     err_out: *mut *mut c_char,
 ) -> i32 {
@@ -256,23 +252,20 @@ pub unsafe extern "C" fn sbffi_ui_rule_set_update_task_run(
 /// is one blocking call in this kernel, so close after the fetch
 /// started reports cancellation on completion instead of
 /// aborting the socket (deviation from Go context cancel).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_rule_set_update_task_close(task: *mut SbRuleSetUpdateTask) {
+pub(crate) unsafe fn impl_ui_rule_set_update_task_close(task: *mut SbRuleSetUpdateTask) {
     if let Ok(task) = rule_set_task_ref(task) {
         task.state.lock().unwrap().cancelled = true;
     }
 }
 
 /// libbox `UIRuleSetUpdateTask.Join`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_rule_set_update_task_join(task: *mut SbRuleSetUpdateTask) {
+pub(crate) unsafe fn impl_ui_rule_set_update_task_join(task: *mut SbRuleSetUpdateTask) {
     if let Ok(task) = rule_set_task_ref(task) {
         rule_set_task_join(task);
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_rule_set_update_task_destroy(task: *mut SbRuleSetUpdateTask) {
+pub(crate) unsafe fn impl_ui_rule_set_update_task_destroy(task: *mut SbRuleSetUpdateTask) {
     if !task.is_null() {
         // SAFETY: handle from create, destroyed once. Join first
         // so the worker never outlives the handle.
@@ -286,8 +279,7 @@ pub unsafe extern "C" fn sbffi_ui_rule_set_update_task_destroy(task: *mut SbRule
 /// through the running service, never falls back to the device
 /// network. Register/close/destroy via the sbffi_ui_warp_task_*
 /// functions.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_ui_warp_task_create(
+pub(crate) unsafe fn impl_service_ui_warp_task_create(
     service: *mut SbService,
     out_task: *mut *mut SbWarpTask,
     err_out: *mut *mut c_char,
@@ -312,8 +304,7 @@ pub unsafe extern "C" fn sbffi_service_ui_warp_task_create(
 }
 
 /// libbox `ListUIDNSTransports`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_ui_list_dns_transports(
+pub(crate) unsafe fn impl_service_ui_list_dns_transports(
     service: *mut SbService,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -325,8 +316,7 @@ pub unsafe extern "C" fn sbffi_service_ui_list_dns_transports(
 
 /// libbox `ClearUIDNSCache` (kernel cache; host cache clear is
 /// the platform callback).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_ui_clear_dns_cache(
+pub(crate) unsafe fn impl_service_ui_clear_dns_cache(
     service: *mut SbService,
     err_out: *mut *mut c_char,
 ) -> i32 {
@@ -338,8 +328,7 @@ pub unsafe extern "C" fn sbffi_service_ui_clear_dns_cache(
 
 /// libbox `QueryUIDNS`: request JSON
 /// `{domain,recordType?,server?,disableCache?}`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_ui_query_dns(
+pub(crate) unsafe fn impl_service_ui_query_dns(
     service: *mut SbService,
     request: *const c_char,
     out: *mut *mut c_char,
@@ -360,8 +349,7 @@ pub unsafe extern "C" fn sbffi_service_ui_query_dns(
 /// libbox `TestUIRouteMatch`: request JSON
 /// `{target,network?,port?,protocol?,inbound?,package?,
 /// process?,resolveDns?}`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_ui_test_route_match(
+pub(crate) unsafe fn impl_service_ui_test_route_match(
     service: *mut SbService,
     request: *const c_char,
     out: *mut *mut c_char,
@@ -381,8 +369,7 @@ pub unsafe extern "C" fn sbffi_service_ui_test_route_match(
 
 /// libbox `ProbeUIEndpoint`: request JSON
 /// `{target,mode?,port?,sni?,outbound?,insecure?,timeoutMs?}`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_service_ui_probe_endpoint(
+pub(crate) unsafe fn impl_service_ui_probe_endpoint(
     service: *mut SbService,
     request: *const c_char,
     out: *mut *mut c_char,
@@ -402,12 +389,8 @@ pub unsafe extern "C" fn sbffi_service_ui_probe_endpoint(
 
 /// Explicit stub for libbox surface not ported yet: always fails
 /// naming the feature, so hosts get an error instead of a silent
-/// no-op (see crates/ffi/README.md inventory).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_unimplemented(
-    feature: *const c_char,
-    err_out: *mut *mut c_char,
-) -> i32 {
+/// no-op (see ffi/README.md inventory).
+pub(crate) unsafe fn impl_unimplemented(feature: *const c_char, err_out: *mut *mut c_char) -> i32 {
     let feature = cstr_to_string(feature).unwrap_or_else(|_| "<unknown>".to_string());
     fail(
         err_out,

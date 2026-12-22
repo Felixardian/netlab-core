@@ -165,3 +165,141 @@ impl Default for SbPlatformCallbacks {
 // callable from any kernel thread until service destruction.
 unsafe impl Send for SbPlatformCallbacks {}
 unsafe impl Sync for SbPlatformCallbacks {}
+
+// ---------------------------------------------------------------------
+// Hub entry points: the whole host surface. A host registers
+// its platform callbacks once, opens a session (Dart port or
+// C callback), and exchanges JSON messages (hub.rs). These
+// are the only non-deprecated exports besides the platform
+// callback types above.
+// ---------------------------------------------------------------------
+
+fn hub_guarded<T: Default>(body: impl FnOnce() -> T + std::panic::UnwindSafe) -> T {
+    install_crash_hook();
+    std::panic::catch_unwind(body).unwrap_or_default()
+}
+
+/// Register the process-wide platform host callbacks
+/// (protect/openTun/getInterfaces/readWifiState/
+/// findConnectionOwner/sendNotification/clearDnsCache/local
+/// DNS) that `service.create` uses unless its params say
+/// `"platform":"none"`. NULL clears it. The `on_log` /
+/// `on_clash_mode` / `on_select` fields are ignored for
+/// hub-created services: those are `events.watch` topics.
+/// The host keeps `user_data` alive while any service
+/// created with it exists.
+///
+/// # Safety
+/// `callbacks` must point to a valid struct for the call; it
+/// is copied.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_hub_set_platform_host(callbacks: *const SbPlatformCallbacks) {
+    hub_guarded(|| {
+        let callbacks = if callbacks.is_null() {
+            None
+        } else {
+            // SAFETY: caller contract; struct is copied.
+            Some(unsafe { *callbacks })
+        };
+        crate::hub::set_platform_host(callbacks);
+    });
+}
+
+/// `Dart_InitializeApiDL`: call once with
+/// `NativeApi.initializeApiDLData` before the first Dart
+/// session. Returns 0 on success.
+///
+/// # Safety
+/// `data` must be the pointer the Dart VM provides.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_hub_init_dart_api(data: *const c_void) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let ready = unsafe { crate::dart::initialize(data) };
+    if ready {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Open a session whose messages are posted to the Dart
+/// `ReceivePort` `port` as Uint8List. Returns the session
+/// id, or 0 when the Dart API was not initialised.
+#[no_mangle]
+pub extern "C" fn sbffi_hub_open(port: i64) -> u64 {
+    hub_guarded(|| {
+        if crate::dart::is_initialized() {
+            crate::hub::hub().open(Box::new(crate::dart::DartPort(port)))
+        } else {
+            0
+        }
+    })
+}
+
+/// Open a session whose messages go to `deliver` with
+/// `user_data`, one at a time on a kernel thread; the bytes
+/// are valid only during the call. `deliver` returning false
+/// ends the session. `release`, when set, runs with
+/// `user_data` once the core no longer holds the session.
+///
+/// # Safety
+/// The callbacks must be safe to call from any thread with
+/// `user_data` until `release` has run.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_hub_open_callback(
+    deliver: crate::callback::SbHubDeliverFn,
+    user_data: *mut c_void,
+    release: Option<crate::callback::SbHubReleaseFn>,
+) -> u64 {
+    let receiver = Box::new(crate::callback::CallbackReceiver::new(
+        deliver, user_data, release,
+    ));
+    hub_guarded(move || crate::hub::hub().open(receiver))
+}
+
+/// Send one JSON message on a session. Returns 1 when the
+/// session exists (the response, if any, arrives through the
+/// receiver), 0 when it does not. A message over the size
+/// limit is answered `payload_too_large` with a null id and
+/// the session goes on.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_hub_send(session: u64, data: *const u8, len: usize) -> i32 {
+    if len > 0 && (data.is_null() || len > isize::MAX as usize) {
+        return 0;
+    }
+    let message: &[u8] = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: non-null, len bounded, caller guarantees
+        // len readable bytes.
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    hub_guarded(move || i32::from(crate::hub::hub().send(session, message)))
+}
+
+/// Close a session: subscriptions drop, in-flight responses
+/// are discarded. Closing twice is harmless.
+#[no_mangle]
+pub extern "C" fn sbffi_hub_close(session: u64) {
+    hub_guarded(|| crate::hub::hub().close(session));
+}
+
+/// Hand the core a TUN descriptor it takes ownership of
+/// (and closes). The returned handle is named by
+/// `tun.adoptFd` params `{"service":…,"tag":…,"fd_handle":…}`;
+/// 0 means the descriptor was rejected (and closed).
+#[cfg(unix)]
+#[no_mangle]
+pub extern "C" fn sbffi_hub_adopt_fd(fd: i32) -> u64 {
+    use std::os::fd::FromRawFd;
+    if fd < 0 {
+        return 0;
+    }
+    // SAFETY: fd >= 0, the host passes the descriptor on and
+    // nothing else closes it.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    hub_guarded(move || crate::hub::adopt_fd(fd))
+}

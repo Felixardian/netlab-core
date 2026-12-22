@@ -6,8 +6,7 @@ use super::*;
 
 /// libbox `CommandServer.WriteMessage`: inject a host log line
 /// (level: 0 panic .. 6 trace, `log/level.go`).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_write_log(
+pub(crate) unsafe fn impl_write_log(
     service: *mut SbService,
     level: i32,
     message: *const c_char,
@@ -46,11 +45,7 @@ pub unsafe extern "C" fn sbffi_write_log(
 }
 
 /// libbox `CommandClient.ClearLogs`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_clear_logs(
-    service: *mut SbService,
-    err_out: *mut *mut c_char,
-) -> i32 {
+pub(crate) unsafe fn impl_clear_logs(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
     with_service(
         service,
         err_out,
@@ -69,8 +64,7 @@ pub unsafe extern "C" fn sbffi_clear_logs(
 /// process_name, process_path, package_name, user,
 /// user_id, interface_addresses[]}`.
 /// Null clears a field. Feeds route/DNS platform conditions.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_update_host_environment(
+pub(crate) unsafe fn impl_update_host_environment(
     service: *mut SbService,
     environment_json: *const c_char,
     err_out: *mut *mut c_char,
@@ -160,8 +154,7 @@ pub unsafe extern "C" fn sbffi_update_host_environment(
 
 /// Re-pull wifi state + interfaces from host callbacks
 /// (call on network change; libbox monitors push the same data).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_refresh_platform_state(
+pub(crate) unsafe fn impl_refresh_platform_state(
     service: *mut SbService,
     err_out: *mut *mut c_char,
 ) -> i32 {
@@ -180,8 +173,7 @@ pub unsafe extern "C" fn sbffi_refresh_platform_state(
 /// Default-interface monitor event (libbox
 /// `InterfaceUpdateListener.UpdateDefaultInterface`):
 /// interface_type 0 wifi / 1 cellular / 2 ethernet / 3 other.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_update_default_interface(
+pub(crate) unsafe fn impl_update_default_interface(
     service: *mut SbService,
     interface_name: *const c_char,
     interface_index: i32,
@@ -240,8 +232,8 @@ pub unsafe extern "C" fn sbffi_update_default_interface(
 /// Ask the host to show a notification (libbox
 /// `PlatformInterface.SendNotification` passthrough; errors
 /// explicitly when the host registered no callback).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_send_notification(
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn impl_send_notification(
     service: *mut SbService,
     identifier: *const c_char,
     type_name: *const c_char,
@@ -310,8 +302,7 @@ pub unsafe extern "C" fn sbffi_send_notification(
 /// and `stopping` while a start/stop call holds the service
 /// lock, so locking here would deadlock. The state is
 /// process-wide, like the protector registry.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_set_vpn_lifecycle(
+pub(crate) unsafe fn impl_set_vpn_lifecycle(
     _service: *mut SbService,
     state: i32,
     routes_withdrawn: i32,

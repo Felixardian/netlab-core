@@ -26,8 +26,7 @@ use super::*;
 // task is one-shot (second register errors "already used").
 
 /// libbox `SetUILANProxyEnabled`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_set_lan_proxy_enabled(
+pub(crate) unsafe fn impl_ui_set_lan_proxy_enabled(
     config: *const c_char,
     enabled: i32,
     initial_port: i32,
@@ -47,8 +46,7 @@ pub unsafe extern "C" fn sbffi_ui_set_lan_proxy_enabled(
 /// libbox `ReadUILANProxyListeners`: interface_addresses is the
 /// host JSON `[{"address","interface"}]`; out is the listener
 /// JSON array.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_read_lan_proxy_listeners(
+pub(crate) unsafe fn impl_ui_read_lan_proxy_listeners(
     config: *const c_char,
     interface_addresses: *const c_char,
     out: *mut *mut c_char,
@@ -71,8 +69,7 @@ pub unsafe extern "C" fn sbffi_ui_read_lan_proxy_listeners(
 }
 
 /// libbox `RemoveUIRetiredCaptureOptions`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_remove_retired_capture_options(
+pub(crate) unsafe fn impl_ui_remove_retired_capture_options(
     config: *const c_char,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -91,8 +88,7 @@ pub unsafe extern "C" fn sbffi_ui_remove_retired_capture_options(
 /// `{name,type,config,remotePath,autoUpdate,autoUpdateInterval,
 /// lastUpdated}` (ProfileContent fields; type 0 local, 1 iCloud,
 /// 2 remote).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_decode_profile_content(
+pub(crate) unsafe fn impl_ui_decode_profile_content(
     data: *const u8,
     data_len: usize,
     out: *mut *mut c_char,
@@ -126,8 +122,7 @@ pub struct SbWarpTask {
 /// the host admits it only while the service is stopped, as Go).
 /// For the running-service routed variant see
 /// `sbffi_service_ui_warp_task_create`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_warp_task_create(
+pub(crate) unsafe fn impl_ui_warp_task_create(
     out_task: *mut *mut SbWarpTask,
     err_out: *mut *mut c_char,
 ) -> i32 {
@@ -154,8 +149,7 @@ pub(crate) fn warp_task_ref<'a>(task: *mut SbWarpTask) -> Result<&'a SbWarpTask,
 
 /// libbox `UIWARPRegistrationTask.Register` (MASQUE; http_version
 /// 0 auto, 2, 3). Blocking; out is the endpoint node JSON.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_warp_task_register(
+pub(crate) unsafe fn impl_ui_warp_task_register(
     task: *mut SbWarpTask,
     name: *const c_char,
     http_version: i32,
@@ -177,8 +171,7 @@ pub unsafe extern "C" fn sbffi_ui_warp_task_register(
 
 /// libbox `UIWARPRegistrationTask.RegisterWireGuard`. Blocking;
 /// out is the WireGuard endpoint node JSON.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_warp_task_register_wireguard(
+pub(crate) unsafe fn impl_ui_warp_task_register_wireguard(
     task: *mut SbWarpTask,
     name: *const c_char,
     out: *mut *mut c_char,
@@ -199,15 +192,13 @@ pub unsafe extern "C" fn sbffi_ui_warp_task_register_wireguard(
 
 /// libbox `UIWARPRegistrationTask.Close`: cancel in-flight
 /// registration. Safe from any thread, idempotent.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_warp_task_close(task: *mut SbWarpTask) {
+pub(crate) unsafe fn impl_ui_warp_task_close(task: *mut SbWarpTask) {
     if let Ok(task) = warp_task_ref(task) {
         task.task.close();
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_warp_task_destroy(task: *mut SbWarpTask) {
+pub(crate) unsafe fn impl_ui_warp_task_destroy(task: *mut SbWarpTask) {
     if !task.is_null() {
         // SAFETY: handle from a create function, destroyed once.
         drop(unsafe { Box::from_raw(task) });
@@ -220,8 +211,7 @@ pub struct SbHttpTask {
 }
 
 /// libbox `NewUIHTTPTask` (direct/device network).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_http_task_create(
+pub(crate) unsafe fn impl_ui_http_task_create(
     out_task: *mut *mut SbHttpTask,
     err_out: *mut *mut c_char,
 ) -> i32 {
@@ -248,8 +238,7 @@ pub(crate) fn http_task_ref<'a>(task: *mut SbHttpTask) -> Result<&'a SbHttpTask,
 
 /// libbox `UIHTTPTask.ProfileGet`. Blocking; out is the body
 /// text. Non-200 errors as `HTTP <code> <text>` without the body.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_http_task_profile_get(
+pub(crate) unsafe fn impl_ui_http_task_profile_get(
     task: *mut SbHttpTask,
     url: *const c_char,
     user_agent: *const c_char,
@@ -270,15 +259,13 @@ pub unsafe extern "C" fn sbffi_ui_http_task_profile_get(
 }
 
 /// libbox `UIHTTPTask.Close`: cancel in-flight reads.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_http_task_close(task: *mut SbHttpTask) {
+pub(crate) unsafe fn impl_ui_http_task_close(task: *mut SbHttpTask) {
     if let Ok(task) = http_task_ref(task) {
         task.task.close();
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_http_task_destroy(task: *mut SbHttpTask) {
+pub(crate) unsafe fn impl_ui_http_task_destroy(task: *mut SbHttpTask) {
     if !task.is_null() {
         // SAFETY: handle from sbffi_ui_http_task_create.
         drop(unsafe { Box::from_raw(task) });
@@ -287,32 +274,29 @@ pub unsafe extern "C" fn sbffi_ui_http_task_destroy(task: *mut SbHttpTask) {
 
 /// libbox `DescribeProfileModule` (document editing surface;
 /// same implementation as `sbffi_describe_module`).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_describe_profile_module(
+pub(crate) unsafe fn impl_ui_describe_profile_module(
     config: *const c_char,
     id: *const c_char,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
     // SAFETY: same contract as sbffi_describe_module.
-    unsafe { sbffi_describe_module(config, id, out, err_out) }
+    unsafe { impl_describe_module(config, id, out, err_out) }
 }
 
 /// libbox `DescribeProfileModulePanels` (same implementation as
 /// `sbffi_module_panels`).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_ui_describe_profile_module_panels(
+pub(crate) unsafe fn impl_ui_describe_profile_module_panels(
     config: *const c_char,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
     // SAFETY: same contract as sbffi_module_panels.
-    unsafe { sbffi_module_panels(config, out, err_out) }
+    unsafe { impl_module_panels(config, out, err_out) }
 }
 
 /// libbox `StopUICapture`: traffic recording was retired;
 /// no-op in Go and here.
-#[no_mangle]
-pub extern "C" fn sbffi_ui_stop_capture() -> i32 {
+pub(crate) fn impl_ui_stop_capture() -> i32 {
     SBFFI_OK
 }

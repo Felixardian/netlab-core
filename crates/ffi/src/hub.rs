@@ -1,0 +1,608 @@
+// Hub: the session/message layer every host talks to.
+//
+// Organization mirrors the Concord ffi crate's split
+// (abi/callback/dart/hub) and its session semantics — a host
+// opens a session, sends one JSON message per call, and gets
+// responses and events back through a receiver — reimplemented
+// for this kernel's surface: the method set is the former
+// `sbffi_*` functions (see hub_methods.rs), dispatch is
+// synchronous on a per-request thread because the underlying
+// operations block (start/stop/urltest/refresh), and reverse
+// platform calls (protect/openTun/local DNS) stay C callbacks
+// registered once via `sbffi_hub_set_platform_host`, exactly
+// like Concord keeps its platform host outside the hub.
+//
+// Wire format (JSON-RPC 2.0 shaped):
+//   request:      {"jsonrpc":"2.0","id":<any>,"method":"service.status","params":{...}}
+//   response:     {"jsonrpc":"2.0","id":<same>,"result":<any>}
+//   error:        {"jsonrpc":"2.0","id":<same|null>,"error":{"code":<int>,"message":...,"data":{"kind":...,"legacy_code":...}}}
+//   notification: {"jsonrpc":"2.0","method":"events.log","params":{...}}   (no id)
+// A request without an id is a notification: it runs, no
+// response is sent. `$/cancel` with params {"id":<id>} marks
+// an in-flight request cancelled; the blocking operation
+// itself cannot be interrupted, but its response is dropped.
+
+#[allow(unused_imports)]
+use super::*;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, OnceLock};
+
+/// Largest single message a host may send (configs included).
+pub(crate) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// Most requests one session may have in flight at once;
+/// further requests are answered `unavailable` immediately.
+pub(crate) const MAX_INFLIGHT: usize = 64;
+
+/// Event topics a session can subscribe to with `events.watch`.
+pub(crate) const EVENT_TOPICS: &[&str] = &[
+    "log",
+    "clash_mode",
+    "select",
+    "status",
+    "script_notification",
+];
+
+/// Where one session's outgoing messages go. Returning `false`
+/// says the host is gone: the session ends and its
+/// subscriptions are dropped.
+pub trait Receiver: Send + 'static {
+    fn deliver(&mut self, message: Vec<u8>) -> bool;
+}
+
+/// A dispatch failure. `kind` is the stable machine-readable
+/// class; `legacy_code` is the `SBFFI_*` code the deprecated
+/// C shim returns for the same failure.
+#[derive(Debug)]
+pub(crate) struct HubError {
+    pub(crate) kind: &'static str,
+    pub(crate) message: String,
+    pub(crate) legacy_code: i32,
+}
+
+impl HubError {
+    pub(crate) fn new(kind: &'static str, message: impl Into<String>, legacy_code: i32) -> Self {
+        HubError {
+            kind,
+            message: message.into(),
+            legacy_code,
+        }
+    }
+
+    pub(crate) fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new("invalid_params", message, SBFFI_INVALID)
+    }
+
+    pub(crate) fn invalid_argument(message: impl Into<String>) -> Self {
+        Self::new("invalid_argument", message, SBFFI_INVALID)
+    }
+
+    fn rpc_code(&self) -> i64 {
+        match self.kind {
+            "parse_error" => -32700,
+            "invalid_request" => -32600,
+            "method_not_found" => -32601,
+            "invalid_params" => -32602,
+            "unavailable" => -32000,
+            "payload_too_large" => -32001,
+            "cancelled" => -32002,
+            _ => -32003,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "code": self.rpc_code(),
+            "message": self.message,
+            "data": {"kind": self.kind, "legacy_code": self.legacy_code},
+        })
+    }
+}
+
+pub(crate) type HubResult = Result<Value, HubError>;
+
+/// Non-JSON call context: the session a message arrived on
+/// (None for the deprecated C shim calling dispatch directly)
+/// plus the raw pointers only the shim can supply (service /
+/// task handles it was handed as C pointers, the per-create
+/// platform callbacks struct, the capture signer and script
+/// notification handler function pointers). Hub hosts pass
+/// handle ids in params and register the platform host once.
+#[derive(Default)]
+pub(crate) struct CallCtx {
+    pub(crate) session: Option<Arc<Session>>,
+    pub(crate) raw_service: usize,
+    pub(crate) raw_task: usize,
+    pub(crate) platform_callbacks: Option<SbPlatformCallbacks>,
+    pub(crate) capture_sign: Option<(Option<SbCaptureSignFn>, usize)>,
+    pub(crate) script_handler: Option<(Option<SbScriptNotificationFn>, usize)>,
+}
+
+pub(crate) struct Session {
+    id: u64,
+    receiver: Mutex<Box<dyn Receiver>>,
+    topics: Mutex<HashSet<String>>,
+    closed: AtomicBool,
+    inflight: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl Session {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Deliver one message; `false` when the host is gone.
+    pub(crate) fn deliver(&self, message: Vec<u8>) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let mut receiver = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
+        receiver.deliver(message)
+    }
+
+    pub(crate) fn topics(&self) -> Vec<String> {
+        let mut topics: Vec<String> = self
+            .topics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        topics.sort();
+        topics
+    }
+
+    pub(crate) fn set_topics(&self, add: &[String], remove: &[String]) {
+        let mut topics = self.topics.lock().unwrap_or_else(|e| e.into_inner());
+        for topic in add {
+            topics.insert(topic.clone());
+        }
+        for topic in remove {
+            topics.remove(topic);
+        }
+    }
+
+    pub(crate) fn wants(&self, topic: &str) -> bool {
+        let topics = self.topics.lock().unwrap_or_else(|e| e.into_inner());
+        topics.contains(topic) || topics.contains("*")
+    }
+}
+
+/// The sessions of this process. One hub per process, like
+/// the one-service-per-process shape libbox registers.
+pub struct Hub {
+    sessions: Mutex<HashMap<u64, Arc<Session>>>,
+    next: AtomicU64,
+}
+
+static HUB: OnceLock<Hub> = OnceLock::new();
+
+pub fn hub() -> &'static Hub {
+    HUB.get_or_init(|| Hub {
+        sessions: Mutex::new(HashMap::new()),
+        next: AtomicU64::new(0),
+    })
+}
+
+impl Hub {
+    /// Open a session delivering to `receiver`. The id is
+    /// never 0.
+    pub fn open(&self, receiver: Box<dyn Receiver>) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let session = Arc::new(Session {
+            id,
+            receiver: Mutex::new(receiver),
+            topics: Mutex::new(HashSet::new()),
+            closed: AtomicBool::new(false),
+            inflight: Mutex::new(HashMap::new()),
+        });
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, session);
+        id
+    }
+
+    fn session(&self, id: u64) -> Option<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    /// Queue one message on a session. Returns `false` when
+    /// the session does not exist. Dispatch runs on its own
+    /// thread per request so a blocking method (urltest,
+    /// start) never stalls other requests or event delivery
+    /// on the same session; the response is delivered through
+    /// the receiver when it completes.
+    pub fn send(&self, session_id: u64, message: &[u8]) -> bool {
+        let Some(session) = self.session(session_id) else {
+            return false;
+        };
+        if message.len() > MAX_MESSAGE {
+            let error = HubError::new(
+                "payload_too_large",
+                format!(
+                    "message of {} bytes exceeds the {MAX_MESSAGE}-byte limit",
+                    message.len()
+                ),
+                SBFFI_INVALID,
+            );
+            respond_error(&session, &Value::Null, &error);
+            return true;
+        }
+        let message = message.to_vec();
+        std::thread::spawn(move || handle_message(&session, &message));
+        true
+    }
+
+    /// End a session: subscriptions drop, in-flight responses
+    /// are discarded. Closing twice is harmless.
+    pub fn close(&self, session_id: u64) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id)
+        {
+            session.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn snapshot_sessions(&self) -> Vec<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+}
+
+fn id_key(id: &Value) -> String {
+    // String ids compare by value, numeric ids as written
+    // (7 and 7.0 are two ids), matching Concord's session.
+    match id {
+        Value::String(text) => format!("s:{text}"),
+        other => format!("v:{other}"),
+    }
+}
+
+fn respond(session: &Session, id: &Value, result: HubResult) {
+    let message = match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error.to_value()}),
+    };
+    if !session.deliver(message.to_string().into_bytes()) {
+        hub().close(session.id);
+    }
+}
+
+fn respond_error(session: &Session, id: &Value, error: &HubError) {
+    let message = json!({"jsonrpc": "2.0", "id": id, "error": error.to_value()});
+    if !session.deliver(message.to_string().into_bytes()) {
+        hub().close(session.id);
+    }
+}
+
+/// Emit an event notification to every subscribed session.
+/// Delivery happens outside every lock: a log sink calling
+/// this may run on an engine worker while the host's
+/// receiver queues work elsewhere.
+pub(crate) fn emit_event(topic: &str, params: Value) {
+    let message = json!({
+        "jsonrpc": "2.0",
+        "method": format!("events.{topic}"),
+        "params": params,
+    })
+    .to_string()
+    .into_bytes();
+    for session in hub().snapshot_sessions() {
+        if session.wants(topic) && !session.deliver(message.clone()) {
+            hub().close(session.id);
+        }
+    }
+}
+
+fn handle_message(session: &Arc<Session>, bytes: &[u8]) {
+    let parsed: Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            respond_error(
+                session,
+                &Value::Null,
+                &HubError::new(
+                    "parse_error",
+                    format!("message is not valid JSON: {error}"),
+                    SBFFI_INVALID,
+                ),
+            );
+            return;
+        }
+    };
+    let Some(object) = parsed.as_object() else {
+        respond_error(
+            session,
+            &Value::Null,
+            &HubError::new(
+                "invalid_request",
+                "message must be a JSON object",
+                SBFFI_INVALID,
+            ),
+        );
+        return;
+    };
+    let id = object.get("id").cloned();
+    let method = object
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    if method.as_deref() == Some("$/cancel") {
+        if let Some(target) = params.get("id") {
+            let inflight = session.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(flag) = inflight.get(&id_key(target)) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        return;
+    }
+
+    let Some(method) = method else {
+        respond_error(
+            session,
+            &id.unwrap_or(Value::Null),
+            &HubError::new("invalid_request", "message has no method", SBFFI_INVALID),
+        );
+        return;
+    };
+
+    // Register in-flight before dispatch: duplicate ids are
+    // refused with a null id, the first request untouched;
+    // past MAX_INFLIGHT the request is answered unavailable
+    // under its own id and never runs.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Some(id) = &id {
+        let mut inflight = session.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        let key = id_key(id);
+        if inflight.contains_key(&key) {
+            drop(inflight);
+            respond_error(
+                session,
+                &Value::Null,
+                &HubError::new(
+                    "invalid_request",
+                    "a request with this id is already in flight on this session",
+                    SBFFI_INVALID,
+                ),
+            );
+            return;
+        }
+        if inflight.len() >= MAX_INFLIGHT {
+            drop(inflight);
+            respond_error(
+                session,
+                id,
+                &HubError::new(
+                    "unavailable",
+                    format!("session already has {MAX_INFLIGHT} requests in flight"),
+                    SBFFI_ERROR,
+                ),
+            );
+            return;
+        }
+        inflight.insert(key, cancel_flag.clone());
+    }
+
+    let ctx = CallCtx {
+        session: Some(session.clone()),
+        ..Default::default()
+    };
+    let result = crate::hub_methods::dispatch(&method, &params, &ctx);
+
+    if let Some(id) = &id {
+        session
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id_key(id));
+        if !cancel_flag.load(Ordering::SeqCst) && !session.is_closed() {
+            respond(session, id, result);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Handle registry: services and tasks are named by u64 ids on
+// the hub; the C shim resolves its raw pointers through the
+// same registry, so destroy can wait for in-flight calls to
+// drain instead of freeing under them (the drain the JNI
+// layer used to do per handle).
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HandleKind {
+    Service,
+    WarpTask,
+    HttpTask,
+    RuleSetUpdateTask,
+}
+
+struct HandleEntry {
+    ptr: usize,
+    kind: HandleKind,
+    in_flight: Mutex<usize>,
+    drained: Condvar,
+}
+
+pub(crate) struct InFlightGuard(Arc<HandleEntry>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut count = self.0.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
+struct Registry {
+    by_id: HashMap<u64, Arc<HandleEntry>>,
+    by_ptr: HashMap<usize, u64>,
+    next: u64,
+}
+
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<Registry> {
+    REGISTRY.get_or_init(|| {
+        Mutex::new(Registry {
+            by_id: HashMap::new(),
+            by_ptr: HashMap::new(),
+            next: 0,
+        })
+    })
+}
+
+pub(crate) fn register_handle(ptr: usize, kind: HandleKind) -> u64 {
+    let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+    registry.next += 1;
+    let id = registry.next;
+    registry.by_id.insert(
+        id,
+        Arc::new(HandleEntry {
+            ptr,
+            kind,
+            in_flight: Mutex::new(0),
+            drained: Condvar::new(),
+        }),
+    );
+    registry.by_ptr.insert(ptr, id);
+    id
+}
+
+pub(crate) fn handle_id_of_ptr(ptr: usize) -> Option<u64> {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_ptr
+        .get(&ptr)
+        .copied()
+}
+
+/// Acquire an in-flight slot on a handle id. `None` = unknown
+/// id, wrong kind, or already retired for destroy.
+pub(crate) fn acquire_handle(id: u64, kind: HandleKind) -> Option<(usize, InFlightGuard)> {
+    let entry = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_id
+        .get(&id)
+        .cloned()?;
+    if entry.kind != kind {
+        return None;
+    }
+    *entry.in_flight.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    Some((entry.ptr, InFlightGuard(entry)))
+}
+
+/// Same, resolved from a raw pointer (C shim path).
+pub(crate) fn acquire_handle_ptr(ptr: usize, kind: HandleKind) -> Option<InFlightGuard> {
+    let id = handle_id_of_ptr(ptr)?;
+    acquire_handle(id, kind).map(|(_, guard)| guard)
+}
+
+/// Retire a handle for destroy: new acquisitions fail, then
+/// wait for in-flight calls to drain. Returns the pointer to
+/// free, or `None` for an unknown id / wrong kind.
+pub(crate) fn retire_handle(id: u64, kind: HandleKind) -> Option<usize> {
+    let entry = {
+        let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = registry.by_id.get(&id)?.clone();
+        if entry.kind != kind {
+            return None;
+        }
+        registry.by_id.remove(&id);
+        registry.by_ptr.remove(&entry.ptr);
+        entry
+    };
+    let mut count = entry.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    while *count > 0 {
+        count = entry.drained.wait(count).unwrap_or_else(|e| e.into_inner());
+    }
+    Some(entry.ptr)
+}
+
+// ---------------------------------------------------------------------
+// Platform host + adopted TUN descriptors.
+// ---------------------------------------------------------------------
+
+static PLATFORM_HOST: OnceLock<Mutex<Option<SbPlatformCallbacks>>> = OnceLock::new();
+
+fn platform_host_slot() -> &'static Mutex<Option<SbPlatformCallbacks>> {
+    PLATFORM_HOST.get_or_init(|| Mutex::new(None))
+}
+
+/// Register (or clear, with `None`) the process-wide platform
+/// host callbacks `service.create` uses unless params say
+/// `"platform":"none"`. The host keeps `user_data` alive
+/// while any service created with it exists.
+pub fn set_platform_host(callbacks: Option<SbPlatformCallbacks>) {
+    *platform_host_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = callbacks;
+}
+
+pub(crate) fn platform_host() -> Option<SbPlatformCallbacks> {
+    *platform_host_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(unix)]
+static ADOPTED_FDS: OnceLock<Mutex<HashMap<u64, Arc<std::os::fd::OwnedFd>>>> = OnceLock::new();
+#[cfg(unix)]
+static NEXT_FD_HANDLE: AtomicU64 = AtomicU64::new(0);
+
+/// Take ownership of a TUN descriptor the host opened; the
+/// returned handle is named by `tun.adoptFd`. Ownership moves
+/// to the kernel: the descriptor is closed when the service
+/// it was adopted into is destroyed, or never adopted.
+#[cfg(unix)]
+pub fn adopt_fd(fd: std::os::fd::OwnedFd) -> u64 {
+    let id = NEXT_FD_HANDLE.fetch_add(1, Ordering::Relaxed) + 1;
+    ADOPTED_FDS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, Arc::new(fd));
+    id
+}
+
+#[cfg(unix)]
+pub(crate) fn take_adopted_fd(id: u64) -> Option<Arc<std::os::fd::OwnedFd>> {
+    ADOPTED_FDS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+}
+
+/// The raw pointer behind a handle id, for the C shim
+/// returning `SbService*` / task pointers to legacy hosts.
+pub(crate) fn handle_ptr(id: u64) -> Option<usize> {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_id
+        .get(&id)
+        .map(|entry| entry.ptr)
+}

@@ -5,20 +5,17 @@
 use super::*;
 
 /// Kernel version string (static, do not free).
-#[no_mangle]
-pub extern "C" fn sbffi_version() -> *const c_char {
+pub(crate) fn impl_version() -> *const c_char {
     static VERSION: &[u8] = b"sing-box-rust 0.1.0\0";
     VERSION.as_ptr() as *const c_char
 }
 
-#[no_mangle]
-pub extern "C" fn sbffi_abi_version() -> u32 {
+pub(crate) fn impl_abi_version() -> u32 {
     SBFFI_ABI_VERSION
 }
 
 /// Free a string returned through an out-parameter.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_free_string(ptr: *mut c_char) {
+pub(crate) unsafe fn impl_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         // SAFETY: ptr came from write_out (CString::into_raw).
         drop(unsafe { CString::from_raw(ptr) });
@@ -44,11 +41,7 @@ pub(crate) fn precheck_config(config: &str) -> Result<(), String> {
 
 /// libbox `CheckConfig`: precheck only, no instance is
 /// started (construction validation included, like box.New).
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_check_config(
-    config: *const c_char,
-    err_out: *mut *mut c_char,
-) -> i32 {
+pub(crate) unsafe fn impl_check_config(config: *const c_char, err_out: *mut *mut c_char) -> i32 {
     guard(err_out, || match cstr_to_string(config) {
         Ok(config) => match precheck_config(&config) {
             Ok(()) => SBFFI_OK,
@@ -61,8 +54,7 @@ pub unsafe extern "C" fn sbffi_check_config(
 /// libbox `FormatConfig`: pretty-printed JSON. Deviation:
 /// upstream re-marshals through the option structs (normalizing
 /// field order/defaults); this only reformats the document.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_format_config(
+pub(crate) unsafe fn impl_format_config(
     config: *const c_char,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
@@ -90,8 +82,7 @@ pub unsafe extern "C" fn sbffi_format_config(
 }
 
 /// libbox `HasTunInbound`.
-#[no_mangle]
-pub unsafe extern "C" fn sbffi_has_tun_inbound(
+pub(crate) unsafe fn impl_has_tun_inbound(
     config: *const c_char,
     out_has_tun: *mut i32,
     err_out: *mut *mut c_char,

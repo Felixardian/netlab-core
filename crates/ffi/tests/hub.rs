@@ -1,0 +1,551 @@
+//! Hub-mode tests: session message dispatch through the C
+//! callback entries, event subscriptions, handle lifecycle,
+//! adopted TUN descriptors, and the deprecated shim
+//! forwarding through the same dispatch.
+
+use serde_json::{json, Value};
+use singbox_ffi::*;
+use std::ffi::{c_char, c_void, CString};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Mutex;
+use std::time::Duration;
+
+struct Client {
+    session: u64,
+    inbox: Receiver<Value>,
+    events: Mutex<Vec<Value>>,
+    next_id: AtomicU64,
+    // Keeps the sender box alive until release runs.
+    _sender: *mut Sender<Value>,
+}
+
+unsafe extern "C" fn deliver(user_data: *mut c_void, data: *const u8, len: usize) -> bool {
+    // SAFETY: user_data is the boxed Sender from Client::open.
+    let sender = unsafe { &*(user_data as *const Sender<Value>) };
+    // SAFETY: bytes valid for the call.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let value: Value = serde_json::from_slice(bytes).expect("hub message is JSON");
+    sender.send(value).is_ok()
+}
+
+unsafe extern "C" fn release(user_data: *mut c_void) {
+    // SAFETY: the box from Client::open, released once.
+    drop(unsafe { Box::from_raw(user_data as *mut Sender<Value>) });
+}
+
+impl Client {
+    fn open() -> Client {
+        let (sender, inbox) = channel();
+        let sender = Box::into_raw(Box::new(sender));
+        // SAFETY: callbacks + user_data per contract.
+        let session =
+            unsafe { sbffi_hub_open_callback(deliver, sender as *mut c_void, Some(release)) };
+        assert_ne!(session, 0);
+        Client {
+            session,
+            inbox,
+            events: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(0),
+            _sender: sender,
+        }
+    }
+
+    fn send_raw(&self, text: &str) {
+        // SAFETY: text bytes valid for the call.
+        let ok = unsafe { sbffi_hub_send(self.session, text.as_ptr(), text.len()) };
+        assert_eq!(ok, 1, "hub send refused");
+    }
+
+    /// Next message, stashing events; panics on timeout.
+    fn next_response(&self, id: u64) -> Value {
+        loop {
+            let message = self
+                .inbox
+                .recv_timeout(Duration::from_secs(30))
+                .expect("hub response timeout");
+            if message.get("method").is_some() {
+                self.events.lock().unwrap().push(message);
+                continue;
+            }
+            if message["id"].as_u64() == Some(id) || message["id"].is_null() {
+                return message;
+            }
+        }
+    }
+
+    fn call(&self, method: &str, params: Value) -> Result<Value, Value> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        self.send_raw(
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string(),
+        );
+        let response = self.next_response(id);
+        if let Some(error) = response.get("error") {
+            Err(error.clone())
+        } else {
+            Ok(response["result"].clone())
+        }
+    }
+
+    fn call_ok(&self, method: &str, params: Value) -> Value {
+        self.call(method, params)
+            .unwrap_or_else(|error| panic!("{method} failed: {error}"))
+    }
+
+    fn wait_event(&self, topic: &str) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            {
+                let mut events = self.events.lock().unwrap();
+                if let Some(index) = events
+                    .iter()
+                    .position(|e| e["method"] == format!("events.{topic}"))
+                {
+                    return events.remove(index);
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "event {topic} timeout"
+            );
+            match self.inbox.recv_timeout(Duration::from_millis(200)) {
+                Ok(message) => self.events.lock().unwrap().push(message),
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        sbffi_hub_close(self.session);
+    }
+}
+
+const CONFIG: &str = r#"{
+  "log": {"level": "info"},
+  "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "block", "tag": "block"},
+    {"type": "selector", "tag": "sel", "outbounds": ["direct", "block"], "default": "direct"}
+  ],
+  "route": {"rules": [{"clash_mode": ["Global"], "outbound": "block"}], "final": "sel"},
+  "experimental": {"clash_api": {"external_controller": "127.0.0.1:0", "default_mode": "Rule"}}
+}"#;
+
+#[test]
+fn hub_hello_and_protocol_errors() {
+    let client = Client::open();
+    let hello = client.call_ok("core.hello", json!({}));
+    let methods: Vec<&str> = hello["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    // 89 former sbffi_* functions + 4 hub-native methods.
+    assert_eq!(methods.len(), 93, "{methods:?}");
+    for expected in [
+        "service.create",
+        "service.urlTest",
+        "ui.addConfigNodes",
+        "warpTask.register",
+        "events.watch",
+        "tun.adoptFd",
+        "core.freeString",
+    ] {
+        assert!(methods.contains(&expected), "missing {expected}");
+    }
+    assert_eq!(hello["hub_version"], 1);
+
+    let version = client.call_ok("core.version", json!({}));
+    assert!(version["version"].as_str().unwrap().contains("sing-box"));
+    let abi = client.call_ok("core.abiVersion", json!({}));
+    assert_eq!(abi["abi_version"], 3);
+    assert_eq!(client.call_ok("core.freeString", json!({})), json!({}));
+
+    // Unknown method / bad params / unimplemented feature.
+    let error = client.call("service.nope", json!({})).unwrap_err();
+    assert_eq!(error["data"]["kind"], "method_not_found");
+    let error = client.call("config.check", json!({})).unwrap_err();
+    assert_eq!(error["data"]["kind"], "invalid_params");
+    assert_eq!(error["data"]["legacy_code"], 2);
+    let error = client
+        .call(
+            "core.unimplemented",
+            json!({"feature": "network quality test"}),
+        )
+        .unwrap_err();
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("not implemented"));
+
+    // Parse error answers with a null id; session goes on.
+    client.send_raw("{not json");
+    let response = client.next_response(0);
+    assert!(response["id"].is_null());
+    assert_eq!(response["error"]["data"]["kind"], "parse_error");
+    client.call_ok("core.hello", json!({}));
+
+    // Notification (no id) runs without a response.
+    client.send_raw(&json!({"method": "core.hello", "params": {}}).to_string());
+    client.call_ok("core.version", json!({}));
+}
+
+#[test]
+fn hub_config_and_ui_document_methods() {
+    let client = Client::open();
+    client.call_ok("config.check", json!({"config": CONFIG}));
+    let formatted = client.call_ok("config.format", json!({"config": CONFIG}));
+    assert!(formatted.as_str().unwrap().contains("\"inbounds\""));
+    let has_tun = client.call_ok("config.hasTunInbound", json!({"config": CONFIG}));
+    assert_eq!(has_tun["value"], false);
+    let needs = client.call_ok("config.needsMitmCa", json!({"config": CONFIG}));
+    assert_eq!(needs["value"], false);
+    assert_eq!(
+        client.call_ok("config.modules", json!({"config": CONFIG})),
+        json!("[]")
+    );
+
+    let default_config = client.call_ok("ui.defaultConfig", json!({}));
+    client.call_ok(
+        "config.check",
+        json!({"config": default_config.as_str().unwrap()}),
+    );
+    let providers = client.call_ok("ui.listConfigProviders", json!({"config": CONFIG}));
+    assert!(providers.as_str().is_some());
+    let lan = client.call_ok(
+        "ui.setLanProxyEnabled",
+        json!({"config": CONFIG, "enabled": false, "initial_port": 0}),
+    );
+    assert!(lan.as_str().is_some());
+    let listeners = client.call_ok(
+        "ui.readLanProxyListeners",
+        json!({"config": CONFIG, "interface_addresses": "[]"}),
+    );
+    assert!(listeners.as_str().is_some());
+    client.call_ok("ui.removeRetiredCaptureOptions", json!({"config": CONFIG}));
+    // base64 of "{}" decodes as a profile document or errors
+    // explicitly; either proves the bytes path.
+    match client.call("ui.decodeProfileContent", json!({"data_base64": "e30="})) {
+        Ok(_) => {}
+        Err(error) => assert_ne!(error["data"]["kind"], "method_not_found"),
+    }
+    let error = client
+        .call("ui.decodeProfileContent", json!({"data_base64": "!!"}))
+        .unwrap_err();
+    assert_eq!(error["data"]["kind"], "invalid_params");
+
+    // Removed processing surface: explicit errors, inert
+    // where the shim was inert.
+    for (method, params) in [
+        ("service.mitmGenerateCa", json!({})),
+        (
+            "config.describeModule",
+            json!({"config": CONFIG, "id": "x"}),
+        ),
+        ("config.modulePanels", json!({"config": CONFIG})),
+        (
+            "ui.generateCaptureCa",
+            json!({"public_key_der_base64": "AA=="}),
+        ),
+        (
+            "ui.describeProfileModule",
+            json!({"config": CONFIG, "id": "x"}),
+        ),
+        ("ui.describeProfileModulePanels", json!({"config": CONFIG})),
+    ] {
+        let error = client.call(method, params).unwrap_err();
+        assert!(
+            error["message"].as_str().unwrap().contains("removed"),
+            "{method}: {error}"
+        );
+    }
+    client.call_ok("ui.stopCapture", json!({}));
+    let capture = client.call_ok("ui.readCaptureStatus", json!({"service": 0}));
+    assert!(capture.as_str().unwrap().contains("\"active\":false"));
+    let processing = client.call_ok("service.processingStatus", json!({"service": 0}));
+    assert!(processing.as_str().unwrap().contains("\"active\":false"));
+}
+
+#[test]
+fn hub_service_lifecycle_and_events() {
+    let client = Client::open();
+    client.call_ok(
+        "events.watch",
+        json!({"topics": ["log", "clash_mode", "select"]}),
+    );
+    let error = client
+        .call("events.watch", json!({"topics": ["bogus"]}))
+        .unwrap_err();
+    assert_eq!(error["data"]["kind"], "invalid_params");
+
+    let created = client.call_ok(
+        "service.create",
+        json!({"config": CONFIG, "platform": "none"}),
+    );
+    let service = created["service"].as_u64().unwrap();
+    assert_ne!(service, 0);
+    client.call_ok(
+        "service.setWorkingDirectory",
+        json!({"service": service, "directory": std::env::temp_dir().to_string_lossy()}),
+    );
+    client.call_ok("service.start", json!({"service": service}));
+    // Double start errors explicitly, like the shim did.
+    assert!(client
+        .call("service.start", json!({"service": service}))
+        .is_err());
+
+    let status: Value = serde_json::from_str(
+        client
+            .call_ok("service.status", json!({"service": service}))
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(status["started_at"].as_i64().unwrap() > 0);
+    let started = client.call_ok("service.startedAt", json!({"service": service}));
+    assert!(started["started_at"].as_i64().unwrap() > 0);
+
+    let groups: Value = serde_json::from_str(
+        client
+            .call_ok("service.groups", json!({"service": service}))
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(groups.as_array().unwrap().iter().any(|g| g["tag"] == "sel"));
+    client.call_ok("service.outbounds", json!({"service": service}));
+    client.call_ok("service.providers", json!({"service": service}));
+    client.call_ok("service.ruleSets", json!({"service": service}));
+    client.call_ok("service.connections", json!({"service": service}));
+    client.call_ok("service.closeConnections", json!({"service": service}));
+    client.call_ok("ui.listProviders", json!({"service": service}));
+    client.call_ok("ui.listDnsTransports", json!({"service": service}));
+    client.call_ok("ui.clearDnsCache", json!({"service": service}));
+    let route = client.call_ok(
+        "ui.testRouteMatch",
+        json!({"service": service, "request": "{\"target\":\"example.com\"}"}),
+    );
+    assert!(route.as_str().is_some());
+
+    // Selector switch pushes a select event.
+    client.call_ok(
+        "service.selectOutbound",
+        json!({"service": service, "group": "sel", "member": "block"}),
+    );
+    let event = client.wait_event("select");
+    assert_eq!(event["params"]["group"], "sel");
+    assert_eq!(event["params"]["member"], "block");
+    assert_eq!(event["params"]["service"], service);
+    client.call_ok(
+        "service.selectOutbound",
+        json!({"service": service, "group": "sel", "member": "direct"}),
+    );
+    let _ = client.wait_event("select");
+
+    // Clash mode switch pushes clash_mode; query agrees.
+    client.call_ok(
+        "service.setClashMode",
+        json!({"service": service, "mode": "Global"}),
+    );
+    let event = client.wait_event("clash_mode");
+    assert_eq!(event["params"]["mode"], "Global");
+    let clash: Value = serde_json::from_str(
+        client
+            .call_ok("service.clashMode", json!({"service": service}))
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(clash["mode"], "Global");
+    client.call_ok(
+        "service.setClashMode",
+        json!({"service": service, "mode": "Rule"}),
+    );
+    let _ = client.wait_event("clash_mode");
+
+    // Host log injection arrives as a log event.
+    client.call_ok(
+        "service.writeLog",
+        json!({"service": service, "level": 4, "message": "hub says hi"}),
+    );
+    loop {
+        let event = client.wait_event("log");
+        if event["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("hub says hi")
+        {
+            break;
+        }
+    }
+    client.call_ok("service.clearLogs", json!({"service": service}));
+    client.call_ok("service.refreshPlatformState", json!({"service": service}));
+    client.call_ok(
+        "service.updateHostEnvironment",
+        json!({"service": service, "environment_json": "{}"}),
+    );
+    client.call_ok(
+        "service.updateDefaultInterface",
+        json!({"service": service, "interface_name": "lo", "interface_index": 1,
+               "interface_type": 3, "is_expensive": false, "is_constrained": false}),
+    );
+    // Inert removed-processing calls still succeed.
+    client.call_ok(
+        "service.setMitmCa",
+        json!({"service": service, "cert_pem": "", "key_pem": ""}),
+    );
+    client.call_ok(
+        "service.setProcessingDirectory",
+        json!({"service": service, "directory": "/tmp"}),
+    );
+    client.call_ok(
+        "service.notifyScriptEvent",
+        json!({"service": service, "event": "boot"}),
+    );
+    let handler = client.call_ok(
+        "ui.setScriptNotificationHandler",
+        json!({"service": service}),
+    );
+    assert_eq!(handler["topic"], "script_notification");
+    let error = client
+        .call(
+            "service.runScriptTask",
+            json!({"service": service, "kind": "cron", "index": 0}),
+        )
+        .unwrap_err();
+    assert!(error["message"].as_str().unwrap().contains("removed"));
+
+    // Status subscription pushes periodic events.status.
+    client.call_ok(
+        "events.watch",
+        json!({"topics": ["status"], "service": service, "interval_ms": 200}),
+    );
+    let event = client.wait_event("status");
+    assert_eq!(event["params"]["service"], service);
+    assert!(event["params"]["status"]["traffic_up"].is_number());
+    client.call_ok("events.unwatch", json!({"topics": ["status"]}));
+
+    client.call_ok("service.stop", json!({"service": service}));
+    client.call_ok("service.destroy", json!({"service": service}));
+    // Destroyed handle is unknown now, not a crash.
+    let error = client
+        .call("service.status", json!({"service": service}))
+        .unwrap_err();
+    assert_eq!(error["data"]["kind"], "invalid_argument");
+    // Destroying 0 is the legacy NULL no-op.
+    client.call_ok("service.destroy", json!({"service": 0}));
+}
+
+#[test]
+fn hub_task_handles() {
+    let client = Client::open();
+    let warp = client.call_ok("warpTask.create", json!({}))["task"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(warp, 0);
+    client.call_ok("warpTask.close", json!({"task": warp}));
+    client.call_ok("warpTask.destroy", json!({"task": warp}));
+    let error = client
+        .call("warpTask.close", json!({"task": warp}))
+        .unwrap_err();
+    assert_eq!(error["data"]["kind"], "invalid_argument");
+
+    let http = client.call_ok("httpTask.create", json!({}))["task"]
+        .as_u64()
+        .unwrap();
+    client.call_ok("httpTask.close", json!({"task": http}));
+    client.call_ok("httpTask.destroy", json!({"task": http}));
+}
+
+#[cfg(unix)]
+#[test]
+fn hub_adopt_fd_tun_start() {
+    let client = Client::open();
+    let config = r#"{
+      "inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/24"], "mtu": 1500}],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let created = client.call_ok(
+        "service.create",
+        json!({"config": config, "platform": "none"}),
+    );
+    let service = created["service"].as_u64().unwrap();
+
+    // Without an adopted fd or open_tun callback, start
+    // errors explicitly.
+    let error = client
+        .call("service.start", json!({"service": service}))
+        .unwrap_err();
+    assert!(
+        error["message"].as_str().unwrap().contains("open_tun"),
+        "{error}"
+    );
+
+    let (host, kernel) = std::os::unix::net::UnixDatagram::pair().expect("socketpair");
+    use std::os::fd::IntoRawFd;
+    let fd_handle = sbffi_hub_adopt_fd(kernel.into_raw_fd());
+    assert_ne!(fd_handle, 0);
+    client.call_ok(
+        "tun.adoptFd",
+        json!({"service": service, "tag": "tun-in", "fd_handle": fd_handle}),
+    );
+    client.call_ok("service.start", json!({"service": service}));
+    client.call_ok("service.stop", json!({"service": service}));
+    client.call_ok("service.destroy", json!({"service": service}));
+    drop(host);
+}
+
+#[test]
+fn shim_forwards_through_hub_dispatch() {
+    // The deprecated C surface still works and shares the
+    // hub handle registry: a shim-created service can be
+    // named by id from a hub session and vice versa.
+    let config = CString::new(CONFIG).unwrap();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: C shim contract.
+    let service = unsafe { sbffi_service_create(config.as_ptr(), std::ptr::null(), &mut err) };
+    assert!(!service.is_null());
+    // SAFETY: C shim contract.
+    let code = unsafe { sbffi_service_start(service, &mut err) };
+    assert_eq!(code, SBFFI_OK);
+    let mut out: *mut c_char = std::ptr::null_mut();
+    // SAFETY: C shim contract.
+    let code = unsafe { sbffi_status(service, &mut out, &mut err) };
+    assert_eq!(code, SBFFI_OK);
+    assert!(!out.is_null());
+    // SAFETY: out came from the shim.
+    unsafe { sbffi_free_string(out) };
+    // SAFETY: C shim contract.
+    unsafe { sbffi_service_destroy(service) };
+    // NULL destroy stays a no-op.
+    // SAFETY: C shim contract.
+    unsafe { sbffi_service_destroy(std::ptr::null_mut()) };
+}
+
+#[test]
+fn hub_every_method_dispatches() {
+    // Smoke: every advertised method routes to an
+    // implementation (empty params may fail validation or
+    // the operation itself, but never method_not_found).
+    let client = Client::open();
+    let hello = client.call_ok("core.hello", json!({}));
+    let methods: Vec<String> = hello["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap().to_string())
+        .collect();
+    for method in methods {
+        if let Err(error) = client.call(&method, json!({})) {
+            assert_ne!(
+                error["data"]["kind"], "method_not_found",
+                "{method} did not dispatch"
+            );
+        }
+    }
+}

@@ -9,66 +9,6 @@ pub(crate) struct JniCallbacks {
     pub(crate) object: GlobalRef,
 }
 
-/// Live service handles with in-flight call counts.
-/// nativeDestroy removes the handle first (new calls fail
-/// fast instead of dereferencing a freed pointer), then
-/// waits for in-flight calls to drain before destroying
-/// the service and freeing the callbacks object. Callbacks
-/// (protect/openTun) run on kernel workers during in-flight
-/// calls; they must not call nativeDestroy synchronously.
-pub(crate) struct HandleState {
-    pub(crate) callbacks: usize,
-    in_flight: StdMutex<usize>,
-    drained: std::sync::Condvar,
-}
-
-pub(crate) struct InFlightGuard(std::sync::Arc<HandleState>);
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        let mut count = self.0.in_flight.lock().unwrap();
-        *count -= 1;
-        if *count == 0 {
-            self.0.drained.notify_all();
-        }
-    }
-}
-
-pub(crate) fn registry() -> &'static StdMutex<HashMap<i64, std::sync::Arc<HandleState>>> {
-    static REGISTRY: std::sync::OnceLock<StdMutex<HashMap<i64, std::sync::Arc<HandleState>>>> =
-        std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-pub(crate) fn register_handle(handle: i64, callbacks: usize) {
-    registry().lock().unwrap().insert(
-        handle,
-        std::sync::Arc::new(HandleState {
-            callbacks,
-            in_flight: StdMutex::new(0),
-            drained: std::sync::Condvar::new(),
-        }),
-    );
-}
-
-/// Acquire an in-flight slot; None = handle destroyed/unknown.
-pub(crate) fn acquire_handle(handle: i64) -> Option<InFlightGuard> {
-    let state = registry().lock().unwrap().get(&handle).cloned()?;
-    *state.in_flight.lock().unwrap() += 1;
-    Some(InFlightGuard(state))
-}
-
-/// Remove handle and wait for in-flight drain. Returns the
-/// callbacks pointer to free after service destroy.
-pub(crate) fn retire_handle(handle: i64) -> Option<usize> {
-    let state = registry().lock().unwrap().remove(&handle)?;
-    let mut count = state.in_flight.lock().unwrap();
-    while *count > 0 {
-        count = state.drained.wait(count).unwrap();
-    }
-    Some(state.callbacks)
-}
-
 impl JniCallbacks {
     pub(crate) fn with_env<R>(
         &self,
@@ -149,7 +89,8 @@ pub(crate) fn callbacks_from(user_data: *mut c_void) -> Option<&'static JniCallb
         None
     } else {
         // SAFETY: user_data is the Box<JniCallbacks> created in
-        // nativeCreate, alive until nativeDestroy.
+        // nativeHubSetPlatformHost; registrations are leaked on
+        // replace rather than freed under a live service.
         Some(unsafe { &*(user_data as *const JniCallbacks) })
     }
 }
@@ -388,67 +329,6 @@ pub(crate) unsafe extern "C" fn jni_send_notification(
 pub(crate) unsafe extern "C" fn jni_clear_dns_cache(user_data: *mut c_void) {
     if let Some(cb) = callbacks_from(user_data) {
         cb.call_void("clearDnsCache", "()V", &[]);
-    }
-}
-
-pub(crate) unsafe extern "C" fn jni_on_log(
-    user_data: *mut c_void,
-    level: i32,
-    message: *const c_char,
-) {
-    if let Some(cb) = callbacks_from(user_data) {
-        let message = cstr(message);
-        cb.with_env(|env, obj| {
-            let message = env.new_string(&message).ok()?;
-            env.call_method(
-                obj,
-                "onLog",
-                "(ILjava/lang/String;)V",
-                &[JValue::Int(level), JValue::Object(&message)],
-            )
-            .ok()
-            .map(|_| ())
-        });
-    }
-}
-
-pub(crate) unsafe extern "C" fn jni_on_clash_mode(user_data: *mut c_void, mode: *const c_char) {
-    if let Some(cb) = callbacks_from(user_data) {
-        let mode = cstr(mode);
-        cb.with_env(|env, obj| {
-            let mode = env.new_string(&mode).ok()?;
-            env.call_method(
-                obj,
-                "onClashMode",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&mode)],
-            )
-            .ok()
-            .map(|_| ())
-        });
-    }
-}
-
-pub(crate) unsafe extern "C" fn jni_on_select(
-    user_data: *mut c_void,
-    group: *const c_char,
-    member: *const c_char,
-) {
-    if let Some(cb) = callbacks_from(user_data) {
-        let group = cstr(group);
-        let member = cstr(member);
-        cb.with_env(|env, obj| {
-            let group = env.new_string(&group).ok()?;
-            let member = env.new_string(&member).ok()?;
-            env.call_method(
-                obj,
-                "onSelect",
-                "(Ljava/lang/String;Ljava/lang/String;)V",
-                &[JValue::Object(&group), JValue::Object(&member)],
-            )
-            .ok()
-            .map(|_| ())
-        });
     }
 }
 

@@ -1,0 +1,1490 @@
+// Hub method dispatch: every former `sbffi_*` function is a
+// method here (the mapping table is in ffi/README.md), plus
+// the hub-native `core.hello`, `events.watch`/`unwatch` and
+// `tun.adoptFd`. This is the single implementation entry:
+// the deprecated C shim in shim.rs builds the same params
+// and calls `dispatch`, so there is no second implementation
+// to drift.
+//
+// Result shapes: a method whose C form returned a JSON/text
+// string through an out-parameter returns that exact string
+// as the result (payloads are byte-identical to the shim's;
+// hosts parse it as before). Handle-creating methods return
+// `{"service": <id>}` / `{"task": <id>}`; boolean outs return
+// `{"value": <bool>}`; void methods return `{}`.
+
+#[allow(unused_imports)]
+use super::*;
+use crate::hub::{
+    acquire_handle, acquire_handle_ptr, emit_event, handle_id_of_ptr, platform_host,
+    register_handle, retire_handle, CallCtx, HandleKind, HubError, HubResult, EVENT_TOPICS,
+    MAX_INFLIGHT, MAX_MESSAGE,
+};
+
+/// Every method `dispatch` accepts, for `core.hello` and
+/// the smoke tests.
+pub(crate) const METHODS: &[&str] = &[
+    "config.check",
+    "config.describeModule",
+    "config.format",
+    "config.hasTunInbound",
+    "config.modulePanels",
+    "config.modules",
+    "config.needsMitmCa",
+    "core.abiVersion",
+    "core.freeString",
+    "core.hello",
+    "core.unimplemented",
+    "core.version",
+    "events.unwatch",
+    "events.watch",
+    "httpTask.close",
+    "httpTask.create",
+    "httpTask.destroy",
+    "httpTask.profileGet",
+    "ruleSetUpdateTask.close",
+    "ruleSetUpdateTask.destroy",
+    "ruleSetUpdateTask.join",
+    "ruleSetUpdateTask.run",
+    "service.clashMode",
+    "service.clearLogs",
+    "service.closeConnection",
+    "service.closeConnections",
+    "service.connections",
+    "service.create",
+    "service.destroy",
+    "service.groups",
+    "service.mitmGenerateCa",
+    "service.notifyScriptEvent",
+    "service.outbounds",
+    "service.processingStatus",
+    "service.providerHealthCheck",
+    "service.providers",
+    "service.refreshPlatformState",
+    "service.refreshProvider",
+    "service.refreshRuleSet",
+    "service.reload",
+    "service.ruleSets",
+    "service.runScriptTask",
+    "service.selectOutbound",
+    "service.sendNotification",
+    "service.setClashMode",
+    "service.setMitmCa",
+    "service.setProcessingDirectory",
+    "service.setVpnLifecycle",
+    "service.setWorkingDirectory",
+    "service.start",
+    "service.startedAt",
+    "service.status",
+    "service.stop",
+    "service.updateDefaultInterface",
+    "service.updateHostEnvironment",
+    "service.urlTest",
+    "service.writeLog",
+    "tun.adoptFd",
+    "ui.addConfigNodes",
+    "ui.applyProviderSubscription",
+    "ui.applySubscriptionNodes",
+    "ui.clearDnsCache",
+    "ui.decodeProfileContent",
+    "ui.defaultConfig",
+    "ui.describeProfileModule",
+    "ui.describeProfileModulePanels",
+    "ui.generateCaptureCa",
+    "ui.listConfigProviders",
+    "ui.listDnsTransports",
+    "ui.listProviders",
+    "ui.parseNodes",
+    "ui.preserveConfigNodes",
+    "ui.probeEndpoint",
+    "ui.queryDns",
+    "ui.readCaptureStatus",
+    "ui.readLanProxyListeners",
+    "ui.removeConfigNodes",
+    "ui.removeProviderSubscription",
+    "ui.removeRetiredCaptureOptions",
+    "ui.retainSubscriptionNodes",
+    "ui.ruleSetUpdateTaskCreate",
+    "ui.serviceWarpTaskCreate",
+    "ui.setConfigNode",
+    "ui.setLanProxyEnabled",
+    "ui.setScriptNotificationHandler",
+    "ui.stopCapture",
+    "ui.testRouteMatch",
+    "ui.updateProvider",
+    "warpTask.close",
+    "warpTask.create",
+    "warpTask.destroy",
+    "warpTask.register",
+    "warpTask.registerWireGuard",
+];
+
+pub(crate) fn dispatch(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
+    if !params.is_object() && !params.is_null() {
+        return Err(HubError::invalid_params("params must be an object"));
+    }
+    let empty = json!({});
+    let params = if params.is_null() { &empty } else { params };
+    match method {
+        "core.hello" => Ok(json!({
+            "version": cstr_to_string(impl_version()).unwrap_or_default(),
+            "abi_version": SBFFI_ABI_VERSION,
+            "hub_version": 1,
+            "methods": METHODS,
+            "event_topics": EVENT_TOPICS,
+            "limits": {"max_message": MAX_MESSAGE, "max_inflight": MAX_INFLIGHT},
+        })),
+        "events.watch" => events_watch(params, ctx, true),
+        "events.unwatch" => events_watch(params, ctx, false),
+        "tun.adoptFd" => tun_adopt_fd(params, ctx),
+        "config.check" => {
+            let config = p_cstring(params, "config")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_check_config(config.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "config.describeModule" => {
+            let config = p_cstring(params, "config")?;
+            let id = p_cstring(params, "id")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code =
+                unsafe { impl_describe_module(config.as_ptr(), id.as_ptr(), &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "config.format" => {
+            let config = p_cstring(params, "config")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_format_config(config.as_ptr(), &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "config.hasTunInbound" => {
+            let config = p_cstring(params, "config")?;
+            let mut out_scalar: i32 = 0;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_has_tun_inbound(config.as_ptr(), &mut out_scalar, &mut err) };
+            finish_bool(code, out_scalar, err)
+        }
+        "config.modulePanels" => {
+            let config = p_cstring(params, "config")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_module_panels(config.as_ptr(), &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "config.modules" => {
+            let config = p_cstring(params, "config")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_modules(config.as_ptr(), &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "config.needsMitmCa" => {
+            let config = p_cstring(params, "config")?;
+            let mut out_scalar: i32 = 0;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_needs_mitm_ca(config.as_ptr(), &mut out_scalar, &mut err) };
+            finish_bool(code, out_scalar, err)
+        }
+        "core.abiVersion" => Ok(json!({"abi_version": impl_abi_version()})),
+        "core.freeString" => {
+            // Hub messages are owned by the receiver;
+            // there is no string to free.
+            Ok(json!({}))
+        }
+        "core.unimplemented" => {
+            let feature = p_cstring(params, "feature")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_unimplemented(feature.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "core.version" => Ok(
+            json!({"version": cstr_to_string(impl_version()).unwrap_or_default(),
+                      "abi_version": SBFFI_ABI_VERSION}),
+        ),
+        "httpTask.close" => {
+            let (task, _guard) = resolve_task(params, ctx, HandleKind::HttpTask)?;
+            // SAFETY: args converted above; out/err are local slots.
+            unsafe { impl_ui_http_task_close(task as *mut SbHttpTask) };
+            Ok(json!({}))
+        }
+        "httpTask.create" => {
+            let mut out_task: *mut SbHttpTask = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_ui_http_task_create(&mut out_task, &mut err) };
+            finish_task(code, out_task as usize, err, HandleKind::HttpTask)
+        }
+        "httpTask.destroy" => destroy_task(params, ctx, HandleKind::HttpTask),
+        "httpTask.profileGet" => {
+            let (task, _guard) = resolve_task(params, ctx, HandleKind::HttpTask)?;
+            let url = p_cstring(params, "url")?;
+            let user_agent = p_cstring(params, "user_agent")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_http_task_profile_get(
+                    task as *mut SbHttpTask,
+                    url.as_ptr(),
+                    user_agent.as_ptr(),
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ruleSetUpdateTask.close" => {
+            let (task, _guard) = resolve_task(params, ctx, HandleKind::RuleSetUpdateTask)?;
+            // SAFETY: args converted above; out/err are local slots.
+            unsafe { impl_ui_rule_set_update_task_close(task as *mut SbRuleSetUpdateTask) };
+            Ok(json!({}))
+        }
+        "ruleSetUpdateTask.destroy" => destroy_task(params, ctx, HandleKind::RuleSetUpdateTask),
+        "ruleSetUpdateTask.join" => {
+            let (task, _guard) = resolve_task(params, ctx, HandleKind::RuleSetUpdateTask)?;
+            // SAFETY: args converted above; out/err are local slots.
+            unsafe { impl_ui_rule_set_update_task_join(task as *mut SbRuleSetUpdateTask) };
+            Ok(json!({}))
+        }
+        "ruleSetUpdateTask.run" => {
+            let (task, _guard) = resolve_task(params, ctx, HandleKind::RuleSetUpdateTask)?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_rule_set_update_task_run(task as *mut SbRuleSetUpdateTask, &mut err)
+            };
+            finish_void(code, err)
+        }
+        "service.clashMode" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_clash_mode(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.clearLogs" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_clear_logs(service, &mut err) };
+            finish_void(code, err)
+        }
+        "service.closeConnection" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let id = p_cstring(params, "id")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_close_connection(service, id.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "service.closeConnections" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_close_connections(service, &mut err) };
+            finish_void(code, err)
+        }
+        "service.connections" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_connections(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.create" => {
+            let config = p_cstring(params, "config")?;
+            let callbacks = create_callbacks(params, ctx);
+            let callbacks_ptr = callbacks
+                .as_ref()
+                .map_or(std::ptr::null(), |c| c as *const SbPlatformCallbacks);
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; err is a local out slot.
+            let created = unsafe { impl_service_create(config.as_ptr(), callbacks_ptr, &mut err) };
+            finish_service_create(created, err, ctx)
+        }
+        "service.destroy" => destroy_service(params, ctx),
+        "service.groups" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_groups(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.mitmGenerateCa" => {
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_mitm_generate_ca(&mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.notifyScriptEvent" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let event = p_cstring(params, "event")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_notify_script_event(service, event.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "service.outbounds" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_outbounds(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.processingStatus" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_processing_status(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.providerHealthCheck" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let tag = p_cstring(params, "tag")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code =
+                unsafe { impl_provider_health_check(service, tag.as_ptr(), &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.providers" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_providers(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.refreshPlatformState" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_refresh_platform_state(service, &mut err) };
+            finish_void(code, err)
+        }
+        "service.refreshProvider" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let tag = p_cstring(params, "tag")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_refresh_provider(service, tag.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "service.refreshRuleSet" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let tag = p_cstring(params, "tag")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_refresh_rule_set(service, tag.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "service.reload" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let config = p_cstring(params, "config")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_service_reload(service, config.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "service.ruleSets" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_rule_sets(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.runScriptTask" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let kind = p_cstring(params, "kind")?;
+            let index = p_i32(params, "index")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_run_script_task(service, kind.as_ptr(), index, &mut err) };
+            finish_void(code, err)
+        }
+        "service.selectOutbound" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let group = p_cstring(params, "group")?;
+            let member = p_cstring(params, "member")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code =
+                unsafe { impl_select_outbound(service, group.as_ptr(), member.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "service.sendNotification" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let identifier = p_cstring(params, "identifier")?;
+            let type_name = p_cstring(params, "type_name")?;
+            let type_id = p_i32(params, "type_id")?;
+            let title = p_cstring(params, "title")?;
+            let body = p_cstring(params, "body")?;
+            let open_url = p_cstring(params, "open_url")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_send_notification(
+                    service,
+                    identifier.as_ptr(),
+                    type_name.as_ptr(),
+                    type_id,
+                    title.as_ptr(),
+                    body.as_ptr(),
+                    open_url.as_ptr(),
+                    &mut err,
+                )
+            };
+            finish_void(code, err)
+        }
+        "service.setClashMode" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mode = p_cstring(params, "mode")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_set_clash_mode(service, mode.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "service.setMitmCa" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let cert_pem = p_cstring(params, "cert_pem")?;
+            let key_pem = p_cstring(params, "key_pem")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_service_set_mitm_ca(service, cert_pem.as_ptr(), key_pem.as_ptr(), &mut err)
+            };
+            finish_void(code, err)
+        }
+        "service.setProcessingDirectory" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let directory = p_cstring(params, "directory")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_service_set_processing_directory(service, directory.as_ptr(), &mut err)
+            };
+            finish_void(code, err)
+        }
+        "service.setVpnLifecycle" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let state = p_i32(params, "state")?;
+            let routes_withdrawn = p_i32(params, "routes_withdrawn")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code =
+                unsafe { impl_set_vpn_lifecycle(service, state, routes_withdrawn, &mut err) };
+            finish_void(code, err)
+        }
+        "service.setWorkingDirectory" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let directory = p_cstring(params, "directory")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_service_set_working_directory(service, directory.as_ptr(), &mut err)
+            };
+            finish_void(code, err)
+        }
+        "service.start" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_service_start(service, &mut err) };
+            finish_void(code, err)
+        }
+        "service.startedAt" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out_scalar: i64 = 0;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_service_started_at(service, &mut out_scalar, &mut err) };
+            finish_started_at(code, out_scalar, err)
+        }
+        "service.status" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_status(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.stop" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_service_stop(service, &mut err) };
+            finish_void(code, err)
+        }
+        "service.updateDefaultInterface" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let interface_name = p_cstring(params, "interface_name")?;
+            let interface_index = p_i32(params, "interface_index")?;
+            let interface_type = p_i32(params, "interface_type")?;
+            let is_expensive = p_i32(params, "is_expensive")?;
+            let is_constrained = p_i32(params, "is_constrained")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_update_default_interface(
+                    service,
+                    interface_name.as_ptr(),
+                    interface_index,
+                    interface_type,
+                    is_expensive,
+                    is_constrained,
+                    &mut err,
+                )
+            };
+            finish_void(code, err)
+        }
+        "service.updateHostEnvironment" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let environment_json = p_cstring(params, "environment_json")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_update_host_environment(service, environment_json.as_ptr(), &mut err)
+            };
+            finish_void(code, err)
+        }
+        "service.urlTest" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let group = p_cstring(params, "group")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_urltest(service, group.as_ptr(), &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.writeLog" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let level = p_i32(params, "level")?;
+            let message = p_cstring(params, "message")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_write_log(service, level, message.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "ui.addConfigNodes" => {
+            let config = p_cstring(params, "config")?;
+            let nodes = p_cstring(params, "nodes")?;
+            let default_profile = p_i32(params, "default_profile")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_add_config_nodes(
+                    config.as_ptr(),
+                    nodes.as_ptr(),
+                    default_profile,
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.applyProviderSubscription" => {
+            let config = p_cstring(params, "config")?;
+            let provider = p_cstring(params, "provider")?;
+            let groups = p_cstring(params, "groups")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_apply_provider_subscription(
+                    config.as_ptr(),
+                    provider.as_ptr(),
+                    groups.as_ptr(),
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.applySubscriptionNodes" => {
+            let config = p_cstring(params, "config")?;
+            let subscription = p_cstring(params, "subscription")?;
+            let previous_tags = p_cstring(params, "previous_tags")?;
+            let default_profile = p_i32(params, "default_profile")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_apply_subscription_nodes(
+                    config.as_ptr(),
+                    subscription.as_ptr(),
+                    previous_tags.as_ptr(),
+                    default_profile,
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.clearDnsCache" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_service_ui_clear_dns_cache(service, &mut err) };
+            finish_void(code, err)
+        }
+        "ui.decodeProfileContent" => {
+            let data = p_bytes(params, "data_base64")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_decode_profile_content(data.as_ptr(), data.len(), &mut out, &mut err)
+            };
+            finish_string(code, out, err)
+        }
+        "ui.defaultConfig" => {
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_ui_default_config(&mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "ui.describeProfileModule" => {
+            let config = p_cstring(params, "config")?;
+            let id = p_cstring(params, "id")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_describe_profile_module(config.as_ptr(), id.as_ptr(), &mut out, &mut err)
+            };
+            finish_string(code, out, err)
+        }
+        "ui.describeProfileModulePanels" => {
+            let config = p_cstring(params, "config")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_describe_profile_module_panels(config.as_ptr(), &mut out, &mut err)
+            };
+            finish_string(code, out, err)
+        }
+        "ui.generateCaptureCa" => {
+            let public_key_der = p_bytes(params, "public_key_der_base64")?;
+            let (sign_fn, user_data) = match ctx.capture_sign {
+                Some((sign, user)) => (sign, user as *mut c_void),
+                None => (None, std::ptr::null_mut()),
+            };
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_generate_capture_ca(
+                    public_key_der.as_ptr(),
+                    public_key_der.len(),
+                    sign_fn,
+                    user_data,
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.listConfigProviders" => {
+            let config = p_cstring(params, "config")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code =
+                unsafe { impl_ui_list_config_providers(config.as_ptr(), &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "ui.listDnsTransports" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_service_ui_list_dns_transports(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "ui.listProviders" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_service_ui_list_providers(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "ui.parseNodes" => {
+            let content = p_cstring(params, "content")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_ui_parse_nodes(content.as_ptr(), &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "ui.preserveConfigNodes" => {
+            let previous = p_cstring(params, "previous")?;
+            let edited = p_cstring(params, "edited")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_preserve_config_nodes(
+                    previous.as_ptr(),
+                    edited.as_ptr(),
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.probeEndpoint" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let request = p_cstring(params, "request")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_service_ui_probe_endpoint(service, request.as_ptr(), &mut out, &mut err)
+            };
+            finish_string(code, out, err)
+        }
+        "ui.queryDns" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let request = p_cstring(params, "request")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code =
+                unsafe { impl_service_ui_query_dns(service, request.as_ptr(), &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "ui.readCaptureStatus" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_ui_read_capture_status(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "ui.readLanProxyListeners" => {
+            let config = p_cstring(params, "config")?;
+            let interface_addresses = p_cstring(params, "interface_addresses")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_read_lan_proxy_listeners(
+                    config.as_ptr(),
+                    interface_addresses.as_ptr(),
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.removeConfigNodes" => {
+            let config = p_cstring(params, "config")?;
+            let tags = p_cstring(params, "tags")?;
+            let default_profile = p_i32(params, "default_profile")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_remove_config_nodes(
+                    config.as_ptr(),
+                    tags.as_ptr(),
+                    default_profile,
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.removeProviderSubscription" => {
+            let config = p_cstring(params, "config")?;
+            let tag = p_cstring(params, "tag")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_remove_provider_subscription(
+                    config.as_ptr(),
+                    tag.as_ptr(),
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.removeRetiredCaptureOptions" => {
+            let config = p_cstring(params, "config")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_remove_retired_capture_options(config.as_ptr(), &mut out, &mut err)
+            };
+            finish_string(code, out, err)
+        }
+        "ui.retainSubscriptionNodes" => {
+            let config = p_cstring(params, "config")?;
+            let tags = p_cstring(params, "tags")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_retain_subscription_nodes(
+                    config.as_ptr(),
+                    tags.as_ptr(),
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.ruleSetUpdateTaskCreate" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let tag = p_cstring(params, "tag")?;
+            let mut out_task: *mut SbRuleSetUpdateTask = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_service_ui_rule_set_update_task_create(
+                    service,
+                    tag.as_ptr(),
+                    &mut out_task,
+                    &mut err,
+                )
+            };
+            finish_task(code, out_task as usize, err, HandleKind::RuleSetUpdateTask)
+        }
+        "ui.serviceWarpTaskCreate" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out_task: *mut SbWarpTask = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code =
+                unsafe { impl_service_ui_warp_task_create(service, &mut out_task, &mut err) };
+            finish_task(code, out_task as usize, err, HandleKind::WarpTask)
+        }
+        "ui.setConfigNode" => {
+            let config = p_cstring(params, "config")?;
+            let tag = p_cstring(params, "tag")?;
+            let node = p_cstring(params, "node")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_set_config_node(
+                    config.as_ptr(),
+                    tag.as_ptr(),
+                    node.as_ptr(),
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.setLanProxyEnabled" => {
+            let config = p_cstring(params, "config")?;
+            let enabled = p_i32(params, "enabled")?;
+            let initial_port = p_i32(params, "initial_port")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_set_lan_proxy_enabled(
+                    config.as_ptr(),
+                    enabled,
+                    initial_port,
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "ui.setScriptNotificationHandler" => set_script_notification_handler(params, ctx),
+        "ui.stopCapture" => {
+            // SAFETY: args converted above; out/err are local slots.
+            let code = impl_ui_stop_capture();
+            finish_code(code)
+        }
+        "ui.testRouteMatch" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let request = p_cstring(params, "request")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_service_ui_test_route_match(service, request.as_ptr(), &mut out, &mut err)
+            };
+            finish_string(code, out, err)
+        }
+        "ui.updateProvider" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let tag = p_cstring(params, "tag")?;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_service_ui_update_provider(service, tag.as_ptr(), &mut err) };
+            finish_void(code, err)
+        }
+        "warpTask.close" => {
+            let (task, _guard) = resolve_task(params, ctx, HandleKind::WarpTask)?;
+            // SAFETY: args converted above; out/err are local slots.
+            unsafe { impl_ui_warp_task_close(task as *mut SbWarpTask) };
+            Ok(json!({}))
+        }
+        "warpTask.create" => {
+            let mut out_task: *mut SbWarpTask = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_ui_warp_task_create(&mut out_task, &mut err) };
+            finish_task(code, out_task as usize, err, HandleKind::WarpTask)
+        }
+        "warpTask.destroy" => destroy_task(params, ctx, HandleKind::WarpTask),
+        "warpTask.register" => {
+            let (task, _guard) = resolve_task(params, ctx, HandleKind::WarpTask)?;
+            let name = p_cstring(params, "name")?;
+            let http_version = p_i32(params, "http_version")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_warp_task_register(
+                    task as *mut SbWarpTask,
+                    name.as_ptr(),
+                    http_version,
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        "warpTask.registerWireGuard" => {
+            let (task, _guard) = resolve_task(params, ctx, HandleKind::WarpTask)?;
+            let name = p_cstring(params, "name")?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe {
+                impl_ui_warp_task_register_wireguard(
+                    task as *mut SbWarpTask,
+                    name.as_ptr(),
+                    &mut out,
+                    &mut err,
+                )
+            };
+            finish_string(code, out, err)
+        }
+        _ => Err(HubError::new(
+            "method_not_found",
+            format!("unknown method: {method}"),
+            SBFFI_INVALID,
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Param conversion. Missing/wrong-typed params are
+// invalid_params (legacy code 2), like a null C argument.
+// ---------------------------------------------------------------------
+
+fn p_cstring(params: &Value, key: &str) -> Result<CString, HubError> {
+    let text = params
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| HubError::invalid_params(format!("param {key} must be a string")))?;
+    CString::new(text.replace('\0', " "))
+        .map_err(|_| HubError::invalid_params(format!("param {key} is not valid text")))
+}
+
+fn p_i32(params: &Value, key: &str) -> Result<i32, HubError> {
+    match params.get(key) {
+        Some(Value::Bool(value)) => Ok(i32::from(*value)),
+        Some(value) => value
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| HubError::invalid_params(format!("param {key} must be an integer"))),
+        None => Err(HubError::invalid_params(format!(
+            "param {key} must be an integer"
+        ))),
+    }
+}
+
+fn p_bytes(params: &Value, key: &str) -> Result<Vec<u8>, HubError> {
+    let text = params
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| HubError::invalid_params(format!("param {key} must be a base64 string")))?;
+    base64_decode(text)
+        .ok_or_else(|| HubError::invalid_params(format!("param {key} is not valid base64")))
+}
+
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let padding = chunk.iter().filter(|b| **b == b'=').count();
+        if padding > 2 {
+            return None;
+        }
+        let mut acc: u32 = 0;
+        for (index, byte) in chunk.iter().enumerate() {
+            let digit = if *byte == b'=' {
+                if index < 2 {
+                    return None;
+                }
+                0
+            } else {
+                value(*byte)?
+            };
+            acc = (acc << 6) | digit;
+        }
+        out.push((acc >> 16) as u8);
+        if padding < 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if padding < 1 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------
+// Handle resolution. Hub hosts name handles by id in params
+// (`service` / `task`); the shim passes its raw pointer in
+// the call context. Either way the call holds an in-flight
+// slot so destroy drains instead of freeing under it. A
+// missing/0 id resolves to a null pointer and the impl
+// decides (some are inert with no service, most error
+// invalid_argument exactly like a null C handle); an unknown
+// nonzero id is invalid_argument here.
+// ---------------------------------------------------------------------
+
+fn resolve_handle(
+    params: &Value,
+    key: &str,
+    raw: usize,
+    kind: HandleKind,
+) -> Result<(usize, Option<crate::hub::InFlightGuard>), HubError> {
+    if raw != 0 {
+        return Ok((raw, acquire_handle_ptr(raw, kind)));
+    }
+    match params.get(key) {
+        None | Some(Value::Null) => Ok((0, None)),
+        Some(value) => {
+            let id = value.as_u64().ok_or_else(|| {
+                HubError::invalid_params(format!("param {key} must be a handle id"))
+            })?;
+            if id == 0 {
+                return Ok((0, None));
+            }
+            acquire_handle(id, kind)
+                .map(|(ptr, guard)| (ptr, Some(guard)))
+                .ok_or_else(|| HubError::invalid_argument(format!("unknown {key} handle: {id}")))
+        }
+    }
+}
+
+fn resolve_service(
+    params: &Value,
+    ctx: &CallCtx,
+) -> Result<(*mut SbService, Option<crate::hub::InFlightGuard>), HubError> {
+    let (ptr, guard) = resolve_handle(params, "service", ctx.raw_service, HandleKind::Service)?;
+    Ok((ptr as *mut SbService, guard))
+}
+
+fn resolve_task(
+    params: &Value,
+    ctx: &CallCtx,
+    kind: HandleKind,
+) -> Result<(usize, Option<crate::hub::InFlightGuard>), HubError> {
+    resolve_handle(params, "task", ctx.raw_task, kind)
+}
+
+fn destroy_service(params: &Value, ctx: &CallCtx) -> HubResult {
+    let ptr = if ctx.raw_service != 0 {
+        match handle_id_of_ptr(ctx.raw_service) {
+            Some(id) => retire_handle(id, HandleKind::Service).unwrap_or(0),
+            None => ctx.raw_service,
+        }
+    } else {
+        match params.get("service").and_then(Value::as_u64) {
+            None | Some(0) => 0,
+            Some(id) => retire_handle(id, HandleKind::Service).ok_or_else(|| {
+                HubError::invalid_argument(format!("unknown service handle: {id}"))
+            })?,
+        }
+    };
+    if ptr != 0 {
+        // SAFETY: retired above, so no dispatch call is using
+        // it; destroyed exactly once.
+        unsafe { impl_service_destroy(ptr as *mut SbService) };
+    }
+    Ok(json!({}))
+}
+
+fn destroy_task(params: &Value, ctx: &CallCtx, kind: HandleKind) -> HubResult {
+    let ptr = if ctx.raw_task != 0 {
+        match handle_id_of_ptr(ctx.raw_task) {
+            Some(id) => retire_handle(id, kind).unwrap_or(0),
+            None => ctx.raw_task,
+        }
+    } else {
+        match params.get("task").and_then(Value::as_u64) {
+            None | Some(0) => 0,
+            Some(id) => retire_handle(id, kind)
+                .ok_or_else(|| HubError::invalid_argument(format!("unknown task handle: {id}")))?,
+        }
+    };
+    if ptr != 0 {
+        // SAFETY: retired above; destroyed exactly once.
+        unsafe {
+            match kind {
+                HandleKind::WarpTask => impl_ui_warp_task_destroy(ptr as *mut SbWarpTask),
+                HandleKind::HttpTask => impl_ui_http_task_destroy(ptr as *mut SbHttpTask),
+                HandleKind::RuleSetUpdateTask => {
+                    impl_ui_rule_set_update_task_destroy(ptr as *mut SbRuleSetUpdateTask)
+                }
+                HandleKind::Service => unreachable!(),
+            }
+        }
+    }
+    Ok(json!({}))
+}
+
+// ---------------------------------------------------------------------
+// Result finishing: capture the impl's out/err slots. The
+// error kind mirrors the legacy code (2 = invalid_argument,
+// anything else = error) and the message is the impl's own.
+// ---------------------------------------------------------------------
+
+fn take_out_string(ptr: *mut c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let text = cstr_to_string(ptr).unwrap_or_default();
+    // SAFETY: ptr came from write_out in the impl.
+    unsafe { impl_free_string(ptr) };
+    text
+}
+
+fn finish_error(code: i32, err: *mut c_char) -> HubError {
+    let message = take_out_string(err);
+    let message = if message.is_empty() {
+        format!("sing-box ffi error (code {code})")
+    } else {
+        message
+    };
+    if code == SBFFI_INVALID {
+        HubError::invalid_argument(message)
+    } else {
+        HubError::new("error", message, code)
+    }
+}
+
+fn finish_void(code: i32, err: *mut c_char) -> HubResult {
+    if code == SBFFI_OK {
+        take_out_string(err);
+        Ok(json!({}))
+    } else {
+        Err(finish_error(code, err))
+    }
+}
+
+fn finish_code(code: i32) -> HubResult {
+    if code == SBFFI_OK {
+        Ok(json!({}))
+    } else {
+        Err(HubError::new(
+            "error",
+            format!("sing-box ffi error (code {code})"),
+            code,
+        ))
+    }
+}
+
+fn finish_string(code: i32, out: *mut c_char, err: *mut c_char) -> HubResult {
+    if code == SBFFI_OK {
+        take_out_string(err);
+        Ok(Value::String(take_out_string(out)))
+    } else {
+        take_out_string(out);
+        Err(finish_error(code, err))
+    }
+}
+
+fn finish_bool(code: i32, value: i32, err: *mut c_char) -> HubResult {
+    if code == SBFFI_OK {
+        take_out_string(err);
+        Ok(json!({"value": value != 0}))
+    } else {
+        Err(finish_error(code, err))
+    }
+}
+
+fn finish_started_at(code: i32, value: i64, err: *mut c_char) -> HubResult {
+    if code == SBFFI_OK {
+        take_out_string(err);
+        Ok(json!({"started_at": value}))
+    } else {
+        Err(finish_error(code, err))
+    }
+}
+
+fn finish_task(code: i32, ptr: usize, err: *mut c_char, kind: HandleKind) -> HubResult {
+    if code == SBFFI_OK && ptr != 0 {
+        take_out_string(err);
+        Ok(json!({"task": register_handle(ptr, kind)}))
+    } else {
+        Err(finish_error(code, err))
+    }
+}
+
+fn create_callbacks(params: &Value, ctx: &CallCtx) -> Option<SbPlatformCallbacks> {
+    if let Some(callbacks) = ctx.platform_callbacks {
+        return Some(callbacks);
+    }
+    if params.get("platform").and_then(Value::as_str) == Some("none") {
+        return None;
+    }
+    platform_host()
+}
+
+fn finish_service_create(created: *mut SbService, err: *mut c_char, ctx: &CallCtx) -> HubResult {
+    if created.is_null() {
+        return Err(finish_error(SBFFI_ERROR, err));
+    }
+    take_out_string(err);
+    let id = register_handle(created as usize, HandleKind::Service);
+    // Hub-created services push log/clash_mode/select as
+    // events to subscribed sessions; shim-created services
+    // keep the platform callbacks' on_* fields. Record the
+    // handle id either way so event params can name it.
+    // SAFETY: just created, not yet shared.
+    let service = unsafe { &*created };
+    let mut inner = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+    inner.hub_handle = id;
+    if ctx.session.is_some() {
+        inner.event_sink = Some(Arc::new(move |topic: &str, mut params: Value| {
+            if let Some(object) = params.as_object_mut() {
+                object.insert("service".to_string(), json!(id));
+            }
+            emit_event(topic, params);
+        }));
+    }
+    Ok(json!({"service": id}))
+}
+
+fn set_script_notification_handler(params: &Value, ctx: &CallCtx) -> HubResult {
+    let (service, _guard) = resolve_service(params, ctx)?;
+    match ctx.script_handler {
+        // Shim path: record the C handler exactly as before
+        // (scripts are removed; it never fires).
+        Some((handler, user_data)) => {
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args from the shim; err is a local slot.
+            let code = unsafe {
+                impl_ui_set_script_notification_handler(
+                    service,
+                    handler,
+                    user_data as *mut c_void,
+                    &mut err,
+                )
+            };
+            finish_void(code, err)
+        }
+        // Hub path: script notifications are the
+        // `script_notification` event topic; subscribing is
+        // events.watch. Nothing to register here.
+        None => Ok(json!({"topic": "script_notification"})),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Hub-native methods.
+// ---------------------------------------------------------------------
+
+fn events_watch(params: &Value, ctx: &CallCtx, watch: bool) -> HubResult {
+    let session = ctx.session.as_ref().ok_or_else(|| {
+        HubError::new(
+            "unavailable",
+            "events.watch requires a hub session",
+            SBFFI_ERROR,
+        )
+    })?;
+    let topics: Vec<String> = params
+        .get("topics")
+        .and_then(Value::as_array)
+        .ok_or_else(|| HubError::invalid_params("param topics must be an array of strings"))?
+        .iter()
+        .map(|topic| {
+            topic
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| HubError::invalid_params("param topics must be strings"))
+        })
+        .collect::<Result<_, _>>()?;
+    for topic in &topics {
+        if topic != "*" && !EVENT_TOPICS.contains(&topic.as_str()) {
+            return Err(HubError::invalid_params(format!(
+                "unknown event topic: {topic} (available: {})",
+                EVENT_TOPICS.join(", ")
+            )));
+        }
+    }
+    if watch {
+        session.set_topics(&topics, &[]);
+        if topics.iter().any(|t| t == "status" || t == "*") {
+            start_status_ticker(params, session.clone());
+        }
+    } else {
+        session.set_topics(&[], &topics);
+    }
+    Ok(json!({"topics": session.topics()}))
+}
+
+/// Periodic `events.status` push (status + traffic totals)
+/// for one session, replacing any previous ticker. Stops
+/// when the session closes, the topic is unwatched, or the
+/// service goes away (one error event, then silence).
+fn start_status_ticker(params: &Value, session: Arc<crate::hub::Session>) {
+    let service = params.get("service").and_then(Value::as_u64).unwrap_or(0);
+    let interval_ms = params
+        .get("interval_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(1000)
+        .clamp(200, 60_000);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(interval_ms));
+        if session.is_closed() || !session.wants("status") {
+            return;
+        }
+        let ctx = CallCtx {
+            session: Some(session.clone()),
+            ..Default::default()
+        };
+        match dispatch("service.status", &json!({"service": service}), &ctx) {
+            Ok(Value::String(text)) => {
+                let status: Value =
+                    serde_json::from_str(&text).unwrap_or_else(|_| json!({"text": text}));
+                let message = json!({
+                    "jsonrpc": "2.0",
+                    "method": "events.status",
+                    "params": {"service": service, "status": status},
+                });
+                if !session.deliver(message.to_string().into_bytes()) {
+                    crate::hub::hub().close(session.id());
+                    return;
+                }
+            }
+            Ok(_) => return,
+            Err(error) => {
+                let message = json!({
+                    "jsonrpc": "2.0",
+                    "method": "events.status",
+                    "params": {"service": service, "error": error.message},
+                });
+                let _ = session.deliver(message.to_string().into_bytes());
+                session.set_topics(&[], &["status".to_string()]);
+                return;
+            }
+        }
+    });
+}
+
+fn tun_adopt_fd(params: &Value, ctx: &CallCtx) -> HubResult {
+    let (service, _guard) = resolve_service(params, ctx)?;
+    if service.is_null() {
+        return Err(HubError::invalid_argument("null service handle"));
+    }
+    let tag = params
+        .get("tag")
+        .and_then(Value::as_str)
+        .ok_or_else(|| HubError::invalid_params("param tag must be a string"))?
+        .to_string();
+    let fd_handle = params
+        .get("fd_handle")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| HubError::invalid_params("param fd_handle must be a handle id"))?;
+    #[cfg(unix)]
+    {
+        let fd = crate::hub::take_adopted_fd(fd_handle)
+            .ok_or_else(|| HubError::invalid_argument(format!("unknown fd handle: {fd_handle}")))?;
+        // SAFETY: resolved above and held by the in-flight
+        // guard for the duration of this call.
+        let service = unsafe { &*service };
+        service
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adopted_tun_fds
+            .insert(tag.clone(), fd);
+        Ok(json!({"tag": tag}))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (tag, fd_handle);
+        Err(HubError::new(
+            "unavailable",
+            "tun.adoptFd is only available on unix hosts",
+            SBFFI_ERROR,
+        ))
+    }
+}
