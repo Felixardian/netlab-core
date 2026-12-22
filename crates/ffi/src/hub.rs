@@ -396,7 +396,11 @@ impl Hub {
     }
 
     /// Queue one message on a session. Returns `false` when
-    /// the session does not exist. Dispatch runs on its own
+    /// the session does not exist or has already shut down
+    /// (receiver gone / outbox overflow): accepting the
+    /// message then would run dispatch and drop the
+    /// response, leaving the host waiter hanging with no
+    /// signal to reopen (E8). Dispatch runs on its own
     /// thread per request so a blocking method (urltest,
     /// start) never stalls other requests or event delivery
     /// on the same session; the response is delivered through
@@ -405,6 +409,10 @@ impl Hub {
         let Some(session) = self.session(session_id) else {
             return false;
         };
+        if session.is_closed() {
+            self.close(session_id);
+            return false;
+        }
         if message.len() > MAX_MESSAGE {
             let error = HubError::new(
                 "payload_too_large",
@@ -1244,5 +1252,38 @@ mod outbox_tests {
         wait_until("panicking receiver dropped", || {
             panic_dropped.load(Ordering::SeqCst)
         });
+    }
+
+    struct Accept;
+
+    impl Receiver for Accept {
+        fn deliver(&mut self, _message: Vec<u8>) -> bool {
+            true
+        }
+    }
+
+    /// E8: sending on a session whose outbox already shut
+    /// down (receiver gone / overflow) must return false so
+    /// the host reopens, instead of accepting the message,
+    /// running dispatch, and dropping the response — which
+    /// left the host waiter hanging with no signal.
+    #[test]
+    fn send_to_closed_session_returns_false() {
+        let hub = Hub {
+            sessions: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(0),
+        };
+        let id = hub.open(Box::new(Accept));
+        assert_ne!(id, 0);
+        let session = hub.session(id).expect("session registered");
+        session.shutdown();
+        assert!(
+            !hub.send(
+                id,
+                br#"{"jsonrpc":"2.0","id":1,"method":"core.version","params":{}}"#
+            ),
+            "send to closed session must refuse"
+        );
+        assert!(hub.session(id).is_none(), "closed session unregistered");
     }
 }
