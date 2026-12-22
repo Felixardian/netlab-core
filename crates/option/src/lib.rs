@@ -4276,4 +4276,23 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn legacy_sniff_timeout_zero_accepted_negative_rejected() {
+        // D-06: option/inbound.go zero-struct comparison.
+        for ok in ["\"0s\"", "\"-0s\"", "null"] {
+            parse(&format!(
+                r#"{{"inbounds":[{{"type":"socks","tag":"in","listen_port":1080,"sniff_timeout":{ok}}}]}}"#
+            ))
+            .unwrap_or_else(|e| panic!("{ok} rejected: {e}"));
+        }
+        for bad in ["\"5s\"", "\"-5s\""] {
+            assert!(
+                parse(&format!(
+                    r#"{{"inbounds":[{{"type":"socks","tag":"in","listen_port":1080,"sniff_timeout":{bad}}}]}}"#
+                ))
+                .is_err(),
+                "{bad} accepted"
+            );
+        }
+    }
 }

@@ -128,6 +128,23 @@ pub(crate) const LISTEN_KEYS: &[&str] = &[
     "udp_disable_domain_unmapping",
 ];
 
+/// D-06: official legacy check compares the whole
+/// InboundOptions struct to zero (option/inbound.go), so
+/// sniff_timeout zero ("0"/"0s"/0) is accepted while any
+/// non-zero value, negative included, is rejected.
+fn legacy_sniff_timeout_set(obj: &Map<String, Value>) -> bool {
+    match obj.get("sniff_timeout") {
+        None | Some(Value::Null) => false,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(v)) => {
+            let v = v.trim();
+            let unsigned = v.strip_prefix(['-', '+']).unwrap_or(v);
+            !unsigned.is_empty() && crate::parse_duration(unsigned).is_none_or(|d| !d.is_zero())
+        }
+        Some(_) => true,
+    }
+}
+
 pub(crate) fn parse_listen(
     obj: &Map<String, Value>,
     what: &str,
@@ -135,7 +152,7 @@ pub(crate) fn parse_listen(
     // option/inbound.go UnmarshalJSONContext legacy rejection.
     if get_bool(obj, "sniff")
         || get_bool(obj, "sniff_override_destination")
-        || obj.get("sniff_timeout").is_some_and(|v| !v.is_null())
+        || legacy_sniff_timeout_set(obj)
         || get_str(obj, "domain_strategy").is_some_and(|s| !s.is_empty())
         || get_bool(obj, "udp_disable_domain_unmapping")
     {
@@ -2153,7 +2170,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     }
     if get_bool(obj, "sniff")
         || get_bool(obj, "sniff_override_destination")
-        || obj.get("sniff_timeout").is_some_and(|v| !v.is_null())
+        || legacy_sniff_timeout_set(obj)
         || get_str(obj, "domain_strategy").is_some_and(|s| !s.is_empty())
         || get_bool(obj, "udp_disable_domain_unmapping")
     {
