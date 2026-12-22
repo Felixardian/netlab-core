@@ -33,7 +33,6 @@ impl Engine {
         self: &Arc<Self>,
         target: &Target,
     ) -> Result<PacketConn, CoreError> {
-        self.urltest_touch();
         let mut owned;
         let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
             match self.dns.dns_state.fakeip_reverse(ip) {
@@ -208,6 +207,8 @@ impl Engine {
         inbound: &str,
         depth: usize,
     ) -> Result<PacketConn, CoreError> {
+        // A6 Touch, same as dial_leaf_scoped.
+        self.urltest_touch_groups(&adapter::group_chain_snapshot());
         // Query-only ECH handler, same as dial_leaf_scoped:
         // QUIC outbounds fetch the config list on this path.
         // Boxed future type spelled out: the handler calls

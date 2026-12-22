@@ -299,10 +299,6 @@ impl adapter::TunnelContext for Engine {
         )
     }
 
-    fn urltest_touch(&self) {
-        self.group.urltest_touch();
-    }
-
     fn dial<'a>(
         &'a self,
         target: &'a Target,

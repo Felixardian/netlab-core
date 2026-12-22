@@ -51,8 +51,24 @@ impl Engine {
         if !self.is_endpoint(&tag) && self.kind_clone(&tag).is_none() {
             return Err(msg(format!("outbound not found: {tag}")));
         }
-        let leaf = self.resolve_group_network(&tag, 0, &target.network)?;
-        self.dial_leaf(&leaf, target, 0).await
+        // Group DialContext equivalent: resolve inside a
+        // GROUP_CHAIN scope so Touch (A6), dial-failure
+        // history deletion (A5) and interrupt registration
+        // see the resolved groups.
+        if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
+            let leaf = self.resolve_group_network(&tag, 0, &target.network)?;
+            return self.dial_leaf(&leaf, target, 0).await;
+        }
+        let chain = Arc::new(Mutex::new((Vec::new(), false)));
+        let engine = self.clone();
+        let stream = adapter::GROUP_CHAIN
+            .scope(chain.clone(), async move {
+                let leaf = engine.resolve_group_network(&tag, 0, &target.network)?;
+                engine.dial_leaf(&leaf, target, 0).await
+            })
+            .await?;
+        let groups = chain.lock().unwrap().0.clone();
+        Ok(self.wrap_group_stream(stream, &groups, false))
     }
 
     /// Packet connection through a named outbound (tools
@@ -79,10 +95,27 @@ impl Engine {
         if !self.is_endpoint(&tag) && self.kind_clone(&tag).is_none() {
             return Err(msg(format!("outbound not found: {tag}")));
         }
-        let leaf = self.resolve_group_network(&tag, 0, "udp")?;
-        let dst = UdpAddr::new(target.host.clone(), target.port);
-        self.listen_packet_leaf(&leaf, &dst, &target.inbound, 0)
-            .await
+        // Group ListenPacket equivalent, as dial_via_entry.
+        if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
+            let leaf = self.resolve_group_network(&tag, 0, "udp")?;
+            let dst = UdpAddr::new(target.host.clone(), target.port);
+            return self
+                .listen_packet_leaf(&leaf, &dst, &target.inbound, 0)
+                .await;
+        }
+        let chain = Arc::new(Mutex::new((Vec::new(), false)));
+        let engine = self.clone();
+        let conn = adapter::GROUP_CHAIN
+            .scope(chain.clone(), async move {
+                let leaf = engine.resolve_group_network(&tag, 0, "udp")?;
+                let dst = UdpAddr::new(target.host.clone(), target.port);
+                engine
+                    .listen_packet_leaf(&leaf, &dst, &target.inbound, 0)
+                    .await
+            })
+            .await?;
+        let groups = chain.lock().unwrap().0.clone();
+        Ok(self.wrap_group_packet(conn, &groups, false))
     }
 
     /// box.go PreStart (cmd_tools.go createPreStartedClient):
@@ -107,7 +140,6 @@ impl Engine {
         self: &Arc<Self>,
         target: &Target,
     ) -> Result<BoxStream, CoreError> {
-        self.urltest_touch();
         // FakeIP reverse mapping: route/dial by domain (dns/router.go).
         let mut owned;
         let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
@@ -208,7 +240,7 @@ impl Engine {
         matched_rule: Option<usize>,
         groups: &[String],
     ) -> Result<BoxStream, CoreError> {
-        self.urltest_touch();
+        self.urltest_touch_groups(groups);
         let route_tls = tls::tls::RouteTlsFragment {
             fragment: target.meta.tls_fragment,
             record_fragment: target.meta.tls_record_fragment,
@@ -253,7 +285,7 @@ impl Engine {
         matched_rule: Option<usize>,
         groups: &[String],
     ) -> Result<PacketConn, CoreError> {
-        self.urltest_touch();
+        self.urltest_touch_groups(groups);
         if target.meta.tls_spoof.is_some() {
             return Err(msg(
                 "route tls_spoof: TCP ClientHello injection only, not applicable to UDP",

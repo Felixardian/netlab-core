@@ -292,9 +292,6 @@ pub trait TunnelContext: Send + Sync {
     /// True when `tag` is a plain direct outbound with no
     /// detour (the only leaf that carries ICMP echo).
     fn is_plain_direct(&self, tag: &str) -> bool;
-    /// Touch URLTest activity (dial paths keep health
-    /// checking warm).
-    fn urltest_touch(&self);
     /// Routed dial (dial_accepted with no pre-match
     /// leaf).
     fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BoxStream, CoreError>>;

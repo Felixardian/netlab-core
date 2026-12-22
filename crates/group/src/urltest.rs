@@ -768,17 +768,63 @@ impl GroupManager {
             .unwrap_or_else(|| members[0].clone())
     }
 
-    /// Touch all urltest groups (dial activity) and make sure their
-    /// background loops run. Official Touch is per-group on dial; we do
-    /// not track the dial path here, so all groups are touched.
-    pub fn urltest_touch(self: &Arc<Self>) {
+    /// A6: protocol/group/urltest.go Touch — per-group, on
+    /// that group's DialContext/ListenPacket/AttachConnection
+    /// only. Touching every group on any dial kept every
+    /// idle_timeout from ever expiring. `chain` is the group
+    /// chain resolved for this dial; only urltest/loadbalance
+    /// groups in it are touched (nested detour groups touch
+    /// when their own leaf dial is entered, as upstream).
+    pub fn urltest_touch_groups(self: &Arc<Self>, chain: &[String]) {
+        for tag in chain {
+            if let Some(state) = self.urltest.get(tag) {
+                *state.last_active.lock().unwrap() = Instant::now();
+                self.urltest_ensure_loop(tag.clone(), state.clone(), true);
+            }
+            if let Some(state) = self.loadbalance.get(tag) {
+                *state.last_active.lock().unwrap() = Instant::now();
+                self.loadbalance_ensure_loop(tag.clone(), state.clone(), true);
+            }
+        }
+    }
+
+    /// protocol/group/urltest.go PostStart: mark started,
+    /// lastActive = now, one initial CheckOutbounds(false).
+    /// No ticker until the first Touch (dial), so an
+    /// undialed group does not keep rechecking until
+    /// idle_timeout.
+    pub fn urltest_post_start(self: &Arc<Self>) {
         for (tag, state) in &self.urltest {
             *state.last_active.lock().unwrap() = Instant::now();
-            self.urltest_ensure_loop(tag.clone(), state.clone(), true);
+            let weak = Arc::downgrade(self);
+            let tag = tag.clone();
+            let state = state.clone();
+            runtime::spawn_scoped(async move {
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                let _ = manager.urltest_run(&tag, &state, false, None, None).await;
+            });
         }
         for (tag, state) in &self.loadbalance {
             *state.last_active.lock().unwrap() = Instant::now();
-            self.loadbalance_ensure_loop(tag.clone(), state.clone(), true);
+            let weak = Arc::downgrade(self);
+            let tag = tag.clone();
+            let state = state.clone();
+            runtime::spawn_scoped(async move {
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                let _ = manager
+                    .loadbalance_run(&tag, &state, false, None, None)
+                    .await;
+            });
         }
     }
 
@@ -826,9 +872,10 @@ impl GroupManager {
                         state.recheck_pending.store(false, Ordering::SeqCst);
                         return;
                     };
-                    *state.last_active.lock().unwrap() = Instant::now();
+                    // InterfaceUpdated CheckOutbounds(true)
+                    // does not Touch: no lastActive update, no
+                    // ticker start (urltest.go InterfaceUpdated).
                     let _ = manager.urltest_run(&tag, &state, true, None, None).await;
-                    manager.urltest_ensure_loop(tag.clone(), state.clone(), false);
                     if !state.recheck_pending.load(Ordering::SeqCst) {
                         return;
                     }
@@ -905,15 +952,12 @@ impl GroupManager {
         group: &str,
     ) -> Result<HashMap<String, u16>, CoreError> {
         if let Some(state) = self.urltest.get(group).cloned() {
-            *state.last_active.lock().unwrap() = Instant::now();
             // Manual URLTest(ctx) is force=true with no overall
             // deadline (protocol/group/urltest.go URLTest).
-            // The background loop is ensured after, not
-            // before: starting it first would make this run
-            // lose the checking race to the loop's initial
-            // check and return the official empty result.
+            // It does not Touch: no lastActive update and no
+            // ticker start, so a manual check alone does not
+            // keep the group rechecking past idle_timeout.
             let (snapshot, _) = self.urltest_run(group, &state, true, None, None).await?;
-            self.urltest_ensure_loop(group.to_string(), state.clone(), false);
             return Ok(snapshot);
         }
         // libbox URLTest(ctx, group): selector/loadbalance groups
@@ -1745,11 +1789,10 @@ impl GroupManager {
             .get(group)
             .ok_or_else(|| msg(format!("{group} is not a loadbalance group")))?
             .clone();
-        *state.last_active.lock().unwrap() = Instant::now();
+        // Manual check does not Touch (see urltest_check).
         let (snapshot, _) = self
             .loadbalance_run(group, &state, true, None, None)
             .await?;
-        self.loadbalance_ensure_loop(group.to_string(), state.clone(), false);
         Ok(snapshot)
     }
 

@@ -1210,3 +1210,90 @@ async fn dial_failure_deletes_history_and_reselects() {
     let n = stream.read(&mut buf).await.unwrap();
     assert!(n > 0);
 }
+
+/// A6: Touch is per-group (protocol/group/urltest.go
+/// DialContext/ListenPacket/AttachConnection Touch only
+/// their own group; PostStart runs one initial check and
+/// starts no ticker). Traffic through one group must not
+/// keep another group's idle_timeout from expiring.
+#[tokio::test]
+async fn touch_only_touches_dialed_group() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn counting_probe() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if buf[..n].starts_with(b"HEAD") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        (addr, count)
+    }
+    let (probe1, count1) = counting_probe().await;
+    let (probe2, count2) = counting_probe().await;
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"urltest","tag":"auto1","outbounds":["direct"],
+              "url":"http://127.0.0.1:{}/","interval":"250ms","idle_timeout":"750ms"}},
+            {{"type":"urltest","tag":"auto2","outbounds":["direct"],
+              "url":"http://127.0.0.1:{}/","interval":"250ms","idle_timeout":"750ms"}},
+            {{"type":"direct","tag":"direct"}}],
+           "route":{{"final":"auto1"}}}}"#,
+        probe1.port(),
+        probe2.port()
+    );
+    let engine = engine(&json);
+    engine.start_inbounds().await.unwrap();
+    // PostStart initial check probes both groups once.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while count1.load(Ordering::SeqCst) == 0 || count2.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "initial checks");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Keep dialing through auto1 only, well past auto2's
+    // idle_timeout: auto1 keeps rechecking, auto2 must not.
+    let target = singbox::Target {
+        host: "127.0.0.1".into(),
+        port: probe1.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    for _ in 0..10 {
+        let mut stream = engine.dial(&target).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf).await.unwrap();
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        count1.load(Ordering::SeqCst) >= 3,
+        "dialed group keeps rechecking: {}",
+        count1.load(Ordering::SeqCst)
+    );
+    assert!(
+        count2.load(Ordering::SeqCst) <= 2,
+        "undialed group must idle out, probes={}",
+        count2.load(Ordering::SeqCst)
+    );
+    engine.close_tasks();
+}

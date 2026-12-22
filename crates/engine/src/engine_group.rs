@@ -178,8 +178,12 @@ impl Engine {
         )
     }
 
-    pub(crate) fn urltest_touch(self: &Arc<Self>) {
-        self.group.urltest_touch();
+    pub(crate) fn urltest_touch_groups(self: &Arc<Self>, chain: &[String]) {
+        self.group.urltest_touch_groups(chain);
+    }
+
+    pub(crate) fn urltest_post_start(self: &Arc<Self>) {
+        self.group.urltest_post_start();
     }
 
     /// A5: leaf dial/listen failure inside a group chain

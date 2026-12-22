@@ -44,6 +44,10 @@ impl Engine {
         target: &Target,
         depth: usize,
     ) -> Result<BoxStream, CoreError> {
+        // A6 Touch: groups resolved for this dial so far
+        // (route chain; detour groups touch at their own
+        // inner leaf dial entry).
+        self.urltest_touch_groups(&adapter::group_chain_snapshot());
         // Internal dial (detour/probe/dns): registers under the
         // groups it resolves so a selection switch interrupts it
         // even without interrupt_exist_connections.

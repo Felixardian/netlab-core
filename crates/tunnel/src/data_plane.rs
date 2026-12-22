@@ -207,7 +207,6 @@ impl TunnelManager {
         accepted: Option<AcceptedUdp>,
         user: Option<String>,
     ) -> Result<(), CoreError> {
-        self.host().urltest_touch();
         // route/splice.go packetTimeout: a route-action
         // udp_timeout wins outright; else the protocol timeout
         // caps the inbound session timeout.
@@ -380,7 +379,6 @@ impl TunnelManager {
             }
             return Ok(());
         }
-        self.host().urltest_touch();
         let timeout = match crate::udp::protocol_timeout(dst.port) {
             Some(protocol) => timeout.min(protocol),
             None => timeout,

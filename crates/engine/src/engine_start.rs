@@ -257,7 +257,7 @@ impl Engine {
         // PostStart: urltest/loadbalance initial checks, now
         // that TUN + inbounds are up and egress protect() applies
         // to an established VPN.
-        self.urltest_touch();
+        self.urltest_post_start();
         // Official box.go logs started only after every stage
         // (services/endpoints/inbounds) is bound; readiness
         // probes key on this line.
