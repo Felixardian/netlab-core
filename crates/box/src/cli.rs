@@ -356,7 +356,7 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
         // open_tun callback and error explicitly without one.
         #[cfg(target_os = "linux")]
         let platform_ref: Option<std::sync::Arc<dyn adapter::TunPlatform>> = Some(
-            std::sync::Arc::new(engine::linux_tun::LinuxTunPlatform::default()),
+            std::sync::Arc::new(platform::linux_tun::LinuxTunPlatform::default()),
         );
         #[cfg(target_os = "macos")]
         let platform_ref: Option<std::sync::Arc<dyn adapter::TunPlatform>> = Some(

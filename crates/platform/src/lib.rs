@@ -4,10 +4,33 @@
 //! Socket construction moved to `net` in Phase 2a;
 //! `DialerOptions`/`BindAddress` definitions sank to
 //! `common` (re-exported here for compatibility).
+//!
+//! Phase 3h: the platform residuals left in `engine` moved
+//! here as pure platform operations — Linux TUN device /
+//! routes (`linux_tun`), `auto_redirect` netfilter stage,
+//! network-namespace holder operations (`netns`),
+//! `set_system_proxy` (`system_proxy`), neighbor/DHCP-lease
+//! lookup (`neighbor`) and the packet-IO offload primitives
+//! (`packet_io`, sank from `net` so `linux_tun` does not
+//! create a platform->net cycle; `net::packet_io` re-exports
+//! it). Orchestration (when to start, holder registry,
+//! guard restore order, logging) stays in `engine`.
+//! `adapter`/`option` are transitional dependencies of the
+//! moved TUN/auto_redirect/netns code (TunOptions and the
+//! adapter TUN contracts), to be narrowed at the Builder
+//! stage like the other domains' option dependencies.
 
+#[cfg(target_os = "linux")]
+pub mod auto_redirect;
 pub mod dbus;
 pub mod egress;
+#[cfg(target_os = "linux")]
+pub mod linux_tun;
+pub mod neighbor;
+pub mod netns;
+pub mod packet_io;
 pub mod platform;
+pub mod system_proxy;
 pub mod tun_platform;
 
 pub use common::{BindAddress, DialerOptions};

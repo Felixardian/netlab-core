@@ -74,7 +74,7 @@
 //! namespace (Linux setns, upstream listenNetworkNamespace;
 //! non-Linux errors explicitly). On Linux the device itself
 //! is created/configured inside the namespace by
-//! `engine::linux_tun` (sing-tun `netns_linux.go`).
+//! `platform::linux_tun` (sing-tun `netns_linux.go`).
 //!
 //! Explicit deviations / unimplemented (error, never silent):
 //! - Platform side effects split in two: host-applied fields

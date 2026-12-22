@@ -32,17 +32,21 @@
 //! interrupts existing connections per common/interrupt
 //! (internal always, external only with
 //! interrupt_exist_connections).
+//! Phase 3h convergence: platform residuals
+//! (auto_redirect/linux_tun/netns operations/system_proxy/
+//! neighbor lookup) live in crates/platform and the tor
+//! outbound in crates/proto::outbound::tor; what remains
+//! here is the composition root — Builder/Registry/DI
+//! (engine_construct + the dial/packet leaf factories +
+//! dynamic-node/endpoint registries), Instance state
+//! (engine_state), Lifecycle/Reload/Shutdown orchestration
+//! (engine_start/inbounds/netns latch) and the per-domain
+//! context/host trait impls that inject each manager.
 //! Deviation (explicit): detours pre-resolved outside dial_leaf
 //! in the dns/group domains do not register for interruption.
 
-#[cfg(target_os = "linux")]
-pub mod auto_redirect;
 pub mod inbounds;
-#[cfg(target_os = "linux")]
-pub mod linux_tun;
-pub mod netns;
-pub mod system_proxy;
-pub mod tor;
+mod netns;
 
 pub use adapter::RouteDecision;
 

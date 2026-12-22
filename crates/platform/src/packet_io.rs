@@ -19,7 +19,7 @@
 //! offload probed and disabled on EINVAL/EIO/EOPNOTSUPP).
 //!
 //! This module is platform-neutral and pure: the Linux TUN
-//! pump in `engine::linux_tun` owns the fd syscalls
+//! pump in `platform::linux_tun` owns the fd syscalls
 //! (IFF_VNET_HDR, TUNSETOFFLOAD), the TUN stack task owns
 //! batching and per-queue engines. Android/host fd paths do
 //! not use virtio headers (the host fd has no IFF_VNET_HDR),

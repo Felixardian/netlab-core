@@ -4,7 +4,10 @@
 //! packet-IO offload helpers. Host hooks stay in
 //! `platform`; protocol handshakes stay in `proto`.
 
-pub mod packet_io;
+/// Packet-IO offload primitives live in `platform`
+/// (Phase 3h, avoids a platform->net cycle for the Linux
+/// TUN pump); re-exported so `net::packet_io` paths stay.
+pub use platform::packet_io;
 pub mod socket;
 
 pub use socket::{

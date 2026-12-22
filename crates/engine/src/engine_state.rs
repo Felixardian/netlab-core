@@ -68,8 +68,9 @@ pub(crate) struct ProtoCacheState {
         Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessDecryption>>>>,
     pub(crate) ssh_clients: Mutex<HashMap<String, Arc<ssh::SshClient>>>,
     pub(crate) snell_clients: Mutex<HashMap<String, Arc<snell::SnellClient>>>,
-    pub(crate) tor_clients:
-        tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<tor::TorClient>>>>>,
+    pub(crate) tor_clients: tokio::sync::Mutex<
+        HashMap<String, Arc<tokio::sync::OnceCell<Arc<proto::outbound::tor::TorClient>>>>,
+    >,
     pub(crate) naive_clients: Mutex<HashMap<String, Arc<naive::NaiveClient>>>,
     pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
     pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<dyn adapter::Endpoint>>>,
@@ -86,11 +87,11 @@ pub(crate) struct PlatformState {
     /// created unshare holders, Initialize-stage latch.
     pub(crate) netns_error: Mutex<Option<String>>,
     pub(crate) netns_holder_args: Mutex<Vec<String>>,
-    pub(crate) netns_holders: Mutex<Vec<netns::NetnsHolder>>,
+    pub(crate) netns_holders: Mutex<Vec<platform::netns::NetnsHolder>>,
     pub(crate) netns_started: Mutex<bool>,
     /// Applied `set_system_proxy` guards (mixed/http inbounds,
     /// IN-17); restored in reverse order on stop/drop.
-    pub(crate) system_proxies: Mutex<Vec<system_proxy::SystemProxyGuard>>,
+    pub(crate) system_proxies: Mutex<Vec<platform::system_proxy::SystemProxyGuard>>,
     pub(crate) owner_finder: Mutex<Option<adapter::OwnerFinder>>,
     pub(crate) owner_cache: Mutex<HashMap<adapter::OwnerCacheKey, adapter::OwnerCacheValue>>,
 }
@@ -102,75 +103,6 @@ pub(crate) struct PlatformState {
 // with_exchange_dial_guard live in adapter (Phase 3c)
 // so the dns crate and the engine dial path share one
 // recursion depth (cap 48, unchanged).
-
-/// option/direct.go proxy_protocol: write PROXY protocol
-/// v1 (text) or v2 (binary) header for the inbound source.
-pub(crate) async fn write_proxy_protocol(
-    stream: &mut BoxStream,
-    version: u16,
-    target: &Target,
-    dst: Option<std::net::SocketAddr>,
-) -> Result<(), CoreError> {
-    let src_ip = target
-        .meta
-        .source_ip
-        .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
-    let src_port = target.meta.source_port.unwrap_or(0);
-    let (dst_ip, dst_port) = match dst {
-        Some(addr) => (addr.ip(), addr.port()),
-        None => (
-            target
-                .meta
-                .destination_ips
-                .first()
-                .copied()
-                .or_else(|| target.host.parse().ok())
-                .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])),
-            target.port,
-        ),
-    };
-    let header: Vec<u8> = match version {
-        1 => match (src_ip, dst_ip) {
-            (std::net::IpAddr::V4(_), std::net::IpAddr::V4(_)) => {
-                format!("PROXY TCP4 {src_ip} {dst_ip} {src_port} {dst_port}\r\n").into_bytes()
-            }
-            (std::net::IpAddr::V6(_), std::net::IpAddr::V6(_)) => {
-                format!("PROXY TCP6 {src_ip} {dst_ip} {src_port} {dst_port}\r\n").into_bytes()
-            }
-            _ => b"PROXY UNKNOWN\r\n".to_vec(),
-        },
-        _ => {
-            let mut out = Vec::new();
-            out.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
-            out.push(0x21); // version 2, PROXY command
-            match (src_ip, dst_ip) {
-                (std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst)) => {
-                    out.push(0x11);
-                    out.extend_from_slice(&12u16.to_be_bytes());
-                    out.extend_from_slice(&src.octets());
-                    out.extend_from_slice(&dst.octets());
-                }
-                (std::net::IpAddr::V6(src), std::net::IpAddr::V6(dst)) => {
-                    out.push(0x21);
-                    out.extend_from_slice(&36u16.to_be_bytes());
-                    out.extend_from_slice(&src.octets());
-                    out.extend_from_slice(&dst.octets());
-                }
-                _ => {
-                    out.push(0x00);
-                    out.extend_from_slice(&0u16.to_be_bytes());
-                    stream.write_all(&out).await?;
-                    return Ok(());
-                }
-            }
-            out.extend_from_slice(&src_port.to_be_bytes());
-            out.extend_from_slice(&dst_port.to_be_bytes());
-            out
-        }
-    };
-    stream.write_all(&header).await?;
-    Ok(())
-}
 
 /// HTTP outbound dial parts captured by the connect/http3
 /// closures (protocol/http/outbound.go).

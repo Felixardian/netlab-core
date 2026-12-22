@@ -696,7 +696,7 @@ impl Engine {
             _ => None,
         };
         if let (Some(socks), Some(addr)) = (system_proxy, started) {
-            let guard = crate::system_proxy::apply(addr, socks)?;
+            let guard = platform::system_proxy::apply(addr, socks)?;
             self.platform.system_proxies.lock().unwrap().push(guard);
         }
         Ok(started)

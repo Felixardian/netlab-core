@@ -103,7 +103,7 @@ impl Engine {
                 .any(route::dns_rule_needs_gateway_mac);
         // box.New: netns manager construction validates declared
         // namespaces and publishes the ResolvePath table.
-        let netns_error = netns::construct_network_namespaces(&options);
+        let netns_error = platform::netns::construct_network_namespaces(&options);
         // box.New: certificate store construction (eager load
         // for non-system/custom/Android) and registration in
         // the box context, so pre-start dials (tools
@@ -458,8 +458,10 @@ impl Engine {
             && (target.meta.source_mac_address.is_none() || target.meta.source_hostname.is_none())
         {
             if let Some(source_ip) = target.meta.source_ip {
-                let (mac, hostname) =
-                    neighbor_lookup(source_ip, &self.options.route.dhcp_lease_files);
+                let (mac, hostname) = platform::neighbor::neighbor_lookup(
+                    source_ip,
+                    &self.options.route.dhcp_lease_files,
+                );
                 if target.meta.source_mac_address.is_none() {
                     target.meta.source_mac_address = mac;
                 }

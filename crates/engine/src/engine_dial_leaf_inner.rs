@@ -95,7 +95,13 @@ impl Engine {
                     let leaf = self.resolve_group(&detour, 0)?;
                     let mut stream = Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await?;
                     if proxy_protocol != 0 {
-                        write_proxy_protocol(&mut stream, proxy_protocol, target, None).await?;
+                        proto::outbound::direct::write_proxy_protocol(
+                            &mut stream,
+                            proxy_protocol,
+                            target,
+                            None,
+                        )
+                        .await?;
                     }
                     return Ok(stream);
                 }
@@ -133,7 +139,13 @@ impl Engine {
                         let mut stream: BoxStream = Box::pin(stream);
                         if proxy_protocol != 0 {
                             let dst = peer;
-                            write_proxy_protocol(&mut stream, proxy_protocol, target, dst).await?;
+                            proto::outbound::direct::write_proxy_protocol(
+                                &mut stream,
+                                proxy_protocol,
+                                target,
+                                dst,
+                            )
+                            .await?;
                         }
                         Ok(stream)
                     }
@@ -871,7 +883,7 @@ impl Engine {
                 detour,
                 domain_resolver,
             }) => {
-                let params = tor::TorParams {
+                let params = proto::outbound::tor::TorParams {
                     executable_path: executable_path.clone(),
                     extra_args: extra_args.clone(),
                     data_directory: data_directory.clone(),
@@ -879,7 +891,7 @@ impl Engine {
                     detour: detour.clone(),
                     domain_resolver: domain_resolver.is_some(),
                 };
-                let tor_backend = tor::validate(&params)?;
+                let tor_backend = proto::outbound::tor::validate(&params)?;
                 let cell = {
                     let mut clients = self.proto_cache.tor_clients.lock().await;
                     clients
@@ -888,10 +900,10 @@ impl Engine {
                         .clone()
                 };
                 let client = cell
-                    .get_or_try_init(|| tor::start(&tor_backend))
+                    .get_or_try_init(|| proto::outbound::tor::start(&tor_backend))
                     .await?
                     .clone();
-                tor::dial(&client, target).await
+                proto::outbound::tor::dial(&client, target).await
             }
             Some(OutboundKind::Bridge { .. }) => Err(msg("only L3 traffic is supported by bridge")),
             Some(_) => {

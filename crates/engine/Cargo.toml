@@ -49,37 +49,10 @@ tunnel = { path = "../tunnel", package = "sing-box-tunnel" }
 service = { path = "../service", package = "sing-box-service" }
 tls = { path = "../tls", package = "sing-box-tls" }
 quic = { path = "../quic", package = "sing-box-quic" }
-netstack = { path = "../netstack", package = "sing-box-netstack" }
 proto = { path = "../proto", package = "sing-box-proto" }
 endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
 tokio = { workspace = true }
-regex = { workspace = true }
-rustls = { workspace = true }
-tokio-rustls = { workspace = true }
-flate2 = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = "0.9"
-rcgen = { workspace = true }
-sha1 = { workspace = true }
-sha2 = { workspace = true }
-md-5 = { workspace = true }
-h2 = { workspace = true }
 http = { workspace = true }
-bytes = { workspace = true }
 quinn = { workspace = true }
-h3 = { workspace = true }
-h3-quinn = { workspace = true }
-crypto_box = { workspace = true }
-getrandom = { workspace = true }
-x25519-dalek = { workspace = true }
-brotli = { workspace = true }
-zstd = { workspace = true }
-jiff = { workspace = true }
-x509-parser = { workspace = true }
-aws-lc-rs = { workspace = true }
-arti-client = { workspace = true }
-tor-rtcompat = { workspace = true }
-
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-libc = "0.2"
 

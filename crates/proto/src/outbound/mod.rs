@@ -1,5 +1,6 @@
 pub mod anytls;
 pub mod cns;
+pub mod direct;
 pub mod encryption;
 pub mod group;
 pub mod naive;
@@ -10,6 +11,7 @@ pub mod snell;
 pub mod snell_shaped;
 pub mod socks;
 pub mod ssh;
+pub mod tor;
 pub mod udp;
 pub mod vision;
 pub mod vmess;

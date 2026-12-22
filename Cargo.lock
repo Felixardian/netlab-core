@@ -5114,28 +5114,9 @@ dependencies = [
 name = "sing-box-engine"
 version = "0.1.0"
 dependencies = [
- "arti-client",
- "aws-lc-rs",
- "brotli",
- "bytes",
- "crypto_box",
- "flate2",
- "getrandom 0.3.4",
- "h2",
- "h3",
- "h3-quinn",
  "http",
- "jiff 0.2.46",
- "libc",
- "md-5",
  "quinn",
- "rcgen",
- "regex",
- "rustls",
  "serde_json",
- "serde_yaml",
- "sha1 0.10.7",
- "sha2 0.10.9",
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-dns",
@@ -5143,7 +5124,6 @@ dependencies = [
  "sing-box-group",
  "sing-box-http-client",
  "sing-box-net",
- "sing-box-netstack",
  "sing-box-option",
  "sing-box-platform",
  "sing-box-proto",
@@ -5155,11 +5135,6 @@ dependencies = [
  "sing-box-transport",
  "sing-box-tunnel",
  "tokio",
- "tokio-rustls",
- "tor-rtcompat",
- "x25519-dalek 2.0.1",
- "x509-parser",
- "zstd 0.13.6",
 ]
 
 [[package]]
@@ -5250,7 +5225,10 @@ name = "sing-box-platform"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "sing-box-adapter",
  "sing-box-common",
+ "sing-box-netstack",
+ "sing-box-option",
  "tokio",
 ]
 
@@ -5261,6 +5239,7 @@ dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
  "argon2",
+ "arti-client",
  "blake2 0.10.6",
  "blake3",
  "bytes",
@@ -5299,6 +5278,7 @@ dependencies = [
  "sing-box-tunnel",
  "tokio",
  "tokio-rustls",
+ "tor-rtcompat",
  "x25519-dalek 2.0.1",
 ]
 

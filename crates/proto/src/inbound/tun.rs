@@ -112,7 +112,7 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         // handed over by the host), so each packet is still
         // one write — writev would merge them into a single
         // packet. GSO/GRO applies to the Linux-owned TUN in
-        // engine::linux_tun, as upstream enables it only
+        // platform::linux_tun, as upstream enables it only
         // without a platform interface.
         // A single oversized packet (EMSGSIZE) drops alone;
         // it must not kill the writer thread and with it the
