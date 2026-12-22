@@ -559,6 +559,17 @@ async fn read_smux_frame(
     Ok((kind, stream_id, payload))
 }
 
+/// Largest yamux data frame we accept: the 256KiB stream
+/// window (hashicorp/yamux mux.go DefaultConfig
+/// MaxStreamWindowSize = initialStreamWindow; stream.go
+/// readData rejects data beyond the receive window with
+/// ErrRecvWindowExceeded). A compliant peer never sends a
+/// frame larger than the window we advertise, so anything
+/// bigger is a protocol error, rejected from the header
+/// before allocating the advertised length (C-TR-7: the
+/// length field alone must not drive a 4GiB pre-allocation).
+const YAMUX_MAX_FRAME_LENGTH: usize = 256 * 1024;
+
 async fn read_yamux_frame(
     rd: &mut tokio::io::ReadHalf<BoxStream>,
 ) -> Result<(FrameKind, u32, Vec<u8>), CoreError> {
@@ -568,6 +579,11 @@ async fn read_yamux_frame(
     let flags = u16::from_be_bytes([header[2], header[3]]);
     let stream_id = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
     let length = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if frame_type == 0 && length > YAMUX_MAX_FRAME_LENGTH {
+        return Err(msg(format!(
+            "yamux data frame too large: {length} > {YAMUX_MAX_FRAME_LENGTH}"
+        )));
+    }
     let mut payload = Vec::new();
     if frame_type == 0 && length > 0 {
         payload = vec![0u8; length];
@@ -1427,5 +1443,66 @@ mod brutal_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mux_hardening_tests {
+    use super::*;
+
+    fn yamux_header(frame_type: u8, flags: u16, stream_id: u32, length: u32) -> [u8; 12] {
+        let mut header = [0u8; 12];
+        header[1] = frame_type;
+        header[2..4].copy_from_slice(&flags.to_be_bytes());
+        header[4..8].copy_from_slice(&stream_id.to_be_bytes());
+        header[8..12].copy_from_slice(&length.to_be_bytes());
+        header
+    }
+
+    /// C-TR-7: a data frame header advertising more than the
+    /// 256KiB stream window must be rejected from the header
+    /// alone, before any payload allocation or read. The peer
+    /// sends no payload at all: the old code pre-allocated the
+    /// advertised length (up to 4GiB) and blocked in read_exact.
+    #[tokio::test]
+    async fn yamux_oversized_frame_rejected_before_allocation() {
+        for length in [256 * 1024 + 1, u32::MAX] {
+            let (mut peer, local) = tokio::io::duplex(1024);
+            let local: BoxStream = Box::pin(local);
+            let (mut rd, _wr) = tokio::io::split(local);
+            peer.write_all(&yamux_header(0, 0, 1, length))
+                .await
+                .unwrap();
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(2), read_yamux_frame(&mut rd))
+                    .await
+                    .expect("oversized frame must error from the header, not block on payload");
+            let error = result.err().expect("oversized frame must error");
+            assert!(error.to_string().contains("frame too large"), "{error}");
+            drop(peer);
+        }
+    }
+
+    /// C-TR-7 boundary: a frame exactly at the 256KiB window
+    /// is legitimate and still delivered intact.
+    #[tokio::test]
+    async fn yamux_max_window_frame_accepted() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let local: BoxStream = Box::pin(local);
+        let (mut rd, _wr) = tokio::io::split(local);
+        let payload = vec![0x5au8; 256 * 1024];
+        let writer = tokio::spawn(async move {
+            peer.write_all(&yamux_header(0, 0, 1, payload.len() as u32))
+                .await
+                .unwrap();
+            peer.write_all(&payload).await.unwrap();
+            peer
+        });
+        let (kind, stream_id, data) = read_yamux_frame(&mut rd).await.unwrap();
+        assert!(matches!(kind, FrameKind::Data));
+        assert_eq!(stream_id, 1);
+        assert_eq!(data.len(), 256 * 1024);
+        assert!(data.iter().all(|b| *b == 0x5a));
+        let _peer = writer.await.unwrap();
     }
 }
