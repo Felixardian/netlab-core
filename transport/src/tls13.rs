@@ -34,6 +34,12 @@
 //!   extension), GREASE ECH only (no real ECH), no delegated credentials /
 //!   record-size-limit handling beyond advertising, extension
 //!   payloads for SCT/OCSP/status_request are the common forms.
+//! - compress_certificate (27) is not advertised: this backend
+//!   cannot decode a CompressedCertificate (no brotli/zlib
+//!   decoder in the default build), and advertising an
+//!   algorithm we cannot decode breaks the handshake against
+//!   servers that select it. Chrome/Safari parrots in utls do
+//!   advertise it; omitting it is the stated deviation.
 //! - `random` picks chrome/firefox/safari at process start like
 //!   official; `randomized` shuffles extension order and cipher
 //!   order per connection (utls uses weighted generation).
@@ -296,7 +302,6 @@ struct Shape {
     /// Key-share groups actually sent (subset of groups we can do).
     key_shares: Vec<u16>,
     ec_point_formats: Vec<u8>,
-    compress_certificate: Vec<u8>,
     /// Chrome >= 106 shuffles extension order per hello
     /// (GREASE first/last stay pinned).
     shuffle_extensions: bool,
@@ -336,7 +341,6 @@ fn chrome_shape(pq: bool) -> Shape {
             51,    // key_share
             43,    // supported_versions
             45,    // psk_key_exchange_modes
-            27,    // compress_certificate
             17513, // application_settings (ALPS)
             65037, // GREASE ECH (0xfe0d)
         ],
@@ -345,7 +349,6 @@ fn chrome_shape(pq: bool) -> Shape {
         default_alpn: vec!["h2".into(), "http/1.1".into()],
         key_shares: vec![4588, 29],
         ec_point_formats: vec![1, 0],
-        compress_certificate: vec![2, 0, 2],
         shuffle_extensions: true,
         versions: vec![0x0304, 0x0303],
         grease_ech: Some((vec![0x0001], vec![144, 176, 208, 240])),
@@ -371,7 +374,6 @@ fn firefox_shape() -> Shape {
         default_alpn: vec!["h2".into(), "http/1.1".into()],
         key_shares: vec![29, 23],
         ec_point_formats: vec![1, 0],
-        compress_certificate: vec![2, 0, 2],
         shuffle_extensions: false,
         versions: vec![0x0304, 0x0303],
         grease_ech: Some((vec![0x0001, 0x0003], vec![239])),
@@ -380,8 +382,9 @@ fn firefox_shape() -> Shape {
 
 fn safari_shape(ios: bool) -> Shape {
     // Current Safari hello as sent by official sing-box uTLS
-    // (GREASE, X25519MLKEM768 + X25519 shares, zlib cert
-    // compression, application_settings_new). REALITY servers
+    // (GREASE, X25519MLKEM768 + X25519 shares,
+    // application_settings_new; compress_certificate omitted,
+    // see module docs). REALITY servers
     // validate hello consistency; the old Safari 16 shape with
     // an injected MLKEM share is rejected.
     let _ = ios;
@@ -394,13 +397,12 @@ fn safari_shape(ios: bool) -> Shape {
         sigalgs: vec![
             0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
         ],
-        extensions: vec![0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27],
+        extensions: vec![0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43],
         grease: true,
         grease_last: true,
         default_alpn: vec!["h2".into(), "http/1.1".into()],
         key_shares: vec![4588, 29],
         ec_point_formats: vec![1, 0],
-        compress_certificate: vec![2, 0, 1],
         shuffle_extensions: false,
         versions: vec![0x0304, 0x0303, 0x0302, 0x0301],
         grease_ech: None,
@@ -426,7 +428,6 @@ fn plain_shape() -> Shape {
         default_alpn: Vec::new(),
         key_shares: vec![4588, 29],
         ec_point_formats: vec![1, 0],
-        compress_certificate: vec![2, 0, 2],
         shuffle_extensions: false,
         versions: vec![0x0304],
         grease_ech: None,
@@ -467,7 +468,6 @@ fn shape_for(fingerprint: &str) -> Shape {
             default_alpn: vec!["h2".into(), "http/1.1".into()],
             key_shares: vec![29, 23],
             ec_point_formats: vec![3, 0, 1, 2],
-            compress_certificate: vec![2, 0, 2],
             shuffle_extensions: false,
             versions: vec![0x0304, 0x0303],
             grease_ech: None,
@@ -487,7 +487,6 @@ fn shape_for(fingerprint: &str) -> Shape {
             default_alpn: vec!["h2".into(), "http/1.1".into()],
             key_shares: vec![29, 23],
             ec_point_formats: vec![3, 0, 1, 2],
-            compress_certificate: vec![2, 0, 2],
             shuffle_extensions: false,
             versions: vec![0x0304, 0x0303],
             grease_ech: None,
@@ -809,9 +808,8 @@ fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
             data.extend_from_slice(&list);
             Some(data)
         }
-        18 => Some(Vec::new()), // SCT
-        23 => Some(Vec::new()), // extended_master_secret
-        27 => Some(shape.compress_certificate.clone()),
+        18 => Some(Vec::new()),                       // SCT
+        23 => Some(Vec::new()),                       // extended_master_secret
         28 => Some(0x4001u16.to_be_bytes().to_vec()), // record_size_limit
         34 => {
             // delegated_credentials sigalgs
@@ -1360,6 +1358,9 @@ pub(crate) fn verify_cv_signature(
     suite: Suite,
     client: bool,
 ) -> Result<(), CoreError> {
+    if certs.is_empty() {
+        return Err(msg("tls13: CertificateVerify without Certificate"));
+    }
     let ee_der = rustls::pki_types::CertificateDer::from(certs[0].clone());
     let ee = webpki::EndEntityCert::try_from(&ee_der)
         .map_err(|e| msg(format!("tls13 certificate: {e}")))?;
@@ -1601,6 +1602,16 @@ pub async fn dial_tls13(
         .write_all(&record)
         .await
         .map_err(|e| msg(format!("tls13 write: {e}")))?;
+    // Flush before reading: under fragment/record_fragment
+    // the hello may still be draining chunk by chunk behind
+    // the fallback delay, and a buffered detour stream only
+    // moves bytes on flush. Without this the peer waits for
+    // the rest of the ClientHello while we wait for its
+    // ServerHello (deadlock).
+    stream
+        .flush()
+        .await
+        .map_err(|e| msg(format!("tls13 write: {e}")))?;
     let mut transcript = client_hello.clone();
 
     // ServerHello, with one HelloRetryRequest round (RFC 8446
@@ -1707,6 +1718,10 @@ pub async fn dial_tls13(
             .write_all(&record)
             .await
             .map_err(|e| msg(format!("tls13 write: {e}")))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| msg(format!("tls13 write: {e}")))?;
         let hash = suite.hash(&transcript);
         transcript.clear();
         transcript.push(254); // message_hash
@@ -1736,6 +1751,22 @@ pub async fn dial_tls13(
     let server_hs = suite.derive_secret(&handshake_secret, "s hs traffic", &transcript);
     let server_key = suite.expand_label(&server_hs, "key", &[], suite.key_len());
     let server_iv = suite.expand_label(&server_hs, "iv", &[], 12);
+
+    // Middlebox-compat dummy ChangeCipherSpec, sent as soon
+    // as the (final) ServerHello is processed — one write,
+    // flushed — instead of piggybacking it on the Finished
+    // flight later. Servers/middleboxes that wait for CCS
+    // before releasing their flight then cannot stall the
+    // handshake, and the record is on the wire even if the
+    // server flight takes a while to verify.
+    stream
+        .write_all(&[CHANGE_CIPHER_SPEC, 0x03, 0x03, 0, 1, 1])
+        .await
+        .map_err(|e| msg(format!("tls13 write: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| msg(format!("tls13 write: {e}")))?;
 
     // Server flight.
     let cert_pins = decode_pins(&tls.certificate_sha256)?;
@@ -1833,6 +1864,12 @@ pub async fn dial_tls13(
                         certs.push(lr.vec24()?.to_vec());
                         lr.vec16()?;
                     }
+                    if certs.is_empty() {
+                        // Empty certificate list: error, never
+                        // index certs[0] (REALITY verification
+                        // below panicked on this).
+                        return Err(msg("tls13: empty certificate list"));
+                    }
                     if pinning {
                         verify_pinned(&cert_pins, &spki_pins, &certs)?;
                     }
@@ -1881,6 +1918,15 @@ pub async fn dial_tls13(
                     server_finished = true;
                 }
                 4 => {} // NewSessionTicket
+                25 => {
+                    // CompressedCertificate: never advertised
+                    // (see module docs), so a server sending
+                    // one is out of spec; error explicitly
+                    // instead of misparsing it as Certificate.
+                    return Err(msg(
+                        "tls13: CompressedCertificate received but compress_certificate was not advertised",
+                    ));
+                }
                 other => return Err(msg(format!("tls13: unexpected handshake message {other}"))),
             }
             transcript.extend_from_slice(&message);
@@ -1953,16 +1999,20 @@ pub async fn dial_tls13(
     inner.push(HANDSHAKE);
     let header = record_header(APPLICATION_DATA, inner.len() + 16);
     let cipher = suite.aead(&client_key, &client_iv, 0, &header, &inner, true)?;
+    // Header+ciphertext as one write, flushed: the Finished
+    // record must reach the peer whole and immediately
+    // (CCS already went out after the ServerHello). Split
+    // writes let a buffering detour stream hold the header
+    // while the peer waits for the rest of the record.
+    let mut record = Vec::with_capacity(header.len() + cipher.len());
+    record.extend_from_slice(&header);
+    record.extend_from_slice(&cipher);
     stream
-        .write_all(&[CHANGE_CIPHER_SPEC, 0x03, 0x03, 0, 1, 1])
+        .write_all(&record)
         .await
         .map_err(|e| msg(format!("tls13 write: {e}")))?;
     stream
-        .write_all(&header)
-        .await
-        .map_err(|e| msg(format!("tls13 write: {e}")))?;
-    stream
-        .write_all(&cipher)
+        .flush()
         .await
         .map_err(|e| msg(format!("tls13 write: {e}")))?;
 
@@ -2002,11 +2052,13 @@ pub async fn dial_tls13(
         ));
     }
     Ok((
-        app_bridge(
+        app_bridge_with_secrets(
             stream,
             suite,
             (app_client_key, app_client_iv),
             (app_server_key, app_server_iv),
+            Some(client_app),
+            Some(server_app),
             pending,
         ),
         negotiated,
@@ -2216,12 +2268,125 @@ fn ecdsa_raw_to_der(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Write-side record state shared between the app write
+/// task and the read task (which must answer a peer
+/// KeyUpdate(update_requested) with its own KeyUpdate and
+/// rotate the write keys, in wire order vs app records).
+struct BridgeWriteState {
+    /// Current write traffic secret; `None` when the caller
+    /// only handed over key/iv (ech_server path), in which
+    /// case keys cannot rotate.
+    secret: Option<Vec<u8>>,
+    key: Vec<u8>,
+    iv: Vec<u8>,
+    seq: u64,
+}
+
+impl BridgeWriteState {
+    /// RFC 8446 7.2: next secret is HKDF-Expand-Label(old,
+    /// "traffic upd", "", Hash.length); key/iv re-derive and
+    /// the record sequence restarts at 0.
+    fn rotate(&mut self, suite: Suite) -> bool {
+        let Some(secret) = &self.secret else {
+            return false;
+        };
+        let next = suite.expand_label(secret, "traffic upd", &[], suite.hash_len());
+        self.key = suite.expand_label(&next, "key", &[], suite.key_len());
+        self.iv = suite.expand_label(&next, "iv", &[], 12);
+        self.secret = Some(next);
+        self.seq = 0;
+        true
+    }
+}
+
+/// Parse complete post-handshake messages from `pending`
+/// (NewSessionTicket ignored, KeyUpdate rotates the read
+/// keys for the next record). Returns one flag per KeyUpdate
+/// received: whether the peer requested our own KeyUpdate
+/// in response. Unknown message types, malformed KeyUpdate
+/// bodies, and KeyUpdate without a read traffic secret to
+/// rotate from are errors (the caller closes the bridge
+/// rather than desynchronizing silently).
+fn apply_post_handshake(
+    suite: Suite,
+    pending: &mut Vec<u8>,
+    read_secret: &mut Option<Vec<u8>>,
+    read_key: &mut Vec<u8>,
+    read_iv: &mut Vec<u8>,
+    read_seq: &mut u64,
+) -> Result<Vec<bool>, ()> {
+    if pending.len() > 64 * 1024 {
+        return Err(());
+    }
+    let mut responses = Vec::new();
+    while pending.len() >= 4 {
+        let msg_len = u32::from_be_bytes([0, pending[1], pending[2], pending[3]]) as usize;
+        if pending.len() < 4 + msg_len {
+            break;
+        }
+        let message: Vec<u8> = pending.drain(..4 + msg_len).collect();
+        match message[0] {
+            4 => {} // NewSessionTicket: no resumption, ignore.
+            24 => {
+                if message.len() != 5 || message[4] > 1 {
+                    return Err(());
+                }
+                let mut state = BridgeWriteState {
+                    secret: read_secret.take(),
+                    key: std::mem::take(read_key),
+                    iv: std::mem::take(read_iv),
+                    seq: *read_seq,
+                };
+                if !state.rotate(suite) {
+                    return Err(());
+                }
+                *read_secret = state.secret;
+                *read_key = state.key;
+                *read_iv = state.iv;
+                *read_seq = state.seq;
+                responses.push(message[4] == 1);
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(responses)
+}
+
 /// Application-data record layer over a duplex bridge.
+/// `client`/`server` are (key, iv) for the write/read
+/// direction from the client's perspective (server callers
+/// swap). Without traffic secrets the keys cannot rotate:
+/// an inbound KeyUpdate then closes the bridge instead of
+/// desynchronizing. Prefer app_bridge_with_secrets.
 pub(crate) fn app_bridge(
     stream: BoxStream,
     suite: Suite,
     client: (Vec<u8>, Vec<u8>),
     server: (Vec<u8>, Vec<u8>),
+    leftover_handshake: Vec<u8>,
+) -> BoxStream {
+    app_bridge_with_secrets(
+        stream,
+        suite,
+        client,
+        server,
+        None,
+        None,
+        leftover_handshake,
+    )
+}
+
+/// app_bridge with both traffic secrets, so inbound
+/// KeyUpdate rotates the read keys (and
+/// update_requested is answered with our own KeyUpdate +
+/// write-key rotation), per RFC 8446 4.6.3/7.2.
+pub(crate) fn app_bridge_with_secrets(
+    stream: BoxStream,
+    suite: Suite,
+    client: (Vec<u8>, Vec<u8>),
+    server: (Vec<u8>, Vec<u8>),
+    write_secret: Option<Vec<u8>>,
+    read_secret: Option<Vec<u8>>,
     leftover_handshake: Vec<u8>,
 ) -> BoxStream {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
@@ -2230,6 +2395,13 @@ pub(crate) fn app_bridge(
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let wr_write = wr.clone();
     let (client_key, client_iv) = client;
+    let write_state = std::sync::Arc::new(tokio::sync::Mutex::new(BridgeWriteState {
+        secret: write_secret,
+        key: client_key,
+        iv: client_iv,
+        seq: 0,
+    }));
+    let write_state_write = write_state.clone();
     // Vision splice (common::VisionSplice): when armed, hand
     // plaintext over record by record and wait for the Vision
     // layer to consume it before reading the next record, so a
@@ -2245,15 +2417,12 @@ pub(crate) fn app_bridge(
     }
     let splice_write = splice.clone();
     common::spawn_scoped(async move {
-        let mut seq: u64 = 0;
         let mut buf = [0u8; MAX_PLAINTEXT];
         loop {
             match app_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if splice_write.as_ref().is_some_and(|s| s.raw_write()) {
-                        // Uplink left the outer TLS (Vision
-                        // direct): raw inner records.
                         let mut guard = wr_write.lock().await;
                         if guard.write_all(&buf[..n]).await.is_err() {
                             break;
@@ -2263,16 +2432,22 @@ pub(crate) fn app_bridge(
                     let mut inner = buf[..n].to_vec();
                     inner.push(APPLICATION_DATA);
                     let header = record_header(APPLICATION_DATA, inner.len() + 16);
+                    // Hold the write state across encrypt +
+                    // write + flush so a KeyUpdate response
+                    // from the read task cannot interleave
+                    // or jump the key rotation ahead of it.
+                    let mut state = write_state_write.lock().await;
                     let Ok(cipher) =
-                        suite.aead(&client_key, &client_iv, seq, &header, &inner, true)
+                        suite.aead(&state.key, &state.iv, state.seq, &header, &inner, true)
                     else {
                         break;
                     };
-                    seq += 1;
+                    state.seq += 1;
+                    let mut record = Vec::with_capacity(header.len() + cipher.len());
+                    record.extend_from_slice(&header);
+                    record.extend_from_slice(&cipher);
                     let mut guard = wr_write.lock().await;
-                    if guard.write_all(&header).await.is_err()
-                        || guard.write_all(&cipher).await.is_err()
-                    {
+                    if guard.write_all(&record).await.is_err() {
                         break;
                     }
                     // Explicit flush before ack: the stream
@@ -2283,12 +2458,12 @@ pub(crate) fn app_bridge(
                     // a buffer a task drains later. The ack
                     // promises the direct block reached the
                     // socket before raw bytes may follow, so
-                    // flush whatever buffering exists. (FIFO
-                    // ordering held regardless; this makes
-                    // the barrier mean what it says.)
+                    // flush whatever buffering exists.
                     if guard.flush().await.is_err() {
                         break;
                     }
+                    drop(guard);
+                    drop(state);
                     if let Some(splice) = &splice_write {
                         splice.ack_write(n as u64);
                     }
@@ -2296,8 +2471,6 @@ pub(crate) fn app_bridge(
             }
         }
         if splice_write.as_ref().is_some_and(|s| s.raw_write()) {
-            // Raw uplink: no outer close_notify to send; the
-            // inner TLS owns its own alerts.
             let mut guard = wr_write.lock().await;
             let _ = guard.shutdown().await;
             return;
@@ -2305,28 +2478,69 @@ pub(crate) fn app_bridge(
         // close_notify alert (level warning, description 0).
         let inner = [1u8, 0, ALERT];
         let header = record_header(APPLICATION_DATA, inner.len() + 16);
-        if let Ok(cipher) = suite.aead(&client_key, &client_iv, seq, &header, &inner, true) {
+        let state = write_state_write.lock().await;
+        if let Ok(cipher) = suite.aead(&state.key, &state.iv, state.seq, &header, &inner, true) {
+            let mut record = Vec::with_capacity(header.len() + cipher.len());
+            record.extend_from_slice(&header);
+            record.extend_from_slice(&cipher);
             let mut guard = wr_write.lock().await;
-            let _ = guard.write_all(&header).await;
-            let _ = guard.write_all(&cipher).await;
+            let _ = guard.write_all(&record).await;
             let _ = guard.shutdown().await;
         }
     });
-    let (server_key, server_iv) = server;
+    let (mut server_key, mut server_iv) = server;
+    let mut read_secret = read_secret;
     common::spawn_scoped(async move {
         let mut seq: u64 = 0;
+        // Leftover bytes are post-handshake messages (e.g. a
+        // NewSessionTicket or KeyUpdate sharing the Finished
+        // record) already decrypted under the handshake keys;
+        // a KeyUpdate there rotates the read keys before the
+        // first application record.
         let mut pending = leftover_handshake;
-        // Leftover bytes are handshake messages (e.g. NST) already
-        // decrypted; drop complete messages, keep partial tail is
-        // not expected across Finished.
-        pending.clear();
         let mut handed_over: u64 = 0;
-        loop {
+        'read: while let Ok(responses) = apply_post_handshake(
+            suite,
+            &mut pending,
+            &mut read_secret,
+            &mut server_key,
+            &mut server_iv,
+            &mut seq,
+        ) {
+            {
+                for requested in responses {
+                    if !requested {
+                        continue;
+                    }
+                    if splice.as_ref().is_some_and(|s| s.raw_write()) {
+                        break 'read;
+                    }
+                    let mut state = write_state.lock().await;
+                    if state.secret.is_none() {
+                        break 'read;
+                    }
+                    // KeyUpdate(update_not_requested).
+                    let inner = [24u8, 0, 0, 1, 0, HANDSHAKE];
+                    let header = record_header(APPLICATION_DATA, inner.len() + 16);
+                    let Ok(cipher) =
+                        suite.aead(&state.key, &state.iv, state.seq, &header, &inner, true)
+                    else {
+                        break 'read;
+                    };
+                    let mut record = Vec::with_capacity(header.len() + cipher.len());
+                    record.extend_from_slice(&header);
+                    record.extend_from_slice(&cipher);
+                    let mut guard = wr.lock().await;
+                    if guard.write_all(&record).await.is_err() || guard.flush().await.is_err() {
+                        break 'read;
+                    }
+                    // Rotate only after the KeyUpdate is
+                    // on the wire; records after it use
+                    // the new keys from seq 0.
+                    state.rotate(suite);
+                }
+            }
             if splice.as_ref().is_some_and(|s| s.raw_read()) {
-                // Downlink left the outer TLS (Vision direct):
-                // copy raw inner records through untouched.
-                // Manual loop (not io::copy) so the diag
-                // handed count keeps tracking in raw phase.
                 let mut raw = [0u8; 8192];
                 loop {
                     match rd.read(&mut raw).await {
@@ -2381,7 +2595,14 @@ pub(crate) fn app_bridge(
                             }
                         }
                         ALERT => break,
-                        HANDSHAKE => continue, // NewSessionTicket etc.
+                        HANDSHAKE => {
+                            // Post-handshake messages (NST /
+                            // KeyUpdate, possibly fragmented or
+                            // coalesced): buffer and parse at
+                            // the top of the loop, where read
+                            // keys rotate for the next record.
+                            pending.extend_from_slice(content);
+                        }
                         _ => break,
                     }
                 }
@@ -2910,11 +3131,13 @@ pub async fn reality_accept(
     let app_server_iv = suite.expand_label(&server_app, "iv", &[], 12);
     // app_bridge expects (write=client keys, read=server keys)
     // from the client's perspective; swap for the server.
-    Ok(app_bridge(
+    Ok(app_bridge_with_secrets(
         stream,
         suite,
         (app_server_key, app_server_iv),
         (app_client_key, app_client_iv),
+        Some(server_app),
+        Some(client_app),
         Vec::new(),
     ))
 }
@@ -3380,5 +3603,264 @@ mod grease_tests {
             "{err}"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn compress_certificate_not_advertised() {
+        for fingerprint in [
+            "chrome", "edge", "firefox", "safari", "ios", "android", "360",
+        ] {
+            let shape = shape_for(fingerprint);
+            assert!(
+                !shape.extensions.contains(&27),
+                "{fingerprint} advertises compress_certificate"
+            );
+            let shares: Vec<KeyShare> = shape
+                .key_shares
+                .iter()
+                .map(|g| gen_key_share(*g).unwrap())
+                .collect();
+            let (hello, _) = build_client_hello(
+                &TlsOptions::default(),
+                "example.com",
+                &shape,
+                &shares,
+                &[0u8; 32],
+            );
+            assert!(
+                ext_data(&hello, 27).is_none(),
+                "{fingerprint} hello carries compress_certificate"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_certificate_list_errors_not_panics() {
+        assert!(verify_cv_signature(
+            &[],
+            0x0807,
+            &[0u8; 64],
+            b"transcript",
+            Suite::Aes128Sha256,
+            false
+        )
+        .is_err());
+        assert!(verify_pinned(&[], &[], &[]).is_err());
+        assert!(verify_chain(&TlsOptions::default(), "example.com", &[], &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn fragment_plus_tls13_handshake_completes() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let server_tls = option::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.cert.pem()],
+            key: vec![cert.key_pair.serialize_pem()],
+            ..Default::default()
+        };
+        let server_config = crate::tls::tls_server_config(&server_tls, &["h2"]).unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) =
+                crate::tls::tls_accept_alpn(Box::pin(server_io), server_config, None)
+                    .await
+                    .unwrap();
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).await.unwrap();
+            stream.write_all(&buf).await.unwrap();
+        });
+        let client_tls = TlsOptions {
+            enabled: true,
+            insecure: true,
+            fragment: true,
+            fragment_fallback_delay: "10ms".into(),
+            utls: Some(option::UtlsOptions {
+                enabled: true,
+                fingerprint: "chrome".into(),
+            }),
+            ..Default::default()
+        };
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::tls::tls_wrap(Box::pin(client_io), &client_tls, "localhost"),
+        )
+        .await
+        .expect("fragment+tls13 handshake must not deadlock")
+        .unwrap();
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        stream.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        server.await.unwrap();
+    }
+
+    struct WriteTap {
+        inner: tokio::io::DuplexStream,
+        writes: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+    impl tokio::io::AsyncRead for WriteTap {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl tokio::io::AsyncWrite for WriteTap {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
+                std::task::Poll::Ready(Ok(n)) => {
+                    self.writes.lock().unwrap().push(buf[..n].to_vec());
+                    std::task::Poll::Ready(Ok(n))
+                }
+                other => other,
+            }
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn ccs_after_server_hello_and_finished_single_write() {
+        if cfg!(feature = "boring-utls") {
+            return;
+        }
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let server_tls = option::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.cert.pem()],
+            key: vec![cert.key_pair.serialize_pem()],
+            ..Default::default()
+        };
+        let server_config = crate::tls::tls_server_config(&server_tls, &["h2"]).unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let _ = crate::tls::tls_accept_alpn(Box::pin(server_io), server_config, None).await;
+        });
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tap = WriteTap {
+            inner: client_io,
+            writes: writes.clone(),
+        };
+        let client_tls = TlsOptions {
+            enabled: true,
+            insecure: true,
+            utls: Some(option::UtlsOptions {
+                enabled: true,
+                fingerprint: "firefox".into(),
+            }),
+            ..Default::default()
+        };
+        let _stream = crate::tls::tls_wrap(Box::pin(tap), &client_tls, "localhost")
+            .await
+            .unwrap();
+        let writes = writes.lock().unwrap().clone();
+        assert!(writes.len() >= 3, "writes: {:?}", writes.len());
+        assert_eq!(writes[0][0], HANDSHAKE, "first write is ClientHello");
+        // CCS is its own write, after the (possibly
+        // HRR-repeated) ClientHello and before Finished —
+        // not piggybacked on the Finished flight.
+        let ccs = writes
+            .iter()
+            .position(|w| w == &vec![CHANGE_CIPHER_SPEC, 0x03, 0x03, 0, 1, 1])
+            .expect("CCS single write after ServerHello");
+        assert!(ccs >= 1 && writes[ccs - 1][0] == HANDSHAKE);
+        let finished = &writes[ccs + 1];
+        assert_eq!(finished[0], APPLICATION_DATA);
+        let record_len = u16::from_be_bytes([finished[3], finished[4]]) as usize;
+        assert_eq!(finished.len(), 5 + record_len, "Finished single write");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn app_bridge_key_update_rotates_read_and_write_keys() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let suite = Suite::Aes128Sha256;
+        let client_secret = vec![0x11u8; 32];
+        let server_secret = vec![0x22u8; 32];
+        let keys = |secret: &[u8]| {
+            (
+                suite.expand_label(secret, "key", &[], suite.key_len()),
+                suite.expand_label(secret, "iv", &[], 12),
+            )
+        };
+        let rotate = |secret: &[u8]| suite.expand_label(secret, "traffic upd", &[], 32);
+        let record = |secret: &[u8], seq: u64, content: &[u8], inner_type: u8| {
+            let (key, iv) = keys(secret);
+            let mut inner = content.to_vec();
+            inner.push(inner_type);
+            let header = record_header(APPLICATION_DATA, inner.len() + 16);
+            let cipher = suite.aead(&key, &iv, seq, &header, &inner, true).unwrap();
+            let mut out = header.to_vec();
+            out.extend_from_slice(&cipher);
+            out
+        };
+        let (net_app, mut peer) = tokio::io::duplex(64 * 1024);
+        let (client_key, client_iv) = keys(&client_secret);
+        let (server_key, server_iv) = keys(&server_secret);
+        let mut app = app_bridge_with_secrets(
+            Box::pin(net_app),
+            suite,
+            (client_key, client_iv),
+            (server_key, server_iv),
+            Some(client_secret.clone()),
+            Some(server_secret.clone()),
+            Vec::new(),
+        );
+        peer.write_all(&record(&server_secret, 0, b"one", APPLICATION_DATA))
+            .await
+            .unwrap();
+        peer.write_all(&record(&server_secret, 1, &[24, 0, 0, 1, 1], HANDSHAKE))
+            .await
+            .unwrap();
+        let server_secret2 = rotate(&server_secret);
+        peer.write_all(&record(&server_secret2, 0, b"two", APPLICATION_DATA))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 6];
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut buf))
+            .await
+            .expect("rotated read keys must decrypt")
+            .unwrap();
+        assert_eq!(&buf, b"onetwo");
+        let mut header = [0u8; 5];
+        peer.read_exact(&mut header).await.unwrap();
+        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let mut payload = vec![0u8; len];
+        peer.read_exact(&mut payload).await.unwrap();
+        let (key, iv) = keys(&client_secret);
+        let plain = suite.aead(&key, &iv, 0, &header, &payload, false).unwrap();
+        let (content, inner_type) = strip_inner(&plain).unwrap();
+        assert_eq!(inner_type, HANDSHAKE);
+        assert_eq!(content, &[24, 0, 0, 1, 0]);
+        app.write_all(b"ping").await.unwrap();
+        app.flush().await.unwrap();
+        peer.read_exact(&mut header).await.unwrap();
+        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let mut payload = vec![0u8; len];
+        peer.read_exact(&mut payload).await.unwrap();
+        let client_secret2 = rotate(&client_secret);
+        let (key, iv) = keys(&client_secret2);
+        let plain = suite.aead(&key, &iv, 0, &header, &payload, false).unwrap();
+        let (content, inner_type) = strip_inner(&plain).unwrap();
+        assert_eq!(inner_type, APPLICATION_DATA);
+        assert_eq!(content, b"ping");
     }
 }

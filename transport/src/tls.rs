@@ -644,6 +644,7 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
                 done: false,
                 pending: Vec::new(),
                 pending_pos: 0,
+                accepted: None,
                 sleep: None,
             }),
             underlay_fd,
@@ -656,6 +657,20 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
 /// common/tlsfragment: split the first ClientHello inside the SNI
 /// labels, either as separate TCP writes with fallback delay
 /// (fragment) or as multiple TLS records (record_fragment).
+///
+/// Write contract: a fragmented first write is accepted into
+/// `pending` as a whole, but `poll_write` only reports it
+/// consumed once every chunk has actually drained to the
+/// inner stream. Until then it returns `Pending` (the caller
+/// retries the same buffer, per the AsyncWrite contract, and
+/// the retry just continues draining). Reporting consumption
+/// early — the old behavior — let the TLS stack move on to
+/// reading while chunks sat queued behind the fallback-delay
+/// sleep nobody polled (fragment+tls13 deadlock), and a
+/// following write that found `pending` non-empty was
+/// reported consumed and dropped. `poll_flush` and
+/// `poll_shutdown` drain `pending` before completing, so no
+/// accepted byte is ever discarded.
 struct FragmentStream {
     inner: BoxStream,
     split_packet: bool,
@@ -664,6 +679,11 @@ struct FragmentStream {
     done: bool,
     pending: Vec<Vec<u8>>,
     pending_pos: usize,
+    /// Length of the in-progress fragmented write already
+    /// taken into `pending`; set until it fully drains (or
+    /// errors), so a retry/flush/shutdown never re-queues or
+    /// loses it.
+    accepted: Option<usize>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -772,36 +792,35 @@ impl AsyncWrite for FragmentStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.done && self.pending.is_empty() {
+        if buf.is_empty() && self.accepted.is_none() {
+            return Poll::Ready(Ok(0));
+        }
+        // Retry of the in-progress fragmented write (or a
+        // write after flush/shutdown already drained it):
+        // `buf` is already queued in `pending`; never queue
+        // or drop it again, just finish draining.
+        if let Some(total) = self.accepted {
+            return match self.drain_pending(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.accepted = None;
+                    Poll::Ready(Ok(total))
+                }
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            };
+        }
+        if self.done {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
-        if !self.done {
-            self.done = true;
-            match self.fragment_hello(buf) {
-                Some(chunks) => {
-                    self.pending = chunks;
-                    self.pending_pos = 0;
-                }
-                None => return Pin::new(&mut self.inner).poll_write(cx, buf),
+        self.done = true;
+        match self.fragment_hello(buf) {
+            Some(chunks) => {
+                self.pending = chunks;
+                self.pending_pos = 0;
+                self.accepted = Some(buf.len());
+                self.poll_write(cx, buf)
             }
-            // Report the full buffer consumed; chunks drain below
-            // across subsequent poll_write/poll_flush calls. To keep
-            // ordering, drain synchronously via poll loop here.
-            let total = buf.len();
-            match self.drain_pending(cx) {
-                Poll::Ready(Ok(())) => return Poll::Ready(Ok(total)),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => {
-                    // Chunks remain queued; still report consumed so
-                    // the TLS stack proceeds to read, flush drains.
-                    return Poll::Ready(Ok(total));
-                }
-            }
-        }
-        match self.drain_pending(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_write(cx, buf),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Ready(Ok(buf.len())),
+            None => Pin::new(&mut self.inner).poll_write(cx, buf),
         }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -811,7 +830,12 @@ impl AsyncWrite for FragmentStream {
         }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        // Drain queued fragments before shutting the inner
+        // stream down; accepted bytes must not be discarded.
+        match self.drain_pending(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+            other => other,
+        }
     }
 }
 
@@ -826,11 +850,24 @@ impl FragmentStream {
                     }
                 }
             }
-            let chunk = self.pending[0].clone();
-            match Pin::new(&mut self.inner).poll_write(cx, &chunk[self.pending_pos..]) {
+            let chunk_len = self.pending[0].len();
+            let result = {
+                let chunk = &self.pending[0][self.pending_pos..];
+                Pin::new(&mut self.inner).poll_write(cx, chunk)
+            };
+            match result {
+                Poll::Ready(Ok(0)) => {
+                    self.pending.clear();
+                    self.pending_pos = 0;
+                    self.accepted = None;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "tls fragment: inner stream wrote zero bytes",
+                    )));
+                }
                 Poll::Ready(Ok(n)) => {
                     self.pending_pos += n;
-                    if self.pending_pos >= chunk.len() {
+                    if self.pending_pos >= chunk_len {
                         self.pending.remove(0);
                         self.pending_pos = 0;
                         if self.split_packet && !self.pending.is_empty() {
@@ -838,7 +875,16 @@ impl FragmentStream {
                         }
                     }
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => {
+                    // Part of the hello may already be on the
+                    // wire; the stream is unusable either way.
+                    // Drop the queue so a retry cannot resend
+                    // chunks that already went out.
+                    self.pending.clear();
+                    self.pending_pos = 0;
+                    self.accepted = None;
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -995,15 +1041,17 @@ impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
             .map(|_| rustls::client::danger::ServerCertVerified::assertion())
             .map_err(|e| rustls::Error::General(e.to_string()))
     }
+    // `insecure` waives chain/name trust only (Go
+    // InsecureSkipVerify, common/tls/std_client.go); the
+    // handshake signature (TLS 1.3 CertificateVerify, TLS 1.2
+    // ServerKeyExchange) still proves private-key possession
+    // and is always verified, in every mode.
     fn verify_tls12_signature(
         &self,
         message: &[u8],
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        if matches!(self.mode, VerifierMode::Insecure) {
-            return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
-        }
         verify_signature_with_webpki(message, cert, dss)
     }
     fn verify_tls13_signature(
@@ -1012,9 +1060,6 @@ impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        if matches!(self.mode, VerifierMode::Insecure) {
-            return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
-        }
         verify_signature_with_webpki(message, cert, dss)
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -1670,6 +1715,9 @@ where
     Ok(raw)
 }
 
+/// Chain/name verification skipped (`insecure`), handshake
+/// signature still verified — same contract as TlsVerifier's
+/// Insecure mode (Go InsecureSkipVerify).
 #[derive(Debug)]
 pub struct InsecureVerifier;
 impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
@@ -1685,19 +1733,19 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
     }
     fn verify_tls12_signature(
         &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        verify_signature_with_webpki(message, cert, dss)
     }
     fn verify_tls13_signature(
         &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        verify_signature_with_webpki(message, cert, dss)
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         rustls::crypto::aws_lc_rs::default_provider()
@@ -2894,5 +2942,175 @@ mod dispatch_tests {
             &sig,
         )
         .unwrap();
+    }
+
+    /// Inner stream that Pendings a few polls, then accepts
+    /// only a few bytes per write — the conditions under
+    /// which FragmentStream used to report consumption early
+    /// and drop the following write.
+    struct GatedStream {
+        written: Arc<std::sync::Mutex<Vec<u8>>>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        pending_polls: usize,
+        max_per_write: usize,
+    }
+    impl AsyncRead for GatedStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for GatedStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.pending_polls > 0 {
+                self.pending_polls -= 1;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let n = buf.len().min(self.max_per_write);
+            self.written.lock().unwrap().extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.shutdown
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn fragment_test_hello() -> Vec<u8> {
+        let name = b"example.com";
+        let mut sni = Vec::new();
+        sni.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+        sni.push(0);
+        sni.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        sni.extend_from_slice(name);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0u16.to_be_bytes());
+        exts.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni);
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[7u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0, 2, 0x13, 0x01]);
+        body.extend_from_slice(&[1, 0]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut message = vec![1u8];
+        message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        message.extend_from_slice(&body);
+        let mut record = vec![22u8, 0x03, 0x01];
+        record.extend_from_slice(&(message.len() as u16).to_be_bytes());
+        record.extend_from_slice(&message);
+        record
+    }
+
+    fn gated_fragment(
+        pending_polls: usize,
+        max_per_write: usize,
+        delay_ms: u64,
+    ) -> (
+        FragmentStream,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = FragmentStream {
+            inner: Box::pin(GatedStream {
+                written: written.clone(),
+                shutdown: shutdown.clone(),
+                pending_polls,
+                max_per_write,
+            }),
+            split_packet: true,
+            split_record: false,
+            delay: std::time::Duration::from_millis(delay_ms),
+            done: false,
+            pending: Vec::new(),
+            pending_pos: 0,
+            accepted: None,
+            sleep: None,
+        };
+        (stream, written, shutdown)
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_drains_and_never_drops_next_write() {
+        use tokio::io::AsyncWriteExt as _;
+        let hello = fragment_test_hello();
+        assert!(sni_split_points(&hello).is_some());
+        let (mut stream, written, shutdown) = gated_fragment(3, 4, 5);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            stream.write_all(&hello).await.unwrap();
+            stream.write_all(b"second-write").await.unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+        })
+        .await
+        .expect("fragmented write must drain, not deadlock");
+        let mut expected = hello.clone();
+        expected.extend_from_slice(b"second-write");
+        assert_eq!(*written.lock().unwrap(), expected);
+        assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_shutdown_drains_pending() {
+        use tokio::io::AsyncWriteExt as _;
+        let hello = fragment_test_hello();
+        let (mut stream, written, shutdown) = gated_fragment(0, 1024, 30);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &hello),
+            Poll::Pending
+        ));
+        assert!(written.lock().unwrap().len() < hello.len());
+        tokio::time::timeout(std::time::Duration::from_secs(5), stream.shutdown())
+            .await
+            .expect("shutdown must drain, not deadlock")
+            .unwrap();
+        assert_eq!(*written.lock().unwrap(), hello);
+        assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn insecure_still_verifies_handshake_signature() {
+        use rustls::client::danger::ServerCertVerifier as _;
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        // DigitallySignedStruct has no public constructor;
+        // decode one from wire form (scheme + vec16 signature).
+        use rustls::internal::msgs::codec::{Codec as _, Reader};
+        let mut wire = vec![0x04, 0x03, 0, 64];
+        wire.extend_from_slice(&[0u8; 64]);
+        let bad = rustls::DigitallySignedStruct::read(&mut Reader::init(&wire)).unwrap();
+        let verifier = TlsVerifier {
+            mode: VerifierMode::Insecure,
+            scope: None,
+        };
+        assert!(verifier
+            .verify_tls13_signature(b"message", &cert_der, &bad)
+            .is_err());
+        assert!(verifier
+            .verify_tls12_signature(b"message", &cert_der, &bad)
+            .is_err());
+        assert!(InsecureVerifier
+            .verify_tls13_signature(b"message", &cert_der, &bad)
+            .is_err());
+        assert!(InsecureVerifier
+            .verify_tls12_signature(b"message", &cert_der, &bad)
+            .is_err());
     }
 }

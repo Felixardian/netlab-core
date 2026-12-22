@@ -416,6 +416,9 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
 /// Fields the boring Phase0 path does not honor; when any is
 /// set, chrome/edge stays on the hand-written path (which
 /// honors them) instead of silently dropping one.
+/// curve_preferences is deliberately absent: official
+/// utls_client.go ignores it with uTLS, so both fingerprint
+/// backends ignore it too.
 fn boring_eligible(tls: &TlsOptions) -> bool {
     !tls.kernel_tx
         && !tls.kernel_rx
@@ -432,7 +435,6 @@ fn boring_eligible(tls: &TlsOptions) -> bool {
         && tls.client_key.is_empty()
         && tls.client_key_path.is_empty()
         && tls.cipher_suites.is_empty()
-        && tls.curve_preferences.is_empty()
 }
 
 /// Capability resolver: parse + validate + pick the single
@@ -706,7 +708,14 @@ pub fn resolve(
                     .into(),
             );
         }
-        if !tls.curve_preferences.is_empty() {
+        // curve_preferences + uTLS: official utls_client.go
+        // never reads CurvePreferences (only std_client.go
+        // applies it), so with a fingerprint enabled the field
+        // is silently ignored there — match that instead of
+        // erroring. Without uTLS (Vision/kernel-only on this
+        // backend) there is no official silent-ignore to
+        // mirror, so it stays an explicit error.
+        if !tls.curve_preferences.is_empty() && !utls {
             problems.push(
                 "curve_preferences with custom-tls13 backend (hello shape fixes the groups)".into(),
             );
@@ -714,7 +723,7 @@ pub fn resolve(
     }
     if backend == TlsBackend::BoringUtls && !boring_eligible(tls) {
         problems.push(
-            "boringssl-utls backend cannot honor the configured roots/pins/client-cert/cipher/curve fields"
+            "boringssl-utls backend cannot honor the configured roots/pins/client-cert/cipher fields"
                 .into(),
         );
     }
@@ -1131,9 +1140,28 @@ mod tests {
     fn custom_backend_rejects_ignored_fields() {
         let mut options = utls("firefox");
         options.cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()];
-        options.curve_preferences = vec!["P256".into()];
         let err = resolve_tcp(&options).unwrap_err().to_string();
         assert!(err.contains("cipher_suites with custom-tls13"), "{err}");
+    }
+
+    #[test]
+    fn curve_preferences_with_utls_ignored_like_official() {
+        // Official utls_client.go never reads
+        // CurvePreferences: fingerprint + curve_preferences
+        // resolves (field ignored), for every fingerprint
+        // backend. Without uTLS the custom backend still
+        // errors instead of dropping the field.
+        for fingerprint in ["chrome", "firefox", "safari", "edge"] {
+            let mut options = utls(fingerprint);
+            options.curve_preferences = vec!["P256".into()];
+            resolve_tcp(&options)
+                .unwrap_or_else(|e| panic!("{fingerprint} + curve_preferences: {e}"));
+        }
+        let mut vision = tls("", "");
+        vision.curve_preferences = vec!["P256".into()];
+        let err = resolve(&vision, "example.com", &ResolveContext::tcp(true))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("curve_preferences with custom-tls13"), "{err}");
     }
 
