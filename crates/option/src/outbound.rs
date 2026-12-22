@@ -859,7 +859,6 @@ fn parse_outbound_kind(
                 "min_idle_session",
                 "client_metadata",
                 "disable_reuse",
-                "network",
                 "tls",
             ];
             keys.extend(DIALER_EXTRA_KEYS);
@@ -919,7 +918,6 @@ fn parse_outbound_kind(
                 "server_port",
                 "version",
                 "password",
-                "network",
                 "tls",
             ];
             keys.extend(DIALER_EXTRA_KEYS);
@@ -1209,7 +1207,6 @@ fn parse_outbound_kind(
                 "cipher",
                 "mac",
                 "kex_algorithm",
-                "network",
             ];
             keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "ssh outbound")?;
@@ -1254,7 +1251,6 @@ fn parse_outbound_kind(
                 "h3_congestion_control",
                 "udp_fast_open",
                 "tls",
-                "network",
             ];
             keys.extend(QUIC_KEYS);
             keys.extend(DIALER_EXTRA_KEYS);
@@ -1397,7 +1393,6 @@ fn parse_outbound_kind(
                 "quic_congestion_control",
                 "quic_session_receive_window",
                 "tls",
-                "network",
             ];
             keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "naive outbound")?;

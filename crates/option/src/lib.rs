@@ -4252,4 +4252,28 @@ mod tests {
         // A keepalive duration alone also conflicts.
         assert!(parse_ep(r#","tcp_keep_alive":"30s","disable_tcp_keep_alive":true"#).is_err());
     }
+    #[test]
+    fn network_field_rejected_on_outbounds_without_it() {
+        // D-05: official outbound options without a network
+        // field reject it (DisallowUnknownFields).
+        for config in [
+            r#"{"outbounds":[{"type":"anytls","tag":"a","server":"example.com","server_port":443,"password":"p","network":["tcp"]}]}"#,
+            r#"{"outbounds":[{"type":"direct","tag":"d","network":["tcp"]}]}"#,
+            r#"{"outbounds":[{"type":"shadowtls","tag":"s","server":"example.com","server_port":443,"password":"p","network":["tcp"]}]}"#,
+            r#"{"outbounds":[{"type":"selector","tag":"g","outbounds":["d"],"network":["tcp"]},{"type":"direct","tag":"d"}]}"#,
+            // http outbound is exempt: official custom
+            // unmarshal ignores unknown fields (GEN-01).
+            r#"{"outbounds":[{"type":"naive","tag":"n","server":"example.com","server_port":443,"tls":{"enabled":true},"network":["tcp"]}]}"#,
+            r#"{"outbounds":[{"type":"ssh","tag":"s","server":"example.com","server_port":22,"network":["tcp"]}]}"#,
+            r#"{"outbounds":[{"type":"block","tag":"b","network":["tcp"]}]}"#,
+            r#"{"outbounds":[{"type":"urltest","tag":"u","outbounds":["d"],"network":["tcp"]},{"type":"direct","tag":"d"}]}"#,
+        ] {
+            assert!(parse(config).is_err(), "accepted: {config}");
+        }
+        // Outbounds with the field still accept it.
+        parse(
+            r#"{"outbounds":[{"type":"vless","tag":"v","server":"example.com","server_port":443,"uuid":"00000000-0000-0000-0000-000000000000","network":["tcp"]}]}"#,
+        )
+        .unwrap();
+    }
 }
