@@ -517,7 +517,9 @@ fn is_domain_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::Engine;
+    use adapter::{RouteDecision, RoutePlan};
     use option::RejectMethod;
+    use std::net::IpAddr;
     use std::sync::Arc;
 
     #[test]

@@ -1972,7 +1972,7 @@ async fn route_resolve_disable_cache_bypasses_dns_cache() {
             inbound: "test".into(),
             meta: Default::default(),
         };
-        engine.route_async(&mut target, false).await.unwrap();
+        engine.route_async(&mut target).await.unwrap();
         assert_eq!(
             target.meta.destination_ips,
             vec!["192.0.2.44".parse::<IpAddr>().unwrap()]
