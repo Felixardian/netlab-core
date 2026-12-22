@@ -544,7 +544,7 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
     // option/dns.go: legacy fakeip section removed in 1.14.0.
     if obj.get("fakeip").is_some_and(|v| !v.is_null()) {
         return Err(invalid(
-            "legacy DNS fakeip options are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0",
+            "legacy DNS fakeip options are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0, checkout migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-to-new-dns-server-formats",
         ));
     }
     // OptimisticDNSOptions: bool or {enabled, timeout}.
@@ -776,7 +776,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
     let kind = match ty.as_str() {
         "" | "legacy" => {
             return Err(invalid(
-                "legacy DNS server formats are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0",
+                "legacy DNS server formats are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0, checkout migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-to-new-dns-server-formats",
             ))
         }
         "udp" => {

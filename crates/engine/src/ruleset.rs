@@ -940,6 +940,80 @@ impl Engine {
     /// All present conditions must match (route/rule/rule_default.go
     /// item list); `invert` negates the whole. Absent host metadata
     /// never matches a condition requiring it.
+    /// Server addresses / search domains of a DNS transport
+    /// for `dns_server_address` / `dns_search_domain`
+    /// (adapter.DNSTransportWithConfiguration): only
+    /// local/dhcp/resolved and endpoint-bound transports
+    /// expose a configuration; other types (and unknown
+    /// tags) never match — official Start errors on them.
+    /// Local/DHCP/resolved read the host environment;
+    /// endpoint transports read the negotiated resolvers
+    /// when the engine has them, else the host values.
+    fn dns_transport_configuration(
+        &self,
+        tag: &str,
+        meta: &common::TargetMeta,
+    ) -> Option<(Vec<IpAddr>, Vec<String>)> {
+        let server = self.options.dns.servers.iter().find(|s| s.tag == tag)?;
+        match &server.kind {
+            option::DnsServerKind::Local { .. }
+            | option::DnsServerKind::Dhcp { .. }
+            | option::DnsServerKind::Resolved { .. }
+            | option::DnsServerKind::Endpoint { .. } => {
+                Some((meta.dns_servers.clone(), meta.dns_search_domains.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// `preferred_by` (route/rule/rule_item_preferred_by.go
+    /// for route rules, rule_item_preferred_by_dns.go for
+    /// DNS rules): DNS context names transports whose
+    /// PreferredDomain covers the query domain; route
+    /// context names outbounds/endpoints whose preferred
+    /// routes cover the destination domain or addresses
+    /// (wireguard allowed_ips; bridge in pre-match).
+    fn preferred_by_matches(&self, tags: &[String], target: &Target, host: &str) -> bool {
+        let meta = &target.meta;
+        if meta.preferred_by.iter().any(|tag| tags.contains(tag)) {
+            return true;
+        }
+        if meta.preferred_by_dns_context {
+            if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+                return false;
+            }
+            let preferred = self.dns_preferred_by(host);
+            return tags.iter().any(|tag| preferred.contains(tag));
+        }
+        let addresses: Vec<IpAddr> = target
+            .host
+            .parse()
+            .into_iter()
+            .chain(meta.destination_ips.iter().copied())
+            .chain(meta.route_only_destination_ips.iter().copied())
+            .chain(meta.response_ips.iter().copied())
+            .collect();
+        tags.iter().any(|tag| {
+            if let Some(endpoint) = self.options.endpoints.iter().find(|e| &e.tag == tag) {
+                if let option::EndpointKind::WireGuard(options) = &endpoint.kind {
+                    return addresses.iter().any(|ip| {
+                        options
+                            .peers
+                            .iter()
+                            .any(|peer| cidr_match(&peer.allowed_ips, *ip))
+                    });
+                }
+                return false;
+            }
+            matches!(
+                self.kind_clone(tag),
+                Some(option::OutboundKind::Bridge { .. })
+            ) && meta.pre_match
+                && !addresses.is_empty()
+                && addresses.iter().any(|ip| !is_private_ip(*ip))
+        })
+    }
+
     pub(crate) fn conditions_match(
         &self,
         c: &Conditions,
@@ -1053,14 +1127,21 @@ impl Engine {
             .iter()
             .any(|item| item.is_some())
             .then(|| domain_group.contains(&Some(true)));
+        // Source-address items are one OR group
+        // (rule_abstract.go evaluateGroups:
+        // sourceAddressItems matchAnyItem), as are the
+        // source-port and destination-port groups below.
+        // rule_item_ip_is_private.go: an absent source
+        // address is the zero Addr, which is not public.
+        let mut source_group: Vec<bool> = Vec::new();
         if !c.source_ip_cidr.is_empty() {
-            check(
+            source_group.push(
                 meta.source_ip
                     .is_some_and(|ip| cidr_match(&c.source_ip_cidr, ip)),
             );
         }
         if c.source_ip_is_private {
-            check(meta.source_ip.is_some_and(is_private_ip));
+            source_group.push(meta.source_ip.is_none_or(is_private_ip));
         }
         // Destination IP items (ip_cidr / ip_is_private /
         // ip_accept_any): legacy DNS pre-match defers them
@@ -1103,15 +1184,27 @@ impl Engine {
                     || meta.response_ips.iter().any(|ip| is_private_ip(*ip)),
             );
         }
-        // Inside the destination-address group the IP items
-        // are alternatives; outside it each must hold.
+        // Destination-address group (evaluateGroups):
+        // domain items and destination IP items are
+        // alternatives in one OR group, in route, DNS and
+        // headless rules alike. With
+        // rule_set_ip_cidr_match_source the IP items join
+        // the source-address group instead and the
+        // destination group is the domain items alone.
         let mut ip_ok = match (cidr_ok, private_ok) {
             (Some(cidr), Some(private)) => Some(cidr || private),
             (Some(cidr), None) => Some(cidr),
             (None, Some(private)) => Some(private),
             (None, None) => None,
         };
-        if meta.destination_ip_or_domain && !match_source {
+        if match_source {
+            if let Some(ip) = ip_ok {
+                source_group.push(ip);
+            }
+            if let Some(domain) = domain_ok {
+                check(domain);
+            }
+        } else {
             if meta.ip_accept_any {
                 ip_ok = Some(ip_ok.unwrap_or(false) || !meta.response_ips.is_empty());
             }
@@ -1121,38 +1214,39 @@ impl Engine {
                 (None, Some(ip)) => check(ip),
                 (None, None) => {}
             }
-        } else {
-            if let Some(domain) = domain_ok {
-                check(domain);
-            }
-            if let Some(cidr) = cidr_ok {
-                check(cidr);
-            }
-            if let Some(private) = private_ok {
-                check(private);
-            }
         }
+        if !source_group.is_empty() {
+            check(source_group.iter().any(|ok| *ok));
+        }
+        let mut source_port_group: Vec<bool> = Vec::new();
         if !c.source_port.is_empty() {
-            check(meta.source_port.is_some_and(|p| c.source_port.contains(&p)));
+            source_port_group.push(meta.source_port.is_some_and(|p| c.source_port.contains(&p)));
         }
         if !c.source_port_range.is_empty() {
-            check(meta.source_port.is_some_and(|p| {
+            source_port_group.push(meta.source_port.is_some_and(|p| {
                 c.source_port_range
                     .iter()
                     .filter_map(|r| parse_port_range(r))
                     .any(|(start, end)| p >= start && p <= end)
             }));
         }
+        if !source_port_group.is_empty() {
+            check(source_port_group.iter().any(|ok| *ok));
+        }
+        let mut port_group: Vec<bool> = Vec::new();
         if !c.port.is_empty() {
-            check(c.port.contains(&target.port));
+            port_group.push(c.port.contains(&target.port));
         }
         if !c.port_range.is_empty() {
-            check(
+            port_group.push(
                 c.port_range
                     .iter()
                     .filter_map(|r| parse_port_range(r))
                     .any(|(start, end)| target.port >= start && target.port <= end),
             );
+        }
+        if !port_group.is_empty() {
+            check(port_group.iter().any(|ok| *ok));
         }
         if !c.process_name.is_empty() {
             check(
@@ -1289,24 +1383,34 @@ impl Engine {
             );
         }
         if !c.preferred_by.is_empty() {
-            check(
-                meta.preferred_by
-                    .iter()
-                    .any(|tag| c.preferred_by.contains(tag)),
-            );
+            check(self.preferred_by_matches(&c.preferred_by, target, &host));
         }
         if !c.dns_server_address.is_empty() {
-            check(
-                c.dns_server_address
-                    .values()
-                    .any(|prefixes| meta.dns_servers.iter().any(|ip| cidr_match(prefixes, *ip))),
-            );
+            // rule_item_dns_server_address.go: every map
+            // entry must match its own transport's server
+            // addresses (AND across entries, OR within).
+            check(c.dns_server_address.iter().all(|(tag, prefixes)| {
+                self.dns_transport_configuration(tag, meta)
+                    .is_some_and(|(addresses, _)| {
+                        addresses.iter().any(|ip| cidr_match(prefixes, *ip))
+                    })
+            }));
         }
         if !c.dns_search_domain.is_empty() {
-            check(c.dns_search_domain.values().any(|domains| {
-                meta.dns_search_domains
-                    .iter()
-                    .any(|domain| domains.contains(domain))
+            // rule_item_dns_search_domain.go: same AND
+            // across entries; domains compare canonical
+            // (lowercase, trailing dot).
+            let canonical =
+                |domain: &str| format!("{}.", domain.trim_end_matches('.').to_ascii_lowercase());
+            check(c.dns_search_domain.iter().all(|(tag, domains)| {
+                self.dns_transport_configuration(tag, meta)
+                    .is_some_and(|(_, search)| {
+                        search.iter().any(|domain| {
+                            domains
+                                .iter()
+                                .any(|want| canonical(want) == canonical(domain))
+                        })
+                    })
             }));
         }
         if !c.geoip.is_empty() || !c.geosite.is_empty() || !c.source_geoip.is_empty() {
@@ -1367,18 +1471,25 @@ pub(crate) fn cidr_match(cidrs: &[String], ip: IpAddr) -> bool {
     })
 }
 
-/// route/rule/rule_item_ip_is_private.go: RFC1918 + loopback +
-/// link-local + CGNAT + ULA (netip Addr.IsPrivate plus sing checks).
+/// route/rule/rule_item_ip_is_private.go (!IsPublicAddr).
 pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
+    // rule_item_ip_is_private.go: !network.IsPublicAddr —
+    // private (RFC1918/ULA/CGNAT), loopback, multicast,
+    // link-local unicast, interface-local multicast and
+    // the unspecified address all count as private.
     match ip {
         IpAddr::V4(v4) => {
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
                 || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unspecified()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
@@ -1440,5 +1551,117 @@ mod gateway_mac_tests {
         target.meta.gateway_mac_addresses.clear();
         target.meta.apply_host_environment(&env);
         assert!(engine.conditions_match(&conditions, &target, false));
+    }
+    #[test]
+    fn address_and_port_groups_are_or() {
+        // rule_abstract.go evaluateGroups: domain OR
+        // ip_cidr, source_ip_cidr OR source_ip_is_private,
+        // port OR port_range, source_port OR range.
+        let engine = Engine::new(option::parse("{}").unwrap());
+        let mut target = Target {
+            host: "example.com".into(),
+            port: 8443,
+            network: "tcp".into(),
+            inbound: "in".into(),
+            meta: common::TargetMeta {
+                source_ip: Some("192.168.1.2".parse().unwrap()),
+                source_port: Some(50000),
+                response_ips: vec!["203.0.113.9".parse().unwrap()],
+                ..Default::default()
+            },
+        };
+        let conditions = Conditions {
+            domain_suffix: vec!["example.com".into()],
+            ip_cidr: vec!["198.51.100.0/24".into()],
+            source_ip_cidr: vec!["10.0.0.0/8".into()],
+            source_ip_is_private: true,
+            port: vec![443],
+            port_range: vec!["8000:9000".into()],
+            source_port: vec![1234],
+            source_port_range: vec!["40000:60000".into()],
+            ..Default::default()
+        };
+        assert!(engine.conditions_match(&conditions, &target, false));
+        // Neither side of the destination group matches.
+        target.host = "other.org".into();
+        assert!(!engine.conditions_match(&conditions, &target, false));
+        // IP side alone satisfies it.
+        target.meta.response_ips = vec!["198.51.100.7".parse().unwrap()];
+        assert!(engine.conditions_match(&conditions, &target, false));
+        // ip_is_private covers multicast / unspecified
+        // (!IsPublicAddr), and an absent source address.
+        assert!(is_private_ip("224.0.0.1".parse().unwrap()));
+        assert!(is_private_ip("0.0.0.0".parse().unwrap()));
+        assert!(!is_private_ip("203.0.113.1".parse().unwrap()));
+        let private_source = Conditions {
+            source_ip_is_private: true,
+            ..Default::default()
+        };
+        target.meta.source_ip = None;
+        assert!(engine.conditions_match(&private_source, &target, false));
+    }
+
+    #[test]
+    fn preferred_by_and_dns_server_groups() {
+        let engine = Engine::new(
+            option::parse(
+                r#"{"dns":{"servers":[
+                    {"type":"local","tag":"local"},
+                    {"type":"udp","tag":"remote","server":"192.0.2.53"}
+                ],"final":"local"},
+                "endpoints":[{"type":"wireguard","tag":"wg",
+                    "address":["10.0.0.2/32"],
+                    "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "peers":[{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "allowed_ips":["10.9.0.0/16"]}]}]}"#,
+            )
+            .unwrap(),
+        );
+        let mut target = Target {
+            host: "10.9.1.1".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: "in".into(),
+            meta: common::TargetMeta {
+                dns_servers: vec!["192.168.1.1".parse().unwrap()],
+                dns_search_domains: vec!["Corp.Example".into()],
+                ..Default::default()
+            },
+        };
+        // Route preferred_by: wireguard allowed_ips cover
+        // the destination.
+        let by_wg = Conditions {
+            preferred_by: vec!["wg".into()],
+            ..Default::default()
+        };
+        assert!(engine.conditions_match(&by_wg, &target, false));
+        target.host = "203.0.113.1".into();
+        assert!(!engine.conditions_match(&by_wg, &target, false));
+        // DNS preferred_by: local transport prefers
+        // .local / neighbor domains.
+        target.host = "printer.local".into();
+        target.meta.preferred_by_dns_context = true;
+        let by_local = Conditions {
+            preferred_by: vec!["local".into()],
+            ..Default::default()
+        };
+        assert!(engine.conditions_match(&by_local, &target, false));
+        // dns_server_address: AND across entries; a remote
+        // transport has no configuration and never matches.
+        let mut address = Conditions::default();
+        address
+            .dns_server_address
+            .insert("local".into(), vec!["192.168.0.0/16".into()]);
+        assert!(engine.conditions_match(&address, &target, false));
+        address
+            .dns_server_address
+            .insert("remote".into(), vec!["0.0.0.0/0".into()]);
+        assert!(!engine.conditions_match(&address, &target, false));
+        // dns_search_domain canonicalizes case / dot.
+        let mut search = Conditions::default();
+        search
+            .dns_search_domain
+            .insert("local".into(), vec!["corp.example.".into()]);
+        assert!(engine.conditions_match(&search, &target, false));
     }
 }

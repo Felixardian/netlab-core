@@ -1949,3 +1949,34 @@ async fn local_resolved_loads_scopes_over_mock_system_bus() {
     assert_eq!(answer_ip(&resp), Some("192.0.2.13".parse().unwrap()));
     assert_eq!(upstream.count(), 1);
 }
+
+#[tokio::test]
+async fn route_resolve_disable_cache_bypasses_dns_cache() {
+    // RouteActionResolve disable_cache reaches Lookup:
+    // two route walks query upstream twice despite the
+    // DNS cache being enabled.
+    let upstream = fake_dns(0, 0, 0, Some("192.0.2.44"), false).await;
+    let config = format!(
+        r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
+        "dns":{{"servers":[{}],"final":"remote","strategy":"ipv4_only"}},
+        "route":{{"rules":[{{"action":"resolve","server":"remote",
+            "disable_cache":true}}],"final":"direct"}}}}"#,
+        udp_server("remote", upstream.port)
+    );
+    let engine = Arc::new(Engine::new(option::parse(&config).unwrap()));
+    for _ in 0..2 {
+        let mut target = Target {
+            host: "resolve.example.org".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: "test".into(),
+            meta: Default::default(),
+        };
+        engine.route_async(&mut target, false).await.unwrap();
+        assert_eq!(
+            target.meta.destination_ips,
+            vec!["192.0.2.44".parse::<IpAddr>().unwrap()]
+        );
+    }
+    assert_eq!(upstream.count(), 2);
+}

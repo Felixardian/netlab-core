@@ -85,6 +85,11 @@ impl Engine {
             if let Some(address) = &options.override_address {
                 plan.override_address = Some(address.clone());
                 target.host = address.clone();
+                // applyRouteOptionsOverride: an override
+                // address drops resolved destination
+                // addresses (and the route-only flag).
+                target.meta.destination_ips.clear();
+                target.meta.route_only_destination_ips.clear();
             }
             if options.override_port != 0 {
                 plan.override_port = options.override_port;
@@ -176,7 +181,10 @@ impl Engine {
                     strategy,
                     match_only,
                     route_only,
-                    ..
+                    disable_cache,
+                    disable_optimistic_cache,
+                    rewrite_ttl,
+                    client_subnet,
                 } => {
                     // route/rule/rule_action.go RouteActionResolve:
                     // non-terminal; async caller resolves then
@@ -197,6 +205,10 @@ impl Engine {
                             strategy: strategy.clone(),
                             match_only: *match_only,
                             route_only: *route_only,
+                            disable_cache: *disable_cache,
+                            disable_optimistic_cache: *disable_optimistic_cache,
+                            rewrite_ttl: *rewrite_ttl,
+                            client_subnet: client_subnet.clone(),
                         });
                         return Ok(plan);
                     }
@@ -285,22 +297,92 @@ impl Engine {
     ) -> Result<(), CoreError> {
         let ips = tokio::time::timeout(
             req.timeout,
-            self.resolve_domain(
+            self.resolve_domain_with_options(
                 &target.host,
                 req.server.as_deref(),
                 req.strategy.as_deref(),
                 &target.inbound,
                 true,
+                &crate::dns::ResolveQueryOptions {
+                    disable_cache: req.disable_cache,
+                    disable_optimistic_cache: req.disable_optimistic_cache,
+                    rewrite_ttl: req.rewrite_ttl,
+                    client_subnet: req.client_subnet.clone(),
+                },
             ),
         )
         .await
         .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
         target.meta.response_ips = ips.clone();
-        if !req.match_only && !req.route_only {
+        if req.route_only && !req.match_only {
+            // DestinationAddressesRouteOnly: addresses are
+            // kept for matching and promoted to the dial
+            // destination only for IP-requiring outbounds
+            // (resolveOutbound), decided at the terminal
+            // rule in route_async / judge_flow.
+            target.meta.route_only_destination_ips = ips;
+        } else if !req.match_only {
             target.meta.destination_ips = ips;
         }
         target.meta.resolved_rules.push(req.rule_index);
         Ok(())
+    }
+
+    /// route/route.go resolveOutbound: route-only resolved
+    /// addresses become the dial destination only when the
+    /// selected leaf requires IPs (FlowOutbound: direct,
+    /// bridge and the VPN endpoints; IPOnlyOutbound:
+    /// socks version 4, vless/vmess packetaddr UDP without
+    /// multiplex, tailcat); otherwise they are dropped so
+    /// the domain is forwarded as-is.
+    pub(crate) fn promote_route_only_addresses(&self, target: &mut Target, plan: &RoutePlan) {
+        if target.meta.route_only_destination_ips.is_empty() {
+            return;
+        }
+        let requires_ip = match &plan.decision {
+            Some(RouteDecision::Outbound(tag)) => self.outbound_requires_ip(tag, target),
+            _ => false,
+        };
+        if requires_ip && target.meta.destination_ips.is_empty() {
+            target.meta.destination_ips =
+                std::mem::take(&mut target.meta.route_only_destination_ips);
+        } else {
+            target.meta.route_only_destination_ips.clear();
+        }
+    }
+
+    fn outbound_requires_ip(&self, tag: &str, target: &Target) -> bool {
+        if self.options.endpoints.iter().any(|e| e.tag == tag) {
+            return true;
+        }
+        match self.kind_clone(tag) {
+            Some(OutboundKind::Direct { .. } | OutboundKind::Bridge { .. }) => true,
+            Some(OutboundKind::Socks {
+                version,
+                udp_over_tcp_enabled,
+                ..
+            }) => version == "4" && (target.network != "udp" || !udp_over_tcp_enabled),
+            Some(OutboundKind::Vless {
+                packet_encoding,
+                multiplex,
+                ..
+            }) => {
+                target.network == "udp"
+                    && multiplex.is_none()
+                    && packet_encoding.as_deref() == Some("packetaddr")
+            }
+            Some(OutboundKind::Vmess {
+                packet_encoding,
+                multiplex,
+                ..
+            }) => {
+                target.network == "udp"
+                    && multiplex.is_none()
+                    && packet_encoding == "packetaddr"
+                    && !target.meta.udp_connect
+            }
+            _ => false,
+        }
     }
 
     /// Async route walk honoring resolve actions (dial paths).
@@ -360,6 +442,7 @@ impl Engine {
             if plan.bypass_rule.is_none() {
                 plan.bypass_rule = bypass_rule;
             }
+            self.promote_route_only_addresses(target, &plan);
             return Ok(plan);
         }
     }
@@ -754,5 +837,36 @@ mod tests {
                 "route":{"find_process":true}}"#,
         );
         assert_eq!(engine.find_process_level(), 2);
+    }
+    #[test]
+    fn route_only_addresses_promoted_only_for_ip_outbounds() {
+        // resolveOutbound: direct (flow) keeps route-only
+        // addresses as the dial destination; a domain
+        // proxy (socks5) drops them.
+        let engine = Engine::new(
+            option::parse(
+                r#"{"outbounds":[
+                    {"type":"direct","tag":"direct"},
+                    {"type":"socks","tag":"proxy","server":"192.0.2.1","server_port":1080}
+                ]}"#,
+            )
+            .unwrap(),
+        );
+        let plan_for = |tag: &str| RoutePlan {
+            decision: Some(RouteDecision::Outbound(tag.into())),
+            ..Default::default()
+        };
+        let mut flow = target("example.com");
+        flow.meta.route_only_destination_ips = vec!["203.0.113.7".parse().unwrap()];
+        engine.promote_route_only_addresses(&mut flow, &plan_for("direct"));
+        assert_eq!(
+            flow.meta.destination_ips,
+            vec!["203.0.113.7".parse::<IpAddr>().unwrap()]
+        );
+        let mut flow = target("example.com");
+        flow.meta.route_only_destination_ips = vec!["203.0.113.7".parse().unwrap()];
+        engine.promote_route_only_addresses(&mut flow, &plan_for("proxy"));
+        assert!(flow.meta.destination_ips.is_empty());
+        assert!(flow.meta.route_only_destination_ips.is_empty());
     }
 }

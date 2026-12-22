@@ -110,3 +110,19 @@
 |是否确认偏差|已源码验证|
 |修复优先级/处理决定|P2；已销项（route 与 DNS 规则均生成 UUID+disabled，GET /rules 带 disabled/uuid 且 DNS 规则在前，PUT /rules/{uuid} 切换 204/未知 404，匹配时跳过 disabled）。|
 
+
+## 2026-12-22 DNS+route 分区逐函数复核（beta.4 cabe4b2）
+
+推翻旧实现的原因：以下均为与官方源码逐行对照确认的偏差，用户授权直接改。
+
+| # | 官方 | 我们（改前） | 影响 | 修法 | 优先级 |
+|---|---|---|---|---|---|
+| DR1 | `route/rule/rule_abstract.go evaluateGroups`：源地址/源端口/目的地址（domain+ip_cidr+ip_is_private）/目的端口各为 OR 组，其余 item AND；`rule_set_ip_cidr_match_source` 时 IP item 并入源地址组 | `engine/src/ruleset.rs conditions_match`：domain 与 ip、source_ip_cidr 与 source_ip_is_private、port 与 port_range、source_port 与 range 均为 AND（仅 legacy DNS address-limit OR） | `{domain_suffix,ip_cidr}` 等组合规则官方任一命中即匹配、我们要求全中，路由/DNS/headless 全受影响 | conditions_match 按官方四组 OR 重构，legacy defer/accept-empty/ip_accept_any 保留 | P0 已修 |
+| DR2 | `option/rule_action.go RouteActionResolve` + `route/route.go actionResolve`：disable_cache/disable_optimistic_cache/rewrite_ttl/client_subnet 全传入 Lookup | `engine/src/route.rs route_plan` 用 `..` 丢弃四字段，ResolveRequest 无此字段 | 四个 resolve 选项静默无效 | ResolveRequest/apply_resolve/resolve_domain_with_options 透传到 QueryCtx | P1 已修 |
+| DR3 | `route/route.go actionResolve/resolveOutbound/outboundRequiresIP`：route_only 地址保留，终局 outbound 需 IP（flow：direct/bridge/VPN endpoint；IPOnly：socks4、vless/vmess packetaddr UDP 无 mux、tailcat）时作拨号地址，否则丢弃转发域名；override_address 清除 | `apply_resolve` route_only 直接丢弃地址 | route_only 到 direct 等仍二次解析（可能换 DNS/策略、多一次查询与失败面） | route_only_destination_ips 待定，route_async/judge_flow 终局按 leaf 提升/丢弃；override 清除 | P1 已修 |
+| DR4 | `route/rule/rule_item_preferred_by.go`（route：outbound/endpoint PreferredDomain/Address）、`rule_item_preferred_by_dns.go`（DNS：transport PreferredDomain） | `meta.preferred_by` 无任何赋值点，`dns_preferred_by` 无调用者，preferred_by 永不命中 | preferred_by 规则恒假 | DNS 上下文走 dns_preferred_by；route 上下文 wireguard allowed_ips、bridge pre-match 非私网；其余 endpoint 协商态（tailscale/VPN search domain 等）未接，见残留 | P1 部分修 |
+| DR5 | `rule_item_dns_server_address.go`/`rule_item_dns_search_domain.go`：map 逐条 AND、按 tag 取该 transport 配置、search domain canonical 比较、非 WithConfiguration 类型 Start 报错 | 任一条目对宿主环境 any 命中、tag 被忽略、无 canonical | 多条目/错 tag 误命中 | 逐条 AND、local/dhcp/resolved/endpoint 取宿主配置、canonical 比较；endpoint 协商 DNS 未接（宿主值近似）、Start 报错未做 | P1 部分修 |
+| DR6 | `rule_item_ip_is_private.go`：`!network.IsPublicAddr`（含 multicast/unspecified/interface-local multicast）；源地址缺失为 zero Addr 计私网 | is_private_ip 缺 multicast/unspecified；源缺失不命中 | ip_is_private 边界误判 | 补齐范围、源缺失命中 | P1 已修 |
+| DR7 | `common/sniff/*` + `route/route.go` 默认顺序：DNS 严格 query 头/精确消费/不设 domain；QUIC 仅可解密 Initial 标 quic；DTLS 类型{20,21,22,23,25}+minor{ff,fd}；NTP ≥48/vn3-4/root≤16s；STUN 长度校验+binding→tailscale client；SSH 仅 SSH-2.0-、client 为软件段；HTTP/TLS IP host/SNI 不设 domain；uTP ext≤4 且排除 WG 握手；显式 sniffer 按配置序 | DNS 宽松且设 domain、QUIC 长头兜底标 quic、DTLS/NTP/STUN/SSH/uTP 宽松、顺序固定、IP 设 domain | 协议/域名/client 误标导致规则误命中 | proto sniff 逐项收紧+顺序按配置/官方默认 | P1 已修 |
+
+残留（P2/P3，未做）：preferred_by 的 tailscale/VPN endpoint 协商 search-domain/route、未知 tag/不支持类型 Start 报错；dns_server_address/search_domain 的 endpoint 协商配置与 Start 报错；QUIC fragmented ClientHello 重组与 client 指纹分类（既有偏差）；sniff HTTP 绝对 URI 等边角；route rule outbound/resolve server 引用校验已存在（option/src/validate.rs check_ref），仅文案与官方 ValidateRuleActions 不同（P3）。

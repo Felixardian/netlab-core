@@ -360,3 +360,10 @@
   (explicit error; tailscale-dependent part out of
   scope by user decision).
 Pending coordinator merge + CI/Interop evidence.
+
+## 2026-12-22 DNS+route 分区复核（beta.4 cabe4b2）
+
+- N9 legacy DNS 错误文案补 migration URL 后缀（`option/dns.go` legacy fakeip/server 两处，`option/src/dns.rs`）。
+- DNS 规则与 route 共用 conditions_match：目的地址组 OR、preferred_by DNS 上下文、dns_server_address/search_domain 逐条 AND 等修复见 diff-route.md DR1/DR4/DR5。
+- route resolve action 的 disable_cache 等四选项透传 Lookup（DR2），回归测试 `route_resolve_disable_cache_bypasses_dns_cache`。
+- 扩展保留（非官方、按 reF1nd/SBR 台账）：dns group、min/max_cache_ttl、round_robin_cache、allow_resolver_discovery、predefined CNAME 跟随、geoip/geosite 条件、match_only。

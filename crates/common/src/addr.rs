@@ -76,6 +76,19 @@ pub struct TargetMeta {
     pub dns_servers: Vec<IpAddr>,
     pub dns_search_domains: Vec<String>,
     pub preferred_by: Vec<String>,
+    /// Matching a DNS rule: `preferred_by` names DNS
+    /// transports (rule_item_preferred_by_dns.go), not
+    /// outbounds (rule_item_preferred_by.go).
+    pub preferred_by_dns_context: bool,
+    /// TUN pre-match walk (adapter.InboundContext.PreMatch).
+    pub pre_match: bool,
+    /// Resolve action `route_only` addresses
+    /// (adapter.InboundContext.DestinationAddresses with
+    /// DestinationAddressesRouteOnly): kept for rule
+    /// matching, promoted to `destination_ips` only when
+    /// the selected outbound requires IPs
+    /// (route/route.go resolveOutbound).
+    pub route_only_destination_ips: Vec<IpAddr>,
     /// Route-options metadata (adapter.InboundContext
     /// NetworkStrategy/FallbackDelay/UDP*/TLSFragment*), set by
     /// route/route-options/bypass actions during the rule walk

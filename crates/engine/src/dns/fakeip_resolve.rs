@@ -4,6 +4,16 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// adapter.DNSQueryOptions subset carried by a route
+/// resolve action into Lookup.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResolveQueryOptions {
+    pub disable_cache: bool,
+    pub disable_optimistic_cache: bool,
+    pub rewrite_ttl: Option<u32>,
+    pub client_subnet: Option<String>,
+}
+
 impl Engine {
     /// FakeIP transport (dns/transport/fakeip fakeip.go
     /// Exchange): non-IP qtypes and over-long domains
@@ -109,6 +119,32 @@ impl Engine {
             inbound,
             skip_fakeip,
             &mut Vec::new(),
+            &ResolveQueryOptions::default(),
+        ))
+        .await
+    }
+
+    /// Lookup with explicit DNSQueryOptions (route resolve
+    /// action: disable_cache / disable_optimistic_cache /
+    /// rewrite_ttl / client_subnet, option/rule_action.go
+    /// RouteActionResolve).
+    pub(crate) async fn resolve_domain_with_options(
+        self: &Arc<Self>,
+        domain: &str,
+        server: Option<&str>,
+        strategy: Option<&str>,
+        inbound: &str,
+        skip_fakeip: bool,
+        options: &ResolveQueryOptions,
+    ) -> Result<Vec<IpAddr>, CoreError> {
+        Box::pin(self.resolve_domain_inner(
+            domain,
+            server,
+            strategy,
+            inbound,
+            skip_fakeip,
+            &mut Vec::new(),
+            options,
         ))
         .await
     }
@@ -121,6 +157,7 @@ impl Engine {
         inbound: &str,
         skip_fakeip: bool,
         cname_chain: &mut Vec<String>,
+        query_options: &ResolveQueryOptions,
     ) -> Result<Vec<IpAddr>, CoreError> {
         if let Ok(ip) = domain.parse::<IpAddr>() {
             return Ok(vec![ip]);
@@ -153,6 +190,7 @@ impl Engine {
             let server = server.map(str::to_string);
             let inbound = inbound.to_string();
             let strategy_override = (!strategy.is_empty()).then(|| strategy.to_string());
+            let query_options = query_options.clone();
             async move {
                 if !want {
                     return (
@@ -171,6 +209,10 @@ impl Engine {
                     used_server: Some(used_server.clone()),
                     lookup: true,
                     used_strategy: Some(used_strategy.clone()),
+                    disable_cache: query_options.disable_cache,
+                    disable_optimistic_cache: query_options.disable_optimistic_cache,
+                    rewrite_ttl: query_options.rewrite_ttl,
+                    client_subnet: query_options.client_subnet.clone(),
                     ..QueryCtx::basic(&inbound)
                 };
                 let result = Box::pin(engine.dns_exchange_ctx_inner(
@@ -281,6 +323,7 @@ impl Engine {
                     inbound,
                     skip_fakeip,
                     cname_chain,
+                    query_options,
                 ))
                 .await
                 .map_err(|e| {

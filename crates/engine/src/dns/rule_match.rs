@@ -110,6 +110,7 @@ impl Engine {
                     meta: Default::default(),
                 };
                 target.meta.query_type = Some(question.qtype);
+                target.meta.preferred_by_dns_context = true;
                 target.meta.response_ips = response_ips.clone();
                 match match_mode {
                     DnsMatchMode::LegacyPreMatch => {

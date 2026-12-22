@@ -185,7 +185,12 @@ fn sniff_tls(buf: &[u8]) -> SniffParse {
             let list = &body[pos..pos + len];
             let name_len = u16::from_be_bytes([list[3], list[4]]) as usize;
             if list[2] == 0 && 5 + name_len <= list.len() {
-                result.domain = Some(String::from_utf8_lossy(&list[5..5 + name_len]).into_owned());
+                // ParseSocksaddrHostPort(...).Fqdn: an IP
+                // SNI is not a domain.
+                let name = String::from_utf8_lossy(&list[5..5 + name_len]).into_owned();
+                if name.parse::<IpAddr>().is_err() {
+                    result.domain = Some(name);
+                }
             }
         }
         pos += len;
@@ -223,7 +228,9 @@ fn sniff_http(buf: &[u8]) -> SniffParse {
             if name.trim().eq_ignore_ascii_case("host") {
                 let host = value.trim();
                 let (host, _) = common::split_host_port(host, 0);
-                result.domain = Some(host);
+                if host.parse::<IpAddr>().is_err() {
+                    result.domain = Some(host);
+                }
             }
         }
     }
@@ -234,73 +241,139 @@ fn sniff_http(buf: &[u8]) -> SniffParse {
 }
 
 fn sniff_ssh(buf: &[u8]) -> SniffParse {
-    if buf.len() < 4 {
-        return SniffParse::NeedMore;
+    // common/sniff/ssh.go: exact "SSH-2.0-" prefix, client
+    // is the software part after it.
+    const PREFIX: &[u8] = b"SSH-2.0-";
+    if buf.len() < PREFIX.len() {
+        return if PREFIX.starts_with(buf) {
+            SniffParse::NeedMore
+        } else {
+            SniffParse::NoMatch
+        };
     }
-    if &buf[..4] == b"SSH-" {
-        let banner = String::from_utf8_lossy(buf);
-        let client = banner.lines().next().map(|l| l.trim().to_string());
-        SniffParse::Done(SniffResult {
-            protocol: Some("ssh".into()),
-            client,
-            ..Default::default()
-        })
-    } else {
-        SniffParse::NoMatch
+    if &buf[..PREFIX.len()] != PREFIX {
+        return SniffParse::NoMatch;
     }
+    let banner = String::from_utf8_lossy(buf);
+    let client = banner
+        .lines()
+        .next()
+        .map(|l| l[PREFIX.len()..].trim().to_string())
+        .filter(|c| !c.is_empty());
+    SniffParse::Done(SniffResult {
+        protocol: Some("ssh".into()),
+        client,
+        ..Default::default()
+    })
 }
 
 fn sniff_dns_stream(buf: &[u8]) -> SniffParse {
-    // StreamDomainNameQuery: length-framed DNS.
+    // StreamDomainNameQuery: length-framed DNS, length at
+    // least the 12-byte header, exact frame.
     if buf.len() < 2 {
         return SniffParse::NeedMore;
     }
     let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-    if !(12..=4096).contains(&len) {
+    if len < 12 {
         return SniffParse::NoMatch;
     }
-    if buf.len() < 2 + len.min(64) {
+    if buf.len() < 2 + len {
+        // Header already conclusively invalid beats
+        // waiting for the rest of the frame.
+        if dns_query_header_invalid(&buf[2..]) {
+            return SniffParse::NoMatch;
+        }
         return SniffParse::NeedMore;
     }
-    match sniff_dns_packet(&buf[2..]) {
-        SniffParse::Done(mut r) => {
-            r.protocol = Some("dns".into());
-            SniffParse::Done(r)
+    sniff_dns_packet(&buf[2..2 + len])
+}
+
+/// verifyDNSQueryHeader (common/sniff/dns.go).
+fn dns_query_header_invalid(header: &[u8]) -> bool {
+    if header.len() > 2 {
+        let is_response = header[2] & 0x80 != 0;
+        let opcode = (header[2] >> 3) & 0x0f;
+        let authoritative = header[2] & 0x04 != 0;
+        let truncated = header[2] & 0x02 != 0;
+        if is_response || opcode != 0 || authoritative || truncated {
+            return true;
         }
-        other => other,
+    }
+    if header.len() > 3 {
+        let recursion_available = header[3] & 0x80 != 0;
+        let reserved = header[3] & 0x40 != 0;
+        let rcode = header[3] & 0x0f;
+        if recursion_available || reserved || rcode != 0 {
+            return true;
+        }
+    }
+    if header.len() > 5 && u16::from_be_bytes([header[4], header[5]]) == 0 {
+        return true;
+    }
+    if header.len() > 7 && u16::from_be_bytes([header[6], header[7]]) != 0 {
+        return true;
+    }
+    if header.len() > 9 && u16::from_be_bytes([header[8], header[9]]) != 0 {
+        return true;
+    }
+    false
+}
+
+fn sniff_dns_name_len(buf: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = *buf.get(pos)? as usize;
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if len & 0xc0 == 0xc0 {
+            // Compression pointer ends the name here.
+            return buf.get(pos + 1).map(|_| pos + 2);
+        }
+        if len > 63 || pos + 1 + len > buf.len() {
+            return None;
+        }
+        pos += 1 + len;
     }
 }
 
+/// DomainNameQuery (common/sniff/dns.go): a strict query
+/// header, questions and additional records exactly
+/// consuming the packet; only the protocol is tagged,
+/// never a domain.
 fn sniff_dns_packet(buf: &[u8]) -> SniffParse {
-    if buf.len() < 12 {
-        return SniffParse::NeedMore;
-    }
-    let qd = u16::from_be_bytes([buf[4], buf[5]]);
-    if qd == 0 || qd > 16 {
+    if buf.len() < 12 || dns_query_header_invalid(buf) {
         return SniffParse::NoMatch;
     }
+    let questions = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let additional = u16::from_be_bytes([buf[10], buf[11]]) as usize;
     let mut pos = 12;
-    let mut labels = Vec::new();
-    loop {
-        if pos >= buf.len() {
-            return SniffParse::NeedMore;
-        }
-        let len = buf[pos] as usize;
-        if len == 0 {
-            break;
-        }
-        if len > 63 || pos + 1 + len > buf.len() {
+    for _ in 0..questions {
+        let Some(next) = sniff_dns_name_len(buf, pos) else {
+            return SniffParse::NoMatch;
+        };
+        pos = next + 4;
+        if pos > buf.len() {
             return SniffParse::NoMatch;
         }
-        labels.push(String::from_utf8_lossy(&buf[pos + 1..pos + 1 + len]).into_owned());
-        pos += 1 + len;
     }
-    if labels.is_empty() {
+    for _ in 0..additional {
+        let Some(next) = sniff_dns_name_len(buf, pos) else {
+            return SniffParse::NoMatch;
+        };
+        if next + 10 > buf.len() {
+            return SniffParse::NoMatch;
+        }
+        let rdlen = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        pos = next + 10 + rdlen;
+        if pos > buf.len() {
+            return SniffParse::NoMatch;
+        }
+    }
+    if pos != buf.len() {
         return SniffParse::NoMatch;
     }
     SniffParse::Done(SniffResult {
         protocol: Some("dns".into()),
-        domain: Some(labels.join(".")),
         ..Default::default()
     })
 }
@@ -369,8 +442,10 @@ fn sniff_bittorrent_packet(buf: &[u8]) -> bool {
     {
         return true;
     }
-    // uTP: version nibble 1, type <= 4, extension chain valid.
-    if buf.len() >= 20 && buf[0] & 0x0f == 1 && buf[0] >> 4 <= 4 {
+    // uTP: version nibble 1, type <= 4, extension chain
+    // valid (next-extension <= 4); a WireGuard handshake
+    // is never uTP (bittorrent.go UTP).
+    if buf.len() >= 20 && buf[0] & 0x0f == 1 && buf[0] >> 4 <= 4 && !sniff_wireguard(buf) {
         let mut ext = buf[1];
         let mut pos = 20;
         while ext != 0 {
@@ -378,6 +453,9 @@ fn sniff_bittorrent_packet(buf: &[u8]) -> bool {
                 return false;
             }
             let next = buf[pos];
+            if next > 0x04 {
+                return false;
+            }
             let len = buf[pos + 1] as usize;
             pos += 2 + len;
             if pos > buf.len() {
@@ -442,76 +520,110 @@ fn sniff_wireguard(buf: &[u8]) -> bool {
 /// Packet sniffers (common/sniff/{quic,stun,dtls,ntp,dns}.go
 /// subset): returns protocol/domain tags for one datagram.
 pub fn sniff_packet(buf: &[u8], sniffers: &[String]) -> SniffResult {
-    let want = |name: &str| sniffers.is_empty() || sniffers.iter().any(|s| s == name);
-    if want("quic") {
-        if let Some(domain) = sniff_quic_sni(buf) {
-            return SniffResult {
+    // route/route.go defaultPacketSniffers order; an
+    // explicit sniffer list runs in config order
+    // (rule_action.go RuleActionSniff.build).
+    let default_order = [
+        "dns",
+        "quic",
+        "stun",
+        "wireguard",
+        "tailscale-disco",
+        "bittorrent",
+        "dtls",
+        "ntp",
+    ];
+    let order: Vec<&str> = if sniffers.is_empty() {
+        default_order.to_vec()
+    } else {
+        sniffers.iter().map(|s| s.as_str()).collect()
+    };
+    for name in order {
+        let result = match name {
+            "dns" => match sniff_dns_packet(buf) {
+                SniffParse::Done(r) => Some(r),
+                _ => None,
+            },
+            // QUICClientHello: only a decryptable Initial
+            // tags quic; a bare long header does not.
+            "quic" => sniff_quic_sni(buf).map(|domain| SniffResult {
                 protocol: Some("quic".into()),
                 domain: Some(domain),
                 ..Default::default()
-            };
-        }
-        // QUIC long header without decryptable SNI still tags.
-        if buf.len() > 5 && buf[0] & 0xc0 == 0xc0 {
-            return SniffResult {
-                protocol: Some("quic".into()),
+            }),
+            "stun" => sniff_stun(buf),
+            "wireguard" => sniff_wireguard(buf).then(|| SniffResult {
+                protocol: Some("wireguard".into()),
                 ..Default::default()
-            };
-        }
-    }
-    if want("dns") {
-        if let SniffParse::Done(r) = sniff_dns_packet(buf) {
-            return r;
-        }
-    }
-    if want("stun") && buf.len() >= 20 && buf[0] & 0xc0 == 0 {
-        let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        if cookie == 0x2112_A442 {
-            return SniffResult {
-                protocol: Some("stun".into()),
+            }),
+            "tailscale-disco" => sniff_tailscale_disco(buf).then(|| SniffResult {
+                protocol: Some("tailscale-disco".into()),
+                client: Some("tailscale".into()),
                 ..Default::default()
-            };
+            }),
+            "bittorrent" => sniff_bittorrent_packet(buf).then(|| SniffResult {
+                protocol: Some("bittorrent".into()),
+                ..Default::default()
+            }),
+            "dtls" => (buf.len() >= 13
+                && matches!(buf[0], 20 | 21 | 22 | 23 | 25)
+                && buf[1] == 0xfe
+                && matches!(buf[2], 0xff | 0xfd))
+            .then(|| SniffResult {
+                protocol: Some("dtls".into()),
+                ..Default::default()
+            }),
+            "ntp" => sniff_ntp(buf),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return result;
         }
-    }
-    if want("dtls")
-        && buf.len() >= 13
-        && (20..=64).contains(&buf[0])
-        && buf[1] == 0xfe
-        && matches!(buf[2], 0xff | 0xfd | 0xfc)
-    {
-        return SniffResult {
-            protocol: Some("dtls".into()),
-            ..Default::default()
-        };
-    }
-    // 123: wireguard/tailscale-disco before bittorrent (a WG
-    // initiation starts 01 00.., which uTP would claim).
-    if want("tailscale-disco") && sniff_tailscale_disco(buf) {
-        return SniffResult {
-            protocol: Some("tailscale-disco".into()),
-            client: Some("tailscale".into()),
-            ..Default::default()
-        };
-    }
-    if want("wireguard") && sniff_wireguard(buf) {
-        return SniffResult {
-            protocol: Some("wireguard".into()),
-            ..Default::default()
-        };
-    }
-    if want("bittorrent") && sniff_bittorrent_packet(buf) {
-        return SniffResult {
-            protocol: Some("bittorrent".into()),
-            ..Default::default()
-        };
-    }
-    if want("ntp") && buf.len() == 48 && buf[0] & 0x07 == 3 {
-        return SniffResult {
-            protocol: Some("ntp".into()),
-            ..Default::default()
-        };
     }
     SniffResult::default()
+}
+
+/// common/sniff/stun.go: STUN magic cookie, declared
+/// length inside the packet; a binding request is the
+/// tailscale client.
+fn sniff_stun(buf: &[u8]) -> Option<SniffResult> {
+    if buf.len() < 20 || buf[0] & 0xc0 != 0 {
+        return None;
+    }
+    if u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) != 0x2112_A442 {
+        return None;
+    }
+    let length = 20 + u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    if buf.len() < length {
+        return None;
+    }
+    Some(SniffResult {
+        protocol: Some("stun".into()),
+        client: (u16::from_be_bytes([buf[0], buf[1]]) == 0x0001).then(|| "tailscale".to_string()),
+        ..Default::default()
+    })
+}
+
+/// common/sniff/ntp.go: at least 48 bytes, version 3/4,
+/// client mode 3, root delay/dispersion within 16s.
+fn sniff_ntp(buf: &[u8]) -> Option<SniffResult> {
+    if buf.len() < 48 {
+        return None;
+    }
+    let version = (buf[0] >> 3) & 0x07;
+    let mode = buf[0] & 0x07;
+    if !matches!(version, 3 | 4) || mode != 3 {
+        return None;
+    }
+    let root_delay = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let root_dispersion = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    if root_delay > 16 * 65536 || root_dispersion > 16 * 65536 {
+        return None;
+    }
+    Some(SniffResult {
+        protocol: Some("ntp".into()),
+        ..Default::default()
+    })
 }
 
 /// QUIC Initial SNI (RFC 9001 initial keys + AES-128-GCM header
@@ -647,32 +759,33 @@ fn sniff_quic_sni(buf: &[u8]) -> Option<String> {
     }
 }
 
+/// Stream sniffers in config order; the default set and
+/// order are route/route.go actionSniff's.
+fn stream_sniffers(sniffers: &[String]) -> Vec<fn(&[u8]) -> SniffParse> {
+    let default_order = ["tls", "http", "dns", "bittorrent", "ssh", "rdp"];
+    let order: Vec<&str> = if sniffers.is_empty() {
+        default_order.to_vec()
+    } else {
+        sniffers.iter().map(|s| s.as_str()).collect()
+    };
+    order
+        .iter()
+        .filter_map(|name| match *name {
+            "tls" => Some(sniff_tls as fn(&[u8]) -> SniffParse),
+            "http" => Some(sniff_http),
+            "dns" => Some(sniff_dns_stream),
+            "bittorrent" => Some(sniff_bittorrent),
+            "ssh" => Some(sniff_ssh),
+            "rdp" => Some(sniff_rdp),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Sniff already-buffered bytes (mixed inbound peeks without
 /// consuming; official buffers the peeked payload).
 pub fn sniff_bytes(buf: &[u8], sniffers: &[String]) -> SniffResult {
-    let want = |name: &str| sniffers.is_empty() || sniffers.iter().any(|s| s == name);
-    let parsers: Vec<fn(&[u8]) -> SniffParse> = {
-        let mut v: Vec<fn(&[u8]) -> SniffParse> = Vec::new();
-        if want("tls") {
-            v.push(sniff_tls);
-        }
-        if want("http") {
-            v.push(sniff_http);
-        }
-        if want("dns") {
-            v.push(sniff_dns_stream);
-        }
-        if want("ssh") {
-            v.push(sniff_ssh);
-        }
-        if want("bittorrent") {
-            v.push(sniff_bittorrent);
-        }
-        if want("rdp") {
-            v.push(sniff_rdp);
-        }
-        v
-    };
+    let parsers = stream_sniffers(sniffers);
     for parse in parsers {
         if let SniffParse::Done(r) = parse(buf) {
             return r;
@@ -689,7 +802,6 @@ pub async fn sniff_stream(
     sniffers: &[String],
     timeout: std::time::Duration,
 ) -> (SniffResult, Vec<u8>) {
-    let want = |name: &str| sniffers.is_empty() || sniffers.iter().any(|s| s == name);
     let mut buf: Vec<u8> = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -701,28 +813,7 @@ pub async fn sniff_stream(
         }
         let mut need_more = false;
         let mut result = None;
-        let parsers: Vec<fn(&[u8]) -> SniffParse> = {
-            let mut v: Vec<fn(&[u8]) -> SniffParse> = Vec::new();
-            if want("tls") {
-                v.push(sniff_tls);
-            }
-            if want("http") {
-                v.push(sniff_http);
-            }
-            if want("dns") {
-                v.push(sniff_dns_stream);
-            }
-            if want("ssh") {
-                v.push(sniff_ssh);
-            }
-            if want("bittorrent") {
-                v.push(sniff_bittorrent);
-            }
-            if want("rdp") {
-                v.push(sniff_rdp);
-            }
-            v
-        };
+        let parsers = stream_sniffers(sniffers);
         for parse in parsers {
             match parse(&buf) {
                 SniffParse::Done(r) => {
@@ -4119,5 +4210,66 @@ mod tests {
         let mut buf = vec![0x82u8, 127];
         buf.extend_from_slice(&u64::MAX.to_be_bytes());
         assert!(try_parse_ws_frame(&mut buf).is_err());
+    }
+
+    #[test]
+    fn sniff_packet_strictness() {
+        // DNS query: protocol only, no domain; a response
+        // or trailing garbage is not DNS.
+        let mut query = vec![0u8; 12];
+        query[2] = 0x01; // RD
+        query[5] = 1; // qdcount
+        query.extend_from_slice(&[7]);
+        query.extend_from_slice(b"example");
+        query.extend_from_slice(&[3]);
+        query.extend_from_slice(b"com");
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let result = sniff_packet(&query, &[]);
+        assert_eq!(result.protocol.as_deref(), Some("dns"));
+        assert_eq!(result.domain, None);
+        let mut response = query.clone();
+        response[2] = 0x81;
+        response[3] = 0x80;
+        assert_eq!(sniff_packet(&response, &[]).protocol, None);
+        let mut trailing = query.clone();
+        trailing.push(0);
+        assert_eq!(sniff_packet(&trailing, &[]).protocol, None);
+        // Bare QUIC long header is not QUIC.
+        let mut long_header = vec![0xc0u8; 64];
+        long_header[1] = 0;
+        assert_eq!(sniff_packet(&long_header, &[]).protocol, None);
+        // DTLS: version minor 0xfc / content type 24 no.
+        let mut dtls = vec![0u8; 13];
+        dtls[0] = 22;
+        dtls[1] = 0xfe;
+        dtls[2] = 0xfd;
+        assert_eq!(sniff_packet(&dtls, &[]).protocol.as_deref(), Some("dtls"));
+        dtls[2] = 0xfc;
+        assert_eq!(sniff_packet(&dtls, &[]).protocol, None);
+        // NTP: version 3 mode 3, oversized root delay no.
+        let mut ntp = vec![0u8; 48];
+        ntp[0] = (3 << 3) | 3;
+        assert_eq!(sniff_packet(&ntp, &[]).protocol.as_deref(), Some("ntp"));
+        ntp[4] = 0x7f;
+        assert_eq!(sniff_packet(&ntp, &[]).protocol, None);
+        // STUN binding request: tailscale client; declared
+        // length past the packet is not STUN.
+        let mut stun = vec![0u8; 20];
+        stun[1] = 1;
+        stun[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+        let result = sniff_packet(&stun, &[]);
+        assert_eq!(result.protocol.as_deref(), Some("stun"));
+        assert_eq!(result.client.as_deref(), Some("tailscale"));
+        stun[3] = 8;
+        assert_eq!(sniff_packet(&stun, &[]).protocol, None);
+        // SSH-1.x is not SSH; client excludes the prefix.
+        assert_eq!(sniff_bytes(b"SSH-1.5-OpenSSH\r\n", &[]).protocol, None);
+        let ssh = sniff_bytes(b"SSH-2.0-OpenSSH_9.6\r\n", &[]);
+        assert_eq!(ssh.protocol.as_deref(), Some("ssh"));
+        assert_eq!(ssh.client.as_deref(), Some("OpenSSH_9.6"));
+        // HTTP IP Host sets no domain.
+        let http = sniff_bytes(b"GET / HTTP/1.1\r\nHost: 203.0.113.1\r\n\r\n", &[]);
+        assert_eq!(http.protocol.as_deref(), Some("http"));
+        assert_eq!(http.domain, None);
     }
 }

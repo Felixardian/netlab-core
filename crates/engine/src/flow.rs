@@ -98,6 +98,7 @@ impl Engine {
                 // 53 (UDP payload sniffing refines it below).
                 protocol: (request.dns_hijack_address || request.destination.port() == 53)
                     .then(|| "dns".to_string()),
+                pre_match: true,
                 ..Default::default()
             },
         };
@@ -188,6 +189,7 @@ impl Engine {
         merged.merge(&plan.options);
         plan.options = merged;
         plan.apply_override(&mut target);
+        self.promote_route_only_addresses(&mut target, &plan);
         let udp_timeout = plan.options.udp_timeout.filter(|t| !t.is_zero());
         let matched_rule = plan.matched_rule;
 

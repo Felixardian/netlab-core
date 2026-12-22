@@ -57,6 +57,10 @@ pub struct ResolveRequest {
     pub strategy: Option<String>,
     pub match_only: bool,
     pub route_only: bool,
+    pub disable_cache: bool,
+    pub disable_optimistic_cache: bool,
+    pub rewrite_ttl: Option<u32>,
+    pub client_subnet: Option<String>,
 }
 
 /// Result of walking route rules: either a terminal decision
