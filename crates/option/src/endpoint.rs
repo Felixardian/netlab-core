@@ -644,6 +644,9 @@ pub fn build_vpn_address_pools(
 ) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
     let pools_of = |text: &str| -> Option<(std::net::IpAddr, u8)> {
         let (addr, bits) = text.split_once('/')?;
+        if !common::valid_prefix_bits(bits) {
+            return None;
+        }
         let addr: std::net::IpAddr = addr.parse().ok()?;
         let bits: u8 = bits.parse().ok()?;
         let max = if addr.is_ipv4() { 32 } else { 128 };
@@ -1460,10 +1463,13 @@ fn parse_vpn_users(
                             for value in get_str_list(user, "address") {
                                 match value.split_once('/') {
                                     Some((addr, bits)) => {
-                                        let parsed = addr
-                                            .parse::<std::net::IpAddr>()
-                                            .ok()
-                                            .zip(bits.parse::<u8>().ok());
+                                        let parsed = if common::valid_prefix_bits(bits) {
+                                            addr.parse::<std::net::IpAddr>()
+                                                .ok()
+                                                .zip(bits.parse::<u8>().ok())
+                                        } else {
+                                            None
+                                        };
                                         match parsed {
                                             Some((ip, bits))
                                                 if bits

@@ -27,6 +27,9 @@ impl BindAddress {
             None => text.parse::<IpAddr>().ok().map(BindAddress::Addr),
             Some((addr, bits)) => {
                 let addr: IpAddr = addr.parse().ok()?;
+                if !crate::valid_prefix_bits(bits) {
+                    return None;
+                }
                 let bits: u8 = bits.parse().ok()?;
                 let max = if addr.is_ipv4() { 32 } else { 128 };
                 if bits > max {

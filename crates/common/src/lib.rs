@@ -198,8 +198,19 @@ pub fn sha256_hash(data: &[u8]) -> [u8; 32] {
 /// prefix bits, is_v6). Moved from option in Phase 3e so
 /// the route and dns domains share it without depending
 /// on each other; option re-exports it.
+/// D-07: netip.ParsePrefix bits are plain decimal, no
+/// sign, no leading zeros, no spaces.
+pub fn valid_prefix_bits(bits: &str) -> bool {
+    !bits.is_empty()
+        && bits.bytes().all(|b| b.is_ascii_digit())
+        && !(bits.len() > 1 && bits.starts_with('0'))
+}
+
 pub fn parse_cidr(s: &str) -> Option<(u128, u32, bool)> {
     let (addr, prefix) = s.split_once('/')?;
+    if !valid_prefix_bits(prefix) {
+        return None;
+    }
     let prefix: u32 = prefix.parse().ok()?;
     if let Ok(v4) = addr.parse::<std::net::Ipv4Addr>() {
         if prefix > 32 {

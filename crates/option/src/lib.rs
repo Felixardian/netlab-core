@@ -1487,6 +1487,11 @@ pub fn parse_dialer_options(
         ("inet4_bind_address", &mut out.inet4_bind_address, false),
         ("inet6_bind_address", &mut out.inet6_bind_address, true),
     ] {
+        // D-07: an explicitly empty bind address is a decode
+        // error upstream, not silently unset.
+        if get_str(obj, key).is_some_and(|v| v.is_empty()) {
+            return Err(invalid(format!("{what}: invalid {key}: empty")));
+        }
         if let Some(text) = get_str(obj, key).filter(|v| !v.is_empty()) {
             // option/outbound.go BindAddress: bare address or
             // CIDR prefix (single-IP prefix = exact address).
@@ -4294,5 +4299,31 @@ mod tests {
                 "{bad} accepted"
             );
         }
+    }
+    #[test]
+    fn cidr_bits_strict_and_bind_empty_rejected() {
+        // D-07: netip.ParsePrefix bits syntax; empty bind
+        // address is a decode error upstream, not unset.
+        for bad in ["10.0.0.0/+8", "10.0.0.0/08", "10.0.0.0/8 ", "10.0.0.0/ 8"] {
+            assert!(
+                parse(&format!(
+                    r#"{{"route":{{"rules":[{{"ip_cidr":["{bad}"],"action":"route","outbound":"d"}}]}},"outbounds":[{{"type":"direct","tag":"d"}}]}}"#
+                ))
+                .is_err(),
+                "{bad} accepted"
+            );
+        }
+        parse(
+            r#"{"route":{"rules":[{"ip_cidr":["10.0.0.0/8"],"action":"route","outbound":"d"}]},"outbounds":[{"type":"direct","tag":"d"}]}"#,
+        )
+        .unwrap();
+        assert!(
+            parse(r#"{"outbounds":[{"type":"direct","tag":"d","inet4_bind_address":""}]}"#)
+                .is_err()
+        );
+        assert!(
+            parse(r#"{"outbounds":[{"type":"direct","tag":"d","inet6_bind_address":""}]}"#)
+                .is_err()
+        );
     }
 }
