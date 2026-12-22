@@ -664,3 +664,61 @@ async fn remote_rule_set_update_aligns_to_last_updated() {
     engine.close_tasks();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A8: route/rule/rule_item_domain.go NewDomainItem rejects
+/// empty domain/domain_suffix items, and the domain items
+/// (domain/domain_suffix/domain_keyword/domain_regex/
+/// adguard) never match an empty host.
+#[tokio::test]
+async fn domain_empty_item_rejected_and_empty_host_never_matches() {
+    for (field, message) in [
+        ("domain", "domain: empty item is not allowed"),
+        ("domain_suffix", "domain_suffix: empty item is not allowed"),
+    ] {
+        let json = format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
+                "route":{{"rules":[{{"{field}":[""],"outbound":"direct"}}],
+                          "final":"direct"}}}}"#
+        );
+        let err = option::parse(&json).unwrap_err().to_string();
+        assert!(err.contains(message), "{field}: {err}");
+        // DNS rules and headless rule-set rules share the item.
+        let json = format!(
+            r#"{{"dns":{{"servers":[{{"type":"local","tag":"local"}}],
+                         "rules":[{{"{field}":[""],"server":"local"}}]}},
+                "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        );
+        let err = option::parse(&json).unwrap_err().to_string();
+        assert!(err.contains(message), "dns {field}: {err}");
+    }
+    // Empty host (IP destination, no sniffed domain):
+    // domain_keyword [""] and domain_regex ["^$"] must not
+    // match, so the final outbound applies.
+    let echo = echo_server().await;
+    let json = r#"{
+      "outbounds": [
+        {"type":"direct","tag":"direct"},
+        {"type":"block","tag":"block"}
+      ],
+      "route": {
+        "rules": [
+          {"domain_keyword":[""],"outbound":"block"},
+          {"domain_regex":["^$"],"outbound":"block"}
+        ],
+        "final": "direct"
+      }
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let target = singbox::Target {
+        host: echo.ip().to_string(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    let mut stream = engine.dial(&target).await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+}

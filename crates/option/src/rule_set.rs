@@ -412,6 +412,22 @@ pub(crate) fn parse_conditions(
             )));
         }
     }
+    // route/rule/rule_item_domain.go NewDomainItem: empty
+    // domain/domain_suffix items are a construction error
+    // (an empty suffix would match every host).
+    if get_str_list(obj, "domain").iter().any(|d| d.is_empty()) {
+        return Err(invalid(format!(
+            "{what}: domain: empty item is not allowed"
+        )));
+    }
+    if get_str_list(obj, "domain_suffix")
+        .iter()
+        .any(|d| d.is_empty())
+    {
+        return Err(invalid(format!(
+            "{what}: domain_suffix: empty item is not allowed"
+        )));
+    }
     let network = get_str_list(obj, "network");
     for n in &network {
         if !["tcp", "udp", "icmp"].contains(&n.as_str()) {

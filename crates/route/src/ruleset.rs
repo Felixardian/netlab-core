@@ -1064,30 +1064,48 @@ impl RouteManager {
         // Destination-address items are one OR group
         // (rule_abstract.go evaluateGroups matchAnyItem):
         // domain/domain_suffix/domain_keyword/domain_regex/
-        // adguard_domain alternatives, not AND.
+        // adguard_domain alternatives, not AND. The domain
+        // items match metadata.Domain else Destination.Fqdn
+        // and never an empty host (rule_item_domain*.go
+        // Match): an IP destination without a sniffed domain
+        // has no domain host, so e.g. domain_keyword [""]
+        // or domain_regex ["^$"] cannot match it.
+        let domain_host: &str = if host.parse::<IpAddr>().is_ok() {
+            ""
+        } else {
+            &host
+        };
         let domain_group = [
-            (!c.domain.is_empty()).then(|| c.domain.iter().any(|d| d.eq_ignore_ascii_case(&host))),
+            (!c.domain.is_empty()).then(|| {
+                !domain_host.is_empty()
+                    && c.domain.iter().any(|d| d.eq_ignore_ascii_case(domain_host))
+            }),
             (!c.domain_suffix.is_empty()).then(|| {
-                c.domain_suffix.iter().any(|s| {
-                    let s = s.trim_start_matches('.').to_ascii_lowercase();
-                    host == s || host.ends_with(&format!(".{s}"))
-                })
+                !domain_host.is_empty()
+                    && c.domain_suffix.iter().any(|s| {
+                        let s = s.trim_start_matches('.').to_ascii_lowercase();
+                        !s.is_empty()
+                            && (domain_host == s || domain_host.ends_with(&format!(".{s}")))
+                    })
             }),
             (!c.domain_keyword.is_empty()).then(|| {
-                c.domain_keyword
-                    .iter()
-                    .any(|k| host.contains(&k.to_ascii_lowercase()))
+                !domain_host.is_empty()
+                    && c.domain_keyword
+                        .iter()
+                        .any(|k| domain_host.contains(&k.to_ascii_lowercase()))
             }),
             (!c.domain_regex.is_empty()).then(|| {
-                c.domain_regex
-                    .iter()
-                    .any(|pattern| regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&host)))
+                !domain_host.is_empty()
+                    && c.domain_regex.iter().any(|pattern| {
+                        regex::Regex::new(pattern).is_ok_and(|re| re.is_match(domain_host))
+                    })
             }),
             c.domain_is_ech.then_some(meta.domain_is_ech),
             (!c.adguard_domain.is_empty()).then(|| {
-                c.adguard_domain
-                    .iter()
-                    .any(|line| adguard_match(line, &host))
+                !domain_host.is_empty()
+                    && c.adguard_domain
+                        .iter()
+                        .any(|line| adguard_match(line, domain_host))
             }),
         ];
         let domain_ok = domain_group
