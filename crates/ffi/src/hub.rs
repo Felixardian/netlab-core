@@ -283,6 +283,11 @@ pub(crate) struct Session {
     /// status bumps it again so the sleeping ticker exits
     /// without delivering.
     ticker_generation: AtomicU64,
+    /// Optional service filter for event delivery (E11):
+    /// when set, only events naming this service handle
+    /// are delivered to the session. None = all services
+    /// (the historical broadcast).
+    service_filter: Mutex<Option<u64>>,
 }
 
 /// RAII dispatch slot: one per running dispatch thread.
@@ -325,6 +330,7 @@ impl Session {
             inflight: Mutex::new(HashMap::new()),
             dispatch: Mutex::new((0, 0)),
             ticker_generation: AtomicU64::new(0),
+            service_filter: Mutex::new(None),
         });
         let spawned = std::thread::Builder::new()
             .name(format!("sbffi-hub-deliver-{id}"))
@@ -452,6 +458,34 @@ impl Session {
     pub(crate) fn wants(&self, topic: &str) -> bool {
         let topics = self.topics.lock().unwrap_or_else(|e| e.into_inner());
         topics.contains(topic) || topics.contains("*")
+    }
+
+    pub(crate) fn set_service_filter(&self, filter: Option<u64>) {
+        *self
+            .service_filter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = filter;
+    }
+
+    pub(crate) fn service_filter(&self) -> Option<u64> {
+        *self
+            .service_filter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Topic subscription plus service filter (E11): a
+    /// filtered session only receives events naming its
+    /// service; events naming no service go only to
+    /// unfiltered sessions.
+    pub(crate) fn wants_event(&self, topic: &str, service: Option<u64>) -> bool {
+        if !self.wants(topic) {
+            return false;
+        }
+        match self.service_filter() {
+            None => true,
+            Some(filter) => service == Some(filter),
+        }
     }
 }
 
@@ -744,8 +778,9 @@ pub(crate) fn emit_event(topic: &str, params: Value) {
     })
     .to_string()
     .into_bytes();
+    let service = params.get("service").and_then(Value::as_u64);
     for session in hub().snapshot_sessions() {
-        if session.wants(topic) && !session.deliver_event(message.clone()) {
+        if session.wants_event(topic, service) && !session.deliver_event(message.clone()) {
             hub().close(session.id);
         }
     }

@@ -100,6 +100,10 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
 - Events: `events.watch` with
   `{"topics":["log","clash_mode","select","status","script_notification"], "service":id, "interval_ms":1000}`
   subscribes the session; `events.unwatch` drops topics.
+  The `service` param also filters event delivery to that
+  service handle (`null` clears the filter, absent leaves
+  it); without a filter a session receives every service's
+  events.
   `log`/`clash_mode`/`select` replace the platform
   callbacks' `on_*` fields for hub-created services (the
   fields are ignored there). `status` pushes
