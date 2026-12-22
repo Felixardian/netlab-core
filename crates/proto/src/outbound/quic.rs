@@ -75,7 +75,11 @@ type UdpSessionMap = Arc<Mutex<HashMap<u32, (usize, mpsc::Sender<QuicUdpMessage>
 pub use quic::quic::{salamander_decode as _sd, salamander_encode as _se};
 pub struct QuicCache {
     established: tokio::sync::Mutex<Option<Established>>,
-    tls_config: std::sync::Mutex<Option<Arc<rustls::ClientConfig>>>,
+    /// Cached TLS config with the parameter fingerprint it
+    /// was built from (C-QUIC-5: a provider node whose
+    /// server/TLS changed under the same tag must not keep
+    /// dialing with the stale config/session cache).
+    tls_config: std::sync::Mutex<Option<(String, Arc<rustls::ClientConfig>)>>,
     /// UDP sessions by session id (hy2 u32 / tuic u16 widened),
     /// tagged with the owning connection's stable id so a dead
     /// connection's datagram loop cannot clear sessions that a
@@ -260,9 +264,15 @@ fn tls_config_resolved(
     p: &DialParams,
     resolved_ech: Option<&TlsOptions>,
 ) -> Result<Arc<rustls::ClientConfig>, CoreError> {
+    let fingerprint = format!(
+        "{}|{:?}|{}|{:?}",
+        p.server, p.tls, p.early_data, p.default_alpn
+    );
     if resolved_ech.is_none() {
-        if let Some(config) = cache.tls_config.lock().unwrap().clone() {
-            return Ok(config);
+        if let Some((cached_fingerprint, config)) = cache.tls_config.lock().unwrap().clone() {
+            if cached_fingerprint == fingerprint {
+                return Ok(config);
+            }
         }
     }
     // QUIC requires TLS 1.3.
@@ -279,7 +289,7 @@ fn tls_config_resolved(
     config.enable_early_data = p.early_data;
     let config = Arc::new(config);
     if resolved_ech.is_none() {
-        *cache.tls_config.lock().unwrap() = Some(config.clone());
+        *cache.tls_config.lock().unwrap() = Some((fingerprint, config.clone()));
     }
     Ok(config)
 }
@@ -2389,6 +2399,50 @@ mod tests {
         assert_eq!(
             parse_hy2_response(&err),
             Err("remote error: bad".to_string())
+        );
+    }
+    #[test]
+    fn tls_config_cache_rotates_on_parameter_change() {
+        // C-QUIC-5: same cache, changed server/TLS params
+        // must rebuild instead of reusing the stale config.
+        let cache = QuicCache::new();
+        let tls = TlsOptions {
+            enabled: true,
+            insecure: true,
+            ..Default::default()
+        };
+        let quic = QuicOptions::default();
+        let params = |server: &'static str, tls: &'static TlsOptions| DialParams {
+            server,
+            server_port: 443,
+            domain_resolver: None,
+            tls,
+            quic: Box::leak(Box::new(QuicOptions::default())),
+            salamander_password: None,
+            xplus_password: None,
+            server_ports: &[],
+            hop_interval: None,
+            hop_interval_max: None,
+            gecko: None,
+            default_alpn: Some("h3"),
+            congestion: "",
+            brutal_bps: 0,
+            brutal_debug: false,
+            logger: None,
+            log_tag: String::new(),
+            detour: None,
+            hy2_defaults: false,
+            early_data: false,
+        };
+        let _ = quic;
+        let tls: &'static TlsOptions = Box::leak(Box::new(tls));
+        let first = tls_config_resolved(&cache, &params("a.example.com", tls), None).unwrap();
+        let again = tls_config_resolved(&cache, &params("a.example.com", tls), None).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "unchanged params hit cache");
+        let changed = tls_config_resolved(&cache, &params("b.example.com", tls), None).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &changed),
+            "changed server must rebuild the TLS config"
         );
     }
 }
