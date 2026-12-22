@@ -1765,7 +1765,11 @@ pub async fn dial_tls13(
     // Server flight.
     let cert_pins = decode_pins(&tls.certificate_sha256)?;
     let spki_pins = decode_pins(&tls.certificate_public_key_sha256)?;
-    let pinning = !cert_pins.is_empty() || !spki_pins.is_empty();
+    // C-TLS-4: official reality_client.go overwrites
+    // VerifyPeerCertificate with the REALITY verifier, so
+    // certificate_sha256 / certificate_public_key_sha256
+    // pins are ignored under REALITY, not enforced.
+    let pinning = reality_auth_key.is_none() && (!cert_pins.is_empty() || !spki_pins.is_empty());
     let mut certs: Vec<Vec<u8>> = Vec::new();
     let mut negotiated_alpn: Option<String> = None;
     let mut cert_request: Option<Vec<u16>> = None;

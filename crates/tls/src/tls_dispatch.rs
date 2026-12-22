@@ -1163,6 +1163,13 @@ mod tests {
         let resolved = resolve_tcp(&options).unwrap();
         assert_eq!(resolved.backend, TlsBackend::CustomTls13);
         assert_eq!(resolved.verify_policy, VerifyPolicy::RealityAuth);
+        // C-TLS-4: pins under REALITY are ignored like
+        // official (reality verifier replaces pin
+        // verification), not enforced or rejected.
+        options.certificate_sha256 = vec!["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()];
+        let resolved = resolve_tcp(&options).unwrap();
+        assert_eq!(resolved.verify_policy, VerifyPolicy::RealityAuth);
+        options.certificate_sha256.clear();
         options.max_version = "1.2".into();
         assert!(resolve_tcp(&options).is_err());
     }
