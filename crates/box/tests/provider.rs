@@ -1422,3 +1422,94 @@ async fn remote_providers_same_url_both_load_manual_collision_errors() {
     assert!(err.contains("provider is updating"), "{err}");
     assert_eq!(engine.provider_nodes("p2"), ["p2/node"]);
 }
+
+/// A9: a provider update that removes a node cleans the
+/// selector/urltest state naming it (explicit selection,
+/// urltest selection + latencies, manual delays, history),
+/// so the UI shows no ghost node and selection falls back
+/// to a surviving member.
+#[tokio::test]
+async fn provider_node_removal_cleans_group_state() {
+    let upstream = upstream_socks().await;
+    // Probe target for the urltest group.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe = probe_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = probe_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let path = temp_path("removal.json");
+    let subscription = |tags: &[&str]| {
+        let nodes: Vec<String> = tags
+            .iter()
+            .map(|tag| {
+                format!(
+                    r#"{{"type":"socks","tag":"{tag}","server":"127.0.0.1","server_port":{}}}"#,
+                    upstream.port()
+                )
+            })
+            .collect();
+        format!(r#"{{"outbounds":[{}]}}"#, nodes.join(","))
+    };
+    std::fs::write(&path, subscription(&["node", "other"])).unwrap();
+    let json = format!(
+        r#"{{
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"selector","tag":"sel","providers":["p"],"default":"p/other"}},
+            {{"type":"urltest","tag":"auto","providers":["p"],
+              "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h"}}
+          ],
+          "providers": [{{"type":"local","tag":"p","path":{}}}],
+          "route": {{"final":"sel"}}
+        }}"#,
+        probe.port(),
+        serde_json::to_string(&path.to_string_lossy()).unwrap()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    engine.select("sel", "p/node").unwrap();
+    let latencies = engine.urltest_check("auto").await.unwrap();
+    assert!(latencies.contains_key("p/node"), "{latencies:?}");
+    assert_eq!(engine.urltest_selected("auto").as_deref(), Some("p/node"));
+
+    // Node removed by the next provider update.
+    std::fs::write(&path, subscription(&["other"])).unwrap();
+    engine.refresh_provider("p").await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/other"]);
+    assert!(
+        !engine.selections().values().any(|v| v == "p/node"),
+        "selector selection must not name removed node: {:?}",
+        engine.selections()
+    );
+    assert_eq!(
+        engine.urltest_selected("auto").as_deref(),
+        Some("p/other"),
+        "urltest must reselect a surviving member"
+    );
+    assert!(
+        !engine.urltest_latencies("auto").contains_key("p/node"),
+        "latencies must not name removed node: {:?}",
+        engine.urltest_latencies("auto")
+    );
+    let groups = engine.groups_info();
+    for group in &groups {
+        assert!(
+            !group.members.iter().any(|m| m == "p/node")
+                && group.selected.as_deref() != Some("p/node")
+                && !group.delays.contains_key("p/node"),
+            "ghost node in group info: {group:?}"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}

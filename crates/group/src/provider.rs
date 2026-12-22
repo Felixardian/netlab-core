@@ -646,12 +646,57 @@ impl GroupManager {
             result
         }));
         if applied {
+            // A9: nodes this update removed must not linger
+            // in selector/urltest state (ghost UI nodes,
+            // stale selection baselines).
+            let new_nodes: Vec<String> = self
+                .providers_state
+                .lock()
+                .unwrap()
+                .get(provider_tag)
+                .map(|s| s.nodes.clone())
+                .unwrap_or_default();
+            let removed: Vec<String> = old_nodes
+                .iter()
+                .filter(|old| !new_nodes.contains(old))
+                .cloned()
+                .collect();
+            if !removed.is_empty() {
+                self.cleanup_removed_provider_nodes(&removed);
+            }
             // Reference manager: provider nodes changed the
             // reference graph (route/reference.go
             // UpdateDomainResolvers / provider update hook).
             host.update_references();
         }
         result
+    }
+
+    /// A9 cleanup after a provider update removed nodes:
+    /// explicit selector selections, manual delays, URL-test
+    /// history, provider health and urltest/loadbalance
+    /// latencies naming a removed node are dropped, and
+    /// urltest groups reselect from surviving members
+    /// (performUpdateCheck). Existing connections through a
+    /// removed node are left to finish, as upstream keeps
+    /// the removed outbound object alive for them.
+    fn cleanup_removed_provider_nodes(&self, removed: &[String]) {
+        let is_removed = |tag: &str| removed.iter().any(|r| r == tag);
+        self.selections
+            .lock()
+            .unwrap()
+            .retain(|_, member| !is_removed(member));
+        for delays in self.manual_delays.lock().unwrap().values_mut() {
+            delays.retain(|member, _| !is_removed(member));
+        }
+        self.urltest_history
+            .lock()
+            .unwrap()
+            .retain(|tag, _| !is_removed(tag));
+        for state in self.providers_state.lock().unwrap().values_mut() {
+            state.health.retain(|tag, _| !is_removed(tag));
+        }
+        self.prune_removed_group_members(removed);
     }
 
     fn load_inline_provider(

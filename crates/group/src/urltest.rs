@@ -1190,6 +1190,29 @@ impl GroupManager {
         }
     }
 
+    /// A9: drop urltest/loadbalance latencies naming
+    /// removed provider nodes and reselect urltest groups
+    /// from surviving members.
+    pub(crate) fn prune_removed_group_members(&self, removed: &[String]) {
+        let is_removed = |tag: &str| removed.iter().any(|r| r == tag);
+        for state in self.loadbalance.values() {
+            state
+                .latencies
+                .lock()
+                .unwrap()
+                .retain(|member, _| !is_removed(member));
+        }
+        for (group, state) in &self.urltest {
+            state
+                .latencies
+                .lock()
+                .unwrap()
+                .retain(|member, _| !is_removed(member));
+            let members = self.group_members(group);
+            self.urltest_perform_update_check(group, state, &members);
+        }
+    }
+
     /// Probe every member under one overall deadline
     /// (`timeout` from now): clash group delay's panel
     /// timeout and provider health-check timeout are total
