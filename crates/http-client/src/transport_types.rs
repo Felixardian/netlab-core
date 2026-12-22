@@ -112,11 +112,42 @@ impl SharedHttpTransport {
         }
     }
 
+    /// ManagedTransport.CloseIdleConnections / Reset
+    /// (B-H4): the epoch is swapped out and only idle
+    /// connections close now; sessions with in-flight
+    /// exchanges retire and drain instead of being aborted
+    /// mid-request (retireEpoch). The next epoch is built
+    /// from scratch (rebuild(nil)), so version-fallback and
+    /// h3-broken memory do not carry over.
     pub(crate) fn close_idle(&self) {
         let mut state = self.state.lock().unwrap();
-        state.pools = [Pool::default(), Pool::default()];
-        state.retired_h2.clear();
-        state.retired_h3.clear();
+        state
+            .retired_h2
+            .retain(|s| s.active.load(Ordering::SeqCst) > 0);
+        state
+            .retired_h3
+            .retain(|s| s.active.load(Ordering::SeqCst) > 0);
+        let mut busy_h2 = Vec::new();
+        let mut busy_h3 = Vec::new();
+        for pool in &mut state.pools {
+            pool.h1.clear();
+            busy_h2.extend(
+                pool.h2
+                    .drain()
+                    .map(|(_, s)| s)
+                    .filter(|s| s.active.load(Ordering::SeqCst) > 0),
+            );
+            busy_h3.extend(
+                pool.h3
+                    .drain()
+                    .map(|(_, s)| s)
+                    .filter(|s| s.active.load(Ordering::SeqCst) > 0),
+            );
+        }
+        state.retired_h2.extend(busy_h2);
+        state.retired_h3.extend(busy_h3);
+        state.h2_fallback.clear();
+        state.h3_broken.clear();
         state.epoch_deadline = None;
     }
 

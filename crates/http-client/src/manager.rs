@@ -12,16 +12,41 @@ use super::*;
 /// The engine wrapper also resets DNS transports and is
 /// driven by host interface-update callbacks.
 pub fn close_idle_transports<C>(state: &HttpClientState<C>) {
-    let transports: Vec<Arc<SharedHttpTransport>> = state
+    // manager.go ResetNetwork resets every managed
+    // transport, inline ones included (B-H4: they were
+    // never tracked, so their pools/fallback memory
+    // survived a network switch).
+    let mut transports: Vec<Arc<SharedHttpTransport>> = state
         .http_transports
         .lock()
         .unwrap()
         .values()
         .cloned()
         .collect();
+    {
+        let mut managed = state.managed_transports.lock().unwrap();
+        managed.retain(|weak| weak.strong_count() > 0);
+        for weak in managed.iter() {
+            if let Some(transport) = weak.upgrade() {
+                if !transports.iter().any(|t| Arc::ptr_eq(t, &transport)) {
+                    transports.push(transport);
+                }
+            }
+        }
+    }
     for transport in transports {
         transport.close_idle();
     }
+}
+
+/// manager.go trackTransport: remember a fresh (inline /
+/// legacy-detour) transport for ResetNetwork.
+pub(crate) fn track_transport<C>(state: &HttpClientState<C>, transport: &Arc<SharedHttpTransport>) {
+    state
+        .managed_transports
+        .lock()
+        .unwrap()
+        .push(Arc::downgrade(transport));
 }
 
 pub(crate) fn shared_http_transport<C>(
@@ -128,9 +153,15 @@ pub(crate) fn resolve_http_transport<C>(
             (client, shared)
         }
         Some(HttpClientRef::Inline(client)) => {
-            ((**client).clone(), Arc::new(SharedHttpTransport::new()))
+            let shared = Arc::new(SharedHttpTransport::new());
+            track_transport(state, &shared);
+            ((**client).clone(), shared)
         }
-        None => (HttpClient::default(), Arc::new(SharedHttpTransport::new())),
+        None => {
+            let shared = Arc::new(SharedHttpTransport::new());
+            track_transport(state, &shared);
+            (HttpClient::default(), shared)
+        }
     };
     check_http_client_usable(ctx, &client)?;
     Ok(HttpTransport::new(client, shared))
@@ -193,10 +224,9 @@ pub fn resolve_http_client<C>(
             disable_empty_direct_check: true,
             ..Default::default()
         };
-        return Ok(HttpTransport::new(
-            client,
-            Arc::new(SharedHttpTransport::new()),
-        ));
+        let shared = Arc::new(SharedHttpTransport::new());
+        track_transport(state, &shared);
+        return Ok(HttpTransport::new(client, shared));
     }
     default_http_transport(state, ctx, clients, default_client)
 }

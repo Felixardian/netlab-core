@@ -20,6 +20,12 @@ pub struct HttpClientState<C> {
     /// manager sharedTransports + implicit default): connection
     /// pools, HTTP/2 fallback memory, HTTP/3 broken backoff.
     pub http_transports: Mutex<HashMap<String, Arc<SharedHttpTransport>>>,
+    /// Every transport the manager created, shared or
+    /// inline (manager.go managedTransports +
+    /// trackTransport): ResetNetwork resets all of them,
+    /// not only the shared table. Weak so dropped inline
+    /// transports do not leak; pruned on reset.
+    pub managed_transports: Mutex<Vec<std::sync::Weak<SharedHttpTransport>>>,
 }
 
 impl<C> HttpClientState<C> {
@@ -27,6 +33,7 @@ impl<C> HttpClientState<C> {
         Self {
             http_clients: Mutex::new(HashMap::new()),
             http_transports: Mutex::new(HashMap::new()),
+            managed_transports: Mutex::new(Vec::new()),
         }
     }
 }

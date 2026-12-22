@@ -199,3 +199,81 @@ fn h3_stream_window_does_not_write_connection_window() {
     let (stream, connection) = super::h3_receive_windows(&client(r#""version":3"#));
     assert_eq!((stream, connection), (None, None));
 }
+
+#[tokio::test]
+async fn close_idle_retires_busy_h2_and_clears_fallback_memory() {
+    // B-H4: CloseIdleConnections/Reset must not abort an
+    // in-flight h2 exchange, and the fresh epoch drops
+    // h2-fallback / h3-broken memory (rebuild(nil)).
+    async fn h2_session(active: usize) -> super::H2Session {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        tokio::spawn(async move {
+            if let Ok(mut conn) = h2::server::handshake(server_io).await {
+                while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                    let _ = respond.send_response(
+                        http::Response::builder().status(200).body(()).unwrap(),
+                        true,
+                    );
+                }
+            }
+        });
+        let (send, connection) = h2::client::handshake(client_io).await.unwrap();
+        let task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        super::H2Session {
+            send,
+            task: task.abort_handle(),
+            active: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(active)),
+        }
+    }
+    let shared = super::SharedHttpTransport::new();
+    {
+        let mut state = shared.state.lock().unwrap();
+        state.pools[0]
+            .h2
+            .insert("busy|".into(), h2_session(1).await);
+        state.pools[0]
+            .h2
+            .insert("idle|".into(), h2_session(0).await);
+        state.h2_fallback.insert("https://example.com:443".into());
+        state.h3_broken.insert(
+            "https://example.com:443".into(),
+            (
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(60),
+            ),
+        );
+    }
+    shared.close_idle();
+    let state = shared.state.lock().unwrap();
+    assert!(state.pools[0].h2.is_empty(), "pool drained");
+    assert_eq!(
+        state.retired_h2.len(),
+        1,
+        "busy session retired, idle dropped"
+    );
+    assert!(
+        !state.retired_h2[0].task.is_finished(),
+        "in-flight h2 task must not be aborted"
+    );
+    assert!(state.h2_fallback.is_empty(), "fallback memory cleared");
+    assert!(state.h3_broken.is_empty(), "h3 broken memory cleared");
+}
+
+#[test]
+fn reset_network_covers_inline_transports() {
+    // B-H4: inline transports are tracked by the manager
+    // (trackTransport) so ResetNetwork resets them too.
+    let state = super::HttpClientState::<()>::new();
+    let inline = std::sync::Arc::new(super::SharedHttpTransport::new());
+    inline
+        .state
+        .lock()
+        .unwrap()
+        .h2_fallback
+        .insert("https://example.com:443".into());
+    super::track_transport(&state, &inline);
+    super::close_idle_transports(&state);
+    assert!(inline.state.lock().unwrap().h2_fallback.is_empty());
+}
