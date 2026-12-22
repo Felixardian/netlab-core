@@ -17,8 +17,8 @@
 use super::*;
 use crate::hub::{
     acquire_handle, acquire_handle_ptr, emit_event, platform_host, register_handle, retire_handle,
-    retire_handle_ptr, CallCtx, HandleKind, HubError, HubResult, EVENT_TOPICS, MAX_INFLIGHT,
-    MAX_MESSAGE,
+    retire_handle_ptr, CallCtx, HandleKind, HubError, HubResult, EVENT_TOPICS,
+    MAX_DISPATCH_THREADS, MAX_INFLIGHT, MAX_MESSAGE, MAX_NOTIFICATION_DISPATCH, MAX_SESSIONS,
 };
 
 /// Every method `dispatch` accepts, for `core.hello` and
@@ -151,7 +151,13 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             "hub_version": 1,
             "methods": METHODS,
             "event_topics": EVENT_TOPICS,
-            "limits": {"max_message": MAX_MESSAGE, "max_inflight": MAX_INFLIGHT},
+            "limits": {
+                "max_message": MAX_MESSAGE,
+                "max_inflight": MAX_INFLIGHT,
+                "max_sessions": MAX_SESSIONS,
+                "max_dispatch_threads": MAX_DISPATCH_THREADS,
+                "max_notification_dispatch": MAX_NOTIFICATION_DISPATCH,
+            },
         })),
         "events.watch" => events_watch(params, ctx, true),
         "events.unwatch" => events_watch(params, ctx, false),

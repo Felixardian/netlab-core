@@ -62,6 +62,11 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
   explicitly instead of blocking or dropping silently.
   At most 64 requests in flight per session; further
   requests are answered `unavailable` under their own id.
+  Dispatch threads are bounded before spawning (E9): 64
+  per session including notifications (at most 16 of them
+  notifications, excess notifications drop), 256 across
+  all sessions, and at most 64 sessions per process
+  (further opens return 0).
   A reused in-flight id is refused `invalid_request` with a
   null id. Messages over 64 MiB are answered
   `payload_too_large` with a null id; the session goes on.

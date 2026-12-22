@@ -33,6 +33,21 @@ pub(crate) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// Most requests one session may have in flight at once;
 /// further requests are answered `unavailable` immediately.
 pub(crate) const MAX_INFLIGHT: usize = 64;
+/// Most sessions one process may hold at once; each owns a
+/// delivery thread, so an unbounded open loop is an
+/// unbounded thread loop. Further opens return 0 (the
+/// receiver is dropped, running its release callback).
+pub(crate) const MAX_SESSIONS: usize = 64;
+/// Most dispatch threads across all sessions. Per session
+/// the bound is MAX_INFLIGHT (notifications included: they
+/// used to bypass the in-flight map entirely and spawn a
+/// thread per message without limit, E9).
+pub(crate) const MAX_DISPATCH_THREADS: usize = 256;
+/// Most of one session's dispatch slots notifications (no
+/// id) may occupy, so a notification flood cannot starve
+/// requests on the same session. Excess notifications are
+/// dropped; excess requests are answered `unavailable`.
+pub(crate) const MAX_NOTIFICATION_DISPATCH: usize = 16;
 /// Most outgoing messages queued for one session's receiver.
 /// Events past the bound are dropped; a response past the
 /// bound ends the session (the host is not consuming), so a
@@ -258,7 +273,38 @@ pub(crate) struct Session {
     outbox: Arc<Outbox>,
     topics: Mutex<HashSet<String>>,
     inflight: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Dispatch threads currently running for this session
+    /// (total, of which notifications). Reserved in
+    /// `Hub::send` before spawning, so the thread count is
+    /// bounded before the fact, not checked after spawn.
+    dispatch: Mutex<(usize, usize)>,
 }
+
+/// RAII dispatch slot: one per running dispatch thread.
+struct DispatchPermit {
+    session: Arc<Session>,
+    notification: bool,
+}
+
+impl Drop for DispatchPermit {
+    fn drop(&mut self) {
+        let mut dispatch = self
+            .session
+            .dispatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dispatch.0 -= 1;
+        if self.notification {
+            dispatch.1 -= 1;
+        }
+        drop(dispatch);
+        DISPATCH_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+static DISPATCH_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+use std::sync::atomic::AtomicUsize;
 
 impl Session {
     /// Create a session and start its delivery thread, which
@@ -272,6 +318,7 @@ impl Session {
             outbox: outbox.clone(),
             topics: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
+            dispatch: Mutex::new((0, 0)),
         });
         let spawned = std::thread::Builder::new()
             .name(format!("sbffi-hub-deliver-{id}"))
@@ -324,6 +371,38 @@ impl Session {
 
     fn shutdown(&self) {
         self.outbox.shutdown();
+    }
+
+    /// Reserve one dispatch slot (per-session and global
+    /// bounds). `None` = at a bound; the caller answers
+    /// `unavailable` (request) or drops (notification)
+    /// instead of spawning another thread.
+    fn try_acquire_dispatch(self: &Arc<Self>, notification: bool) -> Option<DispatchPermit> {
+        {
+            let mut dispatch = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+            if dispatch.0 >= MAX_INFLIGHT
+                || (notification && dispatch.1 >= MAX_NOTIFICATION_DISPATCH)
+            {
+                return None;
+            }
+            dispatch.0 += 1;
+            if notification {
+                dispatch.1 += 1;
+            }
+        }
+        if DISPATCH_THREADS.fetch_add(1, Ordering::SeqCst) >= MAX_DISPATCH_THREADS {
+            DISPATCH_THREADS.fetch_sub(1, Ordering::SeqCst);
+            let mut dispatch = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+            dispatch.0 -= 1;
+            if notification {
+                dispatch.1 -= 1;
+            }
+            return None;
+        }
+        Some(DispatchPermit {
+            session: self.clone(),
+            notification,
+        })
     }
 
     pub(crate) fn topics(&self) -> Vec<String> {
@@ -380,10 +459,16 @@ impl Hub {
         let Some(session) = Session::start(id, receiver) else {
             return 0;
         };
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, session);
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if sessions.len() >= MAX_SESSIONS {
+            // At the bound: end the just-started session
+            // (receiver dropped, release runs) rather than
+            // growing delivery threads without limit.
+            drop(sessions);
+            session.shutdown();
+            return 0;
+        }
+        sessions.insert(id, session);
         id
     }
 
@@ -425,8 +510,44 @@ impl Hub {
             respond_error(&session, &Value::Null, &error);
             return true;
         }
+        let notification = !message_has_top_level_id(message);
+        let Some(permit) = session.try_acquire_dispatch(notification) else {
+            // At a dispatch bound: never spawn. A request is
+            // answered `unavailable` under its own id; a
+            // notification is dropped (lossy under overload,
+            // like events past the outbox bound).
+            if !notification {
+                let id = serde_json::from_slice::<Value>(message)
+                    .ok()
+                    .and_then(|value| value.get("id").cloned())
+                    .unwrap_or(Value::Null);
+                respond_error(
+                    &session,
+                    &id,
+                    &HubError::new(
+                        "unavailable",
+                        "dispatch thread bound reached; retry later",
+                        SBFFI_ERROR,
+                    ),
+                );
+            }
+            return true;
+        };
         let message = message.to_vec();
-        std::thread::spawn(move || handle_message(&session, &message));
+        let spawned = std::thread::Builder::new()
+            .name(format!("sbffi-hub-dispatch-{}", session.id))
+            .spawn(move || {
+                let _permit = permit;
+                handle_message(&session, &message);
+            });
+        if spawned.is_err() {
+            // Thread creation itself failed (resource
+            // exhaustion): the permit already dropped with
+            // the closure. Refuse the message so the host
+            // sees the failure instead of waiting forever
+            // for a response that will never come.
+            return false;
+        }
         true
     }
 
@@ -454,6 +575,112 @@ impl Hub {
             .values()
             .cloned()
             .collect()
+    }
+}
+
+/// Whether a JSON message object carries a top-level `id`
+/// key (request) or not (notification), without parsing the
+/// whole message on the caller's thread. Only the bound
+/// classification in `Hub::send` uses this; dispatch parses
+/// the message properly. Malformed input reports `true`
+/// (request) so it still gets its parse-error response
+/// subject to the total bound.
+fn message_has_top_level_id(bytes: &[u8]) -> bool {
+    fn skip_ws(bytes: &[u8], mut at: usize) -> usize {
+        while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'\n' | b'\r') {
+            at += 1;
+        }
+        at
+    }
+    fn skip_string(bytes: &[u8], mut at: usize) -> Option<usize> {
+        // bytes[at] == '"'
+        at += 1;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'\\' => at += 2,
+                b'"' => return Some(at + 1),
+                _ => at += 1,
+            }
+        }
+        None
+    }
+    fn skip_value(bytes: &[u8], at: usize) -> Option<usize> {
+        let at = skip_ws(bytes, at);
+        match *bytes.get(at)? {
+            b'"' => skip_string(bytes, at),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut at = at;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'"' => at = skip_string(bytes, at)?,
+                        b'{' | b'[' => {
+                            depth += 1;
+                            at += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            at += 1;
+                            if depth == 0 {
+                                return Some(at);
+                            }
+                        }
+                        _ => at += 1,
+                    }
+                }
+                None
+            }
+            _ => {
+                let mut at = at;
+                while at < bytes.len() && !matches!(bytes[at], b',' | b'}' | b']') {
+                    at += 1;
+                }
+                Some(at)
+            }
+        }
+    }
+    let mut at = skip_ws(bytes, 0);
+    if bytes.get(at) != Some(&b'{') {
+        return true;
+    }
+    at += 1;
+    loop {
+        at = skip_ws(bytes, at);
+        match bytes.get(at) {
+            Some(b'}') => return false,
+            Some(b'"') => {}
+            _ => return true,
+        }
+        let key_start = at;
+        let Some(key_end) = skip_string(bytes, at) else {
+            return true;
+        };
+        // Decode the key only if it could be "id" (plain or
+        // \u-escaped); other keys are skipped by length.
+        let raw = &bytes[key_start + 1..key_end - 1];
+        if raw == b"id" {
+            return true;
+        }
+        if raw.contains(&b'\\') {
+            if let Ok(key) = serde_json::from_slice::<String>(&bytes[key_start..key_end]) {
+                if key == "id" {
+                    return true;
+                }
+            }
+        }
+        at = skip_ws(bytes, key_end);
+        if bytes.get(at) != Some(&b':') {
+            return true;
+        }
+        let Some(next) = skip_value(bytes, at + 1) else {
+            return true;
+        };
+        at = skip_ws(bytes, next);
+        match bytes.get(at) {
+            Some(b',') => at += 1,
+            Some(b'}') => return false,
+            _ => return true,
+        }
     }
 }
 
@@ -1285,5 +1512,147 @@ mod outbox_tests {
             "send to closed session must refuse"
         );
         assert!(hub.session(id).is_none(), "closed session unregistered");
+    }
+}
+
+#[cfg(test)]
+mod dispatch_bound_tests {
+    use super::*;
+
+    struct Accept;
+    impl Receiver for Accept {
+        fn deliver(&mut self, _message: Vec<u8>) -> bool {
+            true
+        }
+    }
+
+    /// E9: sessions each own a delivery thread; opening
+    /// without limit was an unbounded thread loop.
+    #[test]
+    fn session_open_is_bounded() {
+        let hub = Hub {
+            sessions: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(0),
+        };
+        let mut ids = Vec::new();
+        for _ in 0..MAX_SESSIONS {
+            let id = hub.open(Box::new(Accept));
+            assert_ne!(id, 0, "open within the bound");
+            ids.push(id);
+        }
+        assert_eq!(
+            hub.open(Box::new(Accept)),
+            0,
+            "open past MAX_SESSIONS must refuse instead of spawning another delivery thread"
+        );
+        for id in ids {
+            hub.close(id);
+        }
+    }
+
+    #[test]
+    fn top_level_id_scan() {
+        assert!(message_has_top_level_id(br#"{"id":1,"method":"x"}"#));
+        assert!(!message_has_top_level_id(
+            br#"{"method":"x","params":{"id":1}}"#
+        ));
+        assert!(!message_has_top_level_id(
+            br#"{"method":"x","params":{"config":"\"id\": 1"}}"#
+        ));
+        assert!(message_has_top_level_id(
+            br#"{"method":"x","params":{},"id":"a"}"#
+        ));
+        assert!(message_has_top_level_id(br#"{"\u0069d":1}"#));
+        assert!(message_has_top_level_id(b"not json"));
+        assert!(!message_has_top_level_id(b"{}"));
+    }
+
+    struct Collect(Arc<Mutex<Vec<Value>>>);
+    impl Receiver for Collect {
+        fn deliver(&mut self, message: Vec<u8>) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&message).unwrap());
+            true
+        }
+    }
+
+    /// E9: notifications bypassed MAX_INFLIGHT and spawned
+    /// one thread per message without limit. Block dispatch
+    /// on the service lock, flood writeLog notifications,
+    /// then release: only MAX_NOTIFICATION_DISPATCH may run.
+    #[test]
+    fn notification_flood_is_bounded() {
+        let ctx = CallCtx::default();
+        let created = crate::hub_methods::dispatch(
+            "service.create",
+            &json!({"config": "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}", "platform": "none"}),
+            &ctx,
+        )
+        .expect("service.create");
+        let service_id = created["service"].as_u64().unwrap();
+        crate::hub_methods::dispatch("service.start", &json!({"service": service_id}), &ctx)
+            .expect("service.start");
+
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let session_id = hub().open(Box::new(Collect(inbox.clone())));
+        assert_ne!(session_id, 0);
+        let session = hub().session(session_id).unwrap();
+        let watch_ctx = CallCtx {
+            session: Some(session),
+            ..Default::default()
+        };
+        crate::hub_methods::dispatch("events.watch", &json!({"topics": ["log"]}), &watch_ctx)
+            .expect("events.watch");
+
+        // Hold the service lock so every dispatch thread
+        // that starts blocks inside writeLog.
+        let ptr = handle_ptr(service_id).unwrap();
+        // SAFETY: service created above, not yet destroyed.
+        let service = unsafe { &*(ptr as *const SbService) };
+        let inner = service.inner.lock().unwrap();
+        for index in 0..40 {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "method": "service.writeLog",
+                "params": {"service": service_id, "level": 4, "message": format!("flood-{index}")},
+            })
+            .to_string();
+            assert!(hub().send(session_id, message.as_bytes()));
+        }
+        // Let spawned threads reach the lock.
+        std::thread::sleep(Duration::from_millis(500));
+        drop(inner);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let count_logs = |inbox: &Arc<Mutex<Vec<Value>>>| {
+            inbox
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|message| {
+                    message["method"] == "events.log"
+                        && message["params"]["message"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("flood-"))
+                })
+                .count()
+        };
+        while count_logs(&inbox) < MAX_NOTIFICATION_DISPATCH {
+            assert!(std::time::Instant::now() < deadline, "log events timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Settle: any excess notification that was spawned
+        // would deliver its log within this window.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            count_logs(&inbox),
+            MAX_NOTIFICATION_DISPATCH,
+            "notification flood ran past the dispatch bound"
+        );
+        hub().close(session_id);
+        crate::hub_methods::dispatch("service.destroy", &json!({"service": service_id}), &ctx)
+            .expect("service.destroy");
     }
 }
