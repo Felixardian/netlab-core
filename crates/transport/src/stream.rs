@@ -18,7 +18,7 @@
 
 use common::{msg, BoxStream, CoreError};
 use option::{TlsOptions, Transport};
-use tls::tls::{tls_wrap, tls_wrap_alpn};
+use tls::tls::tls_wrap_alpn;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
@@ -1553,6 +1553,29 @@ pub async fn wrap_tls_transport(
     ))
 }
 
+/// C-TR-1: negotiated ALPN vs transport requirement.
+pub(crate) fn check_transport_alpn(
+    transport: &Transport,
+    negotiated: Option<&str>,
+) -> Result<(), CoreError> {
+    let Some(alpn) = negotiated else {
+        return Ok(());
+    };
+    let required: Option<&str> = match transport {
+        Transport::Grpc { .. } | Transport::Http { .. } => Some("h2"),
+        Transport::WebSocket { .. } | Transport::HttpUpgrade { .. } => Some("http/1.1"),
+        Transport::Quic | Transport::XHttp(_) => None,
+    };
+    if let Some(required) = required {
+        if alpn != required {
+            return Err(msg(format!(
+                "transport ALPN mismatch: negotiated {alpn:?}, transport requires {required:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn wrap_tls_transport_inner(
     mut stream: BoxStream,
     tls: Option<&TlsOptions>,
@@ -1597,13 +1620,18 @@ async fn wrap_tls_transport_inner(
     let tls = tls_owned.as_ref().or(tls);
     let mut negotiated_alpn: Option<String> = None;
     if let Some(tls) = tls.filter(|t| t.enabled) {
-        if xhttp_decided.is_some() {
-            let (wrapped, alpn) = tls_wrap_alpn(stream, tls, server).await?;
-            stream = wrapped;
-            negotiated_alpn = alpn;
-        } else {
-            stream = tls_wrap(stream, tls, server).await?;
-        }
+        let (wrapped, alpn) = tls_wrap_alpn(stream, tls, server).await?;
+        stream = wrapped;
+        negotiated_alpn = alpn;
+    }
+    // C-TR-1: a negotiated ALPN that contradicts the
+    // transport must fail the dial instead of speaking the
+    // wrong protocol into the connection (Go http2 rejects
+    // a non-h2 ALPN; an h2-negotiated websocket upgrade is
+    // equally unusable). No ALPN selected by the server
+    // keeps the historical proceed-anyway behavior.
+    if let Some(transport) = transport {
+        check_transport_alpn(transport, negotiated_alpn.as_deref())?;
     }
     if let Some(transport) = transport {
         let host = tls
@@ -2046,5 +2074,34 @@ mod grpc_path_tests {
         assert_eq!(super::grpc_path(""), "//Tun");
         assert_eq!(super::grpc_path("GunService"), "/GunService/Tun");
         assert_eq!(super::grpc_path("custom"), "/custom/Tun");
+    }
+}
+
+#[cfg(test)]
+mod alpn_tests {
+    use super::check_transport_alpn;
+    use option::Transport;
+
+    #[test]
+    fn negotiated_alpn_must_match_transport() {
+        // C-TR-1.
+        let grpc = Transport::Grpc {
+            service_name: String::new(),
+            idle_timeout: String::new(),
+            ping_timeout: String::new(),
+            permit_without_stream: false,
+        };
+        assert!(check_transport_alpn(&grpc, Some("h2")).is_ok());
+        assert!(check_transport_alpn(&grpc, Some("http/1.1")).is_err());
+        assert!(check_transport_alpn(&grpc, None).is_ok());
+        let ws = Transport::WebSocket {
+            path: None,
+            headers: Vec::new(),
+            max_early_data: 0,
+            early_data_header_name: String::new(),
+        };
+        assert!(check_transport_alpn(&ws, Some("http/1.1")).is_ok());
+        assert!(check_transport_alpn(&ws, Some("h2")).is_err());
+        assert!(check_transport_alpn(&ws, None).is_ok());
     }
 }
