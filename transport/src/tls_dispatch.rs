@@ -703,10 +703,18 @@ pub fn resolve(
             ));
         }
         if !tls.cipher_suites.is_empty() {
-            problems.push(
-                "cipher_suites with custom-tls13 backend (hello shape fixes the cipher list)"
-                    .into(),
-            );
+            // Name curve_preferences too when it is set: it
+            // is not an error with uTLS (official ignores
+            // it), and the combined error should say so
+            // instead of leaving the field unaccounted for.
+            let curve_note = if !tls.curve_preferences.is_empty() && utls {
+                "; curve_preferences is ignored with uTLS like official utls_client.go"
+            } else {
+                ""
+            };
+            problems.push(format!(
+                "cipher_suites with custom-tls13 backend (hello shape fixes the cipher list){curve_note}"
+            ));
         }
         // curve_preferences + uTLS: official utls_client.go
         // never reads CurvePreferences (only std_client.go
