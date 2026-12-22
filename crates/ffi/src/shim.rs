@@ -19,7 +19,7 @@
 
 #[allow(unused_imports)]
 use super::*;
-use crate::hub::CallCtx;
+use crate::hub::{retire_handle, CallCtx, HandleKind};
 use crate::hub_methods::{base64_encode, dispatch};
 
 fn shim_string(ptr: *const c_char) -> Value {
@@ -106,25 +106,61 @@ fn shim_i64_out(
     }
 }
 
+/// Destroy a task dispatch just created and registered when
+/// the shim cannot hand it to the host (null `out_task`, or
+/// the registry no longer resolves it). Without this the
+/// registered task leaks: the host never received a pointer,
+/// so nothing can ever destroy it (E3), and a rule-set
+/// update task would keep fetching ownerless.
+fn destroy_created_task(id: u64, kind: HandleKind) {
+    if let Some(ptr) = retire_handle(id, kind) {
+        // SAFETY: retired above, so no dispatch call is using
+        // it; destroyed exactly once.
+        unsafe {
+            match kind {
+                HandleKind::WarpTask => impl_ui_warp_task_destroy(ptr as *mut SbWarpTask),
+                HandleKind::HttpTask => impl_ui_http_task_destroy(ptr as *mut SbHttpTask),
+                HandleKind::RuleSetUpdateTask => {
+                    impl_ui_rule_set_update_task_destroy(ptr as *mut SbRuleSetUpdateTask)
+                }
+                HandleKind::Service => unreachable!(),
+            }
+        }
+    }
+}
+
 fn shim_task_out(
     result: crate::hub::HubResult,
     out_task: *mut *mut c_void,
     err_out: *mut *mut c_char,
+    kind: HandleKind,
 ) -> i32 {
     match result {
         Ok(value) => {
-            let ptr = value["task"]
-                .as_u64()
-                .and_then(crate::hub::handle_ptr)
-                .unwrap_or(0);
+            let id = value["task"].as_u64().unwrap_or(0);
             if out_task.is_null() {
+                destroy_created_task(id, kind);
                 return fail(err_out, SBFFI_INVALID, "null out_task argument");
             }
+            let Some(ptr) = crate::hub::handle_ptr(id) else {
+                destroy_created_task(id, kind);
+                return fail(err_out, SBFFI_ERROR, "created task handle did not resolve");
+            };
             // SAFETY: caller-provided out pointer.
             unsafe { *out_task = ptr as *mut c_void };
             SBFFI_OK
         }
         Err(error) => fail(err_out, error.legacy_code, error.message),
+    }
+}
+
+/// Reject a null `out_task` before dispatch creates (and, for
+/// rule-set updates, starts) the task at all.
+fn shim_task_precheck(out_task: *mut *mut c_void, err_out: *mut *mut c_char) -> Option<i32> {
+    if out_task.is_null() {
+        Some(fail(err_out, SBFFI_INVALID, "null out_task argument"))
+    } else {
+        None
     }
 }
 
@@ -847,8 +883,16 @@ pub unsafe extern "C" fn sbffi_service_ui_rule_set_update_task_create(
         raw_service: service as usize,
         ..Default::default()
     };
+    if let Some(code) = shim_task_precheck(out_task as *mut *mut c_void, err_out) {
+        return code;
+    }
     let result = dispatch("ui.ruleSetUpdateTaskCreate", &params, &ctx);
-    shim_task_out(result, out_task as *mut *mut c_void, err_out)
+    shim_task_out(
+        result,
+        out_task as *mut *mut c_void,
+        err_out,
+        HandleKind::RuleSetUpdateTask,
+    )
 }
 
 /// Deprecated: use the hub (`sbffi_hub_*`, method
@@ -899,8 +943,16 @@ pub unsafe extern "C" fn sbffi_service_ui_warp_task_create(
         raw_service: service as usize,
         ..Default::default()
     };
+    if let Some(code) = shim_task_precheck(out_task as *mut *mut c_void, err_out) {
+        return code;
+    }
     let result = dispatch("ui.serviceWarpTaskCreate", &params, &ctx);
-    shim_task_out(result, out_task as *mut *mut c_void, err_out)
+    shim_task_out(
+        result,
+        out_task as *mut *mut c_void,
+        err_out,
+        HandleKind::WarpTask,
+    )
 }
 
 /// Deprecated: use the hub (`sbffi_hub_*`, method
@@ -1119,8 +1171,16 @@ pub unsafe extern "C" fn sbffi_ui_http_task_create(
     let ctx = CallCtx {
         ..Default::default()
     };
+    if let Some(code) = shim_task_precheck(out_task as *mut *mut c_void, err_out) {
+        return code;
+    }
     let result = dispatch("httpTask.create", &params, &ctx);
-    shim_task_out(result, out_task as *mut *mut c_void, err_out)
+    shim_task_out(
+        result,
+        out_task as *mut *mut c_void,
+        err_out,
+        HandleKind::HttpTask,
+    )
 }
 
 /// Deprecated: use the hub (`sbffi_hub_*`, method
@@ -1454,8 +1514,16 @@ pub unsafe extern "C" fn sbffi_ui_warp_task_create(
     let ctx = CallCtx {
         ..Default::default()
     };
+    if let Some(code) = shim_task_precheck(out_task as *mut *mut c_void, err_out) {
+        return code;
+    }
     let result = dispatch("warpTask.create", &params, &ctx);
-    shim_task_out(result, out_task as *mut *mut c_void, err_out)
+    shim_task_out(
+        result,
+        out_task as *mut *mut c_void,
+        err_out,
+        HandleKind::WarpTask,
+    )
 }
 
 /// Deprecated: use the hub (`sbffi_hub_*`, method
@@ -1603,4 +1671,62 @@ pub unsafe extern "C" fn sbffi_write_log(
     };
     let result = dispatch("service.writeLog", &params, &ctx);
     shim_void(result, err_out)
+}
+
+#[cfg(test)]
+mod shim_task_out_tests {
+    use super::*;
+    use crate::hub::acquire_handle;
+
+    /// E3: a null `out_task` must not leak the task dispatch
+    /// already created and registered — the host got no
+    /// pointer, so nothing could ever destroy it.
+    #[test]
+    fn null_out_task_does_not_leak_created_task() {
+        let created =
+            dispatch("httpTask.create", &json!({}), &CallCtx::default()).expect("httpTask.create");
+        let id = created["task"].as_u64().expect("task id");
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = shim_task_out(
+            Ok(json!({ "task": id })),
+            std::ptr::null_mut(),
+            &mut err,
+            HandleKind::HttpTask,
+        );
+        assert_eq!(code, SBFFI_INVALID);
+        assert!(
+            acquire_handle(id, HandleKind::HttpTask).is_none(),
+            "task {id} still registered after null out_task (leaked)"
+        );
+        if !err.is_null() {
+            // SAFETY: error string handed out by the shim.
+            unsafe { sbffi_free_string(err) };
+        }
+    }
+
+    /// The public shim entries reject a null `out_task`
+    /// before dispatch, so no task is created at all (the
+    /// service variants would otherwise start a fetch).
+    #[test]
+    fn shim_task_creates_reject_null_out_task() {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: null out_task is the case under test; the
+        // service pointer is never reached past the precheck.
+        let codes = unsafe {
+            [
+                sbffi_ui_http_task_create(std::ptr::null_mut(), &mut err),
+                sbffi_ui_warp_task_create(std::ptr::null_mut(), &mut err),
+                sbffi_service_ui_warp_task_create(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut err,
+                ),
+            ]
+        };
+        assert_eq!(codes, [SBFFI_INVALID; 3]);
+        if !err.is_null() {
+            // SAFETY: error string handed out by the shim.
+            unsafe { sbffi_free_string(err) };
+        }
+    }
 }
