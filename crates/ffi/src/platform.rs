@@ -162,6 +162,16 @@ impl RunningOps {
             .accepting = true;
     }
 
+    /// Close the gate without waiting (start-failure
+    /// rollback, E20): no operation may acquire a slot
+    /// against a service that never reached started state.
+    pub(crate) fn close(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accepting = false;
+    }
+
     pub(crate) fn in_flight(&self) -> usize {
         self.state
             .lock()

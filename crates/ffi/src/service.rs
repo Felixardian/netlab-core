@@ -390,14 +390,67 @@ impl ServiceInner {
     }
 
     pub(crate) fn start(&mut self) -> Result<(), String> {
-        // Reopen the operation gate a previous stop closed;
-        // with_running_engine still refuses until started_at
-        // is set at the end of a successful start.
-        self.running_ops.reopen();
+        // Already-started is checked before reopening the
+        // operation gate or claiming globals (E20): a
+        // redundant start must not reopen a gate stop
+        // closed, nor steal ownership from the running
+        // generation.
         if self.started_at.is_some() {
             return Err("startup stage pre-start: service is already started".to_string());
         }
         self.claim_globals();
+        // Reopen the operation gate a previous stop closed;
+        // with_running_engine still refuses until started_at
+        // is set at the end of a successful start.
+        self.running_ops.reopen();
+        let result = self.start_attempt();
+        if result.is_err() {
+            self.rollback_failed_start();
+        }
+        result
+    }
+
+    /// Uniform rollback for every start failure stage
+    /// (E20): working-directory, engine-create, runtime
+    /// and engine-start failures all leave the same
+    /// stopped state — gate closed, no engine/runtime/
+    /// listen state, protector and owned globals cleared,
+    /// host gate closed, cwd restored — so a retry starts
+    /// from a clean slate. Idempotent over the engine-
+    /// start teardown, which already did most of this.
+    fn rollback_failed_start(&mut self) {
+        self.running_ops.close();
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        }
+        self.clear_own_protector();
+        if self.owns_globals() {
+            let vpn_state = ::platform::vpn_lifecycle();
+            if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
+                ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+                    lifecycle: ::platform::VpnLifecycle::Stopped,
+                    routes_withdrawn: vpn_state.routes_withdrawn
+                        && vpn_state.lifecycle != ::platform::VpnLifecycle::Running,
+                });
+            }
+            ::platform::set_auto_detect_interface(false);
+            ::platform::set_bind_interface(None);
+            ::platform::set_default_mark(0);
+            ::platform::set_default_interface(::platform::DefaultInterface::default());
+        }
+        self.listen_addrs.clear();
+        self.tun_handles.clear();
+        self.started_at = None;
+        self.engine = None;
+        self.engine_preview = false;
+        if let Some(gate) = &self.host_gate {
+            gate.close();
+        }
+        self.release_globals();
+        self.restore_cwd();
+    }
+
+    fn start_attempt(&mut self) -> Result<(), String> {
         // libbox SetupOptions.WorkingPath (filemanager.BasePath):
         // relative cache paths (./source/*.json provider/rule-set
         // caches, cache.db) resolve under it. Android process cwd
@@ -1093,6 +1146,56 @@ mod lifecycle_tests {
             ::platform::VpnLifecycle::Stopped,
             "the owning service's stop must clear the lifecycle"
         );
+    }
+
+    /// E20: a failed start left the running-operations
+    /// gate open (and, on early stages, the engine and
+    /// globals claim behind), so the stopped service was
+    /// not in the same state as after a clean stop.
+    #[test]
+    fn failed_start_rolls_back_to_stopped_state() {
+        // Hold the listen port so engine start fails.
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = blocker.local_addr().unwrap().port();
+        let config = CString::new(format!(
+            r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":{port}}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        ))
+        .unwrap();
+        let callbacks = SbPlatformCallbacks::default();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: config/callbacks/err valid for the call.
+        let service = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
+        assert!(!service.is_null(), "service create failed");
+        // SAFETY: service from create, err valid.
+        assert_ne!(
+            unsafe { impl_service_start(service, &mut err) },
+            SBFFI_OK,
+            "start on a held port must fail"
+        );
+        // SAFETY: service from create, not yet destroyed.
+        {
+            let inner = unsafe { &*service }.inner.lock().unwrap();
+            assert!(inner.started_at.is_none(), "started_at left set");
+            assert!(inner.engine.is_none(), "half-started engine left behind");
+            assert!(inner.runtime.is_none(), "runtime left behind");
+            assert!(
+                inner.running_ops.try_acquire().is_none(),
+                "running-operations gate left open after failed start"
+            );
+            assert!(!inner.globals_claimed, "globals claim left behind");
+        }
+        // Reload with a good config starts cleanly.
+        drop(blocker);
+        let good = CString::new(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#).unwrap();
+        // SAFETY: service/config/err valid for the call.
+        assert_eq!(
+            unsafe { impl_service_reload(service, good.as_ptr(), &mut err) },
+            SBFFI_OK,
+            "reload after failed start must succeed"
+        );
+        // SAFETY: service destroyed once.
+        unsafe { impl_service_destroy(service) };
     }
 
     /// B-S3 (待验证): stop must not return while a service
