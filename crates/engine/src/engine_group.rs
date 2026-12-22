@@ -178,18 +178,6 @@ impl Engine {
         )
     }
 
-    pub(crate) fn record_urltest_history(&self, tag: &str, delay: Option<u16>) {
-        self.group.record_urltest_history(tag, delay);
-    }
-
-    pub(crate) fn urltest_history_entry(&self, tag: &str) -> Option<Option<(i64, u16)>> {
-        self.group.urltest_history_entry(tag)
-    }
-
-    pub(crate) fn real_tag(&self, tag: &str) -> String {
-        self.group.real_tag(tag)
-    }
-
     pub(crate) fn urltest_touch(self: &Arc<Self>) {
         self.group.urltest_touch();
     }
@@ -203,10 +191,6 @@ impl Engine {
 
     pub fn manual_delays(&self, group_tag: &str) -> HashMap<String, u16> {
         self.group.manual_delays(group_tag)
-    }
-
-    pub(crate) fn group_test_link(&self, group_tag: &str) -> Option<String> {
-        self.group.group_test_link(group_tag)
     }
 
     pub fn urltest_latencies(&self, group_tag: &str) -> HashMap<String, u16> {
@@ -280,14 +264,6 @@ impl Engine {
 
     pub async fn close_providers_joined(&self, timeout: std::time::Duration) -> bool {
         self.group.close_providers_joined(timeout).await
-    }
-
-    pub(crate) fn providers_initial_loaded(&self) -> bool {
-        self.group.providers_initial_loaded()
-    }
-
-    pub(crate) async fn wait_providers_initial_loaded(&self) {
-        self.group.wait_providers_initial_loaded().await;
     }
 
     pub(crate) fn load_inline_providers(&self) {

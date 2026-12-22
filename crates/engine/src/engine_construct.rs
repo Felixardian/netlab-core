@@ -14,12 +14,12 @@ impl Engine {
                 tls.inner.certificate_provider_key = Some(match reference {
                     option::CertificateProviderRef::Tag(tag) => tag.clone(),
                     option::CertificateProviderRef::Inline(provider) => {
-                        crate::cert_provider::inline_key(provider)
+                        service::cert_provider::inline_key(provider)
                     }
                 });
             }
             if let Some(provider) = &tls.acme {
-                tls.inner.acme_provider_key = Some(crate::cert_provider::inline_key(provider));
+                tls.inner.acme_provider_key = Some(service::cert_provider::inline_key(provider));
             }
         }
         // Phase 3d: group domain assembled here, host
@@ -153,6 +153,16 @@ impl Engine {
         // Phase 3f: tunnel domain assembled here, injected
         // below once the engine Arc exists.
         let tunnel_manager = tunnel::TunnelManager::new(options.clone());
+        // Phase 3g-1: service domain assembled here,
+        // injected below once the engine Arc exists.
+        let service_manager = service::ServiceManager::new(
+            options.clone(),
+            logger.clone(),
+            scope.clone(),
+            clash_mode,
+            mode_list,
+            service::service_runtime::unix_now(),
+        );
         let engine = Arc::new(Self {
             dns: dns_router,
             group: group_manager,
@@ -173,26 +183,7 @@ impl Engine {
                 tailscale_nodes: Mutex::new(HashMap::new()),
             },
             http_client: http_client::HttpClientState::new(),
-            service: ServiceState {
-                clash_mode: Mutex::new(clash_mode),
-                mode_list,
-                cache_file: Mutex::new(None),
-                services_started: Mutex::new(false),
-                clash_api_addr: Mutex::new(None),
-                ntp_status: Mutex::new(services::NtpStatus::default()),
-                ntp_close: Mutex::new(None),
-                service_addrs: Mutex::new(HashMap::new()),
-                ssm_states: Mutex::new(HashMap::new()),
-                oom_state: Arc::new(service_runtime::OomState::default()),
-                credential_proxy_upstream: Mutex::new(HashMap::new()),
-                endpoint_status: Mutex::new(HashMap::new()),
-                vpn_auth_brokers: Mutex::new(HashMap::new()),
-                usbip_dynamic: Mutex::new(HashMap::new()),
-                observability: Mutex::new(None),
-                restart_in_progress: AtomicBool::new(false),
-                external_ui_state: Mutex::new(services::ExternalUiState::default()),
-                external_ui_lock: tokio::sync::Mutex::new(()),
-            },
+            service: service_manager,
             platform: PlatformState {
                 netns_error: Mutex::new(netns_error),
                 netns_holder_args: Mutex::new(Vec::new()),
@@ -208,7 +199,6 @@ impl Engine {
             cert_store_error: Mutex::new(cert_store_error),
             logger,
             logger_error: Mutex::new(logger_error),
-            started_at: service_runtime::unix_now(),
             platform_host: AtomicBool::new(false),
             config_reload_checker: Mutex::new(None),
             config_reload_notify: Arc::new(tokio::sync::Notify::new()),
@@ -254,6 +244,13 @@ impl Engine {
         {
             let host: Arc<dyn tunnel::TunnelHost> = engine.clone();
             engine.tunnel.set_host(Arc::downgrade(&host));
+        }
+        // Install the service host contract before
+        // inline providers load (service::ServiceHost;
+        // weak, the engine owns the manager).
+        {
+            let host: Arc<dyn service::ServiceHost> = engine.clone();
+            engine.service.set_host(Arc::downgrade(&host));
         }
         // Inline providers hold their nodes from construction
         // (provider/local/lcoal.go NewProviderInline UpdateNodes).

@@ -5019,6 +5019,7 @@ dependencies = [
  "sing-box-quic",
  "sing-box-route",
  "sing-box-runtime",
+ "sing-box-service",
  "sing-box-tls",
  "sing-box-transport",
  "sing-box-tunnel",
@@ -5061,6 +5062,7 @@ dependencies = [
  "sing-box-platform",
  "sing-box-route",
  "sing-box-runtime",
+ "sing-box-service",
  "sing-box-tls",
  "sing-box-transport",
  "tokio",
@@ -5148,6 +5150,7 @@ dependencies = [
  "sing-box-quic",
  "sing-box-route",
  "sing-box-runtime",
+ "sing-box-service",
  "sing-box-tls",
  "sing-box-transport",
  "sing-box-tunnel",
@@ -5342,6 +5345,44 @@ version = "0.1.0"
 dependencies = [
  "sing-box-common",
  "tokio",
+]
+
+[[package]]
+name = "sing-box-service"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "brotli",
+ "bytes",
+ "crypto_box",
+ "flate2",
+ "getrandom 0.3.4",
+ "h2",
+ "http",
+ "jiff 0.2.46",
+ "libc",
+ "rcgen",
+ "regex",
+ "rustls",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "sing-box-adapter",
+ "sing-box-common",
+ "sing-box-dns",
+ "sing-box-engine",
+ "sing-box-http-client",
+ "sing-box-net",
+ "sing-box-option",
+ "sing-box-platform",
+ "sing-box-runtime",
+ "sing-box-tls",
+ "sing-box-tunnel",
+ "tokio",
+ "tokio-rustls",
+ "x25519-dalek 2.0.1",
+ "x509-parser",
+ "zstd 0.13.6",
 ]
 
 [[package]]

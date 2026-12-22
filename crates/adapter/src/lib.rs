@@ -12,6 +12,7 @@ pub mod inbound;
 pub mod outbound;
 pub mod provider;
 pub mod route;
+pub mod service;
 pub mod tunnel;
 pub mod vpn_auth;
 
@@ -43,6 +44,10 @@ pub use route::{
     record_vless_udp_reply_encode_failed, record_vmess_udp_reply_encode_failed, reply_sink_stats,
     NatBehavior, ReplySink, ReplySinkStats, ResolveRequest, RouteContext, RouteDecision, RoutePlan,
     SniffRequest,
+};
+pub use service::{
+    TailscaleServiceNode, TailscaleServiceStatus, TailscaleSession, TailscaleSessionReader,
+    TailscaleSessionWriter,
 };
 pub use tunnel::{EndpointRegistrySession, EndpointStatus, TunnelContext, TunnelDataPlane};
 pub use vpn_auth::{

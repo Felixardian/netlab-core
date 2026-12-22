@@ -315,7 +315,7 @@ pub struct AcmeDns01Options {
 /// `service/acme/service.go` / `service/origin_ca/service.go`
 /// / `protocol/tailscale/certificate_provider.go`
 /// NewCertificateProvider (C4). Runtimes:
-/// engine::cert_provider (acme, cloudflare-origin-ca, and
+/// service::cert_provider (acme, cloudflare-origin-ca, and
 /// tailscale via the tsnet sidecar endpoint).
 #[derive(Debug, Clone, Default)]
 pub struct CertificateProvider {
@@ -1184,7 +1184,7 @@ const LISTEN_KEYS: &[&str] = &[
 ];
 
 /// One `services[]` entry with typed fields per type. Runtimes
-/// live in engine::service_runtime; fields whose runtime subset
+/// live in service::service_runtime; fields whose runtime subset
 /// cannot honor them fail startup listing all of them.
 /// option/tailscale.go DERPVerifyClientURLOptions: url +
 /// embedded HTTPClientOptions (http_client field).

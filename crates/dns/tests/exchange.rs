@@ -1644,7 +1644,7 @@ async fn local_default_exchanges_raw_and_local_zone_goes_mdns() {
 #[test]
 fn resolved_scope_specs_and_selection() {
     // local_resolved_linux.go checkResolved + selectScopes.
-    use engine::service_runtime::DbusValue as V;
+    use service::service_runtime::DbusValue as V;
     let dns_ex = |index: i32, ip: [u8; 4], port: u16, name: &str| {
         V::Struct(vec![
             V::Int32(index),
@@ -1818,7 +1818,7 @@ async fn local_resolved_loads_scopes_over_mock_system_bus() {
     // DBusResolvedResolver checkResolved over a mock
     // system bus: Hello, Peer.Ping, Manager GetAll,
     // GetLink, Link GetAll.
-    use engine::service_runtime::{dbus_decode_message, dbus_encode_message, DbusValue as V};
+    use service::service_runtime::{dbus_decode_message, dbus_encode_message, DbusValue as V};
     let upstream = fake_dns(0, 0, 0, Some("192.0.2.13"), false).await;
     let dir = std::env::temp_dir().join(format!("nq-dbus-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);

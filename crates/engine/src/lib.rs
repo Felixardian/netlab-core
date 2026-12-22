@@ -21,7 +21,12 @@
 //! endpoint lifecycle, connection statistics):
 //! crates/tunnel (Phase 3f; engine assembly in
 //! engine_tunnel.rs, proto keeps the TUN inbound thin
-//! shell). Group selection switching
+//! shell). Service runtimes, clash_api/cache_file/
+//! NTP/v2ray_api/observability and certificate
+//! providers: crates/service (Phase 3g-1; engine
+//! assembly in engine_service.rs, ui_nodes/
+//! ui_runtime/host stay here for Phase 3g-2). Group
+//! selection switching
 //! interrupts existing connections per common/interrupt
 //! (internal always, external only with
 //! interrupt_exist_connections).
@@ -30,15 +35,11 @@
 
 #[cfg(target_os = "linux")]
 pub mod auto_redirect;
-pub mod bbolt;
-pub mod cert_provider;
 pub mod host;
 pub mod inbounds;
 #[cfg(target_os = "linux")]
 pub mod linux_tun;
 pub mod netns;
-pub mod service_runtime;
-pub mod services;
 pub mod system_proxy;
 pub mod tor;
 pub mod ui_nodes;
@@ -72,6 +73,7 @@ mod engine_misc;
 mod engine_packet;
 mod engine_packet_leaf_inner;
 mod engine_route;
+mod engine_service;
 mod engine_start;
 mod engine_state;
 mod engine_traits;
@@ -100,6 +102,8 @@ pub use engine_packet::*;
 pub use engine_packet_leaf_inner::*;
 #[allow(unused_imports)]
 pub use engine_route::*;
+#[allow(unused_imports)]
+pub use engine_service::*;
 #[allow(unused_imports)]
 pub use engine_start::*;
 #[allow(unused_imports)]

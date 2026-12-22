@@ -16,6 +16,7 @@ members = [
     "crates/group",
     "crates/route",
     "crates/tunnel",
+    "crates/service",
     "crates/proto",
     "crates/endpoint",
     "crates/engine",

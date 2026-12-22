@@ -373,9 +373,9 @@ impl adapter::TunnelContext for Engine {
     }
 
     fn record_endpoint_status(&self, tag: &str, status: adapter::EndpointStatus) {
-        self.service.endpoint_status.lock().unwrap().insert(
-            tag.to_string(),
-            service_runtime::EndpointStatusRecord {
+        self.service.record_endpoint_status(
+            tag,
+            service::service_runtime::EndpointStatusRecord {
                 state: status.state,
                 error: status.error,
                 last_error: status.last_error,
@@ -388,15 +388,11 @@ impl adapter::TunnelContext for Engine {
     }
 
     fn register_vpn_auth_broker(&self, tag: &str, broker: Arc<adapter::AuthChallengeBroker>) {
-        self.service
-            .vpn_auth_brokers
-            .lock()
-            .unwrap()
-            .insert(tag.to_string(), broker);
+        self.service.register_vpn_auth_broker(tag, broker);
     }
 
     fn remove_vpn_auth_broker(&self, tag: &str) {
-        self.service.vpn_auth_brokers.lock().unwrap().remove(tag);
+        self.service.remove_vpn_auth_broker(tag);
     }
 
     fn vpn_auth_broker_current(
@@ -404,12 +400,7 @@ impl adapter::TunnelContext for Engine {
         tag: &str,
         broker: &Arc<adapter::AuthChallengeBroker>,
     ) -> bool {
-        self.service
-            .vpn_auth_brokers
-            .lock()
-            .unwrap()
-            .get(tag)
-            .is_some_and(|registered| Arc::ptr_eq(registered, broker))
+        self.service.vpn_auth_broker_current(tag, broker)
     }
 
     fn endpoint_keep_idle(&self, tag: &str) -> bool {
@@ -443,7 +434,7 @@ impl adapter::TunnelContext for Engine {
     }
 
     fn oom_pressure(&self) -> Arc<std::sync::atomic::AtomicU8> {
-        self.service.oom_state.pressure.clone()
+        self.service.oom_pressure_flag()
     }
 }
 

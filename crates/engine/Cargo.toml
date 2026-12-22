@@ -46,6 +46,7 @@ dns = { path = "../dns", package = "sing-box-dns" }
 group = { path = "../group", package = "sing-box-group" }
 route = { path = "../route", package = "sing-box-route" }
 tunnel = { path = "../tunnel", package = "sing-box-tunnel" }
+service = { path = "../service", package = "sing-box-service" }
 tls = { path = "../tls", package = "sing-box-tls" }
 quic = { path = "../quic", package = "sing-box-quic" }
 netstack = { path = "../netstack", package = "sing-box-netstack" }

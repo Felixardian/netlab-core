@@ -83,7 +83,7 @@ impl Engine {
         // Certificate providers validate at construction
         // (reF1nd service constructors); `check` builds the
         // box, so surface those errors here too (C4).
-        let problems = crate::cert_provider::provider_problems(&self.options);
+        let problems = service::cert_provider::provider_problems(&self.options);
         (!problems.is_empty()).then(|| problems.join("; "))
     }
 

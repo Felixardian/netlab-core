@@ -1,0 +1,65 @@
+[package]
+name = "sing-box-service"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "service"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+runtime = { path = "../runtime", package = "sing-box-runtime" }
+net = { path = "../net", package = "sing-box-net" }
+# resolved D-Bus wire types live in platform
+# (platform::dbus, re-exported by service_runtime).
+platform = { path = "../platform", package = "sing-box-platform" }
+# Transitional (Phase 3 audit §3/§4): option
+# configuration types (service/experimental/
+# certificate-provider kinds and the injected Options
+# snapshot the manager scans) are consumed directly
+# until the Builder conversion; registered, not
+# hidden.
+option = { path = "../option", package = "sing-box-option" }
+adapter = { path = "../adapter", package = "sing-box-adapter" }
+tls = { path = "../tls", package = "sing-box-tls" }
+http_client = { path = "../http-client", package = "sing-box-http-client" }
+# DNS message codec + cache-key/record types only
+# (stateless); DNS router state is consumed through
+# the ServiceHost narrow contract, never held.
+dns = { path = "../dns", package = "sing-box-dns" }
+# Connection snapshot record type only; the tunnel
+# connection table/statistics are consumed through
+# ServiceHost snapshot queries, never held.
+tunnel = { path = "../tunnel", package = "sing-box-tunnel" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+flate2 = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+crypto_box = { workspace = true }
+getrandom = { workspace = true }
+x25519-dalek = { workspace = true }
+brotli = { workspace = true }
+zstd = { workspace = true }
+jiff = { workspace = true }
+x509-parser = { workspace = true }
+aws-lc-rs = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# Integration tests (tests/engine_service.rs) drive
+# a full engine (service start, NTP detour,
+# certificate provider registry); dev-only cycle,
+# the shipped crate never depends on engine.
+engine = { path = "../engine", package = "sing-box-engine" }
+rcgen = { workspace = true }

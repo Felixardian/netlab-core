@@ -23,7 +23,7 @@ pub struct Engine {
     pub(crate) tunnel: Arc<tunnel::TunnelManager>,
     pub(crate) proto_cache: ProtoCacheState,
     pub(crate) http_client: http_client::HttpClientState<protocol::HttpClient>,
-    pub(crate) service: ServiceState,
+    pub(crate) service: Arc<service::ServiceManager>,
     pub(crate) platform: PlatformState,
     pub(crate) weak: Mutex<std::sync::Weak<Engine>>,
     pub(crate) options: Options,
@@ -40,7 +40,6 @@ pub struct Engine {
     pub(crate) cert_store_error: Mutex<Option<String>>,
     pub(crate) logger: Arc<common::Logger>,
     pub(crate) logger_error: Mutex<Option<String>>,
-    pub(crate) started_at: u64,
     /// Host platform interface present (libbox ffi): clash
     /// API /restart is not mounted then (clashapi/server.go
     /// PlatformInterface check).
@@ -78,40 +77,6 @@ pub(crate) struct ProtoCacheState {
     /// as in wg_clients) for the DNS transport / certificate
     /// provider downcast.
     pub(crate) tailscale_nodes: Mutex<HashMap<String, Arc<endpoint::tailscale::TailscaleEndpoint>>>,
-}
-
-/// service domain state (Phase 3a; 18 fields).
-pub(crate) struct ServiceState {
-    pub(crate) clash_mode: Mutex<String>,
-    pub(crate) mode_list: Vec<String>,
-    pub(crate) cache_file: Mutex<Option<Arc<services::CacheFile>>>,
-    pub(crate) services_started: Mutex<bool>,
-    pub(crate) clash_api_addr: Mutex<Option<SocketAddr>>,
-    pub(crate) ntp_status: Mutex<services::NtpStatus>,
-    /// Current NTP ticker generation's Close token (sing
-    /// common/ntp Service.Close); None before start_ntp.
-    pub(crate) ntp_close: Mutex<Option<Arc<services::NtpClose>>>,
-    pub(crate) service_addrs: Mutex<HashMap<String, SocketAddr>>,
-    pub(crate) ssm_states: Mutex<HashMap<String, Arc<service_runtime::SsmState>>>,
-    pub(crate) oom_state: Arc<service_runtime::OomState>,
-    pub(crate) credential_proxy_upstream: Mutex<HashMap<String, String>>,
-    /// api Subscribe*Status endpoint records by tag.
-    pub(crate) endpoint_status: Mutex<HashMap<String, service_runtime::EndpointStatusRecord>>,
-    /// Interactive-auth brokers of running VPN client
-    /// endpoints by tag (adapter.VPNAuthEndpoint); a pending
-    /// challenge on the broker means auth-pending status.
-    pub(crate) vpn_auth_brokers: Mutex<HashMap<String, Arc<adapter::AuthChallengeBroker>>>,
-    /// Dynamic usbip devices provided via ProvideUSBDevices,
-    /// by usbip-server service tag.
-    pub(crate) usbip_dynamic: Mutex<HashMap<String, Arc<service_runtime::UsbipDynamicHost>>>,
-    /// experimental.observability state, constructed at
-    /// start_services when enabled (observability.New).
-    pub(crate) observability: Mutex<Option<Arc<services::ObservabilityState>>>,
-    pub(crate) restart_in_progress: AtomicBool,
-    /// clash_api external UI download state (server.go
-    /// lastEtag/lastUpdated + updateAccess).
-    pub(crate) external_ui_state: Mutex<services::ExternalUiState>,
-    pub(crate) external_ui_lock: tokio::sync::Mutex<()>,
 }
 
 /// platform domain state (Phase 3a; 7 fields).
@@ -230,11 +195,7 @@ impl Drop for Engine {
         // values still equal to ours).
         // NTP Close hook: stop the ticker loop now rather
         // than at its next wake check.
-        if let Ok(guard) = self.service.ntp_close.lock() {
-            if let Some(close) = guard.as_ref() {
-                close.close();
-            }
-        }
+        self.service.close_ntp_if_unpoisoned();
         if let Ok(mut guards) = self.platform.system_proxies.lock() {
             for guard in guards.drain(..).collect::<Vec<_>>().iter().rev() {
                 guard.restore();

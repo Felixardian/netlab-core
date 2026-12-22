@@ -752,12 +752,13 @@ fn review_148_151_name_mx_soa_svcb() {
 #[test]
 fn review_143b_resolved_udp_gate_pressure() {
     let mut permits = Vec::new();
-    for _ in 0..engine::service_runtime::RESOLVED_UDP_MAX_IN_FLIGHT {
-        permits.push(engine::service_runtime::resolved_udp_try_admit().expect("permit within cap"));
+    for _ in 0..service::service_runtime::RESOLVED_UDP_MAX_IN_FLIGHT {
+        permits
+            .push(service::service_runtime::resolved_udp_try_admit().expect("permit within cap"));
     }
-    assert!(engine::service_runtime::resolved_udp_try_admit().is_none());
+    assert!(service::service_runtime::resolved_udp_try_admit().is_none());
     permits.pop();
-    assert!(engine::service_runtime::resolved_udp_try_admit().is_some());
+    assert!(service::service_runtime::resolved_udp_try_admit().is_some());
 }
 
 #[test]

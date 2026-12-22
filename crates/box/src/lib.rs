@@ -7,10 +7,10 @@ pub mod instance;
 pub mod lifecycle;
 
 pub use common::{BoxStream, CoreError, HostEnvironment, LogLevel, Logger, Target, TargetMeta};
-pub use engine::services::NtpStatus;
 pub use engine::Engine;
 pub use instance::Instance;
 pub use runtime::{CertRootsProvider, EngineScope};
+pub use service::services::NtpStatus;
 
 pub mod dns {
     pub use ::dns::*;
