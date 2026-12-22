@@ -16,9 +16,10 @@
 #[allow(unused_imports)]
 use super::*;
 use crate::hub::{
-    acquire_handle, acquire_handle_ptr, emit_event, platform_host, register_handle, retire_handle,
-    retire_handle_ptr, CallCtx, HandleKind, HubError, HubResult, EVENT_TOPICS,
-    MAX_DISPATCH_THREADS, MAX_INFLIGHT, MAX_MESSAGE, MAX_NOTIFICATION_DISPATCH, MAX_SESSIONS,
+    acquire_handle, acquire_handle_ptr, emit_event, platform_host, register_handle_with_id,
+    reserve_handle_id, retire_handle, retire_handle_ptr, CallCtx, HandleKind, HubError, HubResult,
+    EVENT_TOPICS, MAX_DISPATCH_THREADS, MAX_INFLIGHT, MAX_MESSAGE, MAX_NOTIFICATION_DISPATCH,
+    MAX_SESSIONS,
 };
 
 /// Every method `dispatch` accepts, for `core.hello` and
@@ -243,11 +244,12 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             Ok(json!({}))
         }
         "httpTask.create" => {
+            let reserved = reserve_handle_id();
             let mut out_task: *mut SbHttpTask = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
             // SAFETY: args converted above; out/err are local slots.
             let code = unsafe { impl_ui_http_task_create(&mut out_task, &mut err) };
-            finish_task(code, out_task as usize, err, HandleKind::HttpTask)
+            finish_task_reserved(code, out_task as usize, err, HandleKind::HttpTask, reserved)
         }
         "httpTask.destroy" => destroy_task(params, ctx, HandleKind::HttpTask),
         "httpTask.profileGet" => {
@@ -885,6 +887,7 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             finish_string(code, out, err)
         }
         "ui.ruleSetUpdateTaskCreate" => {
+            let reserved = reserve_handle_id();
             let (service, _guard) = resolve_service(params, ctx)?;
             let tag = p_cstring(params, "tag")?;
             let mut out_task: *mut SbRuleSetUpdateTask = std::ptr::null_mut();
@@ -898,16 +901,23 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
                     &mut err,
                 )
             };
-            finish_task(code, out_task as usize, err, HandleKind::RuleSetUpdateTask)
+            finish_task_reserved(
+                code,
+                out_task as usize,
+                err,
+                HandleKind::RuleSetUpdateTask,
+                reserved,
+            )
         }
         "ui.serviceWarpTaskCreate" => {
+            let reserved = reserve_handle_id();
             let (service, _guard) = resolve_service(params, ctx)?;
             let mut out_task: *mut SbWarpTask = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
             // SAFETY: args converted above; out/err are local slots.
             let code =
                 unsafe { impl_service_ui_warp_task_create(service, &mut out_task, &mut err) };
-            finish_task(code, out_task as usize, err, HandleKind::WarpTask)
+            finish_task_reserved(code, out_task as usize, err, HandleKind::WarpTask, reserved)
         }
         "ui.setConfigNode" => {
             let config = p_cstring(params, "config")?;
@@ -977,11 +987,12 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             Ok(json!({}))
         }
         "warpTask.create" => {
+            let reserved = reserve_handle_id();
             let mut out_task: *mut SbWarpTask = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
             // SAFETY: args converted above; out/err are local slots.
             let code = unsafe { impl_ui_warp_task_create(&mut out_task, &mut err) };
-            finish_task(code, out_task as usize, err, HandleKind::WarpTask)
+            finish_task_reserved(code, out_task as usize, err, HandleKind::WarpTask, reserved)
         }
         "warpTask.destroy" => destroy_task(params, ctx, HandleKind::WarpTask),
         "warpTask.register" => {
@@ -1318,9 +1329,24 @@ fn finish_started_at(code: i32, value: i64, err: *mut c_char) -> HubResult {
 }
 
 fn finish_task(code: i32, ptr: usize, err: *mut c_char, kind: HandleKind) -> HubResult {
+    finish_task_reserved(code, ptr, err, kind, reserve_handle_id())
+}
+
+/// Register a just-created task under an id reserved
+/// before creation, so the task (a rule-set update starts
+/// fetching inside create) is never reachable through a
+/// guessed id before its creator returns (E12).
+fn finish_task_reserved(
+    code: i32,
+    ptr: usize,
+    err: *mut c_char,
+    kind: HandleKind,
+    id: u64,
+) -> HubResult {
     if code == SBFFI_OK && ptr != 0 {
         take_out_string(err);
-        Ok(json!({"task": register_handle(ptr, kind)}))
+        register_handle_with_id(ptr, kind, id);
+        Ok(json!({"task": id}))
     } else {
         Err(finish_error(code, err))
     }
@@ -1341,23 +1367,32 @@ fn finish_service_create(created: *mut SbService, err: *mut c_char, ctx: &CallCt
         return Err(finish_error(SBFFI_ERROR, err));
     }
     take_out_string(err);
-    let id = register_handle(created as usize, HandleKind::Service);
+    // Wire the hub handle and event sink BEFORE registering
+    // (E12): ids are sequential, so registering first let
+    // another caller guess the id and start the service
+    // before the sink existed — ensure_engine then installed
+    // hooks without it and that generation's log/mode/select
+    // pushes were lost. A reserved id cannot be acquired.
+    let id = reserve_handle_id();
     // Hub-created services push log/clash_mode/select as
     // events to subscribed sessions; shim-created services
     // keep the platform callbacks' on_* fields. Record the
     // handle id either way so event params can name it.
     // SAFETY: just created, not yet shared.
     let service = unsafe { &*created };
-    let mut inner = service.inner.lock().unwrap_or_else(|e| e.into_inner());
-    inner.hub_handle = id;
-    if ctx.session.is_some() {
-        inner.event_sink = Some(Arc::new(move |topic: &str, mut params: Value| {
-            if let Some(object) = params.as_object_mut() {
-                object.insert("service".to_string(), json!(id));
-            }
-            emit_event(topic, params);
-        }));
+    {
+        let mut inner = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.hub_handle = id;
+        if ctx.session.is_some() {
+            inner.event_sink = Some(Arc::new(move |topic: &str, mut params: Value| {
+                if let Some(object) = params.as_object_mut() {
+                    object.insert("service".to_string(), json!(id));
+                }
+                emit_event(topic, params);
+            }));
+        }
     }
+    register_handle_with_id(created as usize, HandleKind::Service, id);
     Ok(json!({"service": id}))
 }
 

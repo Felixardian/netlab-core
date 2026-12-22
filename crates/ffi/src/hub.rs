@@ -1029,15 +1029,36 @@ fn registry() -> &'static Mutex<Registry> {
     })
 }
 
+/// Reserve the next handle id without registering it:
+/// nothing can acquire or retire a reserved id. Creators
+/// that must finish wiring the object (event sink, hub
+/// handle) before anyone can reach it reserve first,
+/// wire, then `register_handle_with_id` (E12) — the old
+/// order registered first, so a guessed sequential id
+/// could start the service before its sink was installed
+/// and its logs were lost for that engine generation.
+pub(crate) fn reserve_handle_id() -> u64 {
+    let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+    registry.next += 1;
+    registry.next
+}
+
 pub(crate) fn register_handle(ptr: usize, kind: HandleKind) -> u64 {
+    let id = reserve_handle_id();
+    register_handle_with_id(ptr, kind, id);
+    id
+}
+
+pub(crate) fn register_handle_with_id(ptr: usize, kind: HandleKind, id: u64) {
     let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old_id) = registry.by_ptr.get(&ptr).copied() {
         if let Some(old) = registry.by_id.remove(&old_id) {
             old.mark_retired();
         }
     }
-    registry.next += 1;
-    let id = registry.next;
+    if let Some(old) = registry.by_id.remove(&id) {
+        old.mark_retired();
+    }
     registry.by_id.insert(
         id,
         Arc::new(HandleEntry {
@@ -1051,7 +1072,6 @@ pub(crate) fn register_handle(ptr: usize, kind: HandleKind) -> u64 {
         }),
     );
     registry.by_ptr.insert(ptr, id);
-    id
 }
 
 fn handle_id_of_ptr(ptr: usize) -> Option<u64> {
@@ -1304,6 +1324,29 @@ mod handle_tests {
         // retire both fail instead of touching freed memory.
         assert!(acquire_handle(id, HandleKind::Service).is_none());
         assert!(retire_handle(id, HandleKind::Service).is_none());
+        // SAFETY: retired above and every guard dropped.
+        drop(unsafe { Box::from_raw(ptr as *mut u32) });
+    }
+
+    /// E12: a reserved id is unreachable until the creator
+    /// finishes wiring and registers it.
+    #[test]
+    fn reserved_id_is_unreachable_until_registered() {
+        let ptr = Box::into_raw(Box::new(11u32)) as usize;
+        let id = reserve_handle_id();
+        assert!(
+            acquire_handle(id, HandleKind::Service).is_none(),
+            "reserved id must not be acquirable"
+        );
+        assert!(
+            retire_handle(id, HandleKind::Service).is_none(),
+            "reserved id must not be retirable"
+        );
+        register_handle_with_id(ptr, HandleKind::Service, id);
+        let (acquired, guard) = acquire_handle(id, HandleKind::Service).unwrap();
+        assert_eq!(acquired, ptr);
+        drop(guard);
+        assert_eq!(retire_handle(id, HandleKind::Service), Some(ptr));
         // SAFETY: retired above and every guard dropped.
         drop(unsafe { Box::from_raw(ptr as *mut u32) });
     }
