@@ -6,16 +6,16 @@ license.workspace = true
 
 [features]
 default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_sstp", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
-with_wireguard = ["option/with_wireguard", "adapter/with_wireguard", "transport/with_wireguard", "proto/with_wireguard", "endpoint/with_wireguard", "engine/with_wireguard"]
-with_tailscale = ["option/with_tailscale", "adapter/with_tailscale", "transport/with_tailscale", "proto/with_tailscale", "endpoint/with_tailscale", "engine/with_tailscale"]
-with_ikev2 = ["option/with_ikev2", "adapter/with_ikev2", "transport/with_ikev2", "proto/with_ikev2", "endpoint/with_ikev2", "engine/with_ikev2"]
-with_sstp = ["option/with_sstp", "adapter/with_sstp", "transport/with_sstp", "proto/with_sstp", "endpoint/with_sstp", "engine/with_sstp"]
-with_openconnect = ["option/with_openconnect", "adapter/with_openconnect", "transport/with_openconnect", "proto/with_openconnect", "endpoint/with_openconnect", "engine/with_openconnect"]
-with_openvpn = ["option/with_openvpn", "adapter/with_openvpn", "transport/with_openvpn", "proto/with_openvpn", "endpoint/with_openvpn", "engine/with_openvpn"]
-with_quic = ["option/with_quic", "adapter/with_quic", "transport/with_quic", "proto/with_quic", "endpoint/with_quic", "engine/with_quic"]
-with_ccm = ["option/with_ccm", "adapter/with_ccm", "transport/with_ccm", "proto/with_ccm", "endpoint/with_ccm", "engine/with_ccm"]
-with_ocm = ["option/with_ocm", "adapter/with_ocm", "transport/with_ocm", "proto/with_ocm", "endpoint/with_ocm", "engine/with_ocm"]
-with_usbip = ["option/with_usbip", "adapter/with_usbip", "transport/with_usbip", "proto/with_usbip", "endpoint/with_usbip", "engine/with_usbip"]
+with_wireguard = ["option/with_wireguard", "adapter/with_wireguard", "proto/with_wireguard", "endpoint/with_wireguard", "engine/with_wireguard"]
+with_tailscale = ["option/with_tailscale", "adapter/with_tailscale", "proto/with_tailscale", "endpoint/with_tailscale", "engine/with_tailscale"]
+with_ikev2 = ["option/with_ikev2", "adapter/with_ikev2", "proto/with_ikev2", "endpoint/with_ikev2", "engine/with_ikev2"]
+with_sstp = ["option/with_sstp", "adapter/with_sstp", "proto/with_sstp", "endpoint/with_sstp", "engine/with_sstp"]
+with_openconnect = ["option/with_openconnect", "adapter/with_openconnect", "proto/with_openconnect", "endpoint/with_openconnect", "engine/with_openconnect"]
+with_openvpn = ["option/with_openvpn", "adapter/with_openvpn", "proto/with_openvpn", "endpoint/with_openvpn", "engine/with_openvpn"]
+with_quic = ["option/with_quic", "adapter/with_quic", "proto/with_quic", "endpoint/with_quic", "engine/with_quic"]
+with_ccm = ["option/with_ccm", "adapter/with_ccm", "proto/with_ccm", "endpoint/with_ccm", "engine/with_ccm"]
+with_ocm = ["option/with_ocm", "adapter/with_ocm", "proto/with_ocm", "endpoint/with_ocm", "engine/with_ocm"]
+with_usbip = ["option/with_usbip", "adapter/with_usbip", "proto/with_usbip", "endpoint/with_usbip", "engine/with_usbip"]
 # Optional TLS backends, forwarded so the shipped `sing-box`
 # binary can opt in (both default off; a default build links
 # neither OpenSSL nor BoringSSL):

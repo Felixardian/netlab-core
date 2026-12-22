@@ -1,9 +1,10 @@
 #![allow(deprecated)]
-//! Transport/security layer (official: `common/tls/`,
-//! `transport/`): TLS client (rustls + hand-written uTLS/REALITY
-//! TLS 1.3), v2ray transports (ws/http/quic/grpc/httpupgrade and
-//! SBR xhttp), multiplex sessions (sing-mux), QUIC datagram
-//! helpers, userspace IP stack device.
+//! Application transport layer (official: `transport/`):
+//! v2ray transports (ws/http/quic/grpc/httpupgrade and SBR
+//! xhttp), multiplex sessions (sing-mux), SIP003 plugins,
+//! realm NAT traversal. TLS lives in the tls crate, QUIC
+//! substrate in the quic crate, userspace IP stack in the
+//! netstack crate.
 
 pub mod mux;
 pub mod realm;
