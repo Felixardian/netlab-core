@@ -71,14 +71,14 @@ pub fn record_group_chain(tag: &str) {
 /// with an error.
 pub struct InterruptHandle {
     closed: AtomicBool,
-    notify: tokio::sync::Notify,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl InterruptHandle {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             closed: AtomicBool::new(false),
-            notify: tokio::sync::Notify::new(),
+            notify: Arc::new(tokio::sync::Notify::new()),
         })
     }
     pub fn interrupt(&self) {
@@ -103,6 +103,53 @@ impl crate::flow::FlowHandle for InterruptHandle {
 pub struct InterruptStream {
     pub inner: BoxStream,
     pub handle: Arc<InterruptHandle>,
+    /// B-T2: interrupt wakeup registrations kept across
+    /// polls per direction. Dropping a Notified deregisters
+    /// its waker, so creating one per poll (the old read
+    /// path) lost the wakeup, and writes had no registration
+    /// at all: a group switch never woke a pending write
+    /// (or, in practice, a pending read).
+    read_notified: Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    write_notified: Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+}
+
+impl InterruptStream {
+    pub fn new(inner: BoxStream, handle: Arc<InterruptHandle>) -> Self {
+        Self {
+            inner,
+            handle,
+            read_notified: None,
+            write_notified: None,
+        }
+    }
+
+    /// True when interrupted. Registers the current task on
+    /// `notified` before re-checking the flag, so an
+    /// interrupt racing this poll either is seen by the
+    /// re-check or wakes the registered waker (interrupt
+    /// stores the flag before notify_waiters).
+    fn poll_interrupted(
+        handle: &InterruptHandle,
+        notified: &mut Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+        cx: &mut std::task::Context<'_>,
+    ) -> bool {
+        if handle.is_closed() {
+            return true;
+        }
+        let notified =
+            notified.get_or_insert_with(|| Box::pin(handle.notify.clone().notified_owned()));
+        if std::future::Future::poll(notified.as_mut(), cx).is_ready() {
+            return true;
+        }
+        handle.is_closed()
+    }
+
+    fn interrupted_error() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "connection interrupted by group switch",
+        )
+    }
 }
 
 impl tokio::io::AsyncRead for InterruptStream {
@@ -111,21 +158,11 @@ impl tokio::io::AsyncRead for InterruptStream {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        if self.handle.is_closed() {
+        let this = self.as_mut().get_mut();
+        if Self::poll_interrupted(&this.handle, &mut this.read_notified, cx) {
             return std::task::Poll::Ready(Ok(())); // EOF
         }
-        // Register for interrupt wakeup; without this a switch
-        // never wakes a blocked read (notify_waiters with no
-        // registered waiter is lost).
-        {
-            let handle = self.handle.clone();
-            let notified = handle.notify.notified();
-            tokio::pin!(notified);
-            if std::future::Future::poll(notified.as_mut(), cx).is_ready() || handle.is_closed() {
-                return std::task::Poll::Ready(Ok(()));
-            }
-        }
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
@@ -135,25 +172,31 @@ impl tokio::io::AsyncWrite for InterruptStream {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        if self.handle.is_closed() {
-            return std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "connection interrupted by group switch",
-            )));
+        let this = self.as_mut().get_mut();
+        if Self::poll_interrupted(&this.handle, &mut this.write_notified, cx) {
+            return std::task::Poll::Ready(Err(Self::interrupted_error()));
         }
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        std::pin::Pin::new(&mut this.inner).poll_write(cx, buf)
     }
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        let this = self.as_mut().get_mut();
+        if Self::poll_interrupted(&this.handle, &mut this.write_notified, cx) {
+            return std::task::Poll::Ready(Err(Self::interrupted_error()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
     }
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        let this = self.as_mut().get_mut();
+        if Self::poll_interrupted(&this.handle, &mut this.write_notified, cx) {
+            return std::task::Poll::Ready(Err(Self::interrupted_error()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -174,7 +217,12 @@ impl crate::outbound::PacketConnection for InterruptPacket {
             if self.handle.is_closed() {
                 return Err(msg("connection interrupted by group switch"));
             }
-            self.inner.send_to(payload, dst).await
+            tokio::select! {
+                _ = self.handle.notify.clone().notified_owned() => {
+                    Err(msg("connection interrupted by group switch"))
+                }
+                result = self.inner.send_to(payload, dst) => result,
+            }
         })
     }
     fn recv_from<'a>(&'a self) -> BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
@@ -183,7 +231,7 @@ impl crate::outbound::PacketConnection for InterruptPacket {
                 return Err(msg("connection interrupted by group switch"));
             }
             tokio::select! {
-                _ = self.handle.notify.notified() => {
+                _ = self.handle.notify.clone().notified_owned() => {
                     Err(msg("connection interrupted by group switch"))
                 }
                 result = self.inner.recv_from() => result,
@@ -241,10 +289,7 @@ pub trait GroupConnectionRegistry: Send + Sync {
     /// Wrap a dialed stream for group interruption.
     fn wrap_group_stream(&self, stream: BoxStream, groups: &[String], external: bool) -> BoxStream {
         match self.register_group_connection(groups, external) {
-            Some(handle) => Box::pin(InterruptStream {
-                inner: stream,
-                handle,
-            }),
+            Some(handle) => Box::pin(InterruptStream::new(stream, handle)),
             None => stream,
         }
     }
@@ -258,5 +303,52 @@ pub trait GroupConnectionRegistry: Send + Sync {
             }),
             None => conn,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// B-T2: group interrupt must wake a pending write
+    /// (common/interrupt.Group closes the connection), not
+    /// only pending reads.
+    #[tokio::test]
+    async fn interrupt_wakes_pending_write() {
+        let (client, _server) = tokio::io::duplex(1);
+        let handle = InterruptHandle::new();
+        let mut stream = InterruptStream::new(Box::pin(client), handle.clone());
+        // Fill the 1-byte buffer so the next write pends.
+        stream.write_all(b"x").await.unwrap();
+        let writer = tokio::spawn(async move {
+            let result = stream.write_all(b"y").await;
+            (stream, result)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        handle.interrupt();
+        let (_stream, result) = tokio::time::timeout(std::time::Duration::from_secs(2), writer)
+            .await
+            .expect("pending write not woken by interrupt")
+            .unwrap();
+        assert!(result.is_err(), "interrupted write must fail");
+    }
+
+    #[tokio::test]
+    async fn interrupt_wakes_pending_read() {
+        let (client, _server) = tokio::io::duplex(64);
+        let handle = InterruptHandle::new();
+        let mut stream = InterruptStream::new(Box::pin(client), handle.clone());
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 8];
+            stream.read(&mut buf).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        handle.interrupt();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), reader)
+            .await
+            .expect("pending read not woken by interrupt")
+            .unwrap();
+        assert_eq!(result.unwrap(), 0, "interrupted read is EOF");
     }
 }
