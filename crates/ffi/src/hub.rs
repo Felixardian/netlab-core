@@ -946,22 +946,17 @@ mod handle_tests {
                 let barrier = barrier.clone();
                 threads.push(std::thread::spawn(move || {
                     barrier.wait();
-                    loop {
-                        match acquire_handle(id, HandleKind::HttpTask) {
-                            Some((acquired, _guard)) => {
-                                assert_eq!(acquired, ptr);
-                                // Retire cannot return while this
-                                // guard is held, so the flag must
-                                // stay clear for the whole hold.
-                                for _ in 0..2000 {
-                                    if retired.load(Ordering::SeqCst) {
-                                        violation.store(true, Ordering::SeqCst);
-                                        break;
-                                    }
-                                    std::hint::spin_loop();
-                                }
+                    while let Some((acquired, _guard)) = acquire_handle(id, HandleKind::HttpTask) {
+                        assert_eq!(acquired, ptr);
+                        // Retire cannot return while this
+                        // guard is held, so the flag must
+                        // stay clear for the whole hold.
+                        for _ in 0..2000 {
+                            if retired.load(Ordering::SeqCst) {
+                                violation.store(true, Ordering::SeqCst);
+                                break;
                             }
-                            None => break,
+                            std::hint::spin_loop();
                         }
                     }
                 }));
