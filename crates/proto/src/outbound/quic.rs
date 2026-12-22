@@ -1053,8 +1053,8 @@ async fn tuic_conn(
         logger: None,
         log_tag: String::new(),
     };
-    let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound).await?;
-    tuic_handshake(&conn, params);
+    let (endpoint, conn, accepted) = connect(engine, cache, &dial, inbound).await?;
+    tuic_handshake(&conn, params, accepted);
     spawn_datagram_loop(cache, conn.clone(), QuicUdpKind::Tuic);
     spawn_tuic_uni_loop(cache, conn.clone());
     *guard = Some(Established {
@@ -1100,7 +1100,11 @@ pub async fn tuic_dial(
 
 /// sing-quic tuic/client.go clientHandshake + loopHeartbeats, run in
 /// background as official does; failures close the connection.
-fn tuic_handshake(conn: &quinn::Connection, params: &TuicParams<'_>) {
+fn tuic_handshake(
+    conn: &quinn::Connection,
+    params: &TuicParams<'_>,
+    zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
+) {
     let uuid = option::parse_uuid(params.uuid).unwrap_or([0u8; 16]);
     let password = params.password.to_string();
     let heartbeat = params
@@ -1146,8 +1150,45 @@ fn tuic_handshake(conn: &quinn::Connection, params: &TuicParams<'_>) {
             Ok::<(), String>(())
         };
         if let Err(e) = auth.await {
-            conn.close(quinn::VarInt::from_u64(0).unwrap(), e.as_bytes());
-            return;
+            // C-QUIC-1: the auth uni stream opened in 0-RTT
+            // is discarded when the server rejects 0-RTT
+            // (quinn does not resend it, quic-go does); the
+            // connection is 1-RTT by then, so authenticate
+            // once more on a fresh stream instead of
+            // closing the connection (hy2 auth does the
+            // same).
+            let rejected = match zero_rtt_accepted {
+                Some(accepted) => !accepted.await,
+                None => false,
+            };
+            if !rejected {
+                conn.close(quinn::VarInt::from_u64(0).unwrap(), e.as_bytes());
+                return;
+            }
+            let retry = async {
+                let mut stream = conn
+                    .open_uni()
+                    .await
+                    .map_err(|e| format!("open handshake stream: {e}"))?;
+                let mut token = [0u8; 32];
+                conn.export_keying_material(&mut token, &uuid, password.as_bytes())
+                    .map_err(|e| format!("export keying material: {e:?}"))?;
+                let mut request = Vec::with_capacity(50);
+                request.push(5u8);
+                request.push(0u8);
+                request.extend_from_slice(&uuid);
+                request.extend_from_slice(&token);
+                stream
+                    .write_all(&request)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                stream.finish().map_err(|e| e.to_string())?;
+                Ok::<(), String>(())
+            };
+            if let Err(e) = retry.await {
+                conn.close(quinn::VarInt::from_u64(0).unwrap(), e.as_bytes());
+                return;
+            }
         }
         let mut ticker = tokio::time::interval(heartbeat);
         ticker.tick().await;
