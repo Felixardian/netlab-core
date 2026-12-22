@@ -177,6 +177,12 @@ pub trait ServiceHost: Send + Sync {
     fn recent_connections_snapshot(&self) -> Vec<Arc<tunnel::ConnectionInfo>>;
     fn close_connection(&self, id: &str) -> bool;
     fn close_all_connections(&self);
+    /// route/router.go ResetNetwork: close all connections,
+    /// close idle HTTP transports, reset DNS transports,
+    /// force urltest recheck. Clash DELETE /connections
+    /// calls CloseAllConnections + ResetNetwork
+    /// (experimental/clashapi/connections.go).
+    fn reset_network(&self);
     fn stat_counter(&self, name: &str) -> Arc<AtomicU64>;
     fn stat_counter_existing(&self, name: &str) -> Option<Arc<AtomicU64>>;
     fn stats_counters_snapshot(&self) -> Vec<(String, Arc<AtomicU64>)>;

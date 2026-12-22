@@ -486,7 +486,12 @@ impl ServiceManager {
                     .await;
             }
             ("DELETE", "/connections") => {
-                self.host().close_all_connections();
+                // connections.go closeAllConnections:
+                // CloseAllConnections + ResetNetwork (the
+                // latter also closes all, closes idle HTTP
+                // transports, resets DNS and force-rechecks
+                // urltest groups).
+                self.host().reset_network();
                 self.respond(&mut stream, api, 204, "text/plain", b"", "")
                     .await;
             }

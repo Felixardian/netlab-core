@@ -918,6 +918,10 @@ impl service::ServiceHost for Engine {
         self.tunnel.close_all_connections();
     }
 
+    fn reset_network(&self) {
+        Engine::reset_network(self);
+    }
+
     fn stat_counter(&self, name: &str) -> Arc<AtomicU64> {
         self.tunnel.stat_counter(name)
     }

@@ -1909,3 +1909,88 @@ async fn clash_api_refind_alignment() {
     assert_eq!(dns["Answer"][0]["data"], "192.0.2.1", "{body}");
     assert_eq!(dns["Answer"][0]["name"], "example.com.", "{body}");
 }
+
+/// B-T4: clash DELETE /connections is
+/// trafficManager.CloseAllConnections + network.ResetNetwork
+/// (experimental/clashapi/connections.go
+/// closeAllConnections), so it also force-rechecks urltest
+/// groups (route/router.go ResetNetwork), not only closes
+/// tracked connections.
+#[tokio::test]
+async fn clash_delete_connections_resets_network() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let echo = echo_server().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe = listener.local_addr().unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    {
+        let probes = probes.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let probes = probes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+    }
+    let json = format!(
+        r#"{{
+          "outbounds": [
+            {{"type":"urltest","tag":"auto","outbounds":["direct"],
+              "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h"}},
+            {{"type":"direct","tag":"direct"}}
+          ],
+          "route": {{"final": "auto"}},
+          "experimental": {{
+            "clash_api": {{"external_controller": "127.0.0.1:0", "secret": "s3cret"}}
+          }}
+        }}"#,
+        probe.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+    engine.urltest_check("auto").await.unwrap();
+    let baseline = probes.load(Ordering::SeqCst);
+    assert!(baseline >= 1);
+
+    // Tracked connection through the group.
+    let target = singbox::Target {
+        host: echo.ip().to_string(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    let mut stream = engine.dial(&target).await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    stream.read_exact(&mut got).await.unwrap();
+
+    let (status, _) = http(api, "DELETE", "/connections", Some("s3cret"), None).await;
+    assert_eq!(status, 204);
+    assert!(
+        stream.write_all(b"ping").await.is_err(),
+        "DELETE /connections must close tracked connections"
+    );
+    // ResetNetwork force-rechecks despite the 1h interval.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while probes.load(Ordering::SeqCst) <= baseline {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "DELETE /connections did not ResetNetwork (no forced urltest recheck)"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    engine.close_tasks();
+}
