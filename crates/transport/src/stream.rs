@@ -219,12 +219,16 @@ fn ws_pump(
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(64);
     runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
+        let mut close_sent = false;
         loop {
             tokio::select! {
                 biased;
                 ctrl = ctrl_rx.recv() => {
                     match ctrl {
                         Some((opcode, payload)) => {
+                            if opcode == 0x8 {
+                                close_sent = true;
+                            }
                             if write_ws_frame(&mut wr, opcode, &payload).await.is_err() {
                                 break;
                             }
@@ -243,6 +247,14 @@ fn ws_pump(
                     }
                 }
             }
+        }
+        // C-TR-4: official WebsocketConn.Close sends a
+        // StatusNormalClosure close frame before closing
+        // the TCP connection (conn.go); a bare FIN leaves
+        // the peer reporting an abnormal closure. Skip it
+        // only when a close was already echoed.
+        if !close_sent {
+            let _ = write_ws_frame(&mut wr, 0x8, &1000u16.to_be_bytes()).await;
         }
         let _ = wr.shutdown().await;
     });
@@ -1547,6 +1559,33 @@ mod upgrade_request_tests {
             .map(|(i, b)| b ^ mask[i % 4])
             .collect();
         assert_eq!(payload, b"hi");
+    }
+
+    #[tokio::test]
+    async fn ws_close_sends_close_frame() {
+        // C-TR-4: closing the app stream sends a masked
+        // StatusNormalClosure (1000) close frame before FIN,
+        // like official WebsocketConn.Close.
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_bridge(Box::pin(client_side), Vec::new());
+        app.shutdown().await.unwrap();
+        let mut frame = [0u8; 8];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server_side.read_exact(&mut frame),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame[0], 0x88, "close opcode");
+        assert_eq!(frame[1], 0x80 | 2, "masked, 2-byte payload");
+        let mask = &frame[2..6];
+        let payload: Vec<u8> = frame[6..8]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        assert_eq!(payload, 1000u16.to_be_bytes());
     }
 
     #[tokio::test]
