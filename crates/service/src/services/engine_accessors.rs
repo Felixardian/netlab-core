@@ -164,6 +164,18 @@ impl ServiceManager {
         *self.clash_api_addr.lock().unwrap()
     }
 
+    /// B-S3: listen addresses of started services, so stop
+    /// can wait for their ports to free like inbound and
+    /// clash_api ports.
+    pub fn service_addrs(&self) -> Vec<SocketAddr> {
+        self.service_addrs
+            .lock()
+            .unwrap()
+            .values()
+            .copied()
+            .collect()
+    }
+
     /// Everything configured whose runtime is not ported yet.
     /// Startup fails listing all of it (never silently accepted).
     pub fn unimplemented_services(&self) -> Vec<String> {

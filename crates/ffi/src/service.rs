@@ -402,7 +402,9 @@ impl ServiceInner {
                 // controller port before returning, or the next
                 // start attempt fails Address already in use
                 // against this half-started instance.
-                let held: Vec<std::net::SocketAddr> = engine.clash_api_addr().into_iter().collect();
+                let mut held: Vec<std::net::SocketAddr> =
+                    engine.clash_api_addr().into_iter().collect();
+                held.extend(engine.service_addrs());
                 engine.close_ntp();
                 // E7: bounded-wait timeouts are reported in
                 // the start error, never silently ignored.
@@ -501,6 +503,14 @@ impl ServiceInner {
             .and_then(|engine| engine.clash_api_addr())
         {
             held_addrs.push(addr);
+        }
+        // B-S3: service listen ports too. The task drain
+        // normally releases them before stop returns
+        // (reproduced: immediate rebind succeeds), but they
+        // were not in the explicit wait list, so a drain
+        // timeout could return without ever checking them.
+        if let Some(engine) = &self.engine {
+            held_addrs.extend(engine.service_addrs());
         }
         // Cancel provider fetches/loops first: a stalled
         // subscription fetch must not hold stop (or write its
@@ -827,6 +837,48 @@ mod lifecycle_tests {
         // SAFETY: service destroyed once; then reclaim counter.
         unsafe { impl_service_destroy(service) };
         drop(unsafe { Box::from_raw(counter) });
+    }
+
+    /// B-S3 (待验证): stop must not return while a service
+    /// listen port is still held — an immediate restart
+    /// binding the same fixed port must succeed.
+    #[test]
+    fn stop_releases_service_listen_port() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = CString::new(format!(
+            r#"{{"services":[{{"type":"api","tag":"api","listen":"127.0.0.1","listen_port":{port}}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        ))
+        .unwrap();
+        let callbacks = SbPlatformCallbacks::default();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: config/callbacks/err valid for the call.
+        let service = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
+        assert!(!service.is_null(), "service create failed");
+        // SAFETY: service from create, err valid.
+        assert_eq!(unsafe { impl_service_start(service, &mut err) }, SBFFI_OK);
+        // Port is held while running.
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "service port should be held while running"
+        );
+        // SAFETY: service from create, err valid.
+        assert_eq!(unsafe { impl_service_stop(service, &mut err) }, SBFFI_OK);
+        // Immediately rebind: stop must have waited for the
+        // service listener to release the port.
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(
+            rebound.is_ok(),
+            "service port still held after stop returned: {:?}",
+            rebound.err()
+        );
+        drop(rebound);
+        // SAFETY: service destroyed once.
+        unsafe { impl_service_destroy(service) };
     }
 
     /// E7: a bounded-wait timeout in stop must surface as an

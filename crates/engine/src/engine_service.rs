@@ -145,6 +145,10 @@ impl Engine {
         self.service.clash_api_addr()
     }
 
+    pub fn service_addrs(&self) -> Vec<SocketAddr> {
+        self.service.service_addrs()
+    }
+
     pub async fn start_services(self: &Arc<Self>) -> Result<(), CoreError> {
         self.service.start_services().await
     }
