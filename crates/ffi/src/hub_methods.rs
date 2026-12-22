@@ -171,13 +171,15 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             finish_void(code, err)
         }
         "config.describeModule" => {
-            let config = p_cstring(params, "config")?;
-            let id = p_cstring(params, "id")?;
+            // Removed extension: the impl ignores config/id
+            // and always errors REMOVED_PROCESSING, including
+            // for null/empty params (E13).
             let mut out: *mut c_char = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
-            let code =
-                unsafe { impl_describe_module(config.as_ptr(), id.as_ptr(), &mut out, &mut err) };
+            // SAFETY: null args are the impl's ignored inputs.
+            let code = unsafe {
+                impl_describe_module(std::ptr::null(), std::ptr::null(), &mut out, &mut err)
+            };
             finish_string(code, out, err)
         }
         "config.format" => {
@@ -197,11 +199,10 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             finish_bool(code, out_scalar, err)
         }
         "config.modulePanels" => {
-            let config = p_cstring(params, "config")?;
             let mut out: *mut c_char = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
-            let code = unsafe { impl_module_panels(config.as_ptr(), &mut out, &mut err) };
+            // SAFETY: removed extension; config is ignored.
+            let code = unsafe { impl_module_panels(std::ptr::null(), &mut out, &mut err) };
             finish_string(code, out, err)
         }
         "config.modules" => {
@@ -358,11 +359,13 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             finish_string(code, out, err)
         }
         "service.notifyScriptEvent" => {
-            let (service, _guard) = resolve_service(params, ctx)?;
-            let event = p_cstring(params, "event")?;
+            // Inert (scripts removed): service/event ignored,
+            // null/empty params accepted as before (E13).
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
-            let code = unsafe { impl_notify_script_event(service, event.as_ptr(), &mut err) };
+            // SAFETY: null args are the impl's ignored inputs.
+            let code = unsafe {
+                impl_notify_script_event(std::ptr::null_mut(), std::ptr::null(), &mut err)
+            };
             finish_void(code, err)
         }
         "service.outbounds" => {
@@ -374,11 +377,13 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             finish_string(code, out, err)
         }
         "service.processingStatus" => {
-            let (service, _guard) = resolve_service(params, ctx)?;
+            // Inactive shape regardless of service (removed
+            // extension); an unknown/absent service is not
+            // an error here (E13).
             let mut out: *mut c_char = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
-            let code = unsafe { impl_processing_status(service, &mut out, &mut err) };
+            // SAFETY: null service is the impl's ignored input.
+            let code = unsafe { impl_processing_status(std::ptr::null_mut(), &mut out, &mut err) };
             finish_string(code, out, err)
         }
         "service.providerHealthCheck" => {
@@ -439,12 +444,11 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             finish_string(code, out, err)
         }
         "service.runScriptTask" => {
-            let (service, _guard) = resolve_service(params, ctx)?;
-            let kind = p_cstring(params, "kind")?;
-            let index = p_i32(params, "index")?;
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
-            let code = unsafe { impl_run_script_task(service, kind.as_ptr(), index, &mut err) };
+            // SAFETY: removed extension; args are ignored.
+            let code = unsafe {
+                impl_run_script_task(std::ptr::null_mut(), std::ptr::null(), 0, &mut err)
+            };
             finish_void(code, err)
         }
         "service.selectOutbound" => {
@@ -459,12 +463,15 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
         }
         "service.sendNotification" => {
             let (service, _guard) = resolve_service(params, ctx)?;
-            let identifier = p_cstring(params, "identifier")?;
-            let type_name = p_cstring(params, "type_name")?;
+            // The impl treats null notification fields as
+            // empty strings (libbox passthrough); missing/
+            // null params keep that meaning (E13).
+            let identifier = p_cstring_or_empty(params, "identifier")?;
+            let type_name = p_cstring_or_empty(params, "type_name")?;
             let type_id = p_i32(params, "type_id")?;
-            let title = p_cstring(params, "title")?;
-            let body = p_cstring(params, "body")?;
-            let open_url = p_cstring(params, "open_url")?;
+            let title = p_cstring_or_empty(params, "title")?;
+            let body = p_cstring_or_empty(params, "body")?;
+            let open_url = p_cstring_or_empty(params, "open_url")?;
             let mut err: *mut c_char = std::ptr::null_mut();
             // SAFETY: args converted above; out/err are local slots.
             let code = unsafe {
@@ -490,23 +497,29 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             finish_void(code, err)
         }
         "service.setMitmCa" => {
-            let (service, _guard) = resolve_service(params, ctx)?;
-            let cert_pem = p_cstring(params, "cert_pem")?;
-            let key_pem = p_cstring(params, "key_pem")?;
+            // Inert: hosts that unconditionally install a CA
+            // still start; null/empty PEMs accepted (E13).
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
+            // SAFETY: null args are the impl's ignored inputs.
             let code = unsafe {
-                impl_service_set_mitm_ca(service, cert_pem.as_ptr(), key_pem.as_ptr(), &mut err)
+                impl_service_set_mitm_ca(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut err,
+                )
             };
             finish_void(code, err)
         }
         "service.setProcessingDirectory" => {
-            let (service, _guard) = resolve_service(params, ctx)?;
-            let directory = p_cstring(params, "directory")?;
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
+            // SAFETY: inert; directory is ignored.
             let code = unsafe {
-                impl_service_set_processing_directory(service, directory.as_ptr(), &mut err)
+                impl_service_set_processing_directory(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut err,
+                )
             };
             finish_void(code, err)
         }
@@ -691,41 +704,41 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             finish_string(code, out, err)
         }
         "ui.describeProfileModule" => {
-            let config = p_cstring(params, "config")?;
-            let id = p_cstring(params, "id")?;
             let mut out: *mut c_char = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
+            // SAFETY: removed extension; args are ignored.
             let code = unsafe {
-                impl_ui_describe_profile_module(config.as_ptr(), id.as_ptr(), &mut out, &mut err)
+                impl_ui_describe_profile_module(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut out,
+                    &mut err,
+                )
             };
             finish_string(code, out, err)
         }
         "ui.describeProfileModulePanels" => {
-            let config = p_cstring(params, "config")?;
             let mut out: *mut c_char = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
+            // SAFETY: removed extension; config is ignored.
             let code = unsafe {
-                impl_ui_describe_profile_module_panels(config.as_ptr(), &mut out, &mut err)
+                impl_ui_describe_profile_module_panels(std::ptr::null(), &mut out, &mut err)
             };
             finish_string(code, out, err)
         }
         "ui.generateCaptureCa" => {
-            let public_key_der = p_bytes(params, "public_key_der_base64")?;
-            let (sign_fn, user_data) = match ctx.capture_sign {
-                Some((sign, user)) => (sign, user as *mut c_void),
-                None => (None, std::ptr::null_mut()),
-            };
+            // Removed extension: no CA is generated and the
+            // key/signer params are ignored, including
+            // null/empty ones (E13).
             let mut out: *mut c_char = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
+            // SAFETY: null args are the impl's ignored inputs.
             let code = unsafe {
                 impl_ui_generate_capture_ca(
-                    public_key_der.as_ptr(),
-                    public_key_der.len(),
-                    sign_fn,
-                    user_data,
+                    std::ptr::null(),
+                    0,
+                    None,
+                    std::ptr::null_mut(),
                     &mut out,
                     &mut err,
                 )
@@ -803,11 +816,13 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             finish_string(code, out, err)
         }
         "ui.readCaptureStatus" => {
-            let (service, _guard) = resolve_service(params, ctx)?;
+            // Inactive shape with or without a service
+            // (removed extension, E13).
             let mut out: *mut c_char = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
-            // SAFETY: args converted above; out/err are local slots.
-            let code = unsafe { impl_ui_read_capture_status(service, &mut out, &mut err) };
+            // SAFETY: null service selects the inactive shape.
+            let code =
+                unsafe { impl_ui_read_capture_status(std::ptr::null_mut(), &mut out, &mut err) };
             finish_string(code, out, err)
         }
         "ui.readLanProxyListeners" => {
@@ -1049,6 +1064,16 @@ fn p_cstring(params: &Value, key: &str) -> Result<CString, HubError> {
         .ok_or_else(|| HubError::invalid_params(format!("param {key} must be a string")))?;
     CString::new(text.replace('\0', " "))
         .map_err(|_| HubError::invalid_params(format!("param {key} is not valid text")))
+}
+
+/// String param where missing/null means empty (the impl
+/// treats a null C string as empty); a wrong type is still
+/// invalid_params.
+fn p_cstring_or_empty(params: &Value, key: &str) -> Result<CString, HubError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(CString::default()),
+        Some(_) => p_cstring(params, key),
+    }
 }
 
 fn p_i32(params: &Value, key: &str) -> Result<i32, HubError> {
@@ -1396,8 +1421,10 @@ fn finish_service_create(created: *mut SbService, err: *mut c_char, ctx: &CallCt
     Ok(json!({"service": id}))
 }
 
-fn set_script_notification_handler(params: &Value, ctx: &CallCtx) -> HubResult {
-    let (service, _guard) = resolve_service(params, ctx)?;
+fn set_script_notification_handler(_params: &Value, ctx: &CallCtx) -> HubResult {
+    // The impl records the handler process-globally and
+    // ignores the service (scripts removed); an absent or
+    // unknown service is not an error (E13).
     match ctx.script_handler {
         // Shim path: record the C handler exactly as before
         // (scripts are removed; it never fires).
@@ -1406,7 +1433,7 @@ fn set_script_notification_handler(params: &Value, ctx: &CallCtx) -> HubResult {
             // SAFETY: args from the shim; err is a local slot.
             let code = unsafe {
                 impl_ui_set_script_notification_handler(
-                    service,
+                    std::ptr::null_mut(),
                     handler,
                     user_data as *mut c_void,
                     &mut err,
@@ -1797,5 +1824,90 @@ mod event_filter_tests {
         for (session_id, _) in sessions {
             hub().close(session_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod empty_param_tests {
+    use super::*;
+
+    /// E13: inert/removed methods accepted null/empty
+    /// params at the impl layer; hub dispatch regressed by
+    /// validating params the impl never reads.
+    #[test]
+    fn inert_and_removed_methods_accept_empty_params() {
+        let ctx = CallCtx::default();
+        for method in [
+            "service.notifyScriptEvent",
+            "service.setMitmCa",
+            "service.setProcessingDirectory",
+            "ui.setScriptNotificationHandler",
+        ] {
+            dispatch(method, &json!({}), &ctx)
+                .unwrap_or_else(|error| panic!("{method} with empty params: {}", error.message));
+            dispatch(
+                method,
+                &json!({"service": 999_999, "event": null, "cert_pem": null, "key_pem": null, "directory": null}),
+                &ctx,
+            )
+            .unwrap_or_else(|error| panic!("{method} with null params: {}", error.message));
+        }
+        for method in ["service.processingStatus", "ui.readCaptureStatus"] {
+            let result = dispatch(method, &json!({"service": 999_999}), &ctx)
+                .unwrap_or_else(|error| panic!("{method}: {}", error.message));
+            assert!(
+                result.as_str().unwrap().contains("\"active\":false"),
+                "{method} inactive shape: {result}"
+            );
+        }
+        // Removed methods error with the removal message
+        // (legacy SBFFI_ERROR), not invalid_params, even
+        // with empty params.
+        for method in [
+            "config.describeModule",
+            "config.modulePanels",
+            "service.runScriptTask",
+            "ui.describeProfileModule",
+            "ui.describeProfileModulePanels",
+            "ui.generateCaptureCa",
+        ] {
+            let error = dispatch(method, &json!({}), &ctx)
+                .expect_err(&format!("{method} must error as removed"));
+            assert_eq!(error.legacy_code, SBFFI_ERROR, "{method} legacy code");
+            assert!(
+                error.message.contains("removed"),
+                "{method} message: {}",
+                error.message
+            );
+        }
+    }
+
+    /// E13: sendNotification null fields are empty strings
+    /// at the impl layer; dispatch must not reject them.
+    /// With no host callback the error is about the missing
+    /// callback, not the params.
+    #[test]
+    fn send_notification_null_fields_are_empty() {
+        let ctx = CallCtx::default();
+        let created = dispatch(
+            "service.create",
+            &json!({"config": "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}", "platform": "none"}),
+            &ctx,
+        )
+        .expect("service.create");
+        let service_id = created["service"].as_u64().unwrap();
+        let error = dispatch(
+            "service.sendNotification",
+            &json!({"service": service_id, "type_id": 1}),
+            &ctx,
+        )
+        .expect_err("no send_notification callback registered");
+        assert!(
+            error.message.contains("send_notification callback"),
+            "error should name the missing callback, got: {}",
+            error.message
+        );
+        dispatch("service.destroy", &json!({"service": service_id}), &ctx)
+            .expect("service.destroy");
     }
 }

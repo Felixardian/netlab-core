@@ -70,20 +70,31 @@ fn shim_string_out(
             write_out(out, &text);
             SBFFI_OK
         }
-        Ok(_) => SBFFI_OK,
+        Ok(_) => fail(
+            err_out,
+            SBFFI_ERROR,
+            "internal error: hub result is not a string",
+        ),
         Err(error) => fail(err_out, error.legacy_code, error.message),
     }
 }
 
 fn shim_bool_out(result: crate::hub::HubResult, out: *mut i32, err_out: *mut *mut c_char) -> i32 {
     match result {
-        Ok(value) => {
-            if !out.is_null() {
-                // SAFETY: caller-provided out pointer.
-                unsafe { *out = i32::from(value["value"].as_bool().unwrap_or(false)) };
+        Ok(value) => match value["value"].as_bool() {
+            Some(flag) => {
+                if !out.is_null() {
+                    // SAFETY: caller-provided out pointer.
+                    unsafe { *out = i32::from(flag) };
+                }
+                SBFFI_OK
             }
-            SBFFI_OK
-        }
+            None => fail(
+                err_out,
+                SBFFI_ERROR,
+                "internal error: hub result has no boolean value",
+            ),
+        },
         Err(error) => fail(err_out, error.legacy_code, error.message),
     }
 }
@@ -95,13 +106,20 @@ fn shim_i64_out(
     err_out: *mut *mut c_char,
 ) -> i32 {
     match result {
-        Ok(value) => {
-            if !out.is_null() {
-                // SAFETY: caller-provided out pointer.
-                unsafe { *out = value[key].as_i64().unwrap_or(0) };
+        Ok(value) => match value[key].as_i64() {
+            Some(number) => {
+                if !out.is_null() {
+                    // SAFETY: caller-provided out pointer.
+                    unsafe { *out = number };
+                }
+                SBFFI_OK
             }
-            SBFFI_OK
-        }
+            None => fail(
+                err_out,
+                SBFFI_ERROR,
+                "internal error: hub result has no integer value",
+            ),
+        },
         Err(error) => fail(err_out, error.legacy_code, error.message),
     }
 }
@@ -641,10 +659,13 @@ pub unsafe extern "C" fn sbffi_service_create(
     };
     let result = dispatch("service.create", &params, &ctx);
     match result {
-        Ok(value) => value["service"]
-            .as_u64()
-            .and_then(crate::hub::handle_ptr)
-            .map_or(std::ptr::null_mut(), |ptr| ptr as *mut SbService),
+        Ok(value) => match value["service"].as_u64().and_then(crate::hub::handle_ptr) {
+            Some(ptr) => ptr as *mut SbService,
+            None => {
+                write_out(err_out, "created service handle did not resolve");
+                std::ptr::null_mut()
+            }
+        },
         Err(error) => {
             write_out(err_out, &error.message);
             std::ptr::null_mut()
