@@ -4,45 +4,47 @@
 //! Padding format: first block prefixed with the user UUID, then
 //! blocks of [command u8][content len u16 BE][padding len u16 BE]
 //! [content][padding]. Commands: 0 continue, 1 padding-end,
-//! 2 padding-direct. Write side filters the first 8 packets for
-//! inner TLS (ClientHello / ServerHello, TLS 1.3 supported
-//! versions) like filterTLS; padding length: content < 900 and
-//! inner TLS -> pad to 900+rand(500), else rand(256). Content is
-//! reshaped into 8192-byte chunks (xrayChunkSize).
+//! 2 padding-direct. Read and write share one filter budget of 8
+//! packets (`numberOfPacketToFilter`) for inner TLS detection
+//! (ClientHello / ServerHello, TLS 1.3 supported versions),
+//! exactly like filterTLS; padding length: content < 900 and
+//! inner TLS -> pad to 900+rand(500), else rand(256).
 //!
-//! Splice: when either side sends commandPaddingDirect its
-//! following bytes in that direction are raw inner-TLS
-//! records outside the outer TLS (vision.go Read directRead /
-//! Write directWrite). The TLS record layer and this padding
+//! Write shape follows vision.go Write per buffer, with no
+//! holding or merging across writes: a lone CCS record is a
+//! padding-continue block, the first buffer that *starts* with
+//! an inner application-data record (`tlsApplicationDataStart`
+//! at offset 0, `Len() > 6`) becomes the padding-direct block
+//! when XTLS is enabled (TLS 1.3 ServerHello seen) — in the
+//! usual flight that is the Finished record — and every
+//! following byte (e.g. the first HEAD record) is raw outside
+//! the outer TLS. A buffer of <= 6 bytes, including a split
+//! application-data header, never ends padding. Without XTLS
+//! (TLS 1.2 or non-TLS) that first application-data buffer
+//! instead sends commandPaddingEnd and writing continues
+//! unpadded inside the outer TLS, as vision.go does.
+//!
+//! Splice coordination: the TLS record layer and this padding
 //! layer coordinate through `common::VisionSplice`
 //! (record-at-a-time handover + ack, principle after clash-rs
 //! SplicableTlsStream, implemented independently): the read
 //! side acks every plaintext chunk it parses and flags raw
-//! mode on the server's direct block; the write side sends
-//! its own direct block for the first chunk that *starts*
-//! with an inner application-data record when XTLS is
-//! enabled (TLS 1.3 ServerHello seen), exactly like
-//! vision.go Write (`tlsApplicationDataStart` at offset 0
-//! of a reshaped buffer). A coalesced CCS+Finished chunk
-//! therefore stays padding-continue and the following HEAD
-//! record travels inside the direct block; scanning inside
-//! the chunk and directing on Finished instead put HEAD on
-//! the wire as raw bytes immediately behind the direct
-//! record, where a detour coalescing the two (or the
-//! server's TLS read-ahead into rawInput) races the
-//! server's splice switch and the inner TLS fails to
-//! decrypt at HEAD (urltest phase=head class=tls-decrypt,
-//! diag xtls=true uplink_cmd=2 raw_read=raw_write=true).
-//! After the direct block the write side waits for the TLS
-//! bridge to ack the encrypted flush, sleeps 5ms like
-//! vision.go does before raw tail buffers, and only then
-//! flags raw write. Without XTLS (TLS 1.2 or
-//! non-TLS) the write side sends commandPaddingEnd and keeps
-//! writing unpadded inside the outer TLS, as vision.go does.
-//! Padding the uplink forever instead broke servers that had
-//! switched their downlink to direct: the first inner
-//! application data after the handshake (e.g. a urltest HEAD)
-//! failed with inner-TLS "cannot decrypt peer's message".
+//! mode on the server's direct block; the write side, after
+//! the direct block, waits for the TLS bridge to ack the
+//! encrypted flush before flagging raw write. vision.go
+//! sleeps 5ms only when the same Write call still has raw
+//! tail buffers after the direct block; the async equivalent
+//! used here is: tail bytes already queued on the app side
+//! when the ack barrier completes are that tail (sleep 5ms,
+//! then send them raw), while data arriving later is a new
+//! write and goes raw immediately, like vision.go's
+//! directWrite path.
+//!
+//! Known deviations kept for a later batch: filterTLS parses
+//! a reassembled ServerHello instead of only the first block,
+//! content is chunked at 8192 bytes instead of reshapeBuffer,
+//! and the write path is an async task instead of vision.go's
+//! synchronous Write.
 
 use common::BoxStream;
 use std::sync::{Arc, Mutex};
@@ -55,14 +57,11 @@ const CHUNK: usize = 8192;
 
 #[derive(Default)]
 struct Filter {
-    /// Separate counters per direction: a shared counter was
-    /// drained by both sides, so small handshake fragments
-    /// could exhaust filtering before the ServerHello was
-    /// parsed and XTLS never enabled (uplink then sent
-    /// padding-end to a server that had spliced direct,
-    /// surfacing as inner-TLS decrypt failure at HEAD).
-    read_packets_left: i32,
-    write_packets_left: i32,
+    /// vision.go `numberOfPacketToFilter`: one budget of 8
+    /// shared by both directions; every filtered read or
+    /// write buffer decrements it, and completing the
+    /// ServerHello (TLS 1.2 or 1.3) zeroes it.
+    packets_left: i32,
     is_tls: bool,
     is_tls12_or_above: bool,
     enable_xtls: bool,
@@ -80,22 +79,21 @@ struct Filter {
 impl Filter {
     fn new() -> Self {
         Self {
-            read_packets_left: 8,
-            write_packets_left: 8,
+            packets_left: 8,
             ..Default::default()
         }
     }
 
     fn packets_left(&self) -> i32 {
-        self.write_packets_left
+        self.packets_left
     }
 
     /// vision.go filterTLS, write direction (ClientHello).
     fn filter_write(&mut self, buffer: &[u8]) {
-        if self.write_packets_left <= 0 {
+        if self.packets_left <= 0 {
             return;
         }
-        self.write_packets_left -= 1;
+        self.packets_left -= 1;
         if buffer.len() > 6
             && buffer[0] == 22
             && buffer[1] == 3
@@ -109,6 +107,15 @@ impl Filter {
     /// A ServerHello is always parsed until complete, even if
     /// the packet budget ran out on earlier fragments.
     fn filter_read(&mut self, buffer: &[u8]) {
+        // Shared budget: every read buffer counts, like
+        // filterTLS over the unPadding buffers. Reassembly
+        // of an in-progress ServerHello continues even if
+        // the budget runs out mid-record (deviation kept
+        // for the filterTLS first-block batch).
+        let filtering = self.packets_left > 0;
+        if filtering {
+            self.packets_left -= 1;
+        }
         if self.server_hello_expected > 0 && !self.server_hello_done {
             let want = self.server_hello_expected - self.server_hello.len();
             let take = want.min(buffer.len());
@@ -125,11 +132,8 @@ impl Filter {
             && buffer[2] == 3
             && buffer[5] == 2;
         if !is_server_hello {
-            if self.read_packets_left > 0 {
-                self.read_packets_left -= 1;
-                if buffer.len() > 6 && buffer[0] == 22 && buffer[1] == 3 {
-                    self.is_tls = true;
-                }
+            if filtering && buffer.len() > 6 && buffer[0] == 22 && buffer[1] == 3 {
+                self.is_tls = true;
             }
             return;
         }
@@ -144,7 +148,7 @@ impl Filter {
         // from it.
         if record_len > 16_384 {
             self.server_hello_done = true;
-            self.read_packets_left = 0;
+            self.packets_left = 0;
             return;
         }
         self.server_hello_expected = record_len + 5;
@@ -168,31 +172,30 @@ impl Filter {
         }
         // tls13SupportedVersions = 00 2b 00 02 03 04, searched
         // in the reassembled record so a split across padding
-        // fragments still matches.
+        // fragments still matches. Cipher set is official
+        // tls13CipherSuiteDic minus TLS_AES_128_CCM_8_SHA256
+        // (0x1305), which vision.go explicitly excludes.
         if buffer
             .windows(6)
             .any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04])
-            && [0x1301, 0x1302, 0x1303].contains(&self.cipher)
+            && [0x1301, 0x1302, 0x1303, 0x1304].contains(&self.cipher)
         {
             self.enable_xtls = true;
         }
         if self.server_hello.len() >= self.server_hello_expected {
             self.server_hello_done = true;
-            self.read_packets_left = 0;
+            self.packets_left = 0;
         }
     }
 }
 
-/// vision.go Write: a reshaped buffer ends padding only
-/// when it *starts* with an inner TLS application-data
-/// record (`tlsApplicationDataStart` = 17 03 03, len > 6).
-/// Records coalesced behind CCS/handshake stay in a
-/// continue block; the next chunk starting with
-/// application data (typically the first HEAD) is the
-/// direct block. Scanning for application data anywhere
-/// in the chunk directed on the handshake Finished and
-/// sent HEAD raw behind the direct record, racing the
-/// server's splice switch (see module docs).
+/// vision.go Write: a buffer ends padding only when it
+/// *starts* with an inner TLS application-data record
+/// (`tlsApplicationDataStart` = 17 03 03, `Len() > 6`).
+/// A lone CCS buffer and a <= 6 byte application-data
+/// prefix therefore stay padding-continue; the Finished
+/// record is normally the direct block and the following
+/// HEAD record is raw.
 /// Diag head classification: record type + fragment length
 /// from the first bytes when they form a TLS record header,
 /// else the first byte only. Never payload.
@@ -279,87 +282,22 @@ fn wrap_vless(
         // block tail could be sent raw.
         let mut written_bytes: u64 = request_header_len;
         let mut buf = [0u8; CHUNK];
-        // A TLS application-data record header split
-        // across app writes (e.g. [23, 3] then [3, ...])
-        // would never satisfy starts_app_data at chunk
-        // offset 0 and padding would never end/direct.
-        // Hold a short prefix of 17 03 03 and merge it
-        // with the next chunk before deciding.
-        let mut pending_prefix: Vec<u8> = Vec::new();
         loop {
             match app_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => {
                     if let Some(splice) = &splice_write {
-                        splice.diag_write_event(format!("eof pending={}", pending_prefix.len()));
-                    }
-                    if is_padding && !pending_prefix.is_empty() {
-                        let block = padding_block(
-                            write_uuid.as_ref(),
-                            COMMAND_CONTINUE,
-                            &pending_prefix,
-                            true,
-                        );
-                        if let Some(splice) = &splice_write {
-                            splice.diag_up_block(
-                                COMMAND_CONTINUE,
-                                pending_prefix.len(),
-                                block.len()
-                                    - pending_prefix.len()
-                                    - 5
-                                    - if write_uuid.is_some() { 16 } else { 0 },
-                            );
-                        }
-                        let _ = wr.write_all(&block).await;
+                        splice.diag_write_event("eof".to_string());
                     }
                     break;
                 }
                 Ok(n) => {
-                    let mut data: Vec<u8> = if pending_prefix.is_empty() {
-                        buf[..n].to_vec()
-                    } else {
-                        let mut owned = std::mem::take(&mut pending_prefix);
-                        owned.extend_from_slice(&buf[..n]);
-                        owned
-                    };
+                    // No holding or merging across writes:
+                    // each app chunk is one vision.go Write
+                    // buffer (lone CCS and <= 6 byte prefixes
+                    // go out as continue blocks below).
+                    let data: Vec<u8> = buf[..n].to_vec();
                     if let Some(splice) = &splice_write {
-                        splice.diag_write_event(format!(
-                            "read n={} head={} pending={}",
-                            n,
-                            diag_head(&data),
-                            data.len() - n
-                        ));
-                    }
-                    if is_padding
-                        && data.len() <= 6
-                        && [23u8, 3, 3].starts_with(&data[..data.len().min(3)])
-                        && write_filter.lock().unwrap().is_tls
-                    {
-                        if let Some(splice) = &splice_write {
-                            splice.diag_write_event(format!("hold-prefix len={}", data.len()));
-                        }
-                        pending_prefix = data.to_vec();
-                        continue;
-                    }
-                    // Inner rustls flushes the fake CCS alone
-                    // (after ServerHello, before the server
-                    // flight completes), so Finished arrives
-                    // as its own chunk and would become the
-                    // direct block, leaving HEAD raw behind
-                    // it. Hold a lone CCS and merge it with
-                    // the next chunk: CCS+Finished stays a
-                    // continue block and direct lands on HEAD,
-                    // deterministically, like Go TLS write
-                    // batching. CCS alone carries no data the
-                    // peer waits on.
-                    if is_padding
-                        && data == [20u8, 3, 3, 0, 1, 1]
-                        && write_filter.lock().unwrap().is_tls
-                    {
-                        if let Some(splice) = &splice_write {
-                            splice.diag_write_event("hold-ccs".to_string());
-                        }
-                        pending_prefix = data;
-                        continue;
+                        splice.diag_write_event(format!("read n={} head={}", n, diag_head(&data)));
                     }
                     if !is_padding {
                         if wr.write_all(&data).await.is_err() {
@@ -414,60 +352,16 @@ fn wrap_vless(
                     // Every block, continue included: the diag
                     // default is `none`, so uplink_cmd=0 now
                     // unambiguously means the last uplink block
-                    // was continue (e.g. CCS+Finished+HEAD
-                    // coalesced), not "nothing sent yet".
+                    // was continue (e.g. a lone CCS), not
+                    // "nothing sent yet".
                     if let Some(splice) = &splice_write {
                         splice.set_diag_uplink_command(command);
                     }
-                    // vision.go Write: the whole reshaped
-                    // buffer goes in one padding block. A
-                    // direct block therefore carries the
-                    // complete first application-data chunk
-                    // (e.g. HEAD, possibly coalesced with
-                    // following records) and no raw tail
-                    // follows it in the same write; raw bytes
-                    // only start with the next chunk, after
-                    // the barrier below.
-                    //
-                    // Probe-shaped traffic breaks that shape:
-                    // the inner TLS Finished record alone is
-                    // the first application-data chunk, and
-                    // the HEAD record is already queued behind
-                    // it. Sending Finished as the direct block
-                    // puts HEAD on the wire raw 5ms later; a
-                    // detour front proxy / cellular uplink
-                    // that buffers longer than the pause then
-                    // coalesces direct record + raw HEAD into
-                    // one segment, and the server's TLS
-                    // read-ahead strands the raw record across
-                    // its splice switch (device: urltest
-                    // phase=head tls-decrypt en masse via
-                    // detour, real traffic fine). Merge any
-                    // chunk that arrives within a short window
-                    // into the direct block itself, so no raw
-                    // bytes follow it until the peer answers.
-                    // Only for a small first chunk (Finished-
-                    // sized); a large first write goes direct
-                    // immediately.
-                    if command == COMMAND_DIRECT && data.len() < 512 {
-                        let deadline =
-                            tokio::time::Instant::now() + std::time::Duration::from_millis(20);
-                        let mut more = [0u8; CHUNK];
-                        let want = (CHUNK - data.len()).min(more.len());
-                        if let Ok(Ok(m)) =
-                            tokio::time::timeout_at(deadline, app_rd.read(&mut more[..want])).await
-                        {
-                            // One merged record is enough: the
-                            // queued HEAD is in.
-                            if let Some(splice) = &splice_write {
-                                splice.diag_write_event(format!(
-                                    "direct-merge +{m} total={}",
-                                    data.len() + m
-                                ));
-                            }
-                            data.extend_from_slice(&more[..m]);
-                        }
-                    }
+                    // vision.go Write: the whole buffer goes
+                    // in one padding block, with no merge
+                    // window for a queued next record: a
+                    // Finished-only direct block is followed
+                    // by the HEAD record raw.
                     let block = padding_block(write_uuid.as_ref(), command, &data, is_tls);
                     if let Some(splice) = &splice_write {
                         splice.diag_up_block(
@@ -492,18 +386,7 @@ fn wrap_vless(
                         // coalesce with it inside the bridge
                         // duplex and be encrypted (or the block
                         // sent raw) — either way the peer's
-                        // inner TLS fails to decrypt. The 5ms
-                        // pause mirrors vision.go's sleep
-                        // before raw tail buffers: it gives
-                        // the server a window to parse the
-                        // direct block and switch its reader
-                        // to raw/splice before raw bytes
-                        // arrive coalesced behind the direct
-                        // record (detour copy tasks and Nagle
-                        // otherwise merge the two, and the
-                        // server's TLS read-ahead can strand
-                        // the raw record in rawInput across
-                        // the splice switch).
+                        // inner TLS fails to decrypt.
                         let Some(splice) = &splice_write else {
                             break;
                         };
@@ -521,9 +404,39 @@ fn wrap_vless(
                         if flushed.is_err() {
                             break;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        // vision.go sleeps 5ms only when the
+                        // same Write still has raw tail
+                        // buffers after the direct block.
+                        // Async equivalent: bytes already
+                        // queued on the app side when the ack
+                        // barrier completes are that tail —
+                        // sleep, then send them raw. Nothing
+                        // queued means later data is a new
+                        // write and goes raw immediately
+                        // (vision.go directWrite path), with
+                        // no pause.
+                        let mut tail = [0u8; CHUNK];
+                        let tail_len = match tokio::time::timeout(
+                            std::time::Duration::ZERO,
+                            app_rd.read(&mut tail),
+                        )
+                        .await
+                        {
+                            Ok(Ok(m)) => m,
+                            _ => 0,
+                        };
+                        splice.diag_write_event(format!(
+                            "direct tail_queued={tail_len} sleep5={}",
+                            tail_len > 0
+                        ));
+                        if tail_len > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
                         splice.set_raw_write();
                         is_padding = false;
+                        if tail_len > 0 && wr.write_all(&tail[..tail_len]).await.is_err() {
+                            break;
+                        }
                     } else if command == COMMAND_END {
                         is_padding = false;
                     }
@@ -756,6 +669,74 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn server_hello(cipher: [u8; 2]) -> Vec<u8> {
+        let mut hello = vec![22u8, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3];
+        hello.resize(43, 0);
+        hello.push(32); // session id len (echoed)
+        hello.resize(43 + 1 + 32, 0);
+        hello.extend_from_slice(&cipher);
+        hello.push(0); // compression
+        hello.extend_from_slice(&6u16.to_be_bytes()); // ext len
+        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        let record_len = (hello.len() - 5) as u16;
+        hello[3..5].copy_from_slice(&record_len.to_be_bytes());
+        let hs_len = (hello.len() - 9) as u32;
+        hello[6..9].copy_from_slice(&hs_len.to_be_bytes()[1..]);
+        hello
+    }
+
+    /// Feed a TLS 1.3 ServerHello in a continue block so XTLS
+    /// is enabled on the write side; returns after the app
+    /// side has received it.
+    async fn feed_server_hello(
+        stream: &mut BoxStream,
+        server: &mut tokio::io::DuplexStream,
+        uuid: [u8; 16],
+    ) {
+        let hello = server_hello([0x13, 0x01]);
+        let mut wire = vec![0u8, 0];
+        wire.extend_from_slice(&uuid);
+        wire.push(COMMAND_CONTINUE);
+        wire.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&hello);
+        server.write_all(&wire).await.unwrap();
+        let mut got = vec![0u8; hello.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, hello);
+    }
+
+    /// Read one padding block; returns (command, content,
+    /// total wire bytes including uuid/header/padding).
+    async fn read_block(
+        server: &mut tokio::io::DuplexStream,
+        uuid: Option<[u8; 16]>,
+    ) -> (u8, Vec<u8>, u64) {
+        let mut total = 0u64;
+        if let Some(uuid) = uuid {
+            let mut got = [0u8; 16];
+            server.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, uuid);
+            total += 16;
+        }
+        let mut head = [0u8; 5];
+        server.read_exact(&mut head).await.unwrap();
+        total += 5;
+        let content = u16::from_be_bytes([head[1], head[2]]) as usize;
+        let padding = u16::from_be_bytes([head[3], head[4]]) as usize;
+        let mut rest = vec![0u8; content + padding];
+        server.read_exact(&mut rest).await.unwrap();
+        total += (content + padding) as u64;
+        rest.truncate(content);
+        (head[0], rest, total)
+    }
+
+    fn client_hello() -> Vec<u8> {
+        let mut hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
+        hello.resize(64, 0);
+        hello
+    }
+
     #[tokio::test]
     async fn direct_block_flags_splice_and_raw_bytes_follow() {
         let uuid = [9u8; 16];
@@ -853,10 +834,10 @@ mod tests {
     #[test]
     fn starts_app_data_only_at_chunk_offset_zero() {
         // vision.go Write: only a buffer starting with
-        // 17 03 03 ends padding. CCS + Finished coalesced
-        // in one chunk stays continue, so the following
-        // HEAD record travels inside the direct block
-        // instead of raw behind a direct-on-Finished block.
+        // 17 03 03 (Len() > 6) ends padding. A lone CCS
+        // and CCS + Finished coalesced stay continue; the
+        // Finished record alone is the direct block and
+        // HEAD follows raw.
         let ccs_finished = [20u8, 3, 3, 0, 1, 1, 23, 3, 3, 0, 4, 1, 2, 3, 4];
         assert!(!starts_app_data(&ccs_finished));
         let head = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
@@ -949,13 +930,10 @@ mod tests {
         let mut got = vec![0u8; hello.len()];
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(got, hello);
-        // Coalesced CCS + Finished + HEAD in one write
-        // (inner TLS flight + first request, detour-style
-        // coalescing): vision.go Write keeps the whole
-        // chunk in ONE continue block because it does not
-        // start with application data. Directing on the
-        // Finished inside it sent HEAD raw behind the
-        // direct record and raced the server splice.
+        // Coalesced CCS + Finished + HEAD in one write:
+        // vision.go Write keeps the whole buffer in ONE
+        // continue block because it does not start with
+        // application data.
         let finished = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
         let head = [23u8, 3, 3, 0, 4, 5, 6, 7, 8];
         let mut coalesced = vec![20u8, 3, 3, 0, 1, 1];
@@ -996,7 +974,8 @@ mod tests {
             "ack without request header must not flip raw"
         );
         splice.ack_write(50);
-        // Raw only after the ack barrier + 5ms pause.
+        // Raw only after the ack barrier (nothing queued,
+        // so no 5ms tail pause).
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(splice.raw_write());
         stream.write_all(b"raw-uplink").await.unwrap();
@@ -1006,13 +985,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uplink_direct_merges_queued_head_record() {
-        // Probe shape: inner Finished record alone is the
-        // first application-data chunk, HEAD record queued
-        // right behind it. The direct block must carry
-        // both; HEAD raw behind the direct record races a
-        // detour front that coalesces the two into one
-        // segment at the server splice switch.
+    async fn uplink_direct_finished_only_queued_head_goes_raw() {
+        // Official shape, no merge window: the Finished
+        // record alone is the direct block even when the
+        // HEAD record is queued right behind it; HEAD then
+        // travels raw after the ack barrier (queued tail,
+        // so the 5ms pause applies before it).
         let uuid = [13u8; 16];
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let splice = common::VisionSplice::new();
@@ -1021,73 +999,41 @@ mod tests {
             wrap_vless_response(Box::pin(client), Some(uuid), 0)
         })
         .await;
-        let mut hello = vec![22u8, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3];
-        hello.resize(43, 0);
-        hello.push(32);
-        hello.resize(43 + 1 + 32, 0);
-        hello.extend_from_slice(&[0x13, 0x01]);
-        hello.push(0);
-        hello.extend_from_slice(&6u16.to_be_bytes());
-        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
-        let record_len = (hello.len() - 5) as u16;
-        hello[3..5].copy_from_slice(&record_len.to_be_bytes());
-        let hs_len = (hello.len() - 9) as u32;
-        hello[6..9].copy_from_slice(&hs_len.to_be_bytes()[1..]);
-        let mut wire = vec![0u8, 0];
-        wire.extend_from_slice(&uuid);
-        wire.push(COMMAND_CONTINUE);
-        wire.extend_from_slice(&(hello.len() as u16).to_be_bytes());
-        wire.extend_from_slice(&0u16.to_be_bytes());
-        wire.extend_from_slice(&hello);
-        server.write_all(&wire).await.unwrap();
-        let mut got = vec![0u8; hello.len()];
-        stream.read_exact(&mut got).await.unwrap();
-        // ClientHello uplink (continue), then Finished and
-        // HEAD as separate writes back to back.
-        let mut client_hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
-        client_hello.resize(64, 0);
-        stream.write_all(&client_hello).await.unwrap();
-        // First block: ClientHello continue. Read it before
-        // writing more, so the write task cannot coalesce
-        // all three writes into one chunk (then no direct
-        // block ever follows and this test hangs).
-        let mut block_head = [0u8; 21];
-        server.read_exact(&mut block_head).await.unwrap();
-        assert_eq!(block_head[16], COMMAND_CONTINUE);
-        let content = u16::from_be_bytes([block_head[17], block_head[18]]) as usize;
-        let padding = u16::from_be_bytes([block_head[19], block_head[20]]) as usize;
-        let mut rest = vec![0u8; content + padding];
-        server.read_exact(&mut rest).await.unwrap();
+        feed_server_hello(&mut stream, &mut server, uuid).await;
+        stream.write_all(&client_hello()).await.unwrap();
+        let (command, _, mut written) = read_block(&mut server, Some(uuid)).await;
+        assert_eq!(command, COMMAND_CONTINUE);
         let finished = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
         let head = [23u8, 3, 3, 0, 4, 5, 6, 7, 8];
         stream.write_all(&finished).await.unwrap();
         // Let the write task pick up Finished alone, then
-        // queue HEAD inside its 20ms merge window.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        // queue HEAD while it waits at the ack barrier.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         stream.write_all(&head).await.unwrap();
-        // Second block: direct carrying Finished+HEAD merged.
-        let mut direct_head = [0u8; 5];
-        server.read_exact(&mut direct_head).await.unwrap();
-        assert_eq!(direct_head[0], COMMAND_DIRECT);
-        let content = u16::from_be_bytes([direct_head[1], direct_head[2]]) as usize;
-        let padding = u16::from_be_bytes([direct_head[3], direct_head[4]]) as usize;
-        assert_eq!(
-            content,
-            finished.len() + head.len(),
-            "queued HEAD must merge into the direct block"
-        );
-        let mut rest = vec![0u8; content + padding];
-        server.read_exact(&mut rest).await.unwrap();
-        assert_eq!(&rest[..finished.len()], &finished);
-        assert_eq!(&rest[finished.len()..content], &head);
+        let (command, content, block_len) = read_block(&mut server, None).await;
+        assert_eq!(command, COMMAND_DIRECT);
+        assert_eq!(content, finished, "HEAD must not merge into direct");
+        written += block_len;
+        assert!(!splice.raw_write());
+        splice.ack_write(written);
+        // Queued tail: 5ms pause, then HEAD raw on the wire.
+        let mut raw = [0u8; 9];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            server.read_exact(&mut raw),
+        )
+        .await
+        .expect("raw HEAD must follow the direct block")
+        .unwrap();
+        assert_eq!(raw, head);
+        assert!(splice.raw_write());
     }
 
     #[tokio::test]
-    async fn uplink_lone_ccs_merges_with_finished() {
-        // Inner rustls flushes fake CCS alone, then
-        // Finished, then HEAD, each its own chunk. Lone
-        // CCS is held and merged with Finished (continue),
-        // so direct lands on HEAD instead of Finished.
+    async fn uplink_official_shape_ccs_continue_finished_direct_head_raw() {
+        // The restored official sequence (vision.go Write):
+        // ClientHello continue, lone CCS continue (not held
+        // or merged), Finished direct, HEAD raw.
         let uuid = [17u8; 16];
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let splice = common::VisionSplice::new();
@@ -1096,70 +1042,42 @@ mod tests {
             wrap_vless_response(Box::pin(client), Some(uuid), 0)
         })
         .await;
-        let mut hello = vec![22u8, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3];
-        hello.resize(43, 0);
-        hello.push(32);
-        hello.resize(43 + 1 + 32, 0);
-        hello.extend_from_slice(&[0x13, 0x01]);
-        hello.push(0);
-        hello.extend_from_slice(&6u16.to_be_bytes());
-        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
-        let record_len = (hello.len() - 5) as u16;
-        hello[3..5].copy_from_slice(&record_len.to_be_bytes());
-        let hs_len = (hello.len() - 9) as u32;
-        hello[6..9].copy_from_slice(&hs_len.to_be_bytes()[1..]);
-        let mut wire = vec![0u8, 0];
-        wire.extend_from_slice(&uuid);
-        wire.push(COMMAND_CONTINUE);
-        wire.extend_from_slice(&(hello.len() as u16).to_be_bytes());
-        wire.extend_from_slice(&0u16.to_be_bytes());
-        wire.extend_from_slice(&hello);
-        server.write_all(&wire).await.unwrap();
-        let mut got = vec![0u8; hello.len()];
-        stream.read_exact(&mut got).await.unwrap();
-        let mut client_hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
-        client_hello.resize(64, 0);
-        stream.write_all(&client_hello).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        stream.write_all(&[20u8, 3, 3, 0, 1, 1]).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        feed_server_hello(&mut stream, &mut server, uuid).await;
+        let hello = client_hello();
+        stream.write_all(&hello).await.unwrap();
+        let (command, content, mut written) = read_block(&mut server, Some(uuid)).await;
+        assert_eq!(command, COMMAND_CONTINUE);
+        assert_eq!(content, hello);
+        // Lone CCS: its own continue block, immediately.
+        let ccs = [20u8, 3, 3, 0, 1, 1];
+        stream.write_all(&ccs).await.unwrap();
+        let (command, content, block_len) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_block(&mut server, None),
+        )
+        .await
+        .expect("lone CCS must not be held");
+        assert_eq!(command, COMMAND_CONTINUE);
+        assert_eq!(content, ccs);
+        written += block_len;
+        // Finished: the direct block.
         let finished = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
-        let head = [23u8, 3, 3, 0, 4, 5, 6, 7, 8];
         stream.write_all(&finished).await.unwrap();
+        let (command, content, block_len) = read_block(&mut server, None).await;
+        assert_eq!(command, COMMAND_DIRECT);
+        assert_eq!(content, finished);
+        written += block_len;
+        splice.ack_write(written);
+        // HEAD written after the barrier: new write, raw
+        // immediately (no queued tail, no 5ms pause needed
+        // for correctness of the byte shape).
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(splice.raw_write());
+        let head = [23u8, 3, 3, 0, 4, 5, 6, 7, 8];
         stream.write_all(&head).await.unwrap();
-        // Block 1: ClientHello continue (uuid-prefixed).
-        let mut block_head = [0u8; 21];
-        server.read_exact(&mut block_head).await.unwrap();
-        assert_eq!(block_head[16], COMMAND_CONTINUE);
-        let content = u16::from_be_bytes([block_head[17], block_head[18]]) as usize;
-        let padding = u16::from_be_bytes([block_head[19], block_head[20]]) as usize;
-        let mut rest = vec![0u8; content + padding];
-        server.read_exact(&mut rest).await.unwrap();
-        // Block 2: CCS+Finished merged continue.
-        let mut head2 = [0u8; 5];
-        server.read_exact(&mut head2).await.unwrap();
-        assert_eq!(
-            head2[0], COMMAND_CONTINUE,
-            "CCS+Finished must stay continue"
-        );
-        let content = u16::from_be_bytes([head2[1], head2[2]]) as usize;
-        let padding = u16::from_be_bytes([head2[3], head2[4]]) as usize;
-        assert_eq!(content, 6 + finished.len());
-        let mut rest = vec![0u8; content + padding];
-        server.read_exact(&mut rest).await.unwrap();
-        assert_eq!(&rest[..6], &[20u8, 3, 3, 0, 1, 1]);
-        assert_eq!(&rest[6..content], &finished);
-        // Block 3: direct carrying HEAD.
-        let mut head3 = [0u8; 5];
-        server.read_exact(&mut head3).await.unwrap();
-        assert_eq!(head3[0], COMMAND_DIRECT);
-        let content = u16::from_be_bytes([head3[1], head3[2]]) as usize;
-        let padding = u16::from_be_bytes([head3[3], head3[4]]) as usize;
-        assert_eq!(content, head.len());
-        let mut rest = vec![0u8; content + padding];
-        server.read_exact(&mut rest).await.unwrap();
-        assert_eq!(&rest[..content], &head);
+        let mut raw = [0u8; 9];
+        server.read_exact(&mut raw).await.unwrap();
+        assert_eq!(raw, head);
     }
 
     #[test]
@@ -1184,62 +1102,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uplink_split_app_data_header_and_merged_records() {
-        // Record header split across writes ([23,3] then
-        // the rest) must still end padding; two app-data
-        // records merged in one write travel in one
-        // end block. No XTLS: command is END.
+    async fn uplink_split_app_data_header_stays_continue() {
+        // Official Len() > 6: a split application-data
+        // header ([23, 3] then the rest) is not held or
+        // merged; both pieces stay padding-continue. Two
+        // whole records in one write end padding in one
+        // end block (no XTLS here).
         for split in [true, false] {
             let uuid = [5u8; 16];
             let (client, mut server) = tokio::io::duplex(64 * 1024);
             let mut stream = wrap_vless_response(Box::pin(client), Some(uuid), 0);
-            let mut hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
-            hello.resize(64, 0);
-            stream.write_all(&hello).await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            stream.write_all(&client_hello()).await.unwrap();
+            let (command, _, _) = read_block(&mut server, Some(uuid)).await;
+            assert_eq!(command, COMMAND_CONTINUE, "split={split}");
             let record = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
-            let expected_content: Vec<u8> = if split {
+            if split {
                 stream.write_all(&record[..2]).await.unwrap();
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let (command, content, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    read_block(&mut server, None),
+                )
+                .await
+                .expect("<=6B prefix must not be held");
+                assert_eq!(command, COMMAND_CONTINUE);
+                assert_eq!(content, &record[..2]);
                 stream.write_all(&record[2..]).await.unwrap();
-                record.to_vec()
+                let (command, content, _) = read_block(&mut server, None).await;
+                assert_eq!(command, COMMAND_CONTINUE);
+                assert_eq!(content, &record[2..]);
             } else {
                 let mut two = record.to_vec();
                 two.extend_from_slice(&record);
                 stream.write_all(&two).await.unwrap();
-                two
-            };
-            // Parse blocks until END.
-            let mut wire = vec![0u8; 8192];
-            let mut filled = 0;
-            let mut blocks: Vec<(u8, Vec<u8>)> = Vec::new();
-            while blocks.last().map(|(c, _)| *c) != Some(COMMAND_END) {
-                let n = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    server.read(&mut wire[filled..]),
-                )
-                .await
-                .expect("padding must end")
-                .unwrap();
-                assert!(n > 0);
-                filled += n;
-                blocks.clear();
-                let mut pos = 16;
-                while pos + 5 <= filled {
-                    let command = wire[pos];
-                    let content = u16::from_be_bytes([wire[pos + 1], wire[pos + 2]]) as usize;
-                    let padding = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
-                    if pos + 5 + content + padding > filled {
-                        break;
-                    }
-                    blocks.push((command, wire[pos + 5..pos + 5 + content].to_vec()));
-                    pos += 5 + content + padding;
-                }
+                let (command, content, _) = read_block(&mut server, None).await;
+                assert_eq!(command, COMMAND_END);
+                assert_eq!(content, two);
             }
-            assert_eq!(blocks.len(), 2, "split={split}");
-            assert_eq!(blocks[0].0, COMMAND_CONTINUE);
-            assert_eq!(blocks[1].0, COMMAND_END);
-            assert_eq!(blocks[1].1, expected_content, "split={split}");
+        }
+    }
+
+    #[test]
+    fn filter_counter_is_shared_between_directions() {
+        // vision.go numberOfPacketToFilter: one budget of 8
+        // drained by read and write buffers alike.
+        let mut filter = Filter::new();
+        assert_eq!(filter.packets_left(), 8);
+        filter.filter_write(&client_hello());
+        assert_eq!(filter.packets_left(), 7);
+        filter.filter_read(b"not a server hello");
+        assert_eq!(filter.packets_left(), 6);
+        filter.filter_write(&[20u8, 3, 3, 0, 1, 1]);
+        assert_eq!(filter.packets_left(), 5);
+        // Completing the ServerHello zeroes the budget.
+        filter.filter_read(&server_hello([0x13, 0x01]));
+        assert_eq!(filter.packets_left(), 0);
+        assert!(filter.enable_xtls);
+    }
+
+    #[test]
+    fn xtls_cipher_table_includes_ccm_excludes_ccm8() {
+        // Official tls13CipherSuiteDic minus
+        // TLS_AES_128_CCM_8_SHA256: 0x1304 enables XTLS,
+        // 0x1305 does not.
+        for (cipher, expected) in [
+            ([0x13, 0x01], true),
+            ([0x13, 0x02], true),
+            ([0x13, 0x03], true),
+            ([0x13, 0x04], true),
+            ([0x13, 0x05], false),
+        ] {
+            let mut filter = Filter::new();
+            filter.filter_read(&server_hello(cipher));
+            assert_eq!(filter.cipher, u16::from_be_bytes(cipher));
+            assert_eq!(filter.enable_xtls, expected, "cipher {cipher:02x?}");
         }
     }
 }
