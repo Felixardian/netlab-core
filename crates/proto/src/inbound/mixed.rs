@@ -180,6 +180,11 @@ async fn handle_socks5(
     stream.read_exact(&mut methods).await?;
     let mut auth_user: Option<String> = None;
     if users.is_empty() {
+        // D-13: only select no-auth when the client offered it.
+        if !methods.contains(&0x00) {
+            stream.write_all(&[0x05, 0xFF]).await?;
+            return Err(msg("socks5 inbound: no acceptable auth method"));
+        }
         stream.write_all(&[0x05, 0x00]).await?;
     } else {
         if !methods.contains(&0x02) {
@@ -189,6 +194,9 @@ async fn handle_socks5(
         stream.write_all(&[0x05, 0x02]).await?;
         let mut auth_head = [0u8; 2];
         stream.read_exact(&mut auth_head).await?;
+        if auth_head[0] != 0x01 {
+            return Err(msg("socks5 inbound: bad auth version"));
+        }
         let mut user = vec![0u8; auth_head[1] as usize];
         stream.read_exact(&mut user).await?;
         let mut plen = [0u8; 1];
@@ -208,6 +216,9 @@ async fn handle_socks5(
     }
     let mut req = [0u8; 4];
     stream.read_exact(&mut req).await?;
+    if req[0] != 0x05 || req[2] != 0x00 {
+        return Err(msg("socks5 inbound: bad request version/reserved"));
+    }
     if req[1] != 0x01 && req[1] != 0x03 {
         stream
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])

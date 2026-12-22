@@ -71,19 +71,26 @@ pub async fn socks5_client_handshake_cmd(
     }
     let mut resp = [0u8; 2];
     stream.read_exact(&mut resp).await?;
-    if resp[0] != 0x05 || resp[1] == 0xFF {
+    // D-13: only a method we offered may be selected.
+    if resp[0] != 0x05 || resp[1] == 0xFF || (resp[1] != 0x00 && resp[1] != 0x02) {
         return Err(msg("socks5: no acceptable auth method"));
+    }
+    if resp[1] == 0x02 && username.is_none() {
+        return Err(msg("socks5: server selected unoffered auth method"));
     }
     if resp[1] == 0x02 {
         let user = username.unwrap_or("");
         let pass = password.unwrap_or("");
+        if user.len() > 255 || pass.len() > 255 {
+            return Err(msg("socks5: username/password too long"));
+        }
         let mut buf = vec![0x01, user.len() as u8];
         buf.extend_from_slice(user.as_bytes());
         buf.push(pass.len() as u8);
         buf.extend_from_slice(pass.as_bytes());
         stream.write_all(&buf).await?;
         stream.read_exact(&mut resp).await?;
-        if resp[1] != 0x00 {
+        if resp[0] != 0x01 || resp[1] != 0x00 {
             return Err(msg("socks5: auth failed"));
         }
     }
@@ -95,6 +102,9 @@ pub async fn socks5_client_handshake_cmd(
         req.push(0x04);
         req.extend_from_slice(&ip.octets());
     } else {
+        if host.len() > 255 {
+            return Err(msg("socks5: domain too long"));
+        }
         req.push(0x03);
         req.push(host.len() as u8);
         req.extend_from_slice(host.as_bytes());
@@ -103,6 +113,9 @@ pub async fn socks5_client_handshake_cmd(
     stream.write_all(&req).await?;
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await?;
+    if head[0] != 0x05 || head[2] != 0x00 {
+        return Err(msg("socks5: bad reply version/reserved"));
+    }
     if head[1] != 0x00 {
         return Err(msg(format!("socks5: connect reply {}", head[1])));
     }
@@ -129,4 +142,51 @@ pub async fn socks5_client_handshake_cmd(
     let mut bind_port = [0u8; 2];
     stream.read_exact(&mut bind_port).await?;
     Ok(UdpAddr::new(bind_host, u16::from_be_bytes(bind_port)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn scripted(reply: Vec<u8>) -> Result<UdpAddr, CoreError> {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = server.read(&mut buf).await;
+            let _ = server.write_all(&reply).await;
+            // Keep the pipe open until the client finishes.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+        let mut stream: BoxStream = Box::pin(client);
+        let result =
+            socks5_client_handshake_cmd(&mut stream, None, None, "example.com", 443, 0x01).await;
+        task.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn socks5_client_rejects_unoffered_method_and_bad_reply() {
+        // D-13: GSSAPI (0x01) was never offered.
+        assert!(scripted(vec![0x05, 0x01]).await.is_err());
+        // Username/password selected but not offered.
+        assert!(scripted(vec![0x05, 0x02]).await.is_err());
+        // Bad reply version.
+        assert!(
+            scripted(vec![0x05, 0x00, 0x04, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .is_err()
+        );
+        // Non-zero reserved byte.
+        assert!(
+            scripted(vec![0x05, 0x00, 0x05, 0x00, 0x01, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .is_err()
+        );
+        // Well-formed reply still succeeds.
+        assert!(
+            scripted(vec![0x05, 0x00, 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .is_ok()
+        );
+    }
 }
