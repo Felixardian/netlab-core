@@ -384,9 +384,12 @@ fn anytls_shadowtls_config_errors() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("anytls outbound: tls required"), "{err}");
-    // tcp_fast_open is a DialerOptions field: official anytls
-    // outbound accepts it (option/anytls.go embeds DialerOptions).
-    assert!(!err.contains("tcp_fast_open"), "{err}");
+    // protocol/anytls/outbound.go NewOutbound (beta.4) rejects
+    // tcp_fast_open outright despite the DialerOptions embed.
+    assert!(
+        err.contains("tcp_fast_open is not supported with anytls outbound"),
+        "{err}"
+    );
     assert!(err.contains("unknown protocol version: 4"), "{err}");
     // handshake exists only on shadowtls inbound; outbound it
     // is an unknown field (option/shadowtls.go).

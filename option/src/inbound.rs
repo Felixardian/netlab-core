@@ -1159,6 +1159,12 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             if versions.is_empty() {
                 versions = vec![1, 2];
             }
+            // protocol/http/inbound.go NewInbound: HTTP/3 needs
+            // TLS at construct time (check must fail, not start).
+            let tls = parse_inbound_tls(obj, "http inbound")?;
+            if versions.contains(&3) && !tls.as_ref().is_some_and(|t| t.enabled) {
+                return Err(invalid("TLS is required for HTTP/3"));
+            }
             if get_bool(obj, "set_system_proxy") && !versions.contains(&1) && !versions.contains(&2)
             {
                 return Err(invalid("set_system_proxy requires HTTP/1 or HTTP/2"));
@@ -1181,7 +1187,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                 listen: parse_listen(obj, "http inbound")?,
                 users: parse_users(obj, "http inbound")?,
                 set_system_proxy: get_bool(obj, "set_system_proxy"),
-                tls: parse_inbound_tls(obj, "http inbound")?,
+                tls,
                 domain_resolver: opt_resolver(obj)?,
                 versions,
                 quic: parse_quic(obj, "http inbound")?,
@@ -1656,15 +1662,26 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                 )));
             }
             let users = parse_users(obj, "naive inbound")?;
+            let network = parse_network_list(obj, "naive inbound")?;
+            let tls = parse_inbound_tls(obj, "naive inbound")?;
+            // protocol/naive/inbound.go NewInbound: UDP in the
+            // network list (empty = tcp+udp, NetworkList.Build)
+            // requires TLS for the QUIC server, checked before
+            // missing users.
+            if (network.is_empty() || network.iter().any(|n| n == "udp"))
+                && !tls.as_ref().is_some_and(|t| t.enabled)
+            {
+                return Err(invalid("TLS is required for QUIC server"));
+            }
             if users.is_empty() {
                 return Err(invalid("missing users"));
             }
             InboundKind::Naive {
                 listen: parse_listen(obj, "naive inbound")?,
                 users,
-                network: parse_network_list(obj, "naive inbound")?,
+                network,
                 quic_congestion_control,
-                tls: parse_inbound_tls(obj, "naive inbound")?,
+                tls,
             }
         }
         "tun" => InboundKind::Tun(Box::new(parse_tun(obj)?)),
@@ -1710,9 +1727,14 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             // (base64 []byte); missing speeds error in
             // sing-quic hysteria.NewService.
             let rate = |field: &str, mbps_field: &str| -> Result<u64, ConfigError> {
+                // protocol/hysteria/inbound.go: up/down win only
+                // when > 0; an explicit 0 falls back to *_mbps.
                 if let Some(v) = obj.get(field) {
-                    return crate::parse_network_bytes(v)
-                        .ok_or_else(|| invalid(format!("hysteria inbound: invalid {field}")));
+                    let parsed = crate::parse_network_bytes(v)
+                        .ok_or_else(|| invalid(format!("hysteria inbound: invalid {field}")))?;
+                    if parsed > 0 {
+                        return Ok(parsed);
+                    }
                 }
                 let mbps = obj.get(mbps_field).and_then(Value::as_i64).unwrap_or(0);
                 if mbps < 0 {
@@ -2577,9 +2599,49 @@ mod set_system_proxy_tests {
     }
 
     #[test]
+    fn http3_and_naive_udp_require_tls_at_parse() {
+        // protocol/http/inbound.go + protocol/naive/inbound.go
+        // NewInbound construct-time TLS checks (beta.4).
+        let error = parse_one(r#"{"type":"http","listen_port":8080,"version":3}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("TLS is required for HTTP/3"), "{error}");
+        parse_one(r#"{"type":"http","listen_port":8080,"version":[1,2]}"#).unwrap();
+        // Naive default network is tcp+udp: TLS required even
+        // without an explicit network list.
+        let error = parse_one(
+            r#"{"type":"naive","listen_port":8080,"users":[{"username":"u","password":"p"}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("TLS is required for QUIC server"), "{error}");
+        parse_one(
+            r#"{"type":"naive","listen_port":8080,"network":["tcp"],"users":[{"username":"u","password":"p"}]}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn hysteria_zero_up_falls_back_to_mbps() {
+        // protocol/hysteria/inbound.go: up wins only when > 0.
+        let inbound = parse_one(
+            r#"{"type":"hysteria","listen_port":8080,"up":0,"up_mbps":10,"down":0,"down_mbps":20,"tls":{"enabled":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            inbound.kind,
+            InboundKind::Hysteria {
+                send_bps: 1_250_000,
+                receive_bps: 2_500_000,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn http3_only_set_system_proxy_errors() {
         let error =
-            parse_one(r#"{"type":"http","listen_port":8080,"version":3,"set_system_proxy":true}"#)
+            parse_one(r#"{"type":"http","listen_port":8080,"version":3,"set_system_proxy":true,"tls":{"enabled":true}}"#)
                 .unwrap_err()
                 .to_string();
         assert!(

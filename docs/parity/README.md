@@ -1128,3 +1128,49 @@ not folded into 17. NOT zero.
   without official deprecated reporting (tls.go
   deprecated.Report); route tls_fragment/tls_record_fragment
   likewise once N3 lands.
+
+### Protocol partition audit vs beta.4 (2026-12-22)
+
+Scope: anytls/ss/trojan/vmess/hy/hy2/tuic/snell/shadowtls/
+socks/http/mixed/naive/ssh/tor/redirect/block/direct/group/
+bridge inbound+outbound constructors and dial/packet leaf
+(urltest/Vision/TLS excluded, done separately). Official
+`protocol/<name>/*.go` at `cabe4b2` read per constructor;
+reF1nd/SBR extensions retained where already documented
+(provider groups, snell v1-3/v5, direct detour/proxy_protocol
+superset, del_host, loadbalance/pass/cns).
+
+Fixed (P1/P2):
+- anytls outbound `tcp_fast_open:true` now rejected with the
+  official text (protocol/anytls/outbound.go NewOutbound);
+  OUT-10's "normal dialer field" claim was wrong vs beta.4.
+- shadowsocks multiplex + udp_over_tcp both enabled: official
+  builds no multiplex dialer (UoT wins, TCP plain); dial leaf
+  now skips mux for ss when UoT is enabled.
+- http inbound version 3 without TLS and naive inbound with
+  UDP (incl. default tcp+udp network) without TLS now fail at
+  parse/construct with official texts ("TLS is required for
+  HTTP/3" / "TLS is required for QUIC server"), not at start.
+- hysteria in/out `up:0`/`down:0` falls back to
+  `up_mbps`/`down_mbps` (official wins only when > 0).
+- trojan outbound password is optional (empty key), matching
+  protocol/trojan/outbound.go.
+
+P2/P3 ledger (not fixed here):
+- direct detour + proxy_protocol 1/2 are a retained superset:
+  official beta.4 rejects both (`detour` unsupported in direct
+  context; proxy_protocol removed in 1.6.0). OUT-08's claim
+  that official writes the PROXY header is wrong vs beta.4;
+  kept pending an explicit decision since SBR-side configs may
+  use them.
+- snell version surface is a superset (official beta.4:
+  outbound v4/v6, inbound v5/v6 only; ours also v1-3/v5-out).
+- tuic unknown `udp_relay_mode` rejected here, official
+  switch silently treats it as native (schema enum upstream).
+- Error-wording-only differences: block EPERM vs message,
+  ss "unknown shadowsocks method" vs "unsupported method",
+  naive/http start-time TLS texts (now parse-time official).
+- direct loopback-to-TUN-range guard (isMyLoopbackAddress)
+  has no equivalent; needs interface-address plumbing.
+- shadowtls v1 `handshake_for_server_name` entries are
+  parsed here, official ignores them below v2.

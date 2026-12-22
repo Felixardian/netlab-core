@@ -837,8 +837,7 @@ fn parse_outbound_kind(
             OutboundKind::Trojan {
                 server,
                 server_port,
-                password: get_str(obj, "password")
-                    .ok_or_else(|| invalid("trojan outbound missing password"))?,
+                password: get_str(obj, "password").unwrap_or_default(),
                 tls,
                 transport,
                 multiplex: parse_multiplex(obj, "trojan outbound")?,
@@ -877,6 +876,13 @@ fn parse_outbound_kind(
             let tls = parse_tls(obj, "anytls outbound")?;
             if !tls.as_ref().is_some_and(|t| t.enabled) {
                 return Err(invalid("anytls outbound: tls required"));
+            }
+            // protocol/anytls/outbound.go NewOutbound: tcp_fast_open
+            // is rejected outright (beta.4), not applied.
+            if get_bool(obj, "tcp_fast_open") {
+                return Err(invalid(
+                    "tcp_fast_open is not supported with anytls outbound",
+                ));
             }
             OutboundKind::AnyTls {
                 server,
@@ -1651,9 +1657,14 @@ fn parse_outbound_kind(
                 },
             };
             let rate = |field: &str, mbps_field: &str| -> Result<u64, ConfigError> {
+                // protocol/hysteria/outbound.go: up/down win only
+                // when > 0; an explicit 0 falls back to *_mbps.
                 if let Some(v) = obj.get(field) {
-                    return parse_network_bytes(v)
-                        .ok_or_else(|| invalid(format!("hysteria outbound: invalid {field}")));
+                    let parsed = parse_network_bytes(v)
+                        .ok_or_else(|| invalid(format!("hysteria outbound: invalid {field}")))?;
+                    if parsed > 0 {
+                        return Ok(parsed);
+                    }
                 }
                 let mbps = obj.get(mbps_field).and_then(Value::as_i64).unwrap_or(0);
                 if mbps < 0 {
@@ -2039,4 +2050,61 @@ fn parse_outbound_kind(
         network,
         dialer,
     })
+}
+
+#[cfg(test)]
+mod protocol_parity_tests {
+    use super::*;
+
+    fn parse_one(json: &str) -> Result<Outbound, ConfigError> {
+        let value: Value = serde_json::from_str(json).unwrap();
+        parse_outbound(&value, 0)
+    }
+
+    #[test]
+    fn anytls_tcp_fast_open_rejected() {
+        // protocol/anytls/outbound.go NewOutbound (beta.4).
+        let error = parse_one(
+            r#"{"type":"anytls","server":"127.0.0.1","server_port":443,"password":"x","tcp_fast_open":true,"tls":{"enabled":true,"insecure":true}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("tcp_fast_open is not supported with anytls outbound"),
+            "{error}"
+        );
+        parse_one(
+            r#"{"type":"anytls","server":"127.0.0.1","server_port":443,"password":"x","tls":{"enabled":true,"insecure":true}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn trojan_password_optional() {
+        // protocol/trojan/outbound.go: key is sha224(password),
+        // empty password is a valid (if weak) configuration.
+        let outbound =
+            parse_one(r#"{"type":"trojan","server":"127.0.0.1","server_port":443}"#).unwrap();
+        assert!(matches!(
+            outbound.kind,
+            OutboundKind::Trojan { password, .. } if password.is_empty()
+        ));
+    }
+
+    #[test]
+    fn hysteria_zero_up_falls_back_to_mbps() {
+        // protocol/hysteria/outbound.go: up wins only when > 0.
+        let outbound = parse_one(
+            r#"{"type":"hysteria","server":"127.0.0.1","server_port":443,"up":0,"up_mbps":10,"down":0,"down_mbps":20,"tls":{"enabled":true,"insecure":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            outbound.kind,
+            OutboundKind::Hysteria {
+                send_bps: 1_250_000,
+                receive_bps: 2_500_000,
+                ..
+            }
+        ));
+    }
 }

@@ -36,7 +36,14 @@ impl Engine {
         // does not recurse into multiplex.
         if target.meta.protocol.as_deref() != Some("mux-session") {
             let multiplex = match self.kind_clone(tag) {
-                Some(OutboundKind::Shadowsocks { multiplex, .. })
+                // protocol/shadowsocks/outbound.go NewOutbound:
+                // udp_over_tcp enabled means no multiplex dialer
+                // is built at all (TCP stays plain shadowsocks).
+                Some(OutboundKind::Shadowsocks {
+                    multiplex,
+                    udp_over_tcp_enabled: false,
+                    ..
+                })
                 | Some(OutboundKind::Vless { multiplex, .. })
                 | Some(OutboundKind::Vmess { multiplex, .. })
                 | Some(OutboundKind::Trojan { multiplex, .. }) => multiplex,
