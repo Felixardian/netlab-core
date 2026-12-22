@@ -385,6 +385,7 @@ impl Engine {
             // optimistic window; only entries past both
             // are dropped.
             let optimistic_secs = self
+                .dns
                 .optimistic_window()
                 .map(|window| window.as_secs())
                 .unwrap_or(0);
@@ -395,11 +396,10 @@ impl Engine {
                 {
                     continue;
                 }
-                let Ok(message) = crate::dns::Message::decode(&raw) else {
+                let Ok(message) = dns::Message::decode(&raw) else {
                     continue;
                 };
-                let Some(key) = crate::dns::parse_persistent_cache_key(&bucket, &qname, qtype)
-                else {
+                let Some(key) = dns::parse_persistent_cache_key(&bucket, &qname, qtype) else {
                     continue;
                 };
                 let expiry = if expire > now {
@@ -413,7 +413,7 @@ impl Engine {
                     key,
                     expiry,
                     message,
-                    crate::dns::cache_capacity(self.options.dns.cache_capacity),
+                    dns::cache_capacity(self.options.dns.cache_capacity),
                 );
             }
         }

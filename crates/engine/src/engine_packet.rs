@@ -538,7 +538,7 @@ impl Engine {
         Box<dyn std::future::Future<Output = Result<PacketConn, CoreError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            with_exchange_dial_guard(
+            adapter::with_exchange_dial_guard(
                 &format!("listen_packet {tag}"),
                 Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
             )

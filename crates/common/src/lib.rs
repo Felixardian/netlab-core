@@ -120,3 +120,33 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     }
     Some(total)
 }
+
+/// Lowercase base36 (cache-file bucket names; moved from the
+/// engine service layer in Phase 3c so the dns crate's
+/// persistent-cache key shares one implementation).
+pub fn to_base36(mut value: u64) -> String {
+    if value == 0 {
+        return "0".to_string();
+    }
+    let mut digits = Vec::new();
+    while value > 0 {
+        let digit = (value % 36) as u8;
+        digits.push(if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        });
+        value /= 36;
+    }
+    digits.reverse();
+    String::from_utf8(digits).unwrap()
+}
+
+/// Unix seconds now, 0 before the epoch (moved from the
+/// engine service layer in Phase 3c).
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

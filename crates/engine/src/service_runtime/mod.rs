@@ -100,7 +100,6 @@ mod ccm_ocm;
 mod ccm_ocm_relay;
 mod ccm_ocm_server;
 mod dashboard;
-mod dbus;
 mod derp;
 mod derp_mesh;
 mod dispatch;
@@ -148,8 +147,6 @@ pub use ccm_ocm_server::*;
 #[allow(unused_imports)]
 pub use dashboard::*;
 #[allow(unused_imports)]
-pub use dbus::*;
-#[allow(unused_imports)]
 pub use derp::*;
 #[allow(unused_imports)]
 pub use derp_mesh::*;
@@ -161,6 +158,8 @@ pub use http_h2::*;
 pub use http_server::*;
 #[allow(unused_imports)]
 pub use oom::*;
+#[allow(unused_imports)]
+pub use platform::dbus::*;
 #[allow(unused_imports)]
 pub use realm::*;
 #[allow(unused_imports)]

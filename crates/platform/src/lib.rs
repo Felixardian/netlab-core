@@ -5,6 +5,7 @@
 //! `DialerOptions`/`BindAddress` definitions sank to
 //! `common` (re-exported here for compatibility).
 
+pub mod dbus;
 pub mod egress;
 pub mod platform;
 pub mod tun_platform;

@@ -4,12 +4,7 @@
 #[allow(unused_imports)]
 use super::*;
 
-pub(crate) fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+pub(crate) use common::unix_now;
 
 /// One tracked TCP connection (official
 /// `common/trafficcontrol` TrackerMetadata subset).

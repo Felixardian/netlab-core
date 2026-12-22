@@ -112,7 +112,7 @@ pub(crate) fn dns_rule_needs_gateway_mac(rule: &option::DnsRule) -> bool {
 /// 3b-3g. Pure move: field types, defaults, error and
 /// concurrency/cancellation semantics unchanged.
 pub struct Engine {
-    pub(crate) dns: EngineDnsState,
+    pub(crate) dns: Arc<dns::DnsRouter>,
     pub(crate) group: GroupState,
     pub(crate) route: RouteState,
     pub(crate) tunnel: TunnelState,
@@ -150,26 +150,6 @@ pub struct Engine {
     pub(crate) config_reload_notify: Arc<tokio::sync::Notify>,
     pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
     pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
-}
-
-/// dns domain state (Phase 3a; 6 fields).
-pub(crate) struct EngineDnsState {
-    pub(crate) dns_state: dns::DnsState,
-    /// DNS rule UUIDs + disabled state, same abstractRule
-    /// mechanism (clash API lists DNS rules before route rules
-    /// and PUT /rules/{uuid} searches both).
-    pub(crate) dns_rule_uuids: Vec<String>,
-    pub(crate) dns_rule_disabled: Vec<std::sync::atomic::AtomicBool>,
-    /// resolved service per-link DNS state (SetLink* writes,
-    /// resolved DNS transport reads; service/resolved).
-    pub(crate) resolved_links: Arc<dns::ResolvedLinksState>,
-    /// libbox LocalDNSTransport host callback (Android local DNS
-    /// must not loop into the TUN through the system resolver).
-    pub(crate) local_dns_transport: Mutex<Option<common::LocalDnsTransport>>,
-    /// Host requires the platform local DNS transport (ffi sets
-    /// this on Android); a local server without the callback
-    /// then fails explicitly instead of self-looping.
-    pub(crate) require_local_dns_transport: AtomicBool,
 }
 
 /// group domain state (Phase 3a; 18 fields).
@@ -405,35 +385,9 @@ tokio::task_local! {
     pub(crate) static GROUP_CHAIN: Arc<Mutex<(Vec<String>, bool)>>;
 }
 
-tokio::task_local! {
-    /// DNS exchange <-> dial recursion depth. A DNS detour dial
-    /// resolves the node server through DNS, whose detour dials
-    /// again...; each leg resets the detour `depth` parameter,
-    /// so this task-local is the bound that actually stops a
-    /// detour/domain_resolver cycle instead of recursing until
-    /// every stage times out.
-    pub(crate) static EXCHANGE_DIAL_DEPTH: usize;
-}
-
-pub(crate) const EXCHANGE_DIAL_MAX_DEPTH: usize = 48;
-
-/// Run `future` one recursion level deeper; error explicitly
-/// past the cap. `what` names the leg for the error message.
-pub(crate) async fn with_exchange_dial_guard<F>(
-    what: &str,
-    future: F,
-) -> Result<F::Output, CoreError>
-where
-    F: std::future::Future,
-{
-    let depth = EXCHANGE_DIAL_DEPTH.try_with(|d| *d).unwrap_or(0);
-    if depth >= EXCHANGE_DIAL_MAX_DEPTH {
-        return Err(msg(format!(
-            "dns/dial recursion too deep (>{EXCHANGE_DIAL_MAX_DEPTH} at {what}): possible dns detour/domain_resolver cycle"
-        )));
-    }
-    Ok(EXCHANGE_DIAL_DEPTH.scope(depth + 1, future).await)
-}
+// EXCHANGE_DIAL_DEPTH / with_exchange_dial_guard live in
+// adapter (Phase 3c) so the dns crate and the engine dial
+// path share one recursion depth (cap 48, unchanged).
 
 pub(crate) fn group_chain_snapshot() -> Vec<String> {
     GROUP_CHAIN

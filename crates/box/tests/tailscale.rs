@@ -97,10 +97,7 @@ async fn tailscale_mock_endpoint_dns_and_cert() {
     // MagicDNS name through the tailscale DNS server: the
     // mock answers 100.64.0.99.
     let response = engine
-        .dns_exchange(
-            &engine::dns::Message::query(0x1234, "mock.ts.net", 1),
-            "test",
-        )
+        .dns_exchange(&dns::Message::query(0x1234, "mock.ts.net", 1), "test")
         .await
         .unwrap();
     assert!(
@@ -112,7 +109,7 @@ async fn tailscale_mock_endpoint_dns_and_cert() {
     );
     // Single-label search-domain expansion: mock -> mock.ts.net.
     let response = engine
-        .dns_exchange(&engine::dns::Message::query(0x1235, "mock", 1), "test")
+        .dns_exchange(&dns::Message::query(0x1235, "mock", 1), "test")
         .await
         .unwrap();
     assert!(
@@ -126,10 +123,7 @@ async fn tailscale_mock_endpoint_dns_and_cert() {
     // No route + accept_default_resolvers off: explicit error,
     // never silently forwarded.
     let err = engine
-        .dns_exchange(
-            &engine::dns::Message::query(0x1236, "example.com", 1),
-            "test",
-        )
+        .dns_exchange(&dns::Message::query(0x1236, "example.com", 1), "test")
         .await
         .unwrap_err()
         .to_string();

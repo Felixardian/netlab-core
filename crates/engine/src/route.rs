@@ -304,7 +304,7 @@ impl Engine {
                 req.strategy.as_deref(),
                 &target.inbound,
                 true,
-                &crate::dns::ResolveQueryOptions {
+                &dns::ResolveQueryOptions {
                     disable_cache: req.disable_cache,
                     disable_optimistic_cache: req.disable_optimistic_cache,
                     rewrite_ttl: req.rewrite_ttl,
@@ -387,7 +387,7 @@ impl Engine {
     }
 
     /// Async route walk honoring resolve actions (dial paths).
-    pub(crate) async fn route_async(
+    pub async fn route_async(
         self: &std::sync::Arc<Self>,
         target: &mut Target,
     ) -> Result<RoutePlan, CoreError> {

@@ -13,7 +13,7 @@ impl Engine {
         self.logger.log(level, message);
     }
 
-    pub(crate) fn log_tagged(&self, level: LogLevel, tag: &str, message: impl Into<String>) {
+    pub fn log_tagged(&self, level: LogLevel, tag: &str, message: impl Into<String>) {
         self.logger.log_tagged(level, tag, message);
     }
 
@@ -25,14 +25,14 @@ impl Engine {
     /// category/type the caller already knows via
     /// `common::instance_log_tag` at the call site; these
     /// helpers cover call sites that only hold the tag.
-    pub(crate) fn inbound_log_tag(&self, tag: &str) -> String {
+    pub fn inbound_log_tag(&self, tag: &str) -> String {
         match self.options.inbounds.iter().find(|i| i.tag == tag) {
             Some(inbound) => common::instance_log_tag("inbound", inbound.type_name(), tag),
             None => format!("inbound[{tag}]"),
         }
     }
 
-    pub(crate) fn outbound_log_tag(&self, tag: &str) -> String {
+    pub fn outbound_log_tag(&self, tag: &str) -> String {
         if let Some(kind) = self.kind_clone(tag) {
             return common::instance_log_tag("outbound", kind.type_name(), tag);
         }
@@ -59,21 +59,21 @@ impl Engine {
         format!("endpoint[{tag}]")
     }
 
-    pub(crate) fn service_log_tag(&self, tag: &str) -> String {
+    pub fn service_log_tag(&self, tag: &str) -> String {
         match self.options.services.iter().find(|s| s.tag == tag) {
             Some(service) => common::instance_log_tag("service", &service.service_type, tag),
             None => format!("service[{tag}]"),
         }
     }
 
-    pub(crate) fn dns_server_log_tag(&self, tag: &str) -> String {
+    pub fn dns_server_log_tag(&self, tag: &str) -> String {
         match self.options.dns.servers.iter().find(|s| s.tag == tag) {
             Some(server) => common::instance_log_tag("dns", server.kind.type_name(), tag),
             None => format!("dns[{tag}]"),
         }
     }
 
-    pub(crate) fn provider_log_tag(&self, tag: &str) -> String {
+    pub fn provider_log_tag(&self, tag: &str) -> String {
         match self.options.providers.iter().find(|p| p.tag == tag) {
             Some(provider) => common::instance_log_tag("provider", provider.type_name(), tag),
             None => format!("provider[{tag}]"),

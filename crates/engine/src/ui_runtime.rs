@@ -31,13 +31,13 @@
 //!   creates a new engine, the task keeps the old one until it
 //!   finishes or is closed — Go cancels on instance change).
 
-use crate::dns::{Message, QueryCtx, Record};
 use crate::ui_nodes::{
     parse_target_url_pub, parse_url_pub, read_http_response_pub, request_bytes_pub, HttpRequest,
     HttpResponse, HttpTransport, NetError,
 };
 use crate::Engine;
 use common::{msg, CoreError, Target};
+use dns::{Message, QueryCtx, Record};
 use option::RuleAction;
 use serde_json::{json, Map, Value};
 use std::net::IpAddr;

@@ -13,7 +13,7 @@ pub use instance::Instance;
 pub use runtime::{CertRootsProvider, EngineScope};
 
 pub mod dns {
-    pub use engine::dns::*;
+    pub use ::dns::*;
 }
 pub mod quic {
     pub use proto::outbound::quic::*;

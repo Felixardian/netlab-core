@@ -26,7 +26,7 @@ impl Engine {
             // premature raw uplink -> inner-TLS decrypt
             // failure). A Vision leaf installs its own scope.
             common::without_vision_splice(async move {
-                with_exchange_dial_guard(
+                adapter::with_exchange_dial_guard(
                     &format!("dial {tag_owned}"),
                     Box::pin(
                         async move { engine.dial_leaf_scoped(&tag_owned, target, depth).await },

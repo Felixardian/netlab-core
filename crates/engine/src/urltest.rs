@@ -242,7 +242,7 @@ pub(crate) fn probe_error_summary(error: &str) -> String {
         .find(|phase| error.starts_with(&format!("{phase}:")))
         .copied()
         .unwrap_or("probe");
-    format!("phase={phase} class={}", crate::dns::error_class(error))
+    format!("phase={phase} class={}", dns::error_class(error))
 }
 
 /// Protocol bucket for batch failure counting, so AnyTLS /

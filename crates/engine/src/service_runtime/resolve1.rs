@@ -11,7 +11,7 @@ use super::*;
 // SetLink* state lives on the Engine so the resolved DNS
 // transport reads what the D-Bus manager writes
 // (service/resolved updateCallback/deleteCallback).
-pub(crate) type ResolvedLinks = crate::dns::ResolvedLinksState;
+pub(crate) type ResolvedLinks = dns::ResolvedLinksState;
 
 pub(crate) const RESOLVE1_INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node>
@@ -174,7 +174,7 @@ pub(crate) fn dns_rcode_name(rcode: u16) -> &'static str {
     }
 }
 
-pub(crate) fn dns_pack_record(record: &crate::dns::Record) -> Vec<u8> {
+pub(crate) fn dns_pack_record(record: &dns::Record) -> Vec<u8> {
     let mut out = Vec::new();
     for label in record.name.trim_end_matches('.').split('.') {
         if label.is_empty() {
@@ -233,7 +233,7 @@ fn resolved_link_name(links: &ResolvedLinks, if_index: i32) -> Result<String, (S
     {
         return Ok(name);
     }
-    crate::dns::interface_name_by_index(if_index)
+    dns::interface_name_by_index(if_index)
         .ok_or_else(|| dbus_failed(format!("interface {if_index} not found")))
 }
 
@@ -340,7 +340,7 @@ pub(crate) async fn resolve1_dispatch(
                     format!("{name}ip6.arpa")
                 }
             };
-            let query = crate::dns::Message::query(0, &reverse, 12);
+            let query = dns::Message::query(0, &reverse, 12);
             let response = engine
                 .dns_exchange(&query, tag)
                 .await
@@ -382,7 +382,7 @@ pub(crate) async fn resolve1_dispatch(
                 Some(DbusValue::Uint16(v)) => *v,
                 _ => 0,
             };
-            let mut query = crate::dns::Message::query(0, &hostname, q_type);
+            let mut query = dns::Message::query(0, &hostname, q_type);
             if let Some(question) = query.questions.first_mut() {
                 question.qclass = q_class;
             }
@@ -435,7 +435,7 @@ pub(crate) async fn resolve1_dispatch(
             if !service_name.ends_with('.') {
                 service_name.push('.');
             }
-            let srv_query = crate::dns::Message::query(0, &service_name, 33);
+            let srv_query = dns::Message::query(0, &service_name, 33);
             let srv_response = engine
                 .dns_exchange(&srv_query, tag)
                 .await
@@ -450,7 +450,7 @@ pub(crate) async fn resolve1_dispatch(
                     dns_rcode_name(rcode).into(),
                 ));
             }
-            let txt_query = crate::dns::Message::query(0, &service_name, 16);
+            let txt_query = dns::Message::query(0, &service_name, 16);
             let txt_response = engine
                 .dns_exchange(&txt_query, tag)
                 .await

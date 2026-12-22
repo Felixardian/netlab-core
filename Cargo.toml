@@ -12,6 +12,7 @@ members = [
     "crates/netstack",
     "crates/transport",
     "crates/http-client",
+    "crates/dns",
     "crates/proto",
     "crates/endpoint",
     "crates/engine",

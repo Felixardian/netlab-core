@@ -177,7 +177,7 @@ impl Engine {
                 .await;
             return;
         };
-        let query = crate::dns::Message::query(0, &name, qtype);
+        let query = dns::Message::query(0, &name, qtype);
         match self.dns_exchange(&query, "").await {
             Ok(response) => {
                 let questions: Vec<Value> = if response.questions.is_empty() {
@@ -378,13 +378,13 @@ pub(crate) fn dns_type_from_name(name: &str) -> Option<u16> {
 /// dns.go rr2Json data: the rdata presentation format
 /// (rr.String() past the header). Common types decode;
 /// anything else falls back to hex.
-pub(crate) fn dns_rdata_string(record: &crate::dns::Record) -> String {
+pub(crate) fn dns_rdata_string(record: &dns::Record) -> String {
     if let Some(ip) = record.ip() {
         return ip.to_string();
     }
     let rdata = &record.rdata;
     let name_at = |pos: usize| {
-        crate::dns::decode_name(rdata, pos)
+        dns::decode_name(rdata, pos)
             .ok()
             .map(|(name, next)| (format!("{}.", name.trim_end_matches('.')), next))
     };

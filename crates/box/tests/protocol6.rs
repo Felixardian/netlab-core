@@ -1087,7 +1087,7 @@ async fn ech_client_hello_wire_format() {
     // tls_wrap, no engine-installed domain_resolver lookup)
     // errors explicitly instead of silently skipping ECH.
     // (Through the engine, af5348b fetches the config list
-    // from the DNS HTTPS record; see engine::dns
+    // from the DNS HTTPS record; see crates/dns
     // fetch_ech_config_list.)
     let config = format!(
         r#"{{"outbounds":[{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",

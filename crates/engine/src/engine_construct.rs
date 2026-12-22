@@ -107,15 +107,23 @@ impl Engine {
                 Err(error) => Some(error.to_string()),
             }
         };
+        // Phase 3c: dns domain assembled here, injected
+        // below once the engine Arc exists.
+        let dns_router = dns::DnsRouter::new(
+            options.dns.clone(),
+            options
+                .inbounds
+                .iter()
+                .filter_map(|inbound| match &inbound.kind {
+                    option::InboundKind::Tun(tun) => tun.interface_name.clone(),
+                    _ => None,
+                })
+                .collect(),
+            dns_rule_uuids,
+            dns_rule_disabled,
+        );
         let engine = Arc::new(Self {
-            dns: EngineDnsState {
-                dns_state: dns::DnsState::new(),
-                dns_rule_uuids,
-                dns_rule_disabled,
-                resolved_links: Arc::new(dns::ResolvedLinksState::default()),
-                local_dns_transport: Mutex::new(None),
-                require_local_dns_transport: AtomicBool::new(false),
-            },
+            dns: dns_router,
             group: GroupState {
                 selections: Mutex::new(HashMap::new()),
                 manual_delays: Mutex::new(HashMap::new()),
@@ -231,6 +239,21 @@ impl Engine {
             select_hook: Mutex::new(None),
         });
         *engine.weak.lock().unwrap() = Arc::downgrade(&engine);
+        // Install the dns host contract before the engine is
+        // handed out (adapter::DnsContext + route conditions
+        // matcher; both weak, the engine owns the router).
+        {
+            let ctx: Arc<dyn adapter::DnsContext> = engine.clone();
+            let weak_engine = Arc::downgrade(&engine);
+            engine.dns.set_context(
+                Arc::downgrade(&ctx),
+                Arc::new(move |conditions, target, match_source| {
+                    weak_engine.upgrade().is_some_and(|engine| {
+                        engine.conditions_match(conditions, target, match_source)
+                    })
+                }),
+            );
+        }
         // Inline providers hold their nodes from construction
         // (provider/local/lcoal.go NewProviderInline UpdateNodes).
         engine.load_inline_providers();
@@ -498,8 +521,7 @@ impl Engine {
         // never matches (official stub behavior). IPv6
         // gateways are not resolved yet (recorded gap).
         if self.route.needs_gateway_mac && target.meta.gateway_mac_addresses.is_empty() {
-            target.meta.gateway_mac_addresses =
-                crate::dns::gateway_macs(&crate::dns::system_gateways());
+            target.meta.gateway_mac_addresses = dns::gateway_macs(&dns::system_gateways());
         }
         // route/rule/rule_item_clash_mode.go reads the clash mode
         // manager; it exists when clash_api is configured.
@@ -847,10 +869,7 @@ impl Engine {
 
     /// DNS rule Disabled() (dns/router.go walkDNSRules skips).
     pub(crate) fn dns_rule_disabled(&self, index: usize) -> bool {
-        self.dns
-            .dns_rule_disabled
-            .get(index)
-            .is_some_and(|disabled| disabled.load(Ordering::Relaxed))
+        self.dns.dns_rule_disabled(index)
     }
 
     /// AbstractDialerOptions for a leaf tag, with route

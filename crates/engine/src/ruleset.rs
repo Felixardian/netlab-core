@@ -27,15 +27,13 @@
 use crate::srs;
 use crate::Engine;
 use common::{msg, CoreError, Target};
-use option::{
-    parse_cidr, parse_plain_rule_set, parse_port_range, Conditions, HeadlessRule, RuleSetKind,
-};
+use option::{parse_plain_rule_set, parse_port_range, Conditions, HeadlessRule, RuleSetKind};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
 #[derive(Default)]
-pub(crate) struct RuleSetState {
+pub struct RuleSetState {
     pub rules: Vec<HeadlessRule>,
     pub etag: String,
     pub loaded: bool,
@@ -60,40 +58,35 @@ pub fn match_headless(rules: &[HeadlessRule], target: &str) -> bool {
 
 /// adapter.RuleSetMetadata (route/rule/rule_set.go
 /// buildRuleSetMetadata over headless rules, recursing
-/// into logical rules).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RuleSetMetadata {
-    pub contains_ip_cidr: bool,
-    pub contains_dns_query_type: bool,
-    pub contains_non_ip_cidr: bool,
-}
+/// into logical rules). The metadata value type lives in
+/// adapter (Phase 3c: DNS/Route contract); computing it
+/// from headless rules stays with the route domain.
+pub(crate) use adapter::RuleSetMetadata;
 
-impl RuleSetMetadata {
-    pub(crate) fn of_rules(rules: &[HeadlessRule]) -> Self {
-        let mut metadata = Self::default();
-        fn walk(rules: &[HeadlessRule], metadata: &mut RuleSetMetadata) {
-            for rule in rules {
-                match rule {
-                    HeadlessRule::Default(conditions) => {
-                        // IPSet != nil counts even when the
-                        // SRS set expands to zero ranges.
-                        if !conditions.ip_cidr.is_empty() || conditions.ip_set_present {
-                            metadata.contains_ip_cidr = true;
-                        }
-                        if !conditions.query_type.is_empty() {
-                            metadata.contains_dns_query_type = true;
-                        }
-                        if conditions.has_non_ip_cidr_fields() {
-                            metadata.contains_non_ip_cidr = true;
-                        }
+pub fn rule_set_metadata_of_rules(rules: &[HeadlessRule]) -> RuleSetMetadata {
+    let mut metadata = RuleSetMetadata::default();
+    fn walk(rules: &[HeadlessRule], metadata: &mut RuleSetMetadata) {
+        for rule in rules {
+            match rule {
+                HeadlessRule::Default(conditions) => {
+                    // IPSet != nil counts even when the
+                    // SRS set expands to zero ranges.
+                    if !conditions.ip_cidr.is_empty() || conditions.ip_set_present {
+                        metadata.contains_ip_cidr = true;
                     }
-                    HeadlessRule::Logical { rules, .. } => walk(rules, metadata),
+                    if !conditions.query_type.is_empty() {
+                        metadata.contains_dns_query_type = true;
+                    }
+                    if conditions.has_non_ip_cidr_fields() {
+                        metadata.contains_non_ip_cidr = true;
+                    }
                 }
+                HeadlessRule::Logical { rules, .. } => walk(rules, metadata),
             }
         }
-        walk(rules, &mut metadata);
-        metadata
     }
+    walk(rules, &mut metadata);
+    metadata
 }
 
 impl Engine {
@@ -684,7 +677,7 @@ impl Engine {
         // Reject metadata that would flip DNS legacy mode
         // before persisting or installing it
         // (ValidateRuleSetMetadataUpdate).
-        self.validate_rule_set_metadata_update(tag, RuleSetMetadata::of_rules(&rules))?;
+        self.validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&rules))?;
         if let Some(cache) = &path {
             let cache = cache.replace("{tag}", tag);
             // Atomic cache write (temp + rename in the same
@@ -836,13 +829,13 @@ impl Engine {
     /// `None` = tag not defined; a defined but not yet
     /// loaded set reports zero metadata (upstream Metadata()
     /// before first load).
-    pub(crate) fn rule_set_metadata(&self, tag: &str) -> Option<RuleSetMetadata> {
+    pub fn rule_set_metadata(&self, tag: &str) -> Option<RuleSetMetadata> {
         self.rule_set_def(tag)?;
         let state = self.route.rule_sets_state.lock().unwrap();
         Some(
             state
                 .get(tag)
-                .map(|state| RuleSetMetadata::of_rules(&state.rules))
+                .map(|state| rule_set_metadata_of_rules(&state.rules))
                 .unwrap_or_default(),
         )
     }
@@ -852,8 +845,8 @@ impl Engine {
     /// (dns/router.go ValidateRuleSetMetadataUpdate via
     /// route/rule/rule_set.go updateRules). On error the
     /// previous rules stay installed.
-    pub(crate) fn install_rule_set(&self, tag: &str, state: RuleSetState) -> Result<(), CoreError> {
-        self.validate_rule_set_metadata_update(tag, RuleSetMetadata::of_rules(&state.rules))?;
+    pub fn install_rule_set(&self, tag: &str, state: RuleSetState) -> Result<(), CoreError> {
+        self.validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&state.rules))?;
         self.route
             .rule_sets_state
             .lock()
@@ -1024,12 +1017,7 @@ impl Engine {
         })
     }
 
-    pub(crate) fn conditions_match(
-        &self,
-        c: &Conditions,
-        target: &Target,
-        match_source: bool,
-    ) -> bool {
+    pub fn conditions_match(&self, c: &Conditions, target: &Target, match_source: bool) -> bool {
         let meta = &target.meta;
         // Domain conditions match the sniffed domain when set
         // (adapter.InboundContext.Domain), else the destination.
@@ -1454,32 +1442,7 @@ impl Engine {
     }
 }
 
-pub(crate) fn cidr_match(cidrs: &[String], ip: IpAddr) -> bool {
-    cidrs.iter().any(|cidr| {
-        let normalized = if cidr.contains('/') {
-            cidr.clone()
-        } else if cidr.contains(':') {
-            format!("{cidr}/128")
-        } else {
-            format!("{cidr}/32")
-        };
-        match parse_cidr(&normalized) {
-            Some((net, prefix, is_v6)) => {
-                let (addr, bits) = match ip {
-                    IpAddr::V4(v4) if !is_v6 => (u32::from(v4) as u128, 32),
-                    IpAddr::V6(v6) if is_v6 => (u128::from(v6), 128),
-                    _ => return false,
-                };
-                if prefix == 0 {
-                    return true;
-                }
-                let shift = bits - prefix;
-                (addr >> shift) == (net >> shift)
-            }
-            None => false,
-        }
-    })
-}
+pub(crate) use dns::cidr_match;
 
 /// route/rule/rule_item_ip_is_private.go (!IsPublicAddr).
 pub(crate) fn is_private_ip(ip: IpAddr) -> bool {

@@ -13,6 +13,10 @@ pub mod route;
 pub mod vpn_auth;
 
 pub use context::{BoxFuture, DialContext, HttpClientContext, ResolvedHttpClient};
+pub use dns::{
+    with_exchange_dial_guard, DnsContext, RuleSetMetadata, TailscaleDnsNode, TailscaleDnsStatus,
+    EXCHANGE_DIAL_DEPTH, EXCHANGE_DIAL_MAX_DEPTH,
+};
 pub use endpoint::{Endpoint, EndpointDnsConfig, EndpointDnsResolver};
 pub use flow::{
     FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn, FlowTracker,

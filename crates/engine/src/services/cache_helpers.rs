@@ -180,23 +180,7 @@ pub(crate) fn migrate_legacy_json(bytes: &[u8]) -> Option<crate::bbolt::Bucket> 
     Some(root)
 }
 
-pub(crate) fn to_base36(mut value: u64) -> String {
-    if value == 0 {
-        return "0".to_string();
-    }
-    let mut digits = Vec::new();
-    while value > 0 {
-        let digit = (value % 36) as u8;
-        digits.push(if digit < 10 {
-            b'0' + digit
-        } else {
-            b'a' + digit - 10
-        });
-        value /= 36;
-    }
-    digits.reverse();
-    String::from_utf8(digits).unwrap()
-}
+pub(crate) use common::to_base36;
 
 impl CacheFile {
     /// After legacy migration, stamp fakeip metadata with

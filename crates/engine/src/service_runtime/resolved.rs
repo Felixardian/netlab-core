@@ -8,7 +8,7 @@ use super::*;
 
 /// 143b: bounded in-flight UDP exchanges; excess datagrams
 /// are dropped (counted) instead of spawning unbounded tasks.
-pub(crate) const RESOLVED_UDP_MAX_IN_FLIGHT: usize = 256;
+pub const RESOLVED_UDP_MAX_IN_FLIGHT: usize = 256;
 pub(crate) static RESOLVED_UDP_DROPPED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -21,7 +21,7 @@ pub(crate) fn resolved_udp_gate() -> &'static std::sync::Arc<tokio::sync::Semaph
 }
 
 /// Try to admit one UDP exchange; None = drop.
-pub(crate) fn resolved_udp_try_admit() -> Option<tokio::sync::OwnedSemaphorePermit> {
+pub fn resolved_udp_try_admit() -> Option<tokio::sync::OwnedSemaphorePermit> {
     match resolved_udp_gate().clone().try_acquire_owned() {
         Ok(permit) => Some(permit),
         Err(_) => {
@@ -101,7 +101,7 @@ pub(crate) async fn start_resolved_inner(
                 let tag = tag.clone();
                 runtime::spawn_scoped(async move {
                     let _permit = _permit;
-                    let Ok(query) = crate::dns::Message::decode(&packet) else {
+                    let Ok(query) = dns::Message::decode(&packet) else {
                         return;
                     };
                     if let Ok(response) = engine.dns_exchange(&query, &tag).await {
@@ -127,7 +127,7 @@ pub(crate) async fn start_resolved_inner(
                 if stream.read_exact(&mut packet).await.is_err() {
                     return;
                 }
-                let Ok(query) = crate::dns::Message::decode(&packet) else {
+                let Ok(query) = dns::Message::decode(&packet) else {
                     return;
                 };
                 match engine.dns_exchange(&query, &tag).await {
