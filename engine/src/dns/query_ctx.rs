@@ -290,6 +290,9 @@ pub(crate) type ExchangeFuture = std::pin::Pin<
 /// group member) polled in-task: exchange futures are not
 /// `Send` (h3 client), so concurrency is cooperative polling
 /// rather than spawning, exactly like the A/AAAA lookup race.
+/// (completion instant, sequence) ordering key.
+pub(crate) type CompletionKey = (Option<Instant>, u64);
+
 pub(crate) struct PendingExchange {
     pub(crate) fut: Option<ExchangeFuture>,
     pub(crate) result: Option<Result<Message, String>>,
@@ -353,7 +356,7 @@ impl PendingExchange {
         self.result.is_some()
     }
     /// Ordering key for first-completed selection.
-    pub(crate) fn completion_key(&self) -> (Option<Instant>, u64) {
+    pub(crate) fn completion_key(&self) -> CompletionKey {
         (self.completed_at, self.completed_seq)
     }
     pub(crate) fn poll_once(&mut self, cx: &mut std::task::Context<'_>) {

@@ -208,12 +208,11 @@ impl Engine {
                 // order: several members can finish between two
                 // scans, and scan order must not rewrite which
                 // one finished first.
-                let mut first_err: Option<((Option<Instant>, u64), String)> = None;
+                let mut first_err: Option<(CompletionKey, String)> = None;
                 loop {
                     poll_exchanges_once(members.iter_mut().map(|(_, exchange)| exchange)).await;
                     let mut pending = false;
-                    let mut best_success: Option<((Option<Instant>, u64), &String, &Message)> =
-                        None;
+                    let mut best_success: Option<(CompletionKey, &String, &Message)> = None;
                     for (tag, exchange) in &members {
                         match &exchange.result {
                             Some(Ok(resp)) => {
