@@ -64,3 +64,20 @@ Hub 整体、JNI/protect/openTun 时序、setVpnLifecycle hub 往返、destroy/s
 P0 安全/DoS：C-TR-7/8、E1/E2/E4/E5、C-TLS-1/2、A1。
 P1 行为：A2/A3/A4（先确认拍板）、B-T1、B-H1、D-01/D-02、E3/E6/E7/E8、C-QUIC-1（先复现）。
 P2 其余真实缺陷；架构差异登记台账；待验证项先复现再立项。Builder 过渡依赖在行为修复后。
+
+## P2 批次修复记录（2026-12-23，25 提交）
+已修：B-H2 `45fa1ca`、B-H3 `db1cf40`、B-H4 `5973685`、B-H6 `b8c3468`；
+C-TLS-6 `15d8842`、C-TR-3 `39277cd`、C-TR-4 `6485e1b`、C-TR-9 `9cd8238`；
+候选复现属实已修：C-TR-5 `51345b0`、C-TR-6 `ca66c8e`、C-TR-1 `55f301e`、
+C-TR-2 `c47e08e`（h2 建立 PING 探针 bound 15s；HTTP response 无超时与官方一致不改）、
+C-TLS-4 `94b315c`、C-QUIC-3 `9e2603d`、C-QUIC-5 `f3a0857`、C-QUIC-1 `09f0163`（复现属实，0-RTT 被拒新 uni stream 重试）；
+D-03 `cbf3b2c`、D-04 `87e0e8a`、D-05 `a166de9`（http 出站官方自定义解码忽略未知字段，GEN-01 豁免）、
+D-06 `102c094`、D-07 `dc9df1b`、D-08 `ea26e3d`、D-11 `6b3b602`、D-09 `71b11d0`、D-13 `baaaab1`（复现属实）。
+反驳/登记：
+- C-TLS-5 不属实：ECH 缓存已按 DNS TTL（dns/mdns_ech.rs fetch_ech_config_list），与官方 ech.go 一致；细节差异缓存 key 只有 query name（官方 per-config），不同 resolver 同名共享，未改。
+- C-QUIC-4 待外部确认：max_concurrent_streams 只映射 bidi 与官方 MaxIncomingStreams 一致，uni 两边库默认。
+- C-TLS-3 架构差异登记不改：REALITY 验证失败不发官方 fallback HTTPS GET。
+- D-09 Windows disorder 仍显式不支持报错（官方 winsock TTL 支持；raw-fd 管道 unix-only），登记偏差。
+- D-10 登记待确认：direct detour/proxy_protocol 为超集（官方 direct 无 detour、proxy_protocol 已移除），保留或对齐等拍板，未改。
+- D-12 架构差异登记：错误类型扁平化（CoreError 字符串），不改。
+未验收：全部真机未验；C-QUIC-1 无单测（需 session-ticket 拒绝服务器）、C-QUIC-3 PMTU 平台分支 compile-time 未实测。
