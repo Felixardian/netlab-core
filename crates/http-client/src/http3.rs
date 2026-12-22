@@ -293,35 +293,49 @@ pub(crate) async fn http3_dial(
                 .as_ref()
                 .and_then(|r| r.server_tag())
                 .is_some();
-            let (dst_host, remote) = if has_resolver {
+            // B-H3: with a domain_resolver the official
+            // ResolveDialer resolves locally and dials IPs
+            // through the detour; without one the domain
+            // itself goes to the leaf for remote resolution
+            // (http3_transport.go Dial passes the destination
+            // socksaddr to the raw dialer). Quinn needs a
+            // concrete remote, so the domain case connects
+            // to a placeholder and the socket rewrites both
+            // directions — never a local DNS lookup.
+            let (destination, remote) = if has_resolver {
                 let ips = http_resolve(ctx, client, host, true).await?;
                 let ip = ips
                     .first()
                     .copied()
                     .ok_or_else(|| msg("http client host did not resolve"))?;
-                (ip.to_string(), SocketAddr::new(ip, port))
+                (
+                    UdpAddr::new(ip.to_string(), port),
+                    SocketAddr::new(ip, port),
+                )
+            } else if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                (
+                    UdpAddr::new(host.to_string(), port),
+                    SocketAddr::new(ip, port),
+                )
             } else {
-                // The packet connection resolves the domain
-                // at the leaf; quinn still needs a concrete
-                // remote for path validation, so resolve
-                // locally for the address only.
-                let ips = http_resolve(ctx, client, host, true).await?;
-                let ip = ips
-                    .first()
-                    .copied()
-                    .ok_or_else(|| msg("http client host did not resolve"))?;
-                (host.to_string(), SocketAddr::new(ip, port))
+                (
+                    UdpAddr::new(host.to_string(), port),
+                    SocketAddr::new(std::net::IpAddr::from([192, 0, 2, 1]), port),
+                )
             };
-            let packet = ctx
-                .listen_packet_leaf(&leaf, &UdpAddr::new(dst_host, port))
-                .await?;
+            let packet = ctx.listen_packet_leaf(&leaf, &destination).await?;
             let local: SocketAddr = if remote.is_ipv6() {
                 "[::1]:0".parse().unwrap()
             } else {
                 "127.0.0.1:0".parse().unwrap()
             };
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                Arc::new(quic::quic::PacketConnSocket::new(packet, local));
+                Arc::new(quic::quic::PacketConnSocket::new_fixed_destination(
+                    packet,
+                    local,
+                    destination,
+                    remote,
+                ));
             let runtime = quinn::default_runtime().ok_or_else(|| msg("http3: no async runtime"))?;
             let endpoint = quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),

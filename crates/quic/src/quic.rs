@@ -71,6 +71,31 @@ impl std::fmt::Debug for PacketConnSocket {
 
 impl PacketConnSocket {
     pub fn new(packet: common::PacketConn, local: SocketAddr) -> Self {
+        Self::with_destination(packet, local, None)
+    }
+
+    /// Fixed-destination variant for a domain destination
+    /// the leaf resolves remotely (official detour dialer
+    /// without a domain_resolver passes the domain to the
+    /// outbound; quic-go writes to the packet conn's bound
+    /// destination). Quinn still needs a concrete remote:
+    /// `remote` is a placeholder it connects to, sends are
+    /// rewritten to `destination` (domain preserved), and
+    /// replies are presented as coming from `remote`.
+    pub fn new_fixed_destination(
+        packet: common::PacketConn,
+        local: SocketAddr,
+        destination: common::UdpAddr,
+        remote: SocketAddr,
+    ) -> Self {
+        Self::with_destination(packet, local, Some((destination, remote)))
+    }
+
+    fn with_destination(
+        packet: common::PacketConn,
+        local: SocketAddr,
+        fixed: Option<(common::UdpAddr, SocketAddr)>,
+    ) -> Self {
         // Unbounded: bounded queue + always-writable poller makes
         // quinn spin on WouldBlock and starve the runtime; quinn
         // pacing/congestion bounds in-flight datagrams.
@@ -78,9 +103,13 @@ impl PacketConnSocket {
             tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
         let (recv_tx, recv_rx) = tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
         let send_packet = packet.clone();
+        let fixed_send = fixed.clone();
         runtime::spawn_scoped(async move {
             while let Some((data, dst)) = send_rx.recv().await {
-                let addr = common::UdpAddr::new(dst.ip().to_string(), dst.port());
+                let addr = match &fixed_send {
+                    Some((destination, _)) => destination.clone(),
+                    None => common::UdpAddr::new(dst.ip().to_string(), dst.port()),
+                };
                 if send_packet.send_to(&data, &addr).await.is_err() {
                     break;
                 }
@@ -88,14 +117,16 @@ impl PacketConnSocket {
         });
         runtime::spawn_scoped(async move {
             while let Ok((src, data)) = packet.recv_from().await {
-                let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
-                    continue;
+                let addr = match &fixed {
+                    Some((_, remote)) => *remote,
+                    None => {
+                        let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
+                            continue;
+                        };
+                        SocketAddr::new(ip, src.port)
+                    }
                 };
-                if recv_tx
-                    .send((SocketAddr::new(ip, src.port), data))
-                    .await
-                    .is_err()
-                {
+                if recv_tx.send((addr, data)).await.is_err() {
                     break;
                 }
             }
@@ -797,5 +828,72 @@ mod hop_tests {
         // Non-hop sources are left alone.
         *inner.0.lock().unwrap() = 9999;
         assert_eq!(recv_port(&socket), 9999);
+    }
+}
+
+#[cfg(test)]
+mod fixed_destination_tests {
+    use super::PacketConnSocket;
+    use quinn::AsyncUdpSocket as _;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    #[tokio::test]
+    async fn fixed_destination_keeps_domain_and_rewrites_reply_source() {
+        // B-H3: a domain destination must reach the leaf
+        // unresolved (remote resolution), and replies must
+        // surface from the placeholder remote quinn dialed.
+        let (packet, in_tx, mut out_rx) = common::channel_pair();
+        let remote: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let socket = PacketConnSocket::new_fixed_destination(
+            packet,
+            "127.0.0.1:0".parse().unwrap(),
+            common::UdpAddr::new("example.com".to_string(), 443),
+            remote,
+        );
+        let transmit = quinn::udp::Transmit {
+            destination: remote,
+            ecn: None,
+            contents: b"ping",
+            segment_size: None,
+            src_ip: None,
+        };
+        socket.try_send(&transmit).unwrap();
+        let (dst, payload) = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dst.host, "example.com");
+        assert_eq!(dst.port, 443);
+        assert_eq!(payload, b"ping");
+        // Reply from the real (unknown) server IP is
+        // presented as the placeholder remote.
+        in_tx
+            .send((
+                common::UdpAddr::new("203.0.113.9".to_string(), 443),
+                b"pong".to_vec(),
+            ))
+            .await
+            .unwrap();
+        let socket = Arc::new(socket);
+        let mut buf = [0u8; 64];
+        let mut bufs = [std::io::IoSliceMut::new(&mut buf)];
+        let mut meta = [quinn::udp::RecvMeta::default()];
+        let waker = std::task::Waker::noop().clone();
+        let mut cx = Context::from_waker(&waker);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match socket.poll_recv(&mut cx, &mut bufs, &mut meta) {
+                Poll::Ready(Ok(1)) => break,
+                Poll::Ready(other) => panic!("poll_recv: {other:?}"),
+                Poll::Pending => {
+                    assert!(std::time::Instant::now() < deadline, "reply never arrived");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        }
+        assert_eq!(meta[0].addr, remote);
+        assert_eq!(&buf[..meta[0].len], b"pong");
     }
 }
