@@ -111,6 +111,12 @@ pub(crate) unsafe fn initialize(data: *const c_void) -> bool {
         }
         // SAFETY: a non-null name is NUL-terminated.
         if unsafe { CStr::from_ptr(current.name) } == c"Dart_PostCObject" {
+            if current.function.is_null() {
+                // A null entry would transmute into a null
+                // fn pointer: calling it is UB, so refuse
+                // the table (E22).
+                return false;
+            }
             // SAFETY: the VM registers this name with the
             // PostCObject signature.
             let post =
@@ -191,5 +197,33 @@ impl Receiver for DartPort {
         } else {
             self.post_external(post, message)
         }
+    }
+}
+
+#[cfg(test)]
+mod initialize_tests {
+    use super::*;
+
+    /// E22: a Dart_PostCObject entry with a null function
+    /// transmuted into a null fn pointer.
+    #[test]
+    fn null_post_function_refused() {
+        let entries = [
+            Entry {
+                name: c"Dart_PostCObject".as_ptr(),
+                function: std::ptr::null(),
+            },
+            Entry {
+                name: std::ptr::null(),
+                function: std::ptr::null(),
+            },
+        ];
+        let table = ApiTable {
+            major: API_MAJOR,
+            minor: 0,
+            entries: entries.as_ptr(),
+        };
+        // SAFETY: table/entries live for the call.
+        assert!(!unsafe { initialize(&table as *const ApiTable as *const c_void) });
     }
 }

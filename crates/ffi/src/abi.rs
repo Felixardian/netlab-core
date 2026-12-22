@@ -228,7 +228,10 @@ pub unsafe extern "C" fn sbffi_hub_init_dart_api(data: *const c_void) -> i32 {
 #[no_mangle]
 pub extern "C" fn sbffi_hub_open(port: i64) -> u64 {
     hub_guarded(|| {
-        if crate::dart::is_initialized() {
+        // Dart port ids are positive; 0/negative can never
+        // receive, so refuse instead of opening a session
+        // whose every delivery fails (E22).
+        if port > 0 && crate::dart::is_initialized() {
             crate::hub::hub().open(Box::new(crate::dart::DartPort(port)))
         } else {
             0
@@ -250,15 +253,31 @@ pub extern "C" fn sbffi_hub_open(port: i64) -> u64 {
 /// delivery thread once the session has ended and any
 /// delivery in progress has returned.
 ///
+/// A null `deliver` is refused (returns 0) and `release`
+/// still runs with `user_data`, so the host's ownership
+/// hand-off completes either way (E22: the parameter used
+/// to be a non-nullable fn pointer, so NULL was UB at the
+/// first delivery instead of a clean refusal).
+///
 /// # Safety
 /// The callbacks must be safe to call from any thread with
 /// `user_data` until `release` has run.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_hub_open_callback(
-    deliver: crate::callback::SbHubDeliverFn,
+    deliver: Option<crate::callback::SbHubDeliverFn>,
     user_data: *mut c_void,
     release: Option<crate::callback::SbHubReleaseFn>,
 ) -> u64 {
+    let Some(deliver) = deliver else {
+        if let Some(release) = release {
+            hub_guarded(move || {
+                // SAFETY: host handed user_data over with the
+                // callbacks; this is its last use.
+                unsafe { release(user_data) }
+            });
+        }
+        return 0;
+    };
     let receiver = Box::new(crate::callback::CallbackReceiver::new(
         deliver, user_data, release,
     ));
@@ -300,7 +319,9 @@ pub extern "C" fn sbffi_hub_close(session: u64) {
 /// Hand the core a TUN descriptor it takes ownership of
 /// (and closes). The returned handle is named by
 /// `tun.adoptFd` params `{"service":…,"tag":…,"fd_handle":…}`;
-/// 0 means the descriptor was rejected (and closed).
+/// 0 means the descriptor was rejected: closed, except an
+/// invalid or already-adopted number, which is left alone
+/// (closing it could kill an unrelated reused fd, E22).
 #[cfg(unix)]
 #[no_mangle]
 pub extern "C" fn sbffi_hub_adopt_fd(fd: i32) -> u64 {
@@ -312,4 +333,58 @@ pub extern "C" fn sbffi_hub_adopt_fd(fd: i32) -> u64 {
     // nothing else closes it.
     let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
     hub_guarded(move || crate::hub::adopt_fd(fd))
+}
+
+#[cfg(test)]
+mod entry_robustness_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe extern "C" fn count_release(user_data: *mut c_void) {
+        // SAFETY: user_data is the AtomicUsize the test
+        // leaked for the call and reclaims after.
+        unsafe { &*(user_data as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// E22: NULL deliver was UB (non-nullable fn pointer),
+    /// non-positive Dart ports opened dead sessions, and an
+    /// invalid fd number was adopted as-is.
+    #[test]
+    fn null_deliver_refused_and_release_runs() {
+        let counter = Box::into_raw(Box::new(AtomicUsize::new(0)));
+        // SAFETY: null deliver; release/user_data valid.
+        let session =
+            unsafe { sbffi_hub_open_callback(None, counter as *mut c_void, Some(count_release)) };
+        assert_eq!(session, 0, "null deliver must be refused");
+        // SAFETY: counter still owned by the test.
+        assert_eq!(
+            unsafe { &*counter }.load(Ordering::SeqCst),
+            1,
+            "release must run"
+        );
+        drop(unsafe { Box::from_raw(counter) });
+    }
+
+    #[test]
+    fn non_positive_dart_port_refused() {
+        assert_eq!(sbffi_hub_open(0), 0);
+        assert_eq!(sbffi_hub_open(-1), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_fd_refused_without_close() {
+        // A number far above any plausible rlimit/open fd.
+        assert_eq!(sbffi_hub_adopt_fd(1_000_000), 0);
+        assert_eq!(sbffi_hub_adopt_fd(-1), 0);
+    }
+
+    #[test]
+    fn buffer_callback_size_is_capped() {
+        let result = call_buffer_callback(std::ptr::null_mut(), |_, _, _| i32::MAX);
+        assert!(
+            result.is_err(),
+            "INT_MAX buffer demand must error, not allocate"
+        );
+    }
 }

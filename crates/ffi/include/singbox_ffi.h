@@ -117,7 +117,7 @@ int32_t sbffi_hub_init_dart_api(const void *data);
 
 /* Open a session posting messages to a Dart ReceivePort as
  * Uint8List. Returns the session id, 0 if the Dart API was
- * not initialised. */
+ * not initialised or the port is not positive. */
 uint64_t sbffi_hub_open(int64_t port);
 
 /* Deliver one message; bytes valid only during the call.
@@ -135,7 +135,9 @@ typedef void (*SbHubReleaseFn)(void *user_data);
  * session's bounded queue (events drop past the bound, a
  * response past the bound ends the session). Returning false
  * ends the session; release runs on the delivery thread once
- * the session ended and any delivery in progress returned. */
+ * the session ended and any delivery in progress returned.
+ * A NULL deliver is refused (returns 0) and release still
+ * runs with user_data. */
 uint64_t sbffi_hub_open_callback(SbHubDeliverFn deliver, void *user_data,
                                  SbHubReleaseFn release);
 
@@ -152,7 +154,8 @@ void sbffi_hub_close(uint64_t session);
 /* Hand the core a TUN descriptor it takes ownership of.
  * The returned handle is named by tun.adoptFd params
  * {"service":...,"tag":...,"fd_handle":...}; 0 = rejected
- * (descriptor closed). */
+ * (descriptor closed, except an invalid or already-adopted
+ * number, which is left alone). */
 uint64_t sbffi_hub_adopt_fd(int32_t fd);
 #endif
 

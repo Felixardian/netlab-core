@@ -11,6 +11,12 @@ pub(crate) fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Most bytes a buffer callback may ask us to allocate.
+/// Interface lists / owner names / DNS answers are far
+/// below this; a host reporting INT_MAX must not trigger
+/// a multi-GB allocation (E22).
+pub(crate) const MAX_CALLBACK_BUFFER: i32 = 4 * 1024 * 1024;
+
 /// Call a snprintf-style buffer callback, retrying once with the
 /// host-reported size. Ok(None) = host reported no result (0).
 pub(crate) fn call_buffer_callback(
@@ -26,6 +32,11 @@ pub(crate) fn call_buffer_callback(
         }
         if needed == 0 {
             return Ok(None);
+        }
+        if needed > MAX_CALLBACK_BUFFER {
+            return Err(format!(
+                "host callback reported an implausible buffer size: {needed}"
+            ));
         }
         if needed <= cap {
             let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());

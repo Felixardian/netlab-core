@@ -1351,6 +1351,23 @@ fn adopted_fds() -> &'static Mutex<HashMap<u64, Arc<std::os::fd::OwnedFd>>> {
 #[cfg(unix)]
 pub fn adopt_fd(fd: std::os::fd::OwnedFd) -> u64 {
     use std::os::fd::AsRawFd;
+    // Validate the number is a live descriptor (E22): an
+    // already-closed fd adopted as-is would later close
+    // whatever reused the number. Refused WITHOUT closing,
+    // like the duplicate case. fcntl(F_GETFD) is the
+    // cheapest liveness probe; libc is not a direct ffi
+    // dependency, so declare it.
+    unsafe extern "C" {
+        #[link_name = "fcntl"]
+        fn libc_fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_GETFD: i32 = 1;
+    // SAFETY: fcntl with F_GETFD takes no extra argument
+    // and only queries descriptor flags.
+    if unsafe { libc_fcntl(fd.as_raw_fd(), F_GETFD) } < 0 {
+        std::mem::forget(fd);
+        return 0;
+    }
     let mut adopted = adopted_fds().lock().unwrap_or_else(|e| e.into_inner());
     if adopted
         .values()
