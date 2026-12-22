@@ -14,16 +14,33 @@ use crate::Engine;
 use common::{msg, CoreError, LogLevel};
 
 impl Engine {
-    /// box.New construction error (netns manager), if any.
-    /// `check` and start surface it before anything runs.
+    /// box.New construction errors, if any, all listed at
+    /// once. `check` / config.check and start surface them
+    /// before anything runs (D-02): netns manager, logger and
+    /// certificate-store construction (stored because
+    /// Engine::new is infallible), inbound constructors
+    /// (tls.enabled required and friends), unimplemented
+    /// services/experimental sections and certificate
+    /// providers (reF1nd service constructors, C4), and the
+    /// default http client resolution. Binding, certificate
+    /// file loading, provider issuance and endpoint
+    /// construction stay start-time.
     pub fn construction_error(&self) -> Option<String> {
+        let mut problems = Vec::new();
         if let Some(error) = self.platform.netns_error.lock().unwrap().clone() {
-            return Some(error);
+            problems.push(error);
         }
-        // Certificate providers validate at construction
-        // (reF1nd service constructors); `check` builds the
-        // box, so surface those errors here too (C4).
-        let problems = service::cert_provider::provider_problems(&self.options);
+        if let Some(error) = self.logger_error.lock().unwrap().clone() {
+            problems.push(error);
+        }
+        if let Some(error) = self.cert_store_error.lock().unwrap().clone() {
+            problems.push(error);
+        }
+        problems.extend(self.inbound_construction_problems());
+        problems.extend(self.service.unimplemented_services());
+        if let Err(error) = self.start_http_client_manager() {
+            problems.push(error.to_string());
+        }
         (!problems.is_empty()).then(|| problems.join("; "))
     }
 

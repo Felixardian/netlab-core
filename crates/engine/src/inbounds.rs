@@ -20,6 +20,141 @@ fn network_has(network: &[String], want: &str) -> bool {
 }
 
 impl Engine {
+    /// Construction-time inbound validation (official
+    /// protocol/*/inbound.go New constructors, run by box.New
+    /// and therefore by `check` / config.check): every pure
+    /// config problem that start_inbound would reject, listed
+    /// all at once (D-02). Socket binding, certificate file
+    /// loading and provider issuance stay start-time.
+    pub(crate) fn inbound_construction_problems(&self) -> Vec<String> {
+        fn tls_enabled(tls: &Option<option::InboundTlsOptions>) -> bool {
+            tls.as_ref().is_some_and(|tls| tls.enabled)
+        }
+        fn xhttp_h3_problems(
+            tag: &str,
+            tls: &Option<option::InboundTlsOptions>,
+            transport: &Option<option::Transport>,
+            problems: &mut Vec<String>,
+        ) {
+            // transport/v2rayxhttp server.go isH3 arm of
+            // start_inbound: download_settings is client-only
+            // and quic_congestion must be a known value.
+            if let Some(option::Transport::XHttp(xhttp)) = transport {
+                if tls.as_ref().is_some_and(|t| t.enabled && t.alpn == ["h3"]) {
+                    if xhttp.download_settings.is_some() {
+                        problems.push(format!(
+                            "inbound[{tag}]: xhttp: download_settings is a client-only option"
+                        ));
+                    }
+                    if !matches!(
+                        xhttp.quic_congestion.as_str(),
+                        "" | "bbr" | "reno" | "force-brutal"
+                    ) {
+                        problems.push(format!(
+                            "inbound[{tag}]: xhttp: unknown quic_congestion: {}",
+                            xhttp.quic_congestion
+                        ));
+                    }
+                }
+            }
+        }
+        let mut problems = Vec::new();
+        for inbound in &self.options.inbounds {
+            let tag = &inbound.tag;
+            match &inbound.kind {
+                InboundKind::Unimplemented { type_name, reason } => {
+                    problems.push(format!(
+                        "unimplemented inbound {tag} ({type_name}): {reason}"
+                    ));
+                }
+                InboundKind::Cloudflared(options) => {
+                    if let Err(error) = cloudflared::validate(options) {
+                        problems.push(format!("inbound[{tag}]: {error}"));
+                    }
+                }
+                InboundKind::Hysteria { tls, .. } if !tls_enabled(tls) => {
+                    problems.push(format!(
+                        "inbound[{tag}]: hysteria inbound: tls.enabled is required"
+                    ));
+                }
+                InboundKind::Hysteria2 {
+                    tls, masquerade, ..
+                } => {
+                    if !tls_enabled(tls) {
+                        problems.push(format!(
+                            "inbound[{tag}]: hysteria2 inbound: tls.enabled is required"
+                        ));
+                    }
+                    if let Some(masquerade) = masquerade.as_ref().filter(|m| m.kind == "proxy") {
+                        if let Err(error) =
+                            proto::inbound::masquerade_proxy::validate_url(&masquerade.url)
+                        {
+                            problems.push(format!("inbound[{tag}]: {error}"));
+                        }
+                    }
+                }
+                InboundKind::Tuic { tls, .. } if !tls_enabled(tls) => {
+                    problems.push(format!(
+                        "inbound[{tag}]: tuic inbound: tls.enabled is required"
+                    ));
+                }
+                // Naive serves h3 (UDP) and h2-over-TLS (TCP);
+                // both require TLS (accept_tls_alpn).
+                InboundKind::Naive { tls, .. } if !tls_enabled(tls) => {
+                    problems.push(format!(
+                        "inbound[{tag}]: naive inbound: tls.enabled is required"
+                    ));
+                }
+                InboundKind::Http { versions, tls, .. }
+                    if versions.contains(&3) && !tls_enabled(tls) =>
+                {
+                    problems.push(format!(
+                        "inbound[{tag}]: http inbound version 3: tls.enabled is required"
+                    ));
+                }
+                InboundKind::Trojan { tls, transport, .. } => {
+                    if !tls_enabled(tls) {
+                        problems.push(format!(
+                            "inbound[{tag}]: trojan inbound: tls.enabled is required"
+                        ));
+                    }
+                    xhttp_h3_problems(tag, tls, transport, &mut problems);
+                }
+                InboundKind::AnyTls { tls, .. } if !tls_enabled(tls) => {
+                    problems.push(format!(
+                        "inbound[{tag}]: anytls inbound: tls.enabled is required"
+                    ));
+                }
+                InboundKind::Vless {
+                    decryption,
+                    tls,
+                    transport,
+                    ..
+                } => {
+                    if let Err(error) = self.vless_decryption_server(tag, decryption) {
+                        problems.push(format!("inbound[{tag}]: {error}"));
+                    }
+                    if matches!(transport, Some(option::Transport::Quic)) && !tls_enabled(tls) {
+                        problems.push(format!(
+                            "inbound[{tag}]: quic transport inbound: tls.enabled is required"
+                        ));
+                    }
+                    xhttp_h3_problems(tag, tls, transport, &mut problems);
+                }
+                InboundKind::Vmess { tls, transport, .. } => {
+                    if matches!(transport, Some(option::Transport::Quic)) && !tls_enabled(tls) {
+                        problems.push(format!(
+                            "inbound[{tag}]: quic transport inbound: tls.enabled is required"
+                        ));
+                    }
+                    xhttp_h3_problems(tag, tls, transport, &mut problems);
+                }
+                _ => {}
+            }
+        }
+        problems
+    }
+
     /// Start every non-tun inbound; returns bound addresses by
     /// tag. Unimplemented inbound types error listing all of
     /// them at once (never silently skipped).

@@ -166,7 +166,7 @@ impl ServiceManager {
 
     /// Everything configured whose runtime is not ported yet.
     /// Startup fails listing all of it (never silently accepted).
-    pub(crate) fn unimplemented_services(&self) -> Vec<String> {
+    pub fn unimplemented_services(&self) -> Vec<String> {
         let options = &self.options;
         let mut bad: Vec<String> = Vec::new();
         for service in &options.services {

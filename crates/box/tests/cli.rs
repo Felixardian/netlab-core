@@ -660,3 +660,95 @@ fn tools_synctime_against_fake_ntp() {
     // UTC-12..-4 gives Jan 1, still 2024.
     assert!(out.starts_with("2024-01-0"), "{out}");
 }
+
+#[test]
+fn check_covers_inbound_construction_validation() {
+    // D-02: `check` (box.New construction) must reject
+    // configs whose inbound constructors fail, instead of
+    // passing check and only failing at start (or, for
+    // trojan/anytls/naive, at first connection).
+    let dir = tmpdir("construction-check");
+    for (name, config, expected) in [
+        (
+            "hy2-no-tls",
+            r#"{"inbounds":[{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":0,"users":[{"password":"p"}]}]}"#,
+            "hysteria2 inbound: tls.enabled is required",
+        ),
+        (
+            "hy2-tls-disabled",
+            r#"{"inbounds":[{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":0,"users":[{"password":"p"}],"tls":{"enabled":false}}]}"#,
+            "hysteria2 inbound: tls.enabled is required",
+        ),
+        (
+            "hysteria-no-tls",
+            r#"{"inbounds":[{"type":"hysteria","tag":"in","listen":"127.0.0.1","listen_port":0,"up_mbps":10,"down_mbps":10}]}"#,
+            "hysteria inbound: tls.enabled is required",
+        ),
+        (
+            "tuic-no-tls",
+            r#"{"inbounds":[{"type":"tuic","tag":"in","listen":"127.0.0.1","listen_port":0,"users":[{"uuid":"00000000-0000-4000-8000-000000000001","password":"p"}]}]}"#,
+            "tuic inbound: tls.enabled is required",
+        ),
+        (
+            "trojan-no-tls",
+            r#"{"inbounds":[{"type":"trojan","tag":"in","listen":"127.0.0.1","listen_port":0,"users":[{"password":"p"}]}]}"#,
+            "trojan inbound: tls.enabled is required",
+        ),
+        (
+            "anytls-no-tls",
+            r#"{"inbounds":[{"type":"anytls","tag":"in","listen":"127.0.0.1","listen_port":0,"users":[{"password":"p"}]}]}"#,
+            "anytls inbound: tls.enabled is required",
+        ),
+        (
+            "naive-no-tls",
+            r#"{"inbounds":[{"type":"naive","tag":"in","listen":"127.0.0.1","listen_port":0,"network":["tcp"],"users":[{"username":"u","password":"p"}]}]}"#,
+            "naive inbound: tls.enabled is required",
+        ),
+        (
+            "http-v3-no-tls",
+            r#"{"inbounds":[{"type":"http","tag":"in","listen":"127.0.0.1","listen_port":0,"version":[3]}]}"#,
+            "TLS is required for HTTP/3",
+        ),
+        (
+            "vless-quic-transport-no-tls",
+            r#"{"inbounds":[{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":0,"users":[{"uuid":"00000000-0000-4000-8000-000000000001"}],"transport":{"type":"quic"}}]}"#,
+            "quic transport inbound: tls.enabled is required",
+        ),
+        (
+            "hy2-masquerade-bad-url",
+            r#"{"inbounds":[{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":0,"users":[{"password":"p"}],"tls":{"enabled":true},"masquerade":{"type":"proxy","url":"://bad"}}]}"#,
+            "masquerade",
+        ),
+        (
+            "cloudflared-bad-token",
+            r#"{"inbounds":[{"type":"cloudflared","tag":"in","token":"not-a-token"}]}"#,
+            "cloudflared",
+        ),
+    ] {
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let (code, _, err) = run_cli(&["check", "-c", "config.json"], &dir);
+        assert_eq!(code, 1, "{name}: check must fail: {err}");
+        assert!(err.contains(expected), "{name}: {err}");
+    }
+    // Multiple construction problems are listed together.
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"inbounds":[
+            {"type":"hysteria2","tag":"a","listen":"127.0.0.1","listen_port":0,"users":[{"password":"p"}]},
+            {"type":"tuic","tag":"b","listen":"127.0.0.1","listen_port":0,"users":[{"uuid":"00000000-0000-4000-8000-000000000001","password":"p"}]}
+        ]}"#,
+    )
+    .unwrap();
+    let (code, _, err) = run_cli(&["check", "-c", "config.json"], &dir);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("hysteria2 inbound"), "{err}");
+    assert!(err.contains("tuic inbound"), "{err}");
+    // A plain mixed inbound still passes check.
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    let (code, _, err) = run_cli(&["check", "-c", "config.json"], &dir);
+    assert_eq!(code, 0, "{err}");
+}

@@ -392,6 +392,18 @@ fn ffi_service_real_chain() {
     assert!(service.is_null());
     assert!(!err.is_null());
     unsafe { sbffi_free_string(err) };
+    // D-02: config.check covers construction validation:
+    // a hysteria2 inbound without tls.enabled fails check,
+    // not just start.
+    let hy2_no_tls = cstring(
+        r#"{"inbounds":[{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":0,"users":[{"password":"p"}]}]}"#,
+    );
+    let result = call_void(|err| unsafe { sbffi_check_config(hy2_no_tls.as_ptr(), err) });
+    assert_eq!(result.code, SBFFI_ERROR);
+    assert!(result
+        .err
+        .unwrap()
+        .contains("hysteria2 inbound: tls.enabled is required"));
     // Null arguments are invalid, not crashes.
     let result = call_void(|err| unsafe { sbffi_check_config(std::ptr::null(), err) });
     assert_eq!(result.code, SBFFI_INVALID);
