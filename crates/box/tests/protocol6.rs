@@ -14,6 +14,42 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// Sec-WebSocket-Accept for the client's key (RFC 6455); the
+/// ws client verifies it like sagernet/ws.
+fn ws_accept(head: &str) -> String {
+    use sha1::Digest;
+    let key = head
+        .lines()
+        .find_map(|line| {
+            line.split_once(':').and_then(|(name, value)| {
+                name.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            })
+        })
+        .unwrap_or_default();
+    let digest =
+        sha1::Sha1::digest(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in digest.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = u32::from_be_bytes([0, b[0], b[1], b[2]]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 async fn echo_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -126,6 +162,51 @@ async fn run_config(outbound_json: String) -> u16 {
 
 /// Read a vless request header from `s`, reply [0,0], then echo.
 /// Returns the flow addon if present.
+
+/// Stream replaying a buffered prefix first (http head leftover).
+struct PrefixedStream {
+    prefix: std::collections::VecDeque<u8>,
+    inner: TcpStream,
+}
+
+impl tokio::io::AsyncRead for PrefixedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(buf.remaining());
+            let chunk: Vec<u8> = self.prefix.drain(..n).collect();
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn vless_serve_echo<S>(s: &mut S) -> Option<String>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -1478,9 +1559,15 @@ async fn ws_server(seen: Arc<tokio::sync::Mutex<Vec<String>>>) -> u16 {
                     early.len(),
                     head.lines().next().unwrap_or("")
                 ));
-                s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n")
-                    .await
-                    .unwrap();
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                        ws_accept(&head)
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
                 // Duplex bridge: frames <-> plain stream for vless.
                 let (app, bridge) = tokio::io::duplex(64 * 1024);
                 let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
@@ -1725,8 +1812,38 @@ async fn grpc_and_http_transport_echo() {
         seen.lock().await
     );
 
+    // Plaintext http transport is HTTP/1.1 (official
+    // v2rayhttp NewClient without TLS): request head + raw
+    // vless stream, 200 response head.
     let seen_http = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let http_server = h2_server(false, seen_http.clone()).await;
+    let http_server = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_http = seen_http.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let seen_http = seen_http.clone();
+                tokio::spawn(async move {
+                    let (head, leftover) = read_http_head(&mut s).await;
+                    seen_http
+                        .lock()
+                        .await
+                        .push(head.lines().next().unwrap_or("").to_string());
+                    s.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n")
+                        .await
+                        .unwrap();
+                    // leftover + stream is the vless request.
+                    let mut stream = PrefixedStream {
+                        prefix: std::collections::VecDeque::from(leftover),
+                        inner: s,
+                    };
+                    vless_serve_echo(&mut stream).await;
+                    echo_loop(&mut stream).await;
+                });
+            }
+        });
+        port
+    };
     let mixed = run_config(format!(
         r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{http_server},"uuid":"{UUID}",
             "transport":{{"type":"http","host":["example.com"],"path":"/h2"}}}}"#
