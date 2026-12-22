@@ -527,6 +527,11 @@ struct Conn {
     rx_consumed: i64,
     peer_fin: Option<i64>,
     receive_capacity: u64,
+    /// Bytes drained in the current autotune window and
+    /// its start; growth keys on cumulative drain, not one
+    /// read call's size.
+    rx_drained_window: u64,
+    rx_drained_since_ms: u64,
     published_edge: i64, // rcv offset edge advertised
     ack_pending: usize,
     ack_deadline_ms: Option<u64>,
@@ -903,6 +908,8 @@ impl TcpEngine {
             rx_consumed: 0,
             peer_fin: None,
             receive_capacity,
+            rx_drained_window: 0,
+            rx_drained_since_ms: now_ms,
             published_edge: receive_capacity as i64,
             ack_pending: 0,
             ack_deadline_ms: None,
@@ -2294,7 +2301,20 @@ impl TcpEngine {
                 MemoryPressure::Critical => params.receive_base,
             }
             .min(0xffffu64 << LOCAL_WINDOW_SHIFT);
-            if total as u64 >= conn.receive_capacity / 2 && conn.receive_capacity < limit {
+            // Cumulative drain within a short window counts
+            // toward growth: keying on a single read froze
+            // capacity when the caller's read size was below
+            // half the capacity (window/RTT throughput cap
+            // on high-latency links).
+            if now_ms.saturating_sub(conn.rx_drained_since_ms) > 100 {
+                conn.rx_drained_window = 0;
+                conn.rx_drained_since_ms = now_ms;
+            }
+            conn.rx_drained_window += total as u64;
+            while conn.rx_drained_window >= conn.receive_capacity / 2
+                && conn.receive_capacity < limit
+            {
+                conn.rx_drained_window -= conn.receive_capacity / 2;
                 conn.receive_capacity = (conn.receive_capacity * 2).min(limit);
             }
             // Publish a larger edge (never shrink the edge).
@@ -3689,5 +3709,27 @@ mod tests {
         // Critical pressure shrinks back to base.
         e.set_memory_pressure(MemoryPressure::Critical);
         assert_eq!(e.receive_capacity(id), 64 << 10);
+    }
+
+    #[test]
+    fn receive_growth_keys_on_cumulative_drain_not_read_size() {
+        // Device iperf3 uplink cap: growth required one read
+        // >= capacity/2, so a caller reading in small chunks
+        // froze the advertised window (throughput =
+        // window/RTT). Small reads within the autotune
+        // window must accumulate toward growth.
+        let (mut e, id, isn) = established();
+        assert_eq!(e.receive_capacity(id), 64 << 10);
+        let data = client_packet(1001, isn + 1, FLAG_ACK, 65535, &[], &vec![3u8; 60_000], 0);
+        e.input(&data, 20);
+        let mut total = 0;
+        for _ in 0..15 {
+            total += e.read(id, 4096, 30).len();
+        }
+        assert_eq!(total, 60_000);
+        assert!(
+            e.receive_capacity(id) > 64 << 10,
+            "cumulative small reads grow capacity"
+        );
     }
 }

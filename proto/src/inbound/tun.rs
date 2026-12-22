@@ -1188,16 +1188,28 @@ async fn bridge_flow(
         return;
     };
 
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     let mut stack_eof = false;
     let mut upstream_eof = false;
     while !upstream_eof {
         tokio::select! {
             chunk = from_stack.recv(), if !stack_eof => {
                 match chunk {
-                    Some(data) if !data.is_empty() => {
+                    Some(mut data) if !data.is_empty() => {
+                        // Coalesce already-queued chunks into
+                        // one upstream write (up to 256 KiB).
+                        while data.len() < 256 * 1024 {
+                            match from_stack.try_recv() {
+                                Ok(more) if !more.is_empty() => data.extend_from_slice(&more),
+                                Ok(_) => { stack_eof = true; break; }
+                                Err(_) => break,
+                            }
+                        }
                         if upstream.write_all(&data).await.is_err() {
                             break;
+                        }
+                        if stack_eof {
+                            let _ = upstream.shutdown().await;
                         }
                     }
                     _ => {
@@ -1589,9 +1601,27 @@ async fn run_stack(
                     engine_tcp.close_write(conn, now_ms);
                     flow.close_write_sent = true;
                 }
-                // Engine -> bridge (chunk move, no copy).
+                // Engine -> bridge. Read up to 1 MiB: receive
+                // capacity autotuning doubles only when one
+                // drain reaches half the capacity, so a 256 KiB
+                // read cap froze the advertised window near
+                // 1 MiB and capped throughput at window/RTT on
+                // high-latency Wi-Fi (device iperf3: 19.7 vs
+                // 50.5 Mbps bare). Segment-sized chunks are
+                // coalesced to 64 KiB so the bridge does one
+                // upstream write per chunk instead of per MSS.
                 if flow.pending_read.is_empty() && engine_tcp.read_ready_len(conn) > 0 {
-                    flow.pending_read = engine_tcp.read_chunks(conn, 256 * 1024, now_ms).into();
+                    let chunks = engine_tcp.read_chunks(conn, 1024 * 1024, now_ms);
+                    let mut merged: Vec<u8> = Vec::new();
+                    for chunk in chunks {
+                        if !merged.is_empty() && merged.len() + chunk.len() > 64 * 1024 {
+                            flow.pending_read.push_back(std::mem::take(&mut merged));
+                        }
+                        merged.extend_from_slice(&chunk);
+                    }
+                    if !merged.is_empty() {
+                        flow.pending_read.push_back(merged);
+                    }
                 }
                 while let Some(chunk) = flow.pending_read.pop_front() {
                     match flow.to_bridge.try_send(chunk) {
