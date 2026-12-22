@@ -1022,9 +1022,9 @@ are pending regeneration (SBR option/ checkout deleted).
 - `naive.go`: see table / N6.
 - `outbound.go`: BindAddress CIDR (above).
 - `rule.go` / `rule_dns.go`: protocol enum +wireguard,
-  +tailscale-disco (done); +gateway_mac_address (修复中).
+  +tailscale-disco (done); +gateway_mac_address (landed, CI pending).
 - `rule_action.go`: tls_fragment bool -> TLSFragment enum,
-  tls_record_fragment legacy-merged (route side 修复中);
+  tls_record_fragment legacy-merged (route side landed, CI pending);
   sniff enum (done); resolve route_only (done).
 - `rule_nested.go`: legacy route-action key set follows
   the fragment merge; no new keys.
@@ -1087,23 +1087,23 @@ not folded into 17. NOT zero.
 ### Beta.4 new gaps (separate from the 17)
 
 - N1 gateway_mac_address condition + matcher data source
-  (route + DNS rules). 修复中 (parallel line).
+  (route + DNS rules). landed in migration merge, CI pending.
 - N2 connection_rotation_interval on http_client, http
   outbound, masque-client, naive + HTTP/1 rejection.
-  修复中 (parallel line).
-- N3 TLS fragment disorder transport; route action
-  `tls_fragment` string methods segment/disorder/record
-  (currently bool-only, string = type error). 修复中
-  (parallel line). tls.fragment disorder is explicit
-  error today, never silent.
+  landed in migration merge, CI pending.
+- N3 TLS fragment disorder transport + route action
+  `tls_fragment` string methods: landed (9f61a5a), CI pending.
+  Disorder = TTL-1 first byte + restore (Linux/Android);
+  loopback-verified bytes/TTL only, middlebox/device unverified.
 - N4 inet4/6_bind_address CIDR prefix form + pool
-  semantics. 修复中 (parallel line).
+  semantics. landed in migration merge, CI pending.
 - N5 users[].address prefix pools: ikev2/openvpn accept,
   masque/sstp prefix semantics + BuildVPNAddressPools
   validation (masked, in-pool, non-overlapping, username
-  required). 修复中 (parallel line).
-- N6 naive connection_receive_window key missing
-  (unknown-field error); rotation under N2.
+  required). landed in migration merge, CI pending.
+- N6 naive connection_receive_window: landed (9f61a5a,
+  stream window retained per beta.4 — not deleted upstream);
+  rotation under N2.
   quic_session_receive_window is deprecated-accepted
   upstream, ours matches; no deletion to follow.
 - N7 ccm/ocm: official removed with explicit error; ours
@@ -1111,13 +1111,13 @@ not folded into 17. NOT zero.
   follow removal (explicit "removed" error) or retain as
   documented superset. Until decided it is a real
   difference vs beta.4, tied to S8.
-- N8 SSTP field set vs beta.4 option/sstp.go: official
-  `auth_methods` (ours: non-official `authentication`),
-  client `host`/`identity`/`eap_tls`/`mppe`, server
-  `search_domains`/`wins`/`eap_tls`/`mppe` missing; our
-  sstp-client `address` is non-official. Batch 12 had
-  recorded the field set as unverified; now verified
-  divergent.
+- N8 SSTP field set: aligned (8d10981) — auth_methods
+  (legacy `authentication` alias retained), client
+  host/identity/eap_tls/mppe, server
+  search_domains/wins/eap_tls/mppe, chap/mschap/eap-md5
+  implemented; peap/eap-tls auth and search_domains
+  DHCP-Inform push explicit-error at start; sstp-client
+  `address` retained superset. CI pending, device unverified.
 - N9 legacy DNS fakeip/server error text missing the
   migration URL suffix (beta.4 URL is `/en/docs/...`).
 - N10 PARITY.md field counts pending regeneration
