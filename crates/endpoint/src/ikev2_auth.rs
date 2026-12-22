@@ -22,6 +22,14 @@ use sha1::Digest as _;
 // ---- PEM loading (option/ikev2.go certificate/key fields) ----
 
 fn read_source(inline: &[String], path: &str, what: &str) -> Result<Option<String>, CoreError> {
+    // D-04: official materialSource rejects inline + path
+    // together instead of silently taking the inline value
+    // (a stale inline cert shadowing the rotated file).
+    if !inline.is_empty() && !path.is_empty() {
+        return Err(msg(format!(
+            "ikev2: {what} inline value and path are mutually exclusive"
+        )));
+    }
     if !inline.is_empty() {
         return Ok(Some(inline.join("\n")));
     }
@@ -1717,5 +1725,18 @@ CFofakmb1mV44posjDi5Oseb
             signed,
         )
         .is_err());
+    }
+    #[test]
+    fn inline_and_path_are_mutually_exclusive() {
+        // D-04: official materialSource.
+        let err = load_certificates(
+            &["-----BEGIN CERTIFICATE-----".to_string()],
+            "/tmp/cert.pem",
+            "server",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("mutually exclusive"), "{err}");
+        assert!(load_key_der(&["key".to_string()], "/tmp/key.pem", "client").is_err());
     }
 }
