@@ -12,6 +12,12 @@ pub(crate) struct ServiceInner {
     pub(crate) config: String,
     pub(crate) callbacks: SbPlatformCallbacks,
     pub(crate) engine: Option<Arc<Engine>>,
+    /// True when `engine` is a pre-start preview built for
+    /// snapshots/selection (E18): start drops and rebuilds
+    /// it so host side effects (local-DNS probe, hooks for
+    /// the running generation) happen at start, not at the
+    /// first read-only snapshot.
+    pub(crate) engine_preview: bool,
     pub(crate) runtime: Option<tokio::runtime::Runtime>,
     pub(crate) tun_handles: HashMap<String, proto::inbound::tun::TunHandle>,
     pub(crate) listen_addrs: HashMap<String, std::net::SocketAddr>,

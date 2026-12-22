@@ -5,10 +5,54 @@
 use super::*;
 
 impl ServiceInner {
+    /// Engine for snapshots and pre-start selection. A
+    /// preview engine is built on first use so groups/
+    /// outbounds/status work while stopped, but it must
+    /// not probe the host (local_dns_raw) or otherwise act
+    /// like a started service (E18): local-DNS installation
+    /// is deferred to start, which rebuilds the engine.
     pub(crate) fn ensure_engine(&mut self) -> Result<Arc<Engine>, String> {
         if let Some(engine) = &self.engine {
             return Ok(engine.clone());
         }
+        self.build_engine(true)
+    }
+
+    /// Engine for start: a preview engine is dropped and
+    /// rebuilt (carrying clash mode and selector choices
+    /// over), so the running generation gets fresh hooks,
+    /// a fresh host gate, and the local-DNS probe exactly
+    /// once at start.
+    pub(crate) fn ensure_engine_for_start(&mut self) -> Result<Arc<Engine>, String> {
+        if self.engine_preview {
+            if let Some(preview) = self.engine.take() {
+                let mode = preview.clash_mode();
+                let selections: Vec<(String, String)> = preview
+                    .groups_info()
+                    .into_iter()
+                    .filter_map(|group| group.selected.map(|member| (group.tag, member)))
+                    .collect();
+                if let Some(gate) = &self.host_gate {
+                    gate.close();
+                }
+                drop(preview);
+                let engine = self.build_engine(false)?;
+                if engine.clash_mode() != mode {
+                    engine.set_clash_mode(&mode);
+                }
+                for (group, member) in selections {
+                    let _ = engine.select(&group, &member);
+                }
+                return Ok(engine);
+            }
+        }
+        if let Some(engine) = &self.engine {
+            return Ok(engine.clone());
+        }
+        self.build_engine(false)
+    }
+
+    fn build_engine(&mut self, preview: bool) -> Result<Arc<Engine>, String> {
         let options = option::parse(&self.config).map_err(|e| e.to_string())?;
         let engine = Engine::new(options);
         // libbox host: a platform interface is present, so
@@ -20,9 +64,12 @@ impl ServiceInner {
         let gate = HostGate::new();
         self.host_gate = Some(gate.clone());
         self.install_hooks(&engine, &gate);
-        self.install_local_dns(&engine, &gate);
+        if !preview {
+            self.install_local_dns(&engine, &gate);
+        }
         engine.set_host_environment(self.host_environment.clone());
         self.engine = Some(engine.clone());
+        self.engine_preview = preview;
         Ok(engine)
     }
 
@@ -311,7 +358,7 @@ impl ServiceInner {
                 .map_err(|e| format!("startup stage working-directory: set failed: {e}"))?;
         }
         let engine = self
-            .ensure_engine()
+            .ensure_engine_for_start()
             .map_err(|e| format!("startup stage engine-create: {e}"))?;
         engine.logger().log_tagged(
             common::LogLevel::Info, "ffi",
@@ -441,6 +488,7 @@ impl ServiceInner {
                 // drop it so the next start is clean (libbox
                 // StartOrReloadService builds a new instance).
                 self.engine = None;
+                self.engine_preview = false;
                 if timeouts.is_empty() {
                     Err(error.to_string())
                 } else {
@@ -634,6 +682,7 @@ impl ServiceInner {
         // CloseService destroys the instance; selections persist
         // only through cache_file (upstream behavior).
         self.engine = None;
+        self.engine_preview = false;
         // From here residual work (tasks past the bounded
         // waits, spawn_blocking, detached threads) must not
         // call host callbacks, the event sink/session, the
@@ -864,6 +913,81 @@ mod lifecycle_tests {
 
         // SAFETY: service destroyed once; then reclaim counter.
         unsafe { impl_service_destroy(service) };
+        drop(unsafe { Box::from_raw(counter) });
+    }
+
+    unsafe extern "C" fn count_local_dns_raw(user_data: *mut c_void) -> i32 {
+        // SAFETY: user_data is the AtomicUsize the test
+        // leaked for the service lifetime.
+        unsafe { &*(user_data as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
+        -1
+    }
+
+    /// E18: a read-only snapshot on a stopped service
+    /// built the engine and probed the host local-DNS
+    /// callback; that side effect belongs to start.
+    /// Pre-start selector choices carry over the rebuild.
+    #[test]
+    fn snapshot_preview_does_not_probe_host() {
+        let counter = Box::into_raw(Box::new(AtomicUsize::new(0)));
+        let callbacks = SbPlatformCallbacks {
+            user_data: counter as *mut c_void,
+            local_dns_raw: Some(count_local_dns_raw),
+            ..Default::default()
+        };
+        let config = CString::new(
+            r#"{"outbounds":[{"type":"direct","tag":"a"},{"type":"direct","tag":"b"},
+                {"type":"selector","tag":"sel","outbounds":["a","b"],"default":"a"}]}"#,
+        )
+        .unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: config/callbacks/err valid for the call.
+        let service = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
+        assert!(!service.is_null(), "service create failed");
+        // Snapshot + pre-start selection (preview engine).
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: service from create, out/err valid.
+        assert_eq!(
+            unsafe { impl_status(service, &mut out, &mut err) },
+            SBFFI_OK
+        );
+        // SAFETY: out string handed out by the impl.
+        unsafe { impl_free_string(out) };
+        let group = CString::new("sel").unwrap();
+        let member = CString::new("b").unwrap();
+        // SAFETY: service/strings/err valid for the call.
+        assert_eq!(
+            unsafe { impl_select_outbound(service, group.as_ptr(), member.as_ptr(), &mut err) },
+            SBFFI_OK
+        );
+        // SAFETY: counter outlives the service.
+        assert_eq!(
+            unsafe { &*counter }.load(Ordering::SeqCst),
+            0,
+            "snapshot/selection probed the host local-DNS callback"
+        );
+        // SAFETY: service from create, err valid.
+        assert_eq!(unsafe { impl_service_start(service, &mut err) }, SBFFI_OK);
+        // SAFETY: counter outlives the service.
+        assert!(
+            unsafe { &*counter }.load(Ordering::SeqCst) >= 1,
+            "start must install local DNS (probe the host)"
+        );
+        // Selection survived the preview rebuild.
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: service from create, out/err valid.
+        assert_eq!(
+            unsafe { impl_groups(service, &mut out, &mut err) },
+            SBFFI_OK
+        );
+        // SAFETY: out string handed out by the impl.
+        let groups = unsafe { CStr::from_ptr(out) }.to_string_lossy().to_string();
+        assert!(groups.contains("\"selected\":\"b\""), "groups: {groups}");
+        // SAFETY: out from impl; service destroyed once.
+        unsafe {
+            impl_free_string(out);
+            impl_service_destroy(service);
+        }
         drop(unsafe { Box::from_raw(counter) });
     }
 

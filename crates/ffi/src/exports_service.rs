@@ -48,6 +48,7 @@ pub(crate) unsafe fn impl_service_create_with_code(
                 config,
                 callbacks,
                 engine: None,
+                engine_preview: false,
                 runtime: None,
                 tun_handles: HashMap::new(),
                 listen_addrs: HashMap::new(),
