@@ -854,10 +854,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let plan_for = |tag: &str| RoutePlan {
-            decision: Some(RouteDecision::Outbound(tag.into())),
-            ..Default::default()
-        };
+        let plan_for = |tag: &str| RoutePlan::terminal(RouteDecision::Outbound(tag.into()));
         let mut flow = target("example.com");
         flow.meta.route_only_destination_ips = vec!["203.0.113.7".parse().unwrap()];
         engine.promote_route_only_addresses(&mut flow, &plan_for("direct"));
