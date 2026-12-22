@@ -175,8 +175,7 @@ impl Engine {
                 let mut tls = client.tls.clone().unwrap_or_default();
                 tls.enabled = true;
                 tls.alpn = alpn.iter().map(|a| a.to_string()).collect();
-                let (stream, negotiated) =
-                    transport::tls::tls_wrap_alpn(stream, &tls, host).await?;
+                let (stream, negotiated) = tls::tls::tls_wrap_alpn(stream, &tls, host).await?;
                 Ok((stream, negotiated))
             }
             None => Ok((stream, None)),

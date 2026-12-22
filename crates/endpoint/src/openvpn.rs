@@ -1025,7 +1025,7 @@ fn parse_pem_key(lines: &[String], path: &str, expected_type: &str) -> Result<Ve
         text = std::fs::read_to_string(path)
             .map_err(|e| msg(format!("openvpn: read control wrap key: {e}")))?;
     }
-    let blocks = transport::tls::pem_blocks(&text, expected_type);
+    let blocks = tls::tls::pem_blocks(&text, expected_type);
     blocks.into_iter().next().ok_or_else(|| {
         msg(format!(
             "openvpn: invalid pem content (want {expected_type})"
@@ -2439,7 +2439,7 @@ fn auth_name(auth: Auth) -> &'static str {
 }
 
 fn pem_blocks(pem: &str) -> Vec<Vec<u8>> {
-    transport::tls::pem_blocks(pem, "")
+    tls::tls::pem_blocks(pem, "")
 }
 
 fn read_pem_source(lines: &[String], path: &str) -> Result<Option<String>, CoreError> {
@@ -2463,7 +2463,7 @@ fn client_tls_config(tls: &OpenVpnTlsOptions) -> Result<Arc<rustls::ClientConfig
     let ca_pem = read_pem_source(&tls.certificate, &tls.certificate_path)?;
     match &ca_pem {
         Some(pem) => {
-            for der in transport::tls::pem_blocks(pem, "CERTIFICATE") {
+            for der in tls::tls::pem_blocks(pem, "CERTIFICATE") {
                 roots
                     .add(rustls::pki_types::CertificateDer::from(der))
                     .map_err(|e| msg(format!("openvpn tls CA: {e}")))?;
@@ -2471,8 +2471,7 @@ fn client_tls_config(tls: &OpenVpnTlsOptions) -> Result<Arc<rustls::ClientConfig
         }
         None => {
             // Top-level certificate store pool.
-            roots =
-                transport::cert_store::root_cert_store(&transport::cert_store::default_roots()?);
+            roots = tls::cert_store::root_cert_store(&tls::cert_store::default_roots()?);
         }
     }
     let builder = builder.with_root_certificates(roots);
@@ -2481,7 +2480,7 @@ fn client_tls_config(tls: &OpenVpnTlsOptions) -> Result<Arc<rustls::ClientConfig
     let mut config = match (client_cert, client_key) {
         (Some(cert_pem), Some(key_pem)) => {
             let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
-                transport::tls::pem_blocks(&cert_pem, "CERTIFICATE")
+                tls::tls::pem_blocks(&cert_pem, "CERTIFICATE")
                     .into_iter()
                     .map(rustls::pki_types::CertificateDer::from)
                     .collect();
@@ -2514,7 +2513,7 @@ fn server_tls_config(tls: &OpenVpnTlsOptions) -> Result<Arc<rustls::ServerConfig
     let key_pem = read_pem_source(&tls.key, &tls.key_path)?
         .ok_or_else(|| msg("openvpn-server: missing tls.key"))?;
     let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
-        transport::tls::pem_blocks(&cert_pem, "CERTIFICATE")
+        tls::tls::pem_blocks(&cert_pem, "CERTIFICATE")
             .into_iter()
             .map(rustls::pki_types::CertificateDer::from)
             .collect();
@@ -2535,7 +2534,7 @@ fn server_tls_config(tls: &OpenVpnTlsOptions) -> Result<Arc<rustls::ServerConfig
     let builder = match client_ca {
         Some(pem) => {
             let mut roots = rustls::RootCertStore::empty();
-            for der in transport::tls::pem_blocks(&pem, "CERTIFICATE") {
+            for der in tls::tls::pem_blocks(&pem, "CERTIFICATE") {
                 roots
                     .add(rustls::pki_types::CertificateDer::from(der))
                     .map_err(|e| msg(format!("openvpn tls client CA: {e}")))?;
@@ -2616,7 +2615,7 @@ fn parse_dynamic_challenge(reply: &str) -> Option<DynamicChallenge> {
     let state_id = parts.next()?.to_string();
     let username_b64 = parts.next()?;
     let text = parts.next()?.trim_end_matches('\0').to_string();
-    let username = transport::tls::base64_decode(username_b64)
+    let username = tls::tls::base64_decode(username_b64)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
     Some(DynamicChallenge {
@@ -2866,11 +2865,11 @@ fn parse_dynamic_marker(text: &str) -> Option<DynamicChallenge> {
     let rest = text.strip_prefix("openvpn-dynamic-challenge:")?;
     let mut parts = rest.splitn(4, ':');
     let state_id = parts.next()?.to_string();
-    let username = transport::tls::base64_decode(parts.next()?)
+    let username = tls::tls::base64_decode(parts.next()?)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
     let echo = parts.next()? == "1";
-    let text = transport::tls::base64_decode(parts.next()?)
+    let text = tls::tls::base64_decode(parts.next()?)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
     Some(DynamicChallenge {

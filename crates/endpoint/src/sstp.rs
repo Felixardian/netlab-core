@@ -2525,13 +2525,13 @@ fn eap_tls_pem_problems(
     paths: &[String],
     kind: &str,
 ) {
-    if !inline.is_empty() && transport::tls::pem_blocks(&inline.join("\n"), kind).is_empty() {
+    if !inline.is_empty() && tls::tls::pem_blocks(&inline.join("\n"), kind).is_empty() {
         problems.push(format!("eap_tls.{field}: invalid {kind} PEM"));
     }
     for path in paths.iter().filter(|path| !path.is_empty()) {
         match std::fs::read_to_string(path) {
             Ok(pem) => {
-                if transport::tls::pem_blocks(&pem, kind).is_empty() {
+                if tls::tls::pem_blocks(&pem, kind).is_empty() {
                     problems.push(format!("eap_tls.{field}: invalid {kind} PEM in {path}"));
                 }
             }
@@ -2621,7 +2621,7 @@ pub async fn start_client(
         tls.alpn = vec!["http/1.1".to_string()];
     }
     let (stream, cert_der) =
-        transport::tls::tls_wrap_peer_certificate(stream, &tls, &options.server).await?;
+        tls::tls::tls_wrap_peer_certificate(stream, &tls, &options.server).await?;
     let mut conn = SstpConn {
         stream,
         buffer: Vec::new(),
@@ -2797,7 +2797,7 @@ fn server_cert_der(options: &SstpServerOptions) -> Result<Vec<u8>, CoreError> {
     } else {
         return Err(msg("sstp-server: missing tls certificate"));
     };
-    transport::tls::pem_blocks(&pem, "CERTIFICATE")
+    tls::tls::pem_blocks(&pem, "CERTIFICATE")
         .into_iter()
         .next()
         .ok_or_else(|| msg("sstp-server: failed to parse tls certificate"))
@@ -2813,7 +2813,7 @@ pub async fn start_server(
     validate_server(&tag, &options)?;
     let cert_der = server_cert_der(&options)?;
     let tls = options.tls.clone().unwrap();
-    let tls_config = transport::tls::tls_server_config(&tls, &["http/1.1"])?;
+    let tls_config = tls::tls::tls_server_config(&tls, &["http/1.1"])?;
     let addresses: Vec<(IpAddr, u8)> = options
         .address
         .iter()
@@ -2919,7 +2919,7 @@ async fn serve_connection(
     sessions: ServerSessions,
     pool: Arc<Mutex<AddressPool>>,
 ) -> Result<(), CoreError> {
-    let stream = transport::tls::tls_accept(tcp, tls_config, Some(HANDSHAKE_TIMEOUT)).await?;
+    let stream = tls::tls::tls_accept(tcp, tls_config, Some(HANDSHAKE_TIMEOUT)).await?;
     let mut conn = SstpConn {
         stream,
         buffer: Vec::new(),
@@ -3471,9 +3471,12 @@ mod tests {
             address: vec!["10.8.0.1/24".into()],
             dns: vec!["10.8.0.53".into()],
             tls: Some(option::InboundTlsOptions {
-                enabled: true,
-                certificate: vec![cert_pem],
-                key: vec![key_pem],
+                inner: common::InboundTlsOptions {
+                    enabled: true,
+                    certificate: vec![cert_pem],
+                    key: vec![key_pem],
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
             ..Default::default()

@@ -139,7 +139,7 @@ async fn tailscale_mock_endpoint_dns_and_cert() {
     // mock.ts.net; SNI is required and must match.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let provider = loop {
-        if let Some(provider) = transport::cert_provider::lookup("ts-cert") {
+        if let Some(provider) = tls::cert_provider::lookup("ts-cert") {
             if provider.resolve(Some("mock.ts.net"), &[]).is_some() {
                 break provider;
             }

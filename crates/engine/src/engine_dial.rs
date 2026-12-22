@@ -140,7 +140,7 @@ impl Engine {
             .ok_or_else(|| msg("route: no terminal decision"))?
         {
             RouteDecision::Outbound(leaf) => {
-                let route_tls = transport::tls::RouteTlsFragment {
+                let route_tls = tls::tls::RouteTlsFragment {
                     fragment: target.meta.tls_fragment,
                     record_fragment: target.meta.tls_record_fragment,
                     disorder_fragment: target.meta.tls_disorder_fragment,
@@ -154,7 +154,7 @@ impl Engine {
                         network_strategy: target.meta.route_network_strategy.clone(),
                         fallback_delay: target.meta.route_fallback_delay,
                     },
-                    transport::tls::with_route_tls_fragment(
+                    tls::tls::with_route_tls_fragment(
                         route_tls.clone(),
                         Box::pin(self.dial_leaf(&leaf, target, 0)),
                     ),
@@ -175,7 +175,7 @@ impl Engine {
                 // TLS dial (direct outbound) wraps the
                 // returned stream: the user's own
                 // ClientHello gets the decoy injection.
-                let stream = transport::tls::wrap_route_spoof(stream, &route_tls)?;
+                let stream = tls::tls::wrap_route_spoof(stream, &route_tls)?;
                 Ok(self.track_connection(stream, target, &leaf, plan.matched_rule))
             }
             RouteDecision::Reject { .. } => {
@@ -206,7 +206,7 @@ impl Engine {
             return self.dial(target).await;
         };
         self.urltest_touch();
-        let route_tls = transport::tls::RouteTlsFragment {
+        let route_tls = tls::tls::RouteTlsFragment {
             fragment: target.meta.tls_fragment,
             record_fragment: target.meta.tls_record_fragment,
             disorder_fragment: target.meta.tls_disorder_fragment,
@@ -220,7 +220,7 @@ impl Engine {
                 network_strategy: target.meta.route_network_strategy.clone(),
                 fallback_delay: target.meta.route_fallback_delay,
             },
-            transport::tls::with_route_tls_fragment(
+            tls::tls::with_route_tls_fragment(
                 route_tls.clone(),
                 Box::pin(self.dial_leaf(leaf, target, 0)),
             ),
@@ -237,7 +237,7 @@ impl Engine {
             );
             error
         })?;
-        let stream = transport::tls::wrap_route_spoof(stream, &route_tls)?;
+        let stream = tls::tls::wrap_route_spoof(stream, &route_tls)?;
         let stream = self.track_connection(stream, target, leaf, matched_rule);
         Ok(self.wrap_group_stream(stream, groups, true))
     }

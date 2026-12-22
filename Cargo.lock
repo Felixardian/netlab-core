@@ -5015,6 +5015,7 @@ dependencies = [
  "sing-box-platform",
  "sing-box-proto",
  "sing-box-runtime",
+ "sing-box-tls",
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
@@ -5025,6 +5026,7 @@ dependencies = [
 name = "sing-box-common"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "libc",
  "thiserror 2.0.21",
  "tokio",
@@ -5064,6 +5066,7 @@ dependencies = [
  "sing-box-option",
  "sing-box-platform",
  "sing-box-runtime",
+ "sing-box-tls",
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
@@ -5105,6 +5108,7 @@ dependencies = [
  "sing-box-platform",
  "sing-box-proto",
  "sing-box-runtime",
+ "sing-box-tls",
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
@@ -5200,6 +5204,7 @@ dependencies = [
  "sing-box-option",
  "sing-box-platform",
  "sing-box-runtime",
+ "sing-box-tls",
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
@@ -5215,15 +5220,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "sing-box-tls"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "boring",
+ "boring-sys",
+ "brotli",
+ "chacha20poly1305 0.10.1",
+ "getrandom 0.3.4",
+ "libc",
+ "ml-kem",
+ "openssl",
+ "openssl-sys",
+ "p256 0.13.2",
+ "p384 0.13.1",
+ "p521 0.13.3",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "sha2 0.10.9",
+ "sing-box-common",
+ "sing-box-option",
+ "sing-box-runtime",
+ "tokio",
+ "tokio-boring",
+ "tokio-openssl",
+ "tokio-rustls",
+ "x25519-dalek 2.0.1",
+]
+
+[[package]]
 name = "sing-box-transport"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
  "blake2 0.10.6",
- "boring",
- "boring-sys",
- "brotli",
  "bytes",
  "chacha20 0.9.1",
  "chacha20poly1305 0.10.1",
@@ -5234,8 +5268,6 @@ dependencies = [
  "http",
  "libc",
  "ml-kem",
- "openssl",
- "openssl-sys",
  "p256 0.13.2",
  "p384 0.13.1",
  "p521 0.13.3",
@@ -5254,9 +5286,8 @@ dependencies = [
  "sing-box-option",
  "sing-box-platform",
  "sing-box-runtime",
+ "sing-box-tls",
  "tokio",
- "tokio-boring",
- "tokio-openssl",
  "tokio-rustls",
  "x25519-dalek 2.0.1",
 ]

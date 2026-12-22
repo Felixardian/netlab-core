@@ -1463,7 +1463,7 @@ pub async fn read_vmess_addrport(stream: &mut BoxStream) -> Result<UdpAddr, Core
 }
 
 pub fn base64_decode_loose(s: &str) -> Vec<u8> {
-    transport::tls::base64_decode(s).unwrap_or_default()
+    tls::tls::base64_decode(s).unwrap_or_default()
 }
 
 pub fn check_users(users: &[option::User], username: &str, password: &str) -> bool {
@@ -1485,7 +1485,7 @@ pub fn ip_of(addr: SocketAddr) -> IpAddr {
 /// REALITY inbound accept when tls.reality.enabled: dial the
 /// handshake destination with its DialerOptions (detour /
 /// domain_resolver error at option parse) and mirror via
-/// transport::tls13::reality_accept.
+/// tls::tls13::reality_accept.
 async fn accept_reality(
     stream: BoxStream,
     tls: &option::InboundTlsOptions,
@@ -1493,7 +1493,7 @@ async fn accept_reality(
     // REALITY is a TLS 1.3 handshake; an explicit TLS 1.0/1.1
     // range cannot be honored here (the legacy backend does
     // not cover REALITY), so error instead of ignoring it.
-    if transport::tls::legacy_version_requested(&tls.min_version, &tls.max_version) {
+    if tls::tls::legacy_version_requested(&tls.min_version, &tls.max_version) {
         return Err(msg(
             "tls: min_version/max_version 1.0/1.1 cannot be combined with reality (legacy TLS backend)",
         ));
@@ -1502,8 +1502,8 @@ async fn accept_reality(
     // REALITY server is TLS-1.3-only: inbound min/max bounds
     // are pre-checked before dialing the handshake dest
     // (previously they were ignored on this entry).
-    transport::tls_dispatch::resolve_reality_server_versions(&tls.min_version, &tls.max_version)?;
-    let private_key = transport::tls::base64_decode_url(reality.private_key.trim())
+    tls::tls_dispatch::resolve_reality_server_versions(&tls.min_version, &tls.max_version)?;
+    let private_key = tls::tls::base64_decode_url(reality.private_key.trim())
         .filter(|k| k.len() == 32)
         .ok_or_else(|| msg("reality: invalid private_key"))?;
     let mut short_ids: Vec<[u8; 8]> = Vec::new();
@@ -1511,7 +1511,7 @@ async fn accept_reality(
         short_ids.push([0u8; 8]);
     }
     for value in &reality.short_id {
-        let decoded = transport::tls13::decode_hex(value)
+        let decoded = tls::tls13::decode_hex(value)
             .filter(|d| d.len() <= 8)
             .ok_or_else(|| msg(format!("reality: decode short_id: {value}")))?;
         let mut short_id = [0u8; 8];
@@ -1534,7 +1534,7 @@ async fn accept_reality(
     )
     .await
     .map_err(|e| msg(format!("reality: failed to dial dest: {e}")))?;
-    let config = transport::tls13::RealityServerConfig {
+    let config = tls::tls13::RealityServerConfig {
         server_name: tls.server_name.clone().unwrap_or_default(),
         alpn: tls.alpn.clone(),
         private_key: private_key.as_slice().try_into().unwrap(),
@@ -1544,7 +1544,7 @@ async fn accept_reality(
             .as_deref()
             .and_then(option::parse_duration),
     };
-    transport::tls13::reality_accept(stream, &config, Box::pin(dest)).await
+    tls::tls13::reality_accept(stream, &config, Box::pin(dest)).await
 }
 
 fn reality_enabled(tls: &Option<option::InboundTlsOptions>) -> bool {
@@ -1584,10 +1584,9 @@ async fn accept_tls_inner(
                 .as_deref()
                 .and_then(option::parse_duration);
             // tls_accept_options also handles server ECH
-            // (tls.ech.enabled, transport::ech_server).
+            // (tls.ech.enabled, tls::ech_server).
             let (stream, _alpn) =
-                transport::ech_server::tls_accept_options(stream, tls, default_alpn, timeout)
-                    .await?;
+                tls::ech_server::tls_accept_options(stream, tls, default_alpn, timeout).await?;
             Ok(stream)
         }
         _ => Err(msg(format!(
@@ -1626,7 +1625,7 @@ async fn accept_tls_alpn_inner(
                 .handshake_timeout
                 .as_deref()
                 .and_then(option::parse_duration);
-            transport::ech_server::tls_accept_options(stream, tls, default_alpn, timeout).await
+            tls::ech_server::tls_accept_options(stream, tls, default_alpn, timeout).await
         }
         _ => Err(msg(format!(
             "{what}: tls.enabled is required (official inbound requires TLS)"
@@ -1675,7 +1674,7 @@ async fn accept_tls_optional_alpn_inner(
                 .handshake_timeout
                 .as_deref()
                 .and_then(option::parse_duration);
-            transport::ech_server::tls_accept_options(stream, tls, default_alpn, timeout).await
+            tls::ech_server::tls_accept_options(stream, tls, default_alpn, timeout).await
         }
         _ => Ok((stream, None)),
     }
@@ -1770,7 +1769,7 @@ async fn accept_websocket_inner(
             match uri.strip_prefix(expected.as_str()) {
                 Some(rest) if max_early_data > 0 => {
                     if !rest.is_empty() {
-                        early = transport::tls::base64_decode_url(rest)
+                        early = tls::tls::base64_decode_url(rest)
                             .ok_or_else(|| msg("websocket: decode early data failed"))?;
                     }
                 }
@@ -1794,7 +1793,7 @@ async fn accept_websocket_inner(
         }
         if let Some(value) = header_value(&head, early_data_header_name) {
             if !value.is_empty() {
-                early = transport::tls::base64_decode_url(value)
+                early = tls::tls::base64_decode_url(value)
                     .ok_or_else(|| msg("websocket: decode early data failed"))?;
             }
         }

@@ -141,7 +141,7 @@ async fn proxy_inner(
             alpn: vec!["http/1.1".into()],
             ..Default::default()
         };
-        stream = transport::tls::tls_wrap(stream, &tls, &target.host).await?;
+        stream = tls::tls::tls_wrap(stream, &tls, &target.host).await?;
     }
     stream.write_all(head.as_bytes()).await?;
     if !request.body.is_empty() {

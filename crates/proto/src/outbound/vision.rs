@@ -214,7 +214,7 @@ fn starts_app_data(data: &[u8]) -> bool {
 }
 
 fn padding_block(uuid: Option<&[u8; 16]>, command: u8, content: &[u8], is_tls: bool) -> Vec<u8> {
-    let rand = transport::tls13::rand_bytes(2);
+    let rand = tls::tls13::rand_bytes(2);
     let padding_len = if content.len() < 900 && is_tls {
         900 - content.len() + ((rand[0] as usize * 256 + rand[1] as usize) % 500)
     } else {

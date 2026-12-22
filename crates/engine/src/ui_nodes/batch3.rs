@@ -925,8 +925,8 @@ impl HttpTransport for DirectHttpTransport {
             .with_safe_default_protocol_versions()
             .map_err(|_| NetError::Failed)?
             .with_root_certificates(
-                transport::cert_store::default_roots()
-                    .map(|der| transport::cert_store::root_cert_store(&der))
+                tls::cert_store::default_roots()
+                    .map(|der| tls::cert_store::root_cert_store(&der))
                     .unwrap_or_else(|_| rustls::RootCertStore::empty()),
             )
             .with_no_client_auth();

@@ -292,11 +292,11 @@ impl Engine {
     }
 
     /// ECH DNS-HTTPS query handler bound to this engine and the
-    /// leaf outbound's domain_resolver (transport::tls hook).
+    /// leaf outbound's domain_resolver (tls::tls hook).
     pub(crate) fn ech_config_query_handler(
         self: &Arc<Self>,
         tag: &str,
-    ) -> transport::tls::EchConfigQuery {
+    ) -> tls::tls::EchConfigQuery {
         let engine = self.clone();
         let resolver = self.domain_resolver_for(tag);
         Arc::new(move |query_name: String| {

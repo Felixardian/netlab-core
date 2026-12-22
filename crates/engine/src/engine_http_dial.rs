@@ -210,7 +210,7 @@ impl Engine {
                                 }
                             }
                         }
-                        transport::tls::tls_wrap(stream, &tls, &parts.server).await
+                        tls::tls::tls_wrap(stream, &tls, &parts.server).await
                     }
                     None => Ok(stream),
                 }

@@ -1,0 +1,51 @@
+[package]
+name = "sing-box-tls"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Phase0 spike: BoringSSL Chrome/Edge uTLS (no REALITY/Vision;
+# those stay on the hand-written tls13 path). Default off.
+boring-utls = ["dep:boring", "dep:tokio-boring", "dep:boring-sys", "dep:brotli"]
+# Optional TLS 1.0/1.1 legacy backend (legacy_tls.rs):
+# vendored OpenSSL 3 + tokio-openssl; default off. Taken only
+# when min_version/max_version explicitly names 1.0/1.1; the
+# default minimum stays TLS 1.2 and a failed 1.2+ handshake
+# never retries here.
+legacy-tls = ["dep:openssl", "dep:tokio-openssl", "dep:openssl-sys"]
+
+[lib]
+name = "tls"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+runtime = { path = "../runtime", package = "sing-box-runtime" }
+tokio = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+getrandom = { workspace = true }
+libc = "0.2"
+aes-gcm = { workspace = true }
+chacha20poly1305 = { workspace = true }
+ring = { workspace = true }
+rustls-webpki = { workspace = true }
+sha2 = { workspace = true }
+x25519-dalek = { workspace = true }
+p256 = { workspace = true }
+p384 = { workspace = true }
+p521 = { workspace = true }
+ml-kem = { workspace = true }
+boring = { workspace = true, optional = true }
+tokio-boring = { workspace = true, optional = true }
+boring-sys = { workspace = true, optional = true }
+brotli = { workspace = true, optional = true }
+openssl = { workspace = true, optional = true }
+tokio-openssl = { workspace = true, optional = true }
+openssl-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+option = { path = "../option", package = "sing-box-option" }
+rcgen = { workspace = true }

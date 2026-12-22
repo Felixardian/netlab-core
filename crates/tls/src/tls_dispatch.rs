@@ -26,8 +26,8 @@
 //! feature — never a silent modern-backend substitute and
 //! never a downgrade retry after a failed handshake.
 
+use common::TlsOptions;
 use common::{msg, CoreError};
-use option::TlsOptions;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TlsVersion {
@@ -766,7 +766,7 @@ pub fn resolve(
     let handshake_timeout = if tls.handshake_timeout.is_empty() {
         std::time::Duration::from_secs(15)
     } else {
-        match option::parse_duration(&tls.handshake_timeout) {
+        match common::parse_duration(&tls.handshake_timeout) {
             Some(timeout) => timeout,
             None => {
                 problems.push("invalid handshake_timeout".into());
@@ -886,7 +886,7 @@ pub fn resolve_reality_server_versions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use option::{EchOptions, RealityOptions, UtlsOptions};
+    use common::{EchOptions, RealityOptions, UtlsOptions};
 
     fn tls(min: &str, max: &str) -> TlsOptions {
         TlsOptions {

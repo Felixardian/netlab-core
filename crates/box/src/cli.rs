@@ -786,7 +786,7 @@ fn pem_first_block_der(content: &str) -> Option<Vec<u8>> {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    transport::tls::base64_decode(&encoded)
+    tls::tls::base64_decode(&encoded)
 }
 
 /// common/tls/ech_shared.go ECHKeygenDefault + marshalECHConfig:
@@ -1026,7 +1026,7 @@ fn generate_tls_keypair(server_name: &str, months: i64) -> Result<(String, Strin
 /// CONFIGS pem wraps a u16-length-prefixed config list; KEYS
 /// pem is u16-prefixed private key + u16-prefixed config
 /// (ech.go UnmarshalECHKeys), which the inbound ECH parser
-/// in transport::ech_server reads back.
+/// in tls::ech_server reads back.
 fn headless_to_json(rule: &option::HeadlessRule) -> Result<Value, String> {
     match rule {
         option::HeadlessRule::Logical {
@@ -2208,7 +2208,7 @@ async fn tools_fetch_one(
                 alpn: vec!["http/1.1".into()],
                 ..Default::default()
             };
-            stream = transport::tls::tls_wrap(stream, &tls, &host)
+            stream = tls::tls::tls_wrap(stream, &tls, &host)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -2596,7 +2596,7 @@ impl ApiClient {
                     alpn: vec!["http/1.1".into()],
                     ..Default::default()
                 };
-                stream = transport::tls::tls_wrap(stream, &tls_options, &host)
+                stream = tls::tls::tls_wrap(stream, &tls_options, &host)
                     .await
                     .map_err(|e| e.to_string())?;
             }

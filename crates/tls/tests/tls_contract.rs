@@ -19,7 +19,7 @@
 //! file's.
 
 use option::{EchOptions, RealityOptions, TlsOptions, UtlsOptions};
-use transport::tls_dispatch::{
+use tls::tls_dispatch::{
     resolve, resolve_reality_server_versions, resolve_server_versions, NegotiatedTls,
     ResolveContext, ResolvedTlsConfig, TlsBackend, TlsVersion, VerificationOutcome, VerifyPolicy,
 };

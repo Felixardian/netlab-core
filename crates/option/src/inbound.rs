@@ -191,62 +191,36 @@ pub(crate) fn parse_listen(
     })
 }
 
-/// `option/tls.go` InboundTLSOptions (kernel_tx/rx stored and
-/// honored by the transport kTLS data plane on TCP inbounds;
-/// ech (server ECH decryption), reality,
-/// certificate_provider and legacy acme are implemented in
-/// the transport/engine layers).
+/// `option/tls.go` InboundTLSOptions (Phase 2b split): stable
+/// TLS fields live in `common::InboundTlsOptions` (Deref);
+/// certificate_provider/acme definitions stay here in option.
+/// The engine resolves them to registry keys and injects the
+/// keys into the common fields before inbounds start, so the
+/// tls crate never sees option types.
 #[derive(Debug, Clone, Default)]
 pub struct InboundTlsOptions {
-    pub enabled: bool,
-    pub server_name: Option<String>,
-    /// option/tls.go insecure: stored; official std server
-    /// does not use it for inbound (IN-34).
-    pub insecure: bool,
-    pub alpn: Vec<String>,
-    pub min_version: String,
-    pub max_version: String,
-    pub certificate: Vec<String>,
-    pub certificate_path: String,
-    pub key: Vec<String>,
-    pub key_path: String,
-    /// "", "no", "request", "require-any", "verify-if-given",
-    /// "require-and-verify" (option/tls.go ClientAuthType).
-    pub client_authentication: String,
-    pub client_certificate: Vec<String>,
-    pub client_certificate_path: Vec<String>,
-    pub handshake_timeout: Option<String>,
-    pub server_names: Vec<String>,
-    pub reject_unknown_sni: bool,
-    pub cipher_suites: Vec<String>,
-    pub curve_preferences: Vec<String>,
-    pub client_certificate_sha256: Vec<String>,
-    pub client_certificate_public_key_sha256: Vec<String>,
-    pub reality: Option<InboundRealityOptions>,
-    pub ech_enabled: bool,
-    pub ech_key: Vec<String>,
-    pub ech_key_path: String,
+    pub inner: common::InboundTlsOptions,
     /// option/tls.go CertificateProvider (tag or inline).
-    /// option/tls.go kernel_tx/kernel_rx (Linux kTLS).
-    pub kernel_tx: bool,
-    pub kernel_rx: bool,
     pub certificate_provider: Option<CertificateProviderRef>,
     /// Legacy option/tls.go ACME (option/tls_acme.go); None
     /// when absent or domain empty (std_server.go).
     pub acme: Option<Box<CertificateProvider>>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct InboundRealityOptions {
-    pub enabled: bool,
-    pub handshake_server: String,
-    pub handshake_server_port: u16,
-    /// Handshake DialerOptions (option/tls.go RealityHandshake).
-    pub handshake_dialer: common::DialerOptions,
-    pub private_key: String,
-    pub short_id: Vec<String>,
-    pub max_time_difference: Option<String>,
+impl std::ops::Deref for InboundTlsOptions {
+    type Target = common::InboundTlsOptions;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
+
+impl std::ops::DerefMut for InboundTlsOptions {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+pub use common::InboundRealityOptions;
 
 pub(crate) fn parse_inbound_tls(
     obj: &Map<String, Value>,
@@ -289,9 +263,9 @@ pub(crate) fn parse_inbound_tls(
         &format!("{what}.tls"),
     )?;
     // cipher_suites/curve_preferences/client pins are enforced
-    // in transport::tls_server_config; kernel_tx/kernel_rx
+    // in tls::tls_server_config; kernel_tx/kernel_rx
     // are stored and honored (or explicitly rejected per
-    // combination) in transport::ech_server/ktls.
+    // combination) in tls::ech_server/ktls.
     let min_version = get_str(tls, "min_version").unwrap_or_default();
     let max_version = get_str(tls, "max_version").unwrap_or_default();
     for (name, value) in [("min_version", &min_version), ("max_version", &max_version)] {
@@ -383,7 +357,7 @@ pub(crate) fn parse_inbound_tls(
         }
         _ => (false, Vec::new(), String::new()),
     };
-    // REALITY server implemented in transport::tls13
+    // REALITY server implemented in tls::tls13
     // (reality_accept); official rejects cert/acme/client-auth
     // combinations (common/tls/reality_server.go).
     if reality.as_ref().is_some_and(|r| r.enabled) {
@@ -406,37 +380,40 @@ pub(crate) fn parse_inbound_tls(
         _ => None,
     };
     Ok(Some(InboundTlsOptions {
-        enabled: get_bool(tls, "enabled"),
-        insecure: get_bool(tls, "insecure"),
-        server_name: get_str(tls, "server_name").filter(|s| !s.is_empty()),
-        alpn: get_str_list(tls, "alpn"),
-        min_version,
-        max_version,
-        certificate: get_str_list(tls, "certificate"),
-        certificate_path: get_str(tls, "certificate_path").unwrap_or_default(),
-        key: get_str_list(tls, "key"),
-        key_path: get_str(tls, "key_path").unwrap_or_default(),
-        client_authentication,
-        client_certificate: get_str_list(tls, "client_certificate"),
-        client_certificate_path: get_str_list(tls, "client_certificate_path"),
-        handshake_timeout,
-        server_names: get_str_list(tls, "server_names"),
-        reject_unknown_sni: get_bool(tls, "reject_unknown_sni"),
-        cipher_suites: get_str_list(tls, "cipher_suites"),
-        curve_preferences: get_str_list(tls, "curve_preferences"),
-        client_certificate_sha256: get_str_list(tls, "client_certificate_sha256"),
-        client_certificate_public_key_sha256: get_str_list(
-            tls,
-            "client_certificate_public_key_sha256",
-        ),
-        reality,
-        kernel_tx: get_bool(tls, "kernel_tx"),
-        kernel_rx: get_bool(tls, "kernel_rx"),
-        ech_enabled,
-        ech_key,
-        ech_key_path,
         certificate_provider,
         acme,
+        inner: common::InboundTlsOptions {
+            enabled: get_bool(tls, "enabled"),
+            insecure: get_bool(tls, "insecure"),
+            server_name: get_str(tls, "server_name").filter(|s| !s.is_empty()),
+            alpn: get_str_list(tls, "alpn"),
+            min_version,
+            max_version,
+            certificate: get_str_list(tls, "certificate"),
+            certificate_path: get_str(tls, "certificate_path").unwrap_or_default(),
+            key: get_str_list(tls, "key"),
+            key_path: get_str(tls, "key_path").unwrap_or_default(),
+            client_authentication,
+            client_certificate: get_str_list(tls, "client_certificate"),
+            client_certificate_path: get_str_list(tls, "client_certificate_path"),
+            handshake_timeout,
+            server_names: get_str_list(tls, "server_names"),
+            reject_unknown_sni: get_bool(tls, "reject_unknown_sni"),
+            cipher_suites: get_str_list(tls, "cipher_suites"),
+            curve_preferences: get_str_list(tls, "curve_preferences"),
+            client_certificate_sha256: get_str_list(tls, "client_certificate_sha256"),
+            client_certificate_public_key_sha256: get_str_list(
+                tls,
+                "client_certificate_public_key_sha256",
+            ),
+            reality,
+            kernel_tx: get_bool(tls, "kernel_tx"),
+            kernel_rx: get_bool(tls, "kernel_rx"),
+            ech_enabled,
+            ech_key,
+            ech_key_path,
+            ..Default::default()
+        },
     }))
 }
 
@@ -828,6 +805,21 @@ impl InboundKind {
     }
     /// Inbound TLS options where the protocol has them
     /// (option/tls.go InboundTLSOptionsContainer).
+    pub fn tls_mut(&mut self) -> Option<&mut InboundTlsOptions> {
+        match self {
+            InboundKind::Mixed { tls, .. }
+            | InboundKind::Http { tls, .. }
+            | InboundKind::Vless { tls, .. }
+            | InboundKind::Vmess { tls, .. }
+            | InboundKind::Trojan { tls, .. }
+            | InboundKind::AnyTls { tls, .. }
+            | InboundKind::Hysteria { tls, .. }
+            | InboundKind::Hysteria2 { tls, .. }
+            | InboundKind::Tuic { tls, .. }
+            | InboundKind::Naive { tls, .. } => tls.as_mut(),
+            _ => None,
+        }
+    }
     pub fn tls(&self) -> Option<&InboundTlsOptions> {
         match self {
             InboundKind::Mixed { tls, .. }

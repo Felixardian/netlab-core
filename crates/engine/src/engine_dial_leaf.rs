@@ -53,7 +53,7 @@ impl Engine {
         let ech_query = self.ech_config_query_handler(tag);
         if GROUP_CHAIN.try_with(|_| ()).is_ok() {
             let dialer = self.dialer_for(tag);
-            return transport::tls::with_ech_config_query(
+            return tls::tls::with_ech_config_query(
                 ech_query,
                 Box::pin(net::with_dialer_options(
                     dialer,
@@ -67,7 +67,7 @@ impl Engine {
         let stream = GROUP_CHAIN
             .scope(
                 chain.clone(),
-                transport::tls::with_ech_config_query(
+                tls::tls::with_ech_config_query(
                     ech_query,
                     Box::pin(net::with_dialer_options(
                         dialer,

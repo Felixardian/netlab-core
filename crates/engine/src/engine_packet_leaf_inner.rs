@@ -715,7 +715,7 @@ impl Engine {
                             )
                             .await?;
                         let tls = tls.as_ref().expect("config requires tls");
-                        transport::tls::tls_wrap(stream, tls, &server).await
+                        tls::tls::tls_wrap(stream, tls, &server).await
                     })
                     .await?;
                 let mut header = vec![0u8]; // isConnect = false
@@ -855,7 +855,7 @@ impl Engine {
                         if tls.alpn.is_empty() {
                             tls.alpn = vec!["h2".to_string()];
                         }
-                        transport::tls::tls_wrap(stream, &tls, &server).await
+                        tls::tls::tls_wrap(stream, &tls, &server).await
                     })
                     .await?;
                 Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Generic(

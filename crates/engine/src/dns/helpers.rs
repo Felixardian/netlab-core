@@ -174,7 +174,7 @@ impl Engine {
     pub(crate) fn dns_ech_query_handler(
         self: &Arc<Self>,
         remote: &RemoteDns,
-    ) -> transport::tls::EchConfigQuery {
+    ) -> tls::tls::EchConfigQuery {
         let engine = self.clone();
         let resolver = remote.domain_resolver.clone();
         Arc::new(move |query_name: String| {
@@ -204,9 +204,9 @@ impl Engine {
         default_alpn: &[&str],
     ) -> Result<(crate::BoxStream, Option<String>), CoreError> {
         let tls = remote.effective_tls(default_alpn, false);
-        transport::tls::with_ech_config_query(
+        tls::tls::with_ech_config_query(
             self.dns_ech_query_handler(remote),
-            Box::pin(transport::tls::tls_wrap_alpn(stream, &tls, &remote.server)),
+            Box::pin(tls::tls::tls_wrap_alpn(stream, &tls, &remote.server)),
         )
         .await
         .map_err(|e| msg(format!("dns: tls handshake: {e}")))

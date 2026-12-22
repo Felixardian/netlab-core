@@ -678,7 +678,7 @@ impl NqClient {
                 alpn: vec!["http/1.1".into()],
                 ..Default::default()
             };
-            let config = transport::tls::tls_client_config(&tls, &url.host, None)
+            let config = tls::tls::tls_client_config(&tls, &url.host, None)
                 .map_err(|error| error.to_string())?;
             let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
             let server_name = rustls::pki_types::ServerName::try_from(url.host.clone())

@@ -103,7 +103,7 @@ fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::Tran
 #[allow(clippy::too_many_arguments)]
 pub async fn quic_endpoint(
     bind: SocketAddr,
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
     quic: &option::QuicOptions,
     obfs_password: Option<&str>,
@@ -130,7 +130,7 @@ pub async fn quic_endpoint(
 #[allow(clippy::too_many_arguments)]
 pub async fn quic_endpoint_and_config(
     bind: SocketAddr,
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
     quic: &option::QuicOptions,
     obfs_password: Option<&str>,
@@ -183,7 +183,7 @@ pub fn quic_endpoint_with_socket(
 /// Server config half of `quic_endpoint`, for callers building
 /// their own socket stack (realm).
 pub fn quic_server_config(
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
     quic: &option::QuicOptions,
     congestion: &str,
@@ -206,7 +206,7 @@ pub fn quic_server_config(
         server_config.transport_config(Arc::new(server_transport(quic, congestion)));
         return Ok(server_config);
     }
-    let mut config = (*transport::tls::tls_server_config(tls, default_alpn)?).clone();
+    let mut config = (*tls::tls::tls_server_config(tls, default_alpn)?).clone();
     config.max_early_data_size = u32::MAX;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config))
         .map_err(|e| msg(format!("quic server tls: {e}")))?;

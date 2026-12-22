@@ -389,7 +389,7 @@ pub(crate) async fn dial_upstream(
             alpn: vec!["http/1.1".into()],
             ..Default::default()
         };
-        let config = transport::tls::tls_client_config(&tls, &host, None)?;
+        let config = tls::tls::tls_client_config(&tls, &host, None)?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let server_name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|_| msg("invalid upstream server name"))?;

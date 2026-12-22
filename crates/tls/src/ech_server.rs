@@ -49,14 +49,14 @@ const EXT_ECH: u16 = 0xfe0d;
 const EXT_ECH_OUTER_EXTENSIONS: u16 = 0xfd00;
 
 /// One ECH key + config (tls.EncryptedClientHelloKey).
-pub(crate) struct EchKey {
-    pub(crate) private_key: Vec<u8>,
+pub struct EchKey {
+    pub private_key: Vec<u8>,
     /// Full ECHConfig encoding (version + length + contents),
     /// as it appears in the config list; part of the HPKE info.
-    pub(crate) config: Vec<u8>,
-    pub(crate) config_id: u8,
-    pub(crate) kem_id: u16,
-    pub(crate) suites: Vec<(u16, u16)>,
+    pub config: Vec<u8>,
+    pub config_id: u8,
+    pub kem_id: u16,
+    pub suites: Vec<(u16, u16)>,
 }
 
 pub(crate) fn read_pem_source(
@@ -102,7 +102,7 @@ fn validate_public_name(name: &[u8]) -> Result<(), CoreError> {
 /// common/tls/ech.go parseECHKeys + UnmarshalECHKeys, with the
 /// ECHConfig contents parsed (ech_shared.go marshalECHConfig
 /// inverse).
-pub(crate) fn parse_ech_keys(tls: &option::InboundTlsOptions) -> Result<Vec<EchKey>, CoreError> {
+pub fn parse_ech_keys(tls: &common::InboundTlsOptions) -> Result<Vec<EchKey>, CoreError> {
     let pem = read_pem_source(&tls.ech_key, &tls.ech_key_path, "ech keys")?
         .ok_or_else(|| msg("tls ech: missing ECH keys"))?;
     let block = crate::tls::pem_blocks(&pem, "ECH KEYS")
@@ -283,21 +283,21 @@ impl tokio::io::AsyncWrite for PrependStream {
     }
 }
 
-pub(crate) struct Extension {
-    pub(crate) ext_type: u16,
-    pub(crate) data: Vec<u8>,
+pub struct Extension {
+    pub ext_type: u16,
+    pub data: Vec<u8>,
     /// Raw type+length+data encoding.
     raw: Vec<u8>,
 }
 
-pub(crate) struct HelloParts {
-    pub(crate) random: [u8; 32],
-    pub(crate) session_id: Vec<u8>,
-    pub(crate) cipher_suites: Vec<u16>,
-    pub(crate) extensions: Vec<Extension>,
+pub struct HelloParts {
+    pub random: [u8; 32],
+    pub session_id: Vec<u8>,
+    pub cipher_suites: Vec<u16>,
+    pub extensions: Vec<Extension>,
 }
 
-pub(crate) fn parse_hello_body(body: &[u8]) -> Result<HelloParts, CoreError> {
+pub fn parse_hello_body(body: &[u8]) -> Result<HelloParts, CoreError> {
     let mut r = Reader::new(body);
     r.take(2)?;
     let random: [u8; 32] = r.take(32)?.try_into().unwrap();
@@ -345,7 +345,7 @@ pub(crate) fn parse_hello_body(body: &[u8]) -> Result<HelloParts, CoreError> {
     })
 }
 
-pub(crate) fn ext_data(hello: &HelloParts, ext_type: u16) -> Option<&[u8]> {
+pub fn ext_data(hello: &HelloParts, ext_type: u16) -> Option<&[u8]> {
     hello
         .extensions
         .iter()
@@ -480,7 +480,7 @@ fn reconstruct_inner(
 /// hello + retry_configs. Err means the payload decrypted
 /// but the inner hello is malformed (e.g. duplicate
 /// extensions, 113): hard reject, not an ECH rejection.
-pub(crate) fn decrypt_ech(
+pub fn decrypt_ech(
     outer_message: &[u8],
     outer: &HelloParts,
     keys: &[EchKey],
@@ -582,7 +582,7 @@ fn decode_err(what: &str) -> FlightError {
     FlightError::new(50, format!("tls: malformed {what} extension"))
 }
 
-pub(crate) fn hello_sni(hello: &HelloParts) -> Result<String, FlightError> {
+pub fn hello_sni(hello: &HelloParts) -> Result<String, FlightError> {
     let Some(data) = ext_data(hello, 0) else {
         return Ok(String::new());
     };
@@ -791,7 +791,7 @@ async fn send_alert(stream: &mut BoxStream, description: u8) {
 /// rejected (outer hello authenticated for the public name,
 /// `retry_configs` carried in EncryptedExtensions so the
 /// client learns the current ECHConfigList).
-pub(crate) enum ServerMode {
+pub enum ServerMode {
     Plain,
     EchAccepted,
     EchRejected { retry_configs: Vec<u8> },
@@ -800,9 +800,9 @@ pub(crate) enum ServerMode {
 /// Handshake failure with the TLS alert to send first
 /// (TCP path; QUIC maps it to a CRYPTO_ERROR instead).
 #[derive(Debug)]
-pub(crate) struct FlightError {
-    pub(crate) alert: Option<u8>,
-    pub(crate) error: CoreError,
+pub struct FlightError {
+    pub alert: Option<u8>,
+    pub error: CoreError,
 }
 
 impl FlightError {
@@ -825,7 +825,7 @@ impl From<CoreError> for FlightError {
 
 /// ECHConfigList encoding of the configured keys
 /// (retry_configs payload, RFC 9849 §7.1).
-pub(crate) fn ech_config_list(keys: &[EchKey]) -> Vec<u8> {
+pub fn ech_config_list(keys: &[EchKey]) -> Vec<u8> {
     let mut list = Vec::new();
     for key in keys {
         list.extend_from_slice(&key.config);
@@ -835,13 +835,13 @@ pub(crate) fn ech_config_list(keys: &[EchKey]) -> Vec<u8> {
     out
 }
 
-fn client_auth_requested(tls: &option::InboundTlsOptions) -> bool {
+fn client_auth_requested(tls: &common::InboundTlsOptions) -> bool {
     !matches!(tls.client_authentication.as_str(), "" | "no")
         || !tls.client_certificate_sha256.is_empty()
         || !tls.client_certificate_public_key_sha256.is_empty()
 }
 
-fn client_roots_der(tls: &option::InboundTlsOptions) -> Result<Vec<Vec<u8>>, CoreError> {
+fn client_roots_der(tls: &common::InboundTlsOptions) -> Result<Vec<Vec<u8>>, CoreError> {
     let mut pems: Vec<String> = tls.client_certificate.clone();
     for path in &tls.client_certificate_path {
         pems.push(
@@ -875,7 +875,7 @@ fn cert_subject_dn(cert: &[u8]) -> Option<Vec<u8>> {
 
 const CLIENT_SIGALGS: [u16; 7] = [0x0403, 0x0503, 0x0603, 0x0807, 0x0804, 0x0805, 0x0806];
 
-fn certificate_request_body(tls: &option::InboundTlsOptions) -> Vec<u8> {
+fn certificate_request_body(tls: &common::InboundTlsOptions) -> Vec<u8> {
     let mut exts = Vec::new();
     let mut sigalgs = Vec::new();
     for scheme in CLIENT_SIGALGS {
@@ -918,13 +918,13 @@ type ServerSigner = (Vec<Vec<u8>>, Box<dyn rustls::sign::Signer>);
 /// GetCertificate; a provider miss fails the handshake,
 /// never falls back to a static certificate).
 fn load_server_signer(
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
     sni: &str,
     client_alpn: &[String],
     offered_schemes: &[rustls::SignatureScheme],
 ) -> Result<ServerSigner, FlightError> {
     if let Some(key) = crate::cert_provider::tls_provider_key(tls) {
-        if tls.certificate_provider.is_some() && tls.acme.is_some() {
+        if tls.certificate_provider_key.is_some() && tls.acme_provider_key.is_some() {
             return Err(msg("certificate_provider and acme are mutually exclusive").into());
         }
         if tls.insecure {
@@ -988,20 +988,20 @@ fn load_server_signer(
 /// Everything a server handshake produces before the client
 /// flight is read: shared by the TCP record layer here and
 /// the QUIC crypto session (ech_quic.rs).
-pub(crate) struct ServerFlight {
-    pub(crate) server_hello: Vec<u8>,
+pub struct ServerFlight {
+    pub server_hello: Vec<u8>,
     /// EncryptedExtensions..Finished handshake messages.
-    pub(crate) flight: Vec<u8>,
-    pub(crate) suite: Suite,
-    pub(crate) client_hs: Vec<u8>,
-    pub(crate) server_hs: Vec<u8>,
-    pub(crate) client_app: Vec<u8>,
-    pub(crate) server_app: Vec<u8>,
-    pub(crate) selected_alpn: Option<String>,
+    pub flight: Vec<u8>,
+    pub suite: Suite,
+    pub client_hs: Vec<u8>,
+    pub server_hs: Vec<u8>,
+    pub client_app: Vec<u8>,
+    pub server_app: Vec<u8>,
+    pub selected_alpn: Option<String>,
     /// Transcript through the server Finished.
-    pub(crate) transcript: Vec<u8>,
+    pub transcript: Vec<u8>,
     /// Exporter master secret (RFC 8446 7.5).
-    pub(crate) exporter_secret: Vec<u8>,
+    pub exporter_secret: Vec<u8>,
 }
 
 /// Build the TLS 1.3 server flight for a classified
@@ -1011,8 +1011,8 @@ pub(crate) struct ServerFlight {
 /// x25519 / X25519MLKEM768 / secp256r1 / secp384r1 /
 /// secp521r1 must be present, as Go/rustls clients send.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_server_flight(
-    tls: &option::InboundTlsOptions,
+pub fn build_server_flight(
+    tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
     hello_message: &[u8],
     hello: &HelloParts,
@@ -1329,8 +1329,8 @@ pub(crate) fn build_server_flight(
 /// require-and-verify); pins only verify a presented
 /// certificate and never make it mandatory
 /// (verify-if-given + pin + no certificate succeeds).
-pub(crate) fn verify_client_flight(
-    tls: &option::InboundTlsOptions,
+pub fn verify_client_flight(
+    tls: &common::InboundTlsOptions,
     suite: Suite,
     transcript_through_server_finished: &[u8],
     client_hs: &[u8],
@@ -1539,7 +1539,7 @@ pub(crate) fn verify_client_flight(
 /// honoring client authentication and kernel_tx/kernel_rx.
 async fn tls13_server_accept(
     mut stream: BoxStream,
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
     hello_message: Vec<u8>,
     hello: HelloParts,
@@ -1683,7 +1683,7 @@ async fn tls13_server_accept(
 /// off) before either; the default minimum stays TLS 1.2.
 pub async fn tls_accept_options(
     stream: BoxStream,
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
     handshake_timeout: Option<std::time::Duration>,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
@@ -1765,7 +1765,7 @@ pub async fn tls_accept_options(
 /// keep working on an ECH inbound, as upstream).
 async fn tls13_accept_outer(
     mut stream: BoxStream,
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     let kernel = tls.kernel_tx || tls.kernel_rx;
@@ -1906,14 +1906,14 @@ mod tests {
             .unwrap();
         let key_b = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let schemes = [rustls::SignatureScheme::ECDSA_NISTP256_SHA256];
-        let matched = option::InboundTlsOptions {
+        let matched = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert_a.pem()],
             key: vec![key_a.serialize_pem()],
             ..Default::default()
         };
         assert!(load_server_signer(&matched, "example.com", &[], &schemes).is_ok());
-        let mismatched = option::InboundTlsOptions {
+        let mismatched = common::InboundTlsOptions {
             key: vec![key_b.serialize_pem()],
             ..matched
         };
@@ -2012,11 +2012,11 @@ mod tests {
         )
     }
 
-    fn ech_server_tls(key_pem: String) -> option::InboundTlsOptions {
+    fn ech_server_tls(key_pem: String) -> common::InboundTlsOptions {
         let cert =
             rcgen::generate_simple_self_signed(vec!["localhost".into(), "example.com".into()])
                 .unwrap();
-        option::InboundTlsOptions {
+        common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert.cert.pem()],
             key: vec![cert.key_pair.serialize_pem()],
@@ -2026,12 +2026,12 @@ mod tests {
         }
     }
 
-    fn ech_client_tls(config_pem: String) -> option::TlsOptions {
-        option::TlsOptions {
+    fn ech_client_tls(config_pem: String) -> common::TlsOptions {
+        common::TlsOptions {
             enabled: true,
             insecure: true,
             server_name: Some("localhost".into()),
-            ech: Some(option::EchOptions {
+            ech: Some(common::EchOptions {
                 enabled: true,
                 config: vec![config_pem],
                 ..Default::default()
@@ -2041,8 +2041,8 @@ mod tests {
     }
 
     async fn echo_round_trip(
-        server_tls: option::InboundTlsOptions,
-        client_tls: option::TlsOptions,
+        server_tls: common::InboundTlsOptions,
+        client_tls: common::TlsOptions,
     ) -> Result<(), String> {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
@@ -2272,12 +2272,12 @@ mod tests {
             t.extend_from_slice(&raw(c.0, &c.1));
             vec![c, fin_msg(&t)]
         };
-        let tls_for = |mode: &str, pin: Option<&str>| option::InboundTlsOptions {
+        let tls_for = |mode: &str, pin: Option<&str>| common::InboundTlsOptions {
             client_authentication: mode.into(),
             client_certificate_sha256: pin.map(|p| vec![p.to_string()]).unwrap_or_default(),
             ..Default::default()
         };
-        let run = |tls: &option::InboundTlsOptions, msgs: &[(u8, Vec<u8>)]| {
+        let run = |tls: &common::InboundTlsOptions, msgs: &[(u8, Vec<u8>)]| {
             verify_client_flight(tls, suite, transcript0, &client_hs, msgs)
         };
 
@@ -2559,7 +2559,7 @@ mod tests {
                 "-----BEGIN ECH KEYS-----\n{}\n-----END ECH KEYS-----",
                 b64_encode(&key_bytes)
             );
-            option::InboundTlsOptions {
+            common::InboundTlsOptions {
                 ech_enabled: true,
                 ech_key: vec![pem],
                 ..Default::default()
@@ -2621,7 +2621,7 @@ mod tests {
             key_bytes.extend_from_slice(private);
             key_bytes.extend_from_slice(&(config.len() as u16).to_be_bytes());
             key_bytes.extend_from_slice(config);
-            option::InboundTlsOptions {
+            common::InboundTlsOptions {
                 ech_enabled: true,
                 ech_key: vec![format!(
                     "-----BEGIN ECH KEYS-----\n{}\n-----END ECH KEYS-----",

@@ -195,7 +195,7 @@ impl Engine {
         // start_services (common/netns); nothing to reject here.
         // certificate store (system/mozilla/chrome/none +
         // custom roots/directories, hot reload) is
-        // implemented in transport::cert_store, constructed
+        // implemented in tls::cert_store, constructed
         // and installed into this engine's scope at
         // Engine::new; nothing to reject here.
         // ntp: enabled/detour/write_to_system/default server

@@ -24,8 +24,8 @@ use sha1::Digest;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use tls::tls::tls_handshake_raw;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use transport::tls::tls_handshake_raw;
 
 const TLS_HEADER: usize = 5;
 const TLS_MAX_PLAINTEXT: usize = 16384;

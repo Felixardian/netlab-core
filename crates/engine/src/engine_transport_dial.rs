@@ -192,12 +192,8 @@ impl Engine {
                                     match leg_tls.as_ref().filter(|t| t.enabled) {
                                         Some(t) => {
                                             let (stream, negotiated) =
-                                                transport::tls::tls_wrap_alpn(
-                                                    stream,
-                                                    t,
-                                                    &leg_server,
-                                                )
-                                                .await?;
+                                                tls::tls::tls_wrap_alpn(stream, t, &leg_server)
+                                                    .await?;
                                             let version = transport::xhttp::effective_version(
                                                 decided,
                                                 negotiated.as_deref(),

@@ -20,14 +20,14 @@ with_usbip = ["option/with_usbip", "adapter/with_usbip", "transport/with_usbip",
 # binary can opt in (both default off; a default build links
 # neither OpenSSL nor BoringSSL):
 # - legacy-tls: vendored OpenSSL 3 TLS 1.0/1.1 backend,
-#   explicit 1.0/1.1 bounds only (crates/transport/src/legacy_tls.rs).
+#   explicit 1.0/1.1 bounds only (crates/tls/src/legacy_tls.rs).
 # - boring-utls: BoringSSL Chrome/Edge uTLS shape.
 # The two are mutually exclusive in one binary (OpenSSL
 # and BoringSSL export the same SSL_*/EVP_* symbols;
 # transport compile_error!s if both are enabled).
-#   (crates/transport/src/boring_utls.rs).
-legacy-tls = ["transport/legacy-tls", "engine/legacy-tls"]
-boring-utls = ["transport/boring-utls", "engine/boring-utls"]
+#   (crates/tls/src/boring_utls.rs).
+legacy-tls = ["tls/legacy-tls", "engine/legacy-tls"]
+boring-utls = ["tls/boring-utls", "engine/boring-utls"]
 
 [lib]
 name = "singbox"
@@ -50,6 +50,7 @@ runtime = { path = "../runtime", package = "sing-box-runtime" }
 option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 transport = { path = "../transport", package = "sing-box-transport" }
+tls = { path = "../tls", package = "sing-box-tls" }
 proto = { path = "../proto", package = "sing-box-proto" }
 endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
 engine = { path = "../engine", package = "sing-box-engine" }
@@ -90,6 +91,7 @@ ml-kem = { workspace = true }
 ring = { workspace = true }
 h2 = { workspace = true }
 transport = { path = "../transport", package = "sing-box-transport" }
+tls = { path = "../tls", package = "sing-box-tls" }
 proto = { path = "../proto", package = "sing-box-proto" }
 endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }

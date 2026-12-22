@@ -1904,10 +1904,9 @@ impl Engine {
             if parsed.scheme == "https" {
                 *probe_phase.lock().unwrap() = "tls";
                 let tls = probe_tls_options();
-                let (wrapped, negotiated) =
-                    transport::tls::tls_wrap_alpn(stream, &tls, &parsed.host)
-                        .await
-                        .map_err(|e| msg(format!("tls: {e}")))?;
+                let (wrapped, negotiated) = tls::tls::tls_wrap_alpn(stream, &tls, &parsed.host)
+                    .await
+                    .map_err(|e| msg(format!("tls: {e}")))?;
                 stream = wrapped;
                 probe_marks.lock().unwrap().alpn = negotiated;
             }

@@ -174,6 +174,39 @@ impl Options {
         }
         out
     }
+
+    /// Mutable variant: the engine injects cert-provider
+    /// registry keys into the common TLS fields at construct
+    /// time (Phase 2b).
+    pub fn all_inbound_tls_mut(&mut self) -> Vec<&mut InboundTlsOptions> {
+        let mut out: Vec<&mut InboundTlsOptions> = Vec::new();
+        for inbound in &mut self.inbounds {
+            if let Some(tls) = inbound.kind.tls_mut() {
+                out.push(tls);
+            }
+        }
+        for service in &mut self.services {
+            if let Some(tls) = &mut service.tls {
+                out.push(tls);
+            }
+        }
+        for endpoint in &mut self.endpoints {
+            match &mut endpoint.kind {
+                EndpointKind::MasqueServer(server) => {
+                    if let Some(tls) = &mut server.tls {
+                        out.push(tls);
+                    }
+                }
+                EndpointKind::SstpServer(server) => {
+                    if let Some(tls) = &mut server.tls {
+                        out.push(tls);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 /// InboundMultiplexOptions (option/multiplex.go).
@@ -2568,57 +2601,7 @@ pub fn parse_signed_duration(s: &str) -> Option<std::time::Duration> {
     parse_duration(s.trim().strip_prefix('-').unwrap_or(s.trim()))
 }
 
-/// Detour field of a leaf outbound, if it has one.
-pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
-    // Go time.ParseDuration semantics (badoption.Duration): a bare
-    // "0" is valid, every other component needs a unit, and the
-    // result must fit. Never panics: negative, non-finite and
-    // overflowing inputs return None instead of reaching
-    // Duration::from_secs_f64 / `+=`, which panic on those.
-    // Extension beyond Go/official units (ns/us/µs/ms/s/m/h):
-    // d/w/y are accepted because client-generated configs use
-    // them for update_interval ("10d"); d=24h, w=7d, y=365d.
-    // Every duration field in the config goes through here.
-    let mut rest = s.trim();
-    if rest.is_empty() {
-        return None;
-    }
-    if rest == "0" {
-        return Some(std::time::Duration::ZERO);
-    }
-    let mut total = std::time::Duration::ZERO;
-    while !rest.is_empty() {
-        let split = rest
-            .find(|c: char| c.is_ascii_alphabetic() || c == 'µ' || c == 'μ')
-            .unwrap_or(rest.len());
-        let (num, tail) = rest.split_at(split);
-        let value: f64 = num.parse().ok()?;
-        if !value.is_finite() || value < 0.0 {
-            return None;
-        }
-        let (unit, next) = ["ms", "us", "µs", "μs", "ns", "s", "m", "h", "d", "w", "y"]
-            .iter()
-            .find_map(|u| tail.strip_prefix(u).map(|n| (*u, n)))?;
-        let secs = match unit {
-            "ns" => value / 1e9,
-            "us" | "µs" | "μs" => value / 1e6,
-            "ms" => value / 1e3,
-            "s" => value,
-            "m" => value * 60.0,
-            "h" => value * 3600.0,
-            "d" => value * 86_400.0,
-            "w" => value * 604_800.0,
-            "y" => value * 31_536_000.0,
-            _ => return None,
-        };
-        if !secs.is_finite() || secs < 0.0 {
-            return None;
-        }
-        total = total.checked_add(std::time::Duration::try_from_secs_f64(secs).ok()?)?;
-        rest = next;
-    }
-    Some(total)
-}
+pub use common::parse_duration;
 
 /// Parse `addr/prefix` into (network address as u128, prefix bits, is_v6).
 pub fn parse_cidr(s: &str) -> Option<(u128, u32, bool)> {

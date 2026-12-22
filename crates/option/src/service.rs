@@ -222,30 +222,9 @@ pub(crate) fn parse_ntp(v: &Value) -> Result<NtpOptions, ConfigError> {
     })
 }
 
-/// `option/certificate.go` CertificateOptions. Runtime:
-/// transport::cert_store (official `common/certificate/store.go`).
-#[derive(Debug, Clone, Default)]
-pub struct CertificateOptions {
-    /// None (unset/empty) / "system" / "mozilla" / "chrome" /
-    /// "none"; unset means "system" upstream
-    /// (`option/certificate.go` UnmarshalJSON).
-    pub store: Option<String>,
-    pub certificate: Vec<String>,
-    pub certificate_path: Vec<String>,
-    pub certificate_directory_path: Vec<String>,
-}
-
-impl CertificateOptions {
-    pub fn store_kind(&self) -> &str {
-        self.store.as_deref().unwrap_or("system")
-    }
-
-    pub fn has_custom_roots(&self) -> bool {
-        !self.certificate.is_empty()
-            || !self.certificate_path.is_empty()
-            || !self.certificate_directory_path.is_empty()
-    }
-}
+/// `option/certificate.go` CertificateOptions (Phase 2b:
+/// definition in common, re-exported unchanged).
+pub use common::CertificateOptions;
 
 pub(crate) fn parse_certificate(v: &Value) -> Result<CertificateOptions, ConfigError> {
     let obj = obj_of(v, "certificate")?;

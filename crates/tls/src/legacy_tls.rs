@@ -64,13 +64,13 @@
 //! reach here.
 
 use common::{msg, BoxStream, CoreError};
+use common::{InboundTlsOptions, TlsOptions};
 use openssl::pkey::PKey;
 use openssl::ssl::{
     AlpnError, NameType, SniError, Ssl, SslConnector, SslContextBuilder, SslMethod, SslOptions,
     SslVerifyMode, SslVersion,
 };
 use openssl::x509::X509;
-use option::{InboundTlsOptions, TlsOptions};
 use std::pin::Pin;
 
 /// Go crypto/tls default cipher suites for TLS <= 1.2, in
@@ -629,7 +629,7 @@ pub async fn accept_legacy(
     default_alpn: &[&str],
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     crate::tls::check_legacy_version_pair(&tls.min_version, &tls.max_version)?;
-    if tls.certificate_provider.is_some() || tls.acme.is_some() {
+    if tls.certificate_provider_key.is_some() || tls.acme_provider_key.is_some() {
         // A provider's CertifiedKey signing key is not
         // exportable to OpenSSL; error instead of silently
         // falling back to a static certificate.

@@ -62,7 +62,7 @@ fn protocol_id(name: &str) -> u8 {
 /// sing-mux EncodeRequest.
 fn encode_request(protocol: u8, padding: bool) -> Vec<u8> {
     if padding {
-        let padding_len = 256 + (crate::tls13::rand_bytes(2)[0] as usize % 512);
+        let padding_len = 256 + (tls::tls13::rand_bytes(2)[0] as usize % 512);
         let mut out = vec![1u8, protocol, 1];
         out.extend_from_slice(&(padding_len as u16).to_be_bytes());
         out.resize(out.len() + padding_len, 0);
@@ -224,7 +224,7 @@ fn padding_wrap(stream: BoxStream) -> BoxStream {
                 Ok(n) => {
                     if writes < 16 {
                         writes += 1;
-                        let pad_len = (crate::tls13::rand_bytes(1)[0] as usize) % 256;
+                        let pad_len = (tls::tls13::rand_bytes(1)[0] as usize) % 256;
                         let mut frame = Vec::new();
                         frame.extend_from_slice(&(n as u16).to_be_bytes());
                         frame.extend_from_slice(&(pad_len as u16).to_be_bytes());

@@ -4820,7 +4820,7 @@ fn verify_responder_auth(
     }
     let roots;
     let roots_ref: &[Vec<u8>] = if configured_roots.is_empty() {
-        roots = (*transport::tls::effective_roots(&option::TlsOptions::default())?).clone();
+        roots = (*tls::tls::effective_roots(&option::TlsOptions::default())?).clone();
         &roots
     } else {
         configured_roots
@@ -5342,7 +5342,7 @@ pub async fn start_client(
     let mut eap_tls_peer: Option<EapTlsPeer> = None;
     if let Some((roots, chain, key_der, server_name, _)) = &eap_tls_material {
         let roots = if roots.is_empty() {
-            (*transport::tls::effective_roots(&option::TlsOptions::default())?).clone()
+            (*tls::tls::effective_roots(&option::TlsOptions::default())?).clone()
         } else {
             roots.clone()
         };

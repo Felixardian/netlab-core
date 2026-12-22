@@ -16,13 +16,13 @@
 //! §5.5.2, as gorilla/websocket does for official/meow-rs/
 //! clash-rs clients) and inbound frame length is capped.
 
-use crate::tls::{tls_wrap, tls_wrap_alpn};
 use common::{msg, BoxStream, CoreError};
 use option::{TlsOptions, Transport};
+use tls::tls::{tls_wrap, tls_wrap_alpn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
-    crate::tls13::rand_bytes(n)
+    tls::tls13::rand_bytes(n)
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -1228,7 +1228,7 @@ pub async fn quic_transport_dial(
     if tls.alpn.is_empty() {
         tls.alpn = vec!["h3".to_string()];
     }
-    let config = crate::tls::tls_client_config(&tls, server, Some(&[&rustls::version::TLS13]))?;
+    let config = tls::tls::tls_client_config(&tls, server, Some(&[&rustls::version::TLS13]))?;
     let client_config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(config)
             .map_err(|e| msg(format!("quic transport tls: {e}")))?,

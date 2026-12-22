@@ -50,8 +50,8 @@
 //!   are cached by pool content in
 //!   tls13::anchors_for_roots (single-entry cache).
 
+use common::CertificateOptions;
 use common::{msg, CoreError};
-use option::CertificateOptions;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

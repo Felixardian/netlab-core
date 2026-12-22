@@ -26,7 +26,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Root-pool provider installed into an [`EngineScope`] by
-/// the engine (transport::cert_store::CertificateStore).
+/// the engine (tls::cert_store::CertificateStore).
 /// Defined here so `common` does not depend on `transport`.
 pub trait CertRootsProvider: Send + Sync {
     /// Current root DER list (`adapter.CertificateStore.Pool`).
@@ -256,7 +256,7 @@ pub fn current_engine_scope() -> Option<EngineScope> {
 /// Run `future` with `scope` as the current engine scope.
 /// The future is type-erased: a generic wrapper here breaks
 /// Send inference in the engine's dial graph (same reason
-/// as transport::tls::with_ech_config_query).
+/// as tls::tls::with_ech_config_query).
 pub async fn with_engine_scope<'a, T>(
     scope: EngineScope,
     future: Pin<Box<dyn Future<Output = T> + Send + 'a>>,

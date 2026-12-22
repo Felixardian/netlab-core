@@ -266,7 +266,7 @@ fn tls_config_resolved(
         }
     }
     // QUIC requires TLS 1.3.
-    let mut config = transport::tls::tls_client_config(
+    let mut config = tls::tls::tls_client_config(
         resolved_ech.unwrap_or(p.tls),
         p.server,
         Some(&[&rustls::version::TLS13]),
@@ -325,7 +325,7 @@ async fn connect(
         )
         .await?;
     let server_name = quic_server_name(p.tls, p.server)?;
-    let resolved_ech = transport::tls::resolve_ech_query(p.tls, p.server).await?;
+    let resolved_ech = tls::tls::resolve_ech_query(p.tls, p.server).await?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config_resolved(
         cache,
         p,
@@ -806,7 +806,7 @@ async fn hysteria2_conn(
         // QUIC over the winning socket (obfs outside).
         let realm_dial = crate::realm::realm_dial(engine, realm, &params.log_tag).await?;
         let server_name = quic_server_name(params.tls, params.server)?;
-        let resolved_ech = transport::tls::resolve_ech_query(dial.tls, dial.server).await?;
+        let resolved_ech = tls::tls::resolve_ech_query(dial.tls, dial.server).await?;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config_resolved(
             cache,
             &dial,
@@ -2349,10 +2349,10 @@ mod tests {
             disable_sni: true,
             ..Default::default()
         };
-        let cfg = transport::tls::tls_client_config(&plain, "example.com", None).unwrap();
+        let cfg = tls::tls::tls_client_config(&plain, "example.com", None).unwrap();
         assert!(!cfg.enable_sni);
         plain.disable_sni = false;
-        let cfg = transport::tls::tls_client_config(&plain, "example.com", None).unwrap();
+        let cfg = tls::tls::tls_client_config(&plain, "example.com", None).unwrap();
         assert!(cfg.enable_sni);
     }
 

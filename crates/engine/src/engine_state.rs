@@ -635,7 +635,7 @@ pub(crate) type AcceptedUdp = (String, Option<usize>, Vec<String>, Option<Target
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        transport::cert_provider::unregister_scope(self.scope.id());
+        tls::cert_provider::unregister_scope(self.scope.id());
         // IN-17 safety net: restore set_system_proxy even when
         // the host drops the engine without an explicit stop
         // (reload creates a fresh engine; restore only touches

@@ -1662,7 +1662,7 @@ fn edge_roots(shared: &Shared) -> Result<Vec<Vec<u8>>, CoreError> {
     if let Some(over) = &shared.edge_override {
         return Ok(over.roots_der.clone());
     }
-    let mut roots = (*transport::cert_store::default_roots()?).clone();
+    let mut roots = (*tls::cert_store::default_roots()?).clone();
     roots.extend(parse_pem_certificates(CF_ROOTS_PEM));
     Ok(roots)
 }
@@ -1704,11 +1704,11 @@ fn tls_client_config_versions(
     let mut config = if insecure {
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(transport::tls::InsecureVerifier))
+            .with_custom_certificate_verifier(Arc::new(tls::tls::InsecureVerifier))
             .with_no_client_auth()
     } else {
         builder
-            .with_root_certificates(transport::cert_store::root_cert_store(roots_der))
+            .with_root_certificates(tls::cert_store::root_cert_store(roots_der))
             .with_no_client_auth()
     };
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
@@ -2030,7 +2030,7 @@ async fn origin_tls(
         service_host.to_string()
     };
     let roots = if rule.origin.ca_pool.is_empty() {
-        (*transport::cert_store::default_roots()?).clone()
+        (*tls::cert_store::default_roots()?).clone()
     } else {
         let pem = std::fs::read_to_string(&rule.origin.ca_pool).map_err(|e| {
             msg(format!(

@@ -168,7 +168,7 @@ pub fn control_client(
                 let mut tls = client.tls.clone().unwrap_or_default();
                 tls.enabled = true;
                 tls.alpn = vec!["http/1.1".into()];
-                stream = transport::tls::tls_wrap(stream, &tls, &host).await?;
+                stream = tls::tls::tls_wrap(stream, &tls, &host).await?;
             }
             Ok(stream)
         })

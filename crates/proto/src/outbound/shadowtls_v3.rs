@@ -269,7 +269,7 @@ fn validate_tls_fields(tls: &TlsOptions) -> Result<HelloParams, CoreError> {
     // spoof/spoof_method is honored by wrapping the
     // stream in dial_v3 (transport tls_spoof.rs); only
     // the pair validation runs here.
-    if let Err(err) = transport::tls_spoof::parse_options(&tls.spoof, &tls.spoof_method) {
+    if let Err(err) = tls::tls_spoof::parse_options(&tls.spoof, &tls.spoof_method) {
         bad.push(err.to_string());
     }
     if tls.kernel_tx {
@@ -1025,7 +1025,7 @@ fn verify_peer_certificate(
         let decode = |pins: &[String]| -> Result<Vec<Vec<u8>>, CoreError> {
             pins.iter()
                 .map(|p| {
-                    transport::tls::base64_decode(p.trim())
+                    tls::tls::base64_decode(p.trim())
                         .ok_or_else(|| msg(format!("tls: decode certificate pin: {p}")))
                 })
                 .collect()
@@ -1042,7 +1042,7 @@ fn verify_peer_certificate(
         }
         return Err(msg("tls: certificate pinning verification failed"));
     }
-    let roots_der = transport::tls::effective_roots(tls)?;
+    let roots_der = tls::tls::effective_roots(tls)?;
     verify_chain_and_name(tls, server, certs, &roots_der)
 }
 
@@ -1759,7 +1759,7 @@ pub async fn dial_v3(
     server: &str,
 ) -> Result<BoxStream, CoreError> {
     let params = validate_tls_fields(tls)?;
-    let stream = transport::tls::maybe_spoof(stream, Some(tls))?;
+    let stream = tls::tls::maybe_spoof(stream, Some(tls))?;
     tokio::time::timeout(
         params.handshake_timeout,
         dial_v3_inner(stream, password, tls, server, &params),

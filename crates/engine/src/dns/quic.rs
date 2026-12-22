@@ -231,18 +231,15 @@ impl Engine {
         // Query-only ECH fetched through this server's
         // domain_resolver (common/tls/ech.go), like the TCP
         // transports.
-        let resolved_ech = transport::tls::with_ech_config_query(
+        let resolved_ech = tls::tls::with_ech_config_query(
             self.dns_ech_query_handler(remote),
-            Box::pin(transport::tls::resolve_ech_query(&tls, &remote.server)),
+            Box::pin(tls::tls::resolve_ech_query(&tls, &remote.server)),
         )
         .await?;
         let tls = resolved_ech.as_ref().unwrap_or(&tls);
-        let mut config = transport::tls::tls_client_config(
-            tls,
-            &remote.server,
-            Some(&[&rustls::version::TLS13]),
-        )
-        .map_err(|e| msg(format!("dns quic tls: {e}")))?;
+        let mut config =
+            tls::tls::tls_client_config(tls, &remote.server, Some(&[&rustls::version::TLS13]))
+                .map_err(|e| msg(format!("dns quic tls: {e}")))?;
         config.enable_early_data = true;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(config))
             .map_err(|e| msg(format!("dns quic tls: {e}")))?;

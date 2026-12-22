@@ -375,13 +375,10 @@ async fn connect_tls(
         ..Default::default()
     };
     let (stream, dtls_psk) = if exporter && !options.no_udp {
-        transport::tls::tls_wrap_exporter(stream, &tls, &url.host, b"EXPORTER-openconnect-psk", 32)
+        tls::tls::tls_wrap_exporter(stream, &tls, &url.host, b"EXPORTER-openconnect-psk", 32)
             .await?
     } else {
-        (
-            transport::tls::tls_wrap(stream, &tls, &url.host).await?,
-            None,
-        )
+        (tls::tls::tls_wrap(stream, &tls, &url.host).await?, None)
     };
     Ok(HttpConn {
         stream,

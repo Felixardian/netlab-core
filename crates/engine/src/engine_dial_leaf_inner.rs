@@ -463,7 +463,7 @@ impl Engine {
                             )
                             .await?;
                         let tls = tls.as_ref().expect("config requires tls");
-                        transport::tls::tls_wrap(stream, tls, &server).await
+                        tls::tls::tls_wrap(stream, tls, &server).await
                     })
                     .await
             }
@@ -737,7 +737,7 @@ impl Engine {
                         if tls.alpn.is_empty() {
                             tls.alpn = vec!["h2".to_string()];
                         }
-                        transport::tls::tls_wrap(stream, &tls, &server).await
+                        tls::tls::tls_wrap(stream, &tls, &server).await
                     })
                     .await
             }

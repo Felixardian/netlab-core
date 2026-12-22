@@ -65,8 +65,8 @@
 //! HTTPS request before returning the error; omitted here).
 //! REALITY requires the x25519 key share, so it is always sent.
 
+use common::TlsOptions;
 use common::{msg, BoxStream, CoreError};
-use option::TlsOptions;
 use sha2::Digest as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -83,7 +83,7 @@ pub fn rand_bytes(n: usize) -> Vec<u8> {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Suite {
+pub enum Suite {
     Aes128Sha256,
     Aes256Sha384,
     ChaChaSha256,
@@ -105,19 +105,19 @@ impl Suite {
             Self::ChaChaSha256 => "TLS_CHACHA20_POLY1305_SHA256",
         }
     }
-    pub(crate) fn hash_len(&self) -> usize {
+    pub fn hash_len(&self) -> usize {
         match self {
             Self::Aes256Sha384 => 48,
             _ => 32,
         }
     }
-    pub(crate) fn key_len(&self) -> usize {
+    pub fn key_len(&self) -> usize {
         match self {
             Self::Aes128Sha256 => 16,
             _ => 32,
         }
     }
-    pub(crate) fn hash(&self, data: &[u8]) -> Vec<u8> {
+    pub fn hash(&self, data: &[u8]) -> Vec<u8> {
         match self {
             Self::Aes256Sha384 => sha2::Sha384::digest(data).to_vec(),
             _ => sha2::Sha256::digest(data).to_vec(),
@@ -129,7 +129,7 @@ impl Suite {
             _ => hmac::<sha2::Sha256>(key, data, 64),
         }
     }
-    pub(crate) fn hkdf_extract(&self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    pub fn hkdf_extract(&self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
         self.hmac(salt, ikm)
     }
     fn hkdf_expand(&self, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
@@ -147,13 +147,7 @@ impl Suite {
         out.truncate(len);
         out
     }
-    pub(crate) fn expand_label(
-        &self,
-        secret: &[u8],
-        label: &str,
-        context: &[u8],
-        len: usize,
-    ) -> Vec<u8> {
+    pub fn expand_label(&self, secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
         let full_label = format!("tls13 {label}");
         let mut info = Vec::new();
         info.extend_from_slice(&(len as u16).to_be_bytes());
@@ -3417,7 +3411,7 @@ mod grease_tests {
         // must HelloRetryRequest for P-256 and the client
         // answers with a derived CH2.
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let server_tls = option::InboundTlsOptions {
+        let server_tls = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert.cert.pem()],
             key: vec![cert.key_pair.serialize_pem()],
@@ -3439,7 +3433,7 @@ mod grease_tests {
         let client_tls = TlsOptions {
             enabled: true,
             insecure: true,
-            utls: Some(option::UtlsOptions {
+            utls: Some(common::UtlsOptions {
                 enabled: true,
                 fingerprint: "chrome".into(),
             }),
@@ -3478,7 +3472,7 @@ mod grease_tests {
         // insecure (chain trust waived, key possession not).
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let pin = b64(&sha256_hex(cert.cert.der()));
-        let server_tls = option::InboundTlsOptions {
+        let server_tls = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert.cert.pem()],
             key: vec![cert.key_pair.serialize_pem()],
@@ -3493,7 +3487,7 @@ mod grease_tests {
             enabled: true,
             insecure: true,
             certificate_sha256: vec![pin],
-            utls: Some(option::UtlsOptions {
+            utls: Some(common::UtlsOptions {
                 enabled: true,
                 fingerprint: "chrome".into(),
             }),
@@ -3585,7 +3579,7 @@ mod grease_tests {
         let client_tls = TlsOptions {
             enabled: true,
             insecure: true,
-            utls: Some(option::UtlsOptions {
+            utls: Some(common::UtlsOptions {
                 enabled: true,
                 fingerprint: "chrome".into(),
             }),
@@ -3652,7 +3646,7 @@ mod grease_tests {
     #[tokio::test]
     async fn fragment_plus_tls13_handshake_completes() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let server_tls = option::InboundTlsOptions {
+        let server_tls = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert.cert.pem()],
             key: vec![cert.key_pair.serialize_pem()],
@@ -3675,7 +3669,7 @@ mod grease_tests {
             insecure: true,
             fragment: true,
             fragment_fallback_delay: "10ms".into(),
-            utls: Some(option::UtlsOptions {
+            utls: Some(common::UtlsOptions {
                 enabled: true,
                 fingerprint: "chrome".into(),
             }),
@@ -3743,7 +3737,7 @@ mod grease_tests {
             return;
         }
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let server_tls = option::InboundTlsOptions {
+        let server_tls = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert.cert.pem()],
             key: vec![cert.key_pair.serialize_pem()],
@@ -3762,7 +3756,7 @@ mod grease_tests {
         let client_tls = TlsOptions {
             enabled: true,
             insecure: true,
-            utls: Some(option::UtlsOptions {
+            utls: Some(common::UtlsOptions {
                 enabled: true,
                 fingerprint: "firefox".into(),
             }),

@@ -41,7 +41,7 @@ pub fn load_certificates(
 ) -> Result<Vec<Vec<u8>>, CoreError> {
     match read_source(inline, path, what)? {
         Some(pem) => {
-            let blocks = transport::tls::pem_blocks(&pem, "CERTIFICATE");
+            let blocks = tls::tls::pem_blocks(&pem, "CERTIFICATE");
             if blocks.is_empty() {
                 return Err(msg(format!("ikev2: failed to parse {what} certificate")));
             }
@@ -59,7 +59,7 @@ pub fn load_key_der(
     what: &str,
 ) -> Result<Option<Vec<u8>>, CoreError> {
     match read_source(inline, path, what)? {
-        Some(pem) => transport::tls::pem_blocks(&pem, "")
+        Some(pem) => tls::tls::pem_blocks(&pem, "")
             .into_iter()
             .next()
             .map(Some)
@@ -88,7 +88,7 @@ pub fn load_identity(
     match (chain.is_empty(), key_pem) {
         (true, None) => Ok(None),
         (false, Some(key_pem)) => {
-            let keys = transport::tls::pem_blocks(&key_pem, "");
+            let keys = tls::tls::pem_blocks(&key_pem, "");
             let key_der = keys
                 .into_iter()
                 .next()

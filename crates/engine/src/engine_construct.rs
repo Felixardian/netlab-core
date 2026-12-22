@@ -5,7 +5,23 @@
 use super::*;
 
 impl Engine {
-    pub fn new(options: Options) -> Arc<Self> {
+    pub fn new(mut options: Options) -> Arc<Self> {
+        // Phase 2b: resolve certificate_provider/acme
+        // definitions to registry keys and inject into the
+        // common TLS fields; tls reads only the injected key.
+        for tls in options.all_inbound_tls_mut() {
+            if let Some(reference) = &tls.certificate_provider {
+                tls.inner.certificate_provider_key = Some(match reference {
+                    option::CertificateProviderRef::Tag(tag) => tag.clone(),
+                    option::CertificateProviderRef::Inline(provider) => {
+                        crate::cert_provider::inline_key(provider)
+                    }
+                });
+            }
+            if let Some(provider) = &tls.acme {
+                tls.inner.acme_provider_key = Some(crate::cert_provider::inline_key(provider));
+            }
+        }
         let urltest = Self::build_urltest_states(&options);
         let loadbalance = Self::build_loadbalance_states(&options);
         // log/log.go New: build logger from log options; a bad
@@ -78,7 +94,7 @@ impl Engine {
         let scope = runtime::EngineScope::new();
         let cert_store_error = {
             let logger = logger.clone();
-            match transport::cert_store::CertificateStore::new(
+            match tls::cert_store::CertificateStore::new(
                 options.certificate.clone(),
                 Some(std::sync::Arc::new(move |message: String| {
                     logger.log_tagged(common::LogLevel::Error, "certificate", message);

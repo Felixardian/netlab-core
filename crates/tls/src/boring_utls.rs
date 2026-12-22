@@ -50,8 +50,8 @@ use boring::ssl::{
     CertificateCompressionAlgorithm, CertificateCompressor, SslConnector, SslMethod,
     SslSignatureAlgorithm, SslVerifyMode, SslVersion,
 };
+use common::TlsOptions;
 use common::{msg, BoxStream, CoreError};
-use option::TlsOptions;
 use std::io::{Read as _, Write};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};

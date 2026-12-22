@@ -215,8 +215,7 @@ impl Engine {
         let mut tls = client.tls.clone().unwrap_or_default();
         tls.enabled = true;
         tls.alpn = vec!["h3".to_string()];
-        let mut config =
-            transport::tls::tls_client_config(&tls, host, Some(&[&rustls::version::TLS13]))?;
+        let mut config = tls::tls::tls_client_config(&tls, host, Some(&[&rustls::version::TLS13]))?;
         config.enable_early_data = true;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(config))
             .map_err(|e| msg(format!("http3 tls: {e}")))?;

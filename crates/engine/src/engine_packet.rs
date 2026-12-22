@@ -564,13 +564,13 @@ impl Engine {
             Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
         ));
         if GROUP_CHAIN.try_with(|_| ()).is_ok() {
-            return transport::tls::with_ech_config_query(ech_query, inner).await;
+            return tls::tls::with_ech_config_query(ech_query, inner).await;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), false)));
         let conn = GROUP_CHAIN
             .scope(
                 chain.clone(),
-                transport::tls::with_ech_config_query(ech_query, inner),
+                tls::tls::with_ech_config_query(ech_query, inner),
             )
             .await?;
         let groups = chain.lock().unwrap().0.clone();

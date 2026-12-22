@@ -1677,7 +1677,7 @@ async fn connect_client_attempt(
         tls.alpn = vec!["h3".to_string()];
     }
     let tls_config =
-        transport::tls::tls_client_config(&tls, &options.server, Some(&[&rustls::version::TLS13]))?;
+        tls::tls::tls_client_config(&tls, &options.server, Some(&[&rustls::version::TLS13]))?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
             .map_err(|e| msg(format!("masque-client tls: {e}")))?,
@@ -1898,7 +1898,7 @@ pub async fn start_server(
     let bind: SocketAddr = options.listen.udp_socket_addr();
     let quic_endpoint = if versions.contains(&3) {
         let tls = tls.as_ref().expect("checked above");
-        let tls_config = transport::tls::tls_server_config(tls, &["h3"])?;
+        let tls_config = tls::tls::tls_server_config(tls, &["h3"])?;
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
                 .map_err(|e| msg(format!("masque-server tls: {e}")))?,
@@ -2030,7 +2030,7 @@ pub async fn start_server(
             alpn.push("http/1.1");
         }
         let tcp_tls_config = match &tls {
-            Some(tls) => Some(transport::tls::tls_server_config(tls, &alpn)?),
+            Some(tls) => Some(tls::tls::tls_server_config(tls, &alpn)?),
             None => None,
         };
         let tag_tcp = tag.clone();
@@ -2340,7 +2340,7 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
 }
 
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    transport::tls::base64_decode(input)
+    tls::tls::base64_decode(input)
 }
 
 fn apply_h2_tuning_client(builder: &mut h2::client::Builder, quic: &option::QuicOptions) {
@@ -2395,7 +2395,7 @@ async fn connect_client_http2(
     let stream = engine
         .dial_detour(options.common.detour.as_deref(), &target)
         .await?;
-    let tls_stream = transport::tls::tls_wrap(stream, &tls, &options.server).await?;
+    let tls_stream = tls::tls::tls_wrap(stream, &tls, &options.server).await?;
     let mut builder = h2::client::Builder::new();
     apply_h2_tuning_client(&mut builder, &options.quic);
     let (mut send_request, connection) = builder
@@ -3040,7 +3040,7 @@ async fn connect_client_http1(
             if tls.alpn.is_empty() {
                 tls.alpn = vec!["http/1.1".to_string()];
             }
-            transport::tls::tls_wrap(stream, &tls, &options.server).await?
+            tls::tls::tls_wrap(stream, &tls, &options.server).await?
         }
         None => stream,
     };

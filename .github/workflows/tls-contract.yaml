@@ -47,9 +47,9 @@ jobs:
         with:
           shared-key: tls-contract-default
       - name: Run TLS contract tests (version matrix, seven entries, validator)
-        run: cargo test -p sing-box-transport --test tls_contract
+        run: cargo test -p sing-box-tls --test tls_contract
       - name: Run transport TLS and handshake unit tests
-        run: cargo test -p sing-box-transport --lib
+        run: cargo test -p sing-box-tls --lib
 
   boring-utls:
     name: Optional BoringSSL uTLS contract
@@ -62,9 +62,9 @@ jobs:
         with:
           shared-key: tls-contract-boring-utls
       - name: Run TLS contract tests on BoringSSL-backed uTLS path
-        run: cargo test -p sing-box-transport --test tls_contract --features boring-utls
+        run: cargo test -p sing-box-tls --test tls_contract --features boring-utls
       - name: Compile and test BoringSSL-backed uTLS path
-        run: cargo test -p sing-box-transport --lib --features boring-utls
+        run: cargo test -p sing-box-tls --lib --features boring-utls
 
   legacy-tls:
     # Optional TLS 1.0/1.1 backend (transport feature
@@ -105,15 +105,15 @@ jobs:
           cc --version | head -1
           openssl version
       - name: Clippy on legacy-tls feature (default-feature CI never sees it)
-        run: cargo clippy -p sing-box-transport --all-targets --features legacy-tls -- -D warnings
+        run: cargo clippy -p sing-box-tls --all-targets --features legacy-tls -- -D warnings
       - name: Run TLS contract tests on OpenSSL legacy path
-        run: cargo test -p sing-box-transport --test tls_contract --features legacy-tls
+        run: cargo test -p sing-box-tls --test tls_contract --features legacy-tls
       - name: Compile and test OpenSSL legacy path (1.0/1.1, 1.3 range, weak/wrong cert, pin, s_server)
         env:
           # Turn the s_server test's missing-binary skip into
           # a failure in CI (see legacy_tls.rs tests).
           NC_REQUIRE_OPENSSL_S_SERVER: "1"
-        run: cargo test -p sing-box-transport --lib --features legacy-tls
+        run: cargo test -p sing-box-tls --lib --features legacy-tls
 
   legacy-boring-both:
     # boring-utls + legacy-tls together: verified NOT to
@@ -155,7 +155,7 @@ jobs:
           cargo tree -p sing-box-ffi --features boring-utls --edges normal -i boring
       - name: Enabling both backends fails with the explicit mutual-exclusion error
         run: |
-          if cargo check -p sing-box-transport --features legacy-tls,boring-utls 2>both-features.err; then
+          if cargo check -p sing-box-tls --features legacy-tls,boring-utls 2>both-features.err; then
             echo "::error::legacy-tls + boring-utls unexpectedly compiled together"
             exit 1
           fi

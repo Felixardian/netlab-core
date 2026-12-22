@@ -549,7 +549,7 @@ mod tests {
         let available = ulp_available();
         for (kernel_tx, kernel_rx) in [(true, true), (true, false), (false, true)] {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-            let server_tls = option::InboundTlsOptions {
+            let server_tls = common::InboundTlsOptions {
                 enabled: true,
                 certificate: vec![cert.cert.pem()],
                 key: vec![cert.key_pair.serialize_pem()],
@@ -588,7 +588,7 @@ mod tests {
                 assert_eq!(&buf, b"again");
                 Ok::<(), String>(())
             });
-            let client_tls = option::TlsOptions {
+            let client_tls = common::TlsOptions {
                 enabled: true,
                 insecure: true,
                 alpn: vec!["h2".into()],

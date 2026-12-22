@@ -1184,7 +1184,7 @@ impl ProviderState {
     }
 }
 
-impl transport::cert_provider::CertProvider for ProviderState {
+impl tls::cert_provider::CertProvider for ProviderState {
     fn resolve(
         &self,
         server_name: Option<&str>,
@@ -1432,7 +1432,7 @@ impl rustls::server::ResolvesServerCert for ChallengeResolver {
         &self,
         hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        use transport::cert_provider::CertProvider as _;
+        use tls::cert_provider::CertProvider as _;
         let alpn: Vec<Vec<u8>> = hello
             .alpn()
             .map(|protos| protos.map(|p| p.to_vec()).collect())
@@ -3374,7 +3374,7 @@ struct TailscaleCertProvider {
     certs: RwLock<HashMap<String, Arc<rustls::sign::CertifiedKey>>>,
 }
 
-impl transport::cert_provider::CertProvider for TailscaleCertProvider {
+impl tls::cert_provider::CertProvider for TailscaleCertProvider {
     fn resolve(
         &self,
         server_name: Option<&str>,
@@ -3471,7 +3471,7 @@ impl Engine {
             // Partial startup rollback: providers registered
             // by this failed start must not stay resolvable.
             for key in &registered {
-                transport::cert_provider::unregister_for_scope(self.scope.id(), key);
+                tls::cert_provider::unregister_for_scope(self.scope.id(), key);
             }
         }
         result
@@ -3496,7 +3496,7 @@ impl Engine {
         }
         for tls in self.options.all_inbound_tls() {
             if let Some(CertificateProviderRef::Inline(provider)) = &tls.certificate_provider {
-                let key = transport::cert_provider::inline_key(provider);
+                let key = inline_key(provider);
                 if !jobs.iter().any(|job| job.registry_key == key) {
                     jobs.push(Job {
                         options: (**provider).clone(),
@@ -3506,7 +3506,7 @@ impl Engine {
                 }
             }
             if let Some(provider) = &tls.acme {
-                let key = transport::cert_provider::inline_key(provider);
+                let key = inline_key(provider);
                 if !jobs.iter().any(|job| job.registry_key == key) {
                     jobs.push(Job {
                         options: (**provider).clone(),
@@ -3532,7 +3532,7 @@ impl Engine {
                     endpoint_tag: job.options.endpoint.clone(),
                     certs: RwLock::new(HashMap::new()),
                 });
-                transport::cert_provider::register_for_scope(
+                tls::cert_provider::register_for_scope(
                     self.scope.id(),
                     &job.registry_key,
                     provider.clone(),
@@ -3571,7 +3571,7 @@ impl Engine {
                     state.options.provider_type
                 ))
             })?;
-            transport::cert_provider::register_for_scope(
+            tls::cert_provider::register_for_scope(
                 self.scope.id(),
                 &job.registry_key,
                 state.clone(),
@@ -3691,13 +3691,13 @@ mod tests {
         let scope_id = engine.scope.id();
         let result = engine.start_certificate_providers().await;
         assert!(result.is_err(), "{result:?}");
-        assert!(transport::cert_provider::lookup_for_scope(scope_id, "ts").is_none());
-        assert!(transport::cert_provider::lookup_for_scope(scope_id, "bad").is_none());
+        assert!(tls::cert_provider::lookup_for_scope(scope_id, "ts").is_none());
+        assert!(tls::cert_provider::lookup_for_scope(scope_id, "bad").is_none());
     }
 
     #[test]
     fn resolve_sni_table() {
-        use transport::cert_provider::CertProvider as _;
+        use tls::cert_provider::CertProvider as _;
         // 103/104: TLS-ALPN strict SNI, no fallback;
         // default_server_name only without SNI.
         let options = option::parse(
@@ -4247,5 +4247,133 @@ mod tests {
         assert!(cert_pem.contains("BEGIN CERTIFICATE"));
         assert!(key_pem.contains("BEGIN PRIVATE KEY"));
         assert!(seen_auth.lock().unwrap().contains("Bearer test-token"));
+    }
+}
+
+// Phase 2b: inline provider key computation moved here from
+// tls::cert_provider (engine resolves provider definitions
+// to registry keys and injects them into common TLS fields).
+/// Synthetic registry key for an inline provider definition:
+/// SHA-256 over the complete normalized non-secret
+/// configuration. Secrets are deliberately excluded
+/// (explicit design: credential rotation reuses the
+/// runtime/storage identity); every non-secret field —
+/// including dns01 override_domain and http_client —
+/// participates, so changing one cannot collide with a
+/// differently-configured runtime.
+pub(crate) fn inline_key(provider: &CertificateProvider) -> String {
+    use sha2::Digest as _;
+    let mut canonical = String::new();
+    let mut field = |name: &str, value: &str| {
+        canonical.push_str(name);
+        canonical.push('=');
+        canonical.push_str(&value.len().to_string());
+        canonical.push(':');
+        canonical.push_str(value);
+        canonical.push('\n');
+    };
+    field("provider_type", &provider.provider_type);
+    field("domain", &provider.domain.join(","));
+    field("data_directory", &provider.data_directory);
+    field("default_server_name", &provider.default_server_name);
+    field("email", &provider.email);
+    field("acme_provider", &provider.acme_provider);
+    field(
+        "disable_http_challenge",
+        &provider.disable_http_challenge.to_string(),
+    );
+    field(
+        "disable_tls_alpn_challenge",
+        &provider.disable_tls_alpn_challenge.to_string(),
+    );
+    field(
+        "alternative_http_port",
+        &provider.alternative_http_port.to_string(),
+    );
+    field(
+        "alternative_tls_port",
+        &provider.alternative_tls_port.to_string(),
+    );
+    field("external_account_key_id", &provider.external_account_key_id);
+    field("key_type", &provider.key_type);
+    field("profile", &provider.profile);
+    field("request_type", &provider.request_type);
+    field(
+        "requested_validity",
+        &provider.requested_validity.to_string(),
+    );
+    field("endpoint", &provider.endpoint);
+    match &provider.dns01 {
+        None => field("dns01", ""),
+        Some(dns) => {
+            field("dns01.provider", &dns.provider);
+            field("dns01.ttl", dns.ttl.as_deref().unwrap_or_default());
+            field(
+                "dns01.propagation_delay",
+                dns.propagation_delay.as_deref().unwrap_or_default(),
+            );
+            field(
+                "dns01.propagation_timeout",
+                dns.propagation_timeout.as_deref().unwrap_or_default(),
+            );
+            field("dns01.resolvers", &dns.resolvers.join(","));
+            field("dns01.override_domain", &dns.override_domain);
+            field("dns01.access_key_id", &dns.access_key_id);
+            field("dns01.region_id", &dns.region_id);
+            field("dns01.username", &dns.username);
+            field("dns01.subdomain", &dns.subdomain);
+            field("dns01.server_url", &dns.server_url);
+        }
+    }
+    match &provider.http_client {
+        None => field("http_client", ""),
+        Some(option::HttpClientRef::Tag(tag)) => field("http_client.tag", tag),
+        Some(option::HttpClientRef::Inline(client)) => {
+            field("http_client.inline", &format!("{client:?}"))
+        }
+    }
+    let digest = sha2::Sha256::digest(canonical.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("\u{1}inline:{hex}")
+}
+
+#[cfg(test)]
+mod inline_key_tests {
+    use super::*;
+
+    fn provider() -> option::CertificateProvider {
+        let options = option::parse(
+            r#"{"inbounds":[{"type":"trojan","tag":"in","listen_port":443,
+                "tls":{"enabled":true,"certificate_provider":{
+                    "type":"acme","domain":["example.com"],
+                    "dns01_challenge":{"provider":"cloudflare",
+                        "api_token":"token-a"}}}}]}"#,
+        )
+        .unwrap();
+        match &options.all_inbound_tls()[0].certificate_provider {
+            Some(option::CertificateProviderRef::Inline(provider)) => (**provider).clone(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inline_key_changes_with_credential_override_and_http_client() {
+        let base = provider();
+        let base_key = inline_key(&base);
+        assert_eq!(base_key, inline_key(&base.clone()));
+        assert!(!base_key.contains("token-a"), "secret leaked into key");
+        let mut changed = base.clone();
+        changed.dns01.as_mut().unwrap().api_token.0 = "token-b".to_string();
+        assert_eq!(base_key, inline_key(&changed), "secret excluded by design");
+        let mut changed = base.clone();
+        changed.dns01.as_mut().unwrap().override_domain =
+            "_acme-challenge.other.example".to_string();
+        assert_ne!(base_key, inline_key(&changed), "override_domain");
+        let mut changed = base.clone();
+        changed.http_client = Some(option::HttpClientRef::Tag("download".to_string()));
+        assert_ne!(base_key, inline_key(&changed), "http_client tag");
+        let mut changed = base;
+        changed.http_client = Some(option::HttpClientRef::Inline(Box::default()));
+        assert_ne!(base_key, inline_key(&changed), "http_client inline");
     }
 }

@@ -190,7 +190,7 @@ fn http_obfs_wrap_inner(stream: BoxStream, host: String, port: u16) -> BoxStream
                         Ok(n) => {
                             if first {
                                 first = false;
-                                let key = base64_url(&crate::tls13::rand_bytes(16));
+                                let key = base64_url(&tls::tls13::rand_bytes(16));
                                 let host_hdr = if port == 80 {
                                     host.clone()
                                 } else {
@@ -198,8 +198,8 @@ fn http_obfs_wrap_inner(stream: BoxStream, host: String, port: u16) -> BoxStream
                                 };
                                 let ua = format!(
                                     "curl/7.{}.{}",
-                                    crate::tls13::rand_bytes(1)[0] % 54,
-                                    crate::tls13::rand_bytes(1)[0] % 2
+                                    tls::tls13::rand_bytes(1)[0] % 54,
+                                    tls::tls13::rand_bytes(1)[0] % 2
                                 );
                                 // Go http.Request.Write order:
                                 // request line, Host, then headers
@@ -362,9 +362,9 @@ fn make_client_hello(data: &[u8], server: &str) -> Vec<u8> {
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0);
     buf.extend_from_slice(&now.to_be_bytes());
-    buf.extend_from_slice(&crate::tls13::rand_bytes(28));
+    buf.extend_from_slice(&tls::tls13::rand_bytes(28));
     buf.push(32);
-    buf.extend_from_slice(&crate::tls13::rand_bytes(32));
+    buf.extend_from_slice(&tls::tls13::rand_bytes(32));
     buf.extend_from_slice(&[0x00, 0x38]);
     buf.extend_from_slice(&[
         0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9f, 0xcc, 0xa9, 0xcc, 0xa8, 0xcc, 0xaa, 0xc0, 0x2b, 0xc0,
@@ -558,7 +558,7 @@ fn http_obfs_server_wrap_inner(stream: BoxStream) -> BoxStream {
                         Ok(n) => {
                             if first {
                                 first = false;
-                                let accept = base64_url(&crate::tls13::rand_bytes(16));
+                                let accept = base64_url(&tls::tls13::rand_bytes(16));
                                 let date = http_date_now();
                                 let head = format!(
                                     "HTTP/1.1 101 Switching Protocols\r\nServer: nginx\r\nDate: {date}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
@@ -786,9 +786,9 @@ fn make_server_hello(payload: &[u8]) -> Vec<u8> {
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0);
     buf.extend_from_slice(&now.to_be_bytes());
-    buf.extend_from_slice(&crate::tls13::rand_bytes(28));
+    buf.extend_from_slice(&tls::tls13::rand_bytes(28));
     buf.push(32);
-    buf.extend_from_slice(&crate::tls13::rand_bytes(32));
+    buf.extend_from_slice(&tls::tls13::rand_bytes(32));
     buf.extend_from_slice(&[
         0xcc, 0xa8, 0, 0, 0, 0xff, 1, 0, 1, 0, 0, 0x17, 0, 0, 0, 0x0b, 0, 2, 1, 0,
     ]);

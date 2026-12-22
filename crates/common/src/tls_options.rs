@@ -113,3 +113,82 @@ impl DomainResolver {
         self.server.as_deref().filter(|s| !s.is_empty())
     }
 }
+
+/// InboundTLSOptions stable fields (option/tls.go), Phase 2b:
+/// certificate_provider/acme definitions stay in option; the
+/// engine resolves them to registry keys and injects the keys
+/// here, so tls never sees option types. Both keys set keeps
+/// the official both-configured error distinguishable.
+#[derive(Debug, Clone, Default)]
+pub struct InboundTlsOptions {
+    pub enabled: bool,
+    pub server_name: Option<String>,
+    pub insecure: bool,
+    pub alpn: Vec<String>,
+    pub min_version: String,
+    pub max_version: String,
+    pub certificate: Vec<String>,
+    pub certificate_path: String,
+    pub key: Vec<String>,
+    pub key_path: String,
+    pub client_authentication: String,
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: Vec<String>,
+    pub handshake_timeout: Option<String>,
+    pub server_names: Vec<String>,
+    pub reject_unknown_sni: bool,
+    pub cipher_suites: Vec<String>,
+    pub curve_preferences: Vec<String>,
+    pub client_certificate_sha256: Vec<String>,
+    pub client_certificate_public_key_sha256: Vec<String>,
+    pub reality: Option<InboundRealityOptions>,
+    pub ech_enabled: bool,
+    pub ech_key: Vec<String>,
+    pub ech_key_path: String,
+    pub kernel_tx: bool,
+    pub kernel_rx: bool,
+    /// Engine-injected cert-provider registry key for
+    /// tls.certificate_provider (tag or inline identity).
+    pub certificate_provider_key: Option<String>,
+    /// Engine-injected registry key for legacy tls.acme.
+    pub acme_provider_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InboundRealityOptions {
+    pub enabled: bool,
+    pub handshake_server: String,
+    pub handshake_server_port: u16,
+    pub handshake_dialer: crate::DialerOptions,
+    pub private_key: String,
+    pub short_id: Vec<String>,
+    pub max_time_difference: Option<String>,
+}
+
+/// CertificateOptions stable fields (option/certificate.go),
+/// Phase 2b: definition in common, option re-exports.
+#[derive(Debug, Clone, Default)]
+pub struct CertificateOptions {
+    pub store: Option<String>,
+    pub certificate: Vec<String>,
+    pub certificate_path: Vec<String>,
+    pub certificate_directory_path: Vec<String>,
+}
+
+impl CertificateOptions {
+    pub fn store_kind(&self) -> &str {
+        self.store.as_deref().unwrap_or("system")
+    }
+    pub fn has_custom_roots(&self) -> bool {
+        !self.certificate.is_empty()
+            || !self.certificate_path.is_empty()
+            || !self.certificate_directory_path.is_empty()
+    }
+}
+
+/// Random bytes (moved from tls13 in Phase 2b; not TLS domain).
+pub fn rand_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    getrandom::fill(&mut buf).expect("getrandom");
+    buf
+}

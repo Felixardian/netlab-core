@@ -57,8 +57,8 @@
 //! handshake_timeout (default TCPTimeout 15s in official; applied
 //! when configured, otherwise no extra timeout beyond dialer).
 
+use common::TlsOptions;
 use common::{msg, BoxStream, CoreError};
-use option::TlsOptions;
 use std::future::Future as _;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -287,7 +287,7 @@ pub async fn resolve_ech_query(
         .map_err(|e| msg(format!("fetch ECH config list for {query_name}: {e}")))?;
     let mut resolved = tls.clone();
     if let Some(ech) = resolved.ech.as_mut() {
-        ech.config = vec![crate::stream::base64_encode(&der)];
+        ech.config = vec![common::base64_encode(&der)];
         ech.config_path.clear();
     }
     Ok(Some(resolved))
@@ -643,7 +643,7 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> Result<BoxStream, Core
         } else if tls.fragment_fallback_delay.is_empty() {
             std::time::Duration::from_millis(500) // C.TLSFragmentFallbackDelay
         } else {
-            option::parse_duration(&tls.fragment_fallback_delay)
+            common::parse_duration(&tls.fragment_fallback_delay)
                 .unwrap_or(std::time::Duration::from_millis(500))
         };
         Ok(common::preserve_raw_fd(
@@ -1954,7 +1954,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
 /// (optional vs mandatory); insecure is ignored server-side
 /// (official only uses it for the self-signed fallback name).
 pub fn tls_server_config(
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
 ) -> Result<Arc<rustls::ServerConfig>, CoreError> {
     // std_server.go: with a certificate provider the static
@@ -1962,7 +1962,7 @@ pub fn tls_server_config(
     // error (errInsecureUnused).
     let cert_provider = match crate::cert_provider::tls_provider_key(tls) {
         Some(key) => {
-            if tls.certificate_provider.is_some() && tls.acme.is_some() {
+            if tls.certificate_provider_key.is_some() && tls.acme_provider_key.is_some() {
                 return Err(msg("certificate_provider and acme are mutually exclusive"));
             }
             if tls.insecure {
@@ -2453,7 +2453,7 @@ mod dispatch_tests {
 
     fn utls(fingerprint: &str) -> TlsOptions {
         TlsOptions {
-            utls: Some(option::UtlsOptions {
+            utls: Some(common::UtlsOptions {
                 enabled: true,
                 fingerprint: fingerprint.into(),
             }),
@@ -2471,14 +2471,14 @@ mod dispatch_tests {
             .self_signed(&key_a)
             .unwrap();
         let key_b = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let matched = option::InboundTlsOptions {
+        let matched = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert_a.pem()],
             key: vec![key_a.serialize_pem()],
             ..Default::default()
         };
         assert!(tls_server_config(&matched, &["h2"]).is_ok());
-        let mismatched = option::InboundTlsOptions {
+        let mismatched = common::InboundTlsOptions {
             key: vec![key_b.serialize_pem()],
             ..matched
         };
@@ -2503,14 +2503,14 @@ mod dispatch_tests {
             TlsBackend::Rustls
         );
         let mut tls = utls("chrome");
-        tls.ech = Some(option::EchOptions {
+        tls.ech = Some(common::EchOptions {
             enabled: true,
             config: vec!["AAAA".into()],
             ..Default::default()
         });
         assert!(backend(&tls, false).is_err());
         let tls = TlsOptions {
-            ech: Some(option::EchOptions {
+            ech: Some(common::EchOptions {
                 enabled: true,
                 config: vec!["AAAA".into()],
                 ..Default::default()
@@ -2530,7 +2530,7 @@ mod dispatch_tests {
         );
         // REALITY: hand-written (stock boring cannot do it).
         let mut tls = utls("chrome");
-        tls.reality = Some(option::RealityOptions {
+        tls.reality = Some(common::RealityOptions {
             enabled: true,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             short_id: String::new(),
@@ -2617,7 +2617,7 @@ mod dispatch_tests {
             ),
         ];
         for (min, max, server_max, expect_ok, negotiated) in rows {
-            let server_tls = option::InboundTlsOptions {
+            let server_tls = common::InboundTlsOptions {
                 enabled: true,
                 certificate: vec![cert.cert.pem()],
                 key: vec![cert.key_pair.serialize_pem()],
@@ -2710,7 +2710,7 @@ mod dispatch_tests {
         let mut tls = utls("chrome");
         tls.enabled = true;
         tls.min_version = "1.0".into();
-        tls.reality = Some(option::RealityOptions {
+        tls.reality = Some(common::RealityOptions {
             enabled: true,
             ..Default::default()
         });
@@ -2863,7 +2863,7 @@ mod dispatch_tests {
             ("P521", "1.2", rustls::NamedGroup::secp521r1),
             ("X25519MLKEM768", "1.3", rustls::NamedGroup::X25519MLKEM768),
         ] {
-            let server_tls = option::InboundTlsOptions {
+            let server_tls = common::InboundTlsOptions {
                 enabled: true,
                 certificate: vec![cert.cert.pem()],
                 key: vec![cert.key_pair.serialize_pem()],
@@ -2935,7 +2935,7 @@ mod dispatch_tests {
             ("require-and-verify", true, 1, true),
         ];
         for (mode, use_pin, which, expect_ok) in rows {
-            let server_tls = option::InboundTlsOptions {
+            let server_tls = common::InboundTlsOptions {
                 enabled: true,
                 certificate: vec![server_cert.cert.pem()],
                 key: vec![server_cert.key_pair.serialize_pem()],
@@ -2989,7 +2989,7 @@ mod dispatch_tests {
         // every TLS 1.3 handshake.
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let allowed = "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256";
-        let server_tls = option::InboundTlsOptions {
+        let server_tls = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert.cert.pem()],
             key: vec![cert.key_pair.serialize_pem()],
@@ -3077,7 +3077,7 @@ mod dispatch_tests {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P521_SHA512).unwrap();
         let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         let cert = params.self_signed(&key).unwrap();
-        let server_tls = option::InboundTlsOptions {
+        let server_tls = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert.pem()],
             key: vec![key.serialize_pem()],

@@ -36,11 +36,11 @@ use quinn_proto::crypto::{
 use quinn_proto::transport_parameters::TransportParameters;
 use quinn_proto::{ConnectionId, Side, TransportError, TransportErrorCode};
 
-use crate::ech_server::{
+use tls::ech_server::{
     build_server_flight, decrypt_ech, ech_config_list, ext_data, hello_sni, parse_ech_keys,
     parse_hello_body, verify_client_flight, EchKey, FlightError, ServerFlight, ServerMode,
 };
-use crate::tls13::Suite;
+use tls::tls13::Suite;
 
 const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x39;
 const EXT_ECH: u16 = 0xfe0d;
@@ -55,14 +55,14 @@ pub struct HandshakeData {
 /// QUIC server crypto config for an ECH inbound. Built by
 /// `quic_server_config` in proto when `tls.ech.enabled`.
 pub struct EchQuicServerConfig {
-    tls: option::InboundTlsOptions,
+    tls: common::InboundTlsOptions,
     default_alpn: Vec<String>,
     keys: Vec<EchKey>,
 }
 
 impl EchQuicServerConfig {
     pub fn new(
-        tls: &option::InboundTlsOptions,
+        tls: &common::InboundTlsOptions,
         default_alpn: &[&str],
     ) -> Result<Arc<Self>, common::CoreError> {
         if tls.max_version == "1.2" {
@@ -936,7 +936,7 @@ mod tests {
         let cert =
             rcgen::generate_simple_self_signed(vec!["localhost".into(), "example.com".into()])
                 .unwrap();
-        let server_tls = option::InboundTlsOptions {
+        let server_tls = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert.cert.pem()],
             key: vec![cert.key_pair.serialize_pem()],
@@ -962,7 +962,7 @@ mod tests {
         });
         let ech_config = rustls::client::EchConfig::new(
             rustls::pki_types::EchConfigListBytes::from(client_list.as_slice()),
-            crate::hpke::ALL_SUITES,
+            tls::hpke::ALL_SUITES,
         )
         .map_err(|e| e.to_string())?;
         let mut client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -1060,7 +1060,7 @@ mod tests {
     fn rustls_quic_client(list: &[u8]) -> rustls::quic::Connection {
         let ech_config = rustls::client::EchConfig::new(
             rustls::pki_types::EchConfigListBytes::from(list),
-            crate::hpke::ALL_SUITES,
+            tls::hpke::ALL_SUITES,
         )
         .unwrap();
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -1087,7 +1087,7 @@ mod tests {
         let cert =
             rcgen::generate_simple_self_signed(vec!["localhost".into(), "example.com".into()])
                 .unwrap();
-        let server_tls = option::InboundTlsOptions {
+        let server_tls = common::InboundTlsOptions {
             enabled: true,
             certificate: vec![cert.cert.pem()],
             key: vec![cert.key_pair.serialize_pem()],

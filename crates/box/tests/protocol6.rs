@@ -1045,7 +1045,7 @@ async fn ech_client_hello_wire_format() {
     // public_name, the encrypted_client_hello extension
     // (0xfe0d) present, and the inner server_name must not
     // appear in plaintext. (No ECH server in rustls; HPKE is
-    // pinned by the RFC 9180 vector in transport::hpke.)
+    // pinned by the RFC 9180 vector in tls::hpke.)
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -1071,7 +1071,7 @@ async fn ech_client_hello_wire_format() {
         _ => panic!(),
     };
     let stream = TcpStream::connect(("127.0.0.1", server)).await.unwrap();
-    let _ = transport::tls::tls_wrap(Box::pin(stream), &tls, "127.0.0.1").await;
+    let _ = tls::tls::tls_wrap(Box::pin(stream), &tls, "127.0.0.1").await;
     let hello = capture.await.unwrap();
     let text = String::from_utf8_lossy(&hello);
     assert!(text.contains("example.com"), "outer SNI is public_name");
@@ -1100,7 +1100,7 @@ async fn ech_client_hello_wire_format() {
         _ => panic!(),
     };
     let (a, _b) = tokio::io::duplex(64);
-    let err = match transport::tls::tls_wrap(Box::pin(a), &tls, "127.0.0.1").await {
+    let err = match tls::tls::tls_wrap(Box::pin(a), &tls, "127.0.0.1").await {
         Ok(_) => panic!("expected error"),
         Err(e) => e.to_string(),
     };
@@ -1108,7 +1108,7 @@ async fn ech_client_hello_wire_format() {
         err.contains("fetch ECH config list for example.com") && err.contains("domain_resolver"),
         "{err}"
     );
-    let parsed = transport::tls13::parse_ech_config_list(&[0, 2, 0xfe, 0x0d]);
+    let parsed = tls::tls13::parse_ech_config_list(&[0, 2, 0xfe, 0x0d]);
     assert!(parsed.is_err());
 }
 
@@ -1301,7 +1301,7 @@ async fn tls_fields_implemented_and_unimplemented_listed() {
         _ => panic!(),
     };
     let (a, _b) = tokio::io::duplex(64);
-    let err = match transport::tls::tls_wrap(Box::pin(a), &tls, "127.0.0.1").await {
+    let err = match tls::tls::tls_wrap(Box::pin(a), &tls, "127.0.0.1").await {
         Ok(_) => panic!("expected error"),
         Err(e) => e.to_string(),
     };
@@ -1337,7 +1337,7 @@ async fn tls_fields_implemented_and_unimplemented_listed() {
     let stream = TcpStream::connect(("127.0.0.1", silent_port))
         .await
         .unwrap();
-    let err = match transport::tls::tls_wrap(Box::pin(stream), &tls, "127.0.0.1").await {
+    let err = match tls::tls::tls_wrap(Box::pin(stream), &tls, "127.0.0.1").await {
         Ok(_) => panic!("expected error"),
         Err(e) => e.to_string(),
     };
@@ -1415,7 +1415,7 @@ async fn stage5_corners_explicit_errors() {
     // aws-lc-rs); an unknown curve errors listing it instead
     // of silently narrowing. cipher_suites likewise.
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mut tls = option::InboundTlsOptions {
+    let mut tls = common::InboundTlsOptions {
         enabled: true,
         certificate: vec![cert.cert.pem()],
         key: vec![cert.key_pair.serialize_pem()],
@@ -1428,9 +1428,9 @@ async fn stage5_corners_explicit_errors() {
         ],
         ..Default::default()
     };
-    assert!(transport::tls::tls_server_config(&tls, &["h2"]).is_ok());
+    assert!(tls::tls::tls_server_config(&tls, &["h2"]).is_ok());
     tls.curve_preferences = vec!["X25519".into(), "P999".into()];
-    let err = transport::tls::tls_server_config(&tls, &["h2"])
+    let err = tls::tls::tls_server_config(&tls, &["h2"])
         .unwrap_err()
         .to_string();
     assert!(
@@ -1442,7 +1442,7 @@ async fn stage5_corners_explicit_errors() {
         "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into(),
         "TLS_RSA_WITH_RC4_128_SHA".into(),
     ];
-    let err = transport::tls::tls_server_config(&tls, &["h2"])
+    let err = tls::tls::tls_server_config(&tls, &["h2"])
         .unwrap_err()
         .to_string();
     assert!(
@@ -1451,7 +1451,7 @@ async fn stage5_corners_explicit_errors() {
     );
     // Supported-only lists build.
     tls.cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()];
-    assert!(transport::tls::tls_server_config(&tls, &["h2"]).is_ok());
+    assert!(tls::tls::tls_server_config(&tls, &["h2"]).is_ok());
     // Server ECH over QUIC is implemented (custom quinn
     // crypto session); without ECH keys it errors naming
     // the missing keys, not as unimplemented.
@@ -1470,11 +1470,10 @@ async fn stage5_corners_explicit_errors() {
     // errors naming the missing keys before any handshake.
     tls.client_authentication = "require-and-verify".into();
     let (a, _b) = tokio::io::duplex(64);
-    let err =
-        match transport::ech_server::tls_accept_options(Box::pin(a), &tls, &["h2"], None).await {
-            Ok(_) => panic!("ech without keys must error"),
-            Err(e) => e.to_string(),
-        };
+    let err = match tls::ech_server::tls_accept_options(Box::pin(a), &tls, &["h2"], None).await {
+        Ok(_) => panic!("ech without keys must error"),
+        Err(e) => e.to_string(),
+    };
     assert!(err.contains("ECH keys"), "{err}");
 }
 

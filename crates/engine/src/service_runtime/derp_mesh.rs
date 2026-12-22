@@ -149,7 +149,7 @@ pub(crate) async fn derp_mesh_session(
     };
     if tls_enabled {
         let tls = mesh.tls.clone().unwrap_or_default();
-        stream = transport::tls::tls_wrap(stream, &tls, &hostname).await?;
+        stream = tls::tls::tls_wrap(stream, &tls, &hostname).await?;
     }
     let host_header = if (tls_enabled && port == 443) || (!tls_enabled && port == 80) {
         hostname.clone()

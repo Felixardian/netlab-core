@@ -173,8 +173,8 @@ pub async fn xhttp_h3_dial(
     }
     // Query-only ECH fetched before config construction
     // (common/tls/ech.go), same as the QUIC dial path.
-    let resolved_ech = crate::tls::resolve_ech_query(tls, server).await?;
-    let config = crate::tls::tls_client_config(
+    let resolved_ech = tls::tls::resolve_ech_query(tls, server).await?;
+    let config = tls::tls::tls_client_config(
         resolved_ech.as_ref().unwrap_or(tls),
         server,
         Some(&[&rustls::version::TLS13]),
@@ -357,7 +357,7 @@ fn rand_range(range: (i64, i64), default: (i64, i64)) -> i64 {
     if to <= from {
         return from;
     }
-    from + (crate::tls13::rand_bytes(2)[0] as i64 * 256 + crate::tls13::rand_bytes(1)[0] as i64)
+    from + (tls::tls13::rand_bytes(2)[0] as i64 * 256 + tls::tls13::rand_bytes(1)[0] as i64)
         % (to - from + 1)
 }
 
@@ -377,14 +377,14 @@ fn session_id(options: &XHttpOptions) -> String {
         };
         let length = rand_range(options.session_id_length, (0, 0)).max(0) as usize;
         if length > 0 && !table.is_empty() {
-            let bytes = crate::tls13::rand_bytes(length);
+            let bytes = tls::tls13::rand_bytes(length);
             return bytes
                 .iter()
                 .map(|b| table.as_bytes()[*b as usize % table.len()] as char)
                 .collect();
         }
     }
-    let b = crate::tls13::rand_bytes(16);
+    let b = tls::tls13::rand_bytes(16);
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         b[0], b[1], b[2], b[3], b[4], b[5], b[6] & 0x0f, b[7], (b[8] & 0x3f) | 0x80, b[9],
@@ -454,7 +454,7 @@ fn padding_value(options: &XHttpOptions, length: usize) -> String {
         // whose HPACK Huffman length matches the target +-2.
         const CHARSET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         let n = ((length as f64) / 0.8).ceil().max(1.0) as usize;
-        let mut value: Vec<u8> = crate::tls13::rand_bytes(n)
+        let mut value: Vec<u8> = tls::tls13::rand_bytes(n)
             .iter()
             .map(|b| CHARSET[*b as usize % CHARSET.len()])
             .collect();
@@ -925,7 +925,7 @@ fn pick_host(options: &XHttpOptions, fallback: &str) -> String {
     if options.host.is_empty() {
         fallback.to_string()
     } else {
-        options.host[(crate::tls13::rand_bytes(1)[0] as usize) % options.host.len()].clone()
+        options.host[(tls::tls13::rand_bytes(1)[0] as usize) % options.host.len()].clone()
     }
 }
 
@@ -2188,8 +2188,8 @@ fn placed_uplink_data(options: &XHttpOptions, headers: &[(String, String)]) -> O
         options.uplink_data_key.as_str()
     };
     match options.uplink_data_placement.as_str() {
-        "header" => header_get(headers, data_key).and_then(crate::tls::base64_decode_url),
-        "cookie" => cookie_get(headers, data_key).and_then(|v| crate::tls::base64_decode_url(&v)),
+        "header" => header_get(headers, data_key).and_then(tls::tls::base64_decode_url),
+        "cookie" => cookie_get(headers, data_key).and_then(|v| tls::tls::base64_decode_url(&v)),
         _ => None,
     }
 }
