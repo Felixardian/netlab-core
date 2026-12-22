@@ -54,13 +54,13 @@ impl Engine {
         // route/DNS rule clash_mode conditions.
         let (clash_mode, mode_list) = Self::initial_clash_mode(&options);
         let rule_uuids: Vec<String> = (0..options.route.rules.len())
-            .map(|_| new_rule_uuid())
+            .map(|_| route::new_rule_uuid())
             .collect();
         let rule_disabled: Vec<std::sync::atomic::AtomicBool> = (0..options.route.rules.len())
             .map(|_| std::sync::atomic::AtomicBool::new(false))
             .collect();
         let dns_rule_uuids: Vec<String> = (0..options.dns.rules.len())
-            .map(|_| new_rule_uuid())
+            .map(|_| route::new_rule_uuid())
             .collect();
         let dns_rule_disabled: Vec<std::sync::atomic::AtomicBool> = (0..options.dns.rules.len())
             .map(|_| std::sync::atomic::AtomicBool::new(false))
@@ -80,13 +80,27 @@ impl Engine {
                 .route
                 .rules
                 .iter()
-                .map(rule_find_process_level)
-                .chain(options.dns.rules.iter().map(dns_rule_find_process_level))
+                .map(route::rule_find_process_level)
+                .chain(
+                    options
+                        .dns
+                        .rules
+                        .iter()
+                        .map(route::dns_rule_find_process_level),
+                )
                 .max()
                 .unwrap_or(0)
         };
-        let needs_gateway_mac = options.route.rules.iter().any(rule_needs_gateway_mac)
-            || options.dns.rules.iter().any(dns_rule_needs_gateway_mac);
+        let needs_gateway_mac = options
+            .route
+            .rules
+            .iter()
+            .any(route::rule_needs_gateway_mac)
+            || options
+                .dns
+                .rules
+                .iter()
+                .any(route::dns_rule_needs_gateway_mac);
         // box.New: netns manager construction validates declared
         // namespaces and publishes the ResolvePath table.
         let netns_error = netns::construct_network_namespaces(&options);
@@ -127,37 +141,20 @@ impl Engine {
             dns_rule_uuids,
             dns_rule_disabled,
         );
+        // Phase 3e: route domain assembled here, injected
+        // below once the engine Arc exists.
+        let route_manager = route::RouteManager::new(
+            options.clone(),
+            rule_uuids,
+            rule_disabled,
+            static_find_process_level,
+            needs_gateway_mac,
+        );
         let engine = Arc::new(Self {
             dns: dns_router,
             group: group_manager,
             dynamic_nodes: DynamicNodeRegistryState::new(),
-            route: RouteState {
-                geo_db: Mutex::new(geo::GeoDb::load(
-                    options
-                        .route
-                        .geoip
-                        .as_ref()
-                        .map(|g| g.path.as_deref().unwrap_or("geoip.db")),
-                    options
-                        .route
-                        .geosite
-                        .as_ref()
-                        .map(|g| g.path.as_deref().unwrap_or("geosite.db")),
-                )),
-                rule_sets_state: Mutex::new(HashMap::new()),
-                rule_sets_started: Mutex::new(false),
-                rule_sets_generation: Mutex::new(0),
-                rule_set_loops: Mutex::new(HashMap::new()),
-                rule_sets_cancel: Mutex::new(Arc::new(tokio::sync::Notify::new())),
-                rule_sets_fetch_locks: Mutex::new(HashMap::new()),
-                host_environment: Mutex::new(common::HostEnvironment::default()),
-                reject_triggers: Mutex::new(HashMap::new()),
-                rule_uuids,
-                rule_disabled,
-                static_find_process_level,
-                rule_set_find_process_level: std::sync::atomic::AtomicU8::new(0),
-                needs_gateway_mac,
-            },
+            route: route_manager,
             tunnel: TunnelState {
                 udp_sessions: Arc::new(udp::UdpSessions::new()),
                 connections: Mutex::new(HashMap::new()),
@@ -249,10 +246,18 @@ impl Engine {
             let host: Arc<dyn group::GroupHost> = engine.clone();
             engine.group.set_host(Arc::downgrade(&host));
         }
+        // Install the route host contract before inline
+        // providers/rule-sets load (adapter::RouteContext
+        // + route::RouteHost; weak, the engine owns the
+        // manager).
+        {
+            let host: Arc<dyn route::RouteHost> = engine.clone();
+            engine.route.set_host(Arc::downgrade(&host));
+        }
         // Inline providers hold their nodes from construction
         // (provider/local/lcoal.go NewProviderInline UpdateNodes).
         engine.load_inline_providers();
-        engine.load_inline_rule_sets();
+        engine.route.load_inline_rule_sets();
         engine
     }
 
@@ -418,38 +423,17 @@ impl Engine {
     /// wifi, process/package/user) used by route/DNS conditions
     /// when a connection does not carry them.
     pub fn set_host_environment(&self, env: common::HostEnvironment) {
-        *self.route.host_environment.lock().unwrap() = env;
+        self.route.set_host_environment(env);
     }
 
     /// route/router.go findProcessLevel / NeedFindProcess.
     pub(crate) fn find_process_level(&self) -> u8 {
-        self.route.static_find_process_level.max(
-            self.route
-                .rule_set_find_process_level
-                .load(Ordering::Relaxed),
-        )
-    }
-
-    /// route/router.go updateRuleSetFindProcessLevel: recompute
-    /// from loaded rule-set metadata after a set loads/updates.
-    pub(crate) fn update_rule_set_find_process_level(&self) {
-        let level = {
-            let state = self.route.rule_sets_state.lock().unwrap();
-            state
-                .values()
-                .flat_map(|set| set.rules.iter())
-                .map(headless_find_process_level)
-                .max()
-                .unwrap_or(0)
-        };
-        self.route
-            .rule_set_find_process_level
-            .store(level, Ordering::Relaxed);
+        self.route.find_process_level()
     }
 
     pub(crate) fn with_host_environment(&self, target: &Target) -> Target {
         let mut target = target.clone();
-        let env = self.route.host_environment.lock().unwrap().clone();
+        let env = self.route.host_environment();
         target.meta.apply_host_environment(&env);
         // gateway_mac_address (route/rule/
         // rule_item_gateway_mac_address.go): the network
@@ -460,7 +444,7 @@ impl Engine {
         // without a neighbor source leave it empty, which
         // never matches (official stub behavior). IPv6
         // gateways are not resolved yet (recorded gap).
-        if self.route.needs_gateway_mac && target.meta.gateway_mac_addresses.is_empty() {
+        if self.route.needs_gateway_mac() && target.meta.gateway_mac_addresses.is_empty() {
             target.meta.gateway_mac_addresses = dns::gateway_macs(&dns::system_gateways());
         }
         // route/rule/rule_item_clash_mode.go reads the clash mode
@@ -581,32 +565,11 @@ impl Engine {
         target
     }
 
-    pub(crate) fn load_inline_rule_sets(&self) {
-        for set in &self.options.route.rule_sets {
-            if let option::RuleSetKind::Inline { rules } = &set.kind {
-                for tag in &set.tags {
-                    if let Err(error) = self.install_rule_set(
-                        tag,
-                        ruleset::RuleSetState {
-                            rules: rules.clone(),
-                            loaded: true,
-                            last_updated: Some(std::time::SystemTime::now()),
-                            ..Default::default()
-                        },
-                    ) {
-                        self.log_tagged(
-                            common::LogLevel::Warn,
-                            "router",
-                            format!("rule-set {tag} load failed: {error}"),
-                        );
-                    }
-                }
-            }
-        }
-        self.update_rule_set_find_process_level();
-    }
-
-    pub(crate) fn kind_clone(&self, tag: &str) -> Option<OutboundKind> {
+    /// Outbound kind by tag (static, provider-dynamic,
+    /// implicit Compatible/direct); exposed for the route
+    /// implicit-direct regression test (Phase 3e).
+    #[doc(hidden)]
+    pub fn kind_clone(&self, tag: &str) -> Option<OutboundKind> {
         if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
             return Some(outbound.kind.clone());
         }
@@ -638,18 +601,15 @@ impl Engine {
 
     /// route/rule/rule_abstract.go Disabled().
     pub(crate) fn rule_disabled(&self, index: usize) -> bool {
-        self.route
-            .rule_disabled
-            .get(index)
-            .is_some_and(|disabled| disabled.load(Ordering::Relaxed))
+        self.route.rule_disabled(index)
     }
 
     /// abstractRule.ChangeStatus(): toggle by UUID, false when
     /// the UUID is not a route rule (clash API 404).
-    pub(crate) fn toggle_rule_status(&self, uuid: &str) -> bool {
+    #[doc(hidden)]
+    pub fn toggle_rule_status(&self, uuid: &str) -> bool {
         // findRuleByUUID searches route rules, then DNS rules.
-        if let Some(index) = self.route.rule_uuids.iter().position(|known| known == uuid) {
-            self.route.rule_disabled[index].fetch_xor(true, Ordering::Relaxed);
+        if self.route.toggle_rule_status(uuid) {
             self.update_references();
             return true;
         }

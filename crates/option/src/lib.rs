@@ -2603,24 +2603,9 @@ pub fn parse_signed_duration(s: &str) -> Option<std::time::Duration> {
 
 pub use common::parse_duration;
 
-/// Parse `addr/prefix` into (network address as u128, prefix bits, is_v6).
-pub fn parse_cidr(s: &str) -> Option<(u128, u32, bool)> {
-    let (addr, prefix) = s.split_once('/')?;
-    let prefix: u32 = prefix.parse().ok()?;
-    if let Ok(v4) = addr.parse::<std::net::Ipv4Addr>() {
-        if prefix > 32 {
-            return None;
-        }
-        Some((u32::from(v4) as u128, prefix, false))
-    } else if let Ok(v6) = addr.parse::<std::net::Ipv6Addr>() {
-        if prefix > 128 {
-            return None;
-        }
-        Some((u128::from(v6), prefix, true))
-    } else {
-        None
-    }
-}
+/// Parse `addr/prefix` (moved to common in Phase 3e;
+/// re-exported for the existing path).
+pub use common::parse_cidr;
 
 #[cfg(test)]
 mod tests {

@@ -4,105 +4,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// Rule UUID (route/rule/rule_abstract.go: uuid.NewString at
-/// rule construction). Random v4 from /dev/urandom, with a
-/// time/pid/counter hash fallback where urandom is unavailable.
-pub(crate) fn new_rule_uuid() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut bytes = [0u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| {
-            use std::io::Read;
-            file.read_exact(&mut bytes)
-        })
-        .is_ok();
-    if !filled {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
-            ^ ((std::process::id() as u64) << 32)
-            ^ COUNTER.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
-        let mut state = seed | 1;
-        for byte in &mut bytes {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *byte = (state >> 32) as u8;
-        }
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
-}
-
-/// Process find level (common/process FindLevel): 0 none,
-/// 1 owner (process_name/package/user), 2 path
-/// (process_path/process_path_regex, or route.find_process).
-pub(crate) fn conditions_find_process_level(conditions: &option::Conditions) -> u8 {
-    if !conditions.process_path.is_empty() || !conditions.process_path_regex.is_empty() {
-        2
-    } else if !conditions.process_name.is_empty()
-        || !conditions.package_name.is_empty()
-        || !conditions.package_name_regex.is_empty()
-        || !conditions.user.is_empty()
-        || !conditions.user_id.is_empty()
-    {
-        1
-    } else {
-        0
-    }
-}
-
-pub(crate) fn rule_find_process_level(rule: &option::Rule) -> u8 {
-    match rule {
-        option::Rule::Default { conditions, .. } => conditions_find_process_level(conditions),
-        option::Rule::Logical { rules, .. } => {
-            rules.iter().map(rule_find_process_level).max().unwrap_or(0)
-        }
-    }
-}
-
-pub(crate) fn dns_rule_find_process_level(rule: &option::DnsRule) -> u8 {
-    match rule {
-        option::DnsRule::Default { conditions, .. } => conditions_find_process_level(conditions),
-        option::DnsRule::Logical { rules, .. } => rules
-            .iter()
-            .map(dns_rule_find_process_level)
-            .max()
-            .unwrap_or(0),
-    }
-}
-
-pub(crate) fn headless_find_process_level(rule: &option::HeadlessRule) -> u8 {
-    match rule {
-        option::HeadlessRule::Default(conditions) => conditions_find_process_level(conditions),
-        option::HeadlessRule::Logical { rules, .. } => rules
-            .iter()
-            .map(headless_find_process_level)
-            .max()
-            .unwrap_or(0),
-    }
-}
-
-pub(crate) fn rule_needs_gateway_mac(rule: &option::Rule) -> bool {
-    match rule {
-        option::Rule::Default { conditions, .. } => !conditions.gateway_mac_address.is_empty(),
-        option::Rule::Logical { rules, .. } => rules.iter().any(rule_needs_gateway_mac),
-    }
-}
-
-pub(crate) fn dns_rule_needs_gateway_mac(rule: &option::DnsRule) -> bool {
-    match rule {
-        option::DnsRule::Default { conditions, .. } => !conditions.gateway_mac_address.is_empty(),
-        option::DnsRule::Logical { rules, .. } => rules.iter().any(dns_rule_needs_gateway_mac),
-    }
-}
-
 /// Phase 3a (docs/architecture-phase3-audit.md §2/§5.1):
 /// Engine's 97 fields split by ownership into domain State
 /// sub-structures. Engine holds only the eight domain handles
@@ -118,7 +19,7 @@ pub struct Engine {
     /// the engine registry behind the group domain's
     /// factory interface (Phase 3d).
     pub(crate) dynamic_nodes: DynamicNodeRegistryState,
-    pub(crate) route: RouteState,
+    pub(crate) route: Arc<route::RouteManager>,
     pub(crate) tunnel: TunnelState,
     pub(crate) proto_cache: ProtoCacheState,
     pub(crate) http_client: http_client::HttpClientState<protocol::HttpClient>,
@@ -154,45 +55,6 @@ pub struct Engine {
     pub(crate) config_reload_notify: Arc<tokio::sync::Notify>,
     pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
     pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
-}
-
-/// route domain state (Phase 3a; 14 fields).
-pub(crate) struct RouteState {
-    pub(crate) geo_db: Mutex<geo::GeoDb>,
-    pub(crate) rule_sets_state: ruleset::RuleSetsState,
-    pub(crate) rule_sets_started: Mutex<bool>,
-    /// Rule-set background lifecycle: one updater/watcher per
-    /// tag per generation. A failed start cancels the
-    /// generation (loops exit on the notify) and clears the
-    /// registry, so a retry cannot stack duplicate updaters.
-    pub(crate) rule_sets_generation: Mutex<u64>,
-    pub(crate) rule_set_loops: Mutex<HashMap<String, u64>>,
-    pub(crate) rule_sets_cancel: Mutex<Arc<tokio::sync::Notify>>,
-    /// Per-tag fetch gate (official rule_set_remote.go
-    /// fetchGate): concurrent refreshes queue, not reject.
-    pub(crate) rule_sets_fetch_locks:
-        Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
-    pub(crate) host_environment: Mutex<common::HostEnvironment>,
-    /// Reject flood protection (route/rule/rule_action.go): trigger
-    /// times per rule, keyed ("route"|"dns", rule index); after 50
-    /// triggers in 30s the method is overwritten to drop unless
-    /// the rule sets no_drop.
-    pub(crate) reject_triggers:
-        Mutex<HashMap<(&'static str, usize), std::collections::VecDeque<std::time::Instant>>>,
-    /// Route rule UUIDs + disabled state (route/rule/
-    /// rule_abstract.go abstractRule; clash API GET /rules and
-    /// PUT /rules/{uuid} toggle). One entry per top-level rule.
-    pub(crate) rule_uuids: Vec<String>,
-    pub(crate) rule_disabled: Vec<std::sync::atomic::AtomicBool>,
-    /// Static find-process level from route.find_process and
-    /// route/DNS rule conditions (route/router.go NewRouter),
-    /// plus the loaded rule-sets' level (updateRuleSetFindProcessLevel).
-    pub(crate) static_find_process_level: u8,
-    pub(crate) rule_set_find_process_level: std::sync::atomic::AtomicU8,
-    /// Any route/DNS rule carries gateway_mac_address, so
-    /// with_host_environment resolves the system gateway
-    /// MACs (route/network_environment.go update loop).
-    pub(crate) needs_gateway_mac: bool,
 }
 
 /// tunnel domain state (Phase 3a; 9 fields).

@@ -44,6 +44,7 @@ transport = { path = "../transport", package = "sing-box-transport" }
 http_client = { path = "../http-client", package = "sing-box-http-client" }
 dns = { path = "../dns", package = "sing-box-dns" }
 group = { path = "../group", package = "sing-box-group" }
+route = { path = "../route", package = "sing-box-route" }
 tls = { path = "../tls", package = "sing-box-tls" }
 quic = { path = "../quic", package = "sing-box-quic" }
 netstack = { path = "../netstack", package = "sing-box-netstack" }

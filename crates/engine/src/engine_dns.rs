@@ -263,7 +263,7 @@ impl adapter::DnsContext for Engine {
     }
 
     fn host_wifi(&self) -> (Option<String>, Option<String>) {
-        let env = self.route.host_environment.lock().unwrap();
+        let env = self.route.host_environment();
         (env.wifi_ssid.clone(), env.wifi_bssid.clone())
     }
 

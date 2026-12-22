@@ -140,18 +140,7 @@ impl Engine {
             std::fs::write(path, &response.body)
                 .map_err(|e| msg(format!("write {kind} database: {e}")))?;
         }
-        *self.route.geo_db.lock().unwrap() = geo::GeoDb::load(
-            self.options
-                .route
-                .geoip
-                .as_ref()
-                .map(|g| g.path.as_deref().unwrap_or("geoip.db")),
-            self.options
-                .route
-                .geosite
-                .as_ref()
-                .map(|g| g.path.as_deref().unwrap_or("geosite.db")),
-        );
+        self.route.reload_geo_db();
         fn rule_uses(rule: &option::Rule, geoip: bool) -> bool {
             match rule {
                 option::Rule::Default { conditions, .. } => {
@@ -178,13 +167,13 @@ impl Engine {
             .rules
             .iter()
             .any(|rule| rule_uses(rule, false));
-        let db = self.route.geo_db.lock().unwrap();
-        if uses_geoip && db.geoip.is_none() {
+        let (geoip_loaded, geosite_loaded) = self.route.geo_db_status();
+        if uses_geoip && !geoip_loaded {
             return Err(msg(
                 "geoip condition requires route.geoip database (missing or unreadable)",
             ));
         }
-        if uses_geosite && db.geosite.is_empty() {
+        if uses_geosite && !geosite_loaded {
             return Err(msg(
                 "geosite condition requires route.geosite database (missing or unreadable)",
             ));

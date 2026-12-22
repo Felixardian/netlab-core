@@ -247,32 +247,7 @@ pub fn dns_udp_response_matches(
             })
 }
 
-/// CIDR list match (route/rule ip_cidr item; moved from the
-/// engine ruleset in Phase 3c, shared by fakeip range checks
-/// here and route matching in the engine).
-pub fn cidr_match(cidrs: &[String], ip: IpAddr) -> bool {
-    cidrs.iter().any(|cidr| {
-        let normalized = if cidr.contains('/') {
-            cidr.clone()
-        } else if cidr.contains(':') {
-            format!("{cidr}/128")
-        } else {
-            format!("{cidr}/32")
-        };
-        match option::parse_cidr(&normalized) {
-            Some((net, prefix, is_v6)) => {
-                let (addr, bits) = match ip {
-                    IpAddr::V4(v4) if !is_v6 => (u32::from(v4) as u128, 32),
-                    IpAddr::V6(v6) if is_v6 => (u128::from(v6), 128),
-                    _ => return false,
-                };
-                if prefix == 0 {
-                    return true;
-                }
-                let shift = bits - prefix;
-                (addr >> shift) == (net >> shift)
-            }
-            None => false,
-        }
-    })
-}
+/// CIDR list match (moved to common in Phase 3e so the
+/// route domain shares it without depending on dns;
+/// re-exported for the existing path).
+pub use common::cidr_match;

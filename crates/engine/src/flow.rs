@@ -439,7 +439,7 @@ impl Engine {
         if dst.is_loopback() || dst.is_unspecified() {
             return true;
         }
-        let env = self.route.host_environment.lock().unwrap();
+        let env = self.route.host_environment();
         env.interface_addresses.contains(&dst)
             || env
                 .host_interfaces

@@ -192,3 +192,55 @@ pub fn sha256_hash(data: &[u8]) -> [u8; 32] {
     use sha2::Digest;
     sha2::Sha256::digest(data).into()
 }
+
+/// Parse `addr/prefix` into (network address as u128,
+/// prefix bits, is_v6). Moved from option in Phase 3e so
+/// the route and dns domains share it without depending
+/// on each other; option re-exports it.
+pub fn parse_cidr(s: &str) -> Option<(u128, u32, bool)> {
+    let (addr, prefix) = s.split_once('/')?;
+    let prefix: u32 = prefix.parse().ok()?;
+    if let Ok(v4) = addr.parse::<std::net::Ipv4Addr>() {
+        if prefix > 32 {
+            return None;
+        }
+        Some((u32::from(v4) as u128, prefix, false))
+    } else if let Ok(v6) = addr.parse::<std::net::Ipv6Addr>() {
+        if prefix > 128 {
+            return None;
+        }
+        Some((u128::from(v6), prefix, true))
+    } else {
+        None
+    }
+}
+
+/// CIDR list match (route/rule ip_cidr item; moved from
+/// the dns domain in Phase 3e, shared by route matching
+/// and fakeip range checks; dns re-exports it).
+pub fn cidr_match(cidrs: &[String], ip: std::net::IpAddr) -> bool {
+    cidrs.iter().any(|cidr| {
+        let normalized = if cidr.contains('/') {
+            cidr.clone()
+        } else if cidr.contains(':') {
+            format!("{cidr}/128")
+        } else {
+            format!("{cidr}/32")
+        };
+        match parse_cidr(&normalized) {
+            Some((net, prefix, is_v6)) => {
+                let (addr, bits) = match ip {
+                    std::net::IpAddr::V4(v4) if !is_v6 => (u32::from(v4) as u128, 32),
+                    std::net::IpAddr::V6(v6) if is_v6 => (u128::from(v6), 128),
+                    _ => return false,
+                };
+                if prefix == 0 {
+                    return true;
+                }
+                let shift = bits - prefix;
+                (addr >> shift) == (net >> shift)
+            }
+            None => false,
+        }
+    })
+}

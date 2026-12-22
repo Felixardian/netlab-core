@@ -1377,7 +1377,7 @@ fn legacy_dns_mode_rule_set_metadata() {
         ip_set_present: true,
         ..Default::default()
     };
-    let metadata = engine::ruleset::rule_set_metadata_of_rules(&[option::HeadlessRule::Default(
+    let metadata = route::ruleset::rule_set_metadata_of_rules(&[option::HeadlessRule::Default(
         Box::new(conditions),
     )]);
     assert!(metadata.contains_ip_cidr);
@@ -1475,7 +1475,7 @@ fn legacy_mode_freeze_rejects_metadata_flip() {
     let error = engine
         .install_rule_set(
             "s",
-            engine::ruleset::RuleSetState {
+            route::ruleset::RuleSetState {
                 rules: vec![option::HeadlessRule::Default(Box::new(ip_conditions))],
                 loaded: true,
                 ..Default::default()

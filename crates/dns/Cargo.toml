@@ -39,4 +39,5 @@ libc = "0.2"
 # interplay); dev-only cycle, the shipped crate never
 # depends on engine.
 engine = { path = "../engine", package = "sing-box-engine" }
+route = { path = "../route", package = "sing-box-route" }
 rcgen = { workspace = true }

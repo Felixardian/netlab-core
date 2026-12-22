@@ -44,7 +44,7 @@ impl Engine {
             if self.rule_disabled(index) {
                 entry.insert("disabled".into(), json!(true));
             }
-            if let Some(uuid) = self.route.rule_uuids.get(index).filter(|u| !u.is_empty()) {
+            if let Some(uuid) = self.route.rule_uuid(index).filter(|u| !u.is_empty()) {
                 entry.insert("uuid".into(), json!(uuid));
             }
             rules.push(Value::Object(entry));

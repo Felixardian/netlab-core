@@ -123,7 +123,7 @@
 //!   upstream pause/wake re-sync (service/pause RegisterTicker)
 //!   does not happen; the ticker simply resumes after wake.
 
-use crate::{geo, Engine};
+use crate::Engine;
 use common::{msg, BoxStream, CoreError, LogLevel, Logger, Target};
 use option::OutboundKind;
 use serde_json::{json, Map, Value};

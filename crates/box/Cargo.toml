@@ -56,6 +56,7 @@ proto = { path = "../proto", package = "sing-box-proto" }
 endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
 dns = { path = "../dns", package = "sing-box-dns" }
 engine = { path = "../engine", package = "sing-box-engine" }
+route = { path = "../route", package = "sing-box-route" }
 tokio = { workspace = true }
 sha2 = { workspace = true }
 

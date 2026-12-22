@@ -1443,7 +1443,7 @@ fn cmd_rule_set(args: &[String]) -> ExitCode {
                 Ok(r) => r,
                 Err(e) => return fatal(&e.to_string()),
             };
-            match engine::srs::write_srs(&rules) {
+            match route::srs::write_srs(&rules) {
                 Ok(binary) => match std::fs::write(&output, binary) {
                     Ok(()) => {
                         eprintln!(
@@ -1469,7 +1469,7 @@ fn cmd_rule_set(args: &[String]) -> ExitCode {
                 Ok(b) => b,
                 Err(e) => return fatal(&format!("read {path}: {e}")),
             };
-            let rules = match engine::srs::parse_srs(&bytes) {
+            let rules = match route::srs::parse_srs(&bytes) {
                 Ok(r) => r,
                 Err(e) => return fatal(&e.to_string()),
             };
@@ -1533,7 +1533,7 @@ fn cmd_rule_set(args: &[String]) -> ExitCode {
             };
             let rules = match format.as_str() {
                 "source" => option::parse_plain_rule_set(&bytes).map_err(|e| e.to_string()),
-                "binary" => engine::srs::parse_srs(&bytes).map_err(|e| e.to_string()),
+                "binary" => route::srs::parse_srs(&bytes).map_err(|e| e.to_string()),
                 other => Err(format!("unknown rule-set format: {other}")),
             };
             let rules = match rules {
@@ -1541,7 +1541,7 @@ fn cmd_rule_set(args: &[String]) -> ExitCode {
                 Err(e) => return fatal(&e),
             };
             let target = positional[1].as_str();
-            let matched = engine::ruleset::match_headless(&rules, target);
+            let matched = route::ruleset::match_headless(&rules, target);
             println!("{}", if matched { "true" } else { "false" });
             ExitCode::SUCCESS
         }
@@ -1628,7 +1628,7 @@ fn cmd_rule_set(args: &[String]) -> ExitCode {
             }
             let output = flag_value("--output", "-o")
                 .unwrap_or_else(|| format!("{}.srs", path.strip_suffix(".txt").unwrap_or(path)));
-            match engine::srs::write_srs_version(&rules, 2) {
+            match route::srs::write_srs_version(&rules, 2) {
                 Ok(binary) => match std::fs::write(&output, binary) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(e) => fatal(&e.to_string()),

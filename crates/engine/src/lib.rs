@@ -13,7 +13,10 @@
 //!
 //! DNS layer: crates/dns. Group selection, URLTest and
 //! provider injection (SBR extension): crates/group
-//! (Phase 3d; engine assembly in engine_group.rs). TUN
+//! (Phase 3d; engine assembly in engine_group.rs). Route
+//! matching, rule-sets, geo and the reference manager:
+//! crates/route (Phase 3e; engine assembly in
+//! engine_route.rs). TUN
 //! inbound: see `tun.rs`. UDP data plane (packet
 //! connections, NAT/session table, SOCKS5 UDP
 //! ASSOCIATE): see `udp.rs`. Group selection switching
@@ -29,19 +32,14 @@ pub mod bbolt;
 pub mod bridge;
 pub mod cert_provider;
 pub mod flow;
-pub mod geo;
 pub mod host;
 pub mod inbounds;
 #[cfg(target_os = "linux")]
 pub mod linux_tun;
 pub mod netns;
 pub mod ping;
-pub mod reference;
-pub mod route;
-pub mod ruleset;
 pub mod service_runtime;
 pub mod services;
-pub mod srs;
 pub mod system_proxy;
 pub mod tor;
 pub mod udp;
@@ -75,6 +73,7 @@ mod engine_http_manager;
 mod engine_misc;
 mod engine_packet;
 mod engine_packet_leaf_inner;
+mod engine_route;
 mod engine_start;
 mod engine_state;
 mod engine_traits;
@@ -101,6 +100,8 @@ pub use engine_misc::*;
 pub use engine_packet::*;
 #[allow(unused_imports)]
 pub use engine_packet_leaf_inner::*;
+#[allow(unused_imports)]
+pub use engine_route::*;
 #[allow(unused_imports)]
 pub use engine_start::*;
 #[allow(unused_imports)]

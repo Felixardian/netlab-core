@@ -24,8 +24,8 @@
 //! once providers/inbounds are up, so one unreachable rule-set
 //! host must not make the whole config unstartable.
 
+use crate::manager::RouteManager;
 use crate::srs;
-use crate::Engine;
 use common::{msg, CoreError, Target};
 use option::{parse_plain_rule_set, parse_port_range, Conditions, HeadlessRule, RuleSetKind};
 use std::collections::HashMap;
@@ -43,7 +43,7 @@ pub struct RuleSetState {
 /// `rule-set match` CLI helper (cmd_rule_set_match.go): does any
 /// headless rule match the given domain/IP literal?
 pub fn match_headless(rules: &[HeadlessRule], target: &str) -> bool {
-    let engine = Engine::new(option::Options::default());
+    let manager = RouteManager::new_hostless();
     let target = Target {
         host: target.to_string(),
         port: 0,
@@ -53,7 +53,7 @@ pub fn match_headless(rules: &[HeadlessRule], target: &str) -> bool {
     };
     rules
         .iter()
-        .any(|rule| engine.headless_matches(rule, &target, false))
+        .any(|rule| manager.headless_matches(rule, &target, false))
 }
 
 /// adapter.RuleSetMetadata (route/rule/rule_set.go
@@ -89,7 +89,7 @@ pub fn rule_set_metadata_of_rules(rules: &[HeadlessRule]) -> RuleSetMetadata {
     metadata
 }
 
-impl Engine {
+impl RouteManager {
     /// Load inline/local rule-sets and fetch remote ones
     /// (rule_set_remote.go Start; initial remote fetch failure
     /// is non-fatal here, see module deviation note).
@@ -99,7 +99,7 @@ impl Engine {
 
     async fn start_rule_sets_entry(self: &Arc<Self>) -> Result<(), CoreError> {
         {
-            let mut started = self.route.rule_sets_started.lock().unwrap();
+            let mut started = self.rule_sets_started.lock().unwrap();
             if *started {
                 return Ok(());
             }
@@ -107,11 +107,11 @@ impl Engine {
         }
         // New lifecycle generation for background loops.
         {
-            let mut generation = self.route.rule_sets_generation.lock().unwrap();
+            let mut generation = self.rule_sets_generation.lock().unwrap();
             *generation += 1;
-            *self.route.rule_sets_cancel.lock().unwrap() =
+            *self.rule_sets_cancel.lock().unwrap() =
                 std::sync::Arc::new(tokio::sync::Notify::new());
-            self.route.rule_set_loops.lock().unwrap().clear();
+            self.rule_set_loops.lock().unwrap().clear();
         }
         let result = self.start_rule_sets_inner().await;
         if result.is_err() {
@@ -123,9 +123,9 @@ impl Engine {
             // (loops select on the notify) and clear the
             // per-tag registry so the retry spawns exactly one
             // loop per tag.
-            *self.route.rule_sets_started.lock().unwrap() = false;
-            self.route.rule_sets_cancel.lock().unwrap().notify_waiters();
-            self.route.rule_set_loops.lock().unwrap().clear();
+            *self.rule_sets_started.lock().unwrap() = false;
+            self.rule_sets_cancel.lock().unwrap().notify_waiters();
+            self.rule_set_loops.lock().unwrap().clear();
         }
         result
     }
@@ -145,7 +145,7 @@ impl Engine {
                     if path.is_some() && initial_path.is_some() {
                         return Err(msg("rule-set path and initial_path are mutually exclusive"));
                     }
-                    if initial_path.is_some() && self.cache_file().is_none() {
+                    if initial_path.is_some() && !self.host().cache_file_exists() {
                         return Err(msg("rule-set initial_path requires cache_file"));
                     }
                 }
@@ -190,10 +190,15 @@ impl Engine {
                 RuleSetKind::Remote { .. } => {
                     for tag in &set.tags {
                         self.spawn_remote_rule_set_updater(tag.clone());
-                        let engine = self.clone();
+                        let manager = self.clone();
+                        // Hold the host strong for the detached
+                        // load, as the former Arc<Engine>
+                        // capture kept the engine alive.
+                        let host = self.host();
                         let tag = tag.clone();
                         joins.push(runtime::spawn_scoped(async move {
-                            engine.load_remote_rule_set_initial(&tag).await
+                            let _host = host;
+                            manager.load_remote_rule_set_initial(&tag).await
                         }));
                     }
                 }
@@ -254,16 +259,13 @@ impl Engine {
     /// notify, or None when a loop for this tag already runs
     /// in this generation (duplicate spawn suppressed).
     fn claim_rule_set_loop(&self, tag: &str) -> Option<(u64, std::sync::Arc<tokio::sync::Notify>)> {
-        let generation = *self.route.rule_sets_generation.lock().unwrap();
-        let mut loops = self.route.rule_set_loops.lock().unwrap();
+        let generation = *self.rule_sets_generation.lock().unwrap();
+        let mut loops = self.rule_set_loops.lock().unwrap();
         if loops.get(tag) == Some(&generation) {
             return None;
         }
         loops.insert(tag.to_string(), generation);
-        Some((
-            generation,
-            self.route.rule_sets_cancel.lock().unwrap().clone(),
-        ))
+        Some((generation, self.rule_sets_cancel.lock().unwrap().clone()))
     }
 
     fn spawn_local_rule_set_watcher(self: &Arc<Self>, tag: String) {
@@ -278,10 +280,16 @@ impl Engine {
                     _ = cancel.notified() => return,
                     _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                 }
-                let Some(engine) = weak.upgrade() else {
+                let Some(manager) = weak.upgrade() else {
                     return;
                 };
-                let Some((_, RuleSetKind::Local { path, .. })) = engine.rule_set_def(&tag) else {
+                // Hold the host strong across the reload,
+                // as the former weak-Engine upgrade kept
+                // the engine alive; exit once it is gone.
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                let Some((_, RuleSetKind::Local { path, .. })) = manager.rule_set_def(&tag) else {
                     return;
                 };
                 let path = path.replace("{tag}", &tag);
@@ -290,8 +298,8 @@ impl Engine {
                     if last.is_some() {
                         // Reload failure keeps previous rules
                         // (rule_set_local.go reloadFile error log).
-                        if let Err(error) = engine.load_local_rule_set(&tag) {
-                            engine.log_tagged(
+                        if let Err(error) = manager.load_local_rule_set(&tag) {
+                            manager.log_tagged(
                                 common::LogLevel::Warn,
                                 "router",
                                 format!("rule-set {tag} reload failed: {error}"),
@@ -321,32 +329,29 @@ impl Engine {
         if path.is_some() && initial_path.is_some() {
             return Err(msg("rule-set path and initial_path are mutually exclusive"));
         }
-        if initial_path.is_some() && self.cache_file().is_none() {
+        if initial_path.is_some() && !self.host().cache_file_exists() {
             return Err(msg("rule-set initial_path requires cache_file"));
         }
         // rule_set_remote.go loadCacheFile.
         let url = url.replace("{tag}", tag);
-        let url_hash = crate::services::sha256_hash(url.as_bytes());
+        let url_hash = common::sha256_hash(url.as_bytes());
         let mut seeded = false;
-        let saved = self
-            .cache_file()
-            .and_then(|cache| cache.load_rule_set(tag))
-            .filter(|saved| {
-                if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
-                    self.log_tagged(
-                        common::LogLevel::Info,
-                        "router",
-                        "cached rule-set was downloaded from another URL, will refetch",
-                    );
-                    false
-                } else {
-                    true
-                }
-            });
+        let saved = self.host().cache_load_rule_set(tag).filter(|saved| {
+            if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
+                self.log_tagged(
+                    common::LogLevel::Info,
+                    "router",
+                    "cached rule-set was downloaded from another URL, will refetch",
+                );
+                false
+            } else {
+                true
+            }
+        });
         if let Some(path) = path.as_ref().map(|p| p.replace("{tag}", tag)) {
             if let Ok(content) = std::fs::read(&path) {
                 let valid = match &saved {
-                    Some(saved) => crate::services::md5_hash(&content) == saved.hash,
+                    Some(saved) => common::md5_hash(&content) == saved.hash,
                     None => true,
                 };
                 if !valid {
@@ -452,11 +457,13 @@ impl Engine {
                 .rule_set_last_updated(tag)
                 .and_then(|t| t.elapsed().ok());
             if age.is_none_or(|age| age >= interval) {
-                let engine = self.clone();
+                let manager = self.clone();
+                let host = self.host();
                 let tag = tag.to_string();
                 runtime::spawn_scoped(async move {
-                    if let Err(error) = engine.refresh_rule_set(&tag).await {
-                        engine.log_tagged(
+                    let _host = host;
+                    if let Err(error) = manager.refresh_rule_set(&tag).await {
+                        manager.log_tagged(
                             common::LogLevel::Warn,
                             "router",
                             format!("rule-set {tag} background refresh failed: {error}"),
@@ -496,8 +503,7 @@ impl Engine {
                         "initial rule-set {tag} fetch failed: {error}; starting with empty rules, retrying in background"
                     ),
                 );
-                self.route
-                    .rule_sets_state
+                self.rule_sets_state
                     .lock()
                     .unwrap()
                     .entry(tag.to_string())
@@ -507,15 +513,18 @@ impl Engine {
                 runtime::spawn_scoped(async move {
                     for delay_secs in [5u64, 15, 30, 60, 300] {
                         tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-                        let Some(engine) = weak.upgrade() else {
+                        let Some(manager) = weak.upgrade() else {
                             return;
                         };
-                        if engine.rule_set_loaded(&tag) {
+                        let Some(_host) = manager.host_opt() else {
+                            return;
+                        };
+                        if manager.rule_set_loaded(&tag) {
                             return;
                         }
-                        match engine.refresh_rule_set(&tag).await {
+                        match manager.refresh_rule_set(&tag).await {
                             Ok(()) => {
-                                engine.log_tagged(
+                                manager.log_tagged(
                                     common::LogLevel::Info,
                                     "router",
                                     format!("rule-set {tag} loaded after initial fetch retry"),
@@ -523,7 +532,7 @@ impl Engine {
                                 return;
                             }
                             Err(error) => {
-                                engine.log_tagged(
+                                manager.log_tagged(
                                     common::LogLevel::Warn,
                                     "router",
                                     format!("rule-set {tag} initial fetch retry failed: {error}"),
@@ -561,10 +570,13 @@ impl Engine {
                     _ = cancel.notified() => return,
                     _ = tokio::time::sleep(interval) => {}
                 }
-                let Some(engine) = weak.upgrade() else {
+                let Some(manager) = weak.upgrade() else {
                     return;
                 };
-                let _ = engine.refresh_rule_set(&tag).await;
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                let _ = manager.refresh_rule_set(&tag).await;
             }
         });
     }
@@ -591,7 +603,6 @@ impl Engine {
 
     async fn refresh_rule_set_entry(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
         let gate = self
-            .route
             .rule_sets_fetch_locks
             .lock()
             .unwrap()
@@ -637,32 +648,33 @@ impl Engine {
         else {
             return Err(msg(format!("rule-set {tag} is not remote")));
         };
-        let client = self.resolve_http_client(&http_client, download_detour.as_deref())?;
+        let client = self
+            .host()
+            .resolve_http_client(&http_client, download_detour.as_deref())?;
         let url = url.replace("{tag}", tag);
         let etag = self
-            .route
             .rule_sets_state
             .lock()
             .unwrap()
             .get(tag)
             .map(|s| s.etag.clone())
             .unwrap_or_default();
-        let response = self.http_get(&url, None, &etag, &client).await?;
+        let response = self.host().http_get(&url, None, &etag, &client).await?;
         if response.status == 304 {
             // fetch: refresh lastUpdated and re-save the
             // cache record, keeping content/hash.
             let now = std::time::SystemTime::now();
-            if let Some(cache) = self.cache_file() {
-                if let Some(mut saved) = cache.load_rule_set(tag) {
+            {
+                if let Some(mut saved) = self.host().cache_load_rule_set(tag) {
                     saved.last_updated_unix = now
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
-                    saved.url_hash = crate::services::sha256_hash(url.as_bytes()).to_vec();
-                    cache.save_rule_set(tag, &saved);
+                    saved.url_hash = common::sha256_hash(url.as_bytes()).to_vec();
+                    self.host().cache_save_rule_set(tag, &saved);
                 }
             }
-            if let Some(state) = self.route.rule_sets_state.lock().unwrap().get_mut(tag) {
+            if let Some(state) = self.rule_sets_state.lock().unwrap().get_mut(tag) {
                 state.last_updated = Some(now);
             }
             return Ok(());
@@ -677,7 +689,8 @@ impl Engine {
         // Reject metadata that would flip DNS legacy mode
         // before persisting or installing it
         // (ValidateRuleSetMetadataUpdate).
-        self.validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&rules))?;
+        self.host()
+            .validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&rules))?;
         if let Some(cache) = &path {
             let cache = cache.replace("{tag}", tag);
             // Atomic cache write (temp + rename in the same
@@ -711,16 +724,16 @@ impl Engine {
                 }
             }
         }
-        if let Some(cache) = self.cache_file() {
+        if self.host().cache_file_exists() {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            cache.save_rule_set(
+            self.host().cache_save_rule_set(
                 tag,
-                &crate::services::SavedBinary {
+                &adapter::SavedBinary {
                     hash: if path.is_some() {
-                        crate::services::md5_hash(&response.body)
+                        common::md5_hash(&response.body)
                     } else {
                         [0; 16]
                     },
@@ -731,7 +744,7 @@ impl Engine {
                     },
                     last_updated_unix: now,
                     last_etag: response.etag.clone(),
-                    url_hash: crate::services::sha256_hash(url.as_bytes()).to_vec(),
+                    url_hash: common::sha256_hash(url.as_bytes()).to_vec(),
                 },
             );
         }
@@ -749,8 +762,7 @@ impl Engine {
     }
 
     pub fn rule_set_loaded(&self, tag: &str) -> bool {
-        self.route
-            .rule_sets_state
+        self.rule_sets_state
             .lock()
             .unwrap()
             .get(tag)
@@ -758,8 +770,7 @@ impl Engine {
     }
 
     pub fn rule_set_last_updated(&self, tag: &str) -> Option<std::time::SystemTime> {
-        self.route
-            .rule_sets_state
+        self.rule_sets_state
             .lock()
             .unwrap()
             .get(tag)
@@ -772,7 +783,7 @@ impl Engine {
     /// rules' destination CIDR items, recursing into logical
     /// rules; source CIDRs and other conditions do not
     /// contribute). Used for tun `route_*_set`.
-    pub(crate) fn rule_set_ip_prefixes(&self, tag: &str) -> Vec<String> {
+    pub fn rule_set_ip_prefixes(&self, tag: &str) -> Vec<String> {
         fn collect(rules: &[HeadlessRule], out: &mut Vec<String>) {
             for rule in rules {
                 match rule {
@@ -783,7 +794,7 @@ impl Engine {
                 }
             }
         }
-        let state = self.route.rule_sets_state.lock().unwrap();
+        let state = self.rule_sets_state.lock().unwrap();
         let mut out = Vec::new();
         if let Some(state) = state.get(tag) {
             collect(&state.rules, &mut out);
@@ -795,7 +806,7 @@ impl Engine {
     /// `route_exclude_address_set` tags to prefixes
     /// (protocol/tun/inbound.go: unknown tag is a start
     /// error; a set without destination CIDRs only warns).
-    pub(crate) fn route_address_set_prefixes(
+    pub fn route_address_set_prefixes(
         &self,
         include_tags: &[String],
         exclude_tags: &[String],
@@ -831,7 +842,7 @@ impl Engine {
     /// before first load).
     pub fn rule_set_metadata(&self, tag: &str) -> Option<RuleSetMetadata> {
         self.rule_set_def(tag)?;
-        let state = self.route.rule_sets_state.lock().unwrap();
+        let state = self.rule_sets_state.lock().unwrap();
         Some(
             state
                 .get(tag)
@@ -846,9 +857,9 @@ impl Engine {
     /// route/rule/rule_set.go updateRules). On error the
     /// previous rules stay installed.
     pub fn install_rule_set(&self, tag: &str, state: RuleSetState) -> Result<(), CoreError> {
-        self.validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&state.rules))?;
-        self.route
-            .rule_sets_state
+        self.host()
+            .validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&state.rules))?;
+        self.rule_sets_state
             .lock()
             .unwrap()
             .insert(tag.to_string(), state);
@@ -857,8 +868,7 @@ impl Engine {
     }
 
     pub fn rule_set_rule_count(&self, tag: &str) -> usize {
-        self.route
-            .rule_sets_state
+        self.rule_sets_state
             .lock()
             .unwrap()
             .get(tag)
@@ -868,8 +878,8 @@ impl Engine {
 
     /// Match a target against a loaded rule-set
     /// (route/rule/rule_item_rule_set.go).
-    pub(crate) fn rule_set_matches(&self, tag: &str, target: &Target, match_source: bool) -> bool {
-        let state = self.route.rule_sets_state.lock().unwrap();
+    pub fn rule_set_matches(&self, tag: &str, target: &Target, match_source: bool) -> bool {
+        let state = self.rule_sets_state.lock().unwrap();
         let Some(state) = state.get(tag) else {
             return false;
         };
@@ -879,8 +889,8 @@ impl Engine {
             .any(|rule| self.headless_matches(rule, target, match_source))
     }
 
-    pub(crate) fn geo_conditions_match(&self, c: &Conditions, target: &Target, host: &str) -> bool {
-        let db = self.route.geo_db.lock().unwrap();
+    pub fn geo_conditions_match(&self, c: &Conditions, target: &Target, host: &str) -> bool {
+        let db = self.geo_db.lock().unwrap();
         if !c.geoip.is_empty() {
             let dest = target
                 .host
@@ -911,7 +921,7 @@ impl Engine {
         c.geosite.is_empty() || c.geosite.iter().any(|code| db.geosite_match(code, host))
     }
 
-    pub(crate) fn headless_matches(
+    pub fn headless_matches(
         &self,
         rule: &HeadlessRule,
         target: &Target,
@@ -985,7 +995,10 @@ impl Engine {
             if host.is_empty() || host.parse::<IpAddr>().is_ok() {
                 return false;
             }
-            let preferred = self.dns_preferred_by(host);
+            let preferred = self
+                .host_opt()
+                .map(|ctx| ctx.dns_preferred_by(host))
+                .unwrap_or_default();
             return tags.iter().any(|tag| preferred.contains(tag));
         }
         let addresses: Vec<IpAddr> = target
@@ -1009,7 +1022,7 @@ impl Engine {
                 return false;
             }
             matches!(
-                self.kind_clone(tag),
+                self.host_opt().and_then(|ctx| ctx.kind_clone(tag)),
                 Some(option::OutboundKind::Bridge { .. })
             ) && meta.pre_match
                 && !addresses.is_empty()
@@ -1442,10 +1455,10 @@ impl Engine {
     }
 }
 
-pub(crate) use dns::cidr_match;
+pub(crate) use common::cidr_match;
 
 /// route/rule/rule_item_ip_is_private.go (!IsPublicAddr).
-pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
+pub fn is_private_ip(ip: IpAddr) -> bool {
     // rule_item_ip_is_private.go: !network.IsPublicAddr —
     // private (RFC1918/ULA/CGNAT), loopback, multicast,
     // link-local unicast, interface-local multicast and
@@ -1488,153 +1501,3 @@ fn adguard_match(line: &str, host: &str) -> bool {
 }
 
 pub(crate) type RuleSetsState = std::sync::Mutex<HashMap<String, RuleSetState>>;
-
-#[cfg(test)]
-mod gateway_mac_tests {
-    use super::*;
-
-    #[test]
-    fn gateway_mac_address_match_and_no_match() {
-        let engine = Engine::new(option::parse("{}").unwrap());
-        let conditions = Conditions {
-            gateway_mac_address: vec!["AA-BB-CC-DD-EE-FF".into(), "not-a-mac".into()],
-            ..Default::default()
-        };
-        let mut target = Target {
-            host: "example.com".into(),
-            port: 443,
-            network: "tcp".into(),
-            inbound: "in".into(),
-            meta: Default::default(),
-        };
-        // No gateway MACs resolved (unsupported platform /
-        // empty neighbor table): never matches.
-        assert!(!engine.conditions_match(&conditions, &target, false));
-        // Normalized equality across MAC spellings.
-        target.meta.gateway_mac_addresses = vec!["aa:bb:cc:dd:ee:ff".into()];
-        assert!(engine.conditions_match(&conditions, &target, false));
-        // A different gateway does not match.
-        target.meta.gateway_mac_addresses = vec!["00:11:22:33:44:55".into()];
-        assert!(!engine.conditions_match(&conditions, &target, false));
-        // Host-environment injection feeds the same field.
-        let env = common::HostEnvironment {
-            gateway_mac_addresses: vec!["aa:bb:cc:dd:ee:ff".into()],
-            ..Default::default()
-        };
-        target.meta.gateway_mac_addresses.clear();
-        target.meta.apply_host_environment(&env);
-        assert!(engine.conditions_match(&conditions, &target, false));
-    }
-    #[test]
-    fn address_and_port_groups_are_or() {
-        // rule_abstract.go evaluateGroups: domain OR
-        // ip_cidr, source_ip_cidr OR source_ip_is_private,
-        // port OR port_range, source_port OR range.
-        let engine = Engine::new(option::parse("{}").unwrap());
-        let mut target = Target {
-            host: "example.com".into(),
-            port: 8443,
-            network: "tcp".into(),
-            inbound: "in".into(),
-            meta: common::TargetMeta {
-                source_ip: Some("192.168.1.2".parse().unwrap()),
-                source_port: Some(50000),
-                response_ips: vec!["203.0.113.9".parse().unwrap()],
-                ..Default::default()
-            },
-        };
-        let conditions = Conditions {
-            domain_suffix: vec!["example.com".into()],
-            ip_cidr: vec!["198.51.100.0/24".into()],
-            source_ip_cidr: vec!["10.0.0.0/8".into()],
-            source_ip_is_private: true,
-            port: vec![443],
-            port_range: vec!["8000:9000".into()],
-            source_port: vec![1234],
-            source_port_range: vec!["40000:60000".into()],
-            ..Default::default()
-        };
-        assert!(engine.conditions_match(&conditions, &target, false));
-        // Neither side of the destination group matches.
-        target.host = "other.org".into();
-        assert!(!engine.conditions_match(&conditions, &target, false));
-        // IP side alone satisfies it.
-        target.meta.response_ips = vec!["198.51.100.7".parse().unwrap()];
-        assert!(engine.conditions_match(&conditions, &target, false));
-        // ip_is_private covers multicast / unspecified
-        // (!IsPublicAddr), and an absent source address.
-        assert!(is_private_ip("224.0.0.1".parse().unwrap()));
-        assert!(is_private_ip("0.0.0.0".parse().unwrap()));
-        assert!(!is_private_ip("203.0.113.1".parse().unwrap()));
-        let private_source = Conditions {
-            source_ip_is_private: true,
-            ..Default::default()
-        };
-        target.meta.source_ip = None;
-        assert!(engine.conditions_match(&private_source, &target, false));
-    }
-
-    #[test]
-    fn preferred_by_and_dns_server_groups() {
-        let engine = Engine::new(
-            option::parse(
-                r#"{"dns":{"servers":[
-                    {"type":"local","tag":"local"},
-                    {"type":"udp","tag":"remote","server":"192.0.2.53"}
-                ],"final":"local"},
-                "endpoints":[{"type":"wireguard","tag":"wg",
-                    "address":["10.0.0.2/32"],
-                    "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                    "peers":[{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                    "allowed_ips":["10.9.0.0/16"]}]}]}"#,
-            )
-            .unwrap(),
-        );
-        let mut target = Target {
-            host: "10.9.1.1".into(),
-            port: 443,
-            network: "tcp".into(),
-            inbound: "in".into(),
-            meta: common::TargetMeta {
-                dns_servers: vec!["192.168.1.1".parse().unwrap()],
-                dns_search_domains: vec!["Corp.Example".into()],
-                ..Default::default()
-            },
-        };
-        // Route preferred_by: wireguard allowed_ips cover
-        // the destination.
-        let by_wg = Conditions {
-            preferred_by: vec!["wg".into()],
-            ..Default::default()
-        };
-        assert!(engine.conditions_match(&by_wg, &target, false));
-        target.host = "203.0.113.1".into();
-        assert!(!engine.conditions_match(&by_wg, &target, false));
-        // DNS preferred_by: local transport prefers
-        // .local / neighbor domains.
-        target.host = "printer.local".into();
-        target.meta.preferred_by_dns_context = true;
-        let by_local = Conditions {
-            preferred_by: vec!["local".into()],
-            ..Default::default()
-        };
-        assert!(engine.conditions_match(&by_local, &target, false));
-        // dns_server_address: AND across entries; a remote
-        // transport has no configuration and never matches.
-        let mut address = Conditions::default();
-        address
-            .dns_server_address
-            .insert("local".into(), vec!["192.168.0.0/16".into()]);
-        assert!(engine.conditions_match(&address, &target, false));
-        address
-            .dns_server_address
-            .insert("remote".into(), vec!["0.0.0.0/0".into()]);
-        assert!(!engine.conditions_match(&address, &target, false));
-        // dns_search_domain canonicalizes case / dot.
-        let mut search = Conditions::default();
-        search
-            .dns_search_domain
-            .insert("local".into(), vec!["corp.example.".into()]);
-        assert!(engine.conditions_match(&search, &target, false));
-    }
-}

@@ -1,3 +1,24 @@
+//! Route boundary (official: `route/` router, rule and
+//! rule-set as seen from the assembled engine).
+//!
+//! Phase 3e (docs/architecture-phase3-audit.md §4): the
+//! route domain (rule matching, rule-sets, geo databases,
+//! reference manager) lives in `crates/route`; everything
+//! it needs from the assembled engine that can be said
+//! with common/primitive types — group resolution, DNS
+//! queries, FakeIP reverse mapping, host-environment
+//! filling, the persistent cache file, logging — crosses
+//! [`RouteContext`]. The engine implements it; the route
+//! crate depends only on the trait and never on the
+//! engine, and DNS/Route never hold each other's state
+//! (the DNS conditions matcher stays an injected closure
+//! over the engine, Phase 3c). Option-typed queries
+//! (outbound kind clones, endpoint clones, http-client
+//! resolution for rule-set fetches) are typed in the
+//! route crate, which already carries the transitional
+//! option dependency (adapter sees no option types,
+//! Phase 1b; same split as the dns/group domains).
+
 use common::{socks_udp_encode, UdpAddr};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -321,6 +342,91 @@ impl ReplySink {
             }
         }
     }
+}
+
+/// Narrow host contract for the route domain (Phase 3e
+/// extraction), primitive-typed half. Group resolution is
+/// depth-0 exactly as the former `impl Engine` route walk
+/// resolved terminal outbounds; DNS queries go through
+/// the assembled DNS router without the route domain
+/// holding DNS state.
+pub trait RouteContext: Send + Sync {
+    /// This engine's per-box scope (certificate store +
+    /// NTP clock), installed around route entry points and
+    /// carried into rule-set background loops.
+    fn scope(&self) -> runtime::EngineScope;
+    /// Tagged log point (logFactory.NewLogger(tag)).
+    fn log_tagged(&self, level: common::LogLevel, tag: &str, message: String);
+    /// FakeIP reverse mapping (route/route.go metadata
+    /// rewrite): the domain a fake address was allocated
+    /// for, if any.
+    fn fakeip_reverse(&self, ip: IpAddr) -> Option<String>;
+    /// Fill host-environment fields (wifi/process/owner/
+    /// gateway MAC/clash mode) into a match target. The
+    /// environment values live in the route domain; the
+    /// platform resolution (owner finder, neighbor table)
+    /// stays engine-side assembly.
+    fn with_host_environment(&self, target: &common::Target) -> common::Target;
+    /// Resolve a selector/urltest/loadbalance group (or a
+    /// plain outbound/endpoint tag) to its current leaf
+    /// for a named network, depth 0.
+    fn resolve_group_network(&self, tag: &str, network: &str) -> Result<String, common::CoreError>;
+    /// Explicit selector selection by group, if any
+    /// (isPassOutbound / reference selector pick; records
+    /// no group chain and consumes no dynamic selection).
+    fn group_selection(&self, tag: &str) -> Option<String>;
+    /// Group members by tag (static + provider-injected).
+    fn group_members(&self, tag: &str) -> Vec<String>;
+    /// URLTest selected member (TCP), if a check ran.
+    fn urltest_selected(&self, tag: &str) -> Option<String>;
+    /// URLTest selected member (UDP), if a check ran.
+    fn urltest_selected_udp(&self, tag: &str) -> Option<String>;
+    /// Default DNS timeout (resolve action fallback).
+    fn dns_timeout(&self) -> std::time::Duration;
+    /// Execute a route resolve action's DNS query
+    /// (RouteActionResolve.Apply lookup; FakeIP skipped,
+    /// cache/strategy options ride the request).
+    fn resolve_route_action<'a>(
+        &'a self,
+        host: &'a str,
+        inbound: &'a str,
+        request: &'a ResolveRequest,
+    ) -> crate::context::BoxFuture<'a, Result<Vec<IpAddr>, common::CoreError>>;
+    /// DNS transports whose PreferredDomain covers the
+    /// domain (`preferred_by` DNS context).
+    fn dns_preferred_by(&self, domain: &str) -> Vec<String>;
+    /// Reject a rule-set metadata update that would flip
+    /// DNS legacy mode (dns/router.go
+    /// ValidateRuleSetMetadataUpdate); the DNS domain
+    /// decides, route only asks before installing.
+    fn validate_rule_set_metadata_update(
+        &self,
+        tag: &str,
+        metadata: crate::dns::RuleSetMetadata,
+    ) -> Result<(), common::CoreError>;
+    /// DNS rule Disabled() by index (reference manager
+    /// skips disabled DNS rules).
+    fn dns_rule_disabled(&self, index: usize) -> bool;
+    /// Current clash mode (reference static evaluation).
+    fn clash_mode(&self) -> String;
+    /// A cache_file is configured (rule-set initial_path
+    /// requires one).
+    fn cache_file_exists(&self) -> bool;
+    /// cache_file rule_set record for a set
+    /// (rule_set_remote.go loadCacheFile).
+    fn cache_load_rule_set(&self, tag: &str) -> Option<crate::experimental::SavedBinary>;
+    /// Store the cache_file rule_set record
+    /// (rule_set_remote.go saveCacheFile).
+    fn cache_save_rule_set(&self, tag: &str, value: &crate::experimental::SavedBinary);
+    /// Snapshot the running endpoint nodes for `tags`
+    /// (reference keep-idle apply). `None` when the
+    /// endpoint table is locked by an in-flight start:
+    /// the caller skips this round and registration
+    /// applies the policy instead, as before.
+    fn running_endpoints(
+        &self,
+        tags: &[String],
+    ) -> Option<Vec<(String, Arc<dyn crate::endpoint::Endpoint>)>>;
 }
 
 #[cfg(test)]

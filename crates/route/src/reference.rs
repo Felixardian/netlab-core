@@ -29,7 +29,8 @@
 //! up is the safe direction; suspending a referenced one
 //! is not).
 
-use super::*;
+use crate::manager::RouteManager;
+use option::{InboundKind, OutboundKind};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,17 +222,17 @@ fn collect_dns_rule_transports(rule: &option::DnsRule, transports: &mut Vec<Stri
 /// Referenced outbound/endpoint tags and DNS transport
 /// tags for the current engine state.
 #[derive(Debug, Default)]
-pub(crate) struct ReferenceSet {
+pub struct ReferenceSet {
     pub outbounds: HashSet<String>,
     pub transports: HashSet<String>,
 }
 
-impl Engine {
+impl RouteManager {
     /// route/reference.go update(): collect rule references
     /// (clash-mode static evaluation + shadowing), defaults,
     /// static referrers, then transitive closure.
-    pub(crate) fn compute_references(&self) -> ReferenceSet {
-        let mode = self.clash_mode();
+    pub fn compute_references(&self) -> ReferenceSet {
+        let mode = self.host().clash_mode();
         let mut outbound_queue: Vec<String> = Vec::new();
         let mut transport_queue: Vec<String> = Vec::new();
 
@@ -250,7 +251,7 @@ impl Engine {
         // by an always-matching final DNS rule.
         let mut dns_shadowed = false;
         for (index, rule) in self.options.dns.rules.iter().enumerate() {
-            if self.dns_rule_disabled(index) {
+            if self.host().dns_rule_disabled(index) {
                 continue;
             }
             let matched = evaluate_dns_rule(rule, &mode);
@@ -386,7 +387,7 @@ impl Engine {
                 continue;
             }
             // Endpoints share the outbound tag space.
-            if let Some(endpoint) = self.endpoint_clone(&tag) {
+            if let Some(endpoint) = self.host().endpoint_clone(&tag) {
                 referenced.outbounds.insert(tag);
                 if let Some(detour) = endpoint.detour() {
                     outbound_queue.push(detour.to_string());
@@ -405,7 +406,7 @@ impl Engine {
                 }
                 continue;
             }
-            let Some(kind) = self.kind_clone(&tag) else {
+            let Some(kind) = self.host().kind_clone(&tag) else {
                 continue;
             };
             referenced.outbounds.insert(tag.clone());
@@ -413,10 +414,10 @@ impl Engine {
                 OutboundKind::Selector { default, .. } => {
                     // selector.go References: selected member
                     // (explicit, then default, then first).
-                    let members = self.group_members(&tag);
+                    let members = self.host().group_members(&tag);
                     let picked = self
-                        .group
-                        .selection(&tag)
+                        .host()
+                        .group_selection(&tag)
                         .filter(|member| members.contains(member))
                         .or_else(|| default.clone().filter(|member| members.contains(member)))
                         .or_else(|| members.first().cloned());
@@ -429,8 +430,11 @@ impl Engine {
                     // UDP members; before any check, the first
                     // member per network is the effective pick
                     // (urltest_pick_network fallback).
-                    let members = self.group_members(&tag);
-                    for selected in [self.urltest_selected(&tag), self.urltest_selected_udp(&tag)] {
+                    let members = self.host().group_members(&tag);
+                    for selected in [
+                        self.host().urltest_selected(&tag),
+                        self.host().urltest_selected_udp(&tag),
+                    ] {
                         match selected.filter(|member| members.contains(member)) {
                             Some(member) => outbound_queue.push(member),
                             None => {
@@ -444,7 +448,7 @@ impl Engine {
                 OutboundKind::LoadBalance { .. } => {
                     // loadbalance.go References: any candidate
                     // may be selected.
-                    outbound_queue.extend(self.group_members(&tag));
+                    outbound_queue.extend(self.host().group_members(&tag));
                 }
                 _ => {
                     if let Some(detour) = option::outbound_detour(&kind) {
@@ -465,16 +469,9 @@ impl Engine {
     }
 
     /// Static + provider-injected endpoints.
-    pub(crate) fn all_endpoints(&self) -> Vec<option::Endpoint> {
+    pub fn all_endpoints(&self) -> Vec<option::Endpoint> {
         let mut endpoints = self.options.endpoints.clone();
-        let mut dynamic: Vec<option::Endpoint> = self
-            .dynamic_nodes
-            .endpoints
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let mut dynamic: Vec<option::Endpoint> = self.host().dynamic_endpoints();
         dynamic.sort_by(|a, b| a.tag.cmp(&b.tag));
         endpoints.extend(dynamic);
         endpoints
@@ -708,26 +705,21 @@ impl Engine {
     /// for endpoints). Safe to call before endpoints start:
     /// unstarted endpoints pick the policy up when
     /// `endpoint_node` registers them.
-    pub(crate) fn update_references(&self) {
+    pub fn update_references(&self) {
         let referenced = self.compute_references();
         let endpoints = self.all_endpoints();
-        // Snapshot running nodes without holding wg_clients
-        // across set_keep_idle (suspend/resume callbacks).
-        let running: Vec<(String, Arc<dyn adapter::Endpoint>)> = {
-            let Ok(clients) = self.proto_cache.wg_clients.try_lock() else {
-                // A start is in flight; endpoint_node applies
-                // the policy when it registers the node.
-                return;
-            };
-            endpoints
-                .iter()
-                .filter(|endpoint| endpoint.on_demand())
-                .filter_map(|endpoint| {
-                    clients
-                        .get(&endpoint.tag)
-                        .map(|node| (endpoint.tag.clone(), node.clone()))
-                })
-                .collect()
+        // Snapshot running nodes without holding the
+        // endpoint table across set_keep_idle
+        // (suspend/resume callbacks).
+        let on_demand_tags: Vec<String> = endpoints
+            .iter()
+            .filter(|endpoint| endpoint.on_demand())
+            .map(|endpoint| endpoint.tag.clone())
+            .collect();
+        let Some(running) = self.host().running_endpoints(&on_demand_tags) else {
+            // A start is in flight; endpoint_node applies
+            // the policy when it registers the node.
+            return;
         };
         for (tag, node) in running {
             let keep = referenced.outbounds.contains(&tag);
@@ -744,196 +736,12 @@ impl Engine {
 
     /// Keep-idle policy for one endpoint tag under the
     /// current reference set (applied at registration).
-    pub(crate) fn endpoint_keep_idle(&self, tag: &str) -> bool {
-        match self.endpoint_clone(tag) {
+    pub fn endpoint_keep_idle(&self, tag: &str) -> bool {
+        match self.host().endpoint_clone(tag) {
             Some(endpoint) if endpoint.on_demand() => {
                 self.compute_references().outbounds.contains(tag)
             }
             _ => true,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicBool;
-
-    fn engine(config: &str) -> Arc<Engine> {
-        Engine::new(option::parse(config).unwrap())
-    }
-
-    const WG: &str = r#"{"type":"wireguard","tag":"wg","on_demand":true,
-        "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        "address":["10.0.0.2/32"],
-        "peers":[{"address":"127.0.0.1","port":51820,
-          "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-          "allowed_ips":["0.0.0.0/0"]}]}"#;
-
-    #[test]
-    fn unreferenced_on_demand_endpoint_not_in_set() {
-        let engine = engine(&format!(
-            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
-                "endpoints":[{WG}],
-                "route":{{"final":"direct"}}}}"#
-        ));
-        let referenced = engine.compute_references();
-        assert!(referenced.outbounds.contains("direct"));
-        assert!(!referenced.outbounds.contains("wg"));
-        assert!(!engine.endpoint_keep_idle("wg"));
-    }
-
-    #[test]
-    fn route_rule_and_selector_selection_reference_endpoint() {
-        let engine = engine(&format!(
-            r#"{{"outbounds":[
-                  {{"type":"direct","tag":"direct"}},
-                  {{"type":"selector","tag":"sel","outbounds":["direct","wg"],"default":"direct"}}],
-                "endpoints":[{WG}],
-                "route":{{"rules":[{{"domain":["example.com"],"outbound":"sel"}}],
-                          "final":"direct"}}}}"#
-        ));
-        // Selector currently picks direct: wg unreferenced.
-        assert!(!engine.compute_references().outbounds.contains("wg"));
-        engine.select("sel", "wg").unwrap();
-        let referenced = engine.compute_references();
-        assert!(referenced.outbounds.contains("sel"));
-        assert!(referenced.outbounds.contains("wg"));
-        assert!(engine.endpoint_keep_idle("wg"));
-    }
-
-    #[test]
-    fn realm_stun_resolver_references_endpoint() {
-        // 130: only reference path is hy2 inbound realm
-        // stun_domain_resolver -> dns server detour wg.
-        let engine = engine(&format!(
-            r#"{{"dns":{{"servers":[
-                    {{"type":"udp","tag":"stun-dns","server":"8.8.8.8","detour":"wg"}}],
-                  "final":"stun-dns"}},
-                "inbounds":[{{"type":"hysteria2","tag":"hy2-in",
-                  "listen":"127.0.0.1","listen_port":8443,
-                  "users":[{{"password":"x"}}],
-                  "tls":{{"enabled":true,"certificate_path":"/tmp/c.pem",
-                          "key_path":"/tmp/k.pem"}},
-                  "realm":{{"server_url":"https://realm.example",
-                            "realm_id":"r1",
-                            "stun_servers":["stun.example:3478"],
-                            "stun_domain_resolver":"stun-dns"}}}}],
-                "outbounds":[{{"type":"direct","tag":"direct"}}],
-                "endpoints":[{WG}],
-                "route":{{"final":"direct"}}}}"#
-        ));
-        let referenced = engine.compute_references();
-        assert!(referenced.outbounds.contains("wg"), "{referenced:?}");
-    }
-
-    #[test]
-    fn clash_mode_shadowing_and_never_match() {
-        let engine = engine(&format!(
-            r#"{{"experimental":{{"clash_api":{{"external_controller":"127.0.0.1:9090",
-                  "default_mode":"Rule"}}}},
-                "outbounds":[{{"type":"direct","tag":"direct"}}],
-                "endpoints":[{WG}],
-                "route":{{"rules":[
-                    {{"clash_mode":"Global","outbound":"wg"}},
-                    {{"clash_mode":"Rule","outbound":"direct"}}],
-                  "final":"wg"}}}}"#
-        ));
-        // Rule mode: Global rule never matches, Rule rule
-        // always matches and shadows final=wg.
-        let referenced = engine.compute_references();
-        assert!(referenced.outbounds.contains("direct"));
-        assert!(!referenced.outbounds.contains("wg"), "{referenced:?}");
-        engine.set_clash_mode("Global");
-        let referenced = engine.compute_references();
-        assert!(referenced.outbounds.contains("wg"));
-        assert!(!referenced.outbounds.contains("direct"), "{referenced:?}");
-    }
-
-    #[test]
-    fn dns_transport_detour_and_endpoint_bound_reference() {
-        let engine = engine(&format!(
-            r#"{{"dns":{{"servers":[
-                    {{"type":"udp","tag":"remote","server":"8.8.8.8","detour":"wg"}}],
-                  "final":"remote"}},
-                "outbounds":[{{"type":"direct","tag":"direct"}}],
-                "endpoints":[{WG}],
-                "route":{{"final":"direct"}}}}"#
-        ));
-        let referenced = engine.compute_references();
-        assert!(referenced.transports.contains("remote"));
-        assert!(referenced.outbounds.contains("wg"));
-    }
-
-    #[test]
-    fn non_on_demand_endpoint_always_referenced_and_detour_closure() {
-        let engine = engine(
-            r#"{"outbounds":[{"type":"direct","tag":"direct"}],
-                "endpoints":[
-                  {"type":"wireguard","tag":"wg2",
-                   "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                   "address":["10.0.0.2/32"],"detour":"wg",
-                   "peers":[{"address":"127.0.0.1","port":51820,
-                     "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                     "allowed_ips":["0.0.0.0/0"]}]},
-                  {"type":"wireguard","tag":"wg","on_demand":true,
-                   "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                   "address":["10.0.0.3/32"],
-                   "peers":[{"address":"127.0.0.1","port":51820,
-                     "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                     "allowed_ips":["0.0.0.0/0"]}]}],
-                "route":{"final":"direct"}}"#,
-        );
-        // wg2 (not on-demand) always referenced; its detour
-        // keeps the on-demand wg referenced too.
-        let referenced = engine.compute_references();
-        assert!(referenced.outbounds.contains("wg2"));
-        assert!(referenced.outbounds.contains("wg"));
-    }
-
-    struct FakeEndpoint {
-        keep: AtomicBool,
-    }
-    impl adapter::Endpoint for FakeEndpoint {
-        fn dial_tcp<'a>(
-            &'a self,
-            _dst: SocketAddr,
-        ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
-            Box::pin(async { Err(msg("fake")) })
-        }
-        fn listen_packet<'a>(&'a self) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
-            Box::pin(async { Err(msg("fake")) })
-        }
-        fn set_keep_idle_connections(&self, keep: bool) {
-            self.keep.store(keep, Ordering::SeqCst);
-        }
-    }
-
-    #[tokio::test]
-    async fn update_references_drives_keep_idle() {
-        let engine = engine(&format!(
-            r#"{{"outbounds":[
-                  {{"type":"direct","tag":"direct"}},
-                  {{"type":"selector","tag":"sel","outbounds":["direct","wg"],"default":"wg"}}],
-                "endpoints":[{WG}],
-                "route":{{"final":"sel"}}}}"#
-        ));
-        let fake = Arc::new(FakeEndpoint {
-            keep: AtomicBool::new(false),
-        });
-        engine
-            .proto_cache
-            .wg_clients
-            .lock()
-            .await
-            .insert("wg".to_string(), fake.clone() as Arc<dyn adapter::Endpoint>);
-        engine.update_references();
-        assert!(fake.keep.load(Ordering::SeqCst), "referenced keeps idle");
-        engine.select("sel", "direct").unwrap();
-        // select() itself recomputes (trigger wiring).
-        assert!(
-            !fake.keep.load(Ordering::SeqCst),
-            "unreferenced suspends via select trigger"
-        );
     }
 }
