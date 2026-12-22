@@ -8,6 +8,7 @@ members = [
     "crates/option",
     "crates/adapter",
     "crates/tls",
+    "crates/quic",
     "crates/transport",
     "crates/proto",
     "crates/endpoint",

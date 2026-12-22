@@ -15,7 +15,7 @@
 //! over quinn: control stream SETTINGS (H3_DATAGRAM +
 //! ENABLE_CONNECT_PROTOCOL), extended CONNECT, capsule stream,
 //! QUIC datagrams with quarter-stream-id + context-id 0.
-//! QPACK (transport::qpack): encoder uses literal/static
+//! QPACK (quic::qpack): encoder uses literal/static
 //! field lines; decoder implements the full dynamic table
 //! (encoder-stream instructions, post-base references,
 //! eviction) with capacity/blocked-streams advertised in
@@ -85,17 +85,17 @@ pub(crate) fn get_varint(buf: &[u8]) -> Option<(u64, usize)> {
     Some((value, len))
 }
 
-// ---- QPACK (RFC 9204, transport::qpack) ----
+// ---- QPACK (RFC 9204, quic::qpack) ----
 
 pub(crate) fn qpack_encode(headers: &[(String, String)]) -> Vec<u8> {
-    transport::qpack::encode(headers)
+    quic::qpack::encode(headers)
 }
 
 /// Per-connection QPACK decoder state plus the decoder-stream
 /// sender for acknowledgment instructions.
 #[derive(Clone)]
 struct QpackPeer {
-    decoder: Arc<Mutex<transport::qpack::QpackDecoder>>,
+    decoder: Arc<Mutex<quic::qpack::QpackDecoder>>,
     decoder_send: Arc<Mutex<Option<quinn::SendStream>>>,
 }
 
@@ -161,9 +161,9 @@ fn h3_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
 fn settings_frame() -> Vec<u8> {
     let mut payload = Vec::new();
     put_varint(&mut payload, SETTING_QPACK_MAX_TABLE_CAPACITY);
-    put_varint(&mut payload, transport::qpack::QPACK_MAX_TABLE_CAPACITY);
+    put_varint(&mut payload, quic::qpack::QPACK_MAX_TABLE_CAPACITY);
     put_varint(&mut payload, SETTING_QPACK_BLOCKED_STREAMS);
-    put_varint(&mut payload, transport::qpack::QPACK_BLOCKED_STREAMS);
+    put_varint(&mut payload, quic::qpack::QPACK_BLOCKED_STREAMS);
     put_varint(&mut payload, SETTING_H3_DATAGRAM);
     put_varint(&mut payload, 1);
     put_varint(&mut payload, SETTING_ENABLE_CONNECT_PROTOCOL);
@@ -173,7 +173,7 @@ fn settings_frame() -> Vec<u8> {
 
 async fn open_control_streams(conn: &quinn::Connection) -> Result<QpackPeer, CoreError> {
     let peer = QpackPeer {
-        decoder: Arc::new(Mutex::new(transport::qpack::QpackDecoder::new())),
+        decoder: Arc::new(Mutex::new(quic::qpack::QpackDecoder::new())),
         decoder_send: Arc::new(Mutex::new(None)),
     };
     for stream_type in [STREAM_CONTROL, STREAM_QPACK_ENCODER, STREAM_QPACK_DECODER] {
@@ -1696,9 +1696,9 @@ async fn connect_client_attempt(
         let leaf = engine.resolve_group_network(detour, 0, "udp")?;
         let dst = common::UdpAddr::new(options.server.clone(), options.server_port);
         let conn = Box::pin(engine.listen_packet_leaf(&leaf, &dst, &tag, 0)).await?;
-        Arc::new(transport::quic::PacketConnSocket::new(conn, bind))
+        Arc::new(quic::quic::PacketConnSocket::new(conn, bind))
     } else {
-        Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
+        Arc::new(quic::quic::UdpSocketWrapper(Arc::new(
             net::bind_udp(bind).await?,
         )))
     };
@@ -1911,7 +1911,7 @@ pub async fn start_server(
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
                 Some(server_config),
-                Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
+                Arc::new(quic::quic::UdpSocketWrapper(Arc::new(
                     net::bind_udp_listener(bind, &options.listen.dialer).await?,
                 ))),
                 quinn::default_runtime().ok_or_else(|| msg("masque-server: no runtime"))?,
@@ -3221,13 +3221,13 @@ mod tests {
         ];
         let encoded = qpack_encode(&headers);
         assert_eq!(
-            transport::qpack::QpackDecoder::new()
+            quic::qpack::QpackDecoder::new()
                 .decode(&encoded, None)
                 .unwrap(),
             headers
         );
         // :status 200 is static index 25 (indexed form).
-        let decoded = transport::qpack::QpackDecoder::new()
+        let decoded = quic::qpack::QpackDecoder::new()
             .decode(&[0x00, 0x00, 0xc0 | 25], None)
             .unwrap();
         assert_eq!(decoded, vec![(":status".to_string(), "200".to_string())]);

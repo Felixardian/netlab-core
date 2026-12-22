@@ -70,7 +70,7 @@ impl std::fmt::Debug for PacketConnSocket {
 }
 
 impl PacketConnSocket {
-    pub fn new(packet: adapter::PacketConn, local: SocketAddr) -> Self {
+    pub fn new(packet: common::PacketConn, local: SocketAddr) -> Self {
         // Unbounded: bounded queue + always-writable poller makes
         // quinn spin on WouldBlock and starve the runtime; quinn
         // pacing/congestion bounds in-flight datagrams.

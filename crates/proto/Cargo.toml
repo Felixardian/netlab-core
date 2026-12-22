@@ -30,6 +30,7 @@ option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 transport = { path = "../transport", package = "sing-box-transport" }
 tls = { path = "../tls", package = "sing-box-tls" }
+quic = { path = "../quic", package = "sing-box-quic" }
 tokio = { workspace = true }
 rustls = { workspace = true }
 aes-gcm = { workspace = true }

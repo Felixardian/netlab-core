@@ -1,0 +1,30 @@
+[package]
+name = "sing-box-quic"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "quic"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+runtime = { path = "../runtime", package = "sing-box-runtime" }
+tls = { path = "../tls", package = "sing-box-tls" }
+tokio = { workspace = true }
+quinn = { workspace = true }
+quinn-proto = { workspace = true }
+rustls = { workspace = true }
+blake2 = { workspace = true }
+bytes = { workspace = true }
+aes = { workspace = true }
+chacha20 = "0.9"
+sha2 = { workspace = true }
+getrandom = { workspace = true }
+aes-gcm = { workspace = true }
+chacha20poly1305 = { workspace = true }
+x25519-dalek = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }

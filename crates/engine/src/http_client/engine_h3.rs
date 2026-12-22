@@ -302,7 +302,7 @@ impl Engine {
                     "127.0.0.1:0".parse().unwrap()
                 };
                 let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                    Arc::new(transport::quic::PacketConnSocket::new(packet, local));
+                    Arc::new(quic::quic::PacketConnSocket::new(packet, local));
                 let runtime =
                     quinn::default_runtime().ok_or_else(|| msg("http3: no async runtime"))?;
                 let endpoint = quinn::Endpoint::new_with_abstract_socket(

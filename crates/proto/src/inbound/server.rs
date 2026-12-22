@@ -645,9 +645,9 @@ fn sniff_quic_sni(buf: &[u8]) -> Option<String> {
     let scid_len = *buf.get(pos)? as usize;
     pos += 1 + scid_len;
     // token
-    let (token_len, n) = transport::quic::varint_decode(&buf[pos..])?;
+    let (token_len, n) = quic::quic::varint_decode(&buf[pos..])?;
     pos += n + token_len as usize;
-    let (packet_len, n) = transport::quic::varint_decode(&buf[pos..])?;
+    let (packet_len, n) = quic::quic::varint_decode(&buf[pos..])?;
     pos += n;
     let pn_offset = pos;
     if pn_offset + 4 > buf.len() {
@@ -731,9 +731,9 @@ fn sniff_quic_sni(buf: &[u8]) -> Option<String> {
         match frame {
             0x00 => {} // PADDING
             0x06 => {
-                let (offset, n) = transport::quic::varint_decode(&plain[pos..])?;
+                let (offset, n) = quic::quic::varint_decode(&plain[pos..])?;
                 pos += n;
-                let (len, n) = transport::quic::varint_decode(&plain[pos..])?;
+                let (len, n) = quic::quic::varint_decode(&plain[pos..])?;
                 pos += n;
                 let data = plain.get(pos..pos + len as usize)?;
                 let offset = offset as usize;

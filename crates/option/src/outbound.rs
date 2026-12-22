@@ -996,7 +996,7 @@ fn parse_outbound_kind(
                     ));
                 }
             }
-            // bbr_profile: transport::bbr_profile sender
+            // bbr_profile: quic::bbr_profile sender
             // parameterized by the congestion_meta2 profile
             // values; brutal_debug enables its 2s debug log.
             let bbr_profile = get_str(obj, "bbr_profile").unwrap_or_default();

@@ -5014,6 +5014,7 @@ dependencies = [
  "sing-box-option",
  "sing-box-platform",
  "sing-box-proto",
+ "sing-box-quic",
  "sing-box-runtime",
  "sing-box-tls",
  "sing-box-transport",
@@ -5065,6 +5066,7 @@ dependencies = [
  "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
+ "sing-box-quic",
  "sing-box-runtime",
  "sing-box-tls",
  "sing-box-transport",
@@ -5107,6 +5109,7 @@ dependencies = [
  "sing-box-option",
  "sing-box-platform",
  "sing-box-proto",
+ "sing-box-quic",
  "sing-box-runtime",
  "sing-box-tls",
  "sing-box-transport",
@@ -5203,11 +5206,35 @@ dependencies = [
  "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
+ "sing-box-quic",
  "sing-box-runtime",
  "sing-box-tls",
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
+ "x25519-dalek 2.0.1",
+]
+
+[[package]]
+name = "sing-box-quic"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "blake2 0.10.6",
+ "bytes",
+ "chacha20 0.9.1",
+ "chacha20poly1305 0.10.1",
+ "getrandom 0.3.4",
+ "quinn",
+ "quinn-proto",
+ "rcgen",
+ "rustls",
+ "sha2 0.10.9",
+ "sing-box-common",
+ "sing-box-runtime",
+ "sing-box-tls",
+ "tokio",
  "x25519-dalek 2.0.1",
 ]
 
@@ -5285,6 +5312,7 @@ dependencies = [
  "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
+ "sing-box-quic",
  "sing-box-runtime",
  "sing-box-tls",
  "tokio",

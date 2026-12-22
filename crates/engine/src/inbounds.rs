@@ -221,11 +221,11 @@ impl Engine {
                         let demux = transport::realm::RealmDemux::new(64);
                         let demuxed: Arc<dyn quinn::AsyncUdpSocket> =
                             Arc::new(transport::realm::RealmSocket {
-                                inner: Arc::new(transport::quic::UdpSocketWrapper(socket.clone())),
+                                inner: Arc::new(quic::quic::UdpSocketWrapper(socket.clone())),
                                 demux: demux.clone(),
                             });
                         let socket_stack: Arc<dyn quinn::AsyncUdpSocket> = match obfs {
-                            Some(password) => Arc::new(transport::quic::SalamanderSocket::new(
+                            Some(password) => Arc::new(quic::quic::SalamanderSocket::new(
                                 demuxed,
                                 password.as_bytes().to_vec(),
                                 gecko,

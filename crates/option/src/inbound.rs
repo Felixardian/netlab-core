@@ -1472,7 +1472,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             }
             let masquerade = parse_masquerade(obj)?;
             let bbr_profile = get_str(obj, "bbr_profile").unwrap_or_default();
-            // transport::bbr_profile sender parameterized by
+            // quic::bbr_profile sender parameterized by
             // the congestion_meta2 profile values.
             match bbr_profile.as_str() {
                 "" | "standard" | "conservative" | "aggressive" => {}

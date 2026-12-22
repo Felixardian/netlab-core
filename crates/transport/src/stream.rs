@@ -1245,7 +1245,7 @@ pub async fn quic_transport_dial(
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
                 None,
-                std::sync::Arc::new(crate::quic::PacketConnSocket::new(packet, bind)),
+                std::sync::Arc::new(quic::quic::PacketConnSocket::new(packet, bind)),
                 runtime,
             )
             .map_err(|e| msg(format!("quic transport: {e}")))?
@@ -1258,7 +1258,7 @@ pub async fn quic_transport_dial(
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
                 None,
-                std::sync::Arc::new(crate::quic::UdpSocketWrapper(std::sync::Arc::new(
+                std::sync::Arc::new(quic::quic::UdpSocketWrapper(std::sync::Arc::new(
                     net::bind_udp(bind).await?,
                 ))),
                 runtime,

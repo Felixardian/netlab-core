@@ -17,7 +17,7 @@ pub mod dns {
 }
 pub mod quic {
     pub use proto::outbound::quic::*;
-    pub use transport::quic::{salamander_decode, salamander_encode, varint_decode, varint_encode};
+    pub use quic::quic::{salamander_decode, salamander_encode, varint_decode, varint_encode};
 }
 pub mod tun {
     pub use adapter::{PacketChannel, PacketQueue};

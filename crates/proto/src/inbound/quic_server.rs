@@ -10,7 +10,7 @@
 //!
 //! Hy2 server-side brutal is applied per-connection after
 //! auth: each accepted connection gets its own
-//! `transport::brutal::DynamicBrutalHandle` (BBR-profile
+//! `quic::brutal::DynamicBrutalHandle` (BBR-profile
 //! fallback) and the auth handler switches it to Brutal at
 //! the negotiated rate with the inbound `brutal_debug` flag
 //! (sing-quic `hysteria2/server.go`). Deviations (explicit):
@@ -76,16 +76,16 @@ fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::Tran
         // on the server connection too): "brutal:<bytes/s>".
         _ if congestion.starts_with("bbr-profile:") => {
             if let Some(profile) =
-                transport::bbr_profile::parse_profile(&congestion["bbr-profile:".len()..])
+                quic::bbr_profile::parse_profile(&congestion["bbr-profile:".len()..])
             {
-                t.congestion_controller_factory(Arc::new(
-                    transport::bbr_profile::BbrProfileConfig { profile },
-                ));
+                t.congestion_controller_factory(Arc::new(quic::bbr_profile::BbrProfileConfig {
+                    profile,
+                }));
             }
         }
         _ if congestion.starts_with("brutal:") => {
             if let Ok(bytes_per_sec) = congestion["brutal:".len()..].parse::<u64>() {
-                t.congestion_controller_factory(Arc::new(transport::brutal::BrutalConfig {
+                t.congestion_controller_factory(Arc::new(quic::brutal::BrutalConfig {
                     bps: bytes_per_sec.saturating_mul(8),
                     debug: false,
                     logger: None,
@@ -140,15 +140,15 @@ pub async fn quic_endpoint_and_config(
 ) -> Result<(quinn::Endpoint, quinn::ServerConfig), CoreError> {
     let server_config = quic_server_config(tls, default_alpn, quic, congestion)?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match (obfs_password, xplus_password) {
-        (Some(password), _) => Arc::new(transport::quic::SalamanderSocket::new(
-            Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
+        (Some(password), _) => Arc::new(quic::quic::SalamanderSocket::new(
+            Arc::new(quic::quic::UdpSocketWrapper(Arc::new(
                 net::bind_udp(bind).await?,
             ))),
             password.as_bytes().to_vec(),
             gecko,
         )),
-        (None, Some(password)) => Arc::new(transport::quic::XPlusSocket {
-            socket: Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
+        (None, Some(password)) => Arc::new(quic::quic::XPlusSocket {
+            socket: Arc::new(quic::quic::UdpSocketWrapper(Arc::new(
                 net::bind_udp(bind).await?,
             ))),
             key: password.as_bytes().to_vec(),
@@ -197,11 +197,11 @@ pub fn quic_server_config(
         // Official serves ECH over QUIC via Go crypto/tls
         // (common/tls/ech_quic.go); quinn/rustls has no server
         // ECH, so the hand-written flight runs as a custom
-        // quinn crypto session (transport::ech_quic): ECH
+        // quinn crypto session (quic::ech_quic): ECH
         // accepted/rejected with retry_configs, client
         // authentication and certificate providers included.
         // No 0-RTT acceptance (no session tickets issued).
-        let crypto = transport::ech_quic::EchQuicServerConfig::new(tls, default_alpn)?;
+        let crypto = quic::ech_quic::EchQuicServerConfig::new(tls, default_alpn)?;
         let mut server_config = quinn::ServerConfig::with_crypto(crypto);
         server_config.transport_config(Arc::new(server_transport(quic, congestion)));
         return Ok(server_config);
@@ -281,9 +281,9 @@ fn hy2_fallback_factory(
 ) -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> {
     // Official default congestion is BBR (standard profile);
     // an explicit bbr_profile uses the profile sender.
-    match transport::bbr_profile::parse_profile(bbr_profile) {
+    match quic::bbr_profile::parse_profile(bbr_profile) {
         Some(profile) if !bbr_profile.is_empty() => {
-            Arc::new(transport::bbr_profile::BbrProfileConfig { profile })
+            Arc::new(quic::bbr_profile::BbrProfileConfig { profile })
         }
         _ => Arc::new(quinn::congestion::BbrConfig::default()),
     }
@@ -303,9 +303,9 @@ pub async fn serve_hysteria2(
         // Per-connection congestion: fresh dynamic-brutal
         // handle + cloned server config, switched by the auth
         // handler once Hysteria-CC-RX is known (逐连接).
-        let handle = transport::brutal::DynamicBrutalHandle::new();
+        let handle = quic::brutal::DynamicBrutalHandle::new();
         let mut transport = server_transport_base(&params.quic);
-        transport.congestion_controller_factory(Arc::new(transport::brutal::DynamicBrutalConfig {
+        transport.congestion_controller_factory(Arc::new(quic::brutal::DynamicBrutalConfig {
             fallback: hy2_fallback_factory(&params.bbr_profile),
             handle: handle.clone(),
             logger: engine.logger(),
@@ -345,7 +345,7 @@ async fn hy2_connection(
     source: SocketAddr,
     tag: &str,
     params: &Hy2ServerParams,
-    brutal: transport::brutal::DynamicBrutalHandle,
+    brutal: quic::brutal::DynamicBrutalHandle,
 ) -> Result<(), CoreError> {
     let conn = connecting
         .await
@@ -371,7 +371,7 @@ async fn hy2_connection_raw(
     tag: &str,
     source: SocketAddr,
     params: &Hy2ServerParams,
-    brutal: transport::brutal::DynamicBrutalHandle,
+    brutal: quic::brutal::DynamicBrutalHandle,
 ) -> Result<(), CoreError> {
     // Auth state shared with stream handlers.
     let auth = Arc::new(tokio::sync::Mutex::new(None::<Option<String>>));
@@ -440,19 +440,13 @@ async fn hy2_connection_raw(
         runtime::spawn_scoped(async move {
             if let Ok(mut send) = control_conn.open_uni().await {
                 let mut settings = Vec::new();
-                transport::quic::varint_encode(0x01, &mut settings);
-                transport::quic::varint_encode(
-                    transport::qpack::QPACK_MAX_TABLE_CAPACITY,
-                    &mut settings,
-                );
-                transport::quic::varint_encode(0x07, &mut settings);
-                transport::quic::varint_encode(
-                    transport::qpack::QPACK_BLOCKED_STREAMS,
-                    &mut settings,
-                );
+                quic::quic::varint_encode(0x01, &mut settings);
+                quic::quic::varint_encode(quic::qpack::QPACK_MAX_TABLE_CAPACITY, &mut settings);
+                quic::quic::varint_encode(0x07, &mut settings);
+                quic::quic::varint_encode(quic::qpack::QPACK_BLOCKED_STREAMS, &mut settings);
                 let mut frame = vec![0x00];
-                transport::quic::varint_encode(0x04, &mut frame);
-                transport::quic::varint_encode(settings.len() as u64, &mut frame);
+                quic::quic::varint_encode(0x04, &mut frame);
+                quic::quic::varint_encode(settings.len() as u64, &mut frame);
                 frame.extend_from_slice(&settings);
                 let _ = send.write_all(&frame).await;
                 // Hold the control stream open for the connection.
@@ -721,17 +715,17 @@ async fn hy2_tcp_stream(
         Vec::new(),
         |mut s| async move {
             let mut response = vec![0u8];
-            transport::quic::varint_encode(0, &mut response);
-            transport::quic::varint_encode(0, &mut response);
+            quic::quic::varint_encode(0, &mut response);
+            quic::quic::varint_encode(0, &mut response);
             s.write_all(&response).await?;
             Ok(s)
         },
         |mut s| async move {
             let mut response = vec![1u8];
             let message = b"dial failed";
-            transport::quic::varint_encode(message.len() as u64, &mut response);
+            quic::quic::varint_encode(message.len() as u64, &mut response);
             response.extend_from_slice(message);
-            transport::quic::varint_encode(0, &mut response);
+            quic::quic::varint_encode(0, &mut response);
             let _ = s.write_all(&response).await;
             Ok(s)
         },
@@ -740,19 +734,17 @@ async fn hy2_tcp_stream(
 }
 
 /// Per-connection QPACK decoder + decoder-stream sender
-/// (transport::qpack dynamic table).
+/// (quic::qpack dynamic table).
 #[derive(Clone)]
 struct QpackPeer {
-    decoder: Arc<tokio::sync::Mutex<transport::qpack::QpackDecoder>>,
+    decoder: Arc<tokio::sync::Mutex<quic::qpack::QpackDecoder>>,
     decoder_send: Arc<tokio::sync::Mutex<Option<quinn::SendStream>>>,
 }
 
 impl QpackPeer {
     fn new() -> Self {
         Self {
-            decoder: Arc::new(tokio::sync::Mutex::new(
-                transport::qpack::QpackDecoder::new(),
-            )),
+            decoder: Arc::new(tokio::sync::Mutex::new(quic::qpack::QpackDecoder::new())),
             decoder_send: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
@@ -792,7 +784,7 @@ impl QpackPeer {
 }
 
 /// Minimal HTTP/3 request handling for hy2 auth/masquerade:
-/// HEADERS frame decoded by transport::qpack (full dynamic
+/// HEADERS frame decoded by quic::qpack (full dynamic
 /// table; encoder stream fed from the connection's uni
 /// streams, acknowledgments returned on our decoder stream).
 #[allow(clippy::too_many_arguments)]
@@ -805,7 +797,7 @@ async fn hy2_h3_request(
     auth: &Arc<tokio::sync::Mutex<Option<Option<String>>>>,
     qpack: &QpackPeer,
     stream_id: u64,
-    brutal: &transport::brutal::DynamicBrutalHandle,
+    brutal: &quic::brutal::DynamicBrutalHandle,
     // (up_mbps, down_mbps, ignore_client_bandwidth, brutal_debug)
     bandwidth: (i64, i64, bool, bool),
 ) -> Result<(), CoreError> {
@@ -1009,12 +1001,12 @@ fn h3_response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
         qpack_literal(&mut block, name, value);
     }
     let mut out = Vec::new();
-    transport::quic::varint_encode(0x01, &mut out); // HEADERS
-    transport::quic::varint_encode(block.len() as u64, &mut out);
+    quic::quic::varint_encode(0x01, &mut out); // HEADERS
+    quic::quic::varint_encode(block.len() as u64, &mut out);
     out.extend_from_slice(&block);
     if !body.is_empty() {
-        transport::quic::varint_encode(0x00, &mut out); // DATA
-        transport::quic::varint_encode(body.len() as u64, &mut out);
+        quic::quic::varint_encode(0x00, &mut out); // DATA
+        quic::quic::varint_encode(body.len() as u64, &mut out);
         out.extend_from_slice(body);
     }
     out
@@ -1849,7 +1841,7 @@ mod qpack_tests {
     use super::{hy2_server_brutal_bps, hy2_server_cc_rx, HY2_MBPS_TO_BPS};
 
     fn qpack_decode(block: &[u8]) -> Result<Vec<(String, String)>, common::CoreError> {
-        transport::qpack::QpackDecoder::new().decode(block, None)
+        quic::qpack::QpackDecoder::new().decode(block, None)
     }
 
     #[test]

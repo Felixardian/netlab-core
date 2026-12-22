@@ -52,6 +52,7 @@
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
 use option::{DomainResolver, QuicOptions, TlsOptions};
+use quic::quic::{varint_decode, varint_encode, SalamanderSocket};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -62,7 +63,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
-use transport::quic::{varint_decode, varint_encode, SalamanderSocket};
 
 const MBPS_TO_BPS: u64 = 125_000; // sing-quic hysteria/protocol.go
 
@@ -72,7 +72,7 @@ type UdpSessionMap = Arc<Mutex<HashMap<u32, (usize, mpsc::Sender<QuicUdpMessage>
 
 /// Per-outbound cached QUIC connection (official clients keep one
 /// connection and multiplex streams over it).
-pub use transport::quic::{salamander_decode as _sd, salamander_encode as _se};
+pub use quic::quic::{salamander_decode as _sd, salamander_encode as _se};
 pub struct QuicCache {
     established: tokio::sync::Mutex<Option<Established>>,
     tls_config: std::sync::Mutex<Option<Arc<rustls::ClientConfig>>>,
@@ -220,8 +220,8 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
     t.datagram_send_buffer_size(65_536);
     t.max_concurrent_uni_streams(quinn::VarInt::from_u64(100).unwrap());
     if p.brutal_bps > 0 {
-        // sing-quic hysteria/congestion Brutal (transport::brutal).
-        t.congestion_controller_factory(Arc::new(transport::brutal::BrutalConfig {
+        // sing-quic hysteria/congestion Brutal (quic::brutal).
+        t.congestion_controller_factory(Arc::new(quic::brutal::BrutalConfig {
             bps: p.brutal_bps,
             debug: p.brutal_debug,
             logger: p.logger.clone(),
@@ -239,10 +239,10 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
             }
             other if other.starts_with("bbr-profile:") => {
                 if let Some(profile) =
-                    transport::bbr_profile::parse_profile(&other["bbr-profile:".len()..])
+                    quic::bbr_profile::parse_profile(&other["bbr-profile:".len()..])
                 {
                     t.congestion_controller_factory(Arc::new(
-                        transport::bbr_profile::BbrProfileConfig { profile },
+                        quic::bbr_profile::BbrProfileConfig { profile },
                     ));
                 }
             }
@@ -418,7 +418,7 @@ async fn make_endpoint(
             } else {
                 "127.0.0.1:0".parse().unwrap()
             };
-            Arc::new(transport::quic::PacketConnSocket::new(packet, local))
+            Arc::new(quic::quic::PacketConnSocket::new(packet, local))
         }
         None => {
             // Dialer options (bind_interface / network_type /
@@ -436,7 +436,7 @@ async fn make_endpoint(
             p.gecko,
         ))
     } else if let Some(password) = p.xplus_password {
-        Arc::new(transport::quic::XPlusSocket {
+        Arc::new(quic::quic::XPlusSocket {
             socket: base,
             key: password.as_bytes().to_vec(),
         })
@@ -446,7 +446,7 @@ async fn make_endpoint(
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if p.server_ports.is_empty() {
         socket
     } else {
-        Arc::new(transport::quic::HopSocket::new(
+        Arc::new(quic::quic::HopSocket::new(
             socket,
             p.server_ports.to_vec(),
             p.server_port,
@@ -816,7 +816,7 @@ async fn hysteria2_conn(
         let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
         client_config.transport_config(Arc::new(transport_config(&dial)?));
         let base: Arc<dyn quinn::AsyncUdpSocket> =
-            Arc::new(transport::quic::UdpSocketWrapper(realm_dial.socket));
+            Arc::new(quic::quic::UdpSocketWrapper(realm_dial.socket));
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
             if let Some(password) = dial.salamander_password {
                 Arc::new(SalamanderSocket::new(
@@ -2310,7 +2310,7 @@ pub async fn http3_open(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use transport::quic::{salamander_decode, salamander_encode};
+    use quic::quic::{salamander_decode, salamander_encode};
 
     #[test]
     fn varint_round_trip() {
