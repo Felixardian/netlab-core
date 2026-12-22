@@ -4,7 +4,57 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// The service that currently owns process-global
+/// platform state, by ServiceInner address (stable while
+/// boxed). One running service per process is the
+/// supported shape; a new start claims ownership, and
+/// only the owner clears globals on stop/failure (E19).
+static ACTIVE_SERVICE: Mutex<Option<usize>> = Mutex::new(None);
+
 impl ServiceInner {
+    fn claim_globals(&mut self) {
+        *ACTIVE_SERVICE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(self as *const Self as usize);
+        self.globals_claimed = true;
+    }
+
+    fn owns_globals(&self) -> bool {
+        self.globals_claimed
+            && *ACTIVE_SERVICE.lock().unwrap_or_else(|e| e.into_inner())
+                == Some(self as *const Self as usize)
+    }
+
+    /// Release the claim; returns whether this service was
+    /// the owner (and so may clear the globals).
+    fn release_globals(&mut self) -> bool {
+        let owned = self.owns_globals();
+        if owned {
+            *ACTIVE_SERVICE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        self.globals_claimed = false;
+        owned
+    }
+
+    fn restore_cwd(&mut self) {
+        if let Some(previous) = self.previous_cwd.take() {
+            // Only move back if the process is still in
+            // this service's working directory; the host or
+            // another service may have moved it since.
+            let still_ours = match (&self.working_directory, std::env::current_dir()) {
+                (Some(directory), Ok(current)) => {
+                    let directory = std::path::Path::new(directory);
+                    current == directory
+                        || std::fs::canonicalize(&current).ok()
+                            == std::fs::canonicalize(directory).ok()
+                }
+                _ => false,
+            };
+            if still_ours {
+                let _ = std::env::set_current_dir(previous);
+            }
+        }
+    }
+
     /// Engine for snapshots and pre-start selection. A
     /// preview engine is built on first use so groups/
     /// outbounds/status work while stopped, but it must
@@ -347,6 +397,7 @@ impl ServiceInner {
         if self.started_at.is_some() {
             return Err("startup stage pre-start: service is already started".to_string());
         }
+        self.claim_globals();
         // libbox SetupOptions.WorkingPath (filemanager.BasePath):
         // relative cache paths (./source/*.json provider/rule-set
         // caches, cache.db) resolve under it. Android process cwd
@@ -354,6 +405,9 @@ impl ServiceInner {
         if let Some(directory) = &self.working_directory {
             std::fs::create_dir_all(directory)
                 .map_err(|e| format!("startup stage working-directory: create failed: {e}"))?;
+            if self.previous_cwd.is_none() {
+                self.previous_cwd = std::env::current_dir().ok();
+            }
             std::env::set_current_dir(directory)
                 .map_err(|e| format!("startup stage working-directory: set failed: {e}"))?;
         }
@@ -432,8 +486,9 @@ impl ServiceInner {
                 // (a TUN established before the failure keeps
                 // capturing until the host closes it and
                 // reports Stopped + withdrawn).
+                let owned_globals = self.owns_globals();
                 let vpn_state = ::platform::vpn_lifecycle();
-                if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
+                if owned_globals && vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
                     ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
                         lifecycle: ::platform::VpnLifecycle::Stopped,
                         routes_withdrawn: vpn_state.routes_withdrawn
@@ -441,9 +496,11 @@ impl ServiceInner {
                     });
                 }
                 self.clear_own_protector();
-                ::platform::set_auto_detect_interface(false);
-                ::platform::set_bind_interface(None);
-                ::platform::set_default_mark(0);
+                if owned_globals {
+                    ::platform::set_auto_detect_interface(false);
+                    ::platform::set_bind_interface(None);
+                    ::platform::set_default_mark(0);
+                }
                 // A start that failed after binding clash_api/TUN
                 // (e.g. a later inbound failed) must release the
                 // controller port before returning, or the next
@@ -489,6 +546,8 @@ impl ServiceInner {
                 // StartOrReloadService builds a new instance).
                 self.engine = None;
                 self.engine_preview = false;
+                self.release_globals();
+                self.restore_cwd();
                 if timeouts.is_empty() {
                     Err(error.to_string())
                 } else {
@@ -526,8 +585,13 @@ impl ServiceInner {
         // routes withdrawn after closing the TUN fd and
         // reports Stopped + withdrawn; until then the gate
         // stays closed.
+        // Only the service that claimed the globals may
+        // move them (E19): stopping a never-started or
+        // superseded service leaves the running service's
+        // lifecycle/interface state untouched.
+        let owned_globals = self.owns_globals();
         let vpn_state = ::platform::vpn_lifecycle();
-        if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
+        if owned_globals && vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
             ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
                 lifecycle: ::platform::VpnLifecycle::Stopping,
                 routes_withdrawn: vpn_state.routes_withdrawn,
@@ -650,16 +714,20 @@ impl ServiceInner {
         // after, which moves Stopped -> Starting preserving
         // this flag (capture-active reload requires protect).
         let vpn_state = ::platform::vpn_lifecycle();
-        if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
+        if owned_globals && vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
             ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
                 lifecycle: ::platform::VpnLifecycle::Stopped,
                 routes_withdrawn: vpn_state.routes_withdrawn,
             });
         }
-        ::platform::set_auto_detect_interface(false);
-        ::platform::set_bind_interface(None);
-        ::platform::set_default_mark(0);
-        ::platform::set_default_interface(::platform::DefaultInterface::default());
+        if owned_globals {
+            ::platform::set_auto_detect_interface(false);
+            ::platform::set_bind_interface(None);
+            ::platform::set_default_mark(0);
+            ::platform::set_default_interface(::platform::DefaultInterface::default());
+        }
+        self.release_globals();
+        self.restore_cwd();
         self.listen_addrs.clear();
         self.started_at = None;
         if let Some(engine) = &self.engine {
@@ -989,6 +1057,42 @@ mod lifecycle_tests {
             impl_service_destroy(service);
         }
         drop(unsafe { Box::from_raw(counter) });
+    }
+
+    /// E19: stopping a never-started service cleared the
+    /// running service's process-global platform state.
+    #[test]
+    fn stopping_never_started_service_keeps_running_globals() {
+        let config = CString::new(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#).unwrap();
+        let callbacks = SbPlatformCallbacks::default();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: config/callbacks/err valid for the calls.
+        let running = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
+        assert!(!running.is_null());
+        // SAFETY: running from create, err valid.
+        assert_eq!(unsafe { impl_service_start(running, &mut err) }, SBFFI_OK);
+        ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+            lifecycle: ::platform::VpnLifecycle::Running,
+            routes_withdrawn: false,
+        });
+        // SAFETY: config/callbacks/err valid for the call.
+        let idle = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
+        assert!(!idle.is_null());
+        // SAFETY: idle from create; destroyed once (stop
+        // runs inside destroy).
+        unsafe { impl_service_destroy(idle) };
+        assert_eq!(
+            ::platform::vpn_lifecycle().lifecycle,
+            ::platform::VpnLifecycle::Running,
+            "destroying a never-started service moved the running service's lifecycle"
+        );
+        // SAFETY: running destroyed once.
+        unsafe { impl_service_destroy(running) };
+        assert_eq!(
+            ::platform::vpn_lifecycle().lifecycle,
+            ::platform::VpnLifecycle::Stopped,
+            "the owning service's stop must clear the lifecycle"
+        );
     }
 
     /// B-S3 (待验证): stop must not return while a service

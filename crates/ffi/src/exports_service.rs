@@ -55,6 +55,8 @@ pub(crate) unsafe fn impl_service_create_with_code(
                 started_at: None,
                 host_environment: HostEnvironment::default(),
                 working_directory: None,
+                previous_cwd: None,
+                globals_claimed: false,
                 installed_protector: None,
                 hub_handle: 0,
                 event_sink: None,

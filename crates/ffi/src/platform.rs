@@ -24,6 +24,17 @@ pub(crate) struct ServiceInner {
     pub(crate) started_at: Option<i64>,
     pub(crate) host_environment: HostEnvironment,
     pub(crate) working_directory: Option<String>,
+    /// Process cwd before start switched into
+    /// `working_directory`; restored on stop/failure so a
+    /// service does not permanently move the host process
+    /// (E19).
+    pub(crate) previous_cwd: Option<std::path::PathBuf>,
+    /// This service claimed the process-global platform
+    /// state (VPN lifecycle, protector slot, interface
+    /// globals, cwd) at start. Only the claiming service
+    /// may clear it: stopping a never-started or superseded
+    /// service must not break the running one (E19).
+    pub(crate) globals_claimed: bool,
     /// The exact protector Arc this service installed in the
     /// process-wide slot; stop clears only its own (a reload's
     /// new service may already have installed a newer one).

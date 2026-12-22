@@ -223,19 +223,21 @@ pub(crate) unsafe fn impl_update_default_interface(
             )
         }
     };
-    // route.auto_detect_interface egress binding uses the pushed
-    // default interface when no protect callback is registered
-    // (common::platform).
-    let previous = ::platform::default_interface();
-    let interface_changed = previous.name != name || previous.index != interface_index;
-    ::platform::set_default_interface(::platform::DefaultInterface {
-        name,
-        index: interface_index,
-    });
     with_service(
         service,
         err_out,
         |inner| {
+            // route.auto_detect_interface egress binding
+            // uses the pushed default interface when no
+            // protect callback is registered. The global is
+            // set only after the service validated (E19):
+            // a null/unknown service must not move it.
+            let previous = ::platform::default_interface();
+            let interface_changed = previous.name != name || previous.index != interface_index;
+            ::platform::set_default_interface(::platform::DefaultInterface {
+                name,
+                index: interface_index,
+            });
             inner.host_environment.network_type = Some(network_type.to_string());
             inner.host_environment.network_is_expensive = Some(is_expensive != 0);
             inner.host_environment.network_is_constrained = Some(is_constrained != 0);
