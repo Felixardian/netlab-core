@@ -489,13 +489,12 @@ async fn cached_remote_rule_set_startup_does_not_block() {
 }
 
 #[tokio::test]
-async fn remote_rule_set_initial_fetch_failure_is_non_fatal() {
-    // Regression: a newly added remote rule-set with no cache
-    // file (e.g. category-ads-all added to a working config)
-    // fetched through a download_detour that resolved direct
-    // and killed startup when the host was unreachable direct.
-    // Startup must succeed with the set empty (background retry
-    // loads it later), not fail the whole config.
+async fn remote_rule_set_initial_fetch_failure_fails_startup() {
+    // A4 (user-decided fail-closed, official
+    // rule_set_remote.go Start): a remote rule-set with no
+    // cache/initial_path seed whose initial fetch fails
+    // fails startup instead of starting with empty rules
+    // (which would silently route unmatched traffic).
     let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_port = dead.local_addr().unwrap().port();
     drop(dead);
@@ -518,8 +517,8 @@ async fn remote_rule_set_initial_fetch_failure_is_non_fatal() {
         }}"#
     );
     let engine = Engine::new(option::parse(&json).unwrap());
-    let addrs = engine.start_inbounds().await.unwrap();
-    assert!(!addrs.is_empty());
+    let err = engine.start_inbounds().await.unwrap_err().to_string();
+    assert!(err.contains("ads"), "error must name the set: {err}");
     assert!(!engine.rule_set_loaded("ads"));
 }
 

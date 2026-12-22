@@ -16,13 +16,10 @@
 //! empty. Local file
 //! watching is 1s mtime polling (official: fsnotify). Update failure
 //! keeps previous rules (official logs and keeps serving). Initial
-//! remote fetch failure is non-fatal (official rule_set_remote.go
-//! Start returns the error): the set starts empty, a warning names
-//! the tag and error, and a background retry with backoff keeps
-//! trying — on Android the TUN is not established yet at this
-//! stage and a download_detour selector may only become usable
-//! once providers/inbounds are up, so one unreachable rule-set
-//! host must not make the whole config unstartable.
+//! remote fetch failure with no cache/initial_path seed fails
+//! startup (official rule_set_remote.go Start returns the error;
+//! user-decided fail-closed — starting with empty rules would
+//! silently route traffic the set was meant to catch).
 
 use crate::manager::RouteManager;
 use crate::srs;
@@ -91,8 +88,8 @@ pub fn rule_set_metadata_of_rules(rules: &[HeadlessRule]) -> RuleSetMetadata {
 
 impl RouteManager {
     /// Load inline/local rule-sets and fetch remote ones
-    /// (rule_set_remote.go Start; initial remote fetch failure
-    /// is non-fatal here, see module deviation note).
+    /// (rule_set_remote.go Start; unseeded initial remote
+    /// fetch failure fails the start, see module note).
     pub async fn start_rule_sets(self: &Arc<Self>) -> Result<(), CoreError> {
         self.scoped(Box::pin(self.start_rule_sets_entry())).await
     }
@@ -473,77 +470,13 @@ impl RouteManager {
             }
             return Ok(());
         }
-        // Uncached initial fetch: failure is non-fatal (module
-        // deviation note). Start empty, warn with the tag and
-        // error, and retry in the background with backoff —
-        // the download detour/TUN may only become usable after
-        // startup completes, and the periodic updater's first
-        // tick is a full update_interval away. The startup wait
-        // is bounded well under the download's own TLS handshake
-        // timeout: with every set uncached and the download
-        // detour dead (e.g. a LAN detour only reachable on
-        // cellular), startup otherwise sat in this stage for
-        // the full 15s handshake timeout before inbounds bound,
-        // even though the result was already known to be
-        // non-fatal. A fetch that would have succeeded after
-        // the bound lands via the background retry instead.
-        let initial = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.refresh_rule_set(tag),
-        )
-        .await
-        .map_err(|_| msg("initial fetch timed out after 5s (detour unreachable?)"))
-        .and_then(|result| result);
-        match initial {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.log_tagged(
-                    common::LogLevel::Warn, "router",
-                    format!(
-                        "initial rule-set {tag} fetch failed: {error}; starting with empty rules, retrying in background"
-                    ),
-                );
-                self.rule_sets_state
-                    .lock()
-                    .unwrap()
-                    .entry(tag.to_string())
-                    .or_default();
-                let weak = Arc::downgrade(self);
-                let tag = tag.to_string();
-                runtime::spawn_scoped(async move {
-                    for delay_secs in [5u64, 15, 30, 60, 300] {
-                        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-                        let Some(manager) = weak.upgrade() else {
-                            return;
-                        };
-                        let Some(_host) = manager.host_opt() else {
-                            return;
-                        };
-                        if manager.rule_set_loaded(&tag) {
-                            return;
-                        }
-                        match manager.refresh_rule_set(&tag).await {
-                            Ok(()) => {
-                                manager.log_tagged(
-                                    common::LogLevel::Info,
-                                    "router",
-                                    format!("rule-set {tag} loaded after initial fetch retry"),
-                                );
-                                return;
-                            }
-                            Err(error) => {
-                                manager.log_tagged(
-                                    common::LogLevel::Warn,
-                                    "router",
-                                    format!("rule-set {tag} initial fetch retry failed: {error}"),
-                                );
-                            }
-                        }
-                    }
-                });
-                Ok(())
-            }
-        }
+        // Unseeded initial fetch: fail-closed (module note).
+        // No artificial startup bound either — a slow fetch
+        // that would succeed must not fail the start; the
+        // refresh itself is bounded (60s fetch gate).
+        self.refresh_rule_set(tag)
+            .await
+            .map_err(|error| msg(format!("initial rule-set {tag} fetch failed: {error}")))
     }
 
     fn spawn_remote_rule_set_updater(self: &Arc<Self>, tag: String) {
