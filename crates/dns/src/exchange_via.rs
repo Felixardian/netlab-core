@@ -232,20 +232,16 @@ impl DnsRouter {
                 }
             }
         }
-        // Singleflight for remote servers only (official
-        // dns/client.go cacheLock dedup; local/fakeip/hosts/
-        // group servers are excluded here — group members are
-        // themselves singleflighted). Failures are not cached:
+        // Singleflight dedup exactly where the cache applies
+        // (official dns/client.go beginExchange: cacheLock is
+        // taken only under !disableCache for a simple
+        // request, at the client layer for every transport —
+        // local/hosts/group included; fakeip stays excluded
+        // with the cache above). disable_cache (global or
+        // per-query) and non-simple requests exchange
+        // upstream independently. Failures are not cached:
         // the next query exchanges upstream again.
-        let remote = matches!(
-            server.kind,
-            DnsServerKind::Udp(_)
-                | DnsServerKind::Tcp(_)
-                | DnsServerKind::Tls(_)
-                | DnsServerKind::Https { .. }
-                | DnsServerKind::Quic(_)
-                | DnsServerKind::H3 { .. }
-        );
+        let dedup = cacheable;
         // The flight key is the cache key, so ECS/qclass/
         // environment split concurrent exchanges exactly like
         // they split cache entries.
@@ -266,7 +262,7 @@ impl DnsRouter {
         // failure, bounded by its own deadline. A cacheable
         // success is shared directly.
         loop {
-            let flight = if remote {
+            let flight = if dedup {
                 let mut inflight = self.dns_state.inflight.lock().unwrap();
                 match inflight.get(&flight_key) {
                     Some(sender) => Flight::Follower(sender.subscribe()),

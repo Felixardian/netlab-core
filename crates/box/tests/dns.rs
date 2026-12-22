@@ -1,4 +1,4 @@
-use singbox::dns::{Message, Record, TYPE_A};
+use singbox::dns::{Edns, Message, Record, TYPE_A};
 use singbox::Engine;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -582,6 +582,102 @@ async fn dns_singleflight_follower_retries_after_leader_failure() {
         accepts.load(Ordering::SeqCst),
         2,
         "follower must retry upstream after the leader fails"
+    );
+}
+
+#[tokio::test]
+async fn dns_singleflight_respects_disable_cache_and_non_simple() {
+    // A2: official dns/client.go beginExchange dedups only
+    // when !disableCache and the request is simple; otherwise
+    // every concurrent query exchanges upstream itself.
+    // Delayed TCP upstream (sandbox UDP is unreliable).
+    async fn delayed_tcp_dns() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut len = [0u8; 2];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let query = Message::decode(&buf).unwrap();
+                    let mut resp = query.response_to(0);
+                    resp.answers.push(Record::a(
+                        &query.questions[0].name,
+                        300,
+                        Ipv4Addr::new(127, 0, 0, 1),
+                    ));
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let payload = resp.encode();
+                    let _ = stream
+                        .write_all(&(payload.len() as u16).to_be_bytes())
+                        .await;
+                    let _ = stream.write_all(&payload).await;
+                });
+            }
+        });
+        (addr, count)
+    }
+    let (upstream, count) = delayed_tcp_dns().await;
+    let json = format!(
+        r#"{{"dns":{{"servers":[{{"type":"tcp","tag":"up","server":"127.0.0.1","server_port":{}}}],
+                    "final":"up","strategy":"ipv4_only","timeout":"5s","disable_cache":true}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"direct"}}}}"#,
+        upstream.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let (a, b) = tokio::join!(
+        engine.resolve_domain("nocache.test", None, None, "in", true),
+        engine.resolve_domain("nocache.test", None, None, "in", true),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "disable_cache must bypass singleflight dedup"
+    );
+
+    // Non-simple request (DO bit set): no dedup either, even
+    // with the cache enabled.
+    let (upstream, count) = delayed_tcp_dns().await;
+    let json = format!(
+        r#"{{"dns":{{"servers":[{{"type":"tcp","tag":"up","server":"127.0.0.1","server_port":{}}}],
+                    "final":"up","strategy":"ipv4_only","timeout":"5s"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"direct"}}}}"#,
+        upstream.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let mut query = Message::query(7, "do.test", TYPE_A);
+    query.edns = Some(Edns {
+        udp_size: 1232,
+        flags: 0x8000,
+        ..Default::default()
+    });
+    let (a, b) = tokio::join!(
+        engine.dns_exchange(&query, "in"),
+        engine.dns_exchange(&query, "in"),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "non-simple request must bypass singleflight dedup"
     );
 }
 

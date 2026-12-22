@@ -77,10 +77,11 @@
 //! UDP server
 //! detour rides the detour outbound's packet connection, QUIC/H3
 //! detour only supports direct leaves; concurrent identical
-//! remote exchanges are singleflighted (official
+//! cacheable exchanges are singleflighted (official
 //! `dns/client.go` cacheLock dedup covers every cacheable
-//! transport; local/fakeip/hosts/group servers are excluded
-//! here, and a follower whose leader failed or returned a
+//! transport under !disableCache for simple requests only;
+//! fakeip stays excluded with the cache, and a follower
+//! whose leader failed or returned a
 //! non-cacheable rcode retries upstream itself — failures
 //! and SERVFAIL are not cached, the next query dials again);
 //! DNS server detour likewise dials per exchange with only
