@@ -266,6 +266,81 @@ async fn route_conditions_host_environment_and_logical() {
     );
 }
 
+/// FlClash-shell stage-0 gate: SUBNET TYPE:WIFI/CELLULAR
+/// equivalent — route + DNS `network_type` conditions must
+/// follow the host-pushed network type at runtime.
+#[tokio::test]
+async fn network_type_route_and_dns_split_wifi_cellular() {
+    let echo = echo_server().await;
+    let json = r#"{
+      "dns": {"servers": [
+          {"type":"hosts","tag":"wifi-dns","predefined":{"app.example.com":["127.0.0.1"]}},
+          {"type":"hosts","tag":"cell-dns","predefined":{"app.example.com":["127.0.0.2"]}}],
+        "rules": [
+          {"network_type":"wifi","server":"wifi-dns"},
+          {"network_type":"cellular","server":"cell-dns"}],
+        "final": "cell-dns", "disable_cache": true},
+      "inbounds": [{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+      "outbounds": [
+        {"type":"direct","tag":"direct"},
+        {"type":"block","tag":"block"}
+      ],
+      "route": {"rules": [
+        {"network_type":"wifi","outbound":"direct"},
+        {"network_type":"cellular","outbound":"block"}
+      ], "final": "block"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let addrs = engine.start_inbounds().await.unwrap();
+    let proxy = *addrs.values().next().unwrap();
+    // No host network type pushed: neither rule matches,
+    // final block applies (official: unknown network type
+    // never satisfies a network_type condition).
+    assert_ne!(
+        socks5_domain(proxy, "app.example.com", echo.port()).await,
+        0x00
+    );
+    // Wi-Fi: route rule sends direct, connection succeeds.
+    engine.set_host_environment(HostEnvironment {
+        network_type: Some("wifi".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        socks5_domain(proxy, "app.example.com", echo.port()).await,
+        0x00
+    );
+    // DNS rule follows the same pushed type.
+    let ips = engine
+        .resolve_domain("app.example.com", None, None, "in", false)
+        .await
+        .unwrap();
+    assert_eq!(ips, vec!["127.0.0.1".parse::<std::net::IpAddr>().unwrap()]);
+    // Cellular: same config now blocks — the split follows
+    // the pushed type, no restart.
+    engine.set_host_environment(HostEnvironment {
+        network_type: Some("cellular".into()),
+        ..Default::default()
+    });
+    assert_ne!(
+        socks5_domain(proxy, "app.example.com", echo.port()).await,
+        0x00
+    );
+    let ips = engine
+        .resolve_domain("app.example.com", None, None, "in", false)
+        .await
+        .unwrap();
+    assert_eq!(ips, vec!["127.0.0.2".parse::<std::net::IpAddr>().unwrap()]);
+    // Back to Wi-Fi restores direct.
+    engine.set_host_environment(HostEnvironment {
+        network_type: Some("wifi".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        socks5_domain(proxy, "app.example.com", echo.port()).await,
+        0x00
+    );
+}
+
 #[tokio::test]
 async fn dns_rule_set_predefined() {
     let json = r#"{
