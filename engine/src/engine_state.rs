@@ -129,9 +129,6 @@ pub struct Engine {
     pub(crate) group_connections: Mutex<HashMap<String, Vec<GroupConnection>>>,
     pub(crate) dns_state: dns::DnsState,
     pub(crate) anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
-    /// Last Vision splice per outbound tag, for desensitized
-    /// urltest failure diagnostics (xtls/cipher/command state).
-    pub(crate) vision_diags: Mutex<HashMap<String, Arc<common::VisionSplice>>>,
     /// Engine-wide urltest probe gate (official batch
     /// concurrency 10, protocol/group/urltest.go): shared by
     /// urltest loops, clash group delay and provider health

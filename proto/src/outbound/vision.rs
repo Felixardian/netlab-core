@@ -193,6 +193,19 @@ impl Filter {
 /// in the chunk directed on the handshake Finished and
 /// sent HEAD raw behind the direct record, racing the
 /// server's splice switch (see module docs).
+/// Diag head classification: record type + fragment length
+/// from the first bytes when they form a TLS record header,
+/// else the first byte only. Never payload.
+fn diag_head(data: &[u8]) -> String {
+    if data.len() >= 5 && (20..=23).contains(&data[0]) && data[1] == 3 {
+        format!("rec{}:{}", data[0], u16::from_be_bytes([data[3], data[4]]))
+    } else if data.is_empty() {
+        "empty".to_string()
+    } else {
+        format!("byte{}", data[0])
+    }
+}
+
 fn starts_app_data(data: &[u8]) -> bool {
     data.len() > 6 && data[..3] == [23, 3, 3]
 }
@@ -276,6 +289,9 @@ fn wrap_vless(
         loop {
             match app_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => {
+                    if let Some(splice) = &splice_write {
+                        splice.diag_write_event(format!("eof pending={}", pending_prefix.len()));
+                    }
                     if is_padding && !pending_prefix.is_empty() {
                         let block = padding_block(
                             write_uuid.as_ref(),
@@ -283,6 +299,16 @@ fn wrap_vless(
                             &pending_prefix,
                             true,
                         );
+                        if let Some(splice) = &splice_write {
+                            splice.diag_up_block(
+                                COMMAND_CONTINUE,
+                                pending_prefix.len(),
+                                block.len()
+                                    - pending_prefix.len()
+                                    - 5
+                                    - if write_uuid.is_some() { 16 } else { 0 },
+                            );
+                        }
                         let _ = wr.write_all(&block).await;
                     }
                     break;
@@ -295,11 +321,22 @@ fn wrap_vless(
                         owned.extend_from_slice(&buf[..n]);
                         owned
                     };
+                    if let Some(splice) = &splice_write {
+                        splice.diag_write_event(format!(
+                            "read n={} head={} pending={}",
+                            n,
+                            diag_head(&data),
+                            data.len() - n
+                        ));
+                    }
                     if is_padding
                         && data.len() <= 6
                         && [23u8, 3, 3].starts_with(&data[..data.len().min(3)])
                         && write_filter.lock().unwrap().is_tls
                     {
+                        if let Some(splice) = &splice_write {
+                            splice.diag_write_event(format!("hold-prefix len={}", data.len()));
+                        }
                         pending_prefix = data.to_vec();
                         continue;
                     }
@@ -318,6 +355,9 @@ fn wrap_vless(
                         && data == [20u8, 3, 3, 0, 1, 1]
                         && write_filter.lock().unwrap().is_tls
                     {
+                        if let Some(splice) = &splice_write {
+                            splice.diag_write_event("hold-ccs".to_string());
+                        }
                         pending_prefix = data;
                         continue;
                     }
@@ -363,10 +403,21 @@ fn wrap_vless(
                     } else {
                         COMMAND_CONTINUE
                     };
-                    if command != COMMAND_CONTINUE {
-                        if let Some(splice) = &splice_write {
-                            splice.set_diag_uplink_command(command);
-                        }
+                    if let Some(splice) = &splice_write {
+                        splice.diag_write_event(format!(
+                            "cmd={command} len={} head={} tls={is_tls} tls12={is_tls12} xtls={enable_xtls} left={packets_left} app={is_app_data} armed={}",
+                            data.len(),
+                            diag_head(&data),
+                            splice.bridge_armed()
+                        ));
+                    }
+                    // Every block, continue included: the diag
+                    // default is `none`, so uplink_cmd=0 now
+                    // unambiguously means the last uplink block
+                    // was continue (e.g. CCS+Finished+HEAD
+                    // coalesced), not "nothing sent yet".
+                    if let Some(splice) = &splice_write {
+                        splice.set_diag_uplink_command(command);
                     }
                     // vision.go Write: the whole reshaped
                     // buffer goes in one padding block. A
@@ -408,10 +459,26 @@ fn wrap_vless(
                         {
                             // One merged record is enough: the
                             // queued HEAD is in.
+                            if let Some(splice) = &splice_write {
+                                splice.diag_write_event(format!(
+                                    "direct-merge +{m} total={}",
+                                    data.len() + m
+                                ));
+                            }
                             data.extend_from_slice(&more[..m]);
                         }
                     }
                     let block = padding_block(write_uuid.as_ref(), command, &data, is_tls);
+                    if let Some(splice) = &splice_write {
+                        splice.diag_up_block(
+                            command,
+                            data.len(),
+                            block.len()
+                                - data.len()
+                                - 5
+                                - if write_uuid.is_some() { 16 } else { 0 },
+                        );
+                    }
                     write_uuid = None;
                     if wr.write_all(&block).await.is_err() {
                         break;
@@ -440,11 +507,17 @@ fn wrap_vless(
                         let Some(splice) = &splice_write else {
                             break;
                         };
+                        let barrier_start = tokio::time::Instant::now();
                         let flushed = tokio::time::timeout(
                             std::time::Duration::from_secs(15),
                             splice.wait_write_acked(written_bytes),
                         )
                         .await;
+                        splice.diag_write_event(format!(
+                            "barrier ack_wait_ms={} target={written_bytes} ok={}",
+                            barrier_start.elapsed().as_millis(),
+                            flushed.is_ok()
+                        ));
                         if flushed.is_err() {
                             break;
                         }
@@ -506,6 +579,9 @@ fn wrap_vless(
                 match rd.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if let Some(splice) = &splice {
+                            splice.diag_fed(&chunk[..n]);
+                        }
                         if app_wr.write_all(&chunk[..n]).await.is_err() {
                             break;
                         }
@@ -540,6 +616,9 @@ fn wrap_vless(
                 if pending[..16] != uuid {
                     // Not padded: treat whole stream as raw.
                     within_padding = false;
+                    if let Some(splice) = &splice {
+                        splice.diag_fed(&pending);
+                    }
                     if app_wr.write_all(&pending).await.is_err() {
                         break;
                     }
@@ -580,6 +659,13 @@ fn wrap_vless(
                     current_command = pending[0];
                     remaining_content = u16::from_be_bytes([pending[1], pending[2]]) as i64;
                     remaining_padding = u16::from_be_bytes([pending[3], pending[4]]) as i64;
+                    if let Some(splice) = &splice {
+                        splice.diag_down_block(
+                            current_command,
+                            remaining_content as u16,
+                            remaining_padding as u16,
+                        );
+                    }
                     pending.drain(..5);
                     if current_command > COMMAND_DIRECT {
                         break 'outer;
@@ -596,6 +682,9 @@ fn wrap_vless(
                         if let Some(splice) = &splice {
                             splice.set_diag(f.enable_xtls, f.cipher, f.server_hello_done);
                         }
+                    }
+                    if let Some(splice) = &splice {
+                        splice.diag_fed(&data);
                     }
                     if app_wr.write_all(&data).await.is_err() {
                         break 'outer;
@@ -616,6 +705,9 @@ fn wrap_vless(
                     within_padding = false;
                     if !pending.is_empty() {
                         let data = std::mem::take(&mut pending);
+                        if let Some(splice) = &splice {
+                            splice.diag_fed(&data);
+                        }
                         if app_wr.write_all(&data).await.is_err() {
                             break 'outer;
                         }
@@ -640,6 +732,9 @@ fn wrap_vless(
                     within_padding = false;
                     if !pending.is_empty() {
                         let data = std::mem::take(&mut pending);
+                        if let Some(splice) = &splice {
+                            splice.diag_fed(&data);
+                        }
                         if app_wr.write_all(&data).await.is_err() {
                             break 'outer;
                         }

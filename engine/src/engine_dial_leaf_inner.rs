@@ -314,12 +314,6 @@ impl Engine {
                     && transport.is_none()
                     && encryption.as_deref().is_none_or(|e| e.is_empty()))
                 .then(common::VisionSplice::new);
-                if let Some(splice) = &splice {
-                    self.vision_diags
-                        .lock()
-                        .unwrap()
-                        .insert(tag.to_string(), splice.clone());
-                }
                 // Boxed: the splice-scoped future otherwise
                 // inflates dial_leaf_inner's state machine and
                 // detour chains overflow the stack.

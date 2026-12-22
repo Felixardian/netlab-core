@@ -682,6 +682,85 @@ certificate pool). Evidence: unit regression + CI/Interop;
 real-device detour batch retest still pending, not claimed
 closed on device.
 
+Addendum 2026-12-22 (Vision probe, device-falsified root
+cause + diagnostics): the addendum above is superseded.
+Device retest of the package carrying the direct-merge and
+lone-CCS-hold fixes regressed instead of closing: Wi-Fi
+20-23/37, cellular detour 6/37 (survivors mostly AnyTLS,
+VLESS mostly timeout), real traffic fine. The stated root
+cause (Finished-direct + raw HEAD coalescing at the server
+splice) is therefore incomplete/falsified as the device
+explanation, and lone-CCS hold is not device-validated.
+Local full-chain reproduction (Xray 25.9.11 / official /
+Rust server + HTTP detour + https probe + segmentation
+perturbations) at current HEAD passes 37/37 with no
+tls-decrypt; the older 439d194 fails 26-28/37 under inner
+random segmentation + response delay, where lone-CCS hold
+is the local fix direction — opposite to the device
+regression. Missing local conditions: the real server
+implementation is unknown and WAN timing/segmentation is
+not reproduced, so local green does not clear the device
+path. No Vision core change, timeout increase, or Vision
+disable was made on this evidence. Instead:
+- Diagnostics bind to the connection: the probe captures
+  its own dial's VisionSplice (tag-keyed last-splice map
+  removed; concurrent manual/background/retry probes of
+  one member overwrote each other). Failure logs carry
+  downlink/uplink padding block sequences
+  (cmd:content+pad), raw_read flip block index, inner
+  record headers fed to inner rustls (type:len), ack/
+  handed counts, and a write-event trace (read n/head
+  type/pending, holds, command-choice conditions,
+  direct-barrier ack wait) — lengths/types only.
+  uplink_cmd=none now means no uplink block yet (was
+  conflated with 0=continue, which explained
+  raw_read=true + uplink_cmd=0: downlink direct is
+  independent of uplink command choice).
+- First cause preserved across the fresh-dial retry: a
+  retry timeout no longer masks a tls-decrypt first
+  cause; batch counting separates protocol bucket
+  (vless-vision/anytls/shadowsocks/direct/...), first
+  phase/class, and retry phase/class. Attempt timeouts
+  report the phase they timed out in (dial/tls/head),
+  not phase=probe — Provider2-style pure timeouts (also
+  AnyTLS/SS, no detour) are a separate probe-timeout
+  problem from Provider3 head tls-decrypt, not one
+  Vision failure.
+- Probe write shape vs official Go client: evaluated, not
+  changed at the probe layer. The probe already writes
+  HEAD as one write after the inner handshake (official
+  shape at its boundary); CCS/Finished flush batching is
+  inside rustls and chunk coalescing is in the Vision
+  duplex below the probe, so probe-layer alignment would
+  need a sleep hack or a custom TLS stack. The uplink
+  block sequence in the diag shows the actual shape.
+- Detour probe gate normalized by endpoint identity
+  (type|server|port) over the full dial chain, group
+  detours gating every candidate leaf: same front under
+  Provider2/Provider3 tags, multi-hop chains, and
+  loadbalance picks now share the semaphore=2 gate.
+  (User shape: Provider2 no detour — gate not involved;
+  Provider3 override_dialer detour to one LAN front —
+  already shared by tag, still shared by endpoint.)
+- app_bridge flushes before ack_write: a detour HTTP/2
+  CONNECT returns a duplex bridge, so write_all alone
+  only buffered; the ack now means flushed.
+- parse_server_hello classifies by supported_versions
+  before the suite table: 0xC02B without TLS 1.3 reports
+  TLS 1.2 negotiation (path stays TLS 1.3 only), with
+  TLS 1.3 declared it reports protocol inconsistency,
+  unknown suites report unknown.
+- Separate line, not Vision: httpclient h2 fetch TLS
+  handshake EOF falling back to HTTP/1.1 (subscription
+  fetch) is unclassified pending device logs; the dial
+  log line (detour leaf + tcp ms) distinguishes direct
+  vs detour-node EOF.
+Device retest points: per-member diag line down=[...]
+raw_read_at, fed=[...], up=[...], wev=[...] distinguishes
+lost record vs garbage fed header vs server never
+directing vs stuck pending vs ack starvation; batch line
+buckets by protocol + first/retry phase.
+
 Addendum 2026-12-22 (option review 121-129): all confirmed
 against official option/rule_action.go, common/sniff/
 {wireguard,tailscale}.go (v1.15.0-beta.4) and Go JSON

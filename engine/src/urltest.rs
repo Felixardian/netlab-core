@@ -230,14 +230,56 @@ pub(crate) fn member_descriptor(engine: &Engine, member: &str) -> String {
 }
 
 /// Phase + error class from a probe error, without the raw
-/// error text (which embeds domains/addresses).
+/// error text (which embeds domains/addresses). The phase
+/// is the first attempt's: a retry that then times out is
+/// appended as `retry_phase=.. retry_class=..` (encoded by
+/// probe_timeout as a `[retry phase=.. class=..]` suffix)
+/// instead of replacing the first cause, so batch counting
+/// separates first-cause and retry morphology and a
+/// tls-decrypt first cause is never masked as timeout.
+/// `phase=probe` now only remains for errors before any
+/// attempt phase exists (bad url/scheme); attempt timeouts
+/// carry the phase they timed out in (dial/tls/head).
 pub(crate) fn probe_error_summary(error: &str) -> String {
+    let (first, retry) = match error.split_once(" [retry ") {
+        Some((first, rest)) => (first, rest.strip_suffix(']')),
+        None => (error, None),
+    };
     let phase = ["dial", "tls", "head"]
         .iter()
-        .find(|phase| error.starts_with(&format!("{phase}:")))
+        .find(|phase| first.starts_with(&format!("{phase}:")))
         .copied()
         .unwrap_or("probe");
-    format!("phase={phase} class={}", crate::dns::error_class(error))
+    let mut summary = format!("phase={phase} class={}", crate::dns::error_class(first));
+    if let Some(retry) = retry {
+        // retry is "phase=<p> class=<c>" from probe_timeout.
+        summary.push_str(&format!(
+            " retry_{}",
+            retry.replace(" class=", " retry_class=")
+        ));
+    }
+    summary
+}
+
+/// Protocol bucket for batch failure counting, so AnyTLS /
+/// Shadowsocks / direct / VMess timeouts are never lumped
+/// into a Vision count (and vice versa): only VLESS with
+/// the vision flow buckets as vless-vision.
+pub(crate) fn member_bucket(engine: &Engine, member: &str) -> String {
+    let leaf = engine
+        .resolve_group(member, 0)
+        .unwrap_or_else(|_| member.to_string());
+    match engine.kind_clone(&leaf) {
+        Some(OutboundKind::Vless { flow, .. }) => {
+            if flow.as_deref() == Some("xtls-rprx-vision") {
+                "vless-vision".to_string()
+            } else {
+                "vless".to_string()
+            }
+        }
+        Some(kind) => kind.type_name().to_string(),
+        None => "unknown".to_string(),
+    }
 }
 
 impl Engine {
@@ -705,21 +747,123 @@ impl Engine {
         })
     }
 
-    /// Probe gate for a member's detour (front proxy), when
-    /// its leaf dials through one. Keyed by the resolved
-    /// detour leaf so groups naming the same front share it.
-    pub(crate) fn probe_detour_gate(&self, member: &str) -> Option<Arc<tokio::sync::Semaphore>> {
-        let leaf = self.resolve_group(member, 0).ok()?;
-        let detour = self.kind_clone(&leaf)?.detour()?.to_string();
-        let front = self.resolve_group(&detour, 0).unwrap_or(detour);
-        Some(
-            self.probe_detour_gates
-                .lock()
-                .unwrap()
-                .entry(front)
-                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(2)))
-                .clone(),
-        )
+    /// Probe gates for a member's detour chain (front
+    /// proxies), 2 concurrent probes per front. One gate per
+    /// hop, keyed by the hop's endpoint identity
+    /// (type|server|port), not its tag: the same front
+    /// carried by Provider2 and Provider3 has tags
+    /// `Provider2/<name>` and `Provider3/<name>`, and
+    /// tag-keying gave each its own semaphore=2, i.e. 4
+    /// concurrent probes through one physical front. A chain
+    /// (member -> frontA -> frontB) gates every hop, so two
+    /// members reaching the same ultimate front through
+    /// different intermediates still share that hop's gate.
+    /// A group detour (selector/urltest/loadbalance) gates
+    /// every candidate leaf: which member the dial picks is
+    /// not known at gate time (loadbalance especially), and
+    /// gating only the currently-resolved leaf let a
+    /// differently-picked front run ungated. Gates are
+    /// returned sorted by key so concurrent probes acquire
+    /// in the same order (no lock-order deadlock).
+    pub(crate) fn probe_detour_gates(&self, member: &str) -> Vec<Arc<tokio::sync::Semaphore>> {
+        fn endpoint_key(engine: &Engine, tag: &str) -> String {
+            match engine.kind_clone(tag) {
+                Some(kind) => match kind.server_endpoint() {
+                    Some((server, port)) => format!(
+                        "{}|{}|{port}",
+                        kind.type_name(),
+                        server.trim_end_matches('.').to_ascii_lowercase()
+                    ),
+                    None => format!("tag|{tag}"),
+                },
+                None => format!("tag|{tag}"),
+            }
+        }
+        fn expand_front(
+            engine: &Engine,
+            tag: &str,
+            depth: usize,
+            visited: &mut std::collections::HashSet<String>,
+            keys: &mut Vec<String>,
+        ) {
+            if depth > 16 || !visited.insert(tag.to_string()) {
+                return;
+            }
+            match engine.kind_clone(tag) {
+                Some(
+                    OutboundKind::Selector { .. }
+                    | OutboundKind::UrlTest { .. }
+                    | OutboundKind::LoadBalance { .. },
+                ) => {
+                    for member in engine.group_members(tag) {
+                        expand_front(engine, &member, depth + 1, visited, keys);
+                    }
+                }
+                Some(kind) => {
+                    let key = endpoint_key(engine, tag);
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                    if let Some(detour) = kind.detour() {
+                        expand_front(engine, detour, depth + 1, visited, keys);
+                    }
+                }
+                None => {
+                    let key = format!("tag|{tag}");
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        let mut keys: Vec<String> = Vec::new();
+        // The member may itself be a group (clash single-node
+        // delay on a group): expand its candidates' detours.
+        fn expand_member(
+            engine: &Engine,
+            tag: &str,
+            depth: usize,
+            visited: &mut std::collections::HashSet<String>,
+            keys: &mut Vec<String>,
+        ) {
+            if depth > 16 || !visited.insert(format!("member:{tag}")) {
+                return;
+            }
+            match engine.kind_clone(tag) {
+                Some(
+                    OutboundKind::Selector { .. }
+                    | OutboundKind::UrlTest { .. }
+                    | OutboundKind::LoadBalance { .. },
+                ) => {
+                    for member in engine.group_members(tag) {
+                        expand_member(engine, &member, depth + 1, visited, keys);
+                    }
+                }
+                Some(kind) => {
+                    if let Some(detour) = kind.detour() {
+                        expand_front(engine, detour, 0, visited, keys);
+                    }
+                }
+                None => {}
+            }
+        }
+        expand_member(
+            self,
+            member,
+            0,
+            &mut std::collections::HashSet::new(),
+            &mut keys,
+        );
+        keys.sort();
+        let mut gates = self.probe_detour_gates.lock().unwrap();
+        keys.into_iter()
+            .map(|key| {
+                gates
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                    .clone()
+            })
+            .collect()
     }
 
     async fn probe_leaves(
@@ -746,7 +890,7 @@ impl Engine {
             let member = member.clone();
             let url = url.to_string();
             let semaphore = semaphore.clone();
-            let detour_gate = self.probe_detour_gate(member.as_str());
+            let detour_gates = self.probe_detour_gates(member.as_str());
             // JoinSet::spawn drops the engine scope task-local:
             // the probe's inner TLS then misses the configured
             // certificate pool (custom CA) and time offset.
@@ -760,10 +904,10 @@ impl Engine {
                     // engine-wide slot and starve other members.
                     // Queueing happens before probe_timeout, so
                     // the per-probe budget is not burned waiting.
-                    let _detour_permit = match &detour_gate {
-                        Some(gate) => gate.clone().acquire_owned().await.ok(),
-                        None => None,
-                    };
+                    let mut _detour_permits = Vec::new();
+                    for gate in &detour_gates {
+                        _detour_permits.push(gate.clone().acquire_owned().await.ok());
+                    }
                     let _permit = semaphore.acquire_owned().await.ok();
                     // Log the failure reason: silently dropping it
                     // made "many nodes cannot be speed-tested"
@@ -775,7 +919,14 @@ impl Engine {
                         Ok(delay) => (Some(delay), None),
                         Err(error) => {
                             let descriptor = member_descriptor(&engine, &member);
-                            let summary = probe_error_summary(&error.to_string());
+                            // Bucket by protocol first: an
+                            // AnyTLS/SS/direct timeout must
+                            // not merge into a Vision count.
+                            let summary = format!(
+                                "{} {}",
+                                member_bucket(&engine, &member),
+                                probe_error_summary(&error.to_string())
+                            );
                             engine.log_tagged(
                                 common::LogLevel::Warn,
                                 &engine.outbound_log_tag(&member),
@@ -1168,6 +1319,34 @@ impl Engine {
         candidates[next].clone()
     }
 
+    /// Log this attempt's own Vision splice sequence (the
+    /// Arc captured from its dial, not a tag-keyed map that
+    /// a concurrent probe/retry of the same member could
+    /// have overwritten). No-op for non-Vision members.
+    fn log_probe_vision_diag(
+        &self,
+        member: &str,
+        attempt: u32,
+        summary: &str,
+        capture: &common::VisionSpliceCapture,
+    ) {
+        let vision = capture
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|splice| splice.diag_summary());
+        if let Some(vision) = vision {
+            self.log_tagged(
+                common::LogLevel::Warn,
+                &self.outbound_log_tag(member),
+                format!(
+                    "urltest probe diag {} attempt={attempt} {summary} {vision}",
+                    member_descriptor(self, member)
+                ),
+            );
+        }
+    }
+
     /// common/urltest.URLTest: dial probe host through the member, HEAD
     /// request, any response counts, delay in ms, 15s timeout.
     pub(crate) async fn probe_timeout(
@@ -1211,18 +1390,37 @@ impl Engine {
         // same connection, delay counts only the second leg.
         let unified = self.options.experimental.urltest_unified_delay;
         let mut attempt = 0;
+        // First attempt's error, preserved across the retry:
+        // the shared 15s budget meant a retry timeout
+        // replaced a tls-decrypt first cause with a bare
+        // "probe timeout", erasing exactly the evidence that
+        // distinguishes the failure modes.
+        let mut first_error: Option<String> = None;
         let (dial_ms, tls_ms, unified_ms, measured_ms) = loop {
             attempt += 1;
             let attempt_start = Instant::now();
+            // Phase the attempt is currently in, readable
+            // after the timeout drops the probe future, so a
+            // timeout reports dial/tls/head instead of the
+            // phase-less `phase=probe` (Provider2-style pure
+            // timeouts were indistinguishable by stage).
+            let phase = Arc::new(Mutex::new("dial"));
+            let probe_phase = phase.clone();
+            // This connection's Vision splice, captured from
+            // its own dial (see log_probe_vision_diag).
+            let capture = common::vision_splice_capture();
+            let probe_capture = capture.clone();
             let probe = async {
                 // Phase marks (dial incl. node DNS + node
                 // handshake, inner TLS, HEAD) so a 2-3s delay
                 // can be attributed from the device log instead
                 // of guessed at.
-                let mut stream = self
-                    .dial_leaf(&leaf, &target, 0)
-                    .await
-                    .map_err(|e| msg(format!("dial: {e}")))?;
+                let mut stream = common::with_vision_splice_capture(
+                    probe_capture,
+                    self.dial_leaf(&leaf, &target, 0),
+                )
+                .await
+                .map_err(|e| msg(format!("dial: {e}")))?;
                 let dial_ms = attempt_start.elapsed().as_millis();
                 // common/urltest/urltest.go: when the conn
                 // needs handshake for write, start resets
@@ -1254,6 +1452,7 @@ impl Engine {
                     attempt_start
                 };
                 if scheme == "https" {
+                    *probe_phase.lock().unwrap() = "tls";
                     let tls = TlsOptions {
                         enabled: true,
                         alpn: vec!["http/1.1".into()],
@@ -1311,10 +1510,11 @@ impl Engine {
                         }
                     }
                     if !buf.starts_with(b"HTTP/") {
-                        return Err(msg("urltest probe: not an HTTP response"));
+                        return Err(msg("head: not an HTTP response"));
                     }
                     Ok(())
                 }
+                *probe_phase.lock().unwrap() = "head";
                 head_round_trip(&mut stream, &req).await?;
                 // Unified delay: a failed second leg keeps the
                 // first measurement (urltest.go).
@@ -1336,7 +1536,12 @@ impl Engine {
             };
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                return Err(msg("urltest probe timeout"));
+                let summary = format!("phase={} class=timeout", phase.lock().unwrap());
+                self.log_probe_vision_diag(member, attempt, &summary, &capture);
+                return Err(match &first_error {
+                    Some(first) => msg(format!("{first} [retry {summary}]")),
+                    None => msg(format!("{}: urltest probe timeout", phase.lock().unwrap())),
+                });
             }
             match tokio::time::timeout(remaining, probe).await {
                 Ok(Ok(marks)) => break marks,
@@ -1358,29 +1563,37 @@ impl Engine {
                         && retryable
                         && timeout.saturating_sub(start.elapsed()) > Duration::from_millis(900)
                     {
-                        let vision = self
-                            .vision_diags
-                            .lock()
-                            .unwrap()
-                            .get(&leaf)
-                            .map(|splice| splice.diag_summary())
-                            .unwrap_or_default();
+                        let summary = probe_error_summary(&text);
                         self.log_tagged(
                             common::LogLevel::Warn,
                             &self.outbound_log_tag(member),
                             format!(
-                                "urltest probe retry {} {} elapsed_ms={} {vision}",
+                                "urltest probe retry {} {} elapsed_ms={}",
                                 member_descriptor(self, member),
-                                probe_error_summary(&error.to_string()),
+                                summary,
                                 start.elapsed().as_millis()
                             ),
                         );
+                        self.log_probe_vision_diag(member, attempt, &summary, &capture);
+                        first_error = Some(text);
                         tokio::time::sleep(Duration::from_millis(400)).await;
                         continue;
                     }
-                    return Err(error);
+                    let summary = probe_error_summary(&text);
+                    self.log_probe_vision_diag(member, attempt, &summary, &capture);
+                    return Err(match &first_error {
+                        Some(first) => msg(format!("{first} [retry {summary}]")),
+                        None => error,
+                    });
                 }
-                Err(_) => return Err(msg("urltest probe timeout")),
+                Err(_) => {
+                    let summary = format!("phase={} class=timeout", phase.lock().unwrap());
+                    self.log_probe_vision_diag(member, attempt, &summary, &capture);
+                    return Err(match &first_error {
+                        Some(first) => msg(format!("{first} [retry {summary}]")),
+                        None => msg(format!("{}: urltest probe timeout", phase.lock().unwrap())),
+                    });
+                }
             }
         };
         let total_ms = start.elapsed().as_millis();
@@ -1623,5 +1836,78 @@ impl LoadBalanceState {
             rr_index: Mutex::new(0),
             fallback_index: AtomicU32::new(0),
         })
+    }
+}
+
+#[cfg(test)]
+mod probe_diag_tests {
+    use super::*;
+
+    #[test]
+    fn summary_preserves_first_cause_and_retry_morphology() {
+        // Provider3 shape: head tls-decrypt, retry times out
+        // in head. First cause stays tls-decrypt; retry
+        // morphology counted separately.
+        assert_eq!(
+            probe_error_summary(
+                "head: cannot decrypt peer's message [retry phase=head class=timeout]"
+            ),
+            "phase=head class=tls-decrypt retry_phase=head retry_class=timeout"
+        );
+        // Provider2 shape: pure timeouts now carry the phase
+        // they timed out in, not phase=probe.
+        assert_eq!(
+            probe_error_summary("dial: urltest probe timeout"),
+            "phase=dial class=timeout"
+        );
+        assert_eq!(
+            probe_error_summary("tls: urltest probe timeout"),
+            "phase=tls class=timeout"
+        );
+        assert_eq!(
+            probe_error_summary("head: not an HTTP response"),
+            "phase=head class=other"
+        );
+    }
+
+    #[test]
+    fn detour_gate_normalizes_same_endpoint_and_chain() {
+        // Same LAN front under two tags (Provider2/Provider3
+        // copies), a two-hop chain reaching it, and a
+        // loadbalance detour over both copies must all share
+        // the front's single gate.
+        let json = r#"{"outbounds":[
+            {"type":"http","tag":"front-a","server":"192.168.1.2","server_port":8080},
+            {"type":"http","tag":"front-b","server":"192.168.1.2","server_port":8080},
+            {"type":"http","tag":"mid","server":"10.0.0.2","server_port":3128,"detour":"front-b"},
+            {"type":"loadbalance","tag":"fronts","outbounds":["front-a","front-b"]},
+            {"type":"vless","tag":"m1","server":"a.example","server_port":443,
+             "uuid":"00000000-0000-0000-0000-000000000001","detour":"front-a"},
+            {"type":"anytls","tag":"m2","server":"b.example","server_port":443,
+             "password":"x","detour":"front-b"},
+            {"type":"shadowsocks","tag":"m3","server":"c.example","server_port":8388,
+             "method":"aes-128-gcm","password":"x","detour":"mid"},
+            {"type":"direct","tag":"m4","detour":"fronts"},
+            {"type":"direct","tag":"plain"}
+        ]}"#;
+        let engine = Engine::new(option::parse(json).unwrap());
+        let g1 = engine.probe_detour_gates("m1");
+        let g2 = engine.probe_detour_gates("m2");
+        assert_eq!(g1.len(), 1);
+        assert!(Arc::ptr_eq(&g1[0], &g2[0]), "same endpoint, one gate");
+        // Chain: mid hop + ultimate front hop, front shared.
+        let g3 = engine.probe_detour_gates("m3");
+        assert_eq!(g3.len(), 2);
+        assert!(g3.iter().any(|g| Arc::ptr_eq(g, &g1[0])));
+        // Loadbalance detour over both copies: one shared gate.
+        let g4 = engine.probe_detour_gates("m4");
+        assert_eq!(g4.len(), 1);
+        assert!(Arc::ptr_eq(&g4[0], &g1[0]));
+        // No detour: no gate (Provider2 shape).
+        assert!(engine.probe_detour_gates("plain").is_empty());
+        // Protocol buckets stay separate.
+        assert_eq!(member_bucket(&engine, "m2"), "anytls");
+        assert_eq!(member_bucket(&engine, "m3"), "shadowsocks");
+        assert_eq!(member_bucket(&engine, "plain"), "direct");
     }
 }

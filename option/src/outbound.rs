@@ -48,6 +48,93 @@ impl OutboundKind {
         }
     }
 
+    /// (server, server_port) for kinds that dial a fixed
+    /// endpoint; None for direct/block/groups/tor/bridge.
+    /// Identity key for probe detour gating: the same front
+    /// proxy carried by two providers has two tags
+    /// (`<provider>/<tag>`) but one endpoint.
+    pub fn server_endpoint(&self) -> Option<(&str, u16)> {
+        let (server, server_port) = match self {
+            OutboundKind::Socks {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Shadowsocks {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Vless {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Vmess {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Trojan {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::AnyTls {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::ShadowTls {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Hysteria2 {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Tuic {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Ssh {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Http {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Naive {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Snell {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Hysteria {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundKind::Cns {
+                server,
+                server_port,
+                ..
+            } => (server, server_port),
+            _ => return None,
+        };
+        Some((server.as_str(), *server_port))
+    }
+
     /// DialerOptions.detour tag (option/outbound.go), when set.
     pub fn detour(&self) -> Option<&str> {
         let detour = match self {

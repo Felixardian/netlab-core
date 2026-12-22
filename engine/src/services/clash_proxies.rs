@@ -361,10 +361,10 @@ impl Engine {
         // 2 per detour front): a panel single-node test must
         // not stack on top of a running batch through the
         // same front proxy.
-        let _detour_permit = match self.probe_detour_gate(name) {
-            Some(gate) => gate.acquire_owned().await.ok(),
-            None => None,
-        };
+        let mut _detour_permits = Vec::new();
+        for gate in self.probe_detour_gates(name) {
+            _detour_permits.push(gate.acquire_owned().await.ok());
+        }
         let _permit = self.probe_gate.clone().acquire_owned().await.ok();
         match self.probe_timeout(name, &url, timeout).await {
             Ok(delay) => {

@@ -2024,6 +2024,20 @@ pub(crate) fn strip_inner(plain: &[u8]) -> Result<(&[u8], u8), CoreError> {
     Ok((&plain[..end - 1], plain[end - 1]))
 }
 
+/// Known TLS <= 1.2 cipher suites (IANA registry; the
+/// ECDHE/RSA/DHE/PSK families a TLS 1.2 server can select
+/// from the ClientHello lists this client sends, plus the
+/// common static-RSA ones). Used only to classify a
+/// ServerHello selection, never to negotiate TLS 1.2.
+fn is_tls12_suite(id: u16) -> bool {
+    matches!(
+        id,
+        0x002f | 0x0033 | 0x0035 | 0x0039 | 0x003c | 0x003d | 0x0067 | 0x006b | 0x009c | 0x009d
+            | 0x009e | 0x009f | 0x00a2 | 0x00a3 | 0xc008..=0xc014 | 0xc023 | 0xc027
+            | 0xc02b..=0xc030 | 0xcca8 | 0xcca9 | 0xccaa
+    )
+}
+
 #[allow(clippy::type_complexity)]
 fn parse_server_hello(
     payload: &[u8],
@@ -2040,13 +2054,21 @@ fn parse_server_hello(
     let is_hrr = random == HRR_RANDOM;
     let session_id = sh.vec8()?.to_vec();
     let suite_id = sh.u16()?;
-    let suite = Suite::from_id(suite_id).ok_or_else(|| {
-        msg(format!(
-            "tls13: server selected unsupported cipher suite {suite_id:#06x} (TLS 1.2-only server?)"
-        ))
-    })?;
     sh.u8()?;
-    let extensions = sh.vec16()?.to_vec();
+    // Extensions before suite classification: 0xC02B etc.
+    // are TLS 1.2 suites, and whether the server also
+    // declared TLS 1.3 in supported_versions decides what
+    // the selection means. Checking the suite table first
+    // reported every TLS 1.2 negotiation as an "unsupported
+    // cipher suite", hiding plain version mismatch (this
+    // path is TLS 1.3 only by design; TLS 1.2 support is
+    // not implied). A TLS 1.2 ServerHello may also omit the
+    // extensions field entirely.
+    let extensions = if sh.pos < body.len() {
+        sh.vec16()?.to_vec()
+    } else {
+        Vec::new()
+    };
     let mut server_share: Option<(u16, Vec<u8>)> = None;
     let mut cookie: Option<Vec<u8>> = None;
     let mut is_tls13 = false;
@@ -2073,11 +2095,34 @@ fn parse_server_hello(
             _ => {}
         }
     }
-    if !is_tls13 {
-        return Err(msg(
-            "tls13: server did not negotiate TLS 1.3 (utls/reality path is TLS 1.3 only)",
-        ));
-    }
+    let suite = match (is_tls13, Suite::from_id(suite_id)) {
+        (true, Some(suite)) => suite,
+        (true, None) if is_tls12_suite(suite_id) => {
+            return Err(msg(format!(
+                "tls13: protocol inconsistency: supported_versions declares TLS 1.3 but server selected TLS 1.2 cipher suite {suite_id:#06x}"
+            )));
+        }
+        (true, None) => {
+            return Err(msg(format!(
+                "tls13: server selected unknown/unsupported cipher suite {suite_id:#06x} for TLS 1.3"
+            )));
+        }
+        (false, _) if is_tls12_suite(suite_id) => {
+            return Err(msg(format!(
+                "tls13: server negotiated TLS 1.2 (cipher suite {suite_id:#06x}); utls/reality path is TLS 1.3 only"
+            )));
+        }
+        (false, Some(_)) => {
+            return Err(msg(format!(
+                "tls13: protocol inconsistency: TLS 1.3 cipher suite {suite_id:#06x} selected without supported_versions TLS 1.3"
+            )));
+        }
+        (false, None) => {
+            return Err(msg(format!(
+                "tls13: server selected unknown cipher suite {suite_id:#06x} without negotiating TLS 1.3"
+            )));
+        }
+    };
     // Cookie-only HelloRetryRequest carries no key_share
     // extension (group 0); a real ServerHello must carry one.
     let (group, share) = match server_share {
@@ -2230,6 +2275,20 @@ pub(crate) fn app_bridge(
                     {
                         break;
                     }
+                    // Explicit flush before ack: the stream
+                    // under the bridge is not always a bare
+                    // socket — a detour HTTP/2 CONNECT (or
+                    // ws/grpc transport) returns a duplex
+                    // bridge whose write_all only copies into
+                    // a buffer a task drains later. The ack
+                    // promises the direct block reached the
+                    // socket before raw bytes may follow, so
+                    // flush whatever buffering exists. (FIFO
+                    // ordering held regardless; this makes
+                    // the barrier mean what it says.)
+                    if guard.flush().await.is_err() {
+                        break;
+                    }
                     if let Some(splice) = &splice_write {
                         splice.ack_write(n as u64);
                     }
@@ -2266,7 +2325,23 @@ pub(crate) fn app_bridge(
             if splice.as_ref().is_some_and(|s| s.raw_read()) {
                 // Downlink left the outer TLS (Vision direct):
                 // copy raw inner records through untouched.
-                let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
+                // Manual loop (not io::copy) so the diag
+                // handed count keeps tracking in raw phase.
+                let mut raw = [0u8; 8192];
+                loop {
+                    match rd.read(&mut raw).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if app_wr.write_all(&raw[..n]).await.is_err() {
+                                break;
+                            }
+                            handed_over += n as u64;
+                            if let Some(splice) = &splice {
+                                splice.diag_handed(handed_over);
+                            }
+                        }
+                    }
+                }
                 break;
             }
             let mut header = [0u8; 5];
@@ -2301,6 +2376,7 @@ pub(crate) fn app_bridge(
                             }
                             if let Some(splice) = &splice {
                                 handed_over += content.len() as u64;
+                                splice.diag_handed(handed_over);
                                 splice.wait_acked(handed_over).await;
                             }
                         }
@@ -3063,6 +3139,52 @@ mod grease_tests {
         assert_eq!(group, 0, "cookie-only HRR has no selected group");
         assert!(share.is_empty());
         assert_eq!(cookie.as_deref(), Some(b"abc".as_slice()));
+    }
+
+    #[test]
+    fn server_hello_suite_classification_by_supported_versions() {
+        // 0xC02B is a TLS 1.2 suite: classification depends
+        // on supported_versions, parsed before the suite.
+        fn hello(suite: u16, tls13: Option<bool>) -> Vec<u8> {
+            let mut body = vec![0x03, 0x03];
+            body.extend_from_slice(&[7u8; 32]);
+            body.push(0); // session id
+            body.extend_from_slice(&suite.to_be_bytes());
+            body.push(0);
+            if let Some(tls13) = tls13 {
+                let mut exts = Vec::new();
+                if tls13 {
+                    ext(&mut exts, 43, &[0x03, 0x04]);
+                    let mut ks = 29u16.to_be_bytes().to_vec();
+                    ks.extend_from_slice(&32u16.to_be_bytes());
+                    ks.extend_from_slice(&[1u8; 32]);
+                    ext(&mut exts, 51, &ks);
+                }
+                body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+                body.extend_from_slice(&exts);
+            }
+            let mut message = vec![2u8];
+            message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+            message.extend_from_slice(&body);
+            message
+        }
+        // TLS 1.2 suite, no 1.3 declared (with and without
+        // an extensions field): version mismatch, not an
+        // unsupported suite.
+        for tls13 in [Some(false), None] {
+            let err = parse_server_hello(&hello(0xc02b, tls13)).unwrap_err();
+            assert!(err.to_string().contains("negotiated TLS 1.2"), "{err}");
+        }
+        // Declares 1.3 but selects a 1.2 suite: inconsistency.
+        let err = parse_server_hello(&hello(0xc02b, Some(true))).unwrap_err();
+        assert!(err.to_string().contains("protocol inconsistency"), "{err}");
+        // Unknown suite with 1.3 declared / without.
+        let err = parse_server_hello(&hello(0x9999, Some(true))).unwrap_err();
+        assert!(err.to_string().contains("unknown/unsupported"), "{err}");
+        let err = parse_server_hello(&hello(0x9999, Some(false))).unwrap_err();
+        assert!(err.to_string().contains("unknown cipher suite"), "{err}");
+        // Valid 1.3 selection still parses.
+        assert!(parse_server_hello(&hello(0x1301, Some(true))).is_ok());
     }
 
     #[tokio::test]

@@ -43,7 +43,8 @@ pub use platform::{
 };
 pub use stream::{
     box_stream_raw_fd, current_vision_splice, preserve_raw_fd, set_tcp_brutal, tag_stream,
-    with_vision_splice, without_vision_splice, BoxStream, FdTaggedStream, Io, VisionSplice,
+    vision_splice_capture, with_vision_splice, with_vision_splice_capture, without_vision_splice,
+    BoxStream, FdTaggedStream, Io, VisionSplice, VisionSpliceCapture,
 };
 
 /// Standard base64 (RFC 4648, padded). Moved here from the
