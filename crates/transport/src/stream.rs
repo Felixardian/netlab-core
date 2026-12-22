@@ -826,11 +826,19 @@ pub(crate) async fn h2_client(
     Ok(send_request)
 }
 
-/// transport/v2raygrpc client: POST /<service_name>/Tun
-/// (custom_name.go: empty service name defaults to GunService).
+/// transport/v2raygrpc client: POST /<service_name>/Tun.
+/// C-TR-3: official has no GunService default — an empty
+/// service_name stays empty (custom_name.go TunCustomName
+/// builds "/" + name + "/Tun", i.e. "//Tun"), and the
+/// server registers the empty name the same way.
 /// fd-passthrough wrapper: the underlay TCP fd (multiplex
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
+/// custom_name.go: "/" + name + "/Tun", empty name included.
+pub(crate) fn grpc_path(service_name: &str) -> String {
+    format!("/{service_name}/Tun")
+}
+
 pub async fn grpc_wrap(
     stream: BoxStream,
     service_name: &str,
@@ -864,12 +872,7 @@ async fn grpc_wrap_inner(
 ) -> Result<BoxStream, CoreError> {
     let _ = permit_without_stream; // keepalive without stream: ping loop runs regardless
     let mut send_request = h2_client(stream, idle_timeout, ping_timeout).await?;
-    let service = if service_name.is_empty() {
-        "GunService"
-    } else {
-        service_name
-    };
-    let uri = format!("https://{authority}/{service}/Tun");
+    let uri = format!("https://{authority}{}", grpc_path(service_name));
     let request = http::Request::builder()
         .method(http::Method::POST)
         .uri(uri)
@@ -1114,12 +1117,7 @@ pub async fn grpc_serve(
     handler: H2StreamHandler,
 ) -> Result<(), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    let service = if service_name.is_empty() {
-        "GunService"
-    } else {
-        service_name
-    };
-    let expected = format!("/{service}/Tun");
+    let expected = grpc_path(service_name);
     let mut connection = h2::server::handshake(stream)
         .await
         .map_err(|e| msg(format!("grpc transport server handshake: {e}")))?;
@@ -1703,5 +1701,17 @@ mod upgrade_request_tests {
             .unwrap()
             .unwrap();
         assert_eq!(&data, b"pong");
+    }
+}
+
+#[cfg(test)]
+mod grpc_path_tests {
+    #[test]
+    fn empty_service_name_stays_empty() {
+        // C-TR-3: official custom_name.go builds
+        // "/" + name + "/Tun" with no GunService default.
+        assert_eq!(super::grpc_path(""), "//Tun");
+        assert_eq!(super::grpc_path("GunService"), "/GunService/Tun");
+        assert_eq!(super::grpc_path("custom"), "/custom/Tun");
     }
 }
