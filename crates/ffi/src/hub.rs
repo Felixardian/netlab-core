@@ -77,6 +77,20 @@ impl HubError {
         Self::new("invalid_argument", message, SBFFI_INVALID)
     }
 
+    /// A panic caught at the dispatch boundary. The request
+    /// still gets exactly one response (this error) and its
+    /// in-flight slot is released; the session goes on.
+    pub(crate) fn internal_panic(method: &str, payload: &(dyn std::any::Any + Send)) -> Self {
+        Self::new(
+            "internal",
+            format!(
+                "internal panic in dispatch of {method}: {}",
+                crate::panic_message(payload)
+            ),
+            SBFFI_ERROR,
+        )
+    }
+
     fn rpc_code(&self) -> i64 {
         match self.kind {
             "parse_error" => -32700,
@@ -311,6 +325,14 @@ pub(crate) fn emit_event(topic: &str, params: Value) {
 }
 
 fn handle_message(session: &Arc<Session>, bytes: &[u8]) {
+    handle_message_with(session, bytes, crate::hub_methods::dispatch);
+}
+
+fn handle_message_with(
+    session: &Arc<Session>,
+    bytes: &[u8],
+    dispatch: impl Fn(&str, &Value, &CallCtx) -> HubResult,
+) {
     let parsed: Value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(error) => {
@@ -401,21 +423,60 @@ fn handle_message(session: &Arc<Session>, bytes: &[u8]) {
         inflight.insert(key, cancel_flag.clone());
     }
 
+    // The in-flight slot is owned by this guard: it is
+    // released on every exit path, including a panic in
+    // dispatch or in responding, so a panicking request can
+    // neither leak its id nor eat into MAX_INFLIGHT forever.
+    let mut inflight_guard = id.as_ref().map(|id| InflightGuard {
+        session: session.clone(),
+        key: Some(id_key(id)),
+    });
     let ctx = CallCtx {
         session: Some(session.clone()),
         ..Default::default()
     };
-    let result = crate::hub_methods::dispatch(&method, &params, &ctx);
+    // Dispatch itself is panic-guarded (hub_methods); catch
+    // again here so this layer's contract — a request with
+    // an id always gets exactly one response — holds even
+    // if that guard is ever bypassed.
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch(&method, &params, &ctx)
+    })) {
+        Ok(result) => result,
+        Err(payload) => Err(HubError::internal_panic(&method, &*payload)),
+    };
 
     if let Some(id) = &id {
-        session
-            .inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id_key(id));
+        if let Some(guard) = &mut inflight_guard {
+            guard.release();
+        }
         if !cancel_flag.load(Ordering::SeqCst) && !session.is_closed() {
             respond(session, id, result);
         }
+    }
+}
+
+/// RAII owner of one session in-flight slot.
+struct InflightGuard {
+    session: Arc<Session>,
+    key: Option<String>,
+}
+
+impl InflightGuard {
+    fn release(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.session
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -804,5 +865,86 @@ mod handle_tests {
         assert_eq!(retire_handle(new_id, HandleKind::HttpTask), Some(ptr));
         // SAFETY: retired above and every guard dropped.
         drop(unsafe { Box::from_raw(ptr as *mut u32) });
+    }
+}
+
+#[cfg(test)]
+mod dispatch_panic_tests {
+    use super::*;
+
+    struct Collect(Arc<Mutex<Vec<Value>>>);
+
+    impl Receiver for Collect {
+        fn deliver(&mut self, message: Vec<u8>) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&message).unwrap());
+            true
+        }
+    }
+
+    fn test_session() -> (Arc<Session>, Arc<Mutex<Vec<Value>>>) {
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let session = Arc::new(Session {
+            id: u64::MAX,
+            receiver: Mutex::new(Box::new(Collect(inbox.clone()))),
+            topics: Mutex::new(HashSet::new()),
+            closed: AtomicBool::new(false),
+            inflight: Mutex::new(HashMap::new()),
+        });
+        (session, inbox)
+    }
+
+    #[test]
+    fn panicking_dispatch_still_responds_and_releases_inflight() {
+        let (session, inbox) = test_session();
+        handle_message_with(
+            &session,
+            br#"{"jsonrpc":"2.0","id":7,"method":"boom","params":{}}"#,
+            |_, _, _| panic!("kaboom"),
+        );
+        {
+            let inbox = inbox.lock().unwrap();
+            assert_eq!(inbox.len(), 1, "exactly one response: {inbox:?}");
+            assert_eq!(inbox[0]["id"], 7);
+            assert_eq!(inbox[0]["error"]["data"]["kind"], "internal");
+            assert_eq!(inbox[0]["error"]["data"]["legacy_code"], SBFFI_ERROR);
+            assert!(
+                inbox[0]["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("kaboom"),
+                "{}",
+                inbox[0]
+            );
+        }
+        assert!(
+            session.inflight.lock().unwrap().is_empty(),
+            "in-flight slot leaked after panic"
+        );
+        // The same id is immediately reusable (not refused as
+        // a duplicate) and the session keeps working.
+        handle_message_with(
+            &session,
+            br#"{"jsonrpc":"2.0","id":7,"method":"core.hello","params":{}}"#,
+            |_, _, _| Ok(json!({"ok": true})),
+        );
+        let inbox = inbox.lock().unwrap();
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox[1]["id"], 7);
+        assert_eq!(inbox[1]["result"], json!({"ok": true}));
+    }
+
+    #[test]
+    fn panicking_notification_sends_no_response_and_leaks_nothing() {
+        let (session, inbox) = test_session();
+        handle_message_with(
+            &session,
+            br#"{"jsonrpc":"2.0","method":"boom","params":{}}"#,
+            |_, _, _| panic!("kaboom"),
+        );
+        assert!(inbox.lock().unwrap().is_empty());
+        assert!(session.inflight.lock().unwrap().is_empty());
     }
 }

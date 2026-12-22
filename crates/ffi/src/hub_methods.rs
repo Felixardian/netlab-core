@@ -119,7 +119,26 @@ pub(crate) const METHODS: &[&str] = &[
     "warpTask.registerWireGuard",
 ];
 
+/// The single dispatch entry for hub sessions, the C shim,
+/// and internal callers (status ticker). It never panics
+/// across its boundary: a panic in a method becomes an
+/// `internal` HubError (legacy SBFFI_ERROR for the shim)
+/// instead of killing the request thread with no response,
+/// unwinding into C, or leaking the session in-flight slot.
+/// State a panicking method may have left behind stays
+/// owned by the registries (handles retire/free exactly
+/// once); at worst a created handle leaks, never dangles.
 pub(crate) fn dispatch(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
+    install_crash_hook();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_inner(method, params, ctx)
+    })) {
+        Ok(result) => result,
+        Err(payload) => Err(HubError::internal_panic(method, &*payload)),
+    }
+}
+
+fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
     if !params.is_object() && !params.is_null() {
         return Err(HubError::invalid_params("params must be an object"));
     }

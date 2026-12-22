@@ -58,7 +58,9 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
 - Error `data.kind` is one of `parse_error`,
   `invalid_request`, `method_not_found`, `invalid_params`,
   `invalid_argument`, `unavailable`, `payload_too_large`,
-  `cancelled`, `error`; `data.legacy_code` is the `SBFFI_*`
+  `cancelled`, `internal` (a panic caught at dispatch; the
+  request still gets this one error response and the session
+  goes on), `error`; `data.legacy_code` is the `SBFFI_*`
   code the deprecated shim returns for the same failure
   (0 ok / 1 error / 2 invalid argument).
 - Handles: `service.create` returns `{"service": id}`,
