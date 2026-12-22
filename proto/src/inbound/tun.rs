@@ -1057,10 +1057,11 @@ fn stack_ingress(
     let queue = queue_for_packet(&packet, tcp_engines.len());
     // System/mixed terminate TCP in the kernel; no engine.
     if let Some(engine) = tcp_engines[queue].as_mut() {
-        match parse_ip(&packet).map(|p| p.protocol) {
+        let parsed = parse_ip(&packet);
+        match parsed.as_ref().map(|p| p.protocol) {
             Some(PROTO_TCP) => engine.input(&packet, now_ms),
             Some(PROTO_ICMPV4) | Some(PROTO_ICMPV6) => {
-                let parsed = parse_ip(&packet).unwrap();
+                let parsed = parsed.unwrap();
                 let payload = &packet[parsed.payload_offset.min(packet.len())..];
                 let echo = matches!(
                     (parsed.protocol, payload.first()),
@@ -1856,24 +1857,48 @@ fn packet_checksum(data: &[u8]) -> u16 {
 }
 
 fn transport_checksum_valid(src: IpAddr, dst: IpAddr, protocol: u8, segment: &[u8]) -> bool {
-    let mut pseudo = Vec::new();
-    match (src, dst) {
+    // Sum pseudo-header and segment in place; building a
+    // concatenated Vec copied every ingress payload.
+    let mut pseudo = [0u8; 40];
+    let pseudo_len = match (src, dst) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            pseudo.extend_from_slice(&src.octets());
-            pseudo.extend_from_slice(&dst.octets());
-            pseudo.extend_from_slice(&[0, protocol]);
-            pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+            pseudo[..4].copy_from_slice(&src.octets());
+            pseudo[4..8].copy_from_slice(&dst.octets());
+            pseudo[9] = protocol;
+            pseudo[10..12].copy_from_slice(&(segment.len() as u16).to_be_bytes());
+            12
         }
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            pseudo.extend_from_slice(&src.octets());
-            pseudo.extend_from_slice(&dst.octets());
-            pseudo.extend_from_slice(&(segment.len() as u32).to_be_bytes());
-            pseudo.extend_from_slice(&[0, 0, 0, protocol]);
+            pseudo[..16].copy_from_slice(&src.octets());
+            pseudo[16..32].copy_from_slice(&dst.octets());
+            pseudo[32..36].copy_from_slice(&(segment.len() as u32).to_be_bytes());
+            pseudo[39] = protocol;
+            40
         }
         _ => return false,
+    };
+    checksum_sum(&pseudo[..pseudo_len], segment) == 0xffff
+}
+
+/// Ones-complement sum over two slices without copying
+/// (pseudo-header length is always even).
+fn checksum_sum(a: &[u8], b: &[u8]) -> u16 {
+    fn add(sum: &mut u32, data: &[u8]) {
+        let (chunks, remainder) = data.as_chunks::<2>();
+        for chunk in chunks {
+            *sum += u16::from_be_bytes(*chunk) as u32;
+        }
+        if let Some(&last) = remainder.first() {
+            *sum += (last as u32) << 8;
+        }
     }
-    pseudo.extend_from_slice(segment);
-    packet_checksum(&pseudo) == 0
+    let mut sum: u32 = 0;
+    add(&mut sum, a);
+    add(&mut sum, b);
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
 }
 
 /// Validate one ingress packet before dispatch and trim it to

@@ -275,6 +275,12 @@ pub struct TcpEngineStats {
     pub challenge_acks: u64,
     pub bytes_sent: u64,
     pub bytes_received: u64,
+    /// Pure ACKs emitted (ACK clock diagnostics).
+    pub acks_sent: u64,
+    /// ACKs advertising a zero receive window.
+    pub zero_window_acks: u64,
+    /// Window-update ACKs after application drain.
+    pub window_update_acks: u64,
 }
 
 fn seq_diff(a: u32, b: u32) -> i32 {
@@ -1142,9 +1148,14 @@ impl TcpEngine {
         let ack =
             conn.ack_seq() + u32::from(conn.peer_fin.map(|f| f <= conn.rcv_nxt).unwrap_or(false));
         let opts = self.sack_options(conn);
+        let zero_window = conn.advertised_window() == 0;
         let packet = self.build_packet(conn, seq, ack, flags, &opts, &[], 0, now_ms);
         if !packet.is_empty() {
             self.out.push(packet);
+            self.stats.acks_sent += 1;
+            if zero_window {
+                self.stats.zero_window_acks += 1;
+            }
         }
         if let Some(conn) = self.conns.get_mut(&id) {
             conn.ack_pending = 0;
@@ -2270,6 +2281,7 @@ impl TcpEngine {
     pub fn read_chunks(&mut self, id: ConnId, max_bytes: usize, now_ms: u64) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mut total = 0usize;
+        let mut window_update = false;
         let params = self.params;
         let pressure = self.pressure;
         {
@@ -2325,7 +2337,11 @@ impl TcpEngine {
             {
                 conn.published_edge = edge;
                 conn.force_ack = true;
+                window_update = true;
             }
+        }
+        if window_update {
+            self.stats.window_update_acks += 1;
         }
         let conn = self.conns.get(&id).unwrap();
         if conn.force_ack && conn.state != TcpState::Closed {
