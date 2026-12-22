@@ -1511,10 +1511,19 @@ pub async fn quic_transport_dial(
         tls.alpn = vec!["h3".to_string()];
     }
     let config = tls::tls::tls_client_config(&tls, server, Some(&[&rustls::version::TLS13]))?;
-    let client_config = quinn::ClientConfig::new(Arc::new(
+    let mut client_config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(config)
             .map_err(|e| msg(format!("quic transport tls: {e}")))?,
     ));
+    // C-QUIC-3: official v2rayquic sets
+    // DisablePathMTUDiscovery = !IsLinux && !IsWindows
+    // (client.go/server.go); quinn enables MTU discovery
+    // by default on every platform.
+    if !cfg!(any(target_os = "linux", target_os = "windows")) {
+        let mut transport_config = quinn::TransportConfig::default();
+        transport_config.mtu_discovery_config(None);
+        client_config.transport_config(Arc::new(transport_config));
+    }
     let bind: std::net::SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
@@ -1553,11 +1562,21 @@ pub async fn quic_transport_dial(
         .server_name
         .clone()
         .unwrap_or_else(|| server.to_string());
-    let connection = endpoint
-        .connect(addr, &server_name)
-        .map_err(|e| msg(format!("quic transport: {e}")))?
-        .await
-        .map_err(|e| msg(format!("quic transport connect: {e}")))?;
+    // C-QUIC-3: bound the QUIC handshake by the TLS
+    // handshake timeout (official default TCPTimeout);
+    // quinn has no handshake deadline by default, so a
+    // silent peer hung the dial forever.
+    let handshake_timeout = common::resolve_tls_handshake_timeout(Some(&tls.handshake_timeout))
+        .unwrap_or(std::time::Duration::from_secs(15));
+    let connection = tokio::time::timeout(
+        handshake_timeout,
+        endpoint
+            .connect(addr, &server_name)
+            .map_err(|e| msg(format!("quic transport: {e}")))?,
+    )
+    .await
+    .map_err(|_| msg("quic transport: handshake timeout"))?
+    .map_err(|e| msg(format!("quic transport connect: {e}")))?;
     let (send, recv) = connection
         .open_bi()
         .await
