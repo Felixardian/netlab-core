@@ -408,25 +408,217 @@ async fn ws_wrap_inner(
             ws_handshake(stream, &path, &headers, &host, &early_header, &[]).await?;
         return Ok(ws_bridge(stream, leftover));
     }
-    let (app, bridge) = tokio::io::duplex(64 * 1024);
-    let (mut app_rd, app_wr) = tokio::io::split(bridge);
-    runtime::spawn_scoped(async move {
-        // Collect early data from the first write.
-        let mut first: Vec<u8> = Vec::new();
-        let mut buf = vec![0u8; max_early_data as usize];
-        if let Ok(Ok(n)) =
-            tokio::time::timeout(std::time::Duration::from_millis(200), app_rd.read(&mut buf)).await
-        {
-            first = buf[..n].to_vec()
+    // C-TR-6: official EarlyWebsocketConn defers the
+    // upgrade to the first Write (early data = that write,
+    // capped at max_early_data; the remainder is written
+    // after the handshake) and returns handshake errors to
+    // the writer. The previous bridge waited 200ms for a
+    // first write, preallocated max_early_data bytes (up
+    // to 4 GiB from config) and swallowed handshake errors
+    // into a silent EOF.
+    Ok(Box::pin(EarlyWsStream {
+        stream: Some(stream),
+        path,
+        headers,
+        host,
+        early_header,
+        max_early_data: max_early_data as usize,
+        handshake: None,
+        app: None,
+        late_data: Vec::new(),
+        late_sent: 0,
+        first_write_len: None,
+        error: None,
+        read_waker: None,
+    }))
+}
+
+/// Lazy websocket stream (v2raywebsocket EarlyWebsocketConn):
+/// no bytes move until the first write starts the upgrade;
+/// reads wait for that, like official Read on the create
+/// channel.
+type EarlyHandshake =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send>>;
+
+struct EarlyWsStream {
+    stream: Option<BoxStream>,
+    path: String,
+    headers: Vec<(String, String)>,
+    host: String,
+    early_header: String,
+    max_early_data: usize,
+    handshake: Option<EarlyHandshake>,
+    app: Option<BoxStream>,
+    /// First-write bytes beyond max_early_data, written to
+    /// the bridge once the handshake completes.
+    late_data: Vec<u8>,
+    late_sent: usize,
+    /// Length of the first write, reported only once the
+    /// handshake it triggered completes (official Write
+    /// returns the handshake error).
+    first_write_len: Option<usize>,
+    error: Option<String>,
+    read_waker: Option<std::task::Waker>,
+}
+
+impl EarlyWsStream {
+    /// Poll the handshake; on success install the bridge
+    /// app stream. Returns Err once, then the stored error.
+    fn poll_handshake(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.app.is_some() {
+            return std::task::Poll::Ready(Ok(()));
         }
-        let Ok((stream, leftover)) =
-            ws_handshake(stream, &path, &headers, &host, &early_header, &first).await
-        else {
-            return;
+        if let Some(error) = &self.error {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                error.clone(),
+            )));
+        }
+        let Some(handshake) = &mut self.handshake else {
+            return std::task::Poll::Pending;
         };
-        ws_pump(stream, leftover, app_rd, app_wr);
-    });
-    Ok(Box::pin(app))
+        match handshake.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Ok(app)) => {
+                self.app = Some(app);
+                self.handshake = None;
+                if let Some(waker) = self.read_waker.take() {
+                    waker.wake();
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(e)) => {
+                self.handshake = None;
+                self.error = Some(e.to_string());
+                if let Some(waker) = self.read_waker.take() {
+                    waker.wake();
+                }
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    e.to_string(),
+                )))
+            }
+        }
+    }
+
+    fn start_handshake(&mut self, first_write: &[u8]) {
+        let early_len = first_write.len().min(self.max_early_data);
+        let early = first_write[..early_len].to_vec();
+        self.late_data = first_write[early_len..].to_vec();
+        let stream = self.stream.take().expect("handshake starts once");
+        let path = self.path.clone();
+        let headers = self.headers.clone();
+        let host = self.host.clone();
+        let early_header = self.early_header.clone();
+        self.handshake = Some(Box::pin(async move {
+            let (stream, leftover) =
+                ws_handshake(stream, &path, &headers, &host, &early_header, &early).await?;
+            Ok(ws_bridge(stream, leftover))
+        }));
+    }
+}
+
+impl tokio::io::AsyncRead for EarlyWsStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.poll_handshake(cx) {
+            std::task::Poll::Ready(Ok(())) => {
+                let app = self.app.as_mut().expect("installed");
+                std::pin::Pin::new(app).poll_read(cx, buf)
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => {
+                self.read_waker = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for EarlyWsStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.app.is_none() && self.handshake.is_none() && self.error.is_none() {
+            if buf.is_empty() {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            self.start_handshake(buf);
+            self.first_write_len = Some(buf.len());
+        }
+        if let Some(first_len) = self.first_write_len {
+            return match self.poll_handshake(cx) {
+                std::task::Poll::Ready(Ok(())) => {
+                    self.first_write_len = None;
+                    std::task::Poll::Ready(Ok(first_len))
+                }
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            };
+        }
+        match self.poll_handshake(cx) {
+            std::task::Poll::Ready(Ok(())) => {}
+            std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        }
+        // Flush buffered late data before accepting more.
+        while self.late_sent < self.late_data.len() {
+            let chunk = self.late_data[self.late_sent..].to_vec();
+            let app = self.app.as_mut().expect("installed");
+            match std::pin::Pin::new(app).poll_write(cx, &chunk) {
+                std::task::Poll::Ready(Ok(n)) => self.late_sent += n,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        let app = self.app.as_mut().expect("installed");
+        std::pin::Pin::new(app).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.poll_handshake(cx) {
+            std::task::Poll::Ready(Ok(())) => {
+                let app = self.app.as_mut().expect("installed");
+                std::pin::Pin::new(app).poll_flush(cx)
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            // Nothing written yet: nothing to flush, and
+            // official does not start the upgrade on flush.
+            std::task::Poll::Pending => std::task::Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.app.is_none() && self.handshake.is_none() {
+            // Closed before the first write: official Close
+            // closes the raw conn and fails later writes.
+            self.stream = None;
+            self.error = Some("websocket: closed before handshake".to_string());
+            return std::task::Poll::Ready(Ok(()));
+        }
+        match self.poll_handshake(cx) {
+            std::task::Poll::Ready(Ok(())) => {
+                let app = self.app.as_mut().expect("installed");
+                std::pin::Pin::new(app).poll_shutdown(cx)
+            }
+            std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
 }
 
 async fn write_ws_frame(
@@ -1700,7 +1892,13 @@ mod upgrade_request_tests {
         )
         .await
         .unwrap();
-        app.write_all(b"hello").await.unwrap();
+        // C-TR-6: the first write drives the handshake and
+        // completes only once it succeeds (official Write),
+        // so it runs concurrently with the server side here.
+        let write = tokio::spawn(async move {
+            app.write_all(b"hello").await.unwrap();
+            app
+        });
         let mut request = Vec::new();
         let mut chunk = [0u8; 1024];
         loop {
@@ -1743,12 +1941,58 @@ mod upgrade_request_tests {
             .await
             .unwrap();
         server_side.write_all(&[0x82, 2, b'y', b'o']).await.unwrap();
+        let mut app = write.await.unwrap();
         let mut data = [0u8; 2];
         tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut data))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(&data, b"yo");
+    }
+
+    #[tokio::test]
+    async fn ws_early_handshake_error_returns_to_writer() {
+        // C-TR-6: handshake failure surfaces from the first
+        // write (official Write), not a silent EOF; a huge
+        // max_early_data does not preallocate.
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_wrap(
+            Box::pin(client_side),
+            Some("/ws"),
+            &[],
+            u32::MAX,
+            "",
+            "example.com",
+        )
+        .await
+        .unwrap();
+        let write = tokio::spawn(async move { app.write_all(b"hello").await });
+        // Reject the upgrade.
+        let mut chunk = [0u8; 4096];
+        let mut request = Vec::new();
+        loop {
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                server_side.read(&mut chunk),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            request.extend_from_slice(&chunk[..n]);
+            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        server_side
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), write)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("403"), "{err}");
     }
 
     #[tokio::test]
