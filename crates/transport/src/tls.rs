@@ -1063,7 +1063,8 @@ fn disorder_restore_ttl(
 fn disorder_send_pending(fd: Option<i32>) -> std::io::Result<bool> {
     let Some(fd) = fd else { return Ok(false) };
     let mut unsent: libc::c_int = 0;
-    let rc = unsafe { libc::ioctl(fd, libc::SIOCOUTQ, &mut unsent) };
+    // SIOCOUTQ/TIOCOUTQ (libc exports neither name on all targets).
+    let rc = unsafe { libc::ioctl(fd, 0x5411, &mut unsent) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
