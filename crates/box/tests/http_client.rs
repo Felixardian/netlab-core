@@ -365,12 +365,14 @@ async fn http2_alpn_mismatch_falls_back_and_is_remembered() {
     ))
     .await;
     assert_eq!(engine.provider_nodes("p"), ["p/node"]);
-    // Second fetch: the authority is remembered as HTTP/1.1,
-    // so it goes straight to HTTP/1.1 (one connection).
+    // Second fetch: provider refresh CloseIdleConnections
+    // swaps the managed epoch out (managed_transport.go),
+    // so the fallback memory resets and h2 is retried
+    // before falling back again (two connections).
     let before = offered.lock().unwrap().len();
     engine.refresh_provider("p").await.unwrap();
     assert_eq!(engine.provider_nodes("p"), ["p/node"]);
-    assert_eq!(offered.lock().unwrap().len() - before, 1);
+    assert_eq!(offered.lock().unwrap().len() - before, 2);
 }
 
 /// TLS server speaking HTTP/2 (ALPN h2).

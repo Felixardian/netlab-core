@@ -1476,7 +1476,7 @@ pub(crate) fn rustls_cipher_suites(
             "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
                 cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
             }
-            other => return Err(msg(format!("tls: unknown cipher_suite: {other}"))),
+            other => return Err(msg(format!("tls: unknown cipher_suites entry: {other}"))),
         };
         if !suites.contains(&suite) {
             suites.push(suite);
