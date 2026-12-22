@@ -203,34 +203,54 @@ impl Engine {
                     };
                     members.push((member.clone(), exchange));
                 }
-                let mut first_err: Option<String> = None;
+                // First success / first error are by completion
+                // order (wake timestamp + sequence), not config
+                // order: several members can finish between two
+                // scans, and scan order must not rewrite which
+                // one finished first.
+                let mut first_err: Option<((Option<Instant>, u64), String)> = None;
                 loop {
                     poll_exchanges_once(members.iter_mut().map(|(_, exchange)| exchange)).await;
                     let mut pending = false;
+                    let mut best_success: Option<((Option<Instant>, u64), &String, &Message)> =
+                        None;
                     for (tag, exchange) in &members {
                         match &exchange.result {
                             Some(Ok(resp)) => {
-                                if let Some(slot) = &ctx.used_server {
-                                    *slot.lock().unwrap() = Some(tag.clone());
+                                let key = exchange.completion_key();
+                                if best_success
+                                    .as_ref()
+                                    .is_none_or(|(best_key, _, _)| key < *best_key)
+                                {
+                                    best_success = Some((key, tag, resp));
                                 }
-                                return Ok(resp.clone());
                             }
                             Some(Err(error)) => {
-                                if first_err.is_none() {
-                                    first_err = Some(error.clone());
+                                let key = exchange.completion_key();
+                                if first_err
+                                    .as_ref()
+                                    .is_none_or(|(best_key, _)| key < *best_key)
+                                {
+                                    first_err = Some((key, error.clone()));
                                 }
                             }
                             None => pending = true,
                         }
+                    }
+                    if let Some((_, tag, resp)) = best_success {
+                        if let Some(slot) = &ctx.used_server {
+                            *slot.lock().unwrap() = Some(tag.clone());
+                        }
+                        return Ok(resp.clone());
                     }
                     if !pending {
                         break;
                     }
                     wait_any_exchange(members.iter_mut().map(|(_, exchange)| exchange)).await;
                 }
-                Err(msg(
-                    first_err.unwrap_or_else(|| "all DNS servers failed".to_string())
-                ))
+                Err(msg(first_err
+                    .map(|(_, error)| error)
+                    .unwrap_or_else(|| "all DNS servers failed".to_string())))
             }
         }
     }

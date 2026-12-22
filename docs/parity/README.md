@@ -939,3 +939,25 @@ question echo are stricter than some lenient servers.
   (Go []string/Listable): StrList/ArrStr/Headers
   validation, get_str_list, parse_headers and transport
   headers; a null header value remains an empty list.
+
+### External audit A/B/C (DNS group / SSTP RNG / VPN auth)
+
+- A DNS group all-fail returns the first error by
+  completion order (wake timestamp + sequence), not
+  config scan order; first success likewise. Reverse-delay
+  and same-round-scan regression tests.
+- B SSTP `random_bytes` propagates getrandom failure as
+  an error aborting the handshake (Magic-Number,
+  MS-CHAPv2/EAP challenges, crypto-binding nonce,
+  correlation id); no zero-filled fallback.
+- C VPN auth broker: RAII pending cleanup on request
+  future drop/abort, token-conditional clear so a stale
+  guard/timeout cannot clear a newer challenge, deadline
+  captured from the published challenge. Abort and
+  interleave regression tests.
+- Naive beta.4 fields verified missing here
+  (`connection_receive_window`,
+  `connection_rotation_interval` not in the naive option
+  model/whitelist; `stream_receive_window` /
+  `quic_session_receive_window` retained) — handled by
+  the beta.4 migration queue, not this batch.

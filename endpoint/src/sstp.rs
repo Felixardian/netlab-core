@@ -161,10 +161,15 @@ fn auth_methods(configured: &[String]) -> Vec<AuthMethod> {
         .collect()
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+/// Security randomness (LCP Magic-Number, MS-CHAPv2 /
+/// EAP-MSCHAPv2 challenges, crypto-binding nonce,
+/// correlation id): a getrandom failure must abort the
+/// handshake, never silently fall back to the zero-filled
+/// buffer (predictable challenge/nonce).
+fn random_bytes<const N: usize>() -> Result<[u8; N], CoreError> {
     let mut bytes = [0u8; N];
-    let _ = getrandom::fill(&mut bytes);
-    bytes
+    getrandom::fill(&mut bytes).map_err(|error| msg(format!("sstp: getrandom failed: {error}")))?;
+    Ok(bytes)
 }
 
 // ---- SSTP packet framing (MS-SSTP §2.2) ----
@@ -790,12 +795,12 @@ struct Negotiator {
 }
 
 impl Negotiator {
-    fn new(config: SessionConfig) -> Self {
+    fn new(config: SessionConfig) -> Result<Self, CoreError> {
         let mtu = config.mtu;
         let ipv6_enabled = config.addresses.iter().any(|(ip, _)| ip.is_ipv6());
         let mut lcp_options = vec![
             (1, (mtu as u16).to_be_bytes().to_vec()), // MRU
-            (5, random_bytes::<4>().to_vec()),        // Magic-Number
+            (5, random_bytes::<4>()?.to_vec()),       // Magic-Number
             (7, Vec::new()),                          // PFC
             (8, Vec::new()),                          // ACFC
         ];
@@ -803,8 +808,8 @@ impl Negotiator {
             let method = config.auth.first().copied().unwrap_or(AuthMethod::MsChapV2);
             lcp_options.push((3, method.lcp_value()));
         }
-        Self {
-            magic: random_bytes(),
+        Ok(Self {
+            magic: random_bytes()?,
             next_id: 1,
             lcp_options,
             lcp_our_acked: false,
@@ -841,7 +846,7 @@ impl Negotiator {
             dns_received: Vec::new(),
             requests_sent: 0,
             config,
-        }
+        })
     }
 
     fn id(&mut self) -> u8 {
@@ -985,9 +990,9 @@ impl Negotiator {
 
     /// Begin CCP/IPCP/IPv6CP (client: right after auth +
     /// Call Connected; server: after binding verified).
-    fn start_ncp(&mut self) -> Vec<Vec<u8>> {
+    fn start_ncp(&mut self) -> Result<Vec<Vec<u8>>, CoreError> {
         if self.ncp_started {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.ncp_started = true;
         let mut frames = Vec::new();
@@ -1045,18 +1050,18 @@ impl Negotiator {
         if self.ipv6_enabled {
             let iid: [u8; 8] = match self.config.addresses.iter().find(|(ip, _)| ip.is_ipv6()) {
                 Some((IpAddr::V6(ip), _)) => ip.octets()[8..].try_into().unwrap(),
-                _ => random_bytes(),
+                _ => random_bytes()?,
             };
             self.ipv6cp_options = vec![(1, iid.to_vec())];
             let options = self.ipv6cp_options.clone();
             frames.push(self.conf_req(PPP_IPV6CP, &options));
         }
-        frames
+        Ok(frames)
     }
 
-    fn maybe_start_auth(&mut self) -> Vec<Vec<u8>> {
+    fn maybe_start_auth(&mut self) -> Result<Vec<Vec<u8>>, CoreError> {
         if self.auth_started || !self.lcp_our_acked || !self.lcp_peer_acked {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.auth_started = true;
         let method = match self.config.role {
@@ -1073,9 +1078,9 @@ impl Negotiator {
             Role::Client => self.auth_method.unwrap_or(AuthMethod::MsChapV2),
         };
         self.auth_method = Some(method);
-        match (self.config.role, method) {
+        Ok(match (self.config.role, method) {
             (Role::Server, AuthMethod::MsChapV2) => {
-                self.challenge = random_bytes();
+                self.challenge = random_bytes()?;
                 let mut data = vec![16u8];
                 data.extend_from_slice(&self.challenge);
                 data.extend_from_slice(b"sstp-server");
@@ -1096,7 +1101,7 @@ impl Negotiator {
                 vec![self.frame(PPP_PAP, &control_packet(1, id, &data))]
             }
             _ => Vec::new(),
-        }
+        })
     }
 
     fn handle(&mut self, protocol: u16, payload: &[u8]) -> Result<Vec<Vec<u8>>, CoreError> {
@@ -1225,7 +1230,7 @@ impl Negotiator {
             },
             _ => {}
         }
-        frames.extend(self.maybe_start_auth());
+        frames.extend(self.maybe_start_auth()?);
         Ok(frames)
     }
 }
@@ -1320,7 +1325,7 @@ impl Negotiator {
                 let challenge = data
                     .get(1..1 + value_len)
                     .ok_or_else(|| msg("sstp: truncated MS-CHAPv2 challenge"))?;
-                let peer_challenge = random_bytes::<16>();
+                let peer_challenge = random_bytes::<16>()?;
                 let result = mschapv2(
                     &self.config.username,
                     &self.config.password,
@@ -1406,7 +1411,7 @@ impl Negotiator {
                             let challenge = data
                                 .get(2..2 + value_len)
                                 .ok_or_else(|| msg("sstp: truncated EAP-MSCHAPv2 challenge"))?;
-                            let peer_challenge = random_bytes::<16>();
+                            let peer_challenge = random_bytes::<16>()?;
                             let result = mschapv2(
                                 &self.config.username,
                                 &self.config.password,
@@ -1462,7 +1467,7 @@ impl Negotiator {
             Role::Server => match (code, eap_type) {
                 (2, Some(1)) => {
                     self.authenticated_user = String::from_utf8_lossy(data).into_owned();
-                    self.challenge = random_bytes();
+                    self.challenge = random_bytes()?;
                     let mut request = vec![1u8, 16];
                     request.extend_from_slice(&self.challenge);
                     request.extend_from_slice(b"sstp-server");
@@ -1858,7 +1863,7 @@ async fn run_handshake(
                     return Err(msg("sstp: encapsulated protocol is not PPP"));
                 }
             }
-            let nonce = random_bytes::<32>();
+            let nonce = random_bytes::<32>()?;
             let mut value = vec![HASH_SHA256, 0, 0, 0];
             value.extend_from_slice(&nonce);
             let ack = sstp_control(
@@ -1904,7 +1909,7 @@ async fn run_handshake(
                     );
                     conn.write_packet(&packet).await?;
                     negotiator.binding_done = true;
-                    for frame in negotiator.start_ncp() {
+                    for frame in negotiator.start_ncp()? {
                         conn.write_packet(&sstp_packet(false, &frame)).await?;
                     }
                     continue;
@@ -1914,7 +1919,7 @@ async fn run_handshake(
                         let hlak = negotiator.hlak.unwrap_or([0u8; 32]);
                         verify_call_connected(&body, &binding.nonce, &binding.cert_der, &hlak)?;
                         negotiator.binding_done = true;
-                        for frame in negotiator.start_ncp() {
+                        for frame in negotiator.start_ncp()? {
                             conn.write_packet(&sstp_packet(false, &frame)).await?;
                         }
                         continue;
@@ -2007,7 +2012,7 @@ async fn run_handshake(
             pool: None,
         },
     );
-    let mut placeholder = Negotiator::new(config);
+    let mut placeholder = Negotiator::new(config)?;
     std::mem::swap(&mut placeholder, negotiator);
     let mut established = placeholder.established()?;
     if mppe_recv.is_some() {
@@ -2121,7 +2126,10 @@ async fn run_data_plane(
                         if let Some((CODE_ECHO_REQ, id, data)) =
                             parse_control_packet(payload)
                         {
-                            let mut reply = random_bytes::<4>().to_vec();
+                            let Ok(magic) = random_bytes::<4>() else {
+                                break;
+                            };
+                            let mut reply = magic.to_vec();
                             if data.len() > 4 {
                                 reply.extend_from_slice(&data[4..]);
                             }
@@ -2213,7 +2221,7 @@ pub async fn start_client(
         stream,
         buffer: Vec::new(),
     };
-    let correlation: [u8; 16] = random_bytes();
+    let correlation: [u8; 16] = random_bytes()?;
     let guid = format!(
         "{{{:08x}-{:04x}-{:04x}-{:04x}-{:012x}}}",
         u32::from_be_bytes(correlation[0..4].try_into().unwrap()),
@@ -2276,7 +2284,7 @@ pub async fn start_client(
         addresses,
         dns_push: Vec::new(),
         pool: None,
-    });
+    })?;
     let result = run_handshake(
         &mut conn,
         &mut negotiator,
@@ -2529,7 +2537,7 @@ async fn serve_connection(
         addresses,
         dns_push,
         pool: Some(pool.clone()),
-    });
+    })?;
     let result = run_handshake(
         &mut conn,
         &mut negotiator,
@@ -2651,7 +2659,8 @@ mod tests {
             addresses: Vec::new(),
             dns_push: Vec::new(),
             pool: None,
-        });
+        })
+        .unwrap();
         let server = Negotiator::new(SessionConfig {
             role: Role::Server,
             username: String::new(),
@@ -2666,7 +2675,8 @@ mod tests {
             addresses: vec![("10.8.0.1".parse().unwrap(), 24)],
             dns_push: vec!["10.8.0.53".parse().unwrap()],
             pool: Some(pool),
-        });
+        })
+        .unwrap();
         (client, server)
     }
 
@@ -2684,11 +2694,11 @@ mod tests {
             if client.binding_ready && !client.binding_done {
                 assert_eq!(client.hlak, server.hlak, "HLAK mismatch");
                 client.binding_done = true;
-                to_server.extend(client.start_ncp());
+                to_server.extend(client.start_ncp().unwrap());
             }
             if server.binding_ready && !server.binding_done && client.binding_done {
                 server.binding_done = true;
-                to_client.extend(server.start_ncp());
+                to_client.extend(server.start_ncp().unwrap());
             }
             let mut progressed = false;
             for frame in std::mem::take(&mut to_server) {

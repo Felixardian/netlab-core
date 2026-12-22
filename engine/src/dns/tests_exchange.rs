@@ -212,6 +212,66 @@ async fn group_all_fail_returns_first_error_and_self_reference_refused() {
 }
 
 #[tokio::test]
+async fn group_all_fail_error_is_first_completed_not_config_order() {
+    // Reverse delay: the config-first member fails slowly
+    // (garbage response after 200ms), the config-second
+    // member fails fast (TCP connect refused). The returned
+    // error must be the fast member's, by completion order.
+    let slow_garbage = fake_dns(200, 200, 0, None, true).await;
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let engine = dns_engine(
+        &[
+            udp_server("slow", slow_garbage.port),
+            format!(
+                r#"{{"type":"tcp","tag":"fast","server":"127.0.0.1","server_port":{closed_port}}}"#
+            ),
+            r#"{"type":"group","tag":"g","servers":["slow","fast"]}"#.into(),
+        ],
+        "g",
+        "[]",
+        "",
+    );
+    let err = engine
+        .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("refused") || err.contains("connect"),
+        "expected fast member error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn pending_exchange_completion_order_survives_same_round_scan() {
+    // Both members finish before either is scanned again
+    // (executor delay): polling in config order (slow
+    // first) must not rewrite completion order.
+    let mut slow = PendingExchange::launched(Box::pin(async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        Err(msg("slow error"))
+    }));
+    let mut fast = PendingExchange::launched(Box::pin(async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        Err(msg("fast error"))
+    }));
+    // Register wakers, then let both complete unscanned.
+    poll_exchanges_once([&mut slow, &mut fast]).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    poll_exchanges_once([&mut slow, &mut fast]).await;
+    assert!(slow.is_ready() && fast.is_ready());
+    assert!(
+        fast.completion_key() < slow.completion_key(),
+        "fast {:?} vs slow {:?}",
+        fast.completion_key(),
+        slow.completion_key()
+    );
+}
+
+#[tokio::test]
 async fn strategy_applies_to_raw_exchange() {
     // D7/D8: global ipv4_only rejects AAAA with empty
     // success before the transport, and strips the HTTPS

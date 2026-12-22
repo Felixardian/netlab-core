@@ -293,6 +293,41 @@ pub(crate) type ExchangeFuture = std::pin::Pin<
 pub(crate) struct PendingExchange {
     pub(crate) fut: Option<ExchangeFuture>,
     pub(crate) result: Option<Result<Message, String>>,
+    /// When this exchange completed, for first-by-completion
+    /// error selection (group all-fail). Cooperative polling
+    /// observes completions in scan order, which is config
+    /// order when several members finish between two scans;
+    /// the wake timestamp below records when the future
+    /// actually signalled readiness, so ordering survives
+    /// executor delay between completion and scan.
+    pub(crate) completed_at: Option<Instant>,
+    /// Monotonic tiebreak for equal timestamps (synchronous
+    /// completions in the same poll keep poll order).
+    pub(crate) completed_seq: u64,
+    last_wake: Arc<Mutex<Option<Instant>>>,
+}
+
+static EXCHANGE_COMPLETION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_completion_seq() -> u64 {
+    EXCHANGE_COMPLETION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Waker wrapper recording the last readiness signal time
+/// before forwarding to the parent waker.
+struct WakeRecorder {
+    parent: std::task::Waker,
+    last_wake: Arc<Mutex<Option<Instant>>>,
+}
+
+impl std::task::Wake for WakeRecorder {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        *self.last_wake.lock().unwrap() = Some(Instant::now());
+        self.parent.wake_by_ref();
+    }
 }
 
 impl PendingExchange {
@@ -300,23 +335,42 @@ impl PendingExchange {
         Self {
             fut: Some(fut),
             result: None,
+            completed_at: None,
+            completed_seq: 0,
+            last_wake: Arc::new(Mutex::new(None)),
         }
     }
     pub(crate) fn failed(error: String) -> Self {
         Self {
             fut: None,
             result: Some(Err(error)),
+            completed_at: Some(Instant::now()),
+            completed_seq: next_completion_seq(),
+            last_wake: Arc::new(Mutex::new(None)),
         }
     }
     pub(crate) fn is_ready(&self) -> bool {
         self.result.is_some()
+    }
+    /// Ordering key for first-completed selection.
+    pub(crate) fn completion_key(&self) -> (Option<Instant>, u64) {
+        (self.completed_at, self.completed_seq)
     }
     pub(crate) fn poll_once(&mut self, cx: &mut std::task::Context<'_>) {
         if self.result.is_some() {
             return;
         }
         if let Some(fut) = &mut self.fut {
-            if let std::task::Poll::Ready(result) = fut.as_mut().poll(cx) {
+            let recorder = Arc::new(WakeRecorder {
+                parent: cx.waker().clone(),
+                last_wake: self.last_wake.clone(),
+            });
+            let waker = std::task::Waker::from(recorder);
+            let mut cx = std::task::Context::from_waker(&waker);
+            if let std::task::Poll::Ready(result) = fut.as_mut().poll(&mut cx) {
+                self.completed_at =
+                    Some(self.last_wake.lock().unwrap().unwrap_or_else(Instant::now));
+                self.completed_seq = next_completion_seq();
                 self.result = Some(result.map_err(|error| error.to_string()));
                 self.fut = None;
             }

@@ -127,8 +127,31 @@ impl std::fmt::Display for NoPendingChallenge {
 }
 
 struct Pending {
+    /// Unique per-request token: cleanup only ever removes
+    /// the pending entry this request published, never a
+    /// newer challenge that replaced it (challenge ids are
+    /// caller-visible and may repeat).
+    token: u64,
     challenge: VpnAuthChallenge,
     reply: oneshot::Sender<Result<VpnAuthResponse, CoreError>>,
+}
+
+/// RAII cleanup for a published challenge: if the waiting
+/// `request` future is dropped (task abort / cancellation)
+/// before complete/cancel/deadline resolves it, the pending
+/// slot is cleared instead of leaking a stale challenge
+/// that blocks every later request. Conditional on the
+/// request token, so dropping an old guard after a newer
+/// challenge was published cannot clear the new one.
+struct PendingGuard<'a> {
+    broker: &'a AuthChallengeBroker,
+    token: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.broker.clear_pending_if(self.token);
+    }
 }
 
 /// One endpoint's pending-challenge slot. The connect task
@@ -177,6 +200,16 @@ impl AuthChallengeBroker {
         if challenge.id.is_empty() {
             challenge.id = self.next_challenge_id();
         }
+        // Capture the deadline from this challenge before
+        // publishing: re-reading the slot afterwards could
+        // observe a newer challenge if this one completed
+        // and was replaced in between.
+        let deadline = challenge.deadline;
+        let token = {
+            let mut next = self.next_id.lock().unwrap();
+            *next += 1;
+            *next
+        };
         let (reply, wait) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap();
@@ -185,15 +218,16 @@ impl AuthChallengeBroker {
                     "VPN authentication challenge already pending for this endpoint",
                 ));
             }
-            *pending = Some(Pending { challenge, reply });
+            *pending = Some(Pending {
+                token,
+                challenge,
+                reply,
+            });
         }
-        let deadline = self
-            .pending
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|pending| pending.challenge.deadline)
-            .unwrap_or(0);
+        let _guard = PendingGuard {
+            broker: self,
+            token,
+        };
         let result = if deadline > 0 {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -203,7 +237,7 @@ impl AuthChallengeBroker {
             match tokio::time::timeout(std::time::Duration::from_secs(remaining), wait).await {
                 Ok(result) => result,
                 Err(_) => {
-                    self.clear_pending();
+                    self.clear_pending_if(token);
                     return Err(msg("VPN authentication challenge timed out"));
                 }
             }
@@ -216,8 +250,11 @@ impl AuthChallengeBroker {
         }
     }
 
-    fn clear_pending(&self) {
-        *self.pending.lock().unwrap() = None;
+    fn clear_pending_if(&self, token: u64) {
+        let mut slot = self.pending.lock().unwrap();
+        if slot.as_ref().is_some_and(|pending| pending.token == token) {
+            *slot = None;
+        }
     }
 
     /// Submit a response (daemon CompleteAuthChallenge).
@@ -337,6 +374,74 @@ mod tests {
         let error = waiter.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("cancelled"), "{error}");
         assert_eq!(broker.cancel(&pending.id), Err(NoPendingChallenge));
+    }
+
+    #[tokio::test]
+    async fn aborted_waiter_clears_pending() {
+        // Dropping/aborting the request future must not leak
+        // the pending slot: a later request can publish.
+        let broker = AuthChallengeBroker::new();
+        let waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.request(form_challenge()).await })
+        };
+        while !broker.has_pending() {
+            tokio::task::yield_now().await;
+        }
+        waiter.abort();
+        let _ = waiter.await;
+        assert!(!broker.has_pending());
+        // Slot is usable again.
+        let waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.request(form_challenge()).await })
+        };
+        let pending = loop {
+            if let Some(pending) = broker.pending() {
+                break pending;
+            }
+            tokio::task::yield_now().await;
+        };
+        broker
+            .complete(&pending.id, VpnAuthResponse::default())
+            .unwrap();
+        waiter.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_guard_does_not_clear_newer_challenge() {
+        // Old challenge completes, a new one is published,
+        // then the old request's guard drops (timeout/abort
+        // interleave): the new challenge must survive.
+        let broker = AuthChallengeBroker::new();
+        let (reply, _wait) = oneshot::channel();
+        *broker.pending.lock().unwrap() = Some(Pending {
+            token: 1,
+            challenge: form_challenge(),
+            reply,
+        });
+        let guard = PendingGuard {
+            broker: &broker,
+            token: 1,
+        };
+        // Old entry taken (complete), newer published.
+        broker.pending.lock().unwrap().take();
+        let (reply, _wait) = oneshot::channel();
+        let mut newer = form_challenge();
+        newer.id = "challenge-new".into();
+        *broker.pending.lock().unwrap() = Some(Pending {
+            token: 2,
+            challenge: newer,
+            reply,
+        });
+        drop(guard);
+        assert_eq!(
+            broker.pending().map(|pending| pending.id),
+            Some("challenge-new".to_string())
+        );
+        // Conditional clear with the matching token works.
+        broker.clear_pending_if(2);
+        assert!(!broker.has_pending());
     }
 
     #[tokio::test]
