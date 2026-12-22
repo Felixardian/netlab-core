@@ -278,7 +278,7 @@ fn validate_tls_fields(tls: &TlsOptions) -> Result<HelloParams, CoreError> {
     if tls.kernel_rx {
         bad.push("kernel_rx (kTLS)".into());
     }
-    if tls.fragment || tls.record_fragment {
+    if tls.fragment || tls.record_fragment || tls.disorder_fragment {
         // Fragmenting the hello would also break the v3 server's
         // single-frame ClientHello extraction.
         bad.push("fragment/record_fragment (ClientHello splitting)".into());

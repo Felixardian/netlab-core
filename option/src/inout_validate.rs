@@ -553,6 +553,8 @@ fn outbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
                 ("insecure_concurrency", Int),
                 ("extra_headers", Headers),
                 ("stream_receive_window", NumOrStr),
+                ("connection_receive_window", NumOrStr),
+                ("connection_rotation_interval", Dur),
                 ("udp_over_tcp", BoolOrObj),
                 ("quic", Bool),
                 ("quic_congestion_control", Str),

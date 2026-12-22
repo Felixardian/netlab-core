@@ -472,8 +472,12 @@ pub(crate) fn link_tls(link: &Link, mode: TlsMode) -> UiResult<Option<Object>> {
     if mode == TlsMode::Quic {
         return Ok(Some(options));
     }
-    if link.value(&["tls_fragment"]) == "true" {
-        options.set("fragment", Value::Bool(true));
+    match link.value(&["tls_fragment"]).as_str() {
+        "true" => options.set("fragment", Value::Bool(true)),
+        method @ ("segment" | "disorder" | "record") => {
+            options.set("fragment", Value::Str(method.to_string()))
+        }
+        _ => {}
     }
     if link.value(&["tls_record_fragment"]) == "true" {
         options.set("record_fragment", Value::Bool(true));

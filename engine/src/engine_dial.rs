@@ -143,6 +143,7 @@ impl Engine {
                 let route_tls = transport::tls::RouteTlsFragment {
                     fragment: target.meta.tls_fragment,
                     record_fragment: target.meta.tls_record_fragment,
+                    disorder_fragment: target.meta.tls_disorder_fragment,
                     fallback_delay: target.meta.tls_fragment_fallback_delay,
                     spoof: target.meta.tls_spoof.clone(),
                     spoof_method: target.meta.tls_spoof_method.clone(),
@@ -208,6 +209,7 @@ impl Engine {
         let route_tls = transport::tls::RouteTlsFragment {
             fragment: target.meta.tls_fragment,
             record_fragment: target.meta.tls_record_fragment,
+            disorder_fragment: target.meta.tls_disorder_fragment,
             fallback_delay: target.meta.tls_fragment_fallback_delay,
             spoof: target.meta.tls_spoof.clone(),
             spoof_method: target.meta.tls_spoof_method.clone(),

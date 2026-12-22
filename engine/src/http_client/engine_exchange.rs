@@ -208,6 +208,17 @@ impl Engine {
                 .http1_round_trip(transport, spec, resource_download)
                 .await;
         }
+        // connection_rotation_interval (managed_transport.go
+        // acquireEpoch): only https requests that do not
+        // require HTTP/1 rotate the transport epoch.
+        if let Some(interval) = client
+            .connection_rotation_interval
+            .as_deref()
+            .and_then(option::parse_duration)
+            .filter(|d| !d.is_zero())
+        {
+            transport.shared.rotate_if_due(interval, Instant::now());
+        }
         match client.version {
             0 | 2 => {
                 self.http2_round_trip(transport, spec, resource_download)

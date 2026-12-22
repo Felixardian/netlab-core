@@ -37,6 +37,16 @@ pub(crate) fn validate_apple_client(client: &HttpClient) -> Result<(), CoreError
             "disable_version_fallback is unsupported in Apple HTTP engine",
         ));
     }
+    if client
+        .connection_rotation_interval
+        .as_deref()
+        .and_then(option::parse_duration)
+        .is_some_and(|d| !d.is_zero())
+    {
+        return Err(msg(
+            "connection_rotation_interval is unsupported in Apple HTTP engine",
+        ));
+    }
     let quic = &client.quic;
     if quic.idle_timeout.is_some()
         || quic.keep_alive_period.is_some()
@@ -88,7 +98,7 @@ fn validate_apple_tls(tls: &option::TlsOptions) -> Result<(), CoreError> {
     {
         return Err(unsupported("client certificate"));
     }
-    if tls.fragment || tls.record_fragment {
+    if tls.fragment || tls.record_fragment || tls.disorder_fragment {
         return Err(unsupported("tls fragment"));
     }
     if tls.kernel_tx || tls.kernel_rx {

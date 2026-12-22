@@ -205,9 +205,14 @@ pub struct TlsOptions {
     pub client_certificate_path: String,
     pub client_key: Vec<String>,
     pub client_key_path: String,
+    /// option/tls.go TLSFragment method, split into mutually
+    /// exclusive flags: fragment = "segment" (or legacy
+    /// true), record_fragment = "record" (or legacy
+    /// record_fragment), disorder_fragment = "disorder".
     pub fragment: bool,
     pub fragment_fallback_delay: String,
     pub record_fragment: bool,
+    pub disorder_fragment: bool,
     pub spoof: String,
     pub spoof_method: String,
     pub kernel_tx: bool,
@@ -1394,6 +1399,32 @@ pub(crate) fn parse_network_bytes(v: &Value) -> Option<u64> {
     s.parse::<f64>().ok().map(|n| n as u64)
 }
 
+/// badoption.Duration field: string ("30s") or number
+/// (nanoseconds). Returns the normalized string form;
+/// zero is kept (callers decide whether 0 means unset).
+pub(crate) fn parse_duration_field(
+    obj: &Map<String, Value>,
+    field: &str,
+    what: &str,
+) -> Result<Option<String>, ConfigError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            if parse_duration(text).is_none() {
+                return Err(invalid(format!("{what}: invalid {field}: {text}")));
+            }
+            Ok(Some(text.clone()))
+        }
+        Some(Value::Number(number)) => {
+            let nanos = number
+                .as_u64()
+                .ok_or_else(|| invalid(format!("{what}: invalid {field}: {number}")))?;
+            Ok(Some(format!("{nanos}ns")))
+        }
+        Some(_) => Err(invalid(format!("{what}: invalid {field}"))),
+    }
+}
+
 pub(crate) fn parse_quic(obj: &Map<String, Value>, what: &str) -> Result<QuicOptions, ConfigError> {
     for field in ["idle_timeout", "keep_alive_period"] {
         if let Some(v) = get_str(obj, field) {
@@ -1732,6 +1763,7 @@ pub(crate) fn parse_tls(
         fragment: false,
         fragment_fallback_delay: get_str(tls, "fragment_fallback_delay").unwrap_or_default(),
         record_fragment: false,
+        disorder_fragment: false,
         spoof: get_str(tls, "spoof").unwrap_or_default(),
         spoof_method: get_str(tls, "spoof_method").unwrap_or_default(),
         kernel_tx: get_bool(tls, "kernel_tx"),
@@ -1743,10 +1775,7 @@ pub(crate) fn parse_tls(
     };
     // TLSFragment unmarshal + mergeRecordFragment
     // (option/tls.go): record_fragment true with a non-empty
-    // fragment method is mutually exclusive; disorder has no
-    // transport implementation and errors explicitly instead
-    // of being silently dropped (same as provider
-    // override_tls).
+    // fragment method is mutually exclusive.
     let mut fragment_method = "";
     match tls.get("fragment") {
         Some(Value::Bool(true)) => fragment_method = "segment",
@@ -1755,11 +1784,7 @@ pub(crate) fn parse_tls(
             "" => {}
             "segment" => fragment_method = "segment",
             "record" => fragment_method = "record",
-            "disorder" => {
-                return Err(invalid(format!(
-                    "{what} tls: fragment disorder unimplemented"
-                )))
-            }
+            "disorder" => fragment_method = "disorder",
             other => {
                 return Err(invalid(format!(
                     "{what} tls: unknown TLS fragment method: {other}"
@@ -1782,6 +1807,7 @@ pub(crate) fn parse_tls(
     }
     out.fragment = fragment_method == "segment";
     out.record_fragment = fragment_method == "record";
+    out.disorder_fragment = fragment_method == "disorder";
     if !["", "go", "apple", "windows"].contains(&out.engine.as_str()) {
         return Err(invalid(format!(
             "{what} tls: unknown engine: {}",
@@ -3104,6 +3130,98 @@ mod tests {
         .to_string();
         assert!(err.contains("invalid update_interval: 10x"), "{err}");
         assert!(!err.contains("unknown rule-set"), "{err}");
+    }
+
+    #[test]
+    fn beta4_rotation_and_disorder_fragment_parse() {
+        // http_client + naive connection_rotation_interval,
+        // naive stream/connection receive windows (stream is
+        // retained upstream, connection added), tls fragment
+        // disorder, route tls_fragment disorder.
+        let options = parse(
+            r#"{
+              "http_clients":[{"tag":"h","version":2,
+                "connection_rotation_interval":"5m"}],
+              "outbounds":[
+                {"type":"naive","tag":"n","server":"example.com","server_port":443,
+                 "stream_receive_window":"1 MB",
+                 "connection_receive_window":"2 MB",
+                 "connection_rotation_interval":"10m",
+                 "quic_session_receive_window":"3 MB",
+                 "tls":{"enabled":true,"server_name":"example.com"}},
+                {"type":"trojan","tag":"t","server":"example.com",
+                 "server_port":443,"password":"x",
+                 "tls":{"enabled":true,"fragment":"disorder"}},
+                {"type":"direct","tag":"direct"}],
+              "route":{"rules":[
+                {"action":"route-options","tls_fragment":"disorder"}],
+                "final":"direct"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            options.http_clients[0]
+                .connection_rotation_interval
+                .as_deref(),
+            Some("5m")
+        );
+        let crate::OutboundKind::Naive {
+            stream_receive_window,
+            connection_receive_window,
+            connection_rotation_interval,
+            quic_session_receive_window,
+            ..
+        } = &options.outbounds[0].kind
+        else {
+            panic!("expected naive outbound");
+        };
+        assert_eq!(*stream_receive_window, Some(1_000_000));
+        assert_eq!(*connection_receive_window, Some(2_000_000));
+        assert_eq!(connection_rotation_interval.as_deref(), Some("10m"));
+        assert_eq!(*quic_session_receive_window, Some(3_000_000));
+        let crate::OutboundKind::Trojan { tls, .. } = &options.outbounds[1].kind else {
+            panic!("expected trojan outbound");
+        };
+        let tls = tls.as_ref().unwrap();
+        assert!(tls.disorder_fragment && !tls.fragment && !tls.record_fragment);
+        let crate::Rule::Default { action, .. } = &options.route.rules[0] else {
+            panic!("expected default rule");
+        };
+        let crate::RuleAction::RouteOptions { options: fields } = action else {
+            panic!("expected route-options action");
+        };
+        assert!(fields.tls_disorder_fragment && !fields.tls_fragment);
+
+        // Legacy forms: fragment true = segment,
+        // record_fragment merges to record, both together
+        // (and tls_fragment + tls_record_fragment) error.
+        let legacy = parse(
+            r#"{"outbounds":[{"type":"trojan","tag":"t","server":"example.com",
+              "server_port":443,"password":"x",
+              "tls":{"enabled":true,"fragment":true}}]}"#,
+        )
+        .unwrap();
+        let crate::OutboundKind::Trojan { tls, .. } = &legacy.outbounds[0].kind else {
+            panic!("expected trojan outbound");
+        };
+        assert!(tls.as_ref().unwrap().fragment);
+        for bad in [
+            r#"{"outbounds":[{"type":"trojan","tag":"t","server":"example.com",
+              "server_port":443,"password":"x","tls":{"enabled":true,
+              "fragment":"disorder","record_fragment":true}}]}"#,
+            r#"{"outbounds":[{"type":"direct","tag":"d"}],
+              "route":{"rules":[{"action":"route-options",
+              "tls_fragment":"disorder","tls_record_fragment":true}],
+              "final":"d"}}"#,
+            // connection_rotation_interval requires HTTP/2 or 3.
+            r#"{"http_clients":[{"tag":"h","version":1,
+              "connection_rotation_interval":"5m"}],
+              "outbounds":[{"type":"direct","tag":"d"}]}"#,
+            r#"{"outbounds":[{"type":"trojan","tag":"t","server":"example.com",
+              "server_port":443,"password":"x","tls":{"enabled":true,
+              "fragment":"bogus"}}]}"#,
+        ] {
+            assert!(parse(bad).is_err(), "expected parse error: {bad}");
+        }
     }
 
     #[test]

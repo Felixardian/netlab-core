@@ -909,6 +909,11 @@ pub struct HttpClient {
     pub version: i64,
     pub disable_version_fallback: bool,
     pub headers: Vec<(String, String)>,
+    /// option/http.go ConnectionRotationInterval: pooled
+    /// HTTP/2/3 connections are retired once the transport
+    /// epoch reaches this age (0/unset = never); HTTP/1
+    /// rejects a non-zero value at decode.
+    pub connection_rotation_interval: Option<String>,
     /// HTTP2Options + QUICOptions flattened (option/http.go);
     /// which fields are accepted depends on `version`.
     pub quic: QuicOptions,
@@ -939,6 +944,10 @@ impl HttpClient {
             && self.version == 0
             && !self.disable_version_fallback
             && self.headers.is_empty()
+            && self
+                .connection_rotation_interval
+                .as_deref()
+                .is_none_or(|v| parse_duration(v).is_none_or(|d| d.is_zero()))
             && self.quic.idle_timeout.is_none()
             && self.quic.keep_alive_period.is_none()
             && self.quic.stream_receive_window.is_none()
@@ -992,6 +1001,7 @@ fn parse_http_client_object(
         "version",
         "disable_version_fallback",
         "headers",
+        "connection_rotation_interval",
         "idle_timeout",
         "keep_alive_period",
         "stream_receive_window",
@@ -1040,12 +1050,26 @@ fn parse_http_client_object(
             return Err(invalid(format!("{what}: unknown field \"{field}\"")));
         }
     }
+    let connection_rotation_interval =
+        crate::parse_duration_field(obj, "connection_rotation_interval", what)?;
+    if version == 1
+        && connection_rotation_interval
+            .as_deref()
+            .and_then(parse_duration)
+            .is_some_and(|d| !d.is_zero())
+    {
+        // option/http.go unmarshalVersionOptions.
+        return Err(invalid(
+            "connection_rotation_interval requires HTTP/2 or HTTP/3",
+        ));
+    }
     Ok(HttpClient {
         tag: if require_tag { tag } else { String::new() },
         engine,
         version,
         disable_version_fallback: get_bool(obj, "disable_version_fallback"),
         headers: parse_headers(obj, what)?,
+        connection_rotation_interval,
         quic: parse_quic(obj, what)?,
         tls: parse_tls(obj, what)?,
         detour: get_str(obj, "detour").filter(|s| !s.is_empty()),

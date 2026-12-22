@@ -127,13 +127,12 @@ impl RoutePlan {
         if options.udp_timeout.is_some() {
             target.meta.udp_timeout = options.udp_timeout;
         }
-        if options.tls_fragment {
-            target.meta.tls_fragment = true;
-            if options.tls_fragment_fallback_delay.is_some() {
-                target.meta.tls_fragment_fallback_delay = options.tls_fragment_fallback_delay;
-            }
+        if options.tls_fragment || options.tls_record_fragment || options.tls_disorder_fragment {
+            target.meta.tls_fragment = options.tls_fragment;
+            target.meta.tls_record_fragment = options.tls_record_fragment;
+            target.meta.tls_disorder_fragment = options.tls_disorder_fragment;
+            target.meta.tls_fragment_fallback_delay = options.tls_fragment_fallback_delay;
         }
-        target.meta.tls_record_fragment |= options.tls_record_fragment;
         if options.tls_spoof.is_some() {
             target.meta.tls_spoof = options.tls_spoof.clone();
             target.meta.tls_spoof_method = options.tls_spoof_method.clone();

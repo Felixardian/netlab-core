@@ -390,6 +390,11 @@ pub enum OutboundKind {
         insecure_concurrency: i64,
         extra_headers: Vec<(String, String)>,
         stream_receive_window: Option<u64>,
+        connection_receive_window: Option<u64>,
+        /// option/naive.go ConnectionRotationInterval: pooled
+        /// h2/h3 connections stop taking new streams once
+        /// this old (0/unset = never).
+        connection_rotation_interval: Option<String>,
         udp_over_tcp_enabled: bool,
         udp_over_tcp_version: i64,
         quic: bool,
@@ -1355,6 +1360,8 @@ fn parse_outbound_kind(
                 "insecure_concurrency",
                 "extra_headers",
                 "stream_receive_window",
+                "connection_receive_window",
+                "connection_rotation_interval",
                 "udp_over_tcp",
                 "quic",
                 "quic_congestion_control",
@@ -1402,7 +1409,7 @@ fn parse_outbound_kind(
             if !tls_ref.client_key.is_empty() || !tls_ref.client_key_path.is_empty() {
                 bad_tls.push("client_key is not supported on naive outbound");
             }
-            if tls_ref.fragment || tls_ref.record_fragment {
+            if tls_ref.fragment || tls_ref.record_fragment || tls_ref.disorder_fragment {
                 bad_tls.push("fragment is not supported on naive outbound");
             }
             if tls_ref.kernel_tx || tls_ref.kernel_rx {
@@ -1454,6 +1461,12 @@ fn parse_outbound_kind(
                     .unwrap_or(0),
                 extra_headers,
                 stream_receive_window: window("stream_receive_window")?,
+                connection_receive_window: window("connection_receive_window")?,
+                connection_rotation_interval: crate::parse_duration_field(
+                    obj,
+                    "connection_rotation_interval",
+                    "naive outbound",
+                )?,
                 udp_over_tcp_enabled: uot_enabled,
                 udp_over_tcp_version: uot_version,
                 quic: get_bool(obj, "quic"),

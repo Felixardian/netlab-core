@@ -206,3 +206,25 @@ fn response_body_cap_enforced() {
     let header = format!("{:x}\r\n", super::MAX_HTTP_RESPONSE_BODY + 1);
     assert!(super::decode_chunked(header.as_bytes()).is_none());
 }
+
+#[test]
+fn connection_rotation_epoch_retires_pools() {
+    // managed_transport.go acquireEpoch: first rotating
+    // request arms the deadline, requests before it keep
+    // the epoch, the first at/after it retires pooled
+    // connections and starts a fresh epoch.
+    let shared = super::SharedHttpTransport::new();
+    let start = std::time::Instant::now();
+    let interval = std::time::Duration::from_secs(60);
+    assert!(!shared.rotate_if_due(interval, start));
+    assert!(!shared.rotate_if_due(interval, start + std::time::Duration::from_secs(59)));
+    assert!(shared.rotate_if_due(interval, start + interval));
+    assert!(!shared.rotate_if_due(
+        interval,
+        start + interval + std::time::Duration::from_secs(1)
+    ));
+    // Zero interval never rotates.
+    let shared = super::SharedHttpTransport::new();
+    assert!(!shared.rotate_if_due(std::time::Duration::ZERO, start));
+    assert!(shared.state.lock().unwrap().epoch_deadline.is_none());
+}

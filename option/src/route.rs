@@ -128,9 +128,13 @@ pub struct RouteOptionsFields {
     pub udp_disable_domain_unmapping: bool,
     pub udp_connect: bool,
     pub udp_timeout: Option<std::time::Duration>,
+    /// option/rule_action.go TLSFragment method split into
+    /// mutually exclusive flags (segment/record/disorder),
+    /// legacy tls_record_fragment merged into record.
     pub tls_fragment: bool,
     pub tls_fragment_fallback_delay: Option<std::time::Duration>,
     pub tls_record_fragment: bool,
+    pub tls_disorder_fragment: bool,
     pub tls_spoof: Option<String>,
     pub tls_spoof_method: Option<String>,
 }
@@ -161,13 +165,14 @@ impl RouteOptionsFields {
         if other.udp_timeout.is_some() {
             self.udp_timeout = other.udp_timeout;
         }
-        if other.tls_fragment {
-            self.tls_fragment = true;
-            if other.tls_fragment_fallback_delay.is_some() {
-                self.tls_fragment_fallback_delay = other.tls_fragment_fallback_delay;
-            }
+        // route/route.go: a set TLSFragment replaces the
+        // earlier method wholesale (not OR-ed per flag).
+        if other.tls_fragment || other.tls_record_fragment || other.tls_disorder_fragment {
+            self.tls_fragment = other.tls_fragment;
+            self.tls_record_fragment = other.tls_record_fragment;
+            self.tls_disorder_fragment = other.tls_disorder_fragment;
+            self.tls_fragment_fallback_delay = other.tls_fragment_fallback_delay;
         }
-        self.tls_record_fragment |= other.tls_record_fragment;
         if other.tls_spoof.is_some() {
             self.tls_spoof = other.tls_spoof.clone();
             self.tls_spoof_method = other.tls_spoof_method.clone();
@@ -544,6 +549,40 @@ fn parse_action(
                     return Err(invalid(format!("tls_spoof: unknown method: {method}")));
                 }
             }
+            // option/rule_action.go: tls_fragment is a
+            // TLSFragment (bool legacy true = segment, or
+            // segment/disorder/record), tls_record_fragment
+            // merges into record and is mutually exclusive
+            // with a non-empty method (mergeRecordFragment).
+            let mut fragment_method = "";
+            match obj.get("tls_fragment") {
+                Some(Value::Bool(true)) => fragment_method = "segment",
+                Some(Value::Bool(false)) | Some(Value::Null) | None => {}
+                Some(Value::String(method)) => match method.as_str() {
+                    "" => {}
+                    "segment" => fragment_method = "segment",
+                    "disorder" => fragment_method = "disorder",
+                    "record" => fragment_method = "record",
+                    other => {
+                        return Err(invalid(format!(
+                            "route rule action: unknown TLS fragment method: {other}"
+                        )))
+                    }
+                },
+                Some(_) => {
+                    return Err(invalid(
+                        "route rule action: tls_fragment must be a boolean or method string",
+                    ))
+                }
+            }
+            if get_bool(obj, "tls_record_fragment") {
+                if !fragment_method.is_empty() {
+                    return Err(invalid(
+                        "`tls_fragment` and `tls_record_fragment` are mutually exclusive",
+                    ));
+                }
+                fragment_method = "record";
+            }
             Ok(RouteOptionsFields {
                 override_address: get_str(obj, "override_address").filter(|v| !v.is_empty()),
                 override_port: get_u16(obj, "override_port").unwrap_or(0),
@@ -552,9 +591,10 @@ fn parse_action(
                 udp_disable_domain_unmapping: get_bool(obj, "udp_disable_domain_unmapping"),
                 udp_connect: get_bool(obj, "udp_connect"),
                 udp_timeout: duration("udp_timeout")?,
-                tls_fragment: get_bool(obj, "tls_fragment"),
+                tls_fragment: fragment_method == "segment",
                 tls_fragment_fallback_delay: duration("tls_fragment_fallback_delay")?,
-                tls_record_fragment: get_bool(obj, "tls_record_fragment"),
+                tls_record_fragment: fragment_method == "record",
+                tls_disorder_fragment: fragment_method == "disorder",
                 tls_spoof,
                 tls_spoof_method,
             })
