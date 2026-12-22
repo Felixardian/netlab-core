@@ -1015,10 +1015,58 @@ pub(crate) async fn h2_client(
     idle_timeout: &str,
     ping_timeout: &str,
 ) -> Result<h2::client::SendRequest<bytes::Bytes>, CoreError> {
-    let (send_request, connection) = h2::client::handshake(stream)
-        .await
-        .map_err(|e| msg(format!("http2 handshake: {e}")))?;
+    h2_client_with_timeout(
+        stream,
+        idle_timeout,
+        ping_timeout,
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn h2_client_with_timeout(
+    stream: BoxStream,
+    idle_timeout: &str,
+    ping_timeout: &str,
+    handshake_timeout: std::time::Duration,
+) -> Result<h2::client::SendRequest<bytes::Bytes>, CoreError> {
+    // C-TR-2: bound the h2 handshake (server SETTINGS) by
+    // the official TCPTimeout; a peer that stalls after
+    // TLS otherwise hangs the dial forever (grpc-go
+    // MinConnectTimeout bounds the same phase upstream).
+    let (send_request, connection) =
+        tokio::time::timeout(handshake_timeout, h2::client::handshake(stream))
+            .await
+            .map_err(|_| msg("http2 handshake timeout"))?
+            .map_err(|e| msg(format!("http2 handshake: {e}")))?;
     let mut connection = connection;
+    let mut ping_pong = connection.ping_pong();
+    if idle_timeout.is_empty() {
+        // The h2 handshake only sends the client preface;
+        // neither it nor ready() waits for the server
+        // SETTINGS. A PING ack proves the peer is actually
+        // speaking h2 (grpc-go MinConnectTimeout bounds
+        // the same establishment phase); without it a
+        // stalled peer hangs the first stream forever.
+        // With idle_timeout set, the keepalive loop below
+        // owns ping_pong and bounds stalls instead.
+        if let Some(mut probe) = ping_pong.take() {
+            let driver = runtime::spawn_scoped(async move {
+                let _ = connection.await;
+            });
+            let result =
+                tokio::time::timeout(handshake_timeout, probe.ping(h2::Ping::opaque())).await;
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(msg(format!("http2 handshake: {e}"))),
+                Err(_) => {
+                    driver.abort();
+                    return Err(msg("http2 handshake timeout"));
+                }
+            }
+            return Ok(send_request);
+        }
+    }
     if !idle_timeout.is_empty() {
         // keepalive.ClientParameters approximation: PING every
         // idle_timeout, close if no ack within ping_timeout.
@@ -1031,7 +1079,7 @@ pub(crate) async fn h2_client(
                 .ok_or_else(|| msg("transport: invalid ping_timeout"))?
         };
         runtime::spawn_scoped(async move {
-            let mut ping_pong = match connection.ping_pong() {
+            let mut ping_pong = match ping_pong {
                 Some(pp) => pp,
                 None => {
                     let _ = connection.await;
@@ -2074,6 +2122,25 @@ mod grpc_path_tests {
         assert_eq!(super::grpc_path(""), "//Tun");
         assert_eq!(super::grpc_path("GunService"), "/GunService/Tun");
         assert_eq!(super::grpc_path("custom"), "/custom/Tun");
+    }
+}
+
+#[cfg(test)]
+mod h2_timeout_tests {
+    #[tokio::test]
+    async fn h2_handshake_times_out_on_stalled_peer() {
+        // C-TR-2: peer never sends SETTINGS.
+        let (client_side, _server_side) = tokio::io::duplex(64 * 1024);
+        let err = super::h2_client_with_timeout(
+            Box::pin(client_side),
+            "",
+            "",
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("handshake timeout"), "{err}");
     }
 }
 

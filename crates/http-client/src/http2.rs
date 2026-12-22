@@ -127,10 +127,14 @@ pub(crate) async fn http2_round_trip_inner(
                         client.quic.max_concurrent_streams.min(u32::MAX as i64) as u32,
                     );
                 }
-                let (send_request, mut connection) = builder
-                    .handshake(stream)
-                    .await
-                    .map_err(|e| H2Error::Other(msg(format!("http2 handshake: {e}"))))?;
+                // C-TR-2: bound the h2 handshake by the
+                // official TCPTimeout (15s); a peer stalling
+                // after TLS otherwise hangs the fetch forever.
+                let (send_request, mut connection) =
+                    tokio::time::timeout(Duration::from_secs(15), builder.handshake(stream))
+                        .await
+                        .map_err(|_| H2Error::Other(msg("http2 handshake timeout")))?
+                        .map_err(|e| H2Error::Other(msg(format!("http2 handshake: {e}"))))?;
                 // HTTP2Options keep_alive_period /
                 // idle_timeout (Go SendPingTimeout /
                 // PingTimeout): ping on the period, close
@@ -142,11 +146,38 @@ pub(crate) async fn http2_round_trip_inner(
                     .as_deref()
                     .and_then(option::parse_duration)
                     .filter(|d| !d.is_zero());
-                let ping_pong = keep_alive_period.and_then(|_| connection.ping_pong());
+                let ping_pong = connection.ping_pong();
+                let (ping_pong, probe) = if keep_alive_period.is_some() {
+                    (ping_pong, None)
+                } else {
+                    (None, ping_pong)
+                };
                 let connection_task = runtime::spawn_scoped(async move {
                     let _ = connection.await;
                 });
                 let abort_handle = connection_task.abort_handle();
+                // C-TR-2: the h2 handshake only sends the
+                // client preface; a PING ack proves the peer
+                // speaks h2 within TCPTimeout instead of
+                // hanging the fetch on a stalled peer.
+                if let Some(mut probe) = probe {
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        probe.ping(h2::Ping::opaque()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            connection_task.abort();
+                            return Err(H2Error::Other(msg(format!("http2 handshake: {e}"))));
+                        }
+                        Err(_) => {
+                            connection_task.abort();
+                            return Err(H2Error::Other(msg("http2 handshake timeout")));
+                        }
+                    }
+                }
                 if let (Some(period), Some(mut ping_pong)) = (keep_alive_period, ping_pong) {
                     let pong_timeout = client
                         .quic
