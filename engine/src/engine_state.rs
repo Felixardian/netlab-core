@@ -129,20 +129,6 @@ pub struct Engine {
     pub(crate) group_connections: Mutex<HashMap<String, Vec<GroupConnection>>>,
     pub(crate) dns_state: dns::DnsState,
     pub(crate) anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
-    /// Engine-wide urltest probe gate (official batch
-    /// concurrency 10, protocol/group/urltest.go): shared by
-    /// urltest loops, clash group delay and provider health
-    /// checks, which previously each ran their own pool of 10
-    /// and stacked to 30+ concurrent fresh handshakes.
-    pub(crate) probe_gate: Arc<tokio::sync::Semaphore>,
-    /// Per-detour probe gates: members sharing one detour
-    /// (front proxy) probe at most 2 at a time. Every detour
-    /// probe is a fresh CONNECT + node handshake through the
-    /// single front proxy; a flat batch of 10 (times stacked
-    /// pools) EOFs the front and races Vision splice switches
-    /// on the node servers, while pooled protocols (AnyTLS)
-    /// and non-detour probes stay fine.
-    pub(crate) probe_detour_gates: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     pub(crate) mux_clients: Mutex<HashMap<String, Arc<transport::mux::MuxClient>>>,
     pub(crate) vless_encryption:
         Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessEncryption>>>>,

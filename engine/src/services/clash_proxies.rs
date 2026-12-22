@@ -313,18 +313,15 @@ impl Engine {
             self.respond_error(stream, api, 400, "Body invalid").await;
             return;
         };
-        if timeout_ms <= 0 {
-            self.respond_error(stream, api, 504, "Timeout").await;
-            return;
-        }
+        // An expired panel timeout is an already-cancelled
+        // overall context upstream: the batch returns an
+        // empty result without deleting history, not a 504.
+        let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
         // urltest/loadbalance groups probe their configured
         // link (their URLTest(ctx)); selector groups probe
         // the query url.
         let url = self.group_test_link(name).unwrap_or(url);
-        match self
-            .group_delay_check(name, &url, Duration::from_millis(timeout_ms as u64))
-            .await
-        {
+        match self.group_delay_check(name, &url, timeout).await {
             Ok(delays) => {
                 self.respond_json(stream, api, 200, json!(delays)).await;
             }
@@ -357,15 +354,9 @@ impl Engine {
         }
         let timeout = Duration::from_millis(timeout_ms as u64);
         let started = Instant::now();
-        // Same probe gates as batch probing (engine-wide 10,
-        // 2 per detour front): a panel single-node test must
-        // not stack on top of a running batch through the
-        // same front proxy.
-        let mut _detour_permits = Vec::new();
-        for gate in self.probe_detour_gates(name) {
-            _detour_permits.push(gate.acquire_owned().await.ok());
-        }
-        let _permit = self.probe_gate.clone().acquire_owned().await.ok();
+        // No probe gates upstream: getProxyDelay runs
+        // urltest.URLTest directly under the panel timeout
+        // (warm-up included for multiplex outbounds).
         match self.probe_timeout(name, &url, timeout).await {
             Ok(delay) => {
                 self.manual_delays

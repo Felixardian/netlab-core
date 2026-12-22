@@ -114,8 +114,6 @@ impl Engine {
             group_connections: Mutex::new(HashMap::new()),
             dns_state: dns::DnsState::new(),
             anytls_clients: Mutex::new(HashMap::new()),
-            probe_gate: Arc::new(tokio::sync::Semaphore::new(10)),
-            probe_detour_gates: Mutex::new(HashMap::new()),
             mux_clients: Mutex::new(HashMap::new()),
             vless_encryption: Mutex::new(HashMap::new()),
             vless_decryption: Mutex::new(HashMap::new()),
