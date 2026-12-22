@@ -1054,26 +1054,20 @@ fn disorder_restore_ttl(
 }
 
 /// True while bytes are still queued unsent on the socket
-/// (TCP_INFO tcpi_notsent_bytes, wait_linux.go waitForSend).
-/// Other platforms report false, like the upstream stub.
+/// (SIOCOUTQ unsent send-buffer bytes, wait_linux.go
+/// waitForSend's tcpi_notsent_bytes check; libc has no
+/// tcp_info on Android, and the kernel struct layout is
+/// not stable across the two). Other platforms report
+/// false, like the upstream stub.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn disorder_send_pending(fd: Option<i32>) -> std::io::Result<bool> {
     let Some(fd) = fd else { return Ok(false) };
-    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            &mut info as *mut libc::tcp_info as *mut libc::c_void,
-            &mut len,
-        )
-    };
+    let mut unsent: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(fd, libc::SIOCOUTQ, &mut unsent) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(info.tcpi_notsent_bytes != 0)
+    Ok(unsent != 0)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
