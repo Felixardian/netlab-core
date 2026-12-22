@@ -2199,3 +2199,35 @@ async fn ccm_ocm_usage_accounting_and_ocm_websocket() {
     assert_eq!(combination["total"]["output_tokens"], 10);
     assert_eq!(combination["by_user"]["alice"]["request_count"], 1);
 }
+
+/// B-S1: adapter/service/manager.go Create rejects a
+/// duplicate service tag ("duplicate service tag: <tag>").
+/// Empty tags default to the index first, so an explicit
+/// "1" collides with a following untagged service.
+#[test]
+fn duplicate_service_tag_rejected() {
+    let err = option::parse(
+        r#"{"services":[
+             {"type":"api","tag":"api","listen":"127.0.0.1","listen_port":0},
+             {"type":"api","tag":"api","listen":"127.0.0.1","listen_port":0}
+           ],
+           "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate service tag: api"),
+        "{err}"
+    );
+    let err = option::parse(
+        r#"{"services":[
+             {"type":"api","tag":"1","listen":"127.0.0.1","listen_port":0},
+             {"type":"api","listen":"127.0.0.1","listen_port":0}
+           ],
+           "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate service tag: 1"),
+        "{err}"
+    );
+}

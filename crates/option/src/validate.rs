@@ -44,6 +44,14 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             problems.push(format!("duplicate outbound tag: {}", endpoint.tag));
         }
     }
+    // adapter/service/manager.go Create: duplicate service
+    // tag errors, including two empty tags.
+    let mut service_tags = HashSet::new();
+    for service in &options.services {
+        if !service_tags.insert(service.tag.clone()) {
+            problems.push(format!("duplicate service tag: {}", service.tag));
+        }
+    }
     let mut provider_tags = HashSet::new();
     for provider in &options.providers {
         if !provider_tags.insert(provider.tag.clone()) {
