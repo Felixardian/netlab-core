@@ -23,8 +23,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Mixed inbound: first byte 0x05 = SOCKS5, otherwise HTTP
-/// (`protocol/mixed/inbound.go`).
+/// Mixed inbound: first byte 0x04 = SOCKS4/4a, 0x05 =
+/// SOCKS5, otherwise HTTP (`protocol/mixed/inbound.go`
+/// dispatches on the SOCKS version byte; D-01).
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_mixed(
     engine: Arc<dyn DialContext>,
@@ -40,7 +41,9 @@ pub async fn handle_mixed(
     let mut first = [0u8; 1];
     stream.read_exact(&mut first).await?;
     let stream = prefixed(first.to_vec(), stream);
-    if first[0] == 0x05 {
+    if first[0] == 0x04 {
+        handle_socks4(engine, stream, inbound_tag, source, domain_resolver).await
+    } else if first[0] == 0x05 {
         handle_socks5(
             engine,
             stream,

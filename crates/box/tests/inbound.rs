@@ -1445,3 +1445,58 @@ async fn shadowsocks_detour_via_http_connect_front() {
         b"hello detour ss"
     );
 }
+
+/// D-01: the mixed inbound dispatches SOCKS4/4a (first byte
+/// 0x04) as well as SOCKS5/HTTP, like official
+/// protocol/mixed/inbound.go; previously 0x04 fell into the
+/// HTTP parser and the connection died.
+#[tokio::test]
+async fn mixed_inbound_dispatches_socks4_and_4a() {
+    let echo = echo_server().await;
+    let (_engine, addrs) = start(
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .await;
+    let proxy = addrs["in"];
+    // SOCKS4 CONNECT to 127.0.0.1:echo, empty userid.
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    let mut req = vec![0x04, 0x01];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    req.extend_from_slice(&[127, 0, 0, 1, 0x00]);
+    stream.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 8];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stream.read_exact(&mut reply),
+    )
+    .await
+    .expect("socks4 reply through mixed inbound")
+    .unwrap();
+    assert_eq!(reply[1], 0x5a, "socks4 granted: {reply:?}");
+    stream.write_all(b"socks4-mixed").await.unwrap();
+    let mut got = [0u8; 12];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"socks4-mixed");
+    drop(stream);
+    // SOCKS4a: 0.0.0.1 marker + domain after the userid.
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    let mut req = vec![0x04, 0x01];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    req.extend_from_slice(&[0, 0, 0, 1, 0x00]);
+    req.extend_from_slice(b"localhost\x00");
+    stream.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 8];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stream.read_exact(&mut reply),
+    )
+    .await
+    .expect("socks4a reply through mixed inbound")
+    .unwrap();
+    assert_eq!(reply[1], 0x5a, "socks4a granted: {reply:?}");
+    stream.write_all(b"socks4a-mixed").await.unwrap();
+    let mut got = [0u8; 13];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"socks4a-mixed");
+}
