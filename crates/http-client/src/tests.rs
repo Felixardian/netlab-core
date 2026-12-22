@@ -174,3 +174,28 @@ fn h3_pool_key_consistency_and_broken_eviction() {
     assert!(pool.contains_key("https://example.com.evil:443|leaf-a"));
     assert!(pool.contains_key("https://other.example:443|leaf-a"));
 }
+
+#[test]
+fn h3_stream_window_does_not_write_connection_window() {
+    // B-H2: official NewQUICConfig maps the two windows
+    // independently; stream-only config must leave the
+    // connection window at the quinn default.
+    let client = |json: &str| {
+        let options = option::parse(&format!(
+            r#"{{"http_clients":[{{"tag":"a","version":3,{json}}}]}}"#
+        ))
+        .unwrap();
+        options.http_clients[0].clone()
+    };
+    let (stream, connection) =
+        super::h3_receive_windows(&client(r#""stream_receive_window":1048576"#));
+    assert_eq!(stream.map(|w| w.into_inner()), Some(1048576));
+    assert_eq!(connection, None);
+    let (stream, connection) = super::h3_receive_windows(&client(
+        r#""stream_receive_window":1048576,"connection_receive_window":4194304"#,
+    ));
+    assert_eq!(stream.map(|w| w.into_inner()), Some(1048576));
+    assert_eq!(connection.map(|w| w.into_inner()), Some(4194304));
+    let (stream, connection) = super::h3_receive_windows(&client(r#""version":3"#));
+    assert_eq!((stream, connection), (None, None));
+}

@@ -203,6 +203,28 @@ pub(crate) async fn http3_session(
     Ok(session)
 }
 
+/// (stream, connection) receive windows from QUICOptions.
+/// Official NewQUICConfig maps stream_receive_window only
+/// to Initial/MaxStreamReceiveWindow and
+/// connection_receive_window only to
+/// Initial/MaxConnectionReceiveWindow; the stream value
+/// must not leak into the connection window (B-H2).
+pub(crate) fn h3_receive_windows(
+    client: &HttpClient,
+) -> (Option<quinn::VarInt>, Option<quinn::VarInt>) {
+    let stream = client
+        .quic
+        .stream_receive_window
+        .filter(|w| *w > 0)
+        .map(|w| quinn::VarInt::from_u64(w.min(u32::MAX as u64)).unwrap_or(quinn::VarInt::MAX));
+    let connection = client
+        .quic
+        .connection_receive_window
+        .filter(|w| *w > 0)
+        .map(|w| quinn::VarInt::from_u64(w).unwrap_or(quinn::VarInt::MAX));
+    (stream, connection)
+}
+
 /// QUIC dial for HTTP/3 (http3_transport.go Dial): UDP
 /// through the detour packet connection, or a protected
 /// direct UDP socket with the client's dialer options.
@@ -222,14 +244,12 @@ pub(crate) async fn http3_dial(
     let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport_config = quinn::TransportConfig::default();
     // QUICOptions (http3_transport.go NewQUICConfig).
-    if let Some(window) = client.quic.stream_receive_window.filter(|w| *w > 0) {
-        transport_config.stream_receive_window((window.min(u32::MAX as u64) as u32).into());
-        transport_config
-            .receive_window(quinn::VarInt::from_u64(window).unwrap_or(quinn::VarInt::MAX));
+    let (stream_window, connection_window) = h3_receive_windows(client);
+    if let Some(window) = stream_window {
+        transport_config.stream_receive_window(window);
     }
-    if let Some(window) = client.quic.connection_receive_window.filter(|w| *w > 0) {
-        transport_config
-            .receive_window(quinn::VarInt::from_u64(window).unwrap_or(quinn::VarInt::MAX));
+    if let Some(window) = connection_window {
+        transport_config.receive_window(window);
     }
     if client.quic.max_concurrent_streams > 0 {
         transport_config.max_concurrent_bidi_streams(
