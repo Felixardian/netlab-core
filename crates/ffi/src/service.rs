@@ -109,6 +109,10 @@ impl ServiceInner {
         // clash API /restart stays unmounted (clashapi
         // server.go PlatformInterface check).
         engine.set_platform_host(true);
+        // The hub log surface (events.log / service.logs /
+        // clearLogs) reads the observable ring; without a
+        // clash_api controller it would stay empty (E23).
+        engine.logger().set_observable(true);
         // Fresh host-callback gate for this engine
         // generation (E7); stop closes it after teardown.
         let gate = HostGate::new();

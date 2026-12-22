@@ -5,7 +5,10 @@
 use super::*;
 
 /// libbox `CommandServer.WriteMessage`: inject a host log line
-/// (level: 0 panic .. 6 trace, `log/level.go`).
+/// (level: 2 error .. 6 trace, `log/level.go`). Panic (0)
+/// and fatal (1) are refused (E23): upstream those levels
+/// panic/exit the process, so a host injecting one through
+/// writeLog would kill the app it is logging for.
 pub(crate) unsafe fn impl_write_log(
     service: *mut SbService,
     level: i32,
@@ -17,8 +20,13 @@ pub(crate) unsafe fn impl_write_log(
         Err(message) => return fail(err_out, SBFFI_INVALID, message),
     };
     let level = match level {
-        0 => LogLevel::Panic,
-        1 => LogLevel::Fatal,
+        0 | 1 => {
+            return fail(
+                err_out,
+                SBFFI_INVALID,
+                "writeLog level must be 2..=6 (panic/fatal cannot be injected)",
+            )
+        }
         2 => LogLevel::Error,
         3 => LogLevel::Warn,
         4 => LogLevel::Info,
@@ -55,6 +63,41 @@ pub(crate) unsafe fn impl_clear_logs(service: *mut SbService, err_out: *mut *mut
             Ok(None)
         },
         std::ptr::null_mut(),
+    )
+}
+
+/// Buffered log entries as JSON
+/// `{"logs":[{"level","message","at","tag"}]}`, oldest
+/// first (hub `service.logs`, E23). The ring is enabled
+/// for ffi services at engine build; entries logged
+/// before that (none: build precedes any log) or while
+/// log.disabled are absent.
+pub(crate) unsafe fn impl_logs(
+    service: *mut SbService,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let logs: Vec<Value> = engine
+                .logger()
+                .entries()
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "level": entry.level.name(),
+                        "message": entry.message,
+                        "at": entry.at,
+                        "tag": entry.tag,
+                    })
+                })
+                .collect();
+            Ok(Some(json!({"logs": logs}).to_string()))
+        },
+        out,
     )
 }
 

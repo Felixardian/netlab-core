@@ -55,6 +55,7 @@ pub(crate) const METHODS: &[&str] = &[
     "service.create",
     "service.destroy",
     "service.groups",
+    "service.logs",
     "service.mitmGenerateCa",
     "service.notifyScriptEvent",
     "service.outbounds",
@@ -176,6 +177,7 @@ fn allowed_params(method: &str) -> Option<&'static [&'static str]> {
         "service.create" => &["config", "platform"],
         "service.destroy" => &["service"],
         "service.groups" => &["service"],
+        "service.logs" => &["service"],
         "service.outbounds" => &["service"],
         "service.providerHealthCheck" => &["service", "tag"],
         "service.providers" => &["service"],
@@ -485,6 +487,14 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             let mut err: *mut c_char = std::ptr::null_mut();
             // SAFETY: args converted above; out/err are local slots.
             let code = unsafe { impl_groups(service, &mut out, &mut err) };
+            finish_string(code, out, err)
+        }
+        "service.logs" => {
+            let (service, _guard) = resolve_service(params, ctx)?;
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: args converted above; out/err are local slots.
+            let code = unsafe { impl_logs(service, &mut out, &mut err) };
             finish_string(code, out, err)
         }
         "service.mitmGenerateCa" => {
@@ -2515,5 +2525,61 @@ mod task_destroy_tests {
             state.lock().unwrap().cancelled,
             "rule-set task destroy must set cancelled before joining"
         );
+    }
+}
+
+#[cfg(test)]
+mod log_surface_tests {
+    use super::*;
+
+    /// E23: writeLog accepted panic/fatal levels (which
+    /// panic/exit the process in the logger), and there
+    /// was no way to read buffered logs back (the ring
+    /// stayed empty without a clash_api controller).
+    #[test]
+    fn write_log_rejects_panic_fatal_and_logs_round_trip() {
+        let ctx = CallCtx::default();
+        let created = dispatch(
+            "service.create",
+            &json!({
+                "config": "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}",
+                "platform": "none"
+            }),
+            &ctx,
+        )
+        .expect("service.create");
+        let service_id = created["service"].as_u64().unwrap();
+        dispatch("service.start", &json!({"service": service_id}), &ctx).expect("service.start");
+        for level in [0, 1] {
+            assert!(
+                dispatch(
+                    "service.writeLog",
+                    &json!({"service": service_id, "level": level, "message": "boom"}),
+                    &ctx,
+                )
+                .is_err(),
+                "writeLog level {level} must be refused"
+            );
+        }
+        dispatch(
+            "service.writeLog",
+            &json!({"service": service_id, "level": 4, "message": "e23-marker"}),
+            &ctx,
+        )
+        .expect("service.writeLog info");
+        let logs =
+            dispatch("service.logs", &json!({"service": service_id}), &ctx).expect("service.logs");
+        let text = logs.as_str().expect("logs result is JSON text");
+        assert!(text.contains("e23-marker"), "logs: {text}");
+        dispatch("service.clearLogs", &json!({"service": service_id}), &ctx)
+            .expect("service.clearLogs");
+        let logs = dispatch("service.logs", &json!({"service": service_id}), &ctx)
+            .expect("service.logs after clear");
+        assert!(
+            !logs.as_str().unwrap().contains("e23-marker"),
+            "clearLogs must empty the ring"
+        );
+        dispatch("service.destroy", &json!({"service": service_id}), &ctx)
+            .expect("service.destroy");
     }
 }

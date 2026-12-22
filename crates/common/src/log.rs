@@ -25,6 +25,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -167,15 +168,20 @@ pub struct Logger {
     host_sink: Mutex<Option<LogSink>>,
     /// Observable ring enabled (clash_api external_controller or
     /// the api service); upstream only emits to subscribers when
-    /// needObservable, platform writers always receive.
-    observable: bool,
+    /// needObservable, platform writers always receive. Atomic
+    /// so a host surface (ffi service.logs, E23) can enable the
+    /// ring after construction.
+    observable: AtomicBool,
     /// Formatter BaseTime: console prefix is elapsed seconds.
     base: Instant,
     /// Entries logged before `start()` queue as pending upstream
     /// (observable.go), flushed in order at start. Panic/fatal
     /// bypass the queue.
     started: Mutex<bool>,
-    pending: Mutex<Vec<LogEntry>>,
+    /// Bounded like the ring (E23): a logger that is never
+    /// started must not accumulate entries without limit;
+    /// oldest drop first.
+    pending: Mutex<VecDeque<LogEntry>>,
     /// observable.go subscriber channel (capacity 128); slow
     /// subscribers lag and drop, matching the non-blocking
     /// upstream send.
@@ -208,10 +214,10 @@ impl Logger {
                 sink: Mutex::new(Sink::Capture),
                 ring: Mutex::new(VecDeque::new()),
                 host_sink: Mutex::new(None),
-                observable: false,
+                observable: AtomicBool::new(false),
                 base: Instant::now(),
                 started: Mutex::new(true),
-                pending: Mutex::new(Vec::new()),
+                pending: Mutex::new(VecDeque::new()),
                 subscribers: tokio::sync::broadcast::channel(128).0,
             });
         }
@@ -234,10 +240,10 @@ impl Logger {
             sink: Mutex::new(sink),
             ring: Mutex::new(VecDeque::new()),
             host_sink: Mutex::new(None),
-            observable,
+            observable: AtomicBool::new(observable),
             base: Instant::now(),
             started: Mutex::new(false),
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::new(VecDeque::new()),
             subscribers: tokio::sync::broadcast::channel(128).0,
         })
     }
@@ -296,10 +302,10 @@ impl Logger {
             sink: Mutex::new(Sink::Capture),
             ring: Mutex::new(VecDeque::new()),
             host_sink: Mutex::new(None),
-            observable: true,
+            observable: AtomicBool::new(true),
             base: Instant::now(),
             started: Mutex::new(true),
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::new(VecDeque::new()),
             subscribers: tokio::sync::broadcast::channel(128).0,
         }
     }
@@ -352,7 +358,7 @@ impl Logger {
         // still reach platform writers and observable subscribers;
         // only the console/file writer is level-filtered (output).
         let host = self.host_sink.lock().unwrap().clone();
-        if level > self.level && host.is_none() && !self.observable {
+        if level > self.level && host.is_none() && !self.observable.load(Ordering::SeqCst) {
             return;
         }
         let at = SystemTime::now()
@@ -367,7 +373,11 @@ impl Logger {
             id,
         };
         if level != Level::Fatal && level != Level::Panic && !*self.started.lock().unwrap() {
-            self.pending.lock().unwrap().push(entry);
+            let mut pending = self.pending.lock().unwrap();
+            if pending.len() >= RING_CAPACITY {
+                pending.pop_front();
+            }
+            pending.push_back(entry);
             return;
         }
         self.output(&entry);
@@ -409,7 +419,7 @@ impl Logger {
                 std::process::exit(1);
             }
         }
-        if self.observable {
+        if self.observable.load(Ordering::SeqCst) {
             let mut ring = self.ring.lock().unwrap();
             if ring.len() >= RING_CAPACITY {
                 ring.pop_front();
@@ -485,9 +495,21 @@ impl Logger {
             .collect()
     }
 
-    /// Drop buffered entries (libbox `CommandClient.ClearLogs`).
+    /// Enable the observable ring/subscribers after
+    /// construction (ffi host log surface, E23). Entries
+    /// logged before enabling are not retroactively
+    /// recorded.
+    pub fn set_observable(&self, observable: bool) {
+        self.observable.store(observable, Ordering::SeqCst);
+    }
+
+    /// Drop buffered entries (libbox `CommandClient.ClearLogs`),
+    /// including pre-start pending entries (E23: clear used
+    /// to leave pending behind, so cleared logs reappeared
+    /// at start).
     pub fn clear(&self) {
         self.ring.lock().unwrap().clear();
+        self.pending.lock().unwrap().clear();
     }
 
     pub fn entries(&self) -> Vec<LogEntry> {
@@ -622,6 +644,31 @@ mod tests {
         logger.start().unwrap();
         assert_eq!(logger.entries().len(), 1);
         assert_eq!(logger.entries()[0].message, "pending");
+    }
+
+    #[test]
+    fn pending_is_bounded_and_clear_drops_it() {
+        // E23: pre-start pending grew without bound, and
+        // clear() left it behind to reappear at start.
+        let path = std::env::temp_dir().join(format!(
+            "sing-box-log-pending-test-{}.log",
+            std::process::id()
+        ));
+        let logger = Logger::new(false, None, Some(path.to_str().unwrap()), false, true).unwrap();
+        for i in 0..(RING_CAPACITY + 76) {
+            logger.log(Level::Info, format!("msg-{i}"));
+        }
+        logger.start().unwrap();
+        let entries = logger.entries();
+        assert_eq!(entries.len(), RING_CAPACITY);
+        assert_eq!(entries[0].message, "msg-76", "oldest pending drops first");
+
+        let logger = Logger::new(false, None, Some(path.to_str().unwrap()), false, true).unwrap();
+        logger.log(Level::Info, "cleared before start");
+        logger.clear();
+        logger.start().unwrap();
+        assert!(logger.entries().is_empty(), "clear must drop pending too");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

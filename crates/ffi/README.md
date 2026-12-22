@@ -225,6 +225,7 @@ Byte payloads travel base64 (`data_base64`,
 | `service.create` | `config, platform?` | {service} | `sbffi_service_create` |
 | `service.destroy` | `service` | {} | `sbffi_service_destroy` |
 | `service.groups` | `service` | string (JSON text) | `sbffi_groups` |
+| `service.logs` | `service` | string (JSON text) | (hub-native) |
 | `service.mitmGenerateCa` | `—` | string (JSON text) | `sbffi_mitm_generate_ca` |
 | `service.notifyScriptEvent` | `service, event` | {} | `sbffi_notify_script_event` |
 | `service.outbounds` | `service` | string (JSON text) | `sbffi_outbounds` |
