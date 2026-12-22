@@ -43,10 +43,18 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
 ```
 
 - A request without `id` is a notification: it runs, no
-  response. `{"method":"$/cancel","params":{"id":…}}`
-  marks an in-flight request cancelled (best effort: the
-  blocking operation is not interrupted, its response is
-  dropped).
+  response (including on error). `$/cancel` with
+  `params {"id":…}` marks an in-flight request cancelled
+  (best effort: the blocking operation is not
+  interrupted, its response is dropped); sent with an
+  `id` it responds `{"cancelled": bool}`. The surface is
+  strict JSON-RPC 2.0 (E16): `jsonrpc` must be `"2.0"`,
+  only `jsonrpc/id/method/params` keys, `id` a string,
+  integer or null, `params` an object or null (named
+  parameters), `rpc.*` methods are `method_not_found`.
+  A batch array of 1..=64 requests runs sequentially and
+  is answered by one array of the non-notification
+  responses.
 - Dispatch runs on a per-request thread (methods block:
   start/stop/urltest/refresh), so one slow method never
   stalls other requests or event delivery on the session.

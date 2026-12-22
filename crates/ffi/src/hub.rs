@@ -48,6 +48,9 @@ pub(crate) const MAX_DISPATCH_THREADS: usize = 256;
 /// requests on the same session. Excess notifications are
 /// dropped; excess requests are answered `unavailable`.
 pub(crate) const MAX_NOTIFICATION_DISPATCH: usize = 16;
+/// Most requests in one JSON-RPC batch message; a batch
+/// runs sequentially on one dispatch thread.
+pub(crate) const MAX_BATCH: usize = 64;
 /// Most outgoing messages queued for one session's receiver.
 /// Events past the bound are dropped; a response past the
 /// bound ends the session (the host is not consuming), so a
@@ -756,16 +759,6 @@ fn id_key(id: &Value) -> String {
     }
 }
 
-fn respond(session: &Session, id: &Value, result: HubResult) {
-    let message = match result {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error.to_value()}),
-    };
-    if !session.deliver(message.to_string().into_bytes()) {
-        hub().close(session.id);
-    }
-}
-
 fn respond_error(session: &Session, id: &Value, error: &HubError) {
     let message = json!({"jsonrpc": "2.0", "id": id, "error": error.to_value()});
     if !session.deliver(message.to_string().into_bytes()) {
@@ -817,43 +810,188 @@ fn handle_message_with(
             return;
         }
     };
+    // JSON-RPC batch (E16): an array of request objects,
+    // answered by one array message holding the responses
+    // of the non-notification entries, in order. An empty
+    // or oversized batch is one invalid_request response.
+    if let Some(batch) = parsed.as_array() {
+        if batch.is_empty() || batch.len() > MAX_BATCH {
+            respond_error(
+                session,
+                &Value::Null,
+                &HubError::new(
+                    "invalid_request",
+                    format!("batch must hold 1..={MAX_BATCH} requests"),
+                    SBFFI_INVALID,
+                ),
+            );
+            return;
+        }
+        let mut responses = Vec::new();
+        for entry in batch {
+            handle_one(session, entry, &dispatch, &mut responses);
+        }
+        if !responses.is_empty()
+            && !session.deliver(Value::Array(responses).to_string().into_bytes())
+        {
+            hub().close(session.id);
+        }
+        return;
+    }
+    let mut responses = Vec::new();
+    handle_one(session, &parsed, &dispatch, &mut responses);
+    for response in responses {
+        if !session.deliver(response.to_string().into_bytes()) {
+            hub().close(session.id);
+            return;
+        }
+    }
+}
+
+fn error_response(id: &Value, error: &HubError) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": error.to_value()})
+}
+
+fn invalid_request(message: impl Into<String>) -> HubError {
+    HubError::new("invalid_request", message, SBFFI_INVALID)
+}
+
+/// A JSON-RPC id: string, integer, or null. Booleans,
+/// objects, arrays and fractional numbers are invalid.
+fn valid_id(id: &Value) -> bool {
+    match id {
+        Value::Null | Value::String(_) => true,
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        _ => false,
+    }
+}
+
+/// Handle one request object, pushing its response (if
+/// any) onto `responses`. Protocol surface (E16):
+/// `jsonrpc` must be exactly "2.0", only
+/// jsonrpc/id/method/params keys, id string/integer/null,
+/// method a non-empty string (`rpc.*` is reserved and
+/// method_not_found), params an object or null (named
+/// parameters only). A notification (no id) runs and
+/// never responds, including on error. `$/cancel` with an
+/// id responds `{"cancelled": bool}`.
+fn handle_one(
+    session: &Arc<Session>,
+    parsed: &Value,
+    dispatch: &impl Fn(&str, &Value, &CallCtx) -> HubResult,
+    responses: &mut Vec<Value>,
+) {
     let Some(object) = parsed.as_object() else {
-        respond_error(
-            session,
+        responses.push(error_response(
             &Value::Null,
-            &HubError::new(
-                "invalid_request",
-                "message must be a JSON object",
-                SBFFI_INVALID,
-            ),
-        );
+            &invalid_request("message must be a JSON object"),
+        ));
         return;
     };
-    let id = object.get("id").cloned();
-    let method = object
+    let raw_id = object.get("id").cloned();
+    let id = match &raw_id {
+        Some(id) if valid_id(id) => Some(id.clone()),
+        Some(_) => {
+            responses.push(error_response(
+                &Value::Null,
+                &invalid_request("id must be a string, integer, or null"),
+            ));
+            return;
+        }
+        None => None,
+    };
+    let reply_id = id.clone().unwrap_or(Value::Null);
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        if id.is_some() {
+            responses.push(error_response(
+                &reply_id,
+                &invalid_request("jsonrpc must be \"2.0\""),
+            ));
+        }
+        return;
+    }
+    for key in object.keys() {
+        if !matches!(key.as_str(), "jsonrpc" | "id" | "method" | "params") {
+            if id.is_some() {
+                responses.push(error_response(
+                    &reply_id,
+                    &invalid_request(format!("unknown request field: {key}")),
+                ));
+            }
+            return;
+        }
+    }
+    let Some(method) = object
         .get("method")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .filter(|method| !method.is_empty())
+        .map(str::to_string)
+    else {
+        if id.is_some() {
+            responses.push(error_response(
+                &reply_id,
+                &invalid_request("message has no method"),
+            ));
+        }
+        return;
+    };
     let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
-
-    if method.as_deref() == Some("$/cancel") {
-        if let Some(target) = params.get("id") {
-            let inflight = session.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(flag) = inflight.get(&id_key(target)) {
-                flag.store(true, Ordering::SeqCst);
-            }
+    if !params.is_object() && !params.is_null() {
+        if id.is_some() {
+            responses.push(error_response(
+                &reply_id,
+                &HubError::invalid_params("params must be an object (named parameters)"),
+            ));
         }
         return;
     }
 
-    let Some(method) = method else {
-        respond_error(
-            session,
-            &id.unwrap_or(Value::Null),
-            &HubError::new("invalid_request", "message has no method", SBFFI_INVALID),
-        );
+    if method == "$/cancel" {
+        let target = params.get("id").filter(|target| valid_id(target));
+        match target {
+            Some(target) => {
+                let cancelled = {
+                    let inflight = session.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                    match inflight.get(&id_key(target)) {
+                        Some(flag) => {
+                            flag.store(true, Ordering::SeqCst);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if id.is_some() {
+                    responses.push(json!({
+                        "jsonrpc": "2.0",
+                        "id": reply_id,
+                        "result": {"cancelled": cancelled},
+                    }));
+                }
+            }
+            None => {
+                if id.is_some() {
+                    responses.push(error_response(
+                        &reply_id,
+                        &HubError::invalid_params("$/cancel params must hold a valid id"),
+                    ));
+                }
+            }
+        }
         return;
-    };
+    }
+    if method.starts_with("rpc.") {
+        if id.is_some() {
+            responses.push(error_response(
+                &reply_id,
+                &HubError::new(
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                    SBFFI_INVALID,
+                ),
+            ));
+        }
+        return;
+    }
 
     // Register in-flight before dispatch: duplicate ids are
     // refused with a null id, the first request untouched;
@@ -865,28 +1003,22 @@ fn handle_message_with(
         let key = id_key(id);
         if inflight.contains_key(&key) {
             drop(inflight);
-            respond_error(
-                session,
+            responses.push(error_response(
                 &Value::Null,
-                &HubError::new(
-                    "invalid_request",
-                    "a request with this id is already in flight on this session",
-                    SBFFI_INVALID,
-                ),
-            );
+                &invalid_request("a request with this id is already in flight on this session"),
+            ));
             return;
         }
         if inflight.len() >= MAX_INFLIGHT {
             drop(inflight);
-            respond_error(
-                session,
+            responses.push(error_response(
                 id,
                 &HubError::new(
                     "unavailable",
                     format!("session already has {MAX_INFLIGHT} requests in flight"),
                     SBFFI_ERROR,
                 ),
-            );
+            ));
             return;
         }
         inflight.insert(key, cancel_flag.clone());
@@ -920,7 +1052,10 @@ fn handle_message_with(
             guard.release();
         }
         if !cancel_flag.load(Ordering::SeqCst) && !session.is_closed() {
-            respond(session, id, result);
+            responses.push(match result {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err(error) => error_response(id, &error),
+            });
         }
     }
 }
@@ -1761,5 +1896,122 @@ mod dispatch_bound_tests {
         hub().close(session_id);
         crate::hub_methods::dispatch("service.destroy", &json!({"service": service_id}), &ctx)
             .expect("service.destroy");
+    }
+}
+
+#[cfg(test)]
+mod jsonrpc_tests {
+    use super::*;
+
+    struct Collect(Arc<Mutex<Vec<Value>>>);
+    impl Receiver for Collect {
+        fn deliver(&mut self, message: Vec<u8>) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&message).unwrap());
+            true
+        }
+    }
+
+    fn session() -> (Arc<Session>, Arc<Mutex<Vec<Value>>>) {
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let session = Session::start(u64::MAX - 100, Box::new(Collect(inbox.clone()))).unwrap();
+        (session, inbox)
+    }
+
+    fn wait(inbox: &Arc<Mutex<Vec<Value>>>, count: usize) -> Vec<Value> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            {
+                let inbox = inbox.lock().unwrap();
+                if inbox.len() >= count {
+                    return inbox.clone();
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "delivery timeout");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn ok_dispatch(_: &str, _: &Value, _: &CallCtx) -> HubResult {
+        Ok(json!({"ok": true}))
+    }
+
+    /// E16: the wire surface accepted any jsonrpc value,
+    /// any id type, extra fields, rpc.* methods and array
+    /// params, and had no batch form.
+    #[test]
+    fn jsonrpc_surface_is_validated() {
+        let (session, inbox) = session();
+        for (message, kind) in [
+            (
+                r#"{"jsonrpc":"1.0","id":1,"method":"x"}"#,
+                "invalid_request",
+            ),
+            (r#"{"id":1,"method":"x"}"#, "invalid_request"),
+            (
+                r#"{"jsonrpc":"2.0","id":true,"method":"x"}"#,
+                "invalid_request",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1.5,"method":"x"}"#,
+                "invalid_request",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"x","extra":1}"#,
+                "invalid_request",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"rpc.discover"}"#,
+                "method_not_found",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"x","params":[1]}"#,
+                "invalid_params",
+            ),
+        ] {
+            let before = inbox.lock().unwrap().len();
+            handle_message_with(&session, message.as_bytes(), ok_dispatch);
+            let inbox = wait(&inbox, before + 1);
+            assert_eq!(
+                inbox[before]["error"]["data"]["kind"], kind,
+                "{message} -> {}",
+                inbox[before]
+            );
+        }
+        // $/cancel as a request responds; as a notification
+        // it does not.
+        let before = inbox.lock().unwrap().len();
+        handle_message_with(
+            &session,
+            br#"{"jsonrpc":"2.0","id":9,"method":"$/cancel","params":{"id":12345}}"#,
+            ok_dispatch,
+        );
+        let got = wait(&inbox, before + 1);
+        assert_eq!(got[before]["result"], json!({"cancelled": false}));
+    }
+
+    #[test]
+    fn jsonrpc_batch_answers_non_notifications_in_order() {
+        let (session, inbox) = session();
+        handle_message_with(
+            &session,
+            br#"[
+                {"jsonrpc":"2.0","id":1,"method":"a"},
+                {"jsonrpc":"2.0","method":"b"},
+                {"jsonrpc":"2.0","id":"two","method":"c"}
+            ]"#,
+            ok_dispatch,
+        );
+        let got = wait(&inbox, 1);
+        let batch = got[0].as_array().expect("batch response is an array");
+        assert_eq!(batch.len(), 2, "{batch:?}");
+        assert_eq!(batch[0]["id"], 1);
+        assert_eq!(batch[1]["id"], "two");
+        // Empty batch: one invalid_request, not an array.
+        handle_message_with(&session, b"[]", ok_dispatch);
+        let got = wait(&inbox, 2);
+        assert_eq!(got[1]["error"]["data"]["kind"], "invalid_request");
     }
 }
