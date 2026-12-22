@@ -992,3 +992,117 @@ async fn https_probe_tls12_301_delay_and_close() {
     let latencies = engine.urltest_check("auto").await.unwrap();
     assert!(latencies.is_empty(), "close: {latencies:?}");
 }
+
+/// A3: interface switch (route/router.go ResetNetwork =
+/// connection.CloseAll + InterfaceUpdated +
+/// outbound.CheckOutbounds(true)): tracked connections are
+/// closed and urltest groups force-recheck even with fresh
+/// history; a second switch during an in-flight recheck is
+/// not lost to the checking conflict.
+#[tokio::test]
+async fn reset_network_closes_connections_and_forces_urltest() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Counting, delayed probe target.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe = listener.local_addr().unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    {
+        let probes = probes.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let probes = probes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+    }
+    // Echo target for a tracked connection.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = echo_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"urltest","tag":"auto","outbounds":["direct"],
+              "url":"http://127.0.0.1:{}/generate_204","interval":"1h","idle_timeout":"2h"}},
+            {{"type":"direct","tag":"direct"}}],
+           "route":{{"final":"auto"}}}}"#,
+        probe.port()
+    );
+    let engine = engine(&json);
+    engine.urltest_check("auto").await.unwrap();
+    let baseline = probes.load(Ordering::SeqCst);
+    assert!(baseline >= 1, "initial probe ran");
+
+    let target = singbox::Target {
+        host: echo.ip().to_string(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    let mut stream = engine.dial(&target).await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+
+    // Interface switch: forced recheck starts (400ms probe
+    // in flight), then a second switch lands mid-recheck.
+    engine.reset_network();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while probes.load(Ordering::SeqCst) < baseline + 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first forced recheck never probed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    engine.reset_network();
+
+    // Old connection is closed: further writes fail.
+    assert!(
+        stream.write_all(b"ping").await.is_err(),
+        "reset_network must close tracked connections"
+    );
+
+    // Both switches produce a forced recheck despite the 1h
+    // interval / fresh history and the checking conflict.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while probes.load(Ordering::SeqCst) < baseline + 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "forced rechecks lost: probes={} baseline={baseline}",
+            probes.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

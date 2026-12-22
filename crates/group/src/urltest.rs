@@ -101,16 +101,27 @@ pub struct UrlTestState {
     last_active: Mutex<Instant>,
     checking: AtomicBool,
     loop_started: AtomicBool,
+    /// A forced recheck (interface switch) requested while
+    /// a recheck task is already running: the task reruns
+    /// instead of the request dying on the checking
+    /// conflict (official CheckOutbounds(true) racing an
+    /// in-flight check loses the second switch).
+    recheck_pending: AtomicBool,
+    /// Woken when `checking` clears, so a queued forced
+    /// recheck waits for the in-flight run instead of
+    /// returning the checking-conflict empty result.
+    checking_done: tokio::sync::Notify,
 }
 
 /// RAII reset for `checking` (official protocol/group/urltest.go
 /// checking Swap + defer Store(false)). Manual reset after
 /// `.await` leaked the flag when the run future was cancelled
 /// (runtime shutdown) or panicked.
-struct CheckingGuard<'a>(&'a AtomicBool);
+struct CheckingGuard<'a>(&'a AtomicBool, &'a tokio::sync::Notify);
 impl Drop for CheckingGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+        self.1.notify_waiters();
     }
 }
 
@@ -178,6 +189,8 @@ impl UrlTestState {
             last_active: Mutex::new(Instant::now()),
             checking: AtomicBool::new(false),
             loop_started: AtomicBool::new(false),
+            recheck_pending: AtomicBool::new(false),
+            checking_done: tokio::sync::Notify::new(),
         })
     }
 }
@@ -769,6 +782,66 @@ impl GroupManager {
         }
     }
 
+    /// outbound.Manager.CheckOutbounds(true) on interface
+    /// switch (route/router.go ResetNetwork): every urltest
+    /// group force-rechecks now, ignoring interval/fresh
+    /// history. Synchronous entry (host callback thread may
+    /// have no runtime): the recheck task spawns on the
+    /// captured engine runtime. Concurrent switches
+    /// coalesce through `recheck_pending` — a switch landing
+    /// during an in-flight recheck queues exactly one more
+    /// run instead of dying on the checking conflict, so
+    /// the final selection always reflects the last network.
+    pub fn check_outbounds_force(self: &Arc<Self>) {
+        for (tag, state) in &self.urltest {
+            if state.recheck_pending.swap(true, Ordering::SeqCst) {
+                continue;
+            }
+            let Some(host) = self.host_opt() else {
+                state.recheck_pending.store(false, Ordering::SeqCst);
+                continue;
+            };
+            let weak = Arc::downgrade(self);
+            let tag = tag.clone();
+            let state = state.clone();
+            let task_state = state.clone();
+            let spawned = host.scope().spawn_scoped(async move {
+                let state = task_state;
+                let _host = host;
+                loop {
+                    state.recheck_pending.store(false, Ordering::SeqCst);
+                    // Wait out any in-flight check (background
+                    // loop or manual): its probes may predate
+                    // the switch.
+                    loop {
+                        let notified = state.checking_done.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if !state.checking.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    let Some(manager) = weak.upgrade() else {
+                        state.recheck_pending.store(false, Ordering::SeqCst);
+                        return;
+                    };
+                    *state.last_active.lock().unwrap() = Instant::now();
+                    let _ = manager.urltest_run(&tag, &state, true, None, None).await;
+                    manager.urltest_ensure_loop(tag.clone(), state.clone(), false);
+                    if !state.recheck_pending.load(Ordering::SeqCst) {
+                        return;
+                    }
+                }
+            });
+            if spawned.is_none() {
+                // Engine not started / stopping: no recheck
+                // task; the next switch retries.
+                state.recheck_pending.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
     fn urltest_ensure_loop(
         self: &Arc<Self>,
         tag: String,
@@ -918,7 +991,7 @@ impl GroupManager {
         if state.checking.swap(true, Ordering::SeqCst) {
             return Ok((HashMap::new(), HashMap::new()));
         }
-        let _guard = CheckingGuard(&state.checking);
+        let _guard = CheckingGuard(&state.checking, &state.checking_done);
         let visited = Arc::new(Mutex::new([group.to_string()].into_iter().collect()));
         self.urltest_run_inner(group, state, force, deadline, on_result, &visited)
             .await
@@ -1286,7 +1359,10 @@ impl GroupManager {
                                             Some(state)
                                                 if !state.checking.swap(true, Ordering::SeqCst) =>
                                             {
-                                                let _guard = CheckingGuard(&state.checking);
+                                                let _guard = CheckingGuard(
+                                                    &state.checking,
+                                                    &state.checking_done,
+                                                );
                                                 manager
                                                     .urltest_run_inner(
                                                         &group, &state, force, deadline, None,
@@ -1302,7 +1378,10 @@ impl GroupManager {
                                         Some(state)
                                             if !state.checking.swap(true, Ordering::SeqCst) =>
                                         {
-                                            let _guard = CheckingGuard(&state.checking);
+                                            let _guard = CheckingGuard(
+                                                &state.checking,
+                                                &state.checking_done,
+                                            );
                                             manager
                                                 .loadbalance_run_inner(
                                                     &group, &state, force, deadline, None, &visited,
@@ -1646,7 +1725,7 @@ impl GroupManager {
         if state.checking.swap(true, Ordering::SeqCst) {
             return Ok((HashMap::new(), HashMap::new()));
         }
-        let _guard = CheckingGuard(&state.checking);
+        let _guard = CheckingGuard(&state.checking, &state.checking_done);
         let visited = Arc::new(Mutex::new([group.to_string()].into_iter().collect()));
         self.loadbalance_run_inner(group, state, force, deadline, on_result, &visited)
             .await
@@ -2273,6 +2352,7 @@ pub struct LoadBalanceState {
     last_active: Mutex<Instant>,
     checking: AtomicBool,
     loop_started: AtomicBool,
+    checking_done: tokio::sync::Notify,
     rr_index: Mutex<usize>,
     fallback_index: AtomicU32,
 }
@@ -2315,6 +2395,7 @@ impl LoadBalanceState {
             last_active: Mutex::new(Instant::now()),
             checking: AtomicBool::new(false),
             loop_started: AtomicBool::new(false),
+            checking_done: tokio::sync::Notify::new(),
             rr_index: Mutex::new(0),
             fallback_index: AtomicU32::new(0),
         })

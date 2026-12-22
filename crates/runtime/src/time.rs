@@ -105,6 +105,11 @@ struct EngineScopeInner {
     tasks: RwLock<Arc<crate::tasks::TaskTracker>>,
     /// Engine-global UDP dispatch concurrency gate.
     udp_global: Arc<crate::tasks::UdpGate>,
+    /// Runtime handle captured from scoped engine work, so
+    /// synchronous host callbacks (interface update ->
+    /// ResetNetwork) can spawn onto the engine runtime from
+    /// threads with no current runtime.
+    runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
 }
 
 /// Per-engine context scope (see module docs). Cheap to
@@ -147,6 +152,7 @@ impl EngineScope {
                 cert_store: RwLock::new(None),
                 tasks: RwLock::new(Arc::new(crate::tasks::TaskTracker::new())),
                 udp_global: Arc::new(crate::tasks::UdpGate::new(1024)),
+                runtime_handle: RwLock::new(None),
             }),
         }
     }
@@ -199,6 +205,39 @@ impl EngineScope {
 
     pub fn tasks_closed(&self) -> bool {
         self.task_tracker().is_closed()
+    }
+
+    /// Remember the runtime scoped work runs on (called by
+    /// [`with_engine_scope`]).
+    pub fn capture_runtime_handle(&self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            *self.inner.runtime_handle.write().unwrap() = Some(handle);
+        }
+    }
+
+    /// [`spawn_scoped`] for synchronous callers with no
+    /// current runtime (host interface callbacks): spawn on
+    /// the captured engine runtime with this scope current
+    /// and tracker-registered. None when no scoped work has
+    /// run yet (engine not started) or stop has begun.
+    pub fn spawn_scoped<F>(&self, future: F) -> Option<tokio::task::JoinHandle<F::Output>>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.inner.runtime_handle.read().unwrap().clone())?;
+        let tracker = self.task_tracker();
+        let guard = tracker.register()?;
+        let id = guard.id();
+        let scope = self.clone();
+        let join = handle.spawn(CURRENT_SCOPE.scope(Some(scope), async move {
+            let _guard = guard;
+            future.await
+        }));
+        tracker.attach(id, join.abort_handle());
+        Some(join)
     }
 
     pub fn task_count(&self) -> usize {
@@ -261,6 +300,7 @@ pub async fn with_engine_scope<'a, T>(
     scope: EngineScope,
     future: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
 ) -> T {
+    scope.capture_runtime_handle();
     CURRENT_SCOPE.scope(Some(scope), future).await
 }
 

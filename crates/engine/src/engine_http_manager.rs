@@ -11,14 +11,20 @@
 use super::*;
 
 impl Engine {
-    /// route/router.go ResetNetwork: close idle pooled
-    /// connections in every http client transport and reset
-    /// DNS transports (here: the DoH pool and the cached
-    /// network-environment hash). Driven by host
+    /// route/router.go ResetNetwork on interface switch
+    /// (Wi-Fi <-> cellular): connection.CloseAll (tracked
+    /// connections die instead of riding the old network),
+    /// InterfaceUpdated (idle pooled http transports close,
+    /// DNS transports reset — DoH pool and cached
+    /// network-environment hash), then
+    /// outbound.CheckOutbounds(true) (urltest groups
+    /// force-recheck on the new network). Driven by host
     /// interface-update callbacks.
     pub fn reset_network(&self) {
+        self.close_all_connections();
         http_client::close_idle_transports(&self.http_client);
         self.dns.dns_state.reset_network();
+        self.group.check_outbounds_force();
     }
 
     pub(crate) fn resolve_http_client(
