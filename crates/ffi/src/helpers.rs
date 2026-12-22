@@ -49,7 +49,10 @@ pub(crate) fn call_buffer_callback(
 /// probe means the port is really free. Both TCP and UDP are
 /// probed because listen_addrs does not record the protocol
 /// (the unused protocol binds trivially).
-pub(crate) fn wait_listen_ports_free(addrs: &[std::net::SocketAddr], budget: Duration) {
+/// `false` = some port still held at the budget deadline
+/// (caller must report it, E7 — a restart may then fail to
+/// bind against this instance's residual sockets).
+pub(crate) fn wait_listen_ports_free(addrs: &[std::net::SocketAddr], budget: Duration) -> bool {
     let deadline = std::time::Instant::now() + budget;
     for addr in addrs {
         if addr.port() == 0 {
@@ -62,9 +65,10 @@ pub(crate) fn wait_listen_ports_free(addrs: &[std::net::SocketAddr], budget: Dur
                 break;
             }
             if std::time::Instant::now() >= deadline {
-                return;
+                return false;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    true
 }

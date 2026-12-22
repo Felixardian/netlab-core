@@ -15,14 +15,18 @@ impl ServiceInner {
         // clash API /restart stays unmounted (clashapi
         // server.go PlatformInterface check).
         engine.set_platform_host(true);
-        self.install_hooks(&engine);
-        self.install_local_dns(&engine);
+        // Fresh host-callback gate for this engine
+        // generation (E7); stop closes it after teardown.
+        let gate = HostGate::new();
+        self.host_gate = Some(gate.clone());
+        self.install_hooks(&engine, &gate);
+        self.install_local_dns(&engine, &gate);
         engine.set_host_environment(self.host_environment.clone());
         self.engine = Some(engine.clone());
         Ok(engine)
     }
 
-    pub(crate) fn install_hooks(&self, engine: &Arc<Engine>) {
+    pub(crate) fn install_hooks(&self, engine: &Arc<Engine>, gate: &Arc<HostGate>) {
         let callbacks = self.callbacks;
         // Hub-created services push these as events to
         // subscribed sessions; the platform callbacks' on_*
@@ -30,25 +34,38 @@ impl ServiceInner {
         // (no event sink) keep the C callbacks.
         if let Some(sink) = &self.event_sink {
             let log_sink = sink.clone();
+            let log_gate = gate.clone();
             engine
                 .logger()
                 .set_host_sink(Some(Arc::new(move |level, message| {
-                    log_sink("log", json!({"level": level as i32, "message": message}));
+                    if log_gate.is_alive() {
+                        log_sink("log", json!({"level": level as i32, "message": message}));
+                    }
                 })));
             let mode_sink = sink.clone();
+            let mode_gate = gate.clone();
             engine.set_clash_mode_hook(Some(Arc::new(move |mode| {
-                mode_sink("clash_mode", json!({"mode": mode}));
+                if mode_gate.is_alive() {
+                    mode_sink("clash_mode", json!({"mode": mode}));
+                }
             })));
             let select_sink = sink.clone();
+            let select_gate = gate.clone();
             engine.set_select_hook(Some(Arc::new(move |group, member| {
-                select_sink("select", json!({"group": group, "member": member}));
+                if select_gate.is_alive() {
+                    select_sink("select", json!({"group": group, "member": member}));
+                }
             })));
         } else {
             if let Some(on_log) = callbacks.on_log {
                 let user_data = callbacks.user_data as usize;
+                let log_gate = gate.clone();
                 engine
                     .logger()
                     .set_host_sink(Some(Arc::new(move |level, message| {
+                        if !log_gate.is_alive() {
+                            return;
+                        }
                         if let Ok(cmessage) = CString::new(message.replace('\0', " ")) {
                             // SAFETY: host contract (user_data outlives service).
                             unsafe {
@@ -59,7 +76,11 @@ impl ServiceInner {
             }
             if let Some(on_clash_mode) = callbacks.on_clash_mode {
                 let user_data = callbacks.user_data as usize;
+                let mode_gate = gate.clone();
                 engine.set_clash_mode_hook(Some(Arc::new(move |mode| {
+                    if !mode_gate.is_alive() {
+                        return;
+                    }
                     if let Ok(cmode) = CString::new(mode) {
                         // SAFETY: host contract.
                         unsafe { on_clash_mode(user_data as *mut c_void, cmode.as_ptr()) };
@@ -68,7 +89,11 @@ impl ServiceInner {
             }
             if let Some(on_select) = callbacks.on_select {
                 let user_data = callbacks.user_data as usize;
+                let select_gate = gate.clone();
                 engine.set_select_hook(Some(Arc::new(move |group, member| {
+                    if !select_gate.is_alive() {
+                        return;
+                    }
                     if let (Ok(cgroup), Ok(cmember)) = (CString::new(group), CString::new(member)) {
                         // SAFETY: host contract.
                         unsafe {
@@ -80,8 +105,12 @@ impl ServiceInner {
         }
         if let Some(find_owner) = callbacks.find_connection_owner {
             let user_data = callbacks.user_data as usize;
+            let owner_gate = gate.clone();
             engine.set_owner_finder(Some(Arc::new(
                 move |ip_protocol, source, source_port, destination, destination_port| {
+                    if !owner_gate.is_alive() {
+                        return None;
+                    }
                     let source_c = CString::new(source).ok()?;
                     let destination_c = CString::new(destination).ok()?;
                     let text = call_buffer_callback(user_data as *mut c_void, |user, buf, cap| {
@@ -123,7 +152,7 @@ impl ServiceInner {
         }
     }
 
-    pub(crate) fn install_local_dns(&self, engine: &Arc<Engine>) {
+    pub(crate) fn install_local_dns(&self, engine: &Arc<Engine>, gate: &Arc<HostGate>) {
         let callbacks = self.callbacks;
         engine.set_require_local_dns_transport(cfg!(target_os = "android"));
         let Some(raw_fn) = callbacks.local_dns_raw else {
@@ -137,8 +166,14 @@ impl ServiceInner {
             return;
         }
         let user_data = callbacks.user_data as usize;
+        let exchange_gate = gate.clone();
         let exchange = callbacks.local_dns_exchange.map(|exchange_fn| {
             Arc::new(move |query: &[u8]| -> Result<Vec<u8>, String> {
+                // spawn_blocking callers cannot be cancelled;
+                // after stop this must not reach the host (E7).
+                if !exchange_gate.is_alive() {
+                    return Err("service stopped; host local DNS not called".into());
+                }
                 let mut cap = 4096usize;
                 for _ in 0..2 {
                     let mut buf = vec![0u8; cap];
@@ -174,9 +209,13 @@ impl ServiceInner {
                 Err("LocalDNSTransport exchange buffer size keeps growing".into())
             }) as common::LocalDnsExchangeFn
         });
+        let lookup_gate = gate.clone();
         let lookup = callbacks.local_dns_lookup.map(|lookup_fn| {
             Arc::new(
                 move |network: &str, domain: &str| -> Result<Vec<std::net::IpAddr>, String> {
+                    if !lookup_gate.is_alive() {
+                        return Err("service stopped; host local DNS not called".into());
+                    }
                     let network_c =
                         CString::new(network).map_err(|_| "invalid network".to_string())?;
                     let domain_c =
@@ -211,7 +250,20 @@ impl ServiceInner {
         self.clear_own_protector();
         if let Some(protect) = self.callbacks.protect_socket {
             let user_data = self.callbacks.user_data as usize;
+            // A residual dial may hold this protector Arc past
+            // stop (the slot is cleared, clones are not): the
+            // gate keeps it from calling the host (E7) and
+            // fails closed like a protect failure.
+            let gate = self.host_gate.clone();
             let protector: ::platform::SocketProtector = Arc::new(move |fd, destination| {
+                if let Some(gate) = &gate {
+                    if !gate.is_alive() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("service stopped; host protect_socket not called for fd {fd}"),
+                        ));
+                    }
+                }
                 let destination = destination
                     .map(|ip| std::ffi::CString::new(ip.to_string()).unwrap_or_default());
                 let destination_ptr = destination
@@ -304,6 +356,7 @@ impl ServiceInner {
         self.refresh_platform_state_locked(&engine);
         let platform: Arc<dyn adapter::TunPlatform> = Arc::new(CallbackTunPlatform {
             callbacks: self.callbacks,
+            host_gate: self.host_gate.clone(),
             #[cfg(unix)]
             adopted_tun_fds: self.adopted_tun_fds.clone(),
         });
@@ -351,38 +404,72 @@ impl ServiceInner {
                 // against this half-started instance.
                 let held: Vec<std::net::SocketAddr> = engine.clash_api_addr().into_iter().collect();
                 engine.close_ntp();
-                runtime.block_on(async {
+                // E7: bounded-wait timeouts are reported in
+                // the start error, never silently ignored.
+                let mut timeouts: Vec<String> = Vec::new();
+                let (providers_joined, tasks_drained) = runtime.block_on(async {
                     // Join provider loops, then cancel + drain
                     // every registered task before the runtime
                     // goes away.
-                    engine.close_providers_joined(Duration::from_secs(2)).await;
+                    let providers_joined =
+                        engine.close_providers_joined(Duration::from_secs(2)).await;
                     engine.close_tasks();
-                    engine.wait_tasks(Duration::from_secs(2)).await;
+                    let tasks_drained = engine.wait_tasks(Duration::from_secs(2)).await;
+                    (providers_joined, tasks_drained)
                 });
+                if !providers_joined {
+                    timeouts.push("provider loops timed out joining (2s)".to_string());
+                }
+                if !tasks_drained {
+                    timeouts.push(format!(
+                        "engine tasks timed out draining (2s, {} still registered)",
+                        engine.task_count()
+                    ));
+                }
                 runtime.shutdown_timeout(Duration::from_secs(3));
-                wait_listen_ports_free(&held, Duration::from_secs(2));
+                if !wait_listen_ports_free(&held, Duration::from_secs(2)) {
+                    timeouts.push("listen ports timed out freeing (2s)".to_string());
+                }
+                // Residual work must not call the host after
+                // this failed start returns (E7).
+                if let Some(gate) = &self.host_gate {
+                    gate.close();
+                }
                 // A failed start leaves a half-started engine;
                 // drop it so the next start is clean (libbox
                 // StartOrReloadService builds a new instance).
                 self.engine = None;
-                Err(error.to_string())
+                if timeouts.is_empty() {
+                    Err(error.to_string())
+                } else {
+                    Err(format!(
+                        "{error}; teardown incomplete: {}",
+                        timeouts.join("; ")
+                    ))
+                }
             }
         }
     }
 
-    pub(crate) fn stop(&mut self) {
+    /// Stop the service. Returns the bounded-wait stages
+    /// that timed out (empty = clean teardown). A non-empty
+    /// report means residual work may still exist; it is
+    /// logged here, the host gate is closed so it cannot
+    /// call into the host/session, and the caller surfaces
+    /// it instead of silently ignoring the timeout (E7).
+    pub(crate) fn stop(&mut self) -> Vec<String> {
+        let mut timeouts: Vec<String> = Vec::new();
         // E6: close the with_running_engine gate and wait for
         // in-flight operations (urltest, refresh, DNS query,
         // probes — they run with the service lock dropped)
         // before tearing the runtime/engine down under them.
         // Bounded: a wedged operation must not hang stop
-        // forever; a timeout is logged here and surfaced to
-        // the caller by the E7 stop report.
+        // forever; a timeout is reported (E7).
         if !self.running_ops.close_and_wait(Duration::from_secs(30)) {
-            eprintln!(
-                "sing-box ffi: stop timed out waiting for {} running-engine operation(s) to drain",
+            timeouts.push(format!(
+                "running-engine operations timed out draining (30s, {} still in flight)",
                 self.running_ops.in_flight()
-            );
+            ));
         }
         // R5: refuse new dials from the moment stop begins
         // (host-managed lifecycle only). The host confirms
@@ -428,9 +515,12 @@ impl ServiceInner {
             // bounded for it to drain; runtime shutdown last.
             if let Some(engine) = &self.engine {
                 let engine = engine.clone();
-                runtime.block_on(async move {
-                    engine.close_providers_joined(Duration::from_secs(2)).await;
+                let joined = runtime.block_on(async move {
+                    engine.close_providers_joined(Duration::from_secs(2)).await
                 });
+                if !joined {
+                    timeouts.push("provider loops timed out joining (2s)".to_string());
+                }
             }
             // Graceful endpoint teardown (IKEv2 Delete on
             // the current SA) before the runtime drains, so
@@ -438,31 +528,57 @@ impl ServiceInner {
             // timeout. Bounded like the tun shutdown below.
             if let Some(engine) = &self.engine {
                 let engine = engine.clone();
-                runtime.block_on(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), engine.close_endpoints())
-                        .await;
+                let closed = runtime.block_on(async move {
+                    tokio::time::timeout(Duration::from_secs(3), engine.close_endpoints())
+                        .await
+                        .is_ok()
                 });
+                if !closed {
+                    timeouts.push("endpoint teardown timed out (3s)".to_string());
+                }
             }
             let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();
             if !handles.is_empty() {
-                runtime.block_on(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                let shut = runtime.block_on(async move {
+                    tokio::time::timeout(Duration::from_secs(2), async move {
                         for handle in handles {
                             handle.shutdown().await;
                         }
                     })
-                    .await;
+                    .await
+                    .is_ok()
                 });
+                if !shut {
+                    timeouts.push("tun shutdown timed out (2s)".to_string());
+                }
             }
             if let Some(engine) = &self.engine {
                 let engine = engine.clone();
-                runtime.block_on(async move {
-                    engine.close_tasks();
-                    engine.wait_tasks(Duration::from_secs(2)).await;
+                let drain_engine = engine.clone();
+                let drained = runtime.block_on(async move {
+                    drain_engine.close_tasks();
+                    drain_engine.wait_tasks(Duration::from_secs(2)).await
                 });
+                if !drained {
+                    timeouts.push(format!(
+                        "engine tasks timed out draining (2s, {} still registered)",
+                        engine.task_count()
+                    ));
+                }
             }
+            // TaskTracker zero is not silence: spawn_blocking
+            // and detached-thread work (local-DNS callbacks,
+            // DNS optimistic refresh, xhttp packet-up, TUN
+            // pumps, tailscale sidecar calls) is not
+            // tracker-registered and may outlive this bounded
+            // shutdown. The host gate closed below is what
+            // keeps such residual work from calling host
+            // callbacks / the event session / open_tun after
+            // stop/destroy returns (E7 lifecycle review).
             runtime.shutdown_timeout(Duration::from_secs(2));
-            wait_listen_ports_free(&held_addrs, Duration::from_secs(2));
+            if !wait_listen_ports_free(&held_addrs, Duration::from_secs(2)) {
+                timeouts.push("listen ports timed out freeing (2s)".to_string());
+            }
         } else {
             self.tun_handles.clear();
         }
@@ -494,10 +610,29 @@ impl ServiceInner {
                 "ffi",
                 format!("ffi stop total: {}ms", stop_stage.elapsed().as_millis()),
             );
+            for timeout in &timeouts {
+                engine.logger().log_tagged(
+                    common::LogLevel::Warn,
+                    "ffi",
+                    format!("stop teardown incomplete: {timeout}"),
+                );
+            }
+        }
+        for timeout in &timeouts {
+            eprintln!("sing-box ffi: stop teardown incomplete: {timeout}");
         }
         // CloseService destroys the instance; selections persist
         // only through cache_file (upstream behavior).
         self.engine = None;
+        // From here residual work (tasks past the bounded
+        // waits, spawn_blocking, detached threads) must not
+        // call host callbacks, the event sink/session, the
+        // protector, or open_tun: destroy may free user_data
+        // as soon as stop returns (E7).
+        if let Some(gate) = &self.host_gate {
+            gate.close();
+        }
+        timeouts
     }
 
     /// Pull wifi state + interface list from the host into the
@@ -621,4 +756,121 @@ pub(crate) fn with_service(
             Err(message) => fail(err_out, SBFFI_ERROR, message),
         }
     })
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe extern "C" fn count_log(user_data: *mut c_void, _level: i32, _message: *const c_char) {
+        // SAFETY: user_data is the AtomicUsize the test leaked
+        // for the service lifetime and reclaims after destroy.
+        unsafe { &*(user_data as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn started_service(callbacks: SbPlatformCallbacks) -> *mut SbService {
+        let config = CString::new(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#).unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: config/callbacks/err valid for the call.
+        let service = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
+        assert!(!service.is_null(), "service create failed");
+        // SAFETY: service from create, err valid.
+        assert_eq!(unsafe { impl_service_start(service, &mut err) }, SBFFI_OK);
+        service
+    }
+
+    /// E7: work that outlives stop/destroy (spawn_blocking,
+    /// detached threads, tasks past the bounded waits) must
+    /// not call host callbacks afterwards — the host may
+    /// already have freed user_data.
+    #[test]
+    fn residual_work_cannot_call_host_after_stop() {
+        let counter = Box::into_raw(Box::new(AtomicUsize::new(0)));
+        let callbacks = SbPlatformCallbacks {
+            user_data: counter as *mut c_void,
+            on_log: Some(count_log),
+            ..Default::default()
+        };
+        let service = started_service(callbacks);
+        // SAFETY: service from create, not yet destroyed.
+        let engine = unsafe { &*service }
+            .inner
+            .lock()
+            .unwrap()
+            .engine
+            .clone()
+            .expect("engine installed");
+        engine
+            .logger()
+            .log_tagged(common::LogLevel::Info, "test", "before stop");
+        // SAFETY: counter outlives the service (reclaimed below).
+        let before = unsafe { &*counter }.load(Ordering::SeqCst);
+        assert!(before > 0, "host log callback fires while running");
+
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: service from create, err valid.
+        assert_eq!(unsafe { impl_service_stop(service, &mut err) }, SBFFI_OK);
+        // Snapshot after stop returns: its own teardown logs
+        // legitimately reached the host during stop.
+        // SAFETY: counter outlives the service (reclaimed below).
+        let before = unsafe { &*counter }.load(Ordering::SeqCst);
+        // Simulate a residual task/thread logging after stop
+        // returned (and, in destroy, after the handle freed).
+        engine
+            .logger()
+            .log_tagged(common::LogLevel::Info, "test", "after stop");
+        // SAFETY: counter still owned by the test.
+        let after = unsafe { &*counter }.load(Ordering::SeqCst);
+        assert_eq!(after, before, "host callback fired after stop returned");
+
+        // SAFETY: service destroyed once; then reclaim counter.
+        unsafe { impl_service_destroy(service) };
+        drop(unsafe { Box::from_raw(counter) });
+    }
+
+    /// E7: a bounded-wait timeout in stop must surface as an
+    /// error, not be silently ignored.
+    #[test]
+    fn stop_timeout_is_reported_not_ignored() {
+        let service = started_service(SbPlatformCallbacks::default());
+        // SAFETY: service from create, not yet destroyed.
+        let engine = unsafe { &*service }
+            .inner
+            .lock()
+            .unwrap()
+            .engine
+            .clone()
+            .expect("engine installed");
+        // A task wedged in a blocking poll: abort cannot
+        // interrupt it, so wait_tasks times out. Wait until
+        // it is actually inside the sleep first — aborting
+        // before the first poll would drop it cleanly.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let spawned = engine.scope().spawn_scoped(async move {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        assert!(spawned.is_some(), "scoped task spawned");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wedged task entered");
+
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: service from create, err valid.
+        let code = unsafe { impl_service_stop(service, &mut err) };
+        assert_ne!(code, SBFFI_OK, "stop silently ignored its drain timeout");
+        assert!(!err.is_null(), "stop timeout carries an error message");
+        // SAFETY: err string handed out by the impl.
+        let message = unsafe { CStr::from_ptr(err) }.to_string_lossy().to_string();
+        assert!(
+            message.contains("timed out"),
+            "error names the timeout: {message}"
+        );
+        // SAFETY: err from impl, freed once; service once.
+        unsafe {
+            impl_free_string(err);
+            impl_service_destroy(service);
+        }
+    }
 }

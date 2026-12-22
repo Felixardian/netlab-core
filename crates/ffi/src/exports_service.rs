@@ -48,6 +48,7 @@ pub(crate) unsafe fn impl_service_create(
                 #[cfg(unix)]
                 adopted_tun_fds: HashMap::new(),
                 running_ops: RunningOps::new(),
+                host_gate: None,
             }),
         }));
         SBFFI_OK
@@ -64,14 +65,24 @@ pub(crate) unsafe fn impl_service_start(service: *mut SbService, err_out: *mut *
     )
 }
 
-/// libbox `CloseService`. Idempotent.
+/// libbox `CloseService`. Idempotent. Bounded-wait
+/// timeouts during teardown surface as an error naming the
+/// stages (E7): the service is stopped and the host gate
+/// closed either way, but residual work may still exist.
 pub(crate) unsafe fn impl_service_stop(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
     with_service(
         service,
         err_out,
         |inner| {
-            inner.stop();
-            Ok(None)
+            let timeouts = inner.stop();
+            if timeouts.is_empty() {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "service stopped with incomplete teardown (timed out): {}",
+                    timeouts.join("; ")
+                ))
+            }
         },
         std::ptr::null_mut(),
     )
@@ -104,7 +115,10 @@ pub(crate) unsafe fn impl_service_reload(
             service,
             err_out,
             |inner| {
-                inner.stop();
+                // Stop timeouts are logged inside stop (E7);
+                // reload proceeds with the new generation
+                // (fresh host gate) as before.
+                let _timeouts = inner.stop();
                 inner.config = config;
                 inner.start().map(|_| None)
             },
@@ -121,7 +135,10 @@ pub(crate) unsafe fn impl_service_destroy(service: *mut SbService) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: handle from sbffi_service_create, destroyed once.
         let service = unsafe { Box::from_raw(service) };
-        service
+        // Timeouts are logged inside stop; the host gate is
+        // closed there so residual work cannot call host
+        // callbacks after this handle is freed (E7).
+        let _timeouts = service
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())

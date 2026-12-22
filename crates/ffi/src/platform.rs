@@ -42,6 +42,42 @@ pub(crate) struct ServiceInner {
     /// this gate and wait for them to drain before tearing
     /// the runtime/engine down under them (E6).
     pub(crate) running_ops: Arc<RunningOps>,
+    /// Host-callback gate of the current engine generation
+    /// (installed by ensure_engine). Stop closes it after
+    /// teardown so residual work — tasks past the bounded
+    /// waits, spawn_blocking, detached threads; TaskTracker
+    /// zero is not silence (E7) — can no longer call host
+    /// callbacks, the event sink/session, or open_tun with a
+    /// user_data the host may have freed at destroy.
+    pub(crate) host_gate: Option<Arc<HostGate>>,
+}
+
+/// One engine generation's permission to call into the
+/// host. Every closure the ffi layer installs into the
+/// engine (log/mode/select hooks, event sink, owner finder,
+/// local-DNS exchange/lookup, socket protector, open_tun)
+/// captures a clone and checks it before invoking the host.
+/// Stop closes the gate once teardown finishes; a fresh
+/// engine generation gets a fresh gate, so a reload's new
+/// callbacks work while the old generation stays muted.
+pub(crate) struct HostGate {
+    alive: std::sync::atomic::AtomicBool,
+}
+
+impl HostGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            alive: std::sync::atomic::AtomicBool::new(true),
+        })
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn close(&self) {
+        self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Opaque service handle (libbox `CommandServer`).
@@ -147,6 +183,9 @@ impl RunningOps {
 /// fd as a packet channel.
 pub(crate) struct CallbackTunPlatform {
     pub(crate) callbacks: SbPlatformCallbacks,
+    /// Generation gate: a residual TUN (re)open after stop
+    /// must not call the host open_tun callback (E7).
+    pub(crate) host_gate: Option<Arc<HostGate>>,
     /// Descriptors adopted via `tun.adoptFd`, by inbound tag;
     /// these win over the open_tun callback for their tag.
     #[cfg(unix)]
@@ -264,6 +303,13 @@ pub(crate) fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
 
 impl TunPlatform for CallbackTunPlatform {
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
+        if let Some(gate) = &self.host_gate {
+            if !gate.is_alive() {
+                return Err(common::msg(format!(
+                    "tun inbound {tag}: service stopped; host open_tun not called"
+                )));
+            }
+        }
         #[cfg(unix)]
         if let Some(fd) = self.adopted_tun_fds.get(tag) {
             use std::os::fd::AsRawFd;
