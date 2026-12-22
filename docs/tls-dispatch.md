@@ -15,7 +15,7 @@
    honor every configured field (version bounds, SNI, ALPN,
    certificates/pins, fingerprint, ECH, verification policy).
    Verified by the Capability Resolver pre-check
-   (`transport/src/tls_dispatch.rs::resolve`): one
+   (`crates/transport/src/tls_dispatch.rs::resolve`): one
    `ResolvedTlsConfig`, one backend, unsupported combinations
    error before any byte is written. No field is silently
    ignored, verification is never bypassed by another field,

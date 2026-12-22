@@ -1,6 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["common", "option", "adapter", "transport", "proto", "endpoint", "engine", "box", "ffi"]
+members = [
+    "crates/common",
+    "crates/option",
+    "crates/adapter",
+    "crates/transport",
+    "crates/proto",
+    "crates/endpoint",
+    "crates/engine",
+    "crates/box",
+    "crates/ffi",
+]
 
 [workspace.package]
 edition = "2021"
@@ -59,14 +69,14 @@ tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always", "tz-fat"] }
 # Phase0 spike (transport feature `boring-utls`, default off):
 # BoringSSL-backed Chrome/Edge uTLS shape. Pinned exactly; stock
-# boring cannot do REALITY (see transport/src/boring_utls.rs).
+# boring cannot do REALITY (see crates/transport/src/boring_utls.rs).
 boring = "=5.6.1"
 tokio-boring = "=5.6.1"
 # Direct pin only: boring 5.6.1 accepts boring-sys <6, which
 # would drift the bundled BoringSSL past the pinned release.
 boring-sys = "=5.6.1"
 # Optional TLS 1.0/1.1 legacy backend (transport feature
-# `legacy-tls`, default off; see transport/src/legacy_tls.rs):
+# `legacy-tls`, default off; see crates/transport/src/legacy_tls.rs):
 # vendored OpenSSL 3 + tokio-openssl, pinned exactly. openssl
 # 0.10.82 -> openssl-sys 0.9.118 -> openssl-src 300.x (OpenSSL
 # 3.x, `legacy` algorithms enabled); newer openssl releases

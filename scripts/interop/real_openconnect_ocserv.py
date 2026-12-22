@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real ocserv <-> Rust openconnect endpoint.
 
-Covers what the fake-gateway tests in box/tests/endpoint.rs
+Covers what the fake-gateway tests in crates/box/tests/endpoint.rs
 cannot: a third-party AnyConnect server (ocserv, kernel tun)
 with plain password authentication, CSTP data channel,
 DTLS 1.2 PSK data channel (dtls-psk=true, dtls-legacy=false
@@ -14,7 +14,7 @@ intervals, and explicit authentication failure.
 Reference: official sing-box option/openconnect.go +
 protocol/openconnect/{endpoint,client}.go; wire per
 draft-mavrogiannopoulos-openconnect. The Rust client offers
-only DTLS-PSK negotiation (endpoint/src/openconnect.rs);
+only DTLS-PSK negotiation (crates/endpoint/src/openconnect.rs);
 legacy AnyConnect DTLS is an explicit deviation there, so
 ocserv is configured with dtls-legacy=false throughout.
 

@@ -1,0 +1,61 @@
+[package]
+name = "sing-box-ffi"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "C-ABI / Android JNI host interface for the sing-box Rust kernel (libbox equivalent)"
+
+[features]
+default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_sstp", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
+with_wireguard = ["option/with_wireguard", "adapter/with_wireguard", "proto/with_wireguard", "engine/with_wireguard"]
+with_tailscale = ["option/with_tailscale", "adapter/with_tailscale", "proto/with_tailscale", "engine/with_tailscale"]
+with_ikev2 = ["option/with_ikev2", "adapter/with_ikev2", "proto/with_ikev2", "engine/with_ikev2"]
+with_sstp = ["option/with_sstp", "adapter/with_sstp", "proto/with_sstp", "engine/with_sstp"]
+with_openconnect = ["option/with_openconnect", "adapter/with_openconnect", "proto/with_openconnect", "engine/with_openconnect"]
+with_openvpn = ["option/with_openvpn", "adapter/with_openvpn", "proto/with_openvpn", "engine/with_openvpn"]
+with_quic = ["option/with_quic", "adapter/with_quic", "proto/with_quic", "engine/with_quic"]
+with_ccm = ["option/with_ccm", "adapter/with_ccm", "proto/with_ccm", "engine/with_ccm"]
+with_ocm = ["option/with_ocm", "adapter/with_ocm", "proto/with_ocm", "engine/with_ocm"]
+with_usbip = ["option/with_usbip", "adapter/with_usbip", "proto/with_usbip", "engine/with_usbip"]
+# Optional TLS backends, forwarded via engine -> transport so
+# the Android .so can opt in (both default off; a default
+# build links neither OpenSSL nor BoringSSL):
+# - legacy-tls: vendored OpenSSL 3 TLS 1.0/1.1 backend,
+#   explicit 1.0/1.1 bounds only (crates/transport/src/legacy_tls.rs).
+# - boring-utls: BoringSSL Chrome/Edge uTLS shape.
+# The two are mutually exclusive in one binary (OpenSSL
+# and BoringSSL export the same SSL_*/EVP_* symbols;
+# transport compile_error!s if both are enabled).
+#   (crates/transport/src/boring_utls.rs).
+legacy-tls = ["engine/legacy-tls"]
+boring-utls = ["engine/boring-utls"]
+
+[lib]
+name = "singbox_ffi"
+path = "src/lib.rs"
+# cdylib for Android .so / desktop shared lib, staticlib for iOS-style
+# linking, rlib so workspace tests can call the extern surface.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+option = { path = "../option", package = "sing-box-option" }
+adapter = { path = "../adapter", package = "sing-box-adapter" }
+proto = { path = "../proto", package = "sing-box-proto" }
+engine = { path = "../engine", package = "sing-box-engine" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+
+# Android JNI thin layer only; non-Android builds never link it.
+# jni is the standard crates.io JNI binding (no codegen, matches the
+# hand-written C-ABI surface 1:1). The sbffi_jni_check cfg lets host
+# CI type-check the JNI layer without an NDK:
+#   RUSTFLAGS="--cfg sbffi_jni_check" cargo check -p sing-box-ffi
+[target.'cfg(any(target_os = "android", sbffi_jni_check))'.dependencies]
+jni = "0.21"
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(sbffi_jni_check)'] }

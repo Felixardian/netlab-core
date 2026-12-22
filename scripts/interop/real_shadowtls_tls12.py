@@ -26,7 +26,7 @@ stack, ECDHE+AEAD suites only) and checks:
 Reference: official sing-box option/shadowtls.go +
 protocol/shadowtls/{inbound,outbound}.go, sagernet/
 sing-shadowtls v3 (non-strict fallback); Rust TLS 1.2
-branch in proto/src/outbound/shadowtls_v3.rs.
+branch in crates/proto/src/outbound/shadowtls_v3.rs.
 """
 import argparse
 import socket

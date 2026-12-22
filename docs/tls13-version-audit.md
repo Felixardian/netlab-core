@@ -26,7 +26,7 @@
 
 ### 1. 自研 tls13 路径：min/max_version 完全不参与
 
-- `transport/src/tls13.rs:1268` `dial_tls13` 全程不读
+- `crates/transport/src/tls13.rs:1268` `dial_tls13` 全程不读
   `tls.min_version` / `tls.max_version`（全文件 grep 无命中）。
 - ClientHello 的 `supported_versions` 来自指纹 shape 硬编码：
   chrome `:331`、firefox `:357`、android `:427`、360/qq `:447`
@@ -50,7 +50,7 @@
 
 ### 2. rustls 路径：min>max 被吞、ECH 忽略版本
 
-- `transport/src/tls.rs:1014` 版本匹配：
+- `crates/transport/src/tls.rs:1014` 版本匹配：
   `("1.3", _) | (_, "1.3") if min == "1.3"` → 只有 1.3。
   于是 `min=1.3, max=1.2` 静默变成"只要 1.3"，max 被吞，
   不报错。未知版本字符串落到默认 1.2+1.3（option 层会拦
@@ -68,7 +68,7 @@
 
 ### 3. BoringSSL 路径：版本设置了，但选择是静默的
 
-- `transport/src/boring_utls.rs:221-232` 正确设置
+- `crates/transport/src/boring_utls.rs:221-232` 正确设置
   min/max proto version（仅 `""`/`1.2`/`1.3`，靠 dispatch
   保证）。协商后不校验实际版本。
 - chrome/edge 配了 roots/pins/client-cert/cipher/curve 时，
@@ -84,7 +84,7 @@
   uTLS/fragment：QUIC 配置里写了指纹被静默忽略。
 - 服务端 `tls_server_config` `:1333` 与客户端同病：
   `min=1.3, max=1.2` 静默只要 1.3。REALITY 服务端入口
-  （`proto/src/inbound/server.rs` `accept_reality`）完全不读
+  （`crates/proto/src/inbound/server.rs` `accept_reality`）完全不读
   inbound min/max。ECH 服务端只查了 max=1.2/min=1.0/1.1 的
   部分组合。
 
@@ -92,14 +92,14 @@
 
 | 层 | 证据 | 结论 |
 |---|---|---|
-| 配置可解析 | `option/src/lib.rs` 校验 min/max ∈ {"",1.0,1.1,1.2,1.3}、指纹枚举、reality 需 uTLS 等 | 解析层基本完整，但不查 min>max |
+| 配置可解析 | `crates/option/src/lib.rs` 校验 min/max ∈ {"",1.0,1.1,1.2,1.3}、指纹枚举、reality 需 uTLS 等 | 解析层基本完整，但不查 min>max |
 | 后端具备能力 | 上面 1–4：tls13 不读 bounds、ECH 丢指纹、QUIC 丢指纹、cipher/curve 被吞 | **不成立**：多处静默忽略 |
 | 握手成功 | tls13 只验"必须 1.3"；rustls/boring 协商后不验 | **不成立**：max 上限无人验 |
 | 行为兼容 | 无一致性矩阵；ECH+uTLS 偏差只写在注释里 | **未验证** |
 
 ## 修复（本 commit）
 
-统一 TLS 调度层 `transport/src/tls_dispatch.rs`，保留三引擎不
+统一 TLS 调度层 `crates/transport/src/tls_dispatch.rs`，保留三引擎不
 改造架构，调度层 = 统一入口 + 校验 + 选后端：
 
 1. **Capability Resolver 预检** `resolve()`：所有入口

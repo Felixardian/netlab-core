@@ -315,7 +315,7 @@ def write_json(path, obj):
 
 def endpoint_client_config(mixed_port, endpoint):
     """mixed inbound -> selector -> endpoint (same topology as
-    box/tests/endpoint.rs real-chain tests)."""
+    crates/box/tests/endpoint.rs real-chain tests)."""
     return {
         "log": {"level": "info"},
         "inbounds": [{"type": "mixed", "tag": "mixed-in",

@@ -7,7 +7,7 @@ extensions already in tree. Scope: endpoint
 openvpn/sstp), service (acme/api/derp/ssm-api/resolved/
 usbip/oom-killer/origin-ca/powerreport), TUN, transport
 (v2ray ws/grpc/http/httpupgrade/quic, simple-obfs, sip003,
-trojan, mux/uot). `transport/src/tls.rs`/`tls13.rs` excluded
+trojan, mux/uot). `crates/transport/src/tls.rs`/`tls13.rs` excluded
 (separate pass). R5 protect and MitM/ebpf removal untouched.
 
 Method: option json-tag inventory for every in-scope official
@@ -23,8 +23,8 @@ None found in this partition.
 
 ## P1 — fixed in this pass
 
-All in v2ray transports (`transport/src/stream.rs`,
-`proto/src/inbound/server.rs`, `option/src/provider.rs`):
+All in v2ray transports (`crates/transport/src/stream.rs`,
+`crates/proto/src/inbound/server.rs`, `crates/option/src/provider.rs`):
 
 | # | Official | Was | Fix |
 |---|---|---|---|
@@ -53,28 +53,28 @@ option; tests run on GitHub per repo convention.
 
 | Module | Official | Rust | Residual |
 |---|---|---|---|
-| wireguard | `protocol/wireguard/endpoint.go`, `transport/wireguard/*` | `endpoint/src/wireguard.rs` (gotatun Noise, MTU default 1408, listen_port/detour conflict, reserved bytes) | P2: `system:true` Linux-only explicit error elsewhere; on-demand has no reference manager driving unreference (EP2). P3: negative `workers` explicit error vs upstream panic; worker cap 256 |
-| tailscale | `protocol/tailscale/*` (tsnet) | `endpoint/src/tailscale.rs` (tsnet sidecar ABI) | P2: `system_interface`/`ssh_server`/`taildrop_directory` explicit start errors; DERP/WG peer traffic bypasses detour (sidecar has no hook). Real tailnet unverified (C) |
+| wireguard | `protocol/wireguard/endpoint.go`, `transport/wireguard/*` | `crates/endpoint/src/wireguard.rs` (gotatun Noise, MTU default 1408, listen_port/detour conflict, reserved bytes) | P2: `system:true` Linux-only explicit error elsewhere; on-demand has no reference manager driving unreference (EP2). P3: negative `workers` explicit error vs upstream panic; worker cap 256 |
+| tailscale | `protocol/tailscale/*` (tsnet) | `crates/endpoint/src/tailscale.rs` (tsnet sidecar ABI) | P2: `system_interface`/`ssh_server`/`taildrop_directory` explicit start errors; DERP/WG peer traffic bypasses detour (sidecar has no hook). Real tailnet unverified (C) |
 | cloudflare | `protocol/cloudflare/inbound.go` | engine inbounds + option validation (protocol/edge_ip_version/datagram_version enums) | Real edge unverified (C) |
-| masque | `protocol/masque/{client,server,endpoint}.go` (MTU default, keepalive, rotation, path template, UDP timeout default) | `endpoint/src/masque.rs` | P2: client no pool/reconnect, no ICMP error synthesis, route advertisement not enforced (EP10). P3: `stream_receive_window` superset retained |
-| ikev2 | `protocol/ikev2/*` | `endpoint/src/ikev2.rs` + `ikev2_auth.rs` | P2: IKE fragmentation unimplemented, ADDKE on rekey not offered, additional Child SAs refused, ESP/AH channel-carried (no raw IP proto 50/51). Real server: CI strongSwan job, device unverified |
-| openconnect | `protocol/openconnect/*` | `endpoint/src/openconnect.rs` + `dtls.rs` | P2: legacy AnyConnect DTLS, Fortinet/F5 cert DTLS, Pulse EAP-TTLS/TNCC, NC TNCC wrapper, Juniper ESP LZO unimplemented (explicit/warn+fallback); mobile/csd/hip/tncc/token/compression/rekey/reconnect explicit start errors; `tls.peer_fingerprint` explicit error |
-| openvpn | `protocol/openvpn/*` | `endpoint/src/openvpn.rs` | P2: compression framing, fragment, epoch data format, auth-token, P_CONTROL_V2/AUX unimplemented (explicit where configurable); `tls.peer_fingerprint` explicit error. Real server: CI ocserv job |
-| sstp | `protocol/sstp/*`, `option/sstp.go` | `endpoint/src/sstp.rs` | P2: EAP-TLS/PEAP unimplemented (explicit), server `search_domains` DHCP-Inform push explicit start error, MPPE stateless-128 only, PAP zero HLAK, server TLS from cert provider/ACME unimplemented. P3: client `address` superset |
+| masque | `protocol/masque/{client,server,endpoint}.go` (MTU default, keepalive, rotation, path template, UDP timeout default) | `crates/endpoint/src/masque.rs` | P2: client no pool/reconnect, no ICMP error synthesis, route advertisement not enforced (EP10). P3: `stream_receive_window` superset retained |
+| ikev2 | `protocol/ikev2/*` | `crates/endpoint/src/ikev2.rs` + `ikev2_auth.rs` | P2: IKE fragmentation unimplemented, ADDKE on rekey not offered, additional Child SAs refused, ESP/AH channel-carried (no raw IP proto 50/51). Real server: CI strongSwan job, device unverified |
+| openconnect | `protocol/openconnect/*` | `crates/endpoint/src/openconnect.rs` + `dtls.rs` | P2: legacy AnyConnect DTLS, Fortinet/F5 cert DTLS, Pulse EAP-TTLS/TNCC, NC TNCC wrapper, Juniper ESP LZO unimplemented (explicit/warn+fallback); mobile/csd/hip/tncc/token/compression/rekey/reconnect explicit start errors; `tls.peer_fingerprint` explicit error |
+| openvpn | `protocol/openvpn/*` | `crates/endpoint/src/openvpn.rs` | P2: compression framing, fragment, epoch data format, auth-token, P_CONTROL_V2/AUX unimplemented (explicit where configurable); `tls.peer_fingerprint` explicit error. Real server: CI ocserv job |
+| sstp | `protocol/sstp/*`, `option/sstp.go` | `crates/endpoint/src/sstp.rs` | P2: EAP-TLS/PEAP unimplemented (explicit), server `search_domains` DHCP-Inform push explicit start error, MPPE stateless-128 only, PAP zero HLAK, server TLS from cert provider/ACME unimplemented. P3: client `address` superset |
 
 ### Service
 
 | Module | Official | Rust | Residual |
 |---|---|---|---|
-| acme | `service/acme/service.go`, `option/acme.go` | `engine/src/cert_provider.rs` (missing domain / unsupported provider / ZeroSSL email+EAB / key type / DNS01 validation aligned) | Real CA issuance unverified (C) |
-| api | `service/api/*`, `option/api.go` (dashboard bool/string/object forms) | `engine/src/service_runtime/api_*.rs`, dashboard forms parsed | P2: auth-pending never surfaces, `tunnelInfo.dns` empty, network-quality algorithm differs, SubscribeServiceStatus STARTED-only (S2) |
-| derp | `service/derp/service.go` (TLS required, missing config_path, mesh_psk check, STUN default `::`:3478) | `engine/src/service_runtime/derp*.rs` (same validations) | P2: verify against real tailscale/tailcat unverified (C) |
-| ssm-api | `service/ssmapi/*` (missing servers, inbound must be SSM server) | `engine/src/service_runtime/ssm.rs` (missing servers at parse) | P3: per-field deep-check corners (S8) |
-| resolved | `service/resolved/*` (default 127.0.0.53:53, single instance, Linux-only stub) | `engine/src/service_runtime/resolved*.rs` (same defaults/errors) | P2: SetLink bind interface name unmodeled; real D-Bus unverified (C) |
-| usbip | `service/usbip/*`, `option/usbip.go` (provider default/dynamic) | `engine/src/service_runtime/usbip*.rs` | Real usbfs/VHCI hardware unverified (C) |
-| oom-killer | `service/oomkiller/*` (min 100ms / max 10s / safety margin 5MiB defaults, Apple NE 50MiB) | `engine/src/service_runtime/oom.rs` (same defaults) | P3: recorder/promote surface is internal; no config-visible difference found |
-| origin-ca | `service/origin_ca/*`, `option/origin_ca.go` (request_type/validity enums, defaults origin-rsa/5475) | `option/src/service.rs` + cert provider (enums/defaults aligned, case-insensitive type) | Real Cloudflare issuance unverified (C) |
-| powerreport | `service/powerreport/*` (internal, no service type/option) | FFI crash/OOM report surface (`ffi/README.md`) | P3: no config surface; Darwin/Windows sysstats not ported |
+| acme | `service/acme/service.go`, `option/acme.go` | `crates/engine/src/cert_provider.rs` (missing domain / unsupported provider / ZeroSSL email+EAB / key type / DNS01 validation aligned) | Real CA issuance unverified (C) |
+| api | `service/api/*`, `option/api.go` (dashboard bool/string/object forms) | `crates/engine/src/service_runtime/api_*.rs`, dashboard forms parsed | P2: auth-pending never surfaces, `tunnelInfo.dns` empty, network-quality algorithm differs, SubscribeServiceStatus STARTED-only (S2) |
+| derp | `service/derp/service.go` (TLS required, missing config_path, mesh_psk check, STUN default `::`:3478) | `crates/engine/src/service_runtime/derp*.rs` (same validations) | P2: verify against real tailscale/tailcat unverified (C) |
+| ssm-api | `service/ssmapi/*` (missing servers, inbound must be SSM server) | `crates/engine/src/service_runtime/ssm.rs` (missing servers at parse) | P3: per-field deep-check corners (S8) |
+| resolved | `service/resolved/*` (default 127.0.0.53:53, single instance, Linux-only stub) | `crates/engine/src/service_runtime/resolved*.rs` (same defaults/errors) | P2: SetLink bind interface name unmodeled; real D-Bus unverified (C) |
+| usbip | `service/usbip/*`, `option/usbip.go` (provider default/dynamic) | `crates/engine/src/service_runtime/usbip*.rs` | Real usbfs/VHCI hardware unverified (C) |
+| oom-killer | `service/oomkiller/*` (min 100ms / max 10s / safety margin 5MiB defaults, Apple NE 50MiB) | `crates/engine/src/service_runtime/oom.rs` (same defaults) | P3: recorder/promote surface is internal; no config-visible difference found |
+| origin-ca | `service/origin_ca/*`, `option/origin_ca.go` (request_type/validity enums, defaults origin-rsa/5475) | `crates/option/src/service.rs` + cert provider (enums/defaults aligned, case-insensitive type) | Real Cloudflare issuance unverified (C) |
+| powerreport | `service/powerreport/*` (internal, no service type/option) | FFI crash/OOM report surface (`crates/ffi/README.md`) | P3: no config surface; Darwin/Windows sysstats not ported |
 
 ccm/ocm: official beta.4 removed them with an explicit
 error; ours still implements them as an SBR extension
@@ -85,9 +85,9 @@ here.
 ### TUN
 
 Official `protocol/tun/inbound.go` + sing-tun vs
-`proto/src/inbound/tun.rs`, `tun_dispatch.rs`,
-`transport/src/tcp_engine.rs`, `engine/src/linux_tun.rs`.
-No new P0/P1 found this pass. Standing residuals (TUN.md):
+`crates/proto/src/inbound/tun.rs`, `tun_dispatch.rs`,
+`crates/transport/src/tcp_engine.rs`, `crates/engine/src/linux_tun.rs`.
+No new P0/P1 found this pass. Standing residuals (docs/TUN.md):
 P2 TCP RACK/FRTO, BBR pacing, kernel splice, MPTCP
 exclusion, auto_redirect limits, ECN offered where sing-tun
 go stack does not (RFC 3168 deviation), fragments
@@ -103,15 +103,15 @@ device-evidence items (C), Linux VM matrix closed
 |---|---|---|---|
 | v2ray grpc | `transport/v2raygrpc/*` (pooling, keepalive params, authority = SNI) | `stream.rs` grpc_wrap/serve | P2: fresh h2 connection per dial (no pooling), keepalive approximated with h2 PING, `permit_without_stream` not distinguished |
 | v2ray quic | `transport/v2rayquic/*` (pooling, keep-idle, PMTU discovery off non-Linux/Windows) | `stream.rs` quic_transport_dial | P2: fresh QUIC connection per dial, no keep-idle control |
-| simple-obfs | `transport/simple-obfs/{http,tls}.go` | `transport/src/sip003.rs` http/tls obfs wrap + server wrap (superset: official is client-only) | P3: server side is an extension, wire-compatible |
+| simple-obfs | `transport/simple-obfs/{http,tls}.go` | `crates/transport/src/sip003.rs` http/tls obfs wrap + server wrap (superset: official is client-only) | P3: server side is an extension, wire-compatible |
 | sip003 | `transport/sip003/{args,obfs,v2ray}.go` | `sip003.rs` (args escaping, obfs-local modes, v2ray-plugin websocket/quic, mux) | P2: v2ray-plugin `mode=quic` needs TLS (aligned error); unknown plugin/mode wording aligned |
 | trojan | `transport/trojan/{protocol,mux,service}.go` | proto outbound/udp + inbound (key = hex sha224, TCP/UDP/mux commands, packet framing) | No difference found this pass |
-| mux | `common/mux/*` + sing-mux (h2mux default, smux, yamux, padding, brutal exchange, pooling) | `transport/src/mux.rs` | P2: pooling is a simplified offer() (least-loaded, min_streams default 8); brutal setsockopt needs tcp-brutal module (C) |
-| uot | `common/uot/*` (v1/v2 magic destinations, connect flag) | `proto/src/outbound/udp.rs` + inbound magic handling | No difference found this pass; P3: packet size cap is u16 framing limit, explicit error |
+| mux | `common/mux/*` + sing-mux (h2mux default, smux, yamux, padding, brutal exchange, pooling) | `crates/transport/src/mux.rs` | P2: pooling is a simplified offer() (least-loaded, min_streams default 8); brutal setsockopt needs tcp-brutal module (C) |
+| uot | `common/uot/*` (v1/v2 magic destinations, connect flag) | `crates/proto/src/outbound/udp.rs` + inbound magic handling | No difference found this pass; P3: packet size cap is u16 framing limit, explicit error |
 
 ## Not done
 
 - Real-server/device verification for every endpoint and
   service above (evidence layer C) — unchanged by this pass.
 - ccm/ocm removal decision (N7) — outside this partition.
-- `transport/src/tls.rs`/`tls13.rs` — excluded by assignment.
+- `crates/transport/src/tls.rs`/`tls13.rs` — excluded by assignment.

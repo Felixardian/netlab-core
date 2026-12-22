@@ -121,7 +121,7 @@ jobs:
           export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android21-clang"
           # rquickjs-sys has no bundled aarch64-linux-android bindings; the
-          # android target enables its bindgen feature (engine/Cargo.toml),
+          # android target enables its bindgen feature (crates/engine/Cargo.toml),
           # which needs the NDK libclang and sysroot.
           NDK_LLVM="$ANDROID_SDK_ROOT/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64"
           # NDK layout changed across releases (lib64/ -> lib/); locate

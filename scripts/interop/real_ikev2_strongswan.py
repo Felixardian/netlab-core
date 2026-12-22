@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real strongSwan charon <-> Rust ikev2-client endpoint.
 
-Covers what the self-pair tests in box/tests/endpoint.rs
+Covers what the self-pair tests in crates/box/tests/endpoint.rs
 cannot: a third-party IKEv2 responder (strongSwan, kernel
 XFRM ESP) with PSK, X.509 certificate and EAP-TLS client
 authentication, CFG address assignment, TCP+UDP data through
@@ -13,7 +13,7 @@ Reference: official sing-box option/ikev2.go +
 protocol/ikev2/{client,server}.go (delegates to
 sagernet/sing-ikev2); wire RFC 7296/3948/4106/5282. The Rust
 client offers only ENCR_AES_GCM_16-256 + PRF_HMAC_SHA2_256 +
-DH curve25519/ecp256 (endpoint/src/ikev2.rs sa_payload), so
+DH curve25519/ecp256 (crates/endpoint/src/ikev2.rs sa_payload), so
 charon proposals are pinned to that suite; ESP is always
 UDP-encapsulated (transport=udp_encapsulation, NAT-T float
 to 4500).
@@ -32,7 +32,7 @@ AES_GCM_16 (key size 256) not supported! / key derivation
 failed" -- that is a missing AEAD implementation on the
 server side, not a client PRF/DH/KDF mismatch (RFC 7296
 section 2.14 derivation is pinned by a known-answer test in
-endpoint/src/ikev2.rs). require_algorithms() below turns
+crates/endpoint/src/ikev2.rs). require_algorithms() below turns
 that into an explicit pre-flight failure.
 """
 import argparse

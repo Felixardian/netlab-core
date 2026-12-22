@@ -6,7 +6,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `log/log.go:62-68` `New` |
-| Rust 源码位置 | 当前 `common/src/log.rs:127-155` `Logger::new`；基线同文件 `113-122` |
+| Rust 源码位置 | 当前 `crates/common/src/log.rs:127-155` `Logger::new`；基线同文件 `113-122` |
 | 官方实际行为 | `level` 为空时 `factory.SetLevel(LevelInfo)`，默认 info |
 | Rust 实际行为（基线07bf3de） | `None` 或空串映射 `Level::Trace`，默认 trace，debug/trace 全输出 |
 | 差异及影响 | 默认日志量与内容不同，debug/trace 噪音、潜在敏感信息多输出 |
@@ -18,7 +18,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `log/log.go:25-27` `New`；`log/nop.go:14` `NewNOPFactory` |
-| Rust 源码位置 | 当前 `common/src/log.rs:134-149` `Logger::new`；基线同文件 `113-147` |
+| Rust 源码位置 | 当前 `crates/common/src/log.rs:134-149` `Logger::new`；基线同文件 `113-147` |
 | 官方实际行为 | `disabled=true` 直接返回 NOP factory，不解析 level、不打开 output 文件 |
 | Rust 实际行为（基线07bf3de） | 先解析 level（非法报错）、打开 output 文件，最后才存 `disabled` 标志；仅 `log()` 时抑制输出 |
 | 差异及影响 | disabled 时非法 level 仍启动失败、日志文件仍被创建/截断式打开，语义与官方相反 |
@@ -30,7 +30,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `log/observable.go:179-197` `observableLogger.Log`（无去重/限流） |
-| Rust 源码位置 | 当前 `common/src/log.rs:251-271` `Logger::log`（限流已删，`454` 回归测试）；基线同文件 `95-107`、`184-189`、`228-255` `rate_limit_warn` |
+| Rust 源码位置 | 当前 `crates/common/src/log.rs:251-271` `Logger::log`（限流已删，`454` 回归测试）；基线同文件 `95-107`、`184-189`、`228-255` `rate_limit_warn` |
 | 官方实际行为 | 每条 warn 原样输出，无时间窗去重 |
 | Rust 实际行为（基线07bf3de） | 相同 warn 10s 内只发首条，后续抑制并在下次输出时附 suppressed 计数后缀（自标 deviation） |
 | 差异及影响 | 日志条数与文本不同，靠日志计数/告警的外部工具结果不同，故障频次被掩盖 |
@@ -42,7 +42,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `log/observable.go:149-160` `defaultFactory.output` |
-| Rust 源码位置 | 当前 `common/src/log.rs:277-308` `Logger::output`；基线同文件 `178-224` `log` |
+| Rust 源码位置 | 当前 `crates/common/src/log.rs:277-308` `Logger::output`；基线同文件 `178-224` `log` |
 | 官方实际行为 | level 过滤内、console 输出后：panic 真 `panic(formatted)`，fatal `os.Exit(1)`；且未启动时 panic/fatal 不进 pending 队列 |
 | Rust 实际行为（基线07bf3de） | panic/fatal 与普通级别一样写一行日志后返回，进程继续运行 |
 | 差异及影响 | 本应终止的致命错误被吞，进程带病运行，退出码/崩溃语义不同 |
@@ -54,7 +54,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `log/format.go:27-43` `init`、`43-68` `Format`、`96-125` `writePrefix`；`log/log.go:46-52` `New` |
-| Rust 源码位置 | 当前 `common/src/log.rs:328-355` `format`、`395-421` `format_timestamp`；基线同文件 `257-266` `format`、`305-323` |
+| Rust 源码位置 | 当前 `crates/common/src/log.rs:328-355` `format`、`395-421` `format_timestamp`；基线同文件 `257-266` `format`、`305-323` |
 | 官方实际行为 | 大写级别标签、aurora 颜色（文件输出无色）、默认相对秒前缀如 `INFO[0000]`、含 tag 与连接 id 前缀；full timestamp 格式 `-0700 2006-01-02 15:04:05` 用本地时区 |
 | Rust 实际行为（基线07bf3de） | 小写级别、无颜色、无 tag/id；console 用 UTC 时分秒，timestamp 模式亦 UTC |
 | 差异及影响 | 日志解析/着色/时区对齐全部不同，跨时区排障时间错位 |
@@ -66,7 +66,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `box.go:193-205` `New`（platform 时 `defaultLogWriter=io.Discard`）；`log/log.go:32-37` `New` |
-| Rust 源码位置 | 当前 `common/src/log.rs:278-324` `output`；基线同文件 `124`（output 空恒 stderr）、`206-224` |
+| Rust 源码位置 | 当前 `crates/common/src/log.rs:278-324` `output`；基线同文件 `124`（output 空恒 stderr）、`206-224` |
 | 官方实际行为 | 有 platform interface 且 output 未设时 console 写 Discard，只走 PlatformWriter，不双写 |
 | Rust 实际行为（基线07bf3de） | output 未设恒写 stderr，同时再调 host sink，同一条日志两处出现 |
 | 差异及影响 | 移动端/host 嵌入场景日志重复，stderr 污染宿主输出 |
@@ -78,7 +78,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `log/log.go:41-45` `New`（文件 output 先 Discard）；`log/observable.go:76-99` `Start`（`filemanager.OpenFile` 打开并 flush pending） |
-| Rust 源码位置 | 当前 `common/src/log.rs:176-214` `start`；基线同文件 `122-136` `new` 内直接 `OpenOptions::open` |
+| Rust 源码位置 | 当前 `crates/common/src/log.rs:176-214` `start`；基线同文件 `122-136` `new` 内直接 `OpenOptions::open` |
 | 官方实际行为 | 构造期不打开文件，`Start()` 时经 filemanager（BasePath 语义）打开，启动前日志进 pending 队列按序 flush；打开失败在 Start 报错 |
 | Rust 实际行为（基线07bf3de） | 构造期立即按 cwd 相对路径打开，失败在构造期报错，无 pending 队列 |
 | 差异及影响 | 相对路径落点（BasePath vs cwd）、报错时机、启动前日志去向均不同 |
@@ -90,7 +90,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `box.go:200`（`Observable: needClashAPI && external_controller != ""`）；`log/observable.go:88-90` `Start`、`161` `output` |
-| Rust 源码位置 | 当前 `common/src/log.rs:108`、`309-318` `output`；基线同文件 `91`、`107` `RING_CAPACITY=1024`、`196-205` |
+| Rust 源码位置 | 当前 `crates/common/src/log.rs:108`、`309-318` `output`；基线同文件 `91`、`107` `RING_CAPACITY=1024`、`196-205` |
 | 官方实际行为 | 仅 clash_api 且设 external_controller 时启用 observable 推送（subscriber 128/observer 64），条目为 FormatSimple 原文 |
 | Rust 实际行为（基线07bf3de） | 恒维护 1024 条 ring，且写入的是 warn 限流后的条目（见 L3），clash `/logs` 可回放历史 |
 | 差异及影响 | 无 clash_api 时也占内存记日志；`/logs` 内容与官方 live-only 推送不一致 |

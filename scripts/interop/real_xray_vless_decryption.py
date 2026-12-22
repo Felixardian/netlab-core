@@ -5,7 +5,7 @@ The `decryption` inbound field is an SBR extension (official
 sing-box has no VLESS encryption/decryption); its wire peer
 is Xray-core `proxy/vless/encryption`
 (mlkem768x25519plus). Self-pair tests
-(box/tests/protocol6.rs vless_decryption_inbound_echo) only
+(crates/box/tests/protocol6.rs vless_decryption_inbound_echo) only
 prove Rust-client <-> Rust-server. This script generates the
 key pair with the real `xray vlessenc`, puts `decryption` on
 the Rust inbound and `encryption` on a real Xray client
@@ -63,7 +63,7 @@ def vlessenc_pair(xray):
 def key_blocks(value):
     """Split a vlessenc string into (head, padding, keys).
     Key blocks are base64url >= 40 chars; padding blocks are
-    short numeric triples (proto/src/outbound/encryption.rs
+    short numeric triples (crates/proto/src/outbound/encryption.rs
     parse: fields < 20 chars before keys are padding)."""
     parts = value.split(".")
     head, rest = parts[:3], parts[3:]

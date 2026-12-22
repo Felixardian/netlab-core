@@ -12,7 +12,7 @@ These 14 are additional to the 164 stage-1 items.
 
 Official: HTTP/3 via quic-go (`go.mod` qpack v0.6.0 indirect);
 dynamic table supported by the library.
-Rust: hand-written QPACK in `proto/src/inbound/quic_server.rs`
+Rust: hand-written QPACK in `crates/proto/src/inbound/quic_server.rs`
 decodes static-table and literal field lines but rejects dynamic
 references (`qpack: dynamic table reference unsupported`, encoder
 stream drained, not applied); encoder emits literal-only blocks
@@ -21,7 +21,7 @@ Impact: an h3 peer that uses dynamic-table inserts (legal once we
 advertise capacity, and some clients insert regardless) fails header
 decoding on the inbound h3 path.
 Fix path: stage-5 misc line (`wt-s5-misc`) carries a full dynamic
-table codec (`transport/src/qpack.rs`); recover and wire it.
+table codec (`crates/transport/src/qpack.rs`); recover and wire it.
 
 ## X2 REALITY HelloRetryRequest — outcome-aligned explicit error (verified 2026-12-21)
 
@@ -32,7 +32,7 @@ X25519MLKEM768; XTLS REALITY server cannot relay HRR (its
 ServerHello mirror requires an X25519/MLKEM share, HRR carries
 none) and falls back to the dest, so the official client fails
 verification. Official outcome under HRR is handshake failure.
-Rust: `transport/src/tls13.rs` implements one HRR round for plain
+Rust: `crates/transport/src/tls13.rs` implements one HRR round for plain
 TLS 1.3 (groups 4588/29/23/24, cookie, message_hash transcript) but
 returns `reality: HelloRetryRequest unsupported` when REALITY auth
 is bound to the first ClientHello.
@@ -50,7 +50,7 @@ plain-path potential bugs, not counted separately.
 Official: sing-shadowtls v3 non-strict mode tolerates a camouflage
 server negotiating TLS 1.2; v1 forces TLS 1.2 min/max
 (`protocol/shadowtls/outbound.go`).
-Rust: v1 forcing is implemented (`proto/src/outbound/shadowtls.rs`);
+Rust: v1 forcing is implemented (`crates/proto/src/outbound/shadowtls.rs`);
 v3 (`shadowtls_v3.rs`) offers TLS 1.3 only and errors
 `camouflage server did not negotiate TLS 1.3 (TLS 1.2 fallback
 unimplemented)`.
@@ -88,7 +88,7 @@ Official: `min_version`/`max_version` accept `1.0,1.1,1.2,1.3`
 to Go `VersionTLS10/11`); the Go stack can negotiate them when
 explicitly configured.
 Rust: explicit 1.0/1.1 (either bound) dispatches to the
-optional OpenSSL 3 legacy backend (`transport/src/legacy_tls.rs`,
+optional OpenSSL 3 legacy backend (`crates/transport/src/legacy_tls.rs`,
 feature `legacy-tls` of sing-box-transport, forwarded
 through sing-box-engine/-box/-ffi, default off everywhere;
 vendored openssl `=0.10.82` + tokio-openssl, security level
@@ -119,7 +119,7 @@ is linked by default) and
 `android-legacy-tls` (NDK aarch64-linux-android
 `cargo build -p sing-box-ffi --features legacy-tls`,
 `.so` link verified; compile/link evidence only). Test rows
-(`transport/src/legacy_tls.rs`): TLS 1.0/1.1 client+server
+(`crates/transport/src/legacy_tls.rs`): TLS 1.0/1.1 client+server
 loopback with CBC suite and data flow, system
 `openssl s_server -tls1/-tls1_1` interop, legacy range
 (1.0-1.3 / 1.0-unbounded / 1.1-1.3) negotiating TLS 1.3
@@ -164,9 +164,9 @@ VerifyConnection).
 Rust: implemented on rustls, boring uTLS and ShadowTLS paths
 (SNI omitted, verification name retained). QUIC resolved
 2026-12-21 (f64a07a): rustls `enable_sni=false` in
-`transport/src/tls.rs` tls_client_config, real server_name
+`crates/transport/src/tls.rs` tls_client_config, real server_name
 passed through `quic_server_name` in
-`proto/src/outbound/quic.rs` (hy2/tuic + realm); unit test
+`crates/proto/src/outbound/quic.rs` (hy2/tuic + realm); unit test
 `quic_disable_sni_keeps_verify_name`; Interop
 hysteria2-disable-sni rust_to_go + go_to_rust pass
 (50760671438), CI 50760671389 green.
@@ -180,7 +180,7 @@ path is unit-covered, not official-interop covered.
 Official: passed to x/crypto/ssh `HostKeyAlgorithms`
 (`option/ssh.go`, `protocol/ssh/outbound.go`).
 Rust: parsed and applied to russh `preferred.key`
-(`proto/src/outbound/ssh.rs`); names russh cannot parse error
+(`crates/proto/src/outbound/ssh.rs`); names russh cannot parse error
 explicitly (`ssh outbound: unimplemented host_key_algorithms`)
 instead of failing later at handshake as upstream would.
 Impact: algorithm preference works; only error timing/text differs
@@ -195,8 +195,8 @@ Base official v1.15.0-beta.1 does not carry this field; it is an
 SBR/xhttp-line extension.
 Rust: field parsed; any value other than empty/`none` errors
 explicitly at parse (`vless inbound: decryption ... unimplemented`,
-`option/src/inbound.rs`). Outbound `encryption` client side exists
-(`proto/src/outbound/encryption.rs`).
+`crates/option/src/inbound.rs`). Outbound `encryption` client side exists
+(`crates/proto/src/outbound/encryption.rs`).
 Impact: serving VLESS with post-quantum encryption is unavailable;
 client side is not the gap.
 
@@ -205,7 +205,7 @@ client side is not the gap.
 Official: `transport/sip003/v2ray.go` accepts `mode=websocket`
 (default, mux default 1) and `mode=quic` (v2ray QUIC transport,
 mux 0 unless set); unknown modes error.
-Rust: `transport/src/sip003.rs` implements websocket mode and
+Rust: `crates/transport/src/sip003.rs` implements websocket mode and
 errors `v2ray-plugin: mode=quic unimplemented (explicit)`.
 Impact: shadowsocks + v2ray-plugin QUIC servers unreachable.
 
@@ -216,7 +216,7 @@ explicit `grpc_mode: "unary"` (`experimental/httpdebug/grpc_body.go`:
 non-unary scripts never buffer, to avoid stalling duplex RPCs).
 Streaming gRPC script processing is not supported upstream.
 Rust: same boundary — non-unary `grpc_mode` is rejected at compile
-(`engine/src/processing/compile.rs`), unary binary-body scripts run.
+(`crates/engine/src/processing/compile.rs`), unary binary-body scripts run.
 Verdict: not a deviation; both sides unary-only.
 
 ## X11 vmess link non-ws transports — partial (provider path)
@@ -225,10 +225,10 @@ Official (SBR ui_nodes): vmess JSON links map `net` grpc/quic/
 tcp(+http header)/ws/h2/http/xhttp etc. onto transports
 (`experimental/libbox/ui_nodes_scheme.go`, `ui_nodes_link.go` tests
 cover grpc).
-Rust: the ui_nodes path mirrors this (`engine/src/ui_nodes/scheme.rs`
+Rust: the ui_nodes path mirrors this (`crates/engine/src/ui_nodes/scheme.rs`
 vmess_json handles grpc/quic/tcp/ws/xhttp mapping into link_node),
 but the provider subscription link parser
-(`option/src/provider.rs`) accepts only `""`/`tcp`/`ws` and errors
+(`crates/option/src/provider.rs`) accepts only `""`/`tcp`/`ws` and errors
 `vmess link transport {other} unimplemented (only ws)`.
 Impact: the same vmess grpc/h2 link imports via ui_nodes but fails
 via a provider subscription.
@@ -244,7 +244,7 @@ Rust: hosts predefined matches (IP/domain, CNAME alias chains);
 route-action record lines parse only A/AAAA/CNAME/NS/PTR/MX/TXT and
 error `unimplemented predefined record (only ...)` for other types
 (SRV, SOA, HTTPS/SVCB, CAA, ...), and base64 wire-form records are
-not accepted (`engine/src/dns/rule_match.rs` parse_record_line).
+not accepted (`crates/engine/src/dns/rule_match.rs` parse_record_line).
 Impact: predefined answers beyond the seven types fail explicitly.
 
 ## X13 fakeip first address +2 — aligned
@@ -253,7 +253,7 @@ Official: pool `current` starts at network+1 and allocation returns
 `next(current)`, so the first allocated address is network+2;
 wrap also returns to network+2 and the last address is never
 allocated (`dns/transport/fakeip/store.go` addressPool.next/reset).
-Rust: `FakeIpState::allocate` (`engine/src/dns/state.rs`) reserves
+Rust: `FakeIpState::allocate` (`crates/engine/src/dns/state.rs`) reserves
 network and network+1, first allocation is network+2, usable
 offsets 2..=range_size-2, wrap evicts the previous owner.
 Verdict: no deviation found. (Case-normalized domain keys are the
@@ -265,9 +265,9 @@ Official: NTP offset feeds the TimeService consumed by TLS/REALITY/
 uTLS (`box.go` TimeServiceWrapper, `common/tls/time_wrapper.go`), so
 certificate validity and handshake time use the corrected clock.
 Rust: offset is stored and exposed via `Engine::time_now()`
-(`engine/src/services/engine_accessors.rs`) but, at `2d10e29`, not
+(`crates/engine/src/services/engine_accessors.rs`) but, at `2d10e29`, not
 fed to TLS/REALITY/vmess/ss2022/urltest consumers
-(`engine/src/services/mod.rs` states this). The stage-5 n4 line
+(`crates/engine/src/services/mod.rs` states this). The stage-5 n4 line
 (`s5-n4`, based on `5e6926f`) implements the wiring and awaits
 rebase + review.
 Impact: with a skewed system clock, NTP sync does not rescue
@@ -313,19 +313,19 @@ and snell psk+shaped (now also a parse error) each have an
 explicit-error test. Config precheck/smooth reload: CLI
 SIGHUP and ffi reload precheck (parse + construction) before
 touching the old instance — a bad config keeps it serving
-(tests in box/tests/cli.rs and ffi/tests/ffi.rs); previously
+(tests in crates/box/tests/cli.rs and crates/ffi/tests/ffi.rs); previously
 the CLI shut the old generation down before checking and
 exited on a bad reload config.
 
 ### X1 update (s5-misc merged)
 
 Full QPACK dynamic-table codec landed in
-`transport/src/qpack.rs` (encoder + decoder, dynamic
+`crates/transport/src/qpack.rs` (encoder + decoder, dynamic
 inserts/references); inbound h3 wiring in
-`proto/src/inbound/quic_server.rs`. xhttp partial fields
+`crates/proto/src/inbound/quic_server.rs`. xhttp partial fields
 (browser masquerade header sets, sc_max_buffered_posts,
 sc_stream_up_server_secs, server_max_header_bytes) and the
-on-demand endpoint controller (`endpoint/src/on_demand.rs`,
+on-demand endpoint controller (`crates/endpoint/src/on_demand.rs`,
 no reference manager yet — keep-idle stays true unless a
 caller drives it) came with the same line.
 

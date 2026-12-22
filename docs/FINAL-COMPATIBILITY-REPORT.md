@@ -8,7 +8,7 @@ X1–X14 + 90 残留复盘核于 `38519fb`）并抽查代码枚举与分发。
 
 **结论先说：功能覆盖率高，但未完全复现，偏差未清零。** 没有可靠的
 单一分母能给出"完美复现 N 个功能"——本报告按五类状态与五种口径
-分别核算，不编造总数百分比。`PARITY.md` 的 857/857 是字段名解析
+分别核算，不编造总数百分比。`docs/PARITY.md` 的 857/857 是字段名解析
 计数，不是功能覆盖率，不得引用为兼容率。
 
 证据分层：mock 自洽 ≠ CI loopback ≠ 官方二进制 Interop ≠ 真实
@@ -158,7 +158,7 @@ GEN-02 全段、UDP 全局锁）已修 `149c893` 双绿；TProxy 真机
 
 - TUN 六批次语义对齐落地，不声称字面 1:1（Go netstack 不可
   移植）；数据面残留 RACK/FRTO、pacing、ECN/TimeWait 明示
-  偏差、双重 UDP 过滤、GRO 限制等（`TUN.md`）；平台残留
+  偏差、双重 UDP 过滤、GRO 限制等（`docs/TUN.md`）；平台残留
   darwin/windows 路由报错、auto_redirect 近似项、无 Android
   VPN 变体。tun-matrix CI netns 证据，沙箱 0/12/3 为环境限制
   非结果；性能 bench 为沙箱内存通道非真机吞吐。

@@ -4,7 +4,7 @@ This directory is the in-repo home of the stage-1 deviation inventory
 (164 items) plus the external-review corner list. It is a ledger, not a
 compatibility claim: an item is only closed when its entry records the
 fix commit and CI + Interop evidence. Residual deviations are stated
-per item and are **not zero**. `PARITY.md`'s field-name count is not
+per item and are **not zero**. `docs/PARITY.md`'s field-name count is not
 coverage evidence and is not cited here.
 
 ## Locked baseline
@@ -104,7 +104,7 @@ modules/scripts deleted-or-explicit-error, SSTP pending
 
 - EP11 masque-server `path` template now enforced on
   v1 (404), v2 (404) and v3 (404) handlers
-  (`endpoint/src/masque.rs::path_matches`, unit test
+  (`crates/endpoint/src/masque.rs::path_matches`, unit test
   `server_path_template_match`).
 - S2 `Status.goroutines` reports the OS thread count
   (NumGoroutine equivalent, same source clash/
@@ -172,7 +172,7 @@ E14 observability multiplex-warm absent,
 miss first sync, periodic recovery; N4 NTP offset seam
 process-global (last sync wins); N6 no pause/wake
 re-sync or Close hook (Weak loop exits on engine drop);
-IN-30/IN-33 TUN data-plane residuals in `TUN.md` gap
+IN-30/IN-33 TUN data-plane residuals in `docs/TUN.md` gap
 list (RACK/FRTO, BBR pacing, literal netstack, non-echo
 ICMP generation, IPv6 extension-chain fragments, …);
 EP2 on-demand endpoint controller exists, no reference
@@ -423,7 +423,7 @@ route withdrawal, STARTING waits boundedly through
 transient protect failure when routes already capture
 egress and dials direct when routes are confirmed absent
 (first-start provider downloads precede the TUN stage).
-Seven-item table in `common/tests/protect_lifecycle.rs`;
+Seven-item table in `crates/common/tests/protect_lifecycle.rs`;
 Android real-device protect-false/revoke/establish-race
 items remain device-pending (C-class evidence, not a
 counted deviation). R5 closed decision-retained; OUT-03 /
@@ -802,7 +802,7 @@ SS/AnyTLS/Vision are duplex bridges drained by tasks
 ordering FIFO), inner rustls encrypts on write and
 flushes the underlay; timeout-cancel drops the stream and
 the bridges EOF. HTTPS integration tests added
-(box/tests/urltest.rs, local CA in the certificate store,
+(crates/box/tests/urltest.rs, local CA in the certificate store,
 server records HEAD arrival): direct/SOCKS/SS/AnyTLS/
 Vision members, inner TLS 1.3 204, TLS 1.2 301, delayed
 response, close-without-response. SS/AnyTLS/direct also
@@ -975,8 +975,8 @@ Official baseline migrated **v1.15.0-beta.1 -> v1.15.0-beta.4**
 differ, 2 added, 2 removed), each change checked against the
 Rust tree at `f9ee547`. Version strings synced in the same
 change: interop/parity-smoke workflow
-`OFFICIAL_SINGBOX_VERSION`, `box/tests/interop.rs` image,
-INTEROP.md, PARITY.md header, FINAL-COMPATIBILITY-REPORT
+`OFFICIAL_SINGBOX_VERSION`, `crates/box/tests/interop.rs` image,
+docs/INTEROP.md, docs/PARITY.md header, FINAL-COMPATIBILITY-REPORT
 migration note, PR template, `tools/parity_inventory.py`
 (also endpoint category gains sstp.go/vpn.go),
 `scripts/difftest/run_difftest.py`. The clash_api `/version`
@@ -985,7 +985,7 @@ the two `assert_ne!` guards now name beta.4. Historical
 records (diff-*.md bodies, difftest-results.md rows, the
 FINAL report audit body, addenda above) keep their beta.1
 wording; only current-baseline declarations were changed.
-PARITY.md counts were generated against beta.1 + SBR and
+docs/PARITY.md counts were generated against beta.1 + SBR and
 are pending regeneration (SBR option/ checkout deleted).
 
 ### Beta.1 -> beta.4 changes and status
@@ -1120,7 +1120,7 @@ not folded into 17. NOT zero.
   `address` retained superset. CI pending, device unverified.
 - N9 legacy DNS fakeip/server error text missing the
   migration URL suffix (beta.4 URL is `/en/docs/...`).
-- N10 PARITY.md field counts pending regeneration
+- N10 docs/PARITY.md field counts pending regeneration
   against beta.4 (script updated; SBR option/ gone, so
   regeneration needs the SBR tree or a baseline-only run
   with relabelled counts).

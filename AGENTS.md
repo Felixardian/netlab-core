@@ -3,6 +3,12 @@
 Pure Rust refactor of the sing-box kernel. Client is SBR; this repo is the
 kernel only.
 
+Layout: nine crates under `crates/` (common/option/adapter/transport/
+proto/endpoint/engine/box/ffi), reports under `docs/`, harnesses under
+`scripts/`, inventory tool under `tools/`; move map in `docs/layout.md`.
+Path citations in docs/comments are repo-root relative
+(`crates/<crate>/src/...`).
+
 ## Hard rules
 
 1. **Reference the official source first.** Before implementing any module,

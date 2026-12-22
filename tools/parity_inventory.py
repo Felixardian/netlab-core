@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Field parity inventory: official/SBR option json tags vs Rust.
 
-Usage: parity_inventory.py <official-option-dir> <sbr-option-dir> > PARITY.md
+Usage: parity_inventory.py <official-option-dir> <sbr-option-dir> > docs/PARITY.md
 Method: extract `json:"name"` tags from Go option structs (unique per
 category), then classify each tag by searching Rust sources:
   implemented    - tag string present in option/engine/proto/endpoint

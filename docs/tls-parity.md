@@ -12,8 +12,8 @@ against our own rustls server, and official-binary interop is
 a separate layer. **Official comparison: not run** — no
 official sing-box binary is available in this worktree, so no
 row below claims official interop. Rows marked "unit" are
-`transport/src/tls_dispatch.rs` tests; "loopback" rows are
-`transport/src/tls.rs::tls_parity_live_handshake_rows`.
+`crates/transport/src/tls_dispatch.rs` tests; "loopback" rows are
+`crates/transport/src/tls.rs::tls_parity_live_handshake_rows`.
 
 ## Entry audit
 
@@ -73,7 +73,7 @@ row below claims official interop. Rows marked "unit" are
   配置 offer 已限定为 1.3 且与 bounds 求交）。
 - BoringSSL 路径默认 feature 关；开启时协商结果已回报
   Validator，tls-contract 门禁的 boring-utls job 编译并跑
-  契约测试（transport/tests/tls_contract.rs，含六例版本
+  契约测试（crates/transport/tests/tls_contract.rs，含六例版本
   矩阵、七类入口、validator 拒绝行）。
 - Legacy 路径默认 feature 关，状态
   `IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`：

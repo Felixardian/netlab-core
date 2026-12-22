@@ -6,12 +6,12 @@ in-memory packet channel (no TUN fd, no kernel stack, no
 NIC). They exist as regression signals for stack changes —
 compare before/after on the same host with the same harness,
 never quote them as device or line-rate performance. The
-full per-batch record lives in `TUN.md` ("Performance
+full per-batch record lives in `docs/TUN.md` ("Performance
 baseline harness"); this file is the stage-4 summary.
 
 ## Harness
 
-`box/examples/tun_bench.rs`: in-memory packet channel +
+`crates/box/examples/tun_bench.rs`: in-memory packet channel +
 stack + direct outbound to a loopback echo server, raw-packet
 TCP client, N flows. Reports bulk throughput, per-flow
 fairness (min/mean), ping-pong RTT p50/p95/p99/max, RSS.

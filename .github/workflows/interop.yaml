@@ -6,11 +6,11 @@ on:
   push:
     branches: [main]
     paths:
-      - "proto/**"
-      - "transport/**"
-      - "endpoint/**"
-      - "engine/**"
-      - "option/**"
+      - "crates/proto/**"
+      - "crates/transport/**"
+      - "crates/endpoint/**"
+      - "crates/engine/**"
+      - "crates/option/**"
       - "scripts/interop/**"
       - "scripts/difftest/**"
       - ".github/workflows/interop.yaml"

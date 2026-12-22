@@ -6,7 +6,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `option/ntp.go:5-11` `NTPOptions`；`box.go:521-530`；`sing/common/ntp/service.go:51-65` `NewService` |
-| Rust 源码位置 | 当前 `option/src/service.rs:108-117` `server_or_default`；基线 `engine/src/services.rs:607-609` |
+| Rust 源码位置 | 当前 `crates/option/src/service.rs:108-117` `server_or_default`；基线 `crates/engine/src/services.rs:607-609` |
 | 官方实际行为 | server 未设/无效时默认 `time.apple.com` |
 | Rust 实际行为（基线07bf3de） | enabled 且 server 缺省报 `ntp.server is required when ntp.enabled`，启动失败 |
 | 差异及影响 | 官方合法的最小配置 `{"ntp":{"enabled":true}}` 在 Rust 无法启动 |
@@ -18,7 +18,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `sing/common/ntp/service.go:66-68` `NewService` |
-| Rust 源码位置 | 当前 `option/src/service.rs:118-125` `server_port_or_default`；基线 `engine/src/services.rs:1087`（`unwrap_or(123)`，0 不归一） |
+| Rust 源码位置 | 当前 `crates/option/src/service.rs:118-125` `server_port_or_default`；基线 `crates/engine/src/services.rs:1087`（`unwrap_or(123)`，0 不归一） |
 | 官方实际行为 | port 0 归一 123 |
 | Rust 实际行为（基线07bf3de） | 显式 0 原样拨号到 0 端口，同步必然失败（同 D3 模式） |
 | 差异及影响 | 官方合法配置在 Rust 永远同步失败 |
@@ -30,7 +30,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `box.go:510-530`（write_to_system 安全检查、dialer 构造）；`sing/common/ntp/service.go:152-173` `update`、`time_unix.go:11` `SetSystemTime` |
-| Rust 源码位置 | 当前 `engine/src/services.rs:1189-1215` `ntp_update`、`1220-1273` `ntp_exchange`、`1367` 起 `set_system_time`；基线同文件 `601-606` |
+| Rust 源码位置 | 当前 `crates/engine/src/services.rs:1189-1215` `ntp_update`、`1220-1273` `ntp_exchange`、`1367` 起 `set_system_time`；基线同文件 `601-606` |
 | 官方实际行为 | detour 经命名出站 dialer 发 UDP；write_to_system 同步后写系统时钟（平台不支持时报错日志，Android 与官方一致不支持） |
 | Rust 实际行为（基线07bf3de） | 两者均在启动校验报 unimplemented，整个配置启动失败 |
 | 差异及影响 | 用 detour 绕行或写系统时钟的官方配置 Rust 不可用 |
@@ -42,7 +42,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `box.go:301-304`、`529`（ntpService 注入 TimeServiceWrapper）；`common/tls/time_wrapper.go:13-21` `TimeFunc`；`sing/common/ntp/service.go:118-122` `TimeFunc`、`context.go:10` `TimeFuncFromContext` |
-| Rust 源码位置 | 当前 `engine/src/services.rs:585-598` `time_now`；基线同文件 `99-110` `NtpStatus`、`558-560` `ntp_status` |
+| Rust 源码位置 | 当前 `crates/engine/src/services.rs:585-598` `time_now`；基线同文件 `99-110` `NtpStatus`、`558-560` `ntp_status` |
 | 官方实际行为 | 同步 offset 经 TimeService 喂给 TLS/REALITY/uTLS 等消费方，证书校验与握手时间用校正后时钟 |
 | Rust 实际行为（基线07bf3de） | offset 只存 `ntp_status()` 供查询，不喂任何消费方，全部读系统时钟 |
 | 差异及影响 | 系统时钟偏差时 NTP 同步了也救不了 TLS/REALITY 握手，与官方行为根本不同 |
@@ -54,7 +54,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `sing/common/ntp/ntp.go:13-44` `Exchange`（LI=3、随机 transmit、origin 回填、不调用 Validate）；`sing/common/ntp/message.go:265-318` `parseTime`/`offset` |
-| Rust 源码位置 | 当前 `engine/src/services.rs:1401-1420` `ntp_request`、`1421` 起 `ntp_clock_offset_nanos`；基线同文件 `1144-1152` `ntp_request`、`1168-1202` `ntp_offset_ms` |
+| Rust 源码位置 | 当前 `crates/engine/src/services.rs:1401-1420` `ntp_request`、`1421` 起 `ntp_clock_offset_nanos`；基线同文件 `1144-1152` `ntp_request`、`1168-1202` `ntp_offset_ms` |
 | 官方实际行为 | 请求 LI=3（LeapNotInSync）、transmit 为随机数防伪造；响应不做 mode/stratum/transmit 校验（Validate 存在但 Exchange 不调用）；offset 用四时间戳公式 ((rec-org)+(xmt-dst))/2 纳秒精度 |
 | Rust 实际行为（基线07bf3de） | 请求 LI=0、transmit 为真实时间；响应校验 mode 须 4/5、stratum 非 0、transmit 非 0，否则拒绝；offset 用 transmit 减本地中点的毫秒公式 |
 | 差异及影响 | 官方接受的响应基线可能拒绝；offset 精度与数值不同；请求包可被识别/伪造面不同 |
@@ -66,7 +66,7 @@
 | 字段 | 内容 |
 |---|---|
 | 官方源码位置 | `sing/common/ntp/service.go:95-108` `Start`（同步阻塞、失败只记日志、ticker 网格、pause RegisterTicker）、`124-151` `loopUpdate`/`requestUpdate` |
-| Rust 源码位置 | 当前 `engine/src/services.rs:725-729`、`1108-1162` `start_ntp`/`ntp_next_tick`；基线同文件 `679-681`、`1060-1076` `start_ntp` |
+| Rust 源码位置 | 当前 `crates/engine/src/services.rs:725-729`、`1108-1162` `start_ntp`/`ntp_next_tick`；基线同文件 `679-681`、`1060-1076` `start_ntp` |
 | 官方实际行为 | Start 内首次同步阻塞启动（失败不致命）；之后 ticker 按 interval 网格周期；pause 恢复时经 RegisterTicker 补同步 |
 | Rust 实际行为（基线07bf3de） | tokio spawn 异步首同步，启动不等结果；周期为 sleep(interval) 累加漂移；无 pause/wake 补同步 |
 | 差异及影响 | 启动后短时间内时钟未校正（与 N4 叠加影响首批连接）；长跑周期漂移；休眠恢复后 offset 陈旧 |
