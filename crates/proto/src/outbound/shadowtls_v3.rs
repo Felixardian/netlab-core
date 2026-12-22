@@ -336,6 +336,15 @@ fn validate_tls_fields(tls: &TlsOptions) -> Result<HelloParams, CoreError> {
                         suites.push(*id);
                     }
                 }
+                // C-TLS-6: TLS 1.3 names are in Go's
+                // CipherSuites() and official accepts them;
+                // they do not select TLS 1.2 suites here.
+                None if matches!(
+                    name.as_str(),
+                    "TLS_AES_128_GCM_SHA256"
+                        | "TLS_AES_256_GCM_SHA384"
+                        | "TLS_CHACHA20_POLY1305_SHA256"
+                ) => {}
                 // Go-known CBC/3DES/RC4 suite names are
                 // unimplemented; anything else is unknown.
                 None if name.starts_with("TLS_") => unsupported.push(name.clone()),

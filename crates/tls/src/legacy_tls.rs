@@ -141,6 +141,15 @@ fn cipher_list(suites: &[String], max_version: &str) -> Result<String, CoreError
     let mut names: Vec<&str> = Vec::new();
     let mut any_legacy = false;
     for name in suites {
+        // C-TLS-6: TLS 1.3 names are accepted by official
+        // (Go CipherSuites()); they select nothing below
+        // TLS 1.3, so they contribute no OpenSSL cipher.
+        if matches!(
+            name.as_str(),
+            "TLS_AES_128_GCM_SHA256" | "TLS_AES_256_GCM_SHA384" | "TLS_CHACHA20_POLY1305_SHA256"
+        ) {
+            continue;
+        }
         match cipher_suite(name) {
             Some((openssl_name, legacy)) => {
                 any_legacy |= legacy;
@@ -150,6 +159,13 @@ fn cipher_list(suites: &[String], max_version: &str) -> Result<String, CoreError
             }
             None => return Err(msg(format!("tls: unknown cipher_suite: {name}"))),
         }
+    }
+    if names.is_empty() {
+        return Err(msg(format!(
+            "tls: cipher_suites {} cannot negotiate TLS {max_version} \
+             (all configured suites are TLS 1.3)",
+            suites.join(", ")
+        )));
     }
     if matches!(max_version, "1.0" | "1.1") && !any_legacy {
         return Err(msg(format!(

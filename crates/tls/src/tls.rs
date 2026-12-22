@@ -1478,6 +1478,53 @@ pub fn tls_client_config(
 /// honored by the stream wrapper, ECH+disable_sni by the SNI
 /// handling below) from the synchronous QUIC/config entry,
 /// where those fields cannot be honored and must error.
+/// Map configured cipher_suites names (Go tls.CipherSuites())
+/// to rustls suites. TLS 1.3 names (TLS_AES_128_GCM_SHA256
+/// etc.) are in Go's CipherSuites() list and official
+/// accepts them (std_client.go/std_server.go append the ID;
+/// Go ignores 1.3 IDs in CipherSuites) — C-TLS-6: accept
+/// and select the matching rustls 1.3 suite instead of
+/// erroring "unknown cipher_suite". TLS 1.3 suites stay
+/// enabled regardless, as in Go.
+pub(crate) fn rustls_cipher_suites(
+    names: &[String],
+) -> Result<Vec<rustls::SupportedCipherSuite>, CoreError> {
+    use rustls::crypto::aws_lc_rs::cipher_suite as cs;
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut suites: Vec<rustls::SupportedCipherSuite> = provider
+        .cipher_suites
+        .iter()
+        .filter(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_)))
+        .copied()
+        .collect();
+    for name in names {
+        let suite = match name.to_ascii_uppercase().as_str() {
+            "TLS_AES_128_GCM_SHA256" => cs::TLS13_AES_128_GCM_SHA256,
+            "TLS_AES_256_GCM_SHA384" => cs::TLS13_AES_256_GCM_SHA384,
+            "TLS_CHACHA20_POLY1305_SHA256" => cs::TLS13_CHACHA20_POLY1305_SHA256,
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => {
+                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+            }
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
+                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+            }
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => {
+                cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+            }
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
+                cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            }
+            other => return Err(msg(format!("tls: unknown cipher_suite: {other}"))),
+        };
+        if !suites.contains(&suite) {
+            suites.push(suite);
+        }
+    }
+    Ok(suites)
+}
+
 fn tls_client_config_entry(
     tls: &TlsOptions,
     server: &str,
@@ -1506,41 +1553,7 @@ fn tls_client_config_entry(
     let ech_list = ech_config_list(tls)?;
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !tls.cipher_suites.is_empty() {
-        // Go cipher_suites names (tls.CipherSuites()); TLS 1.3
-        // suites are always enabled in Go and rustls.
-        let mut suites: Vec<rustls::SupportedCipherSuite> = provider
-            .cipher_suites
-            .iter()
-            .filter(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_)))
-            .copied()
-            .collect();
-        for name in &tls.cipher_suites {
-            let suite = match name.as_str() {
-                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-                }
-                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-                }
-                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-                }
-                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
-                }
-                "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-                }
-                "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-                }
-                other => return Err(msg(format!("tls: unknown cipher_suite: {other}"))),
-            };
-            if !suites.contains(&suite) {
-                suites.push(suite);
-            }
-        }
-        provider.cipher_suites = suites;
+        provider.cipher_suites = rustls_cipher_suites(&tls.cipher_suites)?;
     }
     if !tls.curve_preferences.is_empty() {
         provider.kx_groups = curve_kx_groups(&tls.curve_preferences)?;
@@ -2017,55 +2030,7 @@ pub fn tls_server_config(
             .collect();
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !tls.cipher_suites.is_empty() {
-        // Go cipher suite names -> rustls suites. Go's
-        // CipherSuites field only selects TLS <=1.2 suites;
-        // TLS 1.3 suites are not selectable and stay enabled
-        // (same rule as the client path). Every configured
-        // name must map: a mixed list must not silently narrow
-        // to the supported subset.
-        let mut suites: Vec<rustls::SupportedCipherSuite> = provider
-            .cipher_suites
-            .iter()
-            .filter(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_)))
-            .copied()
-            .collect();
-        let mut unsupported = Vec::new();
-        for name in &tls.cipher_suites {
-            let suite = match name.to_ascii_uppercase().as_str() {
-                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-                }
-                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-                }
-                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-                }
-                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
-                }
-                "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-                }
-                "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
-                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-                }
-                _ => {
-                    unsupported.push(name.clone());
-                    continue;
-                }
-            };
-            if !suites.contains(&suite) {
-                suites.push(suite);
-            }
-        }
-        if !unsupported.is_empty() {
-            return Err(msg(format!(
-                "tls: cipher_suites unimplemented: {}",
-                unsupported.join(", ")
-            )));
-        }
-        provider.cipher_suites = suites;
+        provider.cipher_suites = rustls_cipher_suites(&tls.cipher_suites)?;
     }
     if !tls.curve_preferences.is_empty() {
         // Same five-curve set and explicit-error rule as the
@@ -2977,6 +2942,44 @@ mod dispatch_tests {
                 "mode={mode} pin={use_pin} cert={which}"
             );
         }
+    }
+
+    #[test]
+    fn cipher_suites_accept_tls13_names() {
+        // C-TLS-6: Go tls.CipherSuites() includes the TLS 1.3
+        // names and official accepts them in cipher_suites
+        // (std_client.go/std_server.go); we errored
+        // "unknown cipher_suite".
+        for name in [
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_CHACHA20_POLY1305_SHA256",
+        ] {
+            let suites =
+                rustls_cipher_suites(&[name.to_string()]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                suites
+                    .iter()
+                    .any(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_))),
+                "{name} selects a TLS 1.3 suite"
+            );
+            // Client config entry accepts it too.
+            let tls = TlsOptions {
+                enabled: true,
+                insecure: true,
+                cipher_suites: vec![name.to_string()],
+                ..Default::default()
+            };
+            tls_client_config(&tls, "example.com", None)
+                .unwrap_or_else(|e| panic!("client {name}: {e}"));
+        }
+        // Mixed 1.3 + 1.2 names, and unknown still errors.
+        assert!(rustls_cipher_suites(&[
+            "TLS_AES_128_GCM_SHA256".into(),
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into(),
+        ])
+        .is_ok());
+        assert!(rustls_cipher_suites(&["TLS_NOPE".into()]).is_err());
     }
 
     #[tokio::test]
