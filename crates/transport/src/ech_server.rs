@@ -1517,7 +1517,7 @@ pub(crate) fn verify_client_flight(
             anchor_refs,
             &intermediates,
             rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_nanos(
-                common::unix_now_nanos() as u64,
+                runtime::unix_now_nanos() as u64,
             )),
             webpki::KeyUsage::client_auth(),
             None,

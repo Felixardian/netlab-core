@@ -152,7 +152,7 @@ impl Engine {
                         .and_then(option::parse_duration)
                         .filter(|d| !d.is_zero());
                     let ping_pong = keep_alive_period.and_then(|_| connection.ping_pong());
-                    let connection_task = common::spawn_scoped(async move {
+                    let connection_task = runtime::spawn_scoped(async move {
                         let _ = connection.await;
                     });
                     let abort_handle = connection_task.abort_handle();
@@ -167,7 +167,7 @@ impl Engine {
                         let shared = transport.shared.clone();
                         let pool_key = key.clone();
                         let pool_index = Self::pool_index(resource_download);
-                        common::spawn_scoped(async move {
+                        runtime::spawn_scoped(async move {
                             loop {
                                 tokio::time::sleep(period).await;
                                 let ping = ping_pong.ping(h2::Ping::opaque());

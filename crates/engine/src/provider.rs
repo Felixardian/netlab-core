@@ -1112,7 +1112,7 @@ impl Engine {
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
         let reset = self.provider_ticker_reset(&tag);
-        self.register_provider_task(common::spawn_scoped(async move {
+        self.register_provider_task(runtime::spawn_scoped(async move {
             // remote.go loopUpdate: wait only the remaining
             // interval since lastUpdated; overdue (or never
             // updated) fetches immediately, then ticks.
@@ -1163,7 +1163,7 @@ impl Engine {
         }
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
-        self.register_provider_task(common::spawn_scoped(async move {
+        self.register_provider_task(runtime::spawn_scoped(async move {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
@@ -1188,7 +1188,7 @@ impl Engine {
         let interval = health_interval(&health_check);
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
-        self.register_provider_task(common::spawn_scoped(async move {
+        self.register_provider_task(runtime::spawn_scoped(async move {
             loop {
                 let Some(engine) = weak.upgrade() else {
                     return;
@@ -1665,13 +1665,13 @@ mod tests {
         let mode = Arc::new(std::sync::Mutex::new(Mode::Serve));
         let body = Arc::new(std::sync::Mutex::new(body));
         let (req, md, bd) = (requests.clone(), mode.clone(), body.clone());
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
                 let (req, md, bd) = (req.clone(), md.clone(), bd.clone());
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf).await;
                     req.fetch_add(1, AtomicOrdering::SeqCst);
@@ -1759,7 +1759,7 @@ mod tests {
         let before = server.requests.load(AtomicOrdering::SeqCst);
         let refreshing = {
             let engine = engine.clone();
-            common::spawn_scoped(async move { engine.refresh_provider("p").await })
+            runtime::spawn_scoped(async move { engine.refresh_provider("p").await })
         };
         wait_requests(&server, before + 1).await;
         engine.close_providers();

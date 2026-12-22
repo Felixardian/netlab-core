@@ -41,7 +41,7 @@
 //!   explicitly (set `store: mozilla|chrome|none` or
 //!   SSL_CERT_FILE) instead of reading the Windows store.
 //! - The store is per-engine: the engine installs it into
-//!   its own `common::EngineScope` (box.go registers
+//!   its own `runtime::EngineScope` (box.go registers
 //!   `adapter.CertificateStore` in the box context), and
 //!   consumers read the scope of the engine whose work is
 //!   running. No scope = official nil RootCAs = plain
@@ -273,7 +273,7 @@ impl Drop for CertificateStore {
     }
 }
 
-impl common::CertRootsProvider for CertificateStore {
+impl runtime::CertRootsProvider for CertificateStore {
     fn roots(&self) -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
         CertificateStore::roots(self)
     }
@@ -423,13 +423,13 @@ pub fn load_system_roots() -> Result<Vec<Vec<u8>>, CoreError> {
     }
 }
 
-// ---- per-engine installed store (common::EngineScope) ----
+// ---- per-engine installed store (runtime::EngineScope) ----
 
 /// The certificate store of the engine whose work is
 /// running on this task (`adapter.RootPoolFromContext`
 /// analog), if that engine installed one.
-pub fn current_certificate_store() -> Option<Arc<dyn common::CertRootsProvider>> {
-    common::current_engine_scope().and_then(|scope| scope.cert_store())
+pub fn current_certificate_store() -> Option<Arc<dyn runtime::CertRootsProvider>> {
+    runtime::current_engine_scope().and_then(|scope| scope.cert_store())
 }
 
 /// Roots for a TLS client with no per-outbound custom roots
@@ -437,7 +437,7 @@ pub fn current_certificate_store() -> Option<Arc<dyn common::CertRootsProvider>>
 /// store, else a lazy plain-system default (official nil
 /// RootCAs resolving the system pool at verify time).
 pub fn roots_for_scope(
-    scope: Option<&common::EngineScope>,
+    scope: Option<&runtime::EngineScope>,
 ) -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
     if let Some(store) = scope.and_then(|scope| scope.cert_store()) {
         return store.roots();
@@ -455,7 +455,7 @@ pub fn roots_for_scope(
 /// store (dials made without an engine, e.g. direct proto
 /// tests).
 pub fn default_roots() -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
-    roots_for_scope(common::current_engine_scope().as_ref())
+    roots_for_scope(runtime::current_engine_scope().as_ref())
 }
 
 /// rustls root store built from DER roots (DNS/processing
@@ -574,8 +574,8 @@ mod tests {
         // C2: two engines in one process keep separate
         // stores; installing the second must not replace
         // the first (old process-global slot: last wins).
-        let scope_a = common::EngineScope::new();
-        let scope_b = common::EngineScope::new();
+        let scope_a = runtime::EngineScope::new();
+        let scope_b = runtime::EngineScope::new();
         scope_a.set_cert_store(Some(CertificateStore::new(options("none"), None).unwrap()));
         scope_b.set_cert_store(Some(
             CertificateStore::new(options("mozilla"), None).unwrap(),

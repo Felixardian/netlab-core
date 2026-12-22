@@ -4994,7 +4994,7 @@ pub async fn start_client(
         .await?;
         (Arc::new(IkeTransport::Detour(conn)), bind)
     } else {
-        let socket = common::bind_udp(bind)
+        let socket = platform::bind_udp(bind)
             .await
             .map_err(|e| msg(format!("ikev2-client bind: {e}")))?;
         let bound = socket.local_addr().unwrap();
@@ -5801,7 +5801,7 @@ pub async fn start_client(
             }
         })
     }));
-    common::spawn_scoped(client_pump(
+    runtime::spawn_scoped(client_pump(
         socket,
         session,
         direct_socket,
@@ -5852,7 +5852,7 @@ async fn exchange(
 /// Route-selected source IP toward `peer` (UDP connect probe;
 /// no packets sent). Used for MOBIKE local-address change
 /// detection: the platform has no interface-change callback
-/// wired into endpoints (common::host_interfaces carries
+/// wired into endpoints (platform::host_interfaces carries
 /// names/types only, common::egress masked prefixes), so the
 /// client polls this probe; detour transports cannot probe
 /// and skip MOBIKE initiation (peer-initiated updates and
@@ -6207,7 +6207,7 @@ pub async fn start_server(
     }
     let bind: SocketAddr = options.listen.udp_socket_addr();
     let socket = Arc::new(
-        common::bind_udp_listener(bind, &options.listen.dialer)
+        platform::bind_udp_listener(bind, &options.listen.dialer)
             .await
             .map_err(|e| msg(format!("ikev2-server bind: {e}")))?,
     );
@@ -6238,7 +6238,7 @@ pub async fn start_server(
     // Return traffic: route by destination IP to a session.
     let sessions_out = sessions.clone();
     let socket_out = socket.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             let Some(parsed) = transport::stack::parse_ip(&packet) else {
                 continue;
@@ -6300,9 +6300,9 @@ pub async fn start_server(
         let listener = tokio::net::TcpListener::bind(tcp_bind)
             .await
             .map_err(|e| msg(format!("ikev2-server tcp bind {tcp_bind}: {e}")))?;
-        common::spawn_scoped(server_tcp_loop(listener, ctx.clone()));
+        runtime::spawn_scoped(server_tcp_loop(listener, ctx.clone()));
     }
-    common::spawn_scoped(server_loop(socket, ctx));
+    runtime::spawn_scoped(server_loop(socket, ctx));
     Ok(handle)
 }
 
@@ -6419,10 +6419,10 @@ async fn server_tcp_loop(listener: tokio::net::TcpListener, ctx: Arc<ServerCtx>)
             break;
         };
         let ctx = ctx.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let (mut read, mut write) = stream.into_split();
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Some(wire) = rx.recv().await {
                     let mut frame = Vec::with_capacity(2 + wire.len());
                     frame.extend_from_slice(&(wire.len() as u16).to_be_bytes());

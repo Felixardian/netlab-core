@@ -200,7 +200,7 @@ where
 {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_read, mut app_write) = tokio::io::split(bridge);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut writer = PaddingWriter { count: 0 };
         let mut buf = vec![0u8; 32 * 1024];
         loop {
@@ -216,7 +216,7 @@ where
         }
         let _ = send_data(Vec::new(), true).await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut reader = PaddingReader::default();
         let mut recv = recv;
         while let Some(data) = recv.recv().await {
@@ -284,7 +284,7 @@ impl NaiveClient {
                     .handshake(stream)
                     .await
                     .map_err(|e| msg(format!("naive http2 handshake: {e}")))?;
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let _ = connection.await;
                 });
                 connections.push((send_request, std::time::Instant::now()));
@@ -326,7 +326,7 @@ impl NaiveClient {
         }
         let mut recv_stream = response.into_body();
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some(result) = recv_stream.data().await {
                 match result {
                     Ok(data) => {
@@ -444,7 +444,7 @@ pub async fn naive_h3_dial(
     }
     let (send_half, mut recv_half) = stream.split();
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         loop {
             match recv_half.recv_data().await {
                 Ok(Some(mut data)) => {

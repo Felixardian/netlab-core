@@ -459,7 +459,7 @@ pub async fn start_endpoint(
         } else {
             format!("0.0.0.0:{}", options.listen_port).parse().unwrap()
         };
-        Some(Arc::new(common::bind_udp(bind).await?))
+        Some(Arc::new(platform::bind_udp(bind).await?))
     };
 
     let addresses: Vec<IpAddr> = options
@@ -479,7 +479,7 @@ pub async fn start_endpoint(
             let cmd_tx = cmd_tx.clone();
             let tag = tag.clone();
             let resolver = options.domain_resolver.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     let ips = engine
@@ -513,7 +513,7 @@ pub async fn start_endpoint(
         if let Some(conn) = &peer.detour_conn {
             let conn = conn.clone();
             let cmd_tx = cmd_tx.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Ok((src, data)) = conn.recv_from().await {
                     let src = src
                         .host
@@ -584,7 +584,7 @@ pub async fn start_endpoint(
     let on_demand_transport = on_demand.clone();
     let transport_engine = engine.clone();
     let transport_log_tag = common::instance_log_tag("endpoint", "wireguard", &tag);
-    let scope = engine.engine_scope().or_else(common::current_engine_scope);
+    let scope = engine.engine_scope().or_else(runtime::current_engine_scope);
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
@@ -592,7 +592,7 @@ pub async fn start_endpoint(
             .enable_all()
             .build()
             .expect("wireguard runtime");
-        runtime.block_on(common::with_engine_scope_opt(
+        runtime.block_on(runtime::with_engine_scope_opt(
             scope,
             Box::pin(run_transport(
                 transport_engine,
@@ -997,7 +997,7 @@ fn spawn_workers(
         enc_txs.push(enc_tx);
         let enc_shared = shared.clone();
         let suspended = suspended.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some(job) = enc_rx.recv().await {
                 enc_shared.run_enc_job(job, &suspended).await;
             }
@@ -1007,7 +1007,7 @@ fn spawn_workers(
         let dec_shared = shared.clone();
         let inner_tx = inner_tx.clone();
         let dead = dead.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some(job) = dec_rx.recv().await {
                 if !dec_shared.run_dec_job(job, &inner_tx).await {
                     dead.store(true, std::sync::atomic::Ordering::SeqCst);

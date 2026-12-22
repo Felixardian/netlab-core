@@ -14,7 +14,7 @@ impl DialContext for Engine {
     fn options(&self) -> &Options {
         &self.options
     }
-    fn engine_scope(&self) -> Option<common::EngineScope> {
+    fn engine_scope(&self) -> Option<runtime::EngineScope> {
         Some(self.scope.clone())
     }
     fn mux_inbound_options(&self, tag: &str) -> Option<(bool, Option<(i64, i64)>)> {
@@ -117,7 +117,7 @@ impl DialContext for Engine {
                     // VpnService.protect) must run before each
                     // SYN, else it loops into the tun; addresses
                     // race staggered instead of serial 5s waits.
-                    match common::connect_tcp_any(&addrs).await {
+                    match platform::connect_tcp_any(&addrs).await {
                         Ok(stream) => {
                             let _ = stream.set_nodelay(true);
                             Ok(Box::pin(stream) as BoxStream)

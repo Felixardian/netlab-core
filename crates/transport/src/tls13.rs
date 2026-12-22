@@ -1287,7 +1287,7 @@ pub(crate) fn verify_chain(
         anchor_refs,
         &intermediates,
         rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_nanos(
-            common::unix_now_nanos() as u64,
+            runtime::unix_now_nanos() as u64,
         )),
         webpki::KeyUsage::server_auth(),
         None,
@@ -1565,7 +1565,7 @@ pub async fn dial_tls13(
         plain[2] = 31;
         // REALITY auth timestamp: NTP-corrected clock
         // (reality_client.go tlsConfig.Time = TimeFunc).
-        let now = common::unix_now_secs() as u32;
+        let now = runtime::unix_now_secs() as u32;
         plain[4..8].copy_from_slice(&now.to_be_bytes());
         plain[8..8 + short_id.len()].copy_from_slice(&short_id);
         // Standalone and hybrid shares carry the same X25519
@@ -2416,7 +2416,7 @@ pub(crate) fn app_bridge_with_secrets(
         splice.set_bridge_armed();
     }
     let splice_write = splice.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; MAX_PLAINTEXT];
         loop {
             match app_rd.read(&mut buf).await {
@@ -2490,7 +2490,7 @@ pub(crate) fn app_bridge_with_secrets(
     });
     let (mut server_key, mut server_iv) = server;
     let mut read_secret = read_secret;
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut seq: u64 = 0;
         // Leftover bytes are post-handshake messages (e.g. a
         // NewSessionTicket or KeyUpdate sharing the Finished
@@ -2891,7 +2891,7 @@ pub async fn reality_accept(
         }
         let client_time = u32::from_be_bytes(plain[4..8].try_into().unwrap()) as i64;
         if let Some(max_diff) = config.max_time_difference {
-            let now = common::unix_now_secs() as i64;
+            let now = runtime::unix_now_secs() as i64;
             if (now - client_time).abs() > max_diff.as_secs() as i64 {
                 return None;
             }

@@ -705,7 +705,7 @@ impl Engine {
                 return Ok(state.server_set.clone());
             }
         }
-        let default_interface = common::default_interface().name;
+        let default_interface = platform::default_interface().name;
         let default_interface = if default_interface.is_empty() {
             default_route_interface().unwrap_or_default()
         } else {
@@ -932,7 +932,7 @@ impl Engine {
             owned.deadline = Some(deadline);
             tasks.push((
                 index,
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let scope_ctx = owned.query_ctx();
                     engine
                         .exchange_resolved_scope(&scope, &query, &scope_ctx)
@@ -1062,7 +1062,7 @@ impl Engine {
         if timeout.is_zero() {
             return Err(msg("dns: exchange timeout"));
         }
-        let dialer = common::DialerOptions {
+        let dialer = platform::DialerOptions {
             bind_interface: Some(scope.spec.interface_name.clone()),
             udp_fragment_default: true,
             ..Default::default()
@@ -1099,7 +1099,8 @@ impl Engine {
         // Link-local IPv6 servers dial with the interface
         // zone; the bind_interface dialer option carries
         // the same scope for the socket.
-        let result = common::with_dialer_options(dialer, udp_exchange(addr, query, timeout)).await;
+        let result =
+            platform::with_dialer_options(dialer, udp_exchange(addr, query, timeout)).await;
         match result {
             // UDPRaw truncation retry over TCP
             // (dns/transport/udp.go).
@@ -1110,7 +1111,7 @@ impl Engine {
                     detour: None,
                     domain_resolver: None,
                     tls: None,
-                    dialer: common::DialerOptions {
+                    dialer: platform::DialerOptions {
                         bind_interface: Some(scope.spec.interface_name.clone()),
                         udp_fragment_default: true,
                         ..Default::default()

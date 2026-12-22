@@ -550,7 +550,7 @@ mod darwin {
                 }
                 format!("{:016x}", u64::from_le_bytes(seed))
             };
-            let bridge = common::spawn_scoped(socks_bridge(
+            let bridge = runtime::spawn_scoped(socks_bridge(
                 self.clone(),
                 client.clone(),
                 listener,

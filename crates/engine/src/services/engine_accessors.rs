@@ -150,7 +150,7 @@ impl Engine {
     /// service.go): system time plus the last synced clock
     /// offset; plain system time before the first sync or when
     /// NTP is disabled. The offset lives in this engine's
-    /// `common::EngineScope` for the cross-crate consumers
+    /// `runtime::EngineScope` for the cross-crate consumers
     /// upstream wires via `ntp.TimeFuncFromContext`
     /// (TLS/REALITY/uTLS certificate validity + REALITY
     /// timestamps, vmess, shadowsocks-2022, urltest;

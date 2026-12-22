@@ -272,7 +272,7 @@ fn wrap_vless(
     let write_filter = filter.clone();
     let splice = common::current_vision_splice();
     let splice_write = splice.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut is_padding = vision_uuid.is_some();
         let mut write_uuid = vision_uuid;
         // The TLS bridge ack counts every plaintext byte,
@@ -445,7 +445,7 @@ fn wrap_vless(
         }
         let _ = wr.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if consume_response {
             // ReadResponse: version + addons length + addons.
             // Byte-by-byte with per-byte ack: the TLS bridge

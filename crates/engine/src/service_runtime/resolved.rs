@@ -70,7 +70,7 @@ pub(crate) async fn start_resolved_inner(
     let listen = service.listen.clone().unwrap_or_default();
     let (host, port) = listen.udp_bind();
     let socket = Arc::new(
-        common::bind_udp_listener_host_with_options(&host, port, &listen.dialer)
+        platform::bind_udp_listener_host_with_options(&host, port, &listen.dialer)
             .await
             .map_err(|e| msg(format!("resolved listen error: {e}")))?,
     );
@@ -85,7 +85,7 @@ pub(crate) async fn start_resolved_inner(
         let engine = engine.clone();
         let socket = socket.clone();
         let tag = service.tag.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = vec![0u8; 65_536];
             loop {
                 let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -98,7 +98,7 @@ pub(crate) async fn start_resolved_inner(
                 let engine = engine.clone();
                 let socket = socket.clone();
                 let tag = tag.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let _permit = _permit;
                     let Ok(query) = crate::dns::Message::decode(&packet) else {
                         return;

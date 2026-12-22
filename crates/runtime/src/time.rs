@@ -18,7 +18,7 @@
 //! engines in one process keep separate offsets and stores,
 //! and the last engine to start no longer wins.
 
-use crate::error::CoreError;
+use common::error::CoreError;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};

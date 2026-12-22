@@ -1298,7 +1298,7 @@ async fn nq_upload_on_conn(
     let (mut read_half, mut write_half) = tokio::io::split(owned_stream);
     let writer_cancel = cancel.clone();
     let writer_conn = conn.clone();
-    let writer = common::spawn_scoped(async move {
+    let writer = runtime::spawn_scoped(async move {
         let chunk = vec![0u8; 65536];
         let frame_head = format!("{:x}\r\n", chunk.len());
         let mut first = true;
@@ -1629,7 +1629,7 @@ async fn nq_measure_direction(
             probe_slot: tokio::sync::Mutex::new(None),
         });
         state.connections.lock().unwrap().push(conn.clone());
-        tasks.push(common::spawn_scoped(nq_load_connection_run(
+        tasks.push(runtime::spawn_scoped(nq_load_connection_run(
             conn,
             cancel.clone(),
             state.clone(),
@@ -1649,7 +1649,7 @@ async fn nq_measure_direction(
             probe_url: plan.probe_url.clone(),
             is_upload: plan.is_upload,
         };
-        tasks.push(common::spawn_scoped(async move {
+        tasks.push(runtime::spawn_scoped(async move {
             loop {
                 let interval = nq_probe_interval(
                     state.current_capacity.load(AtomicOrdering::Relaxed),
@@ -2056,7 +2056,7 @@ async fn api_network_quality_test_inner(
                 );
             }) as Arc<dyn Fn(i64, i32) + Send + Sync>
         };
-        let download_task = common::spawn_scoped({
+        let download_task = runtime::spawn_scoped({
             let base_client = base_client.clone();
             let progress = make_progress(1);
             async move {
@@ -2070,7 +2070,7 @@ async fn api_network_quality_test_inner(
                 .await
             }
         });
-        let upload_task = common::spawn_scoped({
+        let upload_task = runtime::spawn_scoped({
             let base_client = base_client.clone();
             let progress = make_progress(2);
             async move {

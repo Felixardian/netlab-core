@@ -18,7 +18,7 @@
 //! it as a packet connection where the protocol supports it).
 //! Direct dialer options (bind_interface/routing_mark/netns)
 //! are not applied beyond the global egress control
-//! (`common::protect_fd`: default mark, bind interface,
+//! (`platform::protect_fd`: default mark, bind interface,
 //! Android protect callback).
 
 use common::{build_icmp_echo_packet, build_icmp_packet, msg, CoreError};
@@ -76,7 +76,7 @@ fn open_ping_socket(v6: bool) -> Result<std::net::UdpSocket, CoreError> {
         }
         // Egress control (mark/bind/protect) so the ping itself
         // does not loop back into the tun, as for any dial.
-        if let Err(error) = common::protect_fd(fd) {
+        if let Err(error) = platform::protect_fd(fd) {
             // SAFETY: fd is the socket just created.
             unsafe { libc::close(fd) };
             return Err(msg(format!("icmp ping socket egress control: {error}")));
@@ -202,7 +202,7 @@ pub async fn icmp_echo(
             let socket = tokio::net::UdpSocket::from_std(std_socket)
                 .map_err(|error| msg(format!("icmp ping socket register: {error}")))?;
             let socket = std::sync::Arc::new(socket);
-            common::spawn_scoped(receive_loop(v6, socket.clone()));
+            runtime::spawn_scoped(receive_loop(v6, socket.clone()));
             family.socket = Some(socket);
         }
         family.pending.insert(
@@ -316,7 +316,7 @@ impl adapter::FlowPort for PingPort {
                 if let Some((src, dst, message)) = parse_icmp_message(packet) {
                     ensure_ping_socket(dst.is_ipv6())?;
                     let returns = self.returns.lock().unwrap().clone();
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         if let Ok(Some(reply)) = icmp_forward_message(src, dst, &message).await {
                             for return_path in &returns {
                                 if return_path.return_packet(&reply) {
@@ -336,7 +336,7 @@ impl adapter::FlowPort for PingPort {
             // instead of silently losing the echo.
             ensure_ping_socket(dst.is_ipv6())?;
             let returns = self.returns.lock().unwrap().clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 if let Ok(Some(reply)) = icmp_echo(src, dst, identifier, sequence, &payload).await {
                     for return_path in &returns {
                         if return_path.return_packet(&reply) {
@@ -479,7 +479,7 @@ fn ensure_ping_socket(v6: bool) -> Result<(), CoreError> {
         let socket = tokio::net::UdpSocket::from_std(std_socket)
             .map_err(|error| msg(format!("icmp ping socket register: {error}")))?;
         let socket = std::sync::Arc::new(socket);
-        common::spawn_scoped(receive_loop(v6, socket.clone()));
+        runtime::spawn_scoped(receive_loop(v6, socket.clone()));
         family.socket = Some(socket);
     }
     Ok(())

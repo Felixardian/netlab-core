@@ -144,7 +144,7 @@ impl Engine {
                         // runtime shutdown. DohConn::drop still
                         // aborts it when the pooled connection
                         // is discarded or expires.
-                        let task = common::spawn_scoped(async move {
+                        let task = runtime::spawn_scoped(async move {
                             let _ = connection.await;
                         })
                         .abort_handle();

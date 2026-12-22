@@ -292,7 +292,7 @@ fn bridge(
     // Write task: sole writer, so KeyUpdate + rekey are
     // serialized against application records.
     let write_fd = async_fd.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         use std::os::fd::AsRawFd;
         let mut secret = write_secret;
         let mut seq: u64 = 0;
@@ -370,7 +370,7 @@ fn bridge(
     });
 
     // Read task.
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         use std::os::fd::AsRawFd;
         let mut secret = read_secret;
         let mut seq: u64 = 0;

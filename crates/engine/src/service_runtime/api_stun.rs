@@ -310,7 +310,8 @@ impl Engine {
         pw::string(&mut request, 2, outbound_tag);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let engine = self.clone();
-        let task = common::spawn_scoped(async move { api_stun_test(&engine, &request, &tx).await });
+        let task =
+            runtime::spawn_scoped(async move { api_stun_test(&engine, &request, &tx).await });
         let mut result = StunTestResult {
             external_addr: String::new(),
             latency_ms: 0,
@@ -393,7 +394,7 @@ impl Engine {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
         let engine = self.clone();
         let task =
-            common::spawn_scoped(
+            runtime::spawn_scoped(
                 async move { api_network_quality_test(&engine, &request, &tx).await },
             );
         let mut result = NetworkQualityResult {

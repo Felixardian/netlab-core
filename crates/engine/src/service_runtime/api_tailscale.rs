@@ -179,7 +179,7 @@ pub(crate) async fn api_tailscale_ssh_session(
     let (mut reader, mut writer) = session.split();
     // Client input/resize pump; client EOF half-closes the
     // sidecar session input (official stdin.Close).
-    let input_pump = common::spawn_scoped(async move {
+    let input_pump = runtime::spawn_scoped(async move {
         while let Some(message) = client_rx.recv().await {
             if let Some(input) = pw::Reader::new(&message).bytes_field(2) {
                 let data = pw::Reader::new(input).bytes_field(1).unwrap_or_default();
@@ -334,7 +334,7 @@ pub(crate) async fn api_send_taildrop_files(
         // Sidecar progress/error pump for this file.
         let (event_tx, mut event_rx) =
             tokio::sync::mpsc::channel::<Result<serde_json::Value, String>>(16);
-        let event_pump = common::spawn_scoped(async move {
+        let event_pump = runtime::spawn_scoped(async move {
             loop {
                 match endpoint::tailscale::read_session_frame(&mut reader).await {
                     Ok(Some(frame)) => {

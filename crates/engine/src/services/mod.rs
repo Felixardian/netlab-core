@@ -109,9 +109,9 @@
 //!   `time_now()` (upstream TimeService.TimeFunc) and fed
 //!   into the consumers upstream wires via
 //!   `ntp.TimeFuncFromContext` through this engine's
-//!   `common::EngineScope` (per-box, as upstream; consumers
+//!   `runtime::EngineScope` (per-box, as upstream; consumers
 //!   resolve the scope of the engine whose work is running,
-//!   spawned tasks inherit it via `common::spawn_scoped`):
+//!   spawned tasks inherit it via `runtime::spawn_scoped`):
 //!   TLS certificate
 //!   validity (rustls verifier + hand-written tls13 +
 //!   BoringSSL verify param), REALITY client/server

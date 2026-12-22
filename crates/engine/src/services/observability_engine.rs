@@ -51,7 +51,7 @@ impl Engine {
         let Some(listen) = &debug.listen else {
             return Ok(());
         };
-        let listener = common::bind_tcp_listener_str(listen)
+        let listener = platform::bind_tcp_listener_str(listen)
             .await
             .map_err(|e| msg(format!("listen debug HTTP server: {e}")))?;
         let addr = listener.local_addr()?;
@@ -65,10 +65,10 @@ impl Engine {
             format!("debug HTTP server listening at {addr}"),
         );
         let engine = self.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let engine = engine.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     engine.handle_debug_http(stream).await;
                 });
             }
@@ -189,7 +189,7 @@ fn apply_debug_knobs(engine: &Arc<Engine>, debug: &option::DebugOptions) -> Vec<
     }
     if memory_limit > 0 || gc_percent.is_some_and(|v| v > 0) || max_threads.is_some() {
         let engine = engine.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let soft_limit = memory_limit * 2 / 3;
             let mut baseline = process_memory_bytes();
             let mut last_warn = Instant::now() - Duration::from_secs(60);

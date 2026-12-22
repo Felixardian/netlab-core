@@ -151,7 +151,7 @@ impl Engine {
             // exchange future itself is cancelled (timeout /
             // caller drop) instead of detaching them for up
             // to MDNS_TIMEOUT.
-            handles.push(common::spawn_scoped(async move {
+            handles.push(runtime::spawn_scoped(async move {
                 mdns_exchange_target(&target, &raw, &question).await
             }));
         }

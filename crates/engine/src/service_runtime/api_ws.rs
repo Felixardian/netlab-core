@@ -251,14 +251,14 @@ pub(crate) async fn handle_api_websocket(
                 let _ = client_tx.try_send(payload.clone());
             }
             usb_client_tx = Some(client_tx);
-            common::spawn_scoped(api_bidi_produce(
+            runtime::spawn_scoped(api_bidi_produce(
                 engine.clone(),
                 method.clone(),
                 client_rx,
                 tx,
             ))
         } else {
-            common::spawn_scoped(api_stream_produce(
+            runtime::spawn_scoped(api_stream_produce(
                 engine.clone(),
                 method.clone(),
                 payload.clone(),

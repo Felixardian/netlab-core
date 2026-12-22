@@ -463,7 +463,7 @@ pub async fn dial_legacy(
     builder.set_security_level(0);
     builder
         .verify_param_mut()
-        .set_time(common::unix_now_secs() as i64);
+        .set_time(runtime::unix_now_secs() as i64);
     apply_version_range(&mut builder, &tls.min_version, &tls.max_version)?;
     apply_ciphers_and_curves(
         &mut builder,
@@ -610,7 +610,7 @@ fn verify_client_chain(certs: &[Vec<u8>], roots_der: &[Vec<u8>]) -> Result<(), C
         anchor_refs,
         &intermediates,
         rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_nanos(
-            common::unix_now_nanos() as u64,
+            runtime::unix_now_nanos() as u64,
         )),
         webpki::KeyUsage::client_auth(),
         None,

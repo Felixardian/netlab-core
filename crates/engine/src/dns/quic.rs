@@ -92,7 +92,7 @@ impl Engine {
             let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
                 .await
                 .map_err(|e| msg(format!("dns h3: {e}")))?;
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
             });
             let uri = if method == "GET" {
@@ -260,8 +260,8 @@ impl Engine {
         // apply before any packet leaves; Endpoint::client
         // would create an unprotected socket that loops into
         // the tun.
-        let socket = common::with_dialer_options(remote.dialer.clone(), async move {
-            common::bind_udp_std(bind)
+        let socket = platform::with_dialer_options(remote.dialer.clone(), async move {
+            platform::bind_udp_std(bind)
         })
         .await
         .map_err(|e| msg(format!("dns quic socket: {e}")))?;
@@ -286,7 +286,7 @@ impl Engine {
         // abort it; normally ends when the exchange closes
         // the connection (CloseConnOnDrop).
         let conn_clone = conn.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = endpoint;
             conn_clone.closed().await;
         });

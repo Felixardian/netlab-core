@@ -85,7 +85,7 @@ impl Engine {
                      leg_detour: Option<String>,
                      leg_resolver: Option<option::DomainResolver>,
                      leg_tls: Option<option::TlsOptions>,
-                     leg_dialer: common::DialerOptions,
+                     leg_dialer: platform::DialerOptions,
                      leg_options: option::XHttpOptions| {
                         let engine = self.clone();
                         let target_owned = target.clone();
@@ -99,7 +99,7 @@ impl Engine {
                             let leg_options = leg_options.clone();
                             let target_owned = target_owned.clone();
                             async move {
-                                common::with_dialer_options(leg_dialer, async move {
+                                platform::with_dialer_options(leg_dialer, async move {
                                     let decided =
                                         transport::xhttp::decide_http_version(leg_tls.as_ref())?;
                                     if decided == transport::xhttp::XHttpVersion::H3 {
@@ -222,7 +222,7 @@ impl Engine {
                     // Upload leg uses this node's own dialer
                     // (the scope dial_leaf installed); passing
                     // empty would now clear it.
-                    common::current_dialer_options(),
+                    platform::current_dialer_options(),
                     (**options).clone(),
                 );
                 let download_dial = match options
@@ -328,7 +328,7 @@ impl Engine {
             .collect();
         // Race addresses (staggered) instead of serial 5s
         // timeouts per blackholed IP (see connect_tcp_any).
-        match common::connect_tcp_any(&addrs).await {
+        match platform::connect_tcp_any(&addrs).await {
             Ok(stream) => Ok(Box::pin(stream)),
             Err(e) => Err(msg(format!("connect {server}:{server_port}: {e}"))),
         }

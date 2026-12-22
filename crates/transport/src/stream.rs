@@ -81,11 +81,11 @@ fn prepend_stream(leftover: Vec<u8>, stream: BoxStream) -> BoxStream {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let _ = tokio::io::copy(&mut app_rd, &mut wr).await;
         let _ = wr.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if app_wr.write_all(&leftover).await.is_ok() {
             let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
         }
@@ -217,7 +217,7 @@ fn ws_pump(
 ) {
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(64);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             tokio::select! {
@@ -246,7 +246,7 @@ fn ws_pump(
         }
         let _ = wr.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut pending = leftover;
         let mut chunk = [0u8; 16 * 1024];
         'outer: loop {
@@ -366,7 +366,7 @@ async fn ws_wrap_inner(
     }
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, app_wr) = tokio::io::split(bridge);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         // Collect early data from the first write.
         let mut first: Vec<u8> = Vec::new();
         let mut buf = vec![0u8; max_early_data as usize];
@@ -563,7 +563,7 @@ fn h2_bridge_trailers(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let mut send_stream = send_stream;
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -589,7 +589,7 @@ fn h2_bridge_trailers(
             let _ = send_stream.send_data(bytes::Bytes::new(), true);
         }
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut pending: Vec<u8> = Vec::new();
         while let Some(Ok(data)) = recv_stream.data().await {
             {
@@ -624,7 +624,7 @@ fn h2_bridge_grpc(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let mut send_stream = send_stream;
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -638,7 +638,7 @@ fn h2_bridge_grpc(
         }
         let _ = send_stream.send_data(bytes::Bytes::new(), true);
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut recv_stream = match response.await {
             Ok(response) if response.status() == http::StatusCode::OK => response.into_body(),
             _ => {
@@ -794,7 +794,7 @@ pub(crate) async fn h2_client(
             option::parse_duration(ping_timeout)
                 .ok_or_else(|| msg("transport: invalid ping_timeout"))?
         };
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut ping_pong = match connection.ping_pong() {
                 Some(pp) => pp,
                 None => {
@@ -819,7 +819,7 @@ pub(crate) async fn h2_client(
             }
         });
     } else {
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = connection.await;
         });
     }
@@ -1012,7 +1012,7 @@ async fn http_wrap_inner(
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
         let (mut rd, mut wr) = tokio::io::split(stream);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = [0u8; 16 * 1024];
             let mut head_pending = Some(req.into_bytes());
             loop {
@@ -1037,7 +1037,7 @@ async fn http_wrap_inner(
             }
             let _ = wr.shutdown().await;
         });
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             // Strip the response head (must be 200).
             let mut pending: Vec<u8> = Vec::new();
             let mut chunk = [0u8; 16 * 1024];
@@ -1145,7 +1145,7 @@ pub async fn grpc_serve(
         let bridged = h2_bridge_trailers(send_stream, request.into_body(), true, true);
         let handler = handler.clone();
         let bridged = common::preserve_raw_fd(bridged, underlay_fd);
-        common::spawn_scoped(async move { handler(bridged).await });
+        runtime::spawn_scoped(async move { handler(bridged).await });
     }
     Ok(())
 }
@@ -1208,7 +1208,7 @@ pub async fn http_serve(
         let bridged = h2_bridge(send_stream, request.into_body(), false);
         let handler = handler.clone();
         let bridged = common::preserve_raw_fd(bridged, underlay_fd);
-        common::spawn_scoped(async move { handler(bridged).await });
+        runtime::spawn_scoped(async move { handler(bridged).await });
     }
     Ok(())
 }
@@ -1259,7 +1259,7 @@ pub async fn quic_transport_dial(
                 quinn::EndpointConfig::default(),
                 None,
                 std::sync::Arc::new(crate::quic::UdpSocketWrapper(std::sync::Arc::new(
-                    common::bind_udp(bind).await?,
+                    platform::bind_udp(bind).await?,
                 ))),
                 runtime,
             )
@@ -1284,14 +1284,14 @@ pub async fn quic_transport_dial(
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let mut send = send;
     let mut recv = recv;
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let _ = tokio::io::copy(&mut app_rd, &mut send).await;
         let _ = send.finish();
         // Keep endpoint/connection alive until upload ends.
         drop(connection);
         drop(endpoint);
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let _ = tokio::io::copy(&mut recv, &mut app_wr).await;
         let _ = app_wr.shutdown().await;
     });

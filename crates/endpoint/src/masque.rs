@@ -193,7 +193,7 @@ async fn open_control_streams(conn: &quinn::Connection) -> Result<QpackPeer, Cor
             *peer.decoder_send.lock().await = Some(send);
         } else {
             // Keep streams open for the connection lifetime.
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = send.stopped().await;
             });
         }
@@ -202,10 +202,10 @@ async fn open_control_streams(conn: &quinn::Connection) -> Result<QpackPeer, Cor
     // decoder, drain control/decoder streams.
     let conn_uni = conn.clone();
     let peer_uni = peer.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Ok(mut recv) = conn_uni.accept_uni().await {
             let peer = peer_uni.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buf = vec![0u8; 4096];
                 let mut stream_type: Option<u64> = None;
                 let mut pending: Vec<u8> = Vec::new();
@@ -1083,7 +1083,7 @@ impl Session {
             payload.extend_from_slice(packet);
             let frame = h3_frame(FRAME_DATA, &capsule(CAPSULE_DATAGRAM, &payload));
             let send = self.send.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = send.lock().await.write_all(&frame).await;
             });
         }
@@ -1101,7 +1101,7 @@ fn spawn_session_pumps(
     // Outbound inner packets -> datagrams.
     let session_out = session.clone();
     let closed_out = closed.clone();
-    let outbound = common::spawn_scoped(async move {
+    let outbound = runtime::spawn_scoped(async move {
         while let Some(packet) = packet_out.recv().await {
             if session_out.conn.close_reason().is_some() {
                 let _ = closed_out.try_send(());
@@ -1116,7 +1116,7 @@ fn spawn_session_pumps(
     let session = session.clone();
     let inner_datagram = inner_in.clone();
     let closed_datagram = closed.clone();
-    let datagrams = common::spawn_scoped(async move {
+    let datagrams = runtime::spawn_scoped(async move {
         while let Ok(datagram) = conn.read_datagram().await {
             let Some((quarter_stream_id, used)) = get_varint(&datagram) else {
                 continue;
@@ -1140,7 +1140,7 @@ fn spawn_session_pumps(
         let _ = closed_datagram.try_send(());
     });
     // Capsule stream.
-    let capsules = common::spawn_scoped(async move {
+    let capsules = runtime::spawn_scoped(async move {
         let mut pending: Vec<u8> = Vec::new();
         loop {
             let frame = match reader.read_frame().await {
@@ -1236,7 +1236,7 @@ pub async fn start_client(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     )?;
-    common::spawn_scoped(run_client_supervisor(
+    runtime::spawn_scoped(run_client_supervisor(
         engine,
         tag,
         options,
@@ -1699,7 +1699,7 @@ async fn connect_client_attempt(
         Arc::new(transport::quic::PacketConnSocket::new(conn, bind))
     } else {
         Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
-            common::bind_udp(bind).await?,
+            platform::bind_udp(bind).await?,
         )))
     };
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -1843,7 +1843,7 @@ async fn connect_client_attempt(
         )));
     }
     // Keep endpoint alive with the connection.
-    tasks.push(common::spawn_scoped(async move {
+    tasks.push(runtime::spawn_scoped(async move {
         let _ = conn.closed().await;
         drop(endpoint);
     }));
@@ -1912,7 +1912,7 @@ pub async fn start_server(
                 quinn::EndpointConfig::default(),
                 Some(server_config),
                 Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
-                    common::bind_udp_listener(bind, &options.listen.dialer).await?,
+                    platform::bind_udp_listener(bind, &options.listen.dialer).await?,
                 ))),
                 quinn::default_runtime().ok_or_else(|| msg("masque-server: no runtime"))?,
             )
@@ -1924,7 +1924,7 @@ pub async fn start_server(
     let tcp_listener = if versions.contains(&1) || versions.contains(&2) {
         let tcp_bind: SocketAddr = options.listen.tcp_socket_addr();
         Some(
-            common::bind_tcp_listener(tcp_bind, &options.listen.dialer)
+            platform::bind_tcp_listener(tcp_bind, &options.listen.dialer)
                 .await
                 .map_err(|e| msg(format!("masque-server tcp listen: {e}")))?,
         )
@@ -1970,7 +1970,7 @@ pub async fn start_server(
     let sessions: SessionRegistry = Arc::new(Mutex::new(Vec::new()));
     let sessions_out = sessions.clone();
     let inner_dispatch = inner_tx.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut limiter = IcmpRateLimiter::new();
         while let Some(packet) = packet_out_rx.recv().await {
             let Some(parsed) = transport::stack::parse_ip(&packet) else {
@@ -2039,7 +2039,7 @@ pub async fn start_server(
         let inner_tcp = inner_tx.clone();
         let sessions_tcp = sessions.clone();
         let assigned_tcp = assigned.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let tag = tag_tcp.clone();
                 let options = options_tcp.clone();
@@ -2048,7 +2048,7 @@ pub async fn start_server(
                 let inner_tx = inner_tcp.clone();
                 let sessions = sessions_tcp.clone();
                 let assigned = assigned_tcp.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let _ = serve_tcp_connection(
                         tag, options, addresses, tls_config, tcp, inner_tx, sessions, assigned,
                     )
@@ -2058,7 +2058,7 @@ pub async fn start_server(
         });
     }
     if let Some(endpoint) = quic_endpoint {
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some(incoming) = endpoint.accept().await {
                 let engine = engine.clone();
                 let tag = tag.clone();
@@ -2067,7 +2067,7 @@ pub async fn start_server(
                 let inner_tx = inner_tx.clone();
                 let sessions = sessions.clone();
                 let assigned = assigned.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     if let Err(e) = serve_connection(
                         engine, &tag, &options, &addresses, incoming, inner_tx, sessions, assigned,
                     )
@@ -2214,7 +2214,7 @@ async fn serve_connection(
         let session = session.clone();
         let peer_routes = peer_routes.clone();
         let gateway_addresses = addresses.to_vec();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut limiter = IcmpRateLimiter::new();
             while let Some(packet) = intercept_rx.recv().await {
                 let verdict = {
@@ -2259,7 +2259,7 @@ async fn serve_connection(
     // Answer ADDRESS_REQUEST; track ROUTE_ADVERTISEMENT
     // (superseding sets; malformed aborts the session).
     let session_capsule = session.clone();
-    let capsule_task = common::spawn_scoped(async move {
+    let capsule_task = runtime::spawn_scoped(async move {
         while let Some(event) = capsule_rx.recv().await {
             match event {
                 CapsuleEvent::AddressRequest(requested) => {
@@ -2402,7 +2402,7 @@ async fn connect_client_http2(
         .handshake(tls_stream)
         .await
         .map_err(|e| msg(format!("masque-client h2: {e}")))?;
-    let connection_task = common::spawn_scoped(async move {
+    let connection_task = runtime::spawn_scoped(async move {
         let _ = connection.await;
     });
     let plain = options.http2_connect_mode == "plain"
@@ -2489,7 +2489,7 @@ async fn connect_client_http2(
     let (closed_tx, closed_rx) = mpsc::channel::<()>(4);
     // Outbound packets as DATAGRAM capsules.
     let closed_out = closed_tx.clone();
-    let outbound_task = common::spawn_scoped(async move {
+    let outbound_task = runtime::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             let mut payload = Vec::new();
             if include_context_id {
@@ -2510,7 +2510,7 @@ async fn connect_client_http2(
     });
     // Inbound capsules; ADDRESS_ASSIGN fills addresses when
     // needed, ROUTE_ADVERTISEMENT goes to the supervisor.
-    let inbound_task = common::spawn_scoped(async move {
+    let inbound_task = runtime::spawn_scoped(async move {
         let mut pending: Vec<u8> = Vec::new();
         while let Some(chunk) = recv_stream.data().await {
             let Ok(chunk) = chunk else { break };
@@ -2873,7 +2873,7 @@ async fn serve_tcp_connection(
                 .map_err(|e| msg(format!("masque-server h2 response: {e}")))?;
             let mut body = request.into_body();
             let (capsule_out_tx, mut capsule_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Some(data) = capsule_out_rx.recv().await {
                     if send_stream
                         .send_data(bytes::Bytes::from(data), false)
@@ -2884,7 +2884,7 @@ async fn serve_tcp_connection(
                 }
             });
             let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(1024);
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Some(chunk) = body.data().await {
                     let Ok(chunk) = chunk else { break };
                     let _ = body.flow_control().release_capacity(chunk.len());
@@ -2901,7 +2901,7 @@ async fn serve_tcp_connection(
             let inner_tx = inner_tx.clone();
             let sessions = sessions.clone();
             let assigned = assigned.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 serve_tcp_session(
                     &options,
                     &username,
@@ -2978,7 +2978,7 @@ async fn serve_tcp_connection(
     let leftover = head[head_end..].to_vec();
     let (mut read_half, mut write_half) = tokio::io::split(tls_stream);
     let (capsule_out_tx, mut capsule_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Some(data) = capsule_out_rx.recv().await {
             if write_half.write_all(&data).await.is_err() {
                 break;
@@ -2986,7 +2986,7 @@ async fn serve_tcp_connection(
         }
     });
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(1024);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if !leftover.is_empty() && inbound_tx.send(leftover).await.is_err() {
             return;
         }
@@ -3122,7 +3122,7 @@ async fn connect_client_http1(
     let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (closed_tx, closed_rx) = mpsc::channel::<()>(4);
     let closed_out = closed_tx.clone();
-    let outbound_task = common::spawn_scoped(async move {
+    let outbound_task = runtime::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             if write_half
                 .write_all(&capsule_datagram(&packet, include_context_id))
@@ -3136,7 +3136,7 @@ async fn connect_client_http1(
     });
     let (inner_buffer_tx, inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (event_tx, mut event_rx) = mpsc::channel::<CapsuleEvent>(64);
-    let inbound_task = common::spawn_scoped(async move {
+    let inbound_task = runtime::spawn_scoped(async move {
         let mut pending = leftover;
         let mut buf = vec![0u8; 16384];
         'read: loop {

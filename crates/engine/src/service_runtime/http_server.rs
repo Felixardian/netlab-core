@@ -313,7 +313,7 @@ where
     // Listen dialer options (netns/bind/mark) apply to the
     // service listener, as inbound listeners already do.
     let listener =
-        common::bind_tcp_listener_str_with_options(&format!("{host}:{port}"), &listen.dialer)
+        platform::bind_tcp_listener_str_with_options(&format!("{host}:{port}"), &listen.dialer)
             .await
             .map_err(|e| {
                 msg(format!(
@@ -332,14 +332,14 @@ where
     let alpn: Vec<String> = default_alpn.iter().map(|s| s.to_string()).collect();
     let handler = Arc::new(handler);
     let engine = engine.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Ok((stream, source)) = listener.accept().await {
             let engine = engine.clone();
             let handler = handler.clone();
             let tls = tls.clone();
             let alpn = alpn.clone();
             let log_tag = log_tag.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let alpn_refs: Vec<&str> = alpn.iter().map(String::as_str).collect();
                 let stream: BoxStream = Box::pin(stream);
                 match proto::inbound::server::accept_tls_optional(stream, &tls, &alpn_refs).await {

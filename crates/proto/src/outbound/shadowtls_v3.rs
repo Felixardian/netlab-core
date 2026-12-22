@@ -950,7 +950,7 @@ fn verify_chain_and_name(
         return Err(msg("tls: failed to parse certificate roots"));
     }
     let time = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_nanos(
-        common::unix_now_nanos() as u64,
+        runtime::unix_now_nanos() as u64,
     ));
     ee.verify_for_usage(
         webpki::ALL_VERIFICATION_ALGS,
@@ -2075,7 +2075,7 @@ pub(super) fn verified_bridge(
     let wr = std::sync::Arc::new(tokio::sync::Mutex::new(wr));
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let wr_write = wr.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; MAX_PLAINTEXT];
         loop {
             match app_rd.read(&mut buf).await {
@@ -2100,7 +2100,7 @@ pub(super) fn verified_bridge(
         }
         let _ = wr_write.lock().await.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         // First inner payload already consumed by the server-side
         // switch (copyByFrameUntilHMACMatches clientFirstFrame).
         if !initial.is_empty() && app_wr.write_all(&initial).await.is_err() {

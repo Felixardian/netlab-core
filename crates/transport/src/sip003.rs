@@ -181,7 +181,7 @@ fn http_obfs_wrap_inner(stream: BoxStream, host: String, port: u16) -> BoxStream
         stream,
         move |mut rd, mut wr| {
             let host = host.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buf = [0u8; 16 * 1024];
                 let mut first = true;
                 loop {
@@ -225,7 +225,7 @@ fn http_obfs_wrap_inner(stream: BoxStream, host: String, port: u16) -> BoxStream
             })
         },
         move |mut rd, mut wr| {
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 // Strip the first response header block.
                 let mut pending: Vec<u8> = Vec::new();
                 let mut stripped = false;
@@ -277,7 +277,7 @@ fn tls_obfs_wrap_inner(stream: BoxStream, server: String) -> BoxStream {
         stream,
         move |mut rd, mut wr| {
             let server = server.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buf = vec![0u8; 16 * 1024];
                 let mut first = true;
                 loop {
@@ -314,7 +314,7 @@ fn tls_obfs_wrap_inner(stream: BoxStream, server: String) -> BoxStream {
             })
         },
         move |mut rd, mut wr| {
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 // First response: 105 bytes of fake flight, then
                 // [len u16][payload]; later records: 3-byte
                 // header, [len u16][payload] (tls.go read()).
@@ -413,7 +413,7 @@ fn vmess_mux_wrap_inner(stream: BoxStream) -> BoxStream {
     bridge(
         stream,
         move |mut rd, mut wr| {
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buf = vec![0u8; 32 * 1024];
                 let mut first = true;
                 loop {
@@ -465,7 +465,7 @@ fn vmess_mux_wrap_inner(stream: BoxStream) -> BoxStream {
             })
         },
         move |mut rd, mut wr| {
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 loop {
                     let mut header = [0u8; 6];
                     if rd.read_exact(&mut header).await.is_err() {
@@ -549,7 +549,7 @@ fn http_obfs_server_wrap_inner(stream: BoxStream) -> BoxStream {
     bridge(
         stream,
         move |mut rd, mut wr| {
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buf = [0u8; 16 * 1024];
                 let mut first = true;
                 loop {
@@ -577,7 +577,7 @@ fn http_obfs_server_wrap_inner(stream: BoxStream) -> BoxStream {
             })
         },
         move |mut rd, mut wr| {
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 // Read request head, validate GET + Upgrade,
                 // body (Content-Length) is first payload, rest raw.
                 let mut pending: Vec<u8> = Vec::new();
@@ -692,7 +692,7 @@ fn tls_obfs_server_wrap_inner(stream: BoxStream) -> BoxStream {
     bridge(
         stream,
         move |mut rd, mut wr| {
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buf = vec![0u8; 16 * 1024];
                 let mut first = true;
                 loop {
@@ -729,7 +729,7 @@ fn tls_obfs_server_wrap_inner(stream: BoxStream) -> BoxStream {
             })
         },
         move |mut rd, mut wr| {
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 async fn read_chunk(
                     rd: &mut tokio::io::ReadHalf<BoxStream>,
                     discard: usize,

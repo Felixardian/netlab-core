@@ -30,7 +30,7 @@ impl Engine {
                             ))
                         })?,
                     None => {
-                        common::with_dialer_options(
+                        platform::with_dialer_options(
                             remote.dialer.clone(),
                             udp_exchange(addr, query, timeout),
                         )
@@ -347,7 +347,7 @@ impl Engine {
         let addr = self.remote_addr(remote, default_port, ctx).await?;
         let stream = tokio::time::timeout(
             self.ctx_remaining(ctx),
-            common::with_dialer_options(remote.dialer.clone(), common::connect_tcp(addr)),
+            platform::with_dialer_options(remote.dialer.clone(), platform::connect_tcp(addr)),
         )
         .await
         .map_err(|_| msg(format!("dns: connect {}:{port} timeout", remote.server)))?

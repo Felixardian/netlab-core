@@ -568,7 +568,7 @@ fn run_in_user_namespace_if_needed(
     if rc != 0 {
         return Err(format!(
             "get capabilities: {}",
-            common::format_os_error(&std::io::Error::last_os_error())
+            platform::format_os_error(&std::io::Error::last_os_error())
         ));
     }
     if data[0].effective & (1 << CAP_SYS_ADMIN) != 0 {
@@ -674,7 +674,7 @@ fn run_in_user_namespace_if_needed(
     let mut child = command.spawn().map_err(|e| {
         format!(
             "create user namespace for unshare network namespace (is unprivileged user namespace creation allowed by the kernel?): fork/exec /proc/self/exe: {}",
-            common::format_os_error(&e)
+            platform::format_os_error(&e)
         )
     })?;
     if let Some(content) = stdin_content {
@@ -698,9 +698,12 @@ fn run_in_user_namespace_if_needed(
         libc::signal(libc::SIGTERM, forward as *const () as usize);
         libc::signal(libc::SIGHUP, forward as *const () as usize);
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("wait user namespace child: {}", common::format_os_error(&e)))?;
+    let status = child.wait().map_err(|e| {
+        format!(
+            "wait user namespace child: {}",
+            platform::format_os_error(&e)
+        )
+    })?;
     if let Some(signal) = status.signal() {
         std::process::exit(128 + signal);
     }

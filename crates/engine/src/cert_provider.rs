@@ -1271,7 +1271,7 @@ impl ProviderState {
                 &self.options.provider_type,
                 &self.options.tag,
             );
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let listener = match bind_dual_stack(port).await {
                     Ok(listener) => listener,
                     Err(error) => {
@@ -1300,7 +1300,7 @@ impl ProviderState {
                     };
                     let tokens = tokens.clone();
                     let admission = admission.clone();
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
                         let Ok(_permit) = admission.try_acquire_owned() else {
                             return;
@@ -1361,7 +1361,7 @@ impl ProviderState {
                 &self.options.provider_type,
                 &self.options.tag,
             );
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let listener = match bind_dual_stack(port).await {
                     Ok(listener) => listener,
                     Err(error) => {
@@ -1392,7 +1392,7 @@ impl ProviderState {
                     };
                     let state = state.clone();
                     let admission = admission.clone();
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         let Ok(_permit) = admission.try_acquire_owned() else {
                             return;
                         };
@@ -1570,7 +1570,7 @@ impl Drop for Dns01Record {
                 return;
             }
             let engine = self.engine.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 run_dns01_cleanup(cleanup, engine).await;
             });
         }
@@ -3275,7 +3275,7 @@ async fn obtain_and_store(
 /// sleep until the renewal window, retry failures with
 /// 1m..1h backoff, re-check at least every 6h (ARI).
 fn spawn_renewal(engine: std::sync::Weak<Engine>, state: Arc<ProviderState>) {
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut retry_delay: Option<Duration> = None;
         loop {
             let wait = match retry_delay {
@@ -3399,7 +3399,7 @@ fn spawn_tailscale_cert_fetch(
     tag: String,
 ) {
     let weak = Arc::downgrade(engine);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         loop {
             let Some(engine) = weak.upgrade() else {
                 return;
@@ -3603,7 +3603,7 @@ impl Engine {
                 // service/acme Start: ManageAsync.
                 let engine = self.clone();
                 let state = state.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     if let Err(error) = obtain_and_store(&engine, &state).await {
                         engine.log_tagged(
                             common::LogLevel::Error,
@@ -4152,7 +4152,7 @@ mod tests {
         {
             let seen_auth = seen_auth.clone();
             let ca_key_pem = ca_key.serialize_pem();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = acceptor.accept(stream).await.unwrap();
                 let mut buf = Vec::new();

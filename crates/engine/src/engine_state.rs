@@ -110,9 +110,9 @@ pub struct Engine {
     /// this engine's certificate store + NTP TimeService.
     /// Installed as the task-local current scope around
     /// engine entry points and propagated to spawned tasks
-    /// via `common::spawn_scoped`; never shared with another
+    /// via `runtime::spawn_scoped`; never shared with another
     /// engine in the same process.
-    pub(crate) scope: common::EngineScope,
+    pub(crate) scope: runtime::EngineScope,
     /// Certificate store construction error from Engine::new
     /// (box.New eager-load gate), surfaced at start_services
     /// like `logger_error` because `new` is infallible.

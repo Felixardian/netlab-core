@@ -291,7 +291,7 @@ impl UdpSessions {
                 _ => None,
             },
             egress_class: match (mapping, dst.ip()) {
-                (NatBehavior::EndpointIndependent, Some(ip)) => common::classify_egress(ip),
+                (NatBehavior::EndpointIndependent, Some(ip)) => platform::classify_egress(ip),
                 _ => 0,
             },
         }
@@ -308,7 +308,7 @@ impl UdpSessions {
             }
             *last = Some(Instant::now());
         }
-        let live: Vec<u32> = common::egress_prefixes(false)
+        let live: Vec<u32> = platform::egress_prefixes(false)
             .iter()
             .map(|prefix| prefix.interface_index)
             .collect();
@@ -678,7 +678,7 @@ impl UdpSessions {
 
     fn spawn_reply_loop(self: &Arc<Self>, key: SessionKey, session: Arc<UdpSession>) {
         let sessions = self.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             loop {
                 if session.expired() {
                     break;
@@ -904,7 +904,7 @@ mod tests {
             let sessions = sessions.clone();
             let created = created.clone();
             let dst = dst.clone();
-            tasks.push(common::spawn_scoped(async move {
+            tasks.push(runtime::spawn_scoped(async move {
                 let (reply_tx, _reply_rx) = mpsc::channel(16);
                 sessions
                     .forward(
@@ -924,7 +924,7 @@ mod tests {
                             // Keep both channel ends alive: dropping
                             // inject ends the reply loop and evicts
                             // the session, dropping sent fails sends.
-                            common::spawn_scoped(async move {
+                            runtime::spawn_scoped(async move {
                                 let _inject = inject;
                                 let mut sent = sent;
                                 while sent.recv().await.is_some() {}
@@ -1022,7 +1022,7 @@ mod tests {
         let slow = {
             let sessions = sessions.clone();
             let gate = gate.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let (reply_tx, _reply_rx) = mpsc::channel(16);
                 sessions
                     .forward(
@@ -1040,7 +1040,7 @@ mod tests {
                             async move {
                                 gate.notified().await;
                                 let (conn, inject, mut sent) = channel_pair();
-                                common::spawn_scoped(async move {
+                                runtime::spawn_scoped(async move {
                                     let _inject = inject;
                                     while sent.recv().await.is_some() {}
                                 });
@@ -1068,7 +1068,7 @@ mod tests {
                 || ReplySink::Channel(reply_tx.clone()),
                 || async {
                     let (conn, inject, mut sent) = channel_pair();
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         let _inject = inject;
                         while sent.recv().await.is_some() {}
                     });
@@ -1188,7 +1188,7 @@ mod tests {
                 async move {
                     created.fetch_add(1, Ordering::SeqCst);
                     let (conn, inject, mut sent) = channel_pair();
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         let _inject = inject;
                         while sent.recv().await.is_some() {}
                     });
@@ -1222,7 +1222,7 @@ mod tests {
             let dst = dst.clone();
             let reply_tx = reply_tx.clone();
             let create = make_create(created.clone());
-            tasks.push(common::spawn_scoped(async move {
+            tasks.push(runtime::spawn_scoped(async move {
                 sessions
                     .forward(
                         "tun-in",

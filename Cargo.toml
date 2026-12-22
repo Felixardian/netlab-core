@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/common",
+    "crates/runtime",
+    "crates/platform",
     "crates/option",
     "crates/adapter",
     "crates/transport",

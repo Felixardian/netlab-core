@@ -23,7 +23,7 @@ pub trait DialContext: Send + Sync {
     /// capture it so their dials/verifications keep using
     /// their own engine's store and clock. `None` = no
     /// engine (system roots / system clock).
-    fn engine_scope(&self) -> Option<common::EngineScope> {
+    fn engine_scope(&self) -> Option<runtime::EngineScope> {
         None
     }
     /// Inbound multiplex options for `tag`

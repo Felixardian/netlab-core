@@ -355,7 +355,7 @@ impl StackHandle {
         let (conn, inject_tx, mut out_rx) = channel_pair();
         let cmd_tx = self.cmd_tx.clone();
         let local_port = registration.local_port;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some((dst, payload)) = out_rx.recv().await {
                 if cmd_tx
                     .send(Cmd::SendUdp {
@@ -371,7 +371,7 @@ impl StackHandle {
             }
         });
         let mut reg_rx = registration.rx;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some((src, payload)) = reg_rx.recv().await {
                 if inject_tx.send((src, payload)).await.is_err() {
                     break;
@@ -507,13 +507,13 @@ pub fn start_stack(
     // Dedicated stack thread: carry the starting engine's
     // scope across so forwarder dials and inner-stack work
     // resolve that engine's store/clock.
-    let scope = common::current_engine_scope();
+    let scope = runtime::current_engine_scope();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("endpoint stack runtime");
-        runtime.block_on(common::with_engine_scope_opt(
+        runtime.block_on(runtime::with_engine_scope_opt(
             scope,
             Box::pin(run_stack(
                 tag,
@@ -766,7 +766,7 @@ async fn run_stack(
                 engine.forget(id);
                 if let Some(flow) = flows.remove(&id) {
                     let to_bridge = flow.to_bridge;
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         let _ = to_bridge.send(Vec::new()).await;
                     });
                 }
@@ -1038,7 +1038,7 @@ fn handle_inner(
             let reply_tx = udp_nat.entry(client).or_insert_with(|| {
                 let (tx, mut rx) = mpsc::channel::<(UdpAddr, Vec<u8>)>(1024);
                 let udp_reply_tx = udp_reply_tx.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     while let Some((source, payload)) = rx.recv().await {
                         if udp_reply_tx
                             .send((client, orig_dst, source, payload))
@@ -1060,7 +1060,7 @@ fn handle_inner(
             let dst = UdpAddr::new(host_flow_dst(local_ips, parsed.dst), dst_port);
             let payload = payload[8..].to_vec();
             let sink = ReplySink::Channel(reply_tx.clone());
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = engine
                     .udp_forward(
                         &inbound, client, &dst, &payload, timeout, mapping, filtering, nat_max,
@@ -1118,7 +1118,7 @@ fn handle_inner(
                             },
                         };
                         let tag = tag.to_string();
-                        common::spawn_scoped(async move {
+                        runtime::spawn_scoped(async move {
                             match engine.dial(&target).await {
                                 Ok(upstream) => {
                                     let (mut a_read, mut a_write) = tokio::io::split(stream);
@@ -1172,7 +1172,7 @@ fn handle_inner(
                 let packet_out = packet_out.clone();
                 let suspended = suspended.clone();
                 let (src, dst) = (parsed.src, parsed.dst);
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     if let Ok(Some(reply)) = engine
                         .icmp_echo(&inbound, src, dst, identifier, sequence, &data)
                         .await
@@ -1217,7 +1217,7 @@ fn bridge_stream(
     to_stack: mpsc::Sender<FlowMsg>,
 ) -> BoxStream {
     let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = vec![0u8; 16 * 1024];
         let mut stack_eof = false;
         loop {

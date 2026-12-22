@@ -1119,7 +1119,7 @@ async fn handle_mux_stream_inner(
     let sink = ReplySink::Channel(reply_tx);
     let packet_addr = request.packet_addr;
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let writer = common::spawn_scoped(async move {
+    let writer = runtime::spawn_scoped(async move {
         let mut status_written = false;
         while let Some((src, payload)) = reply_rx.recv().await {
             let mut frame = Vec::new();
@@ -1243,8 +1243,8 @@ pub async fn handle_uot_server(
     // with_engine_scope_opt keeps the scope propagation
     // spawn_scoped would have provided.
     let mut supervisor = tokio::task::JoinSet::new();
-    let scope = common::current_engine_scope();
-    supervisor.spawn(common::with_engine_scope_opt(
+    let scope = runtime::current_engine_scope();
+    supervisor.spawn(runtime::with_engine_scope_opt(
         scope.clone(),
         Box::pin(async move {
             while let Some((src, data)) = reply_rx.recv().await {
@@ -1269,7 +1269,7 @@ pub async fn handle_uot_server(
     ));
     // ReadHalf is not a BoxStream; bridge for addr parsing.
     let (mut app, bridge) = tokio::io::duplex(64 * 1024);
-    supervisor.spawn(common::with_engine_scope_opt(
+    supervisor.spawn(runtime::with_engine_scope_opt(
         scope,
         Box::pin(async move {
             let _ = tokio::io::copy(&mut rd, &mut app).await;
@@ -1528,9 +1528,9 @@ async fn accept_reality(
         .map_err(|e| msg(format!("reality: resolve handshake server: {e}")))?
         .next()
         .ok_or_else(|| msg("reality: handshake server did not resolve"))?;
-    let dest = common::with_dialer_options(
+    let dest = platform::with_dialer_options(
         reality.handshake_dialer.clone(),
-        common::connect_tcp(dest_addr),
+        platform::connect_tcp(dest_addr),
     )
     .await
     .map_err(|e| msg(format!("reality: failed to dial dest: {e}")))?;
@@ -1827,7 +1827,7 @@ async fn accept_websocket_inner(
     // drop peers that never pong).
     let wr = Arc::new(tokio::sync::Mutex::new(wr));
     let pong_wr = wr.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if !early.is_empty() && app_wr.write_all(&early).await.is_err() {
             return;
         }
@@ -1887,7 +1887,7 @@ async fn accept_websocket_inner(
         }
         let _ = app_wr.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -2336,7 +2336,7 @@ pub async fn handle_shadowsocks_destinations(
             .ok_or_else(|| msg("shadowsocks destination: resolve failed"))?,
         destination.server_port,
     );
-    let upstream = common::connect_tcp(server_addr).await?;
+    let upstream = platform::connect_tcp(server_addr).await?;
     let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), None);
     let mut upstream = crate::outbound::protocol::shadowsocks_dial(
         Box::pin(upstream),
@@ -2422,7 +2422,7 @@ pub async fn serve_shadowsocks_udp_destinations(
         let tag = tag.clone();
         let socket = socket.clone();
         let sessions = sessions.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let relay = {
                 let mut guard = sessions.lock().await;
                 guard.retain(|_, (_, seen)| seen.elapsed() < timeout);
@@ -2430,7 +2430,7 @@ pub async fn serve_shadowsocks_udp_destinations(
                     *seen = std::time::Instant::now();
                     relay.clone()
                 } else {
-                    let Ok(relay) = common::bind_udp(if source.is_ipv6() {
+                    let Ok(relay) = platform::bind_udp(if source.is_ipv6() {
                         "[::]:0".parse().unwrap()
                     } else {
                         "0.0.0.0:0".parse().unwrap()
@@ -2445,7 +2445,7 @@ pub async fn serve_shadowsocks_udp_destinations(
                     let relay_rx = relay.clone();
                     let socket = socket.clone();
                     let codec = codec.clone();
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         let mut buf = vec![0u8; 65_536];
                         loop {
                             let Ok((n, _peer)) =
@@ -2551,7 +2551,7 @@ pub async fn serve_shadowsocks_udp(
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
         {
             let socket = socket.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _permit = permit;
                 while let Some((src, data)) = reply_rx.recv().await {
                     match codec.encode_server(session, &src, &data) {
@@ -2568,7 +2568,7 @@ pub async fn serve_shadowsocks_udp(
         let engine = engine.clone();
         let tag = tag.clone();
         let user = names.get(index).cloned().flatten();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             if let Err(error) = forward_udp(
                 &engine,
                 &tag,
@@ -2604,7 +2604,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
     // Unified UDP dispatch gate (per-inbound + global caps,
     // counted drops): per-packet tasks are bounded here as
     // at the tproxy/direct entrances.
-    let gate = Arc::new(common::UdpGate::new(256));
+    let gate = Arc::new(runtime::UdpGate::new(256));
     let mut sessions: std::collections::HashMap<SocketAddr, std::time::Instant> =
         std::collections::HashMap::new();
     let mut packets_since_sweep: u32 = 0;
@@ -2648,7 +2648,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
             sessions.insert(source, now);
             tracker.count_udp(&user_name, true, payload.len());
         }
-        let Some(permit) = common::udp_dispatch_permit(&gate) else {
+        let Some(permit) = runtime::udp_dispatch_permit(&gate) else {
             continue;
         };
         let Ok(pump_permit) = pump_permits.clone().try_acquire_owned() else {
@@ -2660,7 +2660,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
             let socket = socket.clone();
             let tracker = tracker.clone();
             let user_name = user_name.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _pump_permit = pump_permit;
                 while let Some((src, data)) = reply_rx.recv().await {
                     if let Some(tracker) = &tracker {
@@ -2680,7 +2680,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
         let engine = engine.clone();
         let tag = tag.clone();
         let user = (!user_name.is_empty()).then(|| user_name.clone());
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _permit = permit;
             if let Err(error) = forward_udp(
                 &engine,
@@ -2824,7 +2824,7 @@ async fn handle_vless_udp(
     // hold the connection open long after an XUDP End frame
     // (or client EOF / a frame error) ended the session.
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
-    let writer = common::spawn_scoped(async move {
+    let writer = runtime::spawn_scoped(async move {
         'writer: loop {
             let (src, data) = tokio::select! {
                 _ = &mut close_rx => break,
@@ -2993,7 +2993,7 @@ pub async fn handle_trojan(
     });
     let Some(user) = user else {
         if let Some((server, port)) = fallback {
-            let mut upstream = common::connect_tcp(
+            let mut upstream = platform::connect_tcp(
                 tokio::net::lookup_host((server.as_str(), port))
                     .await?
                     .next()
@@ -3023,7 +3023,7 @@ pub async fn handle_trojan(
             // CommandUDP: socksaddr + len + CRLF + payload frames.
             let (rd, mut wr) = tokio::io::split(stream);
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
                     let mut frame = common::socksaddr(&src.host, src.port);
                     frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
@@ -3040,11 +3040,11 @@ pub async fn handle_trojan(
             let (app, bridge) = tokio::io::duplex(64 * 1024);
             let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
             let mut rd = rd;
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
                 let _ = app_wr.shutdown().await;
             });
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buf = [0u8; 4096];
                 loop {
                     match app_rd.read(&mut buf).await {
@@ -3145,7 +3145,7 @@ pub async fn handle_vmess(
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
             let pump_engine = engine.clone();
             let pump_tag = tag.to_string();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
                     let frame = if xudp {
                         xudp_encode(false, &src, &data)
@@ -3268,7 +3268,7 @@ pub async fn handle_anytls(
         // traffic is relayed to the fallback server with the
         // peeked auth bytes replayed.
         if let Some((server, port)) = fallback {
-            let mut upstream = common::connect_tcp(
+            let mut upstream = platform::connect_tcp(
                 tokio::net::lookup_host((server.as_str(), port))
                     .await?
                     .next()
@@ -3353,7 +3353,7 @@ pub async fn handle_anytls(
                     let tag = tag.to_string();
                     let auth_user = auth_user.clone();
                     let streams = streams.clone();
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         let _ = anytls_stream(
                             engine,
                             writer,
@@ -3484,7 +3484,7 @@ async fn anytls_stream(
     // Bridge: rx -> app, app -> PSH frames.
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if !leftover.is_empty() && app_wr.write_all(&leftover).await.is_err() {
             return;
         }
@@ -3497,7 +3497,7 @@ async fn anytls_stream(
         let _ = app_wr.shutdown().await;
     });
     let writer2 = writer.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -3572,7 +3572,7 @@ async fn anytls_uot(
     {
         let writer = writer.clone();
         let connect_dst = connect_dst.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some((src, data)) = reply_rx.recv().await {
                 // UoT frame (common/uot conn.go encodePacket):
                 // non-connect [AddrParser address][u16 length]
@@ -3806,7 +3806,7 @@ async fn handle_connect_h2(
         let engine = engine.clone();
         let tag = tag.to_string();
         let users = users.to_vec();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = naive_h2_request(engine, request, &mut respond, &tag, source, &users, padding)
                 .await;
         });
@@ -3895,7 +3895,7 @@ async fn naive_h2_request(
     // Bridge h2 body <-> upstream, stripping naive padding frames
     // on the first frames like the client does.
     let (mut up_rd, mut up_wr) = tokio::io::split(upstream);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut writer = crate::outbound::naive::PaddingWriter::new();
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -3995,7 +3995,7 @@ pub async fn handle_cns(
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
         {
             let packet = packet.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 use adapter::PacketConnection;
                 while let Some((src, data)) = reply_rx.recv().await {
                     if packet.send_to(&data, &src).await.is_err() {
@@ -4010,7 +4010,7 @@ pub async fn handle_cns(
             let engine = engine.clone();
             let tag = tag.to_string();
             let reply_tx = reply_tx.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = forward_udp(
                     &engine,
                     &tag,

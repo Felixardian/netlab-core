@@ -154,7 +154,7 @@ pub fn validate(params: &TorParams) -> Result<TorBackend, CoreError> {
         problems.push("domain_resolver is not supported: names resolve inside Tor".to_string());
     }
     // Dialer socket options neither backend can honor.
-    let dialer = common::current_dialer_options();
+    let dialer = platform::current_dialer_options();
     let mut socket_fields: Vec<&str> = Vec::new();
     if dialer.bind_interface.is_some() {
         socket_fields.push("bind_interface");

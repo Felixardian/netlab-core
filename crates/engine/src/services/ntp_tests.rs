@@ -91,7 +91,7 @@ async fn close_hook_stops_ticker_loop() {
     let port = server.local_addr().unwrap().port();
     let requests = Arc::new(AtomicU64::new(0));
     let counter = requests.clone();
-    let server_task = common::spawn_scoped(async move {
+    let server_task = runtime::spawn_scoped(async move {
         let mut buf = [0u8; 512];
         while let Ok((_, peer)) = server.recv_from(&mut buf).await {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -139,7 +139,7 @@ async fn close_during_first_sync_aborts_promptly() {
     let port = server.local_addr().unwrap().port();
     let requests = Arc::new(AtomicU64::new(0));
     let counter = requests.clone();
-    let server_task = common::spawn_scoped(async move {
+    let server_task = runtime::spawn_scoped(async move {
         let mut buf = [0u8; 512];
         while server.recv_from(&mut buf).await.is_ok() {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -154,7 +154,7 @@ async fn close_during_first_sync_aborts_promptly() {
     let engine = Arc::new(Engine::new(options));
     let starter = {
         let engine = engine.clone();
-        common::spawn_scoped(async move { engine.start_ntp().await })
+        runtime::spawn_scoped(async move { engine.start_ntp().await })
     };
     for _ in 0..50 {
         if requests.load(Ordering::SeqCst) >= 1 {

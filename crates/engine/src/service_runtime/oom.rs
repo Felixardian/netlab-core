@@ -434,7 +434,7 @@ pub(crate) fn start_oom_killer(
         min_interval,
         max_interval,
     );
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         // First poll after min_interval (timer.go startLocked).
         let mut interval = min_interval;
         let mut previous_state = 0u8;

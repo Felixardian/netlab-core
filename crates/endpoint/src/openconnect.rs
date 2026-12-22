@@ -777,7 +777,7 @@ async fn finish_with_response(
     initial.extend_from_slice(&buffer);
     let pump_engine = engine.clone();
     let pump_log_tag = common::instance_log_tag("endpoint", "openconnect", tag);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if let Err(e) = tunnel_pump(
             pump_engine.clone(),
             &pump_log_tag,
@@ -933,7 +933,7 @@ async fn establish_dtls(
                     .parse()
                     .unwrap()
             };
-            let socket = common::bind_udp(bind)
+            let socket = platform::bind_udp(bind)
                 .await
                 .map_err(|e| msg(format!("openconnect DTLS bind: {e}")))?;
             Box::new(crate::dtls::UdpPeer {
@@ -2417,7 +2417,7 @@ async fn start_gp(
         .unwrap_or(Duration::from_secs(60));
     let pump_engine = engine.clone();
     let pump_log_tag = common::instance_log_tag("endpoint", "openconnect", &tag);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if let Err(e) = gp_tunnel_pump(stream, initial, inner_tx, &mut packet_out_rx, dpd).await {
             pump_engine.log_tagged(
                 common::LogLevel::Warn,
@@ -2865,7 +2865,7 @@ async fn start_fortinet(
     let dpd = oc_dpd(&options);
     let pump_engine = engine.clone();
     let pump_tag = tag.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if let Err(e) = ppp_tunnel_pump(
             stream,
             initial,
@@ -4251,7 +4251,7 @@ async fn start_f5(
     let dpd = oc_dpd(&options);
     let pump_engine = engine.clone();
     let pump_tag = tag.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if let Err(e) = ppp_tunnel_pump(
             stream,
             initial,
@@ -4944,7 +4944,7 @@ async fn start_nc(
     let dpd = oc_dpd(&options);
     let pump_engine = engine.clone();
     let pump_tag = tag.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if let Err(e) = nc_tunnel_pump(
             conn,
             kmp_buffer,
@@ -5930,7 +5930,7 @@ async fn start_pulse(
     let dpd = oc_dpd(&options);
     let pump_engine = engine.clone();
     let pump_tag = tag.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if let Err(e) = pulse_tunnel_pump(
             conn,
             sequence,

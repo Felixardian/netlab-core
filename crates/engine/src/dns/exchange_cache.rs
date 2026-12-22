@@ -144,7 +144,7 @@ impl Engine {
                     // DoT/DoH/DoQ against its certificate
                     // store and NTP clock, not the system
                     // defaults.
-                    let result = runtime.block_on(common::with_engine_scope_opt_local(
+                    let result = runtime.block_on(runtime::with_engine_scope_opt_local(
                         Some(engine.scope.clone()),
                         engine.exchange_via_upstream(
                             &query,

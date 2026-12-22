@@ -21,7 +21,7 @@ impl Engine {
         let Some(listen) = &api.listen else {
             return Ok(());
         };
-        let listener = common::bind_tcp_listener_str(listen)
+        let listener = platform::bind_tcp_listener_str(listen)
             .await
             .map_err(|e| msg(format!("v2ray_api listen {listen}: {e}")))?;
         self.service_addrs
@@ -29,10 +29,10 @@ impl Engine {
             .unwrap()
             .insert("v2ray_api".to_string(), listener.local_addr().unwrap());
         let engine = self.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let engine = engine.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let _ = engine.serve_v2ray_api_conn(tcp).await;
                 });
             }

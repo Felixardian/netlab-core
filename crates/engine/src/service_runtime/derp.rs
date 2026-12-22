@@ -390,7 +390,7 @@ pub(crate) async fn derp_serve_client(
     state.broadcast_peer_present(&client);
 
     let (mut read_half, mut write_half) = tokio::io::split(stream);
-    let writer = common::spawn_scoped(async move {
+    let writer = runtime::spawn_scoped(async move {
         while let Some(frame) = rx.recv().await {
             if write_half.write_all(&frame).await.is_err() {
                 break;
@@ -401,7 +401,7 @@ pub(crate) async fn derp_serve_client(
     // KeepAlive every 60s (derp.KeepAlive).
     let keepalive = {
         let tx = tx.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             tick.tick().await;
             loop {

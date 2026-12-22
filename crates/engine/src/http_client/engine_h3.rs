@@ -327,8 +327,8 @@ impl Engine {
                 } else {
                     "0.0.0.0:0".parse().unwrap()
                 };
-                let socket = common::with_dialer_options(client.dialer.clone(), async move {
-                    common::bind_udp_std(bind)
+                let socket = platform::with_dialer_options(client.dialer.clone(), async move {
+                    platform::bind_udp_std(bind)
                 })
                 .await
                 .map_err(|e| msg(format!("http3 socket: {e}")))?;
@@ -358,7 +358,7 @@ impl Engine {
         let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(|e| msg(format!("http3: {e}")))?;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
         Ok(H3Session {

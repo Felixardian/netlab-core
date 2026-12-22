@@ -177,9 +177,9 @@ pub fn control_client(
                 let mut last_err = msg("realm control host did not resolve");
                 let mut connected = None;
                 for ip in ips {
-                    match common::with_dialer_options(
+                    match platform::with_dialer_options(
                         client.dialer.clone(),
-                        common::connect_tcp(SocketAddr::new(ip, port)),
+                        platform::connect_tcp(SocketAddr::new(ip, port)),
                     )
                     .await
                     {
@@ -400,7 +400,7 @@ pub async fn realm_dial(
 }
 
 async fn bind_family(addr: SocketAddr) -> Result<Arc<tokio::net::UdpSocket>, CoreError> {
-    let socket = common::bind_udp_exact_std(addr)?;
+    let socket = platform::bind_udp_exact_std(addr)?;
     Ok(Arc::new(tokio::net::UdpSocket::from_std(socket)?))
 }
 
@@ -441,7 +441,7 @@ pub fn start_realm_server(
         Arc::new(Mutex::new(HashMap::new()));
     if let Some(mut punch_rx) = demux.punch_rx.lock().unwrap().take() {
         let attempts = attempts.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some(event) = punch_rx.recv().await {
                 let sender = attempts.lock().unwrap().get(&event.attempt_id).cloned();
                 if let Some(sender) = sender {
@@ -450,7 +450,7 @@ pub fn start_realm_server(
             }
         });
     }
-    let handle = common::spawn_scoped(async move {
+    let handle = runtime::spawn_scoped(async move {
         // Port mapping before first STUN discovery.
         if let Some(options) = port_mapping_options(&realm) {
             let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -469,7 +469,7 @@ pub fn start_realm_server(
             }
         }
         // Event stream loop runs beside heartbeat/reset.
-        let _events_task = common::spawn_scoped(event_stream_loop(
+        let _events_task = runtime::spawn_scoped(event_stream_loop(
             engine.clone(),
             realm.clone(),
             control.clone(),
@@ -506,7 +506,7 @@ fn spawn_port_mapper_keepalive(
     } else {
         lifetime
     };
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut failing = false;
         loop {
             tokio::time::sleep(lifetime / 2).await;
@@ -810,7 +810,7 @@ fn spawn_punch_respond(
     peer_addresses: Vec<SocketAddr>,
     metadata: transport::realm::PunchMetadata,
 ) {
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let peer_addresses: Vec<SocketAddr> = if realm.ip_version != 0 {
             peer_addresses
                 .into_iter()

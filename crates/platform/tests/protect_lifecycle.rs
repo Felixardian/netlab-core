@@ -15,14 +15,14 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn set(lifecycle: common::VpnLifecycle, routes_withdrawn: bool) {
-    common::set_vpn_lifecycle(common::VpnProtectState {
+fn set(lifecycle: platform::VpnLifecycle, routes_withdrawn: bool) {
+    platform::set_vpn_lifecycle(platform::VpnProtectState {
         lifecycle,
         routes_withdrawn,
     });
 }
 
-fn protector(calls: Arc<AtomicI32>, ok: Arc<AtomicBool>) -> common::SocketProtector {
+fn protector(calls: Arc<AtomicI32>, ok: Arc<AtomicBool>) -> platform::SocketProtector {
     Arc::new(move |fd, _dst| {
         assert!(fd >= 0, "protect called with invalid fd");
         calls.fetch_add(1, Ordering::SeqCst);
@@ -39,13 +39,13 @@ fn protector(calls: Arc<AtomicI32>, ok: Arc<AtomicBool>) -> common::SocketProtec
 
 #[tokio::test]
 async fn r5_protect_lifecycle_fail_closed_table() {
-    use common::VpnLifecycle::*;
+    use platform::VpnLifecycle::*;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let calls = Arc::new(AtomicI32::new(0));
     let ok = Arc::new(AtomicBool::new(true));
-    common::set_vpn_starting_wait_timeout(Duration::from_millis(300));
+    platform::set_vpn_starting_wait_timeout(Duration::from_millis(300));
 
     // 1. RUNNING + protect true: dial succeeds, protect ran
     //    exactly once for this socket, before connect (the
@@ -56,7 +56,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
         let seen = accepted_at_protect.clone();
         let calls1 = calls.clone();
         let want_dst = addr.ip();
-        common::set_socket_protector(Some(Arc::new(move |fd, dst| {
+        platform::set_socket_protector(Some(Arc::new(move |fd, dst| {
             assert!(fd >= 0);
             // Destination is forwarded so the host can select
             // the LAN network explicitly (protect alone binds
@@ -68,7 +68,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
         })));
     }
     set(Running, false);
-    let stream = common::connect_tcp(addr).await.unwrap();
+    let stream = platform::connect_tcp(addr).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(
         !accepted_at_protect.load(Ordering::SeqCst),
@@ -80,20 +80,20 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     // 2. RUNNING + protect false: TCP dial blocked, listener
     //    sees no connection. Missing protector also blocks.
     ok.store(false, Ordering::SeqCst);
-    common::set_socket_protector(Some(protector(calls.clone(), ok.clone())));
-    let error = common::connect_tcp(addr).await.unwrap_err();
+    platform::set_socket_protector(Some(protector(calls.clone(), ok.clone())));
+    let error = platform::connect_tcp(addr).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(listener.accept().is_err(), "blocked dial reached listener");
-    common::set_socket_protector(None);
-    assert!(common::connect_tcp(addr).await.is_err());
+    platform::set_socket_protector(None);
+    assert!(platform::connect_tcp(addr).await.is_err());
     assert!(listener.accept().is_err());
 
     // 3. RUNNING + protect false: UDP egress blocked at bind,
     //    before any send; receiver gets nothing.
     let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     receiver.set_nonblocking(true).unwrap();
-    common::set_socket_protector(Some(protector(calls.clone(), ok.clone())));
-    assert!(common::bind_udp_std("127.0.0.1:0".parse().unwrap()).is_err());
+    platform::set_socket_protector(Some(protector(calls.clone(), ok.clone())));
+    assert!(platform::bind_udp_std("127.0.0.1:0".parse().unwrap()).is_err());
     let mut buf = [0u8; 8];
     assert!(receiver.recv_from(&mut buf).is_err());
 
@@ -112,7 +112,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
         })
     };
     let started = Instant::now();
-    let stream = common::connect_tcp(addr).await.unwrap();
+    let stream = platform::connect_tcp(addr).await.unwrap();
     assert!(started.elapsed() >= Duration::from_millis(100));
     flip.join().unwrap();
     let (_accepted, _) = listener.accept().unwrap();
@@ -120,13 +120,13 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     ok.store(false, Ordering::SeqCst);
     set(Starting, false);
     let started = Instant::now();
-    assert!(common::connect_tcp(addr).await.is_err());
+    assert!(platform::connect_tcp(addr).await.is_err());
     assert!(started.elapsed() >= Duration::from_millis(300));
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(listener.accept().is_err());
     let before = calls.load(Ordering::SeqCst);
     set(Starting, true);
-    let stream = common::connect_tcp(addr).await.unwrap();
+    let stream = platform::connect_tcp(addr).await.unwrap();
     assert_eq!(
         calls.load(Ordering::SeqCst),
         before,
@@ -140,7 +140,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     ok.store(true, Ordering::SeqCst);
     set(Stopping, false);
     let before = calls.load(Ordering::SeqCst);
-    assert!(common::connect_tcp(addr).await.is_err());
+    assert!(platform::connect_tcp(addr).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), before);
     assert!(listener.accept().is_err());
 
@@ -149,11 +149,11 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     for lifecycle in [Stopped, Revoked] {
         set(lifecycle, false);
         let before = calls.load(Ordering::SeqCst);
-        assert!(common::connect_tcp(addr).await.is_err(), "{lifecycle:?}");
+        assert!(platform::connect_tcp(addr).await.is_err(), "{lifecycle:?}");
         assert_eq!(calls.load(Ordering::SeqCst), before);
         assert!(listener.accept().is_err());
         set(lifecycle, true);
-        let stream = common::connect_tcp(addr).await.unwrap();
+        let stream = platform::connect_tcp(addr).await.unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             before,
@@ -170,7 +170,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     let gate_calls = Arc::new(AtomicI32::new(0));
     {
         let gate_calls = gate_calls.clone();
-        common::set_socket_protector(Some(Arc::new(move |_fd, _dst| {
+        platform::set_socket_protector(Some(Arc::new(move |_fd, _dst| {
             let n = gate_calls.fetch_add(1, Ordering::SeqCst);
             if n % 2 == 0 {
                 Ok(())
@@ -185,7 +185,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     set(Running, false);
     let mut set_tasks = tokio::task::JoinSet::new();
     for _ in 0..16 {
-        set_tasks.spawn(async move { common::connect_tcp(addr).await.map(|_| ()) });
+        set_tasks.spawn(async move { platform::connect_tcp(addr).await.map(|_| ()) });
     }
     let mut succeeded = 0;
     let mut failed = 0;
@@ -204,15 +204,15 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     assert_eq!(accepted, 8);
 
     // Wire codes shared with ffi/JNI host surface.
-    assert_eq!(common::VpnLifecycle::from_code(1), Some(Starting));
-    assert_eq!(common::VpnLifecycle::from_code(2), Some(Running));
-    assert_eq!(common::VpnLifecycle::from_code(3), Some(Stopping));
-    assert_eq!(common::VpnLifecycle::from_code(4), Some(Stopped));
-    assert_eq!(common::VpnLifecycle::from_code(5), Some(Revoked));
-    assert_eq!(common::VpnLifecycle::from_code(99), None);
+    assert_eq!(platform::VpnLifecycle::from_code(1), Some(Starting));
+    assert_eq!(platform::VpnLifecycle::from_code(2), Some(Running));
+    assert_eq!(platform::VpnLifecycle::from_code(3), Some(Stopping));
+    assert_eq!(platform::VpnLifecycle::from_code(4), Some(Stopped));
+    assert_eq!(platform::VpnLifecycle::from_code(5), Some(Revoked));
+    assert_eq!(platform::VpnLifecycle::from_code(99), None);
 
     // Restore process-wide defaults.
     set(Unmanaged, false);
-    common::set_socket_protector(None);
-    common::set_vpn_starting_wait_timeout(Duration::from_secs(3));
+    platform::set_socket_protector(None);
+    platform::set_vpn_starting_wait_timeout(Duration::from_secs(3));
 }

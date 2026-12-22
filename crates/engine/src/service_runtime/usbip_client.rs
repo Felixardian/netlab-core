@@ -35,7 +35,7 @@ pub(crate) async fn usbip_client_connect(
             inbound: service.tag.clone(),
             meta: Default::default(),
         };
-        let dial = common::with_dialer_options(
+        let dial = platform::with_dialer_options(
             service.dialer.clone(),
             engine.dial_detour(service.detour.as_deref(), &target),
         );
@@ -219,7 +219,7 @@ pub(crate) async fn usbip_vhci_attach(
                 );
                 // The kernel owns the socket now; keep the fd
                 // open until the port leaves the used state.
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let _stream = stream;
                     loop {
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -261,7 +261,7 @@ pub(crate) async fn start_usbip_client(
     let matches = service.usbip_devices.clone();
     let client_service = service.clone();
     let engine = engine.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         // The client lists devices and VHCI-attaches matches
         // on Linux (direct connections only). The server
         // domain resolves through domain_resolver/domain_strategy

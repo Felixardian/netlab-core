@@ -15,7 +15,7 @@ pub(crate) async fn usbip_forward_urbs(
     device.attached.store(true, Ordering::Relaxed);
     let (mut read_half, mut write_half) = tokio::io::split(stream);
     let (ret_tx, mut ret_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    let writer = common::spawn_scoped(async move {
+    let writer = runtime::spawn_scoped(async move {
         while let Some(frame) = ret_rx.recv().await {
             if write_half.write_all(&frame).await.is_err() {
                 break;
@@ -66,7 +66,7 @@ pub(crate) async fn usbip_forward_urbs(
                 let device = device.clone();
                 let ret_tx = ret_tx.clone();
                 let inflight = inflight.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let result = device
                         .submit(
                             endpoint,

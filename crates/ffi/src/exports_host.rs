@@ -202,9 +202,9 @@ pub(crate) unsafe fn impl_update_default_interface(
     // route.auto_detect_interface egress binding uses the pushed
     // default interface when no protect callback is registered
     // (common::platform).
-    let previous = common::default_interface();
+    let previous = ::platform::default_interface();
     let interface_changed = previous.name != name || previous.index != interface_index;
-    common::set_default_interface(common::DefaultInterface {
+    ::platform::set_default_interface(::platform::DefaultInterface {
         name,
         index: interface_index,
     });
@@ -309,14 +309,14 @@ pub(crate) unsafe fn impl_set_vpn_lifecycle(
     err_out: *mut *mut c_char,
 ) -> i32 {
     guard(err_out, || {
-        let Some(lifecycle) = common::VpnLifecycle::from_code(state) else {
+        let Some(lifecycle) = ::platform::VpnLifecycle::from_code(state) else {
             return fail(
                 err_out,
                 SBFFI_INVALID,
                 format!("unknown VPN lifecycle state: {state}"),
             );
         };
-        common::set_vpn_lifecycle(common::VpnProtectState {
+        ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
             lifecycle,
             routes_withdrawn: routes_withdrawn != 0,
         });

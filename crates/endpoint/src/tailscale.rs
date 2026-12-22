@@ -633,7 +633,7 @@ pub fn sidecar_config(
     }))
 }
 
-fn dialer_problems(dialer: &common::DialerOptions) -> Vec<String> {
+fn dialer_problems(dialer: &platform::DialerOptions) -> Vec<String> {
     let mut problems = Vec::new();
     if dialer.bind_interface.is_some() {
         problems.push("bind_interface".into());
@@ -1010,14 +1010,14 @@ impl TailscaleEndpoint {
         let engine = self.engine.clone();
         let tag = self.tag.clone();
         let udp_timeout = self.udp_timeout.unwrap_or(Duration::from_secs(5 * 60));
-        let task = common::spawn_scoped(async move {
+        let task = runtime::spawn_scoped(async move {
             while let Ok((src, payload)) = conn.recv_from().await {
                 let Some(src_ip) = src.ip() else { continue };
                 let (reply_tx, mut reply_rx) =
                     tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(1024);
                 let reply_conn = conn.clone();
                 let reply_src = src.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     while let Some((_source, payload)) = reply_rx.recv().await {
                         if reply_conn.send_to(&payload, &reply_src).await.is_err() {
                             return;
@@ -1029,7 +1029,7 @@ impl TailscaleEndpoint {
                     return;
                 };
                 let tag = tag.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let _ = engine
                         .udp_forward(
                             &tag,
@@ -1375,7 +1375,7 @@ pub async fn start_endpoint(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: TailscaleOptions,
-    dialer: common::DialerOptions,
+    dialer: platform::DialerOptions,
 ) -> Result<Arc<TailscaleEndpoint>, CoreError> {
     let problems = dialer_problems(&dialer);
     if !problems.is_empty() {
@@ -1403,7 +1403,7 @@ pub async fn start_endpoint(
         let resolver = options.domain_resolver.clone();
         let inbound = tag.clone();
         let expected = token.clone();
-        let task = common::spawn_scoped(async move {
+        let task = runtime::spawn_scoped(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
@@ -1415,7 +1415,7 @@ pub async fn start_endpoint(
                 let resolver = resolver.clone();
                 let inbound = inbound.clone();
                 let expected = expected.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let header = match read_header_line(&mut stream).await {
                         Ok(header) => header,
                         Err(_) => return,
@@ -1592,7 +1592,7 @@ pub async fn start_endpoint(
         .await?;
     let forward_engine = Arc::downgrade(&engine);
     let forward_tag = tag.clone();
-    let task = common::spawn_scoped(async move {
+    let task = runtime::spawn_scoped(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
@@ -1602,7 +1602,7 @@ pub async fn start_endpoint(
             };
             let tag = forward_tag.clone();
             let token = token.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let header = match read_header_line(&mut stream).await {
                     Ok(header) => header,
                     Err(_) => return,
@@ -1650,7 +1650,7 @@ pub async fn start_endpoint(
         let weak = Arc::downgrade(&endpoint);
         let engine = engine.clone();
         let tag = tag.clone();
-        let task = common::spawn_scoped(async move {
+        let task = runtime::spawn_scoped(async move {
             let mut last_auth_url = weak
                 .upgrade()
                 .map(|endpoint| endpoint.cached_status().auth_url)
@@ -1942,9 +1942,9 @@ mod tests {
         // TCP + UDP echo servers.
         let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp_port = tcp_listener.local_addr().unwrap().port();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Ok((mut stream, _)) = tcp_listener.accept().await {
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let mut buf = [0u8; 4096];
                     while let Ok(n) = stream.read(&mut buf).await {
                         if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
@@ -1956,7 +1956,7 @@ mod tests {
         });
         let udp_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_port = udp_socket.local_addr().unwrap().port();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = [0u8; 4096];
             while let Ok((n, peer)) = udp_socket.recv_from(&mut buf).await {
                 let _ = udp_socket.send_to(&buf[..n], peer).await;
@@ -1974,7 +1974,7 @@ mod tests {
                 state_directory: "/tmp/sb-tsnet-mock-state".into(),
                 ..Default::default()
             },
-            common::DialerOptions::default(),
+            platform::DialerOptions::default(),
         )
         .await
         .unwrap();

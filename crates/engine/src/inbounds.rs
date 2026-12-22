@@ -98,7 +98,7 @@ impl Engine {
         // itself reconnects in the background.
         if let InboundKind::Cloudflared(options) = &inbound.kind {
             cloudflared::validate(options)?;
-            common::spawn_scoped(cloudflared::serve(
+            runtime::spawn_scoped(cloudflared::serve(
                 self.clone() as Arc<dyn DialContext>,
                 inbound.tag.clone(),
                 (**options).clone(),
@@ -129,7 +129,7 @@ impl Engine {
                     .filter(|t| t.enabled)
                     .ok_or_else(|| msg("hysteria inbound: tls.enabled is required"))?;
                 let bind: SocketAddr = listen.udp_socket_addr();
-                let endpoint = common::with_dialer_options(
+                let endpoint = platform::with_dialer_options(
                     listen.dialer.clone(),
                     quic_server::quic_endpoint(
                         bind,
@@ -144,7 +144,7 @@ impl Engine {
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
-                common::spawn_scoped(quic_server::serve_hysteria1(
+                runtime::spawn_scoped(quic_server::serve_hysteria1(
                     self.clone() as Arc<dyn DialContext>,
                     endpoint,
                     inbound.tag.clone(),
@@ -215,9 +215,9 @@ impl Engine {
                     // (deviation; session expires by TTL).
                     Some(realm) => {
                         let socket = Arc::new(
-                            common::with_dialer_options(
+                            platform::with_dialer_options(
                                 listen.dialer.clone(),
-                                common::bind_udp(bind),
+                                platform::bind_udp(bind),
                             )
                             .await?,
                         );
@@ -251,7 +251,7 @@ impl Engine {
                         (endpoint, server_config)
                     }
                     None => {
-                        common::with_dialer_options(
+                        platform::with_dialer_options(
                             listen.dialer.clone(),
                             quic_server::quic_endpoint_and_config(
                                 bind,
@@ -268,7 +268,7 @@ impl Engine {
                     }
                 };
                 let addr = endpoint.local_addr().ok();
-                common::spawn_scoped(quic_server::serve_hysteria2(
+                runtime::spawn_scoped(quic_server::serve_hysteria2(
                     self.clone() as Arc<dyn DialContext>,
                     endpoint,
                     inbound.tag.clone(),
@@ -299,7 +299,7 @@ impl Engine {
                     .filter(|t| t.enabled)
                     .ok_or_else(|| msg("tuic inbound: tls.enabled is required"))?;
                 let bind: SocketAddr = listen.udp_socket_addr();
-                let endpoint = common::with_dialer_options(
+                let endpoint = platform::with_dialer_options(
                     listen.dialer.clone(),
                     quic_server::quic_endpoint(
                         bind,
@@ -314,7 +314,7 @@ impl Engine {
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
-                common::spawn_scoped(quic_server::serve_tuic(
+                runtime::spawn_scoped(quic_server::serve_tuic(
                     self.clone() as Arc<dyn DialContext>,
                     endpoint,
                     inbound.tag.clone(),
@@ -339,7 +339,7 @@ impl Engine {
                         .filter(|t| t.enabled)
                         .ok_or_else(|| msg("naive inbound: tls.enabled is required"))?;
                     let bind: SocketAddr = listen.udp_socket_addr();
-                    let endpoint = common::with_dialer_options(
+                    let endpoint = platform::with_dialer_options(
                         listen.dialer.clone(),
                         quic_server::quic_endpoint(
                             bind,
@@ -354,7 +354,7 @@ impl Engine {
                     )
                     .await?;
                     addr = endpoint.local_addr().ok();
-                    common::spawn_scoped(quic_server::serve_naive_h3(
+                    runtime::spawn_scoped(quic_server::serve_naive_h3(
                         self.clone() as Arc<dyn DialContext>,
                         endpoint,
                         inbound.tag.clone(),
@@ -379,7 +379,7 @@ impl Engine {
                     .filter(|t| t.enabled)
                     .ok_or_else(|| msg("http inbound version 3: tls.enabled is required"))?;
                 let bind: SocketAddr = listen.udp_socket_addr();
-                let endpoint = common::with_dialer_options(
+                let endpoint = platform::with_dialer_options(
                     listen.dialer.clone(),
                     quic_server::quic_endpoint(
                         bind,
@@ -394,7 +394,7 @@ impl Engine {
                 )
                 .await?;
                 let mut addr = endpoint.local_addr().ok();
-                common::spawn_scoped(quic_server::serve_http_h3(
+                runtime::spawn_scoped(quic_server::serve_http_h3(
                     self.clone() as Arc<dyn DialContext>,
                     endpoint,
                     inbound.tag.clone(),
@@ -427,7 +427,8 @@ impl Engine {
                 let mut addr = None;
                 if network_has(network, "udp") {
                     let socket = Arc::new(
-                        common::bind_udp_listener(listen.udp_socket_addr(), &listen.dialer).await?,
+                        platform::bind_udp_listener(listen.udp_socket_addr(), &listen.dialer)
+                            .await?,
                     );
                     addr = socket.local_addr().ok();
                     if *managed {
@@ -439,7 +440,7 @@ impl Engine {
                                 Some(state) => state.current_users(),
                                 None => initial.clone(),
                             });
-                        common::spawn_scoped(server::serve_shadowsocks_udp_dynamic(
+                        runtime::spawn_scoped(server::serve_shadowsocks_udp_dynamic(
                             self.clone() as Arc<dyn DialContext>,
                             socket,
                             inbound.tag.clone(),
@@ -449,7 +450,7 @@ impl Engine {
                             udp_timeout,
                         ));
                     } else if !destinations.is_empty() {
-                        common::spawn_scoped(server::serve_shadowsocks_udp_destinations(
+                        runtime::spawn_scoped(server::serve_shadowsocks_udp_destinations(
                             self.clone() as Arc<dyn DialContext>,
                             socket,
                             inbound.tag.clone(),
@@ -458,7 +459,7 @@ impl Engine {
                             udp_timeout,
                         ));
                     } else {
-                        common::spawn_scoped(server::serve_shadowsocks_udp(
+                        runtime::spawn_scoped(server::serve_shadowsocks_udp(
                             self.clone() as Arc<dyn DialContext>,
                             socket,
                             inbound.tag.clone(),
@@ -524,7 +525,7 @@ impl Engine {
                     idle_timeout: Some("300s".to_string()),
                     ..Default::default()
                 };
-                let endpoint = common::with_dialer_options(
+                let endpoint = platform::with_dialer_options(
                     listen.dialer.clone(),
                     quic_server::quic_endpoint(
                         bind,
@@ -584,7 +585,7 @@ impl Engine {
                         }
                     })
                 });
-                common::spawn_scoped(quic_server::serve_xhttp_h3(
+                runtime::spawn_scoped(quic_server::serve_xhttp_h3(
                     endpoint,
                     (**xhttp_options).clone(),
                     handler,
@@ -617,7 +618,7 @@ impl Engine {
                     .filter(|t| t.enabled)
                     .ok_or_else(|| msg("quic transport inbound: tls.enabled is required"))?;
                 let bind: SocketAddr = listen.udp_socket_addr();
-                let endpoint = common::with_dialer_options(
+                let endpoint = platform::with_dialer_options(
                     listen.dialer.clone(),
                     quic_server::quic_endpoint(
                         bind,
@@ -677,7 +678,7 @@ impl Engine {
                         }
                     })
                 });
-                common::spawn_scoped(quic_server::serve_v2ray_quic(endpoint, handler));
+                runtime::spawn_scoped(quic_server::serve_v2ray_quic(endpoint, handler));
                 Ok(addr)
             }
             _ => Ok(Some(self.start_tcp_inbound(inbound).await?)),
@@ -727,16 +728,17 @@ impl Engine {
         want_v6: bool,
         _udp_timeout: std::time::Duration,
     ) -> Result<u16, CoreError> {
-        let dialer = common::DialerOptions::default();
-        let tcp4 = common::bind_tproxy_tcp("0.0.0.0:0".parse().unwrap(), &dialer).map_err(|e| {
-            msg(format!(
-                "auto_redirect redirect tcp listen: {e} (CAP_NET_ADMIN required)"
-            ))
-        })?;
+        let dialer = platform::DialerOptions::default();
+        let tcp4 =
+            platform::bind_tproxy_tcp("0.0.0.0:0".parse().unwrap(), &dialer).map_err(|e| {
+                msg(format!(
+                    "auto_redirect redirect tcp listen: {e} (CAP_NET_ADMIN required)"
+                ))
+            })?;
         let port = tcp4.local_addr()?.port();
         let mut tcp_listeners = vec![tcp4];
         if want_v6 {
-            let tcp6 = common::bind_tproxy_tcp(
+            let tcp6 = platform::bind_tproxy_tcp(
                 SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
                 &dialer,
             )
@@ -746,15 +748,15 @@ impl Engine {
         for listener in tcp_listeners {
             let engine = self.clone();
             let tag = tag.to_string();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Ok((stream, source)) = listener.accept().await {
                     let local = stream.local_addr().unwrap_or(source);
                     // REDIRECT rewrites dst to the listener;
                     // SO_ORIGINAL_DST recovers the real target.
-                    let target = common::original_destination(&stream).unwrap_or(local);
+                    let target = platform::original_destination(&stream).unwrap_or(local);
                     let engine = engine.clone();
                     let tag = tag.clone();
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         let ctx: Arc<dyn DialContext> = engine.clone();
                         if let Err(error) = server::handle_direct_at(
                             ctx,
@@ -786,7 +788,7 @@ impl Engine {
     ) -> Result<SocketAddr, CoreError> {
         let listen = inbound.listen().unwrap();
         let bind: SocketAddr = listen.udp_socket_addr();
-        let socket = Arc::new(common::bind_tproxy_udp(bind, &listen.dialer)?);
+        let socket = Arc::new(platform::bind_tproxy_udp(bind, &listen.dialer)?);
         let addr = socket.local_addr()?;
         let engine = self.clone();
         let tag = inbound.tag.clone();
@@ -795,11 +797,12 @@ impl Engine {
         // Unified UDP dispatch gate: per-inbound + global
         // caps, excess drops counted (no unbounded per-packet
         // tasks).
-        let gate = Arc::new(common::UdpGate::new(256));
-        common::spawn_scoped(async move {
+        let gate = Arc::new(runtime::UdpGate::new(256));
+        runtime::spawn_scoped(async move {
             let mut buf = vec![0u8; 65536];
             loop {
-                let (n, source, original) = match common::recv_tproxy_udp(&socket, &mut buf).await {
+                let (n, source, original) = match platform::recv_tproxy_udp(&socket, &mut buf).await
+                {
                     Ok(v) => v,
                     Err(e) => {
                         engine.log_tagged(
@@ -810,14 +813,14 @@ impl Engine {
                         continue;
                     }
                 };
-                let Some(permit) = common::udp_dispatch_permit(&gate) else {
+                let Some(permit) = runtime::udp_dispatch_permit(&gate) else {
                     continue;
                 };
                 let payload = buf[..n].to_vec();
                 let engine = engine.clone();
                 let tag = tag.clone();
                 let listen_dialer = listen_dialer.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let _permit = permit;
                     let (reply_tx, mut reply_rx) =
                         tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(64);
@@ -829,7 +832,7 @@ impl Engine {
                     // with the first target's address.
                     let engine_log = engine.clone();
                     let log_tag = engine_log.inbound_log_tag(&tag);
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         let mut writebacks: HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> =
                             HashMap::new();
                         while let Some((src, data)) = reply_rx.recv().await {
@@ -845,7 +848,8 @@ impl Engine {
                             if let std::collections::hash_map::Entry::Vacant(entry) =
                                 writebacks.entry(reply_source)
                             {
-                                match common::bind_tproxy_writeback(reply_source, &listen_dialer) {
+                                match platform::bind_tproxy_writeback(reply_source, &listen_dialer)
+                                {
                                     Ok(socket) => {
                                         entry.insert(Arc::new(socket));
                                     }
@@ -889,19 +893,19 @@ impl Engine {
         let listen = inbound.listen().unwrap();
         let bind = listen.tcp_socket_addr();
         let listener = if matches!(inbound.kind, InboundKind::TProxy { .. }) {
-            common::bind_tproxy_tcp(bind, &listen.dialer)?
+            platform::bind_tproxy_tcp(bind, &listen.dialer)?
         } else {
-            common::bind_tcp_listener(bind, &listen.dialer).await?
+            platform::bind_tcp_listener(bind, &listen.dialer).await?
         };
         let addr = listener.local_addr()?;
         let engine = self.clone();
         let inbound = inbound.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Ok((stream, source)) = listener.accept().await {
                 // redirect: SO_ORIGINAL_DST; tproxy: local addr
                 // is the original destination (protocol/redirect).
                 let local = match &inbound.kind {
-                    InboundKind::Redirect { .. } => match common::original_destination(&stream) {
+                    InboundKind::Redirect { .. } => match platform::original_destination(&stream) {
                         Ok(dst) => dst,
                         Err(e) => {
                             engine.log_tagged(
@@ -917,7 +921,7 @@ impl Engine {
                 };
                 let engine = engine.clone();
                 let inbound = inbound.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let tag = inbound.tag.clone();
                     if let Err(e) = engine
                         .dispatch_conn(inbound, Box::pin(stream), source, local, Vec::new())
@@ -951,15 +955,16 @@ impl Engine {
         let mut dialer = listen.dialer.clone();
         // Direct inbound sets UDPFragmentDefault (OUT-22).
         dialer.udp_fragment_default = true;
-        let socket = Arc::new(common::bind_udp_listener(listen.udp_socket_addr(), &dialer).await?);
+        let socket =
+            Arc::new(platform::bind_udp_listener(listen.udp_socket_addr(), &dialer).await?);
         let addr = socket.local_addr()?;
         let engine: Arc<dyn DialContext> = self.clone();
         let tag = inbound.tag.clone();
         let override_address = override_address.clone();
         let override_port = *override_port;
         let udp_timeout = listen.udp_timeout_duration();
-        let gate = Arc::new(common::UdpGate::new(256));
-        common::spawn_scoped(async move {
+        let gate = Arc::new(runtime::UdpGate::new(256));
+        runtime::spawn_scoped(async move {
             let mut buf = vec![0u8; 65536];
             loop {
                 let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -968,7 +973,7 @@ impl Engine {
                 // Bounded concurrency (was serial: one slow
                 // forward stalled every later packet) under
                 // the same unified gate as tproxy/SS-dynamic.
-                let Some(permit) = common::udp_dispatch_permit(&gate) else {
+                let Some(permit) = runtime::udp_dispatch_permit(&gate) else {
                     continue;
                 };
                 let payload = buf[..n].to_vec();
@@ -986,7 +991,7 @@ impl Engine {
                     tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(16);
                 {
                     let socket = socket.clone();
-                    common::spawn_scoped(async move {
+                    runtime::spawn_scoped(async move {
                         while let Some((_src, data)) = reply_rx.recv().await {
                             let _ = socket.send_to(&data, source).await;
                         }
@@ -994,7 +999,7 @@ impl Engine {
                 }
                 let engine = engine.clone();
                 let tag = tag.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let _permit = permit;
                     let _ = server::forward_udp(
                         &engine,
@@ -1520,7 +1525,7 @@ impl DialContext for DetourContext {
     fn options(&self) -> &option::Options {
         DialContext::options(&*self.engine)
     }
-    fn engine_scope(&self) -> Option<common::EngineScope> {
+    fn engine_scope(&self) -> Option<runtime::EngineScope> {
         DialContext::engine_scope(&*self.engine)
     }
     fn resolve_domain<'a>(
@@ -1544,7 +1549,7 @@ impl DialContext for DetourContext {
         let visited = self.visited.clone();
         Box::pin(async move {
             let (app, bridge) = tokio::io::duplex(64 * 1024);
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = engine
                     .dispatch_conn(detour, Box::pin(bridge), source, local, visited)
                     .await;

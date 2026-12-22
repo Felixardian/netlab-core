@@ -639,7 +639,7 @@ async fn nq_serial_against_mock_mensura() {
     proto_wire::boolean(&mut request, 3, true);
     proto_wire::int32(&mut request, 4, 2);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-    let task = common::spawn_scoped({
+    let task = runtime::spawn_scoped({
         let engine = engine.clone();
         async move { api_network_quality_test(&engine, &request, &tx).await }
     });

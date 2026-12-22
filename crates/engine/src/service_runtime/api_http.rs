@@ -109,7 +109,7 @@ pub(crate) async fn handle_api(
                 || request.path.contains("grpc.health.v1.Health");
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
             let producer = if authorized && known_service {
-                Some(common::spawn_scoped(api_stream_produce(
+                Some(runtime::spawn_scoped(api_stream_produce(
                     engine.clone(),
                     method.to_string(),
                     payload.clone(),

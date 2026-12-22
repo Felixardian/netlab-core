@@ -45,7 +45,7 @@ pub struct ListenOptions {
     /// Inbound detour tag (route/route.go InboundDetour): the
     /// accepted connection is injected into that inbound.
     pub detour: Option<String>,
-    pub dialer: common::DialerOptions,
+    pub dialer: platform::DialerOptions,
     /// option/inbound.go tcp_keep_alive_count (IN-03), mirrored
     /// from dialer for explicitness.
     pub tcp_keep_alive_count: Option<i32>,
@@ -241,7 +241,7 @@ pub struct InboundRealityOptions {
     pub handshake_server: String,
     pub handshake_server_port: u16,
     /// Handshake DialerOptions (option/tls.go RealityHandshake).
-    pub handshake_dialer: common::DialerOptions,
+    pub handshake_dialer: platform::DialerOptions,
     pub private_key: String,
     pub short_id: Vec<String>,
     pub max_time_difference: Option<String>,
@@ -852,7 +852,7 @@ impl InboundKind {
 #[derive(Debug, Clone, Default)]
 pub struct CloudflaredDialer {
     pub detour: Option<String>,
-    pub dialer: common::DialerOptions,
+    pub dialer: platform::DialerOptions,
 }
 
 /// `option/cloudflared.go` CloudflaredInboundOptions. Token-only

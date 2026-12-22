@@ -426,7 +426,7 @@ async fn make_endpoint(
             // routing_mark) + protect: a bare bind+protect left
             // hy2/tuic egress on the wrong interface whenever the
             // node or route pinned one.
-            let socket = common::bind_udp_std(local)?;
+            let socket = platform::bind_udp_std(local)?;
             Arc::new(StdUdpSocket(tokio::net::UdpSocket::from_std(socket)?))
         }
     };
@@ -848,7 +848,7 @@ async fn hysteria2_conn(
         // Keep the port mapping alive for the connection.
         if let Some(mapper) = realm_dial.port_mapper {
             let conn = conn.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = conn.closed().await;
                 let _ = mapper.close().await;
             });
@@ -948,7 +948,7 @@ async fn hysteria2_auth(
             h3::client::new(h3_quinn::Connection::new(conn.clone()))
                 .await
                 .map_err(|e| msg(format!("hysteria2 http3: {e}")))?;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
         let request = http::Request::post("https://hysteria/auth")
@@ -1100,7 +1100,7 @@ fn tuic_handshake(conn: &quinn::Connection, params: &TuicParams<'_>) {
         .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(10));
     let conn = conn.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let auth = async {
             let mut stream = conn
                 .open_uni()
@@ -1364,7 +1364,7 @@ fn dispatch_udp(cache_sessions: &UdpSessionMap, session_id: u32, message: QuicUd
 
 fn spawn_datagram_loop(cache: &Arc<QuicCache>, conn: quinn::Connection, kind: QuicUdpKind) {
     let sessions = cache.udp_sessions.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Ok(data) = conn.read_datagram().await {
             match kind {
                 QuicUdpKind::Hysteria2 => {
@@ -1399,10 +1399,10 @@ fn spawn_datagram_loop(cache: &Arc<QuicCache>, conn: quinn::Connection, kind: Qu
 
 fn spawn_tuic_uni_loop(cache: &Arc<QuicCache>, conn: quinn::Connection) {
     let sessions = cache.udp_sessions.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Ok(mut stream) = conn.accept_uni().await {
             let sessions = sessions.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 if let Ok(data) = stream.read_to_end(128 * 1024).await {
                     if let Ok((session_id, message)) = tuic_udp_unpack(&data) {
                         dispatch_udp(&sessions, session_id as u32, message);
@@ -1448,7 +1448,7 @@ impl Drop for QuicUdpSession {
             // CommandDissociate on a uni stream (tuic/packet.go Close).
             let conn = self.conn.clone();
             let session_id = self.session_id as u16;
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 if let Ok(mut stream) = conn.open_uni().await {
                     let mut buf = vec![5u8, 3];
                     buf.extend_from_slice(&session_id.to_be_bytes());
@@ -1977,7 +1977,7 @@ pub async fn hysteria1_listen_packet(
         .unwrap()
         .insert(session_id, (conn.stable_id(), tx));
     let sessions = cache.udp_sessions.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 1024];
         loop {
             match recv.read(&mut buf).await {
@@ -2068,7 +2068,7 @@ pub async fn naive_quic_dial(
         let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(|e| msg(format!("naive http3: {e}")))?;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
         *guard = Some(Established {
@@ -2168,7 +2168,7 @@ pub async fn http3_open(
             .build(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(|e| Http3OpenError::Unavailable(msg(format!("http3: {e}"))))?;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
         *guard = Some(Established {
@@ -2217,7 +2217,7 @@ pub async fn http3_open(
         let (app, peer) = tokio::io::duplex(64 * 1024);
         let (app_read, app_write) = tokio::io::split(Box::pin(app) as BoxStream);
         let (mut peer_read, mut peer_write) = tokio::io::split(peer);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = vec![0u8; 16 * 1024];
             loop {
                 use tokio::io::AsyncReadExt as _;
@@ -2246,7 +2246,7 @@ pub async fn http3_open(
                     response.status(),
                 ));
             }
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 use tokio::io::AsyncWriteExt as _;
                 while let Ok(Some(mut data)) = recv_half.recv_data().await {
                     use bytes::Buf as _;
@@ -2275,7 +2275,7 @@ pub async fn http3_open(
     let (mut send_half, mut recv_half) = stream.split();
     let (app, peer) = tokio::io::duplex(64 * 1024);
     let (mut peer_read, mut peer_write) = tokio::io::split(peer);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             use tokio::io::AsyncReadExt as _;
@@ -2294,7 +2294,7 @@ pub async fn http3_open(
         }
         let _ = send_half.finish().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         use tokio::io::AsyncWriteExt as _;
         while let Ok(Some(mut data)) = recv_half.recv_data().await {
             use bytes::Buf as _;

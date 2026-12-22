@@ -662,7 +662,7 @@ fn bridge(stream: BoxStream, state: BridgeState) -> BoxStream {
         client,
     } = state;
     let write_united = united_key.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut pre_write = pre_write;
         let mut buf = vec![0u8; MAX_RECORD_DATA];
         loop {
@@ -693,7 +693,7 @@ fn bridge(stream: BoxStream, state: BridgeState) -> BoxStream {
         }
         let _ = raw_wr.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         // 0-RTT: first read serverRandom.
         if peer_aead.is_none() {
             let mut server_random = [0u8; 16];
@@ -1325,7 +1325,7 @@ mod tests {
     ) {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let server = server.clone();
-        let server_task = common::spawn_scoped(async move {
+        let server_task = runtime::spawn_scoped(async move {
             let mut stream = server.handshake(Box::pin(server_side)).await.unwrap();
             let mut buf = vec![0u8; 8192];
             loop {
@@ -1421,7 +1421,7 @@ mod tests {
         let (mut raw, server_side) = tokio::io::duplex(64 * 1024);
         raw.write_all(bytes).await.unwrap();
         let server = server.clone();
-        let task = common::spawn_scoped(async move {
+        let task = runtime::spawn_scoped(async move {
             server
                 .handshake(Box::pin(server_side))
                 .await
@@ -1543,7 +1543,7 @@ mod tests {
                 .unwrap(),
         );
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-        let server_task = common::spawn_scoped(async move {
+        let server_task = runtime::spawn_scoped(async move {
             wrong_server
                 .handshake(Box::pin(server_side))
                 .await

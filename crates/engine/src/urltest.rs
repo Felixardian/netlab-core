@@ -785,7 +785,7 @@ impl Engine {
         // (strong Arc here formed an engine<->loop cycle that
         // only idle_timeout eventually broke).
         let weak = Arc::downgrade(self);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart: initial check, then ticker every interval;
             // stop when idle beyond idle_timeout (loopCheck).
@@ -1178,8 +1178,8 @@ impl Engine {
                 // task-local: the probe's inner TLS then misses
                 // the configured certificate pool (custom CA)
                 // and time offset. Capture and reinstall it.
-                let scope = common::current_engine_scope();
-                set.spawn(common::with_engine_scope_opt(
+                let scope = runtime::current_engine_scope();
+                set.spawn(runtime::with_engine_scope_opt(
                     scope,
                     Box::pin(async move {
                         let _permit = semaphore.acquire_owned().await.ok();
@@ -1540,7 +1540,7 @@ impl Engine {
             return;
         }
         let weak = Arc::downgrade(self);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart initial check, Touch ticker every interval,
             // stop when idle beyond idle_timeout. Weak like
@@ -1738,7 +1738,7 @@ impl Engine {
                     // strategyStickySessions selectIndex mixes in
                     // time so a fresh pin is not deterministic.
                     // urltest.go Time: TimeFuncFromContext.
-                    let seed = hash.wrapping_add(common::unix_now_nanos() as u64);
+                    let seed = hash.wrapping_add(runtime::unix_now_nanos() as u64);
                     let mut picked = None;
                     for _ in 0..5 {
                         let idx = jump_hash(seed, members.len() as i32) as usize;

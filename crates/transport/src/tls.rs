@@ -1183,7 +1183,7 @@ struct TlsVerifier {
     /// roots are already captured in the mode, this carries
     /// the NTP-corrected clock into verify callbacks that
     /// run on foreign tasks (QUIC driver).
-    scope: Option<common::EngineScope>,
+    scope: Option<runtime::EngineScope>,
 }
 
 impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
@@ -1610,7 +1610,7 @@ fn tls_client_config_entry(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(TlsVerifier {
             mode,
-            scope: common::current_engine_scope(),
+            scope: runtime::current_engine_scope(),
         }));
     let mut config = match client_cert(tls)? {
         Some((chain, key_der)) => {

@@ -65,7 +65,7 @@ impl CacheFile {
         // blocking a restart on the same path.
         let weak = Arc::downgrade(self);
         let notify = self.flush_notify.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             loop {
                 if weak.upgrade().is_none() {
                     return;
@@ -118,7 +118,7 @@ impl CacheFile {
             self.clear_rdrc();
             self.cleanup_bucket(BUCKET_DNS_CACHE, Duration::ZERO);
             let weak = Arc::downgrade(self);
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(3600)).await;
                     let Some(cache) = weak.upgrade() else {
@@ -131,7 +131,7 @@ impl CacheFile {
             self.cleanup_bucket(BUCKET_RDRC, Duration::ZERO);
             let interval = (self.rdrc_timeout / 2).max(Duration::from_secs(1));
             let weak = Arc::downgrade(self);
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 loop {
                     tokio::time::sleep(interval).await;
                     let Some(cache) = weak.upgrade() else {

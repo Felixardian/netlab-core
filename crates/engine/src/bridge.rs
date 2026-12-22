@@ -714,7 +714,7 @@ mod linux {
             if !self.bound_interface.is_empty() {
                 return self.bound_interface.clone();
             }
-            let pushed = common::default_interface().name;
+            let pushed = platform::default_interface().name;
             if !pushed.is_empty() {
                 return pushed;
             }

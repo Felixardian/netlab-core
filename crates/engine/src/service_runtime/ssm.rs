@@ -624,7 +624,7 @@ pub(crate) async fn start_ssm_api(
         // service/ssmapi/server.go saves every minute.
         let routes = routes.clone();
         let path = path.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tick.tick().await;

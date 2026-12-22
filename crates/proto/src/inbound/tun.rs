@@ -1135,7 +1135,7 @@ async fn dial_upstream(
             let (client_side, server_side) = tokio::io::duplex(64 * 1024);
             let engine2 = engine.clone();
             let tag2 = tag.to_string();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 if let Err(error) = engine2
                     .handle_hijack_dns(Box::pin(server_side), &tag2)
                     .await
@@ -1305,7 +1305,7 @@ async fn system_accept_loop(
         };
         let engine = engine.clone();
         let tag = tag.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut stream = stream;
             match dial_upstream(&engine, &tag, src, dst, hijack_dns, verdict).await {
                 Some(mut upstream) => {
@@ -1389,7 +1389,7 @@ async fn run_stack(
     let (ingress_tx, mut ingress_rx) = mpsc::channel::<Vec<u8>>(4096);
     for mut queue_rx in queue_rxs {
         let ingress_tx = ingress_tx.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             // Exit when the stack task goes away even if the
             // queue is idle, so the queue rx drops and the fd
             // pump reader sees its channel close (stop/reload
@@ -1499,7 +1499,7 @@ async fn run_stack(
     );
     if let Some(system) = &stack_runtime.system {
         for (v6, listener) in system_listeners {
-            common::spawn_scoped(system_accept_loop(
+            runtime::spawn_scoped(system_accept_loop(
                 engine.clone(),
                 tag.clone(),
                 listener,
@@ -2521,7 +2521,7 @@ async fn handle_packet(
             let judged_tx = judged_tx.clone();
             let wake = wake.clone();
             let tag = tag.to_string();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let verdict = match engine.judge_flow(&request).await {
                     Ok(verdict) => verdict,
                     Err(error) => {
@@ -2663,7 +2663,7 @@ fn execute_outputs(
                         );
                         stats.tcp_flows.fetch_add(1, Ordering::Relaxed);
                         let hijack = hijack_addrs.contains(&parsed.dst);
-                        common::spawn_scoped(bridge_flow(
+                        runtime::spawn_scoped(bridge_flow(
                             engine.clone(),
                             tag.to_string(),
                             (parsed.src, src_port),
@@ -2696,7 +2696,7 @@ fn execute_outputs(
                 let stats = stats.clone();
                 let query = payload[8..].to_vec();
                 let (dst_ip, src_ip) = (parsed.dst, parsed.src);
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let bound = engine.dns_hijack_timeout();
                     let question = dns_question_label(&query);
                     let resp = match tokio::time::timeout(
@@ -2780,7 +2780,7 @@ fn execute_outputs(
                         client: src,
                     },
                 };
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let result = engine
                         .udp_forward_accepted(
                             &tag,
@@ -2846,7 +2846,7 @@ fn execute_outputs(
                 let host_txs = host_txs.to_vec();
                 let stats = stats.clone();
                 let (src, dst) = (parsed.src, parsed.dst);
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     match engine
                         .icmp_echo(&tag, src, dst, identifier, sequence, &data)
                         .await
@@ -2917,18 +2917,18 @@ pub async fn start_tun_platform_applied(
 /// interface address (sing-tun `stack_system.go` start),
 /// retrying transient failures 3 times. With `netns` the
 /// socket is created inside that namespace (Linux setns in
-/// `common::bind_tcp_listener`; non-Linux errors explicitly).
+/// `platform::bind_tcp_listener`; non-Linux errors explicitly).
 async fn bind_system_listener(
     interface: IpAddr,
     netns: Option<&str>,
 ) -> Result<tokio::net::TcpListener, CoreError> {
-    let dialer = common::DialerOptions {
+    let dialer = platform::DialerOptions {
         netns: netns.map(str::to_string),
         ..Default::default()
     };
     let mut last_error = None;
     for _ in 0..3 {
-        match common::bind_tcp_listener(std::net::SocketAddr::new(interface, 0), &dialer).await {
+        match platform::bind_tcp_listener(std::net::SocketAddr::new(interface, 0), &dialer).await {
             Ok(listener) => return Ok(listener),
             Err(error) => {
                 // retryableListenError: only EADDRNOTAVAIL
@@ -2991,7 +2991,7 @@ async fn start_tun_inner(
     // named namespace (upstream listenNetworkNamespace via
     // common/listener), so it only sees the tun interface
     // there. Non-Linux netns errors explicitly in
-    // common::bind_tcp_listener; a host platform that does not
+    // platform::bind_tcp_listener; a host platform that does not
     // declare `netns` handled already errored above.
     let mut system_listeners: Vec<(bool, tokio::net::TcpListener)> = Vec::new();
     let system = if kind.kernel_tcp() {
@@ -3047,7 +3047,7 @@ async fn start_tun_inner(
     let tag = tag.to_string();
     let task_stats = stats.clone();
     let task_stop = stop.clone();
-    let task = common::spawn_scoped(async move {
+    let task = runtime::spawn_scoped(async move {
         run_stack(
             engine,
             tag,

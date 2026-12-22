@@ -40,7 +40,7 @@ pub(crate) async fn handle_http_h2_bridge<F, Fut>(
         };
         let engine = engine.clone();
         let handler = handler.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             handle_http_h2_request(engine, request, respond, handler, source).await;
         });
     }
@@ -114,7 +114,7 @@ pub(crate) async fn handle_http_h2_request<F, Fut>(
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, value)| value.trim().parse().ok());
     let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-    let handler_task = common::spawn_scoped(handler(engine, Box::pin(server_side), source));
+    let handler_task = runtime::spawn_scoped(handler(engine, Box::pin(server_side), source));
     let (mut client_read, mut client_write) = tokio::io::split(client_side);
     let mut head = format!("{method} {path} HTTP/1.1\r\n");
     if let Some(authority) = &authority {
@@ -152,7 +152,7 @@ pub(crate) async fn handle_http_h2_request<F, Fut>(
     // handler's own limit still applies and may answer
     // early, which aborts this writer below).
     let mut body_stream = request.into_body();
-    let writer_task = common::spawn_scoped(async move {
+    let writer_task = runtime::spawn_scoped(async move {
         if client_write.write_all(head.as_bytes()).await.is_err() {
             return;
         }

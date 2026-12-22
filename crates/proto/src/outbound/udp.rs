@@ -536,7 +536,7 @@ impl Ss2022Udp {
             0
         };
         let packet_id = self.packet_id.fetch_add(1, Ordering::SeqCst);
-        let now = common::unix_now_secs();
+        let now = runtime::unix_now_secs();
         let mut body = Vec::new();
         body.extend_from_slice(&self.session_id.to_be_bytes());
         body.extend_from_slice(&packet_id.to_be_bytes());
@@ -657,7 +657,7 @@ impl Ss2022Udp {
             )));
         }
         let epoch = u64::from_be_bytes(rest[1..9].try_into().unwrap());
-        let now = common::unix_now_secs();
+        let now = runtime::unix_now_secs();
         if now.abs_diff(epoch) > 30 {
             return Err(msg(format!(
                 "shadowsocks 2022: bad timestamp: received {epoch}, diff {}s",
@@ -731,7 +731,7 @@ impl Ss2022Udp {
             )));
         }
         let epoch = u64::from_be_bytes(rest[1..9].try_into().unwrap());
-        let now = common::unix_now_secs();
+        let now = runtime::unix_now_secs();
         if now.abs_diff(epoch) > 30 {
             return Err(msg(format!(
                 "shadowsocks 2022: bad timestamp: received {epoch}, diff {}s",
@@ -767,7 +767,7 @@ impl Ss2022Udp {
         payload: &[u8],
     ) -> Result<Vec<u8>, CoreError> {
         let packet_id = self.packet_id.fetch_add(1, Ordering::SeqCst);
-        let now = common::unix_now_secs();
+        let now = runtime::unix_now_secs();
         let mut body = Vec::new();
         body.extend_from_slice(&self.session_id.to_be_bytes());
         body.extend_from_slice(&packet_id.to_be_bytes());
@@ -1345,7 +1345,7 @@ impl PacketConnKind {
                     };
                     resolved.push((peer, payload.as_slice()));
                 }
-                common::send_udp_batch(&direct.socket, &resolved, direct.disable_gso).await?;
+                platform::send_udp_batch(&direct.socket, &resolved, direct.disable_gso).await?;
                 Ok(())
             }
             PacketConnKind::Generic(conn) => Box::pin(conn.send_batch(packets)).await,

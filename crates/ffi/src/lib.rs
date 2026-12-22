@@ -69,8 +69,9 @@
 #[cfg(any(target_os = "android", sbffi_jni_check))]
 mod jni;
 
+use ::platform::ConnectionOwner;
 use adapter::{PacketChannel, TunPlatform};
-use common::{ConnectionOwner, CoreError, HostEnvironment, LogLevel};
+use common::{CoreError, HostEnvironment, LogLevel};
 use engine::Engine;
 use option::TunOptions;
 use serde_json::{json, Value};

@@ -23,7 +23,8 @@
 //! no user namespace) fails explicitly, never silently.
 
 use crate::Engine;
-use common::{format_os_error, msg, CoreError, LogLevel};
+use common::{msg, CoreError, LogLevel};
+use platform::format_os_error;
 use std::collections::HashMap;
 
 /// One created unshare namespace holder process.
@@ -62,11 +63,11 @@ pub(crate) fn construct_network_namespaces(options: &option::Options) -> Option<
                     (namespace.tag.clone(), path)
                 })
                 .collect();
-            common::set_network_namespace_paths(paths);
+            platform::set_network_namespace_paths(paths);
             None
         }
         Err(error) => {
-            common::set_network_namespace_paths(HashMap::new());
+            platform::set_network_namespace_paths(HashMap::new());
             Some(error)
         }
     }
@@ -175,7 +176,7 @@ impl Engine {
                 ))
             })?;
         }
-        common::update_network_namespace_path(tag, format!("/proc/{pid}/ns/net"));
+        platform::update_network_namespace_path(tag, format!("/proc/{pid}/ns/net"));
         self.log_tagged(
             LogLevel::Info,
             "netns",

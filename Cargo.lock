@@ -4971,6 +4971,8 @@ dependencies = [
  "libc",
  "sing-box-common",
  "sing-box-option",
+ "sing-box-platform",
+ "sing-box-runtime",
  "tokio",
 ]
 
@@ -5011,7 +5013,9 @@ dependencies = [
  "sing-box-endpoint",
  "sing-box-engine",
  "sing-box-option",
+ "sing-box-platform",
  "sing-box-proto",
+ "sing-box-runtime",
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
@@ -5058,6 +5062,8 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-option",
+ "sing-box-platform",
+ "sing-box-runtime",
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
@@ -5095,7 +5101,9 @@ dependencies = [
  "sing-box-common",
  "sing-box-endpoint",
  "sing-box-option",
+ "sing-box-platform",
  "sing-box-proto",
+ "sing-box-runtime",
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
@@ -5115,7 +5123,9 @@ dependencies = [
  "sing-box-common",
  "sing-box-engine",
  "sing-box-option",
+ "sing-box-platform",
  "sing-box-proto",
+ "sing-box-runtime",
  "tokio",
 ]
 
@@ -5128,7 +5138,17 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sing-box-common",
+ "sing-box-platform",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sing-box-platform"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sing-box-common",
+ "tokio",
 ]
 
 [[package]]
@@ -5166,10 +5186,20 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-option",
+ "sing-box-platform",
+ "sing-box-runtime",
  "sing-box-transport",
  "tokio",
  "tokio-rustls",
  "x25519-dalek 2.0.1",
+]
+
+[[package]]
+name = "sing-box-runtime"
+version = "0.1.0"
+dependencies = [
+ "sing-box-common",
+ "tokio",
 ]
 
 [[package]]
@@ -5209,6 +5239,8 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-option",
+ "sing-box-platform",
+ "sing-box-runtime",
  "tokio",
  "tokio-boring",
  "tokio-openssl",

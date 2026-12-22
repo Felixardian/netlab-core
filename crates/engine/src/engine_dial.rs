@@ -93,9 +93,9 @@ impl Engine {
     }
 
     async fn pre_start_entry(self: &Arc<Self>) -> Result<(), CoreError> {
-        common::set_auto_detect_interface(self.options.route.auto_detect_interface);
-        common::set_bind_interface(self.options.route.default_interface.clone());
-        common::set_default_mark(self.options.route.default_mark);
+        platform::set_auto_detect_interface(self.options.route.auto_detect_interface);
+        platform::set_bind_interface(self.options.route.default_interface.clone());
+        platform::set_default_mark(self.options.route.default_mark);
         self.start_providers().await?;
         self.start_rule_sets().await?;
         self.start_endpoints().await?;
@@ -149,8 +149,8 @@ impl Engine {
                     spoof_method: target.meta.tls_spoof_method.clone(),
                     spoof_consumed: Default::default(),
                 };
-                let stream = common::with_route_dialer_override(
-                    common::RouteDialerOverride {
+                let stream = platform::with_route_dialer_override(
+                    platform::RouteDialerOverride {
                         network_strategy: target.meta.route_network_strategy.clone(),
                         fallback_delay: target.meta.route_fallback_delay,
                     },
@@ -215,8 +215,8 @@ impl Engine {
             spoof_method: target.meta.tls_spoof_method.clone(),
             spoof_consumed: Default::default(),
         };
-        let stream = common::with_route_dialer_override(
-            common::RouteDialerOverride {
+        let stream = platform::with_route_dialer_override(
+            platform::RouteDialerOverride {
                 network_strategy: target.meta.route_network_strategy.clone(),
                 fallback_delay: target.meta.route_fallback_delay,
             },
@@ -257,10 +257,10 @@ impl Engine {
             ));
         }
         let dst = UdpAddr::new(target.host.clone(), target.port);
-        let conn = common::with_udp_connect(
+        let conn = platform::with_udp_connect(
             target.meta.udp_connect,
-            common::with_route_dialer_override(
-                common::RouteDialerOverride {
+            platform::with_route_dialer_override(
+                platform::RouteDialerOverride {
                     network_strategy: target.meta.route_network_strategy.clone(),
                     fallback_delay: target.meta.route_fallback_delay,
                 },

@@ -20,7 +20,7 @@ pub(crate) struct ServiceInner {
     /// The exact protector Arc this service installed in the
     /// process-wide slot; stop clears only its own (a reload's
     /// new service may already have installed a newer one).
-    pub(crate) installed_protector: Option<common::SocketProtector>,
+    pub(crate) installed_protector: Option<::platform::SocketProtector>,
     /// Hub handle id naming this service (0 until registered
     /// by hub dispatch / the shim's service.create).
     pub(crate) hub_handle: u64,

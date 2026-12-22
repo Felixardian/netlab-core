@@ -6,13 +6,11 @@ pub mod cli;
 pub mod instance;
 pub mod lifecycle;
 
-pub use common::{
-    BoxStream, CertRootsProvider, CoreError, EngineScope, HostEnvironment, LogLevel, Logger,
-    Target, TargetMeta,
-};
+pub use common::{BoxStream, CoreError, HostEnvironment, LogLevel, Logger, Target, TargetMeta};
 pub use engine::services::NtpStatus;
 pub use engine::Engine;
 pub use instance::Instance;
+pub use runtime::{CertRootsProvider, EngineScope};
 
 pub mod dns {
     pub use engine::dns::*;

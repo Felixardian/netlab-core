@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 pub struct Endpoint {
     pub tag: String,
     pub kind: EndpointKind,
-    pub dialer: common::DialerOptions,
+    pub dialer: platform::DialerOptions,
 }
 
 #[derive(Debug, Clone)]

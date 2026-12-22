@@ -282,7 +282,7 @@ async fn vmess_dial_inner(
     let (tx, mut rx) = vmess_open(stream, params, target, COMMAND_TCP).await?;
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = vec![0u8; 15000];
         loop {
             match app_rd.read(&mut buf).await {
@@ -295,7 +295,7 @@ async fn vmess_dial_inner(
             }
         }
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Some(plain) = rx.recv().await {
             if app_wr.write_all(&plain).await.is_err() {
                 break;
@@ -391,7 +391,7 @@ pub async fn vmess_open(
     header.resize(header.len() + padding_len, 0);
     header.extend_from_slice(&fnv1a(&header).to_be_bytes());
 
-    let now = common::unix_now_secs();
+    let now = runtime::unix_now_secs();
     let request = if params.alter_id > 0 {
         // Legacy header: HMAC-MD5(alterKey, timestamp) + CFB header.
         let alter = alter_key(&uuid);
@@ -470,7 +470,7 @@ pub async fn vmess_open(
     let alter = params.alter_id > 0;
 
     // Writer task: one message = one chunk.
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
             Some(Shake::new(&request_nonce))
         } else {
@@ -544,7 +544,7 @@ pub async fn vmess_open(
 
     // Reader task: response header first (client.go readResponse),
     // then one message per decrypted chunk.
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let (resp_key, resp_nonce): ([u8; 16], [u8; 16]) = if alter {
             (md5(&request_key), md5(&request_nonce))
         } else {
@@ -989,7 +989,7 @@ pub async fn vmess_accept(
     // Peek the first 16 bytes: AEAD AuthID or legacy id hash.
     let mut first = vec![0u8; 16];
     stream.read_exact(&mut first).await?;
-    let now = common::unix_now_secs();
+    let now = runtime::unix_now_secs();
     // Try AEAD users first.
     let mut aead_match: Option<(usize, [u8; 16])> = None; // (user, key)
     for (index, user) in users.iter().enumerate() {
@@ -1126,7 +1126,7 @@ pub async fn vmess_accept(
             let (app, bridge) = tokio::io::duplex(64 * 1024);
             let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
             let mut rx = rx;
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buf = vec![0u8; 15000];
                 loop {
                     match app_rd.read(&mut buf).await {
@@ -1139,7 +1139,7 @@ pub async fn vmess_accept(
                     }
                 }
             });
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Some(plain) = rx.recv().await {
                     if app_wr.write_all(&plain).await.is_err() {
                         break;
@@ -1248,7 +1248,7 @@ fn vmess_server_tasks(
     let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     // Writer: response chunks.
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
             Some(Shake::new(&resp_nonce))
         } else {
@@ -1306,7 +1306,7 @@ fn vmess_server_tasks(
         let _ = wr.shutdown().await;
     });
     // Reader: request chunks.
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if sec == SEC_NONE && option & OPT_CHUNK_STREAM == 0 {
             let mut buf = [0u8; 16384];
             loop {

@@ -2733,7 +2733,7 @@ pub async fn start_client(
             ..Default::default()
         });
     }
-    common::spawn_scoped(run_data_plane(
+    runtime::spawn_scoped(run_data_plane(
         conn,
         result.established,
         result.send_acfc,
@@ -2832,7 +2832,7 @@ pub async fn start_server(
         listen.listen_port = DEFAULT_PORT;
     }
     let bind = listen.tcp_socket_addr();
-    let listener = common::bind_tcp_listener(bind, &listen.dialer)
+    let listener = platform::bind_tcp_listener(bind, &listen.dialer)
         .await
         .map_err(|e| msg(format!("sstp-server listen {bind}: {e}")))?;
     let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
@@ -2855,7 +2855,7 @@ pub async fn start_server(
     )?;
     let sessions: ServerSessions = Arc::new(Mutex::new(Vec::new()));
     let sessions_out = sessions.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             let Some(parsed) = transport::stack::parse_ip(&packet) else {
                 continue;
@@ -2875,7 +2875,7 @@ pub async fn start_server(
         prefixes: addresses.clone(),
         assigned: HashSet::new(),
     }));
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         loop {
             let Ok((tcp, _peer)) = listener.accept().await else {
                 break;
@@ -2888,7 +2888,7 @@ pub async fn start_server(
             let inner_tx = inner_tx.clone();
             let sessions = sessions.clone();
             let pool = pool.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = serve_connection(
                     tag,
                     options,

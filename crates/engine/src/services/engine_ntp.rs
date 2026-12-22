@@ -37,7 +37,7 @@ impl Engine {
                 "first sync deferred until provider initial load (detour resolves through provider nodes)",
             );
             let engine = self.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 tokio::select! {
                     _ = close.closed_wait() => return,
                     _ = engine.wait_providers_initial_loaded() => {}
@@ -149,7 +149,7 @@ impl Engine {
         // NtpClose token (close_ntp / engine Drop) stops it
         // promptly like upstream Service.Close.
         let weak = Arc::downgrade(self);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let start = Instant::now();
             let mut tick: u128 = 1;
             loop {
@@ -346,9 +346,9 @@ impl Engine {
             .map_err(|_| msg("ntp: sync timeout"))?
         } else {
             let ip = self.ntp_resolve(server).await?;
-            let socket = common::with_dialer_options(
+            let socket = platform::with_dialer_options(
                 self.options.ntp.dialer.clone(),
-                common::bind_udp(
+                platform::bind_udp(
                     if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
                         .parse()
                         .unwrap(),

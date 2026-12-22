@@ -87,9 +87,9 @@ impl Engine {
         // closed the previous one (new spawns rejected while
         // closed).
         self.scope.reset_tasks();
-        common::set_auto_detect_interface(self.options.route.auto_detect_interface);
-        common::set_bind_interface(self.options.route.default_interface.clone());
-        common::set_default_mark(self.options.route.default_mark);
+        platform::set_auto_detect_interface(self.options.route.auto_detect_interface);
+        platform::set_bind_interface(self.options.route.default_interface.clone());
+        platform::set_default_mark(self.options.route.default_mark);
         // Desensitized config summary + stage timing: "startup
         // stuck/failed" reports need the stage and shape, not
         // tags, servers or subscription URLs.
@@ -184,7 +184,7 @@ impl Engine {
         let mut tun_handles = HashMap::new();
         if !tun_tags.is_empty()
             && cfg!(target_os = "android")
-            && common::socket_protector().is_none()
+            && platform::socket_protector().is_none()
         {
             // Without VpnService.protect, kernel egress sockets
             // loop back into the tun and every direct/DoH dial

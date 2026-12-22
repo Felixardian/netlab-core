@@ -75,7 +75,7 @@ impl Engine {
         // createPreStartedClient) already verify against this
         // engine's store. A construction error is deferred to
         // start_services (new is infallible, like logger_error).
-        let scope = common::EngineScope::new();
+        let scope = runtime::EngineScope::new();
         let cert_store_error = {
             let logger = logger.clone();
             match transport::cert_store::CertificateStore::new(
@@ -213,7 +213,7 @@ impl Engine {
     /// clock). Hosts/tests may read the offset/store state;
     /// consumers inside the engine resolve it through the
     /// task-local installed by `scoped`.
-    pub fn scope(&self) -> common::EngineScope {
+    pub fn scope(&self) -> runtime::EngineScope {
         self.scope.clone()
     }
 
@@ -221,7 +221,7 @@ impl Engine {
     /// Every engine entry point that can dial, verify a
     /// certificate, or read the corrected clock goes
     /// through here (or is spawned from scoped work via
-    /// `common::spawn_scoped`), so consumers always see
+    /// `runtime::spawn_scoped`), so consumers always see
     /// this engine's store/offset — never another engine's.
     /// Engine task lifecycle (TaskTracker + CancellationToken
     /// in the engine scope): every spawn_scoped task of this
@@ -242,7 +242,7 @@ impl Engine {
         self.scope.task_count()
     }
 
-    pub fn cancellation_token(&self) -> common::CancellationToken {
+    pub fn cancellation_token(&self) -> runtime::CancellationToken {
         self.scope.cancellation_token()
     }
 
@@ -250,7 +250,7 @@ impl Engine {
         &self,
         future: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>,
     ) -> T {
-        common::with_engine_scope(self.scope.clone(), future).await
+        runtime::with_engine_scope(self.scope.clone(), future).await
     }
 
     /// Boxed-future form of `scoped` for the DialContext
@@ -262,7 +262,7 @@ impl Engine {
         future: impl std::future::Future<Output = T> + Send + 'a,
     ) -> adapter::BoxFuture<'a, T> {
         let scope = self.scope.clone();
-        Box::pin(common::with_engine_scope(scope, Box::pin(future)))
+        Box::pin(runtime::with_engine_scope(scope, Box::pin(future)))
     }
 
     /// Install the host LocalDNSTransport (libbox
@@ -811,7 +811,7 @@ impl Engine {
     /// AbstractDialerOptions for a leaf tag, with route
     /// default_network_* filling unset network selection
     /// (common/dialer/default.go DefaultOptions).
-    pub(crate) fn dialer_for(&self, tag: &str) -> common::DialerOptions {
+    pub(crate) fn dialer_for(&self, tag: &str) -> platform::DialerOptions {
         let mut dialer =
             if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
                 outbound.dialer.clone()
@@ -820,10 +820,10 @@ impl Engine {
             } else if let Some(endpoint) = self.endpoint_clone(tag) {
                 endpoint.dialer.clone()
             } else {
-                common::DialerOptions::default()
+                platform::DialerOptions::default()
             };
         // `netns` references resolve at socket creation through
-        // the manager's ResolvePath table (common::resolve_netns);
+        // the manager's ResolvePath table (platform::resolve_netns);
         // nothing to pre-resolve here.
         let route = &self.options.route;
         if dialer.network_strategy.is_none() {
@@ -840,7 +840,7 @@ impl Engine {
         }
         // Route-action network_strategy/fallback_delay
         // (metadata) wins over outbound and route defaults.
-        let route_override = common::current_route_dialer_override();
+        let route_override = platform::current_route_dialer_override();
         if route_override.network_strategy.is_some() {
             dialer.network_strategy = route_override.network_strategy;
         }

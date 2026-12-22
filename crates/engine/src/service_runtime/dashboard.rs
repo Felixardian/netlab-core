@@ -289,7 +289,7 @@ pub(crate) fn start_dashboard(engine: &Arc<Engine>, service: &option::Service) {
         .unwrap_or_else(|| Duration::from_secs(24 * 3600));
     let engine = engine.clone();
     let service = service.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut etag = etag;
         let mut next_update = if status == 1 {
             modified

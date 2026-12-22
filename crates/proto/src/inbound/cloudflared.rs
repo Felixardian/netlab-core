@@ -1787,7 +1787,7 @@ async fn dial_origin(
         match &dialer.detour {
             Some(detour) => shared.ctx.dial_detour(Some(detour), &target).await,
             None => {
-                common::with_dialer_options(
+                platform::with_dialer_options(
                     dialer.dialer.clone(),
                     shared.ctx.dial_detour(None, &target),
                 )
@@ -2143,7 +2143,7 @@ async fn http_exchange(
         // Pump request body (chunked framing when needed).
         // For upgrades this keeps relaying raw frames.
         let mut body = request.body;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = [0u8; 32 * 1024];
             loop {
                 match body.read(&mut buf).await {
@@ -2444,9 +2444,9 @@ impl UdpSessions {
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
-        let socket = common::with_dialer_options(
+        let socket = platform::with_dialer_options(
             self.shared.options.tunnel_dialer.dialer.clone(),
-            common::bind_udp(bind),
+            platform::bind_udp(bind),
         )
         .await
         .map_err(|e| format!("cloudflared: bind UDP session socket: {e}"))?;
@@ -2466,7 +2466,7 @@ impl UdpSessions {
         } else {
             idle_hint.min(Duration::from_secs(600))
         };
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = vec![0u8; 65536];
             while let Ok(Ok(n)) = tokio::time::timeout(idle, session.socket.recv(&mut buf)).await {
                 let datagram =
@@ -3138,9 +3138,9 @@ async fn serve_quic_connection(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let socket = common::with_dialer_options(
+    let socket = platform::with_dialer_options(
         shared.options.control_dialer.dialer.clone(),
-        common::bind_udp(bind),
+        platform::bind_udp(bind),
     )
     .await
     .map_err(|e| ConnFailure::new(format!("bind UDP socket for edge: {e}")))?;
@@ -3204,7 +3204,7 @@ async fn serve_quic_connection(
     {
         let shared = shared.clone();
         let control_dead = control_dead.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             drain_control_stream(shared, control_recv).await;
             control_dead.notify_waiters();
         });
@@ -3215,7 +3215,7 @@ async fn serve_quic_connection(
         let shared = shared.clone();
         let udp = udp.clone();
         let connection = connection.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut icmp_logged = false;
             loop {
                 let datagram = match connection.read_datagram().await {
@@ -3267,7 +3267,7 @@ async fn serve_quic_connection(
             accepted = connection.accept_bi() => {
                 match accepted {
                     Ok((send, recv)) => {
-                        common::spawn_scoped(handle_quic_stream(
+                        runtime::spawn_scoped(handle_quic_stream(
                             shared.clone(),
                             udp.clone(),
                             send,
@@ -3430,7 +3430,7 @@ async fn serve_http2_connection(
         match &dialer.detour {
             Some(detour) => shared.ctx.dial_detour(Some(detour), &target).await,
             None => {
-                common::with_dialer_options(
+                platform::with_dialer_options(
                     dialer.dialer.clone(),
                     shared.ctx.dial_detour(None, &target),
                 )
@@ -3511,7 +3511,7 @@ async fn serve_http2_connection(
                 });
             }
         };
-        common::spawn_scoped(handle_http2_stream(
+        runtime::spawn_scoped(handle_http2_stream(
             shared.clone(),
             conn_index,
             previous_attempts,
@@ -3885,7 +3885,7 @@ async fn serve_inner(
     let mut tasks = Vec::new();
     for conn_index in 0..ha {
         let shared = shared.clone();
-        tasks.push(common::spawn_scoped(async move {
+        tasks.push(runtime::spawn_scoped(async move {
             run_ha_connection(shared, conn_index as u8).await;
         }));
     }
@@ -4594,12 +4594,12 @@ mod tests {
     async fn spawn_origin() -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let mut buf = vec![0u8; 8192];
                     let mut read = 0;
                     while find_subslice(&buf[..read], b"\r\n\r\n").is_none() {
@@ -4704,7 +4704,7 @@ mod tests {
             protocol: "quic".into(),
             ..Default::default()
         };
-        let serve_task = common::spawn_scoped(serve_inner(
+        let serve_task = runtime::spawn_scoped(serve_inner(
             test_context(),
             "cf".into(),
             options,
@@ -4841,7 +4841,7 @@ mod tests {
             // local UDP echo server, then exchange payload.
             let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let echo_addr = echo.local_addr().unwrap();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buf = [0u8; 2048];
                 loop {
                     let Ok((n, from)) = echo.recv_from(&mut buf).await else {
@@ -4899,7 +4899,7 @@ mod tests {
             protocol: "http2".into(),
             ..Default::default()
         };
-        let serve_task = common::spawn_scoped(serve_inner(
+        let serve_task = runtime::spawn_scoped(serve_inner(
             test_context(),
             "cf".into(),
             options,
@@ -4925,7 +4925,7 @@ mod tests {
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
             let tls_stream = acceptor.accept(stream).await.unwrap();
             let (mut client, connection) = h2::client::handshake(tls_stream).await.unwrap();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let _ = connection.await;
             });
             // Control stream.

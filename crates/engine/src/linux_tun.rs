@@ -90,7 +90,7 @@ where
     let Some(netns) = netns else {
         return f();
     };
-    let path = common::resolve_netns_path(netns);
+    let path = platform::resolve_netns_path(netns);
     let netns = netns.to_string();
     std::thread::spawn(move || -> Result<T, CoreError> {
         use std::os::fd::AsRawFd;

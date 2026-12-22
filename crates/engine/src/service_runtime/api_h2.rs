@@ -72,7 +72,7 @@ pub(crate) async fn handle_api_h2(
         };
         let engine = engine.clone();
         let service = service.clone();
-        common::spawn_scoped(handle_api_h2_request(engine, request, respond, service));
+        runtime::spawn_scoped(handle_api_h2_request(engine, request, respond, service));
     }
 }
 
@@ -135,7 +135,7 @@ pub(crate) async fn handle_api_h2_request(
             } else {
                 leftover.clear();
             }
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut buffer = leftover;
                 loop {
                     loop {
@@ -161,14 +161,14 @@ pub(crate) async fn handle_api_h2_request(
                     }
                 }
             });
-            Some(common::spawn_scoped(api_bidi_produce(
+            Some(runtime::spawn_scoped(api_bidi_produce(
                 engine.clone(),
                 method.to_string(),
                 client_rx,
                 tx,
             )))
         } else if authorized && known_service {
-            Some(common::spawn_scoped(api_stream_produce(
+            Some(runtime::spawn_scoped(api_stream_produce(
                 engine.clone(),
                 method.to_string(),
                 payload.clone(),

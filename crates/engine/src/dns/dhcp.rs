@@ -52,8 +52,8 @@ impl Engine {
                                 .await
                         }
                         None => {
-                            common::with_dialer_options(
-                                common::DialerOptions::default(),
+                            platform::with_dialer_options(
+                                platform::DialerOptions::default(),
                                 udp_exchange(addr, &fanout, timeout),
                             )
                             .await
@@ -149,7 +149,7 @@ impl Engine {
                 // cellular defaults on platform interfaces. Here:
                 // host-pushed default interface, else the
                 // default-route interface.
-                let pushed = common::default_interface().name;
+                let pushed = platform::default_interface().name;
                 let name = if !pushed.is_empty() {
                     Some(pushed)
                 } else {
@@ -158,7 +158,7 @@ impl Engine {
                 .ok_or_else(|| {
                     msg("prepare interface: missing monitor for auto DHCP, set route.auto_detect_interface")
                 })?;
-                if common::host_interfaces()
+                if platform::host_interfaces()
                     .iter()
                     .any(|i| i.name == name && i.interface_type == "cellular")
                 {
@@ -194,7 +194,7 @@ impl Engine {
         } else {
             "0.0.0.0:68".parse().unwrap()
         };
-        let dialer = common::DialerOptions {
+        let dialer = platform::DialerOptions {
             bind_interface: Some(iface.name.clone()),
             reuse_addr: true,
             ..Default::default()
@@ -202,7 +202,8 @@ impl Engine {
         let mut socket = None;
         let mut last_err = None;
         for attempt in 0..5 {
-            match common::with_dialer_options(dialer.clone(), common::bind_udp(bind_addr)).await {
+            match platform::with_dialer_options(dialer.clone(), platform::bind_udp(bind_addr)).await
+            {
                 Ok(bound) => {
                     socket = Some(bound);
                     break;

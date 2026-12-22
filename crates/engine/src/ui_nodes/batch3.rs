@@ -906,7 +906,7 @@ impl HttpTransport for DirectHttpTransport {
         let mut last_error = NetError::Failed;
         let mut stream = None;
         for address in addresses {
-            match common::connect_tcp_std(address, self.timeout) {
+            match platform::connect_tcp_std(address, self.timeout) {
                 Ok(connected) => {
                     stream = Some(connected);
                     break;

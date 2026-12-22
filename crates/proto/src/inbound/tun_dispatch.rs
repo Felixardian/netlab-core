@@ -1039,7 +1039,7 @@ impl FlowDispatcher {
             self.config.forward_multicast && info.protocol == PROTO_UDP && dst_ip.is_multicast();
         if multicast_udp {
             StatsInner::bump(&self.stats.multicast_forwarded);
-        } else if (!common::is_global_unicast(dst_ip) && !dst_ip.is_loopback())
+        } else if (!platform::is_global_unicast(dst_ip) && !dst_ip.is_loopback())
             || self
                 .config
                 .broadcast_addr
@@ -1563,7 +1563,9 @@ impl FlowDispatcher {
                 _ => None,
             },
             egress_class: match self.config.udp_mapping {
-                NatBehavior::EndpointIndependent => common::classify_egress(info.destination.ip()),
+                NatBehavior::EndpointIndependent => {
+                    platform::classify_egress(info.destination.ip())
+                }
                 _ => 0,
             },
         }

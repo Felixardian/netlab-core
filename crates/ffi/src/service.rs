@@ -211,7 +211,7 @@ impl ServiceInner {
         self.clear_own_protector();
         if let Some(protect) = self.callbacks.protect_socket {
             let user_data = self.callbacks.user_data as usize;
-            let protector: common::SocketProtector = Arc::new(move |fd, destination| {
+            let protector: ::platform::SocketProtector = Arc::new(move |fd, destination| {
                 let destination = destination
                     .map(|ip| std::ffi::CString::new(ip.to_string()).unwrap_or_default());
                 let destination_ptr = destination
@@ -229,14 +229,14 @@ impl ServiceInner {
                     ))
                 }
             });
-            common::set_socket_protector(Some(protector.clone()));
+            ::platform::set_socket_protector(Some(protector.clone()));
             self.installed_protector = Some(protector);
         }
     }
 
     pub(crate) fn clear_own_protector(&mut self) {
         if let Some(protector) = self.installed_protector.take() {
-            common::clear_socket_protector_if(&protector);
+            ::platform::clear_socket_protector_if(&protector);
         }
     }
 
@@ -281,10 +281,10 @@ impl ServiceInner {
         // routes capture, protect required). The host flips
         // to Running inside open_tun after establish. Hosts
         // that never report (Unmanaged) are untouched.
-        let vpn_state = common::vpn_lifecycle();
-        if vpn_state.lifecycle != common::VpnLifecycle::Unmanaged {
-            common::set_vpn_lifecycle(common::VpnProtectState {
-                lifecycle: common::VpnLifecycle::Starting,
+        let vpn_state = ::platform::vpn_lifecycle();
+        if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
+            ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+                lifecycle: ::platform::VpnLifecycle::Starting,
                 routes_withdrawn: vpn_state.routes_withdrawn,
             });
         }
@@ -328,18 +328,18 @@ impl ServiceInner {
                 // (a TUN established before the failure keeps
                 // capturing until the host closes it and
                 // reports Stopped + withdrawn).
-                let vpn_state = common::vpn_lifecycle();
-                if vpn_state.lifecycle != common::VpnLifecycle::Unmanaged {
-                    common::set_vpn_lifecycle(common::VpnProtectState {
-                        lifecycle: common::VpnLifecycle::Stopped,
+                let vpn_state = ::platform::vpn_lifecycle();
+                if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
+                    ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+                        lifecycle: ::platform::VpnLifecycle::Stopped,
                         routes_withdrawn: vpn_state.routes_withdrawn
-                            && vpn_state.lifecycle != common::VpnLifecycle::Running,
+                            && vpn_state.lifecycle != ::platform::VpnLifecycle::Running,
                     });
                 }
                 self.clear_own_protector();
-                common::set_auto_detect_interface(false);
-                common::set_bind_interface(None);
-                common::set_default_mark(0);
+                ::platform::set_auto_detect_interface(false);
+                ::platform::set_bind_interface(None);
+                ::platform::set_default_mark(0);
                 // A start that failed after binding clash_api/TUN
                 // (e.g. a later inbound failed) must release the
                 // controller port before returning, or the next
@@ -372,10 +372,10 @@ impl ServiceInner {
         // routes withdrawn after closing the TUN fd and
         // reports Stopped + withdrawn; until then the gate
         // stays closed.
-        let vpn_state = common::vpn_lifecycle();
-        if vpn_state.lifecycle != common::VpnLifecycle::Unmanaged {
-            common::set_vpn_lifecycle(common::VpnProtectState {
-                lifecycle: common::VpnLifecycle::Stopping,
+        let vpn_state = ::platform::vpn_lifecycle();
+        if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
+            ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+                lifecycle: ::platform::VpnLifecycle::Stopping,
                 routes_withdrawn: vpn_state.routes_withdrawn,
             });
         }
@@ -458,17 +458,17 @@ impl ServiceInner {
         // closing the TUN fd. Reload re-enters start() right
         // after, which moves Stopped -> Starting preserving
         // this flag (capture-active reload requires protect).
-        let vpn_state = common::vpn_lifecycle();
-        if vpn_state.lifecycle != common::VpnLifecycle::Unmanaged {
-            common::set_vpn_lifecycle(common::VpnProtectState {
-                lifecycle: common::VpnLifecycle::Stopped,
+        let vpn_state = ::platform::vpn_lifecycle();
+        if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
+            ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+                lifecycle: ::platform::VpnLifecycle::Stopped,
                 routes_withdrawn: vpn_state.routes_withdrawn,
             });
         }
-        common::set_auto_detect_interface(false);
-        common::set_bind_interface(None);
-        common::set_default_mark(0);
-        common::set_default_interface(common::DefaultInterface::default());
+        ::platform::set_auto_detect_interface(false);
+        ::platform::set_bind_interface(None);
+        ::platform::set_default_mark(0);
+        ::platform::set_default_interface(::platform::DefaultInterface::default());
         self.listen_addrs.clear();
         self.started_at = None;
         if let Some(engine) = &self.engine {
@@ -538,7 +538,7 @@ impl ServiceInner {
                     if !addresses.is_empty() {
                         env.interface_addresses = addresses;
                     }
-                    let host_interfaces: Vec<common::HostInterface> = interfaces
+                    let host_interfaces: Vec<::platform::HostInterface> = interfaces
                         .iter()
                         .filter_map(|interface| {
                             let name = interface["name"].as_str()?.to_string();
@@ -552,14 +552,14 @@ impl ServiceInner {
                                 },
                                 _ => "other".into(),
                             };
-                            Some(common::HostInterface {
+                            Some(::platform::HostInterface {
                                 name,
                                 interface_type,
                             })
                         })
                         .collect();
                     if !host_interfaces.is_empty() {
-                        common::set_host_interfaces(host_interfaces);
+                        ::platform::set_host_interfaces(host_interfaces);
                     }
                 }
             }

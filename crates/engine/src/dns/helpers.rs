@@ -80,7 +80,7 @@ pub async fn udp_exchange(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let socket = common::bind_udp(bind).await?;
+    let socket = platform::bind_udp(bind).await?;
     socket.connect(addr).await?;
     socket.send(&query.encode()).await?;
     // +1 byte detects datagrams larger than advertised size.

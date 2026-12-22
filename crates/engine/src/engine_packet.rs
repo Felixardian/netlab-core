@@ -68,12 +68,12 @@ impl Engine {
         {
             RouteDecision::Outbound(leaf) => {
                 let dst = UdpAddr::new(udp_target.host.clone(), udp_target.port);
-                let conn = common::with_route_destination_ips(
+                let conn = platform::with_route_destination_ips(
                     udp_target.meta.destination_ips.clone(),
-                    common::with_udp_connect(
+                    platform::with_udp_connect(
                         udp_target.meta.udp_connect,
-                        common::with_route_dialer_override(
-                            common::RouteDialerOverride {
+                        platform::with_route_dialer_override(
+                            platform::RouteDialerOverride {
                                 network_strategy: udp_target.meta.route_network_strategy.clone(),
                                 fallback_delay: udp_target.meta.route_fallback_delay,
                             },
@@ -509,7 +509,7 @@ impl Engine {
                 } else {
                     "0.0.0.0:0".parse().unwrap()
                 };
-                match common::bind_udp(local).await {
+                match platform::bind_udp(local).await {
                     Ok(socket) => match socket.connect((ip, server_port)).await {
                         Ok(()) => return Ok(adapter::DatagramTransport::Socket(Arc::new(socket))),
                         Err(e) => last_err = e.into(),
@@ -559,7 +559,7 @@ impl Engine {
         let dialer = self.dialer_for(tag);
         let inner: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<PacketConn, CoreError>> + Send + '_>,
-        > = Box::pin(common::with_dialer_options(
+        > = Box::pin(platform::with_dialer_options(
             dialer,
             Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
         ));

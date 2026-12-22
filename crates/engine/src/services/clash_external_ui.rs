@@ -79,7 +79,7 @@ impl Engine {
         if let Some(interval) = interval {
             let engine = self.clone();
             let api = api.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 // loopUpdate: overdue at start updates once
                 // immediately, then on the ticker.
                 let last_updated = engine.external_ui_state.lock().unwrap().last_updated_unix;
@@ -291,7 +291,7 @@ impl Engine {
         // that cannot tolerate that set the timeout instead of
         // the kernel deviating to a background download.
         self.start_external_ui(&api).await;
-        let listener = common::bind_tcp_listener_str(&controller)
+        let listener = platform::bind_tcp_listener_str(&controller)
             .await
             .map_err(|e| msg(format!("external controller listen error: {e}")))?;
         let addr = listener.local_addr()?;
@@ -302,11 +302,11 @@ impl Engine {
             format!("restful api listening at {addr}"),
         );
         let engine = self.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let engine = engine.clone();
                 let api = api.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     engine.handle_clash_api(stream, &api).await;
                 });
             }

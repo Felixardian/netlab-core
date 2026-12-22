@@ -2032,7 +2032,7 @@ pub async fn bind_tcp_listener_str_with_options(
     listen: &str,
     options: &DialerOptions,
 ) -> io::Result<tokio::net::TcpListener> {
-    let (host, port) = crate::addr::split_host_port(listen, 0);
+    let (host, port) = common::addr::split_host_port(listen, 0);
     let host = if host.is_empty() { "0.0.0.0" } else { &host };
     if let Ok(ip) = host.parse::<IpAddr>() {
         return bind_tcp_listener(SocketAddr::new(ip, port), options).await;

@@ -5,7 +5,7 @@
 //! The provider runtimes live in the engine crate (they need
 //! the HTTP client manager); the inbound TLS accept path lives
 //! here and in proto, below the engine. Like the certificate
-//! store (installed into the engine's `common::EngineScope`), the engine
+//! store (installed into the engine's `runtime::EngineScope`), the engine
 //! installs started providers into this process-global
 //! registry at startup: top-level providers by tag, inline
 //! `tls.certificate_provider` / legacy `tls.acme` providers by
@@ -48,7 +48,7 @@ fn registry() -> &'static Registry {
 /// (engine_id, key): two engines in one process with the
 /// same provider tag must not supersede each other.
 pub fn register(key: &str, provider: Arc<dyn CertProvider>) {
-    let scope_id = common::current_engine_scope().map_or(0, |scope| scope.id());
+    let scope_id = runtime::current_engine_scope().map_or(0, |scope| scope.id());
     register_for_scope(scope_id, key, provider);
 }
 
@@ -86,7 +86,7 @@ pub fn unregister_scope(scope_id: u64) {
 
 pub fn lookup(key: &str) -> Option<Arc<dyn CertProvider>> {
     let registry = registry().lock().unwrap();
-    if let Some(scope) = common::current_engine_scope() {
+    if let Some(scope) = runtime::current_engine_scope() {
         if let Some(provider) = registry.get(&(scope.id(), key.to_string())) {
             return Some(provider.clone());
         }

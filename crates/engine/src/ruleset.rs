@@ -199,7 +199,7 @@ impl Engine {
                         self.spawn_remote_rule_set_updater(tag.clone());
                         let engine = self.clone();
                         let tag = tag.clone();
-                        joins.push(common::spawn_scoped(async move {
+                        joins.push(runtime::spawn_scoped(async move {
                             engine.load_remote_rule_set_initial(&tag).await
                         }));
                     }
@@ -275,7 +275,7 @@ impl Engine {
             return;
         };
         let weak = Arc::downgrade(self);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut last: Option<std::time::SystemTime> = None;
             loop {
                 tokio::select! {
@@ -458,7 +458,7 @@ impl Engine {
             if age.is_none_or(|age| age >= interval) {
                 let engine = self.clone();
                 let tag = tag.to_string();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     if let Err(error) = engine.refresh_rule_set(&tag).await {
                         engine.log_tagged(
                             common::LogLevel::Warn,
@@ -507,7 +507,7 @@ impl Engine {
                     .or_default();
                 let weak = Arc::downgrade(self);
                 let tag = tag.to_string();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     for delay_secs in [5u64, 15, 30, 60, 300] {
                         tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
                         let Some(engine) = weak.upgrade() else {
@@ -558,7 +558,7 @@ impl Engine {
             return;
         };
         let weak = Arc::downgrade(self);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             loop {
                 tokio::select! {
                     _ = cancel.notified() => return,

@@ -215,7 +215,7 @@ fn padding_wrap(stream: BoxStream) -> BoxStream {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let (mut rd, mut wr) = tokio::io::split(stream);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut writes = 0;
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -241,7 +241,7 @@ fn padding_wrap(stream: BoxStream) -> BoxStream {
         }
         let _ = wr.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut reads = 0;
         loop {
             if reads < 16 {
@@ -340,7 +340,7 @@ impl FrameSession {
             active: AtomicUsize::new(0),
         });
         let reader_session = session.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             loop {
                 let frame = if protocol == PROTO_SMUX {
                     read_smux_frame(&mut rd).await
@@ -461,7 +461,7 @@ impl FrameSession {
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
         let session = self.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 match app_rd.read(&mut buf).await {
@@ -512,7 +512,7 @@ impl FrameSession {
             }
             session.active.fetch_sub(1, Ordering::Relaxed);
         });
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some(item) = rx.recv().await {
                 match item {
                     Some(data) => {
@@ -611,7 +611,7 @@ impl H2Session {
             closed: AtomicBool::new(false),
         });
         let closed_flag = session.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = connection.await;
             closed_flag.closed.store(true, Ordering::Relaxed);
         });
@@ -638,7 +638,7 @@ impl H2Session {
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
         let mut send_stream = send_stream;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 match app_rd.read(&mut buf).await {
@@ -656,7 +656,7 @@ impl H2Session {
             let _ = send_stream.send_data(bytes::Bytes::new(), true);
             session.active.fetch_sub(1, Ordering::Relaxed);
         });
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             match response.await {
                 Ok(response) if response.status() == http::StatusCode::OK => {
                     let mut recv = response.into_body();
@@ -733,11 +733,11 @@ impl MuxClient {
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
         let (mut rd, mut wr) = tokio::io::split(stream);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = tokio::io::copy(&mut app_rd, &mut wr).await;
             let _ = wr.shutdown().await;
         });
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut status = [0u8; 1];
             if rd.read_exact(&mut status).await.is_err() {
                 let _ = app_wr.shutdown().await;
@@ -778,7 +778,7 @@ impl MuxClient {
         stream.write_all(&request).await?;
         let (conn, inject_tx, mut out_rx) = adapter::channel_pair();
         let (mut rd, mut wr) = tokio::io::split(stream);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some((dst, payload)) = out_rx.recv().await {
                 let mut frame = common::socksaddr(&dst.host, dst.port);
                 frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -789,7 +789,7 @@ impl MuxClient {
             }
             let _ = wr.shutdown().await;
         });
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             // Status byte precedes the first reply packet.
             let mut status = [0u8; 1];
             if rd.read_exact(&mut status).await.is_err() || status[0] != 0 {
@@ -1163,7 +1163,7 @@ fn spawn_mux_server_stream(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let write_writer = writer.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -1219,7 +1219,7 @@ fn spawn_mux_server_stream(
         let mut guard = write_writer.lock().await;
         let _ = guard.write_all(&fin).await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Some(item) = rx.recv().await {
             match item {
                 Some(data) => {
@@ -1233,7 +1233,7 @@ fn spawn_mux_server_stream(
         let _ = app_wr.shutdown().await;
     });
     let handler = handler.clone();
-    common::spawn_scoped(dispatch_mux_stream(Box::pin(app), handler));
+    runtime::spawn_scoped(dispatch_mux_stream(Box::pin(app), handler));
     streams.get(&stream_id).unwrap().0.clone()
 }
 
@@ -1256,7 +1256,7 @@ async fn serve_h2_session(stream: BoxStream, handler: MuxHandler) -> Result<(), 
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
         let mut send_stream = send_stream;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 match app_rd.read(&mut buf).await {
@@ -1273,7 +1273,7 @@ async fn serve_h2_session(stream: BoxStream, handler: MuxHandler) -> Result<(), 
             }
             let _ = send_stream.send_data(bytes::Bytes::new(), true);
         });
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some(Ok(data)) = recv.data().await {
                 let _ = recv.flow_control().release_capacity(data.len());
                 if app_wr.write_all(&data).await.is_err() {
@@ -1283,7 +1283,7 @@ async fn serve_h2_session(stream: BoxStream, handler: MuxHandler) -> Result<(), 
             let _ = app_wr.shutdown().await;
         });
         let handler = handler.clone();
-        common::spawn_scoped(dispatch_mux_stream(Box::pin(app), handler));
+        runtime::spawn_scoped(dispatch_mux_stream(Box::pin(app), handler));
     }
     Ok(())
 }
@@ -1315,7 +1315,7 @@ mod brutal_tests {
             let handler: MuxHandler = std::sync::Arc::new(|_request, _stream| {
                 Box::pin(async {}) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
             });
-            common::spawn_scoped(serve_mux_session(
+            runtime::spawn_scoped(serve_mux_session(
                 Box::pin(server_side),
                 false,
                 server_brutal,
@@ -1370,7 +1370,7 @@ mod brutal_tests {
             let bare: BoxStream = Box::pin(tcp);
             let fd = common::box_stream_raw_fd(&bare);
             let (app, bridge) = tokio::io::duplex(64 * 1024);
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 let mut bridge = bridge;
                 let mut bare = bare;
                 let _ = tokio::io::copy_bidirectional(&mut bridge, &mut bare).await;
@@ -1380,7 +1380,7 @@ mod brutal_tests {
         let handler: MuxHandler = std::sync::Arc::new(|_request, _stream| {
             Box::pin(async {}) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
         });
-        common::spawn_scoped(serve_mux_session(
+        runtime::spawn_scoped(serve_mux_session(
             wrap(server_tcp),
             true,
             Some(BrutalOptions {

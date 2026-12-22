@@ -11,8 +11,8 @@
 //! FindConnectionOwner`) feeding process/package route conditions.
 
 use crate::Engine;
-use common::ConnectionOwner;
 use option::OutboundKind;
+use platform::ConnectionOwner;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ pub type OwnerCacheKey = (String, String, u16, String, u16, u8);
 /// Cached owner with insertion time; entries expire after
 /// 200ms and the cache holds at most 256 entries
 /// (route/router.go processCache freelru lifetime/capacity).
-pub type OwnerCacheValue = (std::time::Instant, Option<common::ConnectionOwner>);
+pub type OwnerCacheValue = (std::time::Instant, Option<platform::ConnectionOwner>);
 
 /// Per-connection owner lookup (libbox `FindConnectionOwner`):
 /// (ip_protocol 6/17, source ip, source port, destination host,

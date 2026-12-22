@@ -334,7 +334,7 @@ impl ReplySink {
                     .iter()
                     .map(|packet| (*client, packet.as_slice()))
                     .collect();
-                if common::send_udp_batch(socket, &batch, *disable_gso)
+                if platform::send_udp_batch(socket, &batch, *disable_gso)
                     .await
                     .is_err()
                 {

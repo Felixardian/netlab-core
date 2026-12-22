@@ -340,7 +340,7 @@ impl UsageTracker {
         };
         let Some(delay) = delay else { return };
         let tracker = self.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
                 tracker.save_state.lock().unwrap().1 = false;

@@ -104,7 +104,7 @@ impl Engine {
         };
         let mut tasks = Vec::new();
         for node in nodes {
-            tasks.push(common::spawn_scoped(async move {
+            tasks.push(runtime::spawn_scoped(async move {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(4), node.close()).await;
             }));
         }
@@ -203,7 +203,7 @@ impl Engine {
                                 "auto_redirect output mark {output_mark:#x} conflicts with route.default_mark {default_mark:#x}"
                             )));
                         }
-                        common::set_default_mark(output_mark);
+                        platform::set_default_mark(output_mark);
                         let want_v6 = options.address.iter().any(|a| a.contains(':'));
                         let udp_timeout = options
                             .udp_timeout
@@ -249,7 +249,7 @@ impl Engine {
                         let include_tags = options.route_address_set.clone();
                         let exclude_tags = options.route_exclude_address_set.clone();
                         let mut last = (route_include, route_exclude);
-                        common::spawn_scoped(async move {
+                        runtime::spawn_scoped(async move {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                                 let Some(engine) = weak.upgrade() else {
@@ -429,7 +429,7 @@ impl Engine {
             let tag_owned = tag.to_string();
             let kind = endpoint.kind.clone();
             let task_placeholder = placeholder.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 #[allow(clippy::type_complexity)]
                 let started: Result<
                     (Arc<dyn adapter::Endpoint>, Vec<String>, u32),
@@ -536,7 +536,7 @@ impl Engine {
                     // The transport UDP socket is created through the
                     // endpoint dialer options (netns/bind/mark),
                     // protocol/wireguard/endpoint.go ListenPacket.
-                    common::with_dialer_options(
+                    platform::with_dialer_options(
                         endpoint.dialer.clone(),
                         endpoint::wireguard::start_endpoint(
                             ctx,

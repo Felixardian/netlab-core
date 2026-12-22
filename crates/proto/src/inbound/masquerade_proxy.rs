@@ -130,7 +130,7 @@ async fn proxy_inner(
     .map_err(|_| msg("masquerade proxy: dns timeout"))?
     .map_err(|e| msg(format!("masquerade proxy: dns: {e}")))?
     .collect();
-    let tcp = tokio::time::timeout(DIAL_TIMEOUT, common::connect_tcp_any(&addrs))
+    let tcp = tokio::time::timeout(DIAL_TIMEOUT, platform::connect_tcp_any(&addrs))
         .await
         .map_err(|_| msg("masquerade proxy: dial timeout"))?
         .map_err(|e| msg(format!("masquerade proxy: dial: {e}")))?;
@@ -883,7 +883,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut received = Vec::new();
             let mut chunk = [0u8; 4096];

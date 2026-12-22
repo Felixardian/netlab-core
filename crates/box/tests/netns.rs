@@ -185,7 +185,7 @@ async fn unshare_holder_creation() {
             let holder_ns = std::fs::read_link(format!("/proc/{pid}/ns/net")).unwrap();
             let self_ns = std::fs::read_link("/proc/self/ns/net").unwrap();
             assert_ne!(holder_ns, self_ns);
-            assert_eq!(common::resolve_netns("u"), format!("/proc/{pid}/ns/net"));
+            assert_eq!(platform::resolve_netns("u"), format!("/proc/{pid}/ns/net"));
             // The inbound lives in the holder namespace: not
             // reachable from this namespace's loopback... unless
             // the same port happens to be bound here too, so

@@ -244,7 +244,7 @@ pub async fn xhttp_h3_dial(
     let socket: std::sync::Arc<dyn quinn::AsyncUdpSocket> = match packet {
         Some(packet) => std::sync::Arc::new(crate::quic::PacketConnSocket::new(packet, bind)),
         None => std::sync::Arc::new(crate::quic::UdpSocketWrapper(std::sync::Arc::new(
-            common::bind_udp(bind).await?,
+            platform::bind_udp(bind).await?,
         ))),
     };
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -269,7 +269,7 @@ pub async fn xhttp_h3_dial(
     let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
         .map_err(|e| msg(format!("xhttp h3 handshake: {e}")))?;
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
     Ok(H3Client {
@@ -321,7 +321,7 @@ fn spawn_upload_h3(
     // upload's lifetime; dropping H3Client closes it.
     guard: Option<H3Client>,
 ) {
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let _guard = guard;
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -344,7 +344,7 @@ fn spawn_upload_h3(
 
 /// Drain an h3 response we do not read (stream-up upload leg).
 fn spawn_drain_h3(mut recv: H3RecvHalf, guard: Option<H3Client>) {
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let _guard = guard;
         if recv.recv_response().await.is_ok() {
             while let Ok(Some(_)) = recv.recv_data().await {}
@@ -1108,7 +1108,7 @@ fn spawn_upload_h2(
     mut app_rd: tokio::io::ReadHalf<tokio::io::DuplexStream>,
     mut send_stream: h2::SendStream<bytes::Bytes>,
 ) {
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -1130,7 +1130,7 @@ fn spawn_upload_h2(
 /// Drain an h2 response we do not read (stream-up upload leg:
 /// the 200 head, then padding/empty body until upload ends).
 fn spawn_drain_h2(response: h2::client::ResponseFuture) {
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if let Ok(response) = response.await {
             let mut body = response.into_body();
             while let Some(Ok(data)) = body.data().await {
@@ -1200,7 +1200,7 @@ async fn xhttp_wrap_inner(
         // Response head read in the download pump so upload can
         // proceed concurrently (client.go openStream returns at
         // GotConn, before the response).
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             match response.await {
                 Ok(response) if response.status().is_success() => {
                     pump_download_h2(response.into_body(), app_wr).await;
@@ -1221,7 +1221,7 @@ async fn xhttp_wrap_inner(
     // peeking with a short timeout is racy, so just bridge.
     let mut app_rd = app_rd;
     let (mut rd, mut wr) = tokio::io::split(stream);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -1236,7 +1236,7 @@ async fn xhttp_wrap_inner(
         let _ = wr.write_all(b"0\r\n\r\n").await;
         let _ = wr.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         match read_response_head(&mut rd).await {
             Ok((status, headers, leftover)) if (200..300).contains(&status) => {
                 pump_download(rd, &headers, leftover, app_wr).await;
@@ -1276,7 +1276,7 @@ pub async fn xhttp_wrap_h3(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (app_rd, app_wr) = tokio::io::split(bridge);
     spawn_upload_h3(app_rd, send, Some(client));
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         match recv.recv_response().await {
             Ok(response) if response.status().is_success() => {
                 pump_download_h3(recv, app_wr).await;
@@ -1499,7 +1499,7 @@ where
                 response.status()
             )));
         }
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _client = client;
             pump_download_h3(recv, app_wr).await;
         });
@@ -1515,7 +1515,7 @@ where
                 response.status()
             )));
         }
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             pump_download_h2(response.into_body(), app_wr).await;
         });
     } else if let XHttpDialed::Tcp(mut download_stream, _) = download_dialed {
@@ -1528,7 +1528,7 @@ where
                 "xhttp transport: download unexpected status {status}"
             )));
         }
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             pump_download(download_stream, &headers, leftover, app_wr).await;
         });
     }
@@ -1568,7 +1568,7 @@ where
             return Ok(Box::pin(app));
         }
         upload.write_all(req.to_h1(true, None).as_bytes()).await?;
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 match app_rd.read(&mut buf).await {
@@ -1608,7 +1608,7 @@ where
         // The packet-up dials run on a dedicated thread;
         // carry this engine's scope across (cert store /
         // NTP clock for the TLS legs it dials).
-        let scope = common::current_engine_scope();
+        let scope = runtime::current_engine_scope();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1617,7 +1617,7 @@ where
             let local = tokio::task::LocalSet::new();
             local.block_on(
                 &runtime,
-                common::with_engine_scope_opt_local(scope, async move {
+                runtime::with_engine_scope_opt_local(scope, async move {
                     let dial = std::rc::Rc::new(std::cell::RefCell::new(dial));
                     let pool: std::rc::Rc<std::cell::RefCell<Vec<PooledConn>>> =
                         std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -1673,7 +1673,7 @@ where
                             let h_max_request_times = limits.h_max_request_times;
                             let h_max_reusable_secs = limits.h_max_reusable_secs;
                             let idle_timeout = limits.idle_timeout;
-                            common::spawn_local_scoped(async move {
+                            runtime::spawn_local_scoped(async move {
                                 let _permit = permit;
                                 // Checkout a reusable pooled
                                 // connection (mux.go getXmuxClient
@@ -2205,7 +2205,7 @@ fn register_session(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
     let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Some(data) = upload_rx.recv().await {
             if bridge_wr.write_all(&data).await.is_err() {
                 break;
@@ -2226,7 +2226,7 @@ fn register_session(
         }),
     );
     let handler = handler.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         handler(Box::pin(app)).await;
     });
     bridge_rd
@@ -2347,13 +2347,13 @@ pub async fn xhttp_serve(
                 let (app, bridge) = tokio::io::duplex(64 * 1024);
                 let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
                 let (mut rd, mut wr) = tokio::io::split(stream);
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     if bridge_wr.write_all(&prefix).await.is_ok() {
                         let _ = tokio::io::copy(&mut rd, &mut bridge_wr).await;
                     }
                     let _ = bridge_wr.shutdown().await;
                 });
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     let _ = tokio::io::copy(&mut bridge_rd, &mut wr).await;
                     let _ = wr.shutdown().await;
                 });
@@ -2441,13 +2441,13 @@ async fn xhttp_serve_h1(
             let (app, bridge) = tokio::io::duplex(64 * 1024);
             let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
             let handler = handler.clone();
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 handler(Box::pin(app)).await;
             });
             stream.write_all(download_head(options).as_bytes()).await?;
             let (mut rd, mut wr) = tokio::io::split(stream);
             let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Some(data) = upload_rx.recv().await {
                     if bridge_wr.write_all(&data).await.is_err() {
                         break;
@@ -2535,7 +2535,7 @@ async fn xhttp_serve_h1(
                 let (mut rd, wr) = tokio::io::split(stream);
                 let wr = std::sync::Arc::new(tokio::sync::Mutex::new(wr));
                 let padding_wr = wr.clone();
-                let padding_task = common::spawn_scoped(async move {
+                let padding_task = runtime::spawn_scoped(async move {
                     loop {
                         let chunk = vec![b'X'; padding_len];
                         if write_chunk(&mut *padding_wr.lock().await, &chunk)
@@ -2594,7 +2594,7 @@ async fn xhttp_serve_h2(
             accepted.map_err(|e| msg(format!("xhttp server h2 accept: {e}")))?;
         let options = options.clone();
         let handler = handler.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             xhttp_handle_h2_request(request, respond, &options, &handler).await;
         });
     }
@@ -2716,14 +2716,14 @@ async fn xhttp_handle_h2_request(
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
         let handler = handler.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             handler(Box::pin(app)).await;
         });
         let Some(mut send_stream) = h2_respond_download(&mut respond, options) else {
             return;
         };
         let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some(data) = upload_rx.recv().await {
                 if bridge_wr.write_all(&data).await.is_err() {
                     break;
@@ -2807,7 +2807,7 @@ async fn xhttp_handle_h2_request(
     let send_stream = std::sync::Arc::new(std::sync::Mutex::new(send_stream));
     let padding_task = stream_up_padding(options, &headers).map(|(range, padding_len)| {
         let send_stream = send_stream.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             loop {
                 let chunk = bytes::Bytes::from(vec![b'X'; padding_len]);
                 if send_stream.lock().unwrap().send_data(chunk, false).is_err() {
@@ -2853,7 +2853,7 @@ pub async fn xhttp_serve_h3(
             Ok(Some(resolver)) => {
                 let options = options.clone();
                 let handler = handler.clone();
-                common::spawn_scoped(async move {
+                runtime::spawn_scoped(async move {
                     xhttp_handle_h3_request(resolver, &options, &handler).await;
                 });
             }
@@ -2979,14 +2979,14 @@ async fn xhttp_handle_h3_request(
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
         let handler = handler.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             handler(Box::pin(app)).await;
         });
         if !h3_respond_download(&mut send, options).await {
             return;
         }
         let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             while let Some(data) = upload_rx.recv().await {
                 if bridge_wr.write_all(&data).await.is_err() {
                     break;
@@ -3068,7 +3068,7 @@ async fn xhttp_handle_h3_request(
     let send = std::sync::Arc::new(tokio::sync::Mutex::new(send));
     let padding_task = stream_up_padding(options, &headers).map(|(range, padding_len)| {
         let send = send.clone();
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             loop {
                 let chunk = bytes::Bytes::from(vec![b'X'; padding_len]);
                 if send.lock().await.send_data(chunk).await.is_err() {

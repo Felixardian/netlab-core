@@ -777,7 +777,7 @@ impl HttpClient {
                     }
                 }
             };
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let _ = connection.await;
         });
         *guard = Some((send_request.clone(), std::time::Instant::now()));
@@ -1028,7 +1028,7 @@ fn spawn_h2_writer(
     mut peer_read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
 ) {
     let send_stream = std::sync::Arc::new(tokio::sync::Mutex::new(send_stream));
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             match peer_read.read(&mut buf).await {
@@ -1062,7 +1062,7 @@ fn spawn_h2_reader(
     mut recv_stream: h2::RecvStream,
     mut peer_write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
 ) {
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         while let Some(Ok(data)) = recv_stream.data().await {
             let len = data.len();
             if peer_write.write_all(&data).await.is_err() {
@@ -1108,7 +1108,7 @@ where
     let (tx, rx) = tokio::sync::oneshot::channel();
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_task = failed.clone();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let result = handshake.await;
         if result.is_err() {
             failed_task.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1746,7 +1746,7 @@ async fn shadowsocks_stream_dial(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -1763,7 +1763,7 @@ async fn shadowsocks_stream_dial(
         let _ = wr.shutdown().await;
     });
     let method = method.to_string();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut server_iv = vec![0u8; iv_len];
         if rd.read_exact(&mut server_iv).await.is_err() {
             return;
@@ -1832,7 +1832,7 @@ async fn shadowsocks_dial_inner(
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let method_w = method.to_string();
     // app -> encrypted chunks; first chunk carries the address header.
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut counter = 0u64;
         let mut first = Some(addr);
         let mut buf = [0u8; 0x3FFF];
@@ -1867,7 +1867,7 @@ async fn shadowsocks_dial_inner(
         let _ = wr.shutdown().await;
     });
     // encrypted chunks -> app; first reads server salt.
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut salt = vec![0u8; key_len];
         if rd.read_exact(&mut salt).await.is_err() {
             return;
@@ -2107,7 +2107,7 @@ async fn shadowsocks2022_dial(
             }
         }
     }
-    let now = common::unix_now_secs();
+    let now = runtime::unix_now_secs();
     // Padding: payload empty at dial, official picks 1..=900.
     let padding_len = 1 + (u16::from_be_bytes(random_bytes(2).try_into().unwrap()) % 900) as usize;
     let addr = socksaddr(&target.host, target.port);
@@ -2128,7 +2128,7 @@ async fn shadowsocks2022_dial(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 0x3FFF];
         loop {
             match app_rd.read(&mut buf).await {
@@ -2144,7 +2144,7 @@ async fn shadowsocks2022_dial(
         let _ = wr.shutdown().await;
     });
     let method_owned = method.to_string();
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         // readResponse validation.
         let mut resp_salt = vec![0u8; key_len];
         if rd.read_exact(&mut resp_salt).await.is_err() {
@@ -2162,7 +2162,7 @@ async fn shadowsocks2022_dial(
             return; // bad header type
         }
         let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
-        let now = common::unix_now_secs();
+        let now = runtime::unix_now_secs();
         if now.abs_diff(epoch) > 30 {
             return; // bad timestamp
         }
@@ -2357,7 +2357,7 @@ async fn shadowsocks_accept_inner(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if !leftover.is_empty() && app_wr.write_all(&leftover).await.is_err() {
             return;
         }
@@ -2389,7 +2389,7 @@ async fn shadowsocks_accept_inner(
         }
         let _ = app_wr.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut counter = 0u64;
         let mut buf = [0u8; 0x3FFF];
         loop {
@@ -2492,7 +2492,7 @@ async fn shadowsocks2022_accept_timeout(
                     continue;
                 }
                 let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
-                let now = common::unix_now_secs();
+                let now = runtime::unix_now_secs();
                 if now.abs_diff(epoch) > 30 {
                     continue;
                 }
@@ -2550,7 +2550,7 @@ async fn shadowsocks2022_accept_timeout(
     let last_psk = psk_list.last().unwrap().clone();
     let resp_salt = random_bytes(key_len);
     let enc = ss2022_cipher(method, &ss2022_session_key(&last_psk, &resp_salt, key_len));
-    let now = common::unix_now_secs();
+    let now = runtime::unix_now_secs();
     let mut fixed = vec![1u8];
     fixed.extend_from_slice(&now.to_be_bytes());
     fixed.extend_from_slice(&salt);
@@ -2565,7 +2565,7 @@ async fn shadowsocks2022_accept_timeout(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         if !initial_payload.is_empty() && app_wr.write_all(&initial_payload).await.is_err() {
             return;
         }
@@ -2580,7 +2580,7 @@ async fn shadowsocks2022_accept_timeout(
         }
         let _ = app_wr.shutdown().await;
     });
-    common::spawn_scoped(async move {
+    runtime::spawn_scoped(async move {
         let mut buf = [0u8; 0x3FFF];
         loop {
             match app_rd.read(&mut buf).await {
@@ -2731,7 +2731,7 @@ mod ss_stream_tests {
     #[tokio::test]
     async fn del_host_omits_host_header_on_wire() {
         let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
-        let server = common::spawn_scoped(async move {
+        let server = runtime::spawn_scoped(async move {
             let mut buf = vec![0u8; 4096];
             let n = server_side.read(&mut buf).await.unwrap();
             server_side
@@ -2768,7 +2768,7 @@ mod ss_stream_tests {
     #[tokio::test]
     async fn connect_skips_1xx_and_accepts_bare_lf() {
         let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
-        common::spawn_scoped(async move {
+        runtime::spawn_scoped(async move {
             let mut buf = [0u8; 4096];
             let _ = server_side.read(&mut buf).await;
             // 103 head, then a bare-LF 200 head with tunnel bytes.
@@ -2928,14 +2928,14 @@ mod ss_stream_tests {
     async fn http2_udp_fast_open_sends_before_response() {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let client_side = std::sync::Mutex::new(Some(client_side));
-        let server = common::spawn_scoped(async move {
+        let server = runtime::spawn_scoped(async move {
             let mut builder = h2::server::Builder::new();
             builder.enable_connect_protocol();
             let mut connection = builder.handshake(server_side).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
             // Drive the connection in the background so DATA
             // frames are delivered to the request body.
-            common::spawn_scoped(async move {
+            runtime::spawn_scoped(async move {
                 while let Some(accepted) = connection.accept().await {
                     drop(accepted);
                 }
@@ -3059,7 +3059,7 @@ mod ss_stream_tests {
         let key = ss2022_session_key(&[0u8; 16], &salt, 16);
         let enc = ss2022_cipher("2022-blake3-aes-128-gcm", &key);
         let mut fixed = vec![0u8];
-        fixed.extend_from_slice(&common::unix_now_secs().to_be_bytes());
+        fixed.extend_from_slice(&runtime::unix_now_secs().to_be_bytes());
         fixed.extend_from_slice(&64u16.to_be_bytes()); // variable len
         let (mut client, server) = tokio::io::duplex(4096);
         client.write_all(&salt).await.unwrap();
