@@ -1726,6 +1726,15 @@ async fn clash_api_refind_alignment() {
         r#"{"outbounds":[{"type":"socks","tag":"loc-node","server":"127.0.0.1","server_port":1080}]}"#,
     )
     .unwrap();
+    // Remote rule-set seeds from its cache path (A4
+    // fail-closed: unseeded initial fetch failure would
+    // fail startup); PUT update still hits the dead URL.
+    let rs_seed_path = dir.join("rem-rs.json");
+    std::fs::write(
+        &rs_seed_path,
+        r#"{"version":3,"rules":[{"domain_suffix":"seed.test"}]}"#,
+    )
+    .unwrap();
     let config = r#"{
       "log": {"disabled": true},
       "dns": {"servers": [{"type": "hosts", "tag": "hosts",
@@ -1749,14 +1758,15 @@ async fn clash_api_refind_alignment() {
           {"type": "inline", "tag": "inl-rs", "rules": [{"domain": ["example.com"]}]},
           {"type": "remote", "tag": "rem-rs", "format": "source",
            "url": "http://127.0.0.1:1/rs.json", "update_interval": "1h",
-           "download_detour": "a+b"}
+           "path": "__RS_SEED__", "download_detour": "a+b"}
         ],
         "rules": [{"rule_set": ["inl-rs"], "outbound": "a+b"}],
         "final": "sel"
       },
       "experimental": {"clash_api": {"external_controller": "127.0.0.1:0"}}
     }"#
-    .replace("__LOCAL__", &local_path.display().to_string());
+    .replace("__LOCAL__", &local_path.display().to_string())
+    .replace("__RS_SEED__", &rs_seed_path.display().to_string());
     let engine = Engine::new(option::parse(&config).unwrap());
     engine.start_inbounds().await.unwrap();
     let api = engine.clash_api_addr().expect("clash api bound");
