@@ -72,7 +72,7 @@ pub(crate) unsafe fn impl_format_config(
         {
             Ok(text) => {
                 // Go FormatConfig re-applies the local-node marker.
-                let text = engine::ui_nodes::preserve_config_nodes(&config, &text).unwrap_or(text);
+                let text = ::service::ui::preserve_config_nodes(&config, &text).unwrap_or(text);
                 write_out(out, &text);
                 SBFFI_OK
             }

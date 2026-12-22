@@ -9,12 +9,18 @@
 // contract (service::ServiceHost narrow
 // queries/snapshots + explicit commands, plus
 // adapter::TailscaleServiceNode over the concrete
-// tailscale endpoint). ui_nodes/ui_runtime/host stay
-// in the engine for Phase 3g-2 and consume the
-// service manager through these facade methods. The
-// wrappers keep the existing engine/host/ffi call
-// signatures unchanged; all service semantics live
-// in the crate.
+// tailscale endpoint). Phase 3g-2 moved the UI
+// config-document transforms (service::ui), the
+// CommandServer ui_* runtime diagnostics
+// (service::ui_runtime) and the CommandServer
+// snapshot implementation into the service crate,
+// with the contract records/callbacks in
+// adapter::host; the engine keeps only the host-hook
+// registry (freeze §4: clash-mode/select hooks,
+// config-reload checker/notify, owner finder/cache)
+// and these facade delegations. The wrappers keep
+// the existing engine/box/ffi call signatures
+// unchanged; all service semantics live in the crate.
 
 #[allow(unused_imports)]
 use super::*;
@@ -230,6 +236,139 @@ impl Engine {
     ) -> Arc<dyn adapter::FlowTracker> {
         self.service.new_flow_tracker(target, leaf, matched_rule)
     }
+
+    // -- Host-hook registry (freeze §4, engine-owned)
+    //    and CommandServer facade (Phase 3g-2:
+    //    implementation in crates/service, contract
+    //    records in adapter::host) --
+
+    pub fn set_clash_mode_hook(&self, hook: Option<adapter::ClashModeHook>) {
+        *self.clash_mode_hook.lock().unwrap() = hook;
+    }
+
+    pub fn set_select_hook(&self, hook: Option<adapter::SelectHook>) {
+        *self.select_hook.lock().unwrap() = hook;
+    }
+
+    /// Install the ConfigChecker enabling clash PUT /configs
+    /// reload (CLI run host only).
+    pub fn set_config_reload_checker(&self, checker: Option<adapter::ConfigReloadChecker>) {
+        *self.config_reload_checker.lock().unwrap() = checker;
+    }
+
+    /// Woken after a successful PUT /configs check; the run
+    /// loop treats it like SIGHUP (router.Reload reloadChan).
+    pub fn config_reload_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.config_reload_notify.clone()
+    }
+
+    /// `None` = reload not mounted (no checker, PUT answers
+    /// 405); otherwise the checker's verdict.
+    pub(crate) fn has_config_reload_checker(&self) -> bool {
+        self.config_reload_checker.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn check_config_reload(&self) -> Option<Result<(), String>> {
+        let checker = self.config_reload_checker.lock().unwrap().clone()?;
+        Some(checker())
+    }
+
+    pub(crate) fn request_config_reload(&self) {
+        self.config_reload_notify.notify_one();
+    }
+
+    pub fn set_owner_finder(&self, finder: Option<adapter::OwnerFinder>) {
+        *self.platform.owner_finder.lock().unwrap() = finder;
+        self.platform.owner_cache.lock().unwrap().clear();
+    }
+
+    pub(crate) fn fire_clash_mode_hook(&self, mode: &str) {
+        if let Some(hook) = self.clash_mode_hook.lock().unwrap().clone() {
+            hook(mode);
+        }
+    }
+
+    pub(crate) fn fire_select_hook(&self, group: &str, member: &str) {
+        if let Some(hook) = self.select_hook.lock().unwrap().clone() {
+            hook(group, member);
+        }
+    }
+
+    /// All static outbounds plus provider-injected nodes and
+    /// endpoints (libbox `CommandOutbounds`).
+    pub fn outbounds_info(&self) -> Vec<adapter::OutboundInfo> {
+        self.service.outbounds_info()
+    }
+
+    /// Selector/urltest/loadbalance groups with members,
+    /// current selection and known delays (libbox
+    /// `CommandGroup`).
+    pub fn groups_info(&self) -> Vec<adapter::GroupInfo> {
+        self.service.groups_info()
+    }
+
+    pub fn providers_info(&self) -> Vec<adapter::ProviderInfo> {
+        self.service.providers_info()
+    }
+
+    pub fn rule_sets_info(&self) -> Vec<adapter::RuleSetInfo> {
+        self.service.rule_sets_info()
+    }
+
+    /// Tracked connections (libbox `CommandConnections`).
+    pub fn connections_info(&self) -> Vec<adapter::ConnectionSnapshot> {
+        self.service.connections_info()
+    }
+
+    /// Close one tracked connection by id (libbox
+    /// `CommandClient.CloseConnection`); false when unknown.
+    pub fn close_connection(&self, id: &str) -> bool {
+        self.service.close_connection(id)
+    }
+
+    pub fn close_all_connections(&self) {
+        self.service.close_all_connections();
+    }
+
+    /// Inbound tags by type, for host status display.
+    pub fn inbounds_info(&self) -> Vec<adapter::OutboundInfo> {
+        self.service.inbounds_info()
+    }
+
+    pub fn has_tun_inbound(&self) -> bool {
+        self.service.has_tun_inbound()
+    }
+
+    /// `ListUIDNSTransports`.
+    pub fn ui_list_dns_transports(&self) -> String {
+        self.service.ui_list_dns_transports()
+    }
+
+    /// `ClearUIDNSCache`.
+    pub fn ui_clear_dns_cache(&self) {
+        self.service.ui_clear_dns_cache();
+    }
+
+    /// `QueryUIDNS`.
+    pub async fn ui_query_dns(self: &Arc<Self>, request_json: &str) -> Result<String, CoreError> {
+        self.service.clone().ui_query_dns(request_json).await
+    }
+
+    /// `TestUIRouteMatch`.
+    pub async fn ui_test_route_match(
+        self: &Arc<Self>,
+        request_json: &str,
+    ) -> Result<String, CoreError> {
+        self.service.clone().ui_test_route_match(request_json).await
+    }
+
+    /// `ProbeUIEndpoint`.
+    pub async fn ui_probe_endpoint(
+        self: &Arc<Self>,
+        request_json: &str,
+    ) -> Result<String, CoreError> {
+        self.service.clone().ui_probe_endpoint(request_json).await
+    }
 }
 
 /// Concrete tailscale endpoint as the service
@@ -384,6 +523,26 @@ impl service::ServiceHost for Engine {
             .unwrap()
             .keys()
             .cloned()
+            .collect()
+    }
+
+    fn dynamic_outbounds_info(&self) -> Vec<(String, String)> {
+        self.dynamic_nodes
+            .outbounds
+            .lock()
+            .unwrap()
+            .values()
+            .map(|o| (o.tag.clone(), o.kind.type_name().to_string()))
+            .collect()
+    }
+
+    fn dynamic_endpoints_info(&self) -> Vec<(String, String)> {
+        self.dynamic_nodes
+            .endpoints
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| (e.tag.clone(), e.type_name().to_string()))
             .collect()
     }
 
@@ -565,6 +724,22 @@ impl service::ServiceHost for Engine {
 
     fn toggle_rule_status(&self, uuid: &str) -> bool {
         Engine::toggle_rule_status(self, uuid)
+    }
+
+    fn with_host_environment(&self, target: &Target) -> Target {
+        Engine::with_host_environment(self, target)
+    }
+
+    fn rule_matches(&self, rule: &option::Rule, target: &Target) -> bool {
+        Engine::rule_matches(self, rule, target)
+    }
+
+    fn is_pass_outbound(&self, tag: &str) -> bool {
+        Engine::is_pass_outbound(self, tag)
+    }
+
+    fn rule_set_loaded(&self, tag: &str) -> bool {
+        self.route.rule_set_loaded(tag)
     }
 
     fn rule_set_rule_count(&self, tag: &str) -> usize {
@@ -756,6 +931,16 @@ impl service::ServiceHost for Engine {
         self.tunnel.stats_counters_snapshot()
     }
 
+    fn dial<'a>(
+        &'a self,
+        target: &'a Target,
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine.dial(target).await
+        })
+    }
+
     fn dial_detour<'a>(
         &'a self,
         detour: Option<&'a str>,
@@ -829,6 +1014,17 @@ impl service::ServiceHost for Engine {
         Box::pin(async move {
             let engine = self.arc_self()?;
             engine.dns_exchange(query, inbound).await
+        })
+    }
+
+    fn dns_exchange_ctx<'a>(
+        &'a self,
+        query: &'a dns::Message,
+        ctx: &'a dns::QueryCtx<'a>,
+    ) -> adapter::BoxFuture<'a, Result<dns::Message, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine.dns_exchange_ctx(query, ctx).await
         })
     }
 

@@ -61,6 +61,12 @@ pub trait ServiceHost: Send + Sync {
     fn dynamic_endpoint_exists(&self, tag: &str) -> bool;
     fn dynamic_outbound_tags(&self) -> Vec<String>;
     fn dynamic_endpoint_tags(&self) -> Vec<String>;
+    /// Provider-injected dynamic nodes as (tag, official
+    /// type name) pairs for the CommandServer outbound
+    /// snapshot (Phase 3g-2; ordering/sorting stays in
+    /// the service implementation).
+    fn dynamic_outbounds_info(&self) -> Vec<(String, String)>;
+    fn dynamic_endpoints_info(&self) -> Vec<(String, String)>;
     fn real_tag(&self, tag: &str) -> String;
     fn group_members(&self, tag: &str) -> Vec<String>;
     fn select(&self, group_tag: &str, member: &str) -> Result<(), CoreError>;
@@ -114,6 +120,14 @@ pub trait ServiceHost: Send + Sync {
     fn rule_disabled(&self, index: usize) -> bool;
     fn route_rule_uuid(&self, index: usize) -> Option<String>;
     fn toggle_rule_status(&self, uuid: &str) -> bool;
+    /// UI route-match diagnostics (Phase 3g-2): host
+    /// environment injection, rule condition matching and
+    /// the pass-outbound check, exactly as the live router
+    /// evaluates them.
+    fn with_host_environment(&self, target: &Target) -> Target;
+    fn rule_matches(&self, rule: &option::Rule, target: &Target) -> bool;
+    fn is_pass_outbound(&self, tag: &str) -> bool;
+    fn rule_set_loaded(&self, tag: &str) -> bool;
     fn rule_set_rule_count(&self, tag: &str) -> usize;
     fn rule_set_last_updated(&self, tag: &str) -> Option<SystemTime>;
     fn refresh_rule_set<'a>(&'a self, tag: &'a str) -> BoxFuture<'a, Result<(), CoreError>>;
@@ -168,6 +182,11 @@ pub trait ServiceHost: Send + Sync {
     fn stat_counter_existing(&self, name: &str) -> Option<Arc<AtomicU64>>;
     fn stats_counters_snapshot(&self) -> Vec<(String, Arc<AtomicU64>)>;
     // -- Dial / DNS exchange / HTTP client --
+    /// Routed dial through the live router (UI endpoint
+    /// probe / routed WARP transport, Phase 3g-2),
+    /// including the former Engine::dial scope and group
+    /// interruption registration.
+    fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BoxStream, CoreError>>;
     fn dial_detour<'a>(
         &'a self,
         detour: Option<&'a str>,
@@ -205,6 +224,13 @@ pub trait ServiceHost: Send + Sync {
         &'a self,
         query: &'a dns::Message,
         inbound: &'a str,
+    ) -> BoxFuture<'a, Result<dns::Message, CoreError>>;
+    /// UI DNS query (Phase 3g-2): exchange with the full
+    /// query context (forced server, cache bypass).
+    fn dns_exchange_ctx<'a>(
+        &'a self,
+        query: &'a dns::Message,
+        ctx: &'a dns::QueryCtx<'a>,
     ) -> BoxFuture<'a, Result<dns::Message, CoreError>>;
     fn resolve_http_client(
         &self,

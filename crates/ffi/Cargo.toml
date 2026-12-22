@@ -46,6 +46,9 @@ option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 proto = { path = "../proto", package = "sing-box-proto" }
 engine = { path = "../engine", package = "sing-box-engine" }
+# UI config-document transforms + routed WARP transport
+# (Phase 3g-2: service::ui / service::ui_runtime).
+service = { path = "../service", package = "sing-box-service" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 

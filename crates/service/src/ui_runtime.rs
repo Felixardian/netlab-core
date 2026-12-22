@@ -30,12 +30,20 @@
 //!   the ffi layer handing the task a fixed engine (a reload
 //!   creates a new engine, the task keeps the old one until it
 //!   finishes or is closed — Go cancels on instance change).
+//!
+//! Phase 3g-2 (docs/architecture-phase3-audit.md §4/§5.3,
+//! Phase 0 freeze §3): this runtime diagnostics surface
+//! lives in the service domain as `ServiceManager`
+//! methods, consuming dns/route/group/dial state through
+//! the [`crate::host::ServiceHost`] service context and
+//! the injected configuration snapshot; request/response
+//! JSON shapes and error wording are unchanged.
 
-use crate::ui_nodes::{
+use crate::manager::ServiceManager;
+use crate::ui::{
     parse_target_url_pub, parse_url_pub, read_http_response_pub, request_bytes_pub, HttpRequest,
     HttpResponse, HttpTransport, NetError,
 };
-use crate::Engine;
 use common::{msg, CoreError, Target};
 use dns::{Message, QueryCtx, Record};
 use option::RuleAction;
@@ -335,7 +343,7 @@ fn raw_message(message: &Message) -> String {
     out
 }
 
-impl Engine {
+impl ServiceManager {
     fn dns_server_type_name(&self, tag: &str) -> Option<String> {
         self.options
             .dns
@@ -414,10 +422,12 @@ impl Engine {
             server_log_tag: None,
         };
         let start = Instant::now();
-        let response =
-            tokio::time::timeout(Duration::from_secs(5), self.dns_exchange_ctx(&query, &ctx))
-                .await
-                .map_err(|_| msg("DNS query timed out"))??;
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.host().dns_exchange_ctx(&query, &ctx),
+        )
+        .await
+        .map_err(|_| msg("DNS query timed out"))??;
         let duration_ms = start.elapsed().as_millis() as i64;
         let mut result = Map::new();
         result.insert("domain".into(), json!(domain));
@@ -678,7 +688,7 @@ fn parse_probe_target(
 // ---------------------------------------------------------------------
 // ui_route_match.go TestUIRouteMatch
 
-impl Engine {
+impl ServiceManager {
     fn outbound_type_of(&self, tag: &str) -> Option<String> {
         self.outbounds_info()
             .into_iter()
@@ -776,7 +786,8 @@ impl Engine {
         if req_bool(&request, "resolveDns") && parsed.addr.is_none() {
             match tokio::time::timeout(
                 Duration::from_secs(2),
-                self.resolve_domain(&parsed.host, None, None, "", false),
+                self.host()
+                    .resolve_domain(&parsed.host, None, None, "", false),
             )
             .await
             {
@@ -793,7 +804,7 @@ impl Engine {
                 _ => {}
             }
         }
-        let target = self.with_host_environment(&target);
+        let target = self.host().with_host_environment(&target);
         let total_rules = self.options.route.rules.len();
         let mut steps: Vec<Value> = Vec::new();
         let mut matched_index: i64 = -1;
@@ -803,16 +814,16 @@ impl Engine {
         let mut selected_outbound = String::new();
         let mut current = target.clone();
         for (index, rule) in self.options.route.rules.iter().enumerate() {
-            if self.rule_disabled(index) {
+            if self.host().rule_disabled(index) {
                 continue;
             }
-            if !self.rule_matches(rule, &current) {
+            if !self.host().rule_matches(rule, &current) {
                 continue;
             }
             let (kind, text, outbound, is_final) = match rule.action() {
                 RuleAction::Route { outbound, .. } => {
                     // pass continues matching in the live router.
-                    if self.is_pass_outbound(outbound) {
+                    if self.host().is_pass_outbound(outbound) {
                         continue;
                     }
                     (
@@ -899,7 +910,7 @@ impl Engine {
         }
         if matched_index < 0 {
             action_type = "default".into();
-            let default_tag = self.default_outbound_tag();
+            let default_tag = self.host().default_outbound_tag();
             if default_tag.is_empty() {
                 action_text = "default".into();
             } else {
@@ -1040,7 +1051,7 @@ fn cert_json(der: &[u8], chain_length: usize) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-impl Engine {
+impl ServiceManager {
     /// `ProbeUIEndpoint`.
     pub async fn ui_probe_endpoint(
         self: &Arc<Self>,
@@ -1097,7 +1108,8 @@ impl Engine {
             let dns_start = Instant::now();
             if let Ok(Ok(addrs)) = tokio::time::timeout(
                 Duration::from_secs(3),
-                self.resolve_domain(&parsed.host, None, None, "", false),
+                self.host()
+                    .resolve_domain(&parsed.host, None, None, "", false),
             )
             .await
             {
@@ -1171,10 +1183,10 @@ impl Engine {
         let tcp_start = Instant::now();
         let dial = async {
             if requested.is_empty() {
-                self.dial(&target).await
+                self.host().dial(&target).await
             } else {
-                let leaf = self.resolve_group_network(&requested, 0, "tcp")?;
-                self.dial_leaf(&leaf, &target, 0).await
+                let leaf = self.host().resolve_group_network(&requested, 0, "tcp")?;
+                self.host().dial_leaf(&leaf, &target, 0).await
             }
         };
         let stream = match tokio::time::timeout(timeout, dial).await {
@@ -1406,15 +1418,20 @@ impl Engine {
 /// the device network. Blocking: the caller runs it on a thread
 /// outside the runtime and passes the runtime handle.
 pub struct RoutedHttpTransport {
-    engine: Arc<Engine>,
+    /// Host contract held strong for the transport's
+    /// lifetime, preserving the former `Arc<Engine>`
+    /// keep-alive (a reload creates a new engine, the
+    /// task keeps the old one until it finishes or is
+    /// closed).
+    host: Arc<dyn crate::host::ServiceHost>,
     runtime: tokio::runtime::Handle,
     pub body_limit: usize,
 }
 
 impl RoutedHttpTransport {
-    pub fn new(engine: Arc<Engine>, runtime: tokio::runtime::Handle) -> Self {
+    pub fn new(manager: Arc<ServiceManager>, runtime: tokio::runtime::Handle) -> Self {
         RoutedHttpTransport {
-            engine,
+            host: manager.host(),
             runtime,
             body_limit: 1 << 20,
         }
@@ -1431,7 +1448,7 @@ impl HttpTransport for RoutedHttpTransport {
             return Err(NetError::Cancelled);
         }
         let (host, port, scheme, _) = parse_url_pub(&request.url).ok_or(NetError::Failed)?;
-        let engine = self.engine.clone();
+        let svc_host = self.host.clone();
         let request = request.clone();
         let limit = self.body_limit;
         let cancelled = cancelled.load(Ordering::SeqCst);
@@ -1446,7 +1463,7 @@ impl HttpTransport for RoutedHttpTransport {
                 inbound: "sbr-probe".into(),
                 meta: Default::default(),
             };
-            let mut stream = engine.dial(&target).await.map_err(|_| NetError::Failed)?;
+            let mut stream = svc_host.dial(&target).await.map_err(|_| NetError::Failed)?;
             if scheme == "https" {
                 let tls = option::TlsOptions {
                     enabled: true,
@@ -1457,7 +1474,7 @@ impl HttpTransport for RoutedHttpTransport {
                     .await
                     .map_err(|_| NetError::Failed)?;
             }
-            let parsed = crate::ui_nodes::parsed_url_for(&request.url).ok_or(NetError::Failed)?;
+            let parsed = crate::ui::parsed_url_for(&request.url).ok_or(NetError::Failed)?;
             let bytes = request_bytes_pub(&request, &parsed);
             stream
                 .write_all(&bytes)
@@ -1529,172 +1546,5 @@ fn go_cipher_suite_name(suite: rustls::CipherSuite) -> &'static str {
             "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
         }
         _ => "TLS_UNKNOWN",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn engine(config: &str) -> Arc<Engine> {
-        Engine::new(option::parse(config).unwrap())
-    }
-
-    fn block_on<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(future)
-    }
-
-    #[test]
-    fn dns_transports_query_and_clear() {
-        // ui_dns_lookup.go shapes; hosts predefined answers.
-        let engine = engine(
-            r#"{
-              "dns": {"servers": [
-                {"type": "hosts", "tag": "hosts", "predefined": {"example.com": ["192.0.2.1", "2001:db8::1"]}},
-                {"type": "local", "tag": "local"}
-              ], "final": "hosts"},
-              "outbounds": [{"type": "direct", "tag": "direct"}]
-            }"#,
-        );
-        let transports: Value = serde_json::from_str(&engine.ui_list_dns_transports()).unwrap();
-        assert_eq!(transports["transports"][0]["tag"], "hosts");
-        assert_eq!(transports["transports"][0]["type"], "hosts");
-        assert_eq!(transports["transports"][0]["isDefault"], true);
-        assert_eq!(transports["transports"][1]["isDefault"], false);
-        let result = block_on(
-            engine.ui_query_dns(r#"{"domain":"https://Example.COM/path","recordType":"a"}"#),
-        )
-        .unwrap();
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["domain"], "example.com");
-        assert_eq!(result["recordType"], "A");
-        assert_eq!(result["rcode"], "NOERROR");
-        assert_eq!(result["answers"][0]["value"], "192.0.2.1");
-        assert_eq!(result["answers"][0]["type"], "A");
-        assert!(result["raw"].as_str().unwrap().contains("ANSWER SECTION"));
-        // Explicit server + unknown server / record type errors.
-        let result =
-            block_on(engine.ui_query_dns(r#"{"domain":"example.com","server":"hosts"}"#)).unwrap();
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["server"], "hosts");
-        assert_eq!(result["serverType"], "hosts");
-        assert!(
-            block_on(engine.ui_query_dns(r#"{"domain":"example.com","server":"nope"}"#))
-                .unwrap_err()
-                .to_string()
-                .contains("DNS server not found")
-        );
-        assert!(
-            block_on(engine.ui_query_dns(r#"{"domain":"example.com","recordType":"BOGUS"}"#))
-                .is_err()
-        );
-        assert!(block_on(engine.ui_query_dns(r#"{"domain":""}"#)).is_err());
-        engine.ui_clear_dns_cache();
-    }
-
-    #[test]
-    fn route_match_steps_and_default() {
-        // ui_route_match.go: first final rule wins, steps list
-        // non-terminal actions, default when nothing matches.
-        let engine = engine(
-            r#"{
-              "dns": {"servers": [{"type": "local", "tag": "local"}]},
-              "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080}],
-              "outbounds": [
-                {"type": "direct", "tag": "direct"},
-                {"type": "block", "tag": "block"},
-                {"type": "selector", "tag": "proxy", "outbounds": ["direct", "block"], "default": "direct"}
-              ],
-              "route": {"rules": [
-                {"domain_suffix": ["example.com"], "action": "route", "outbound": "proxy"},
-                {"ip_cidr": ["192.0.2.0/24"], "action": "reject"}
-              ], "final": "direct"}
-            }"#,
-        );
-        let result =
-            block_on(engine.ui_test_route_match(r#"{"target":"https://www.example.com/"}"#))
-                .unwrap();
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["domain"], "www.example.com");
-        assert_eq!(result["port"], 443);
-        assert_eq!(result["protocol"], "tls");
-        assert_eq!(result["matchedIndex"], 0);
-        assert_eq!(result["actionType"], "route");
-        assert_eq!(result["outbound"], "proxy");
-        assert_eq!(result["outboundType"], "selector");
-        assert_eq!(result["outboundChain"][0]["tag"], "proxy");
-        assert_eq!(result["outboundChain"][1]["tag"], "direct");
-        assert_eq!(result["totalRules"], 2);
-        let result =
-            block_on(engine.ui_test_route_match(r#"{"target":"192.0.2.9:8080"}"#)).unwrap();
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["matchedIndex"], 1);
-        assert_eq!(result["actionType"], "reject");
-        let result = block_on(engine.ui_test_route_match(r#"{"target":"other.org"}"#)).unwrap();
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["matchedIndex"], -1);
-        assert_eq!(result["actionType"], "default");
-        assert_eq!(result["outbound"], "direct");
-        assert!(block_on(engine.ui_test_route_match(r#"{"target":""}"#)).is_err());
-        assert!(
-            block_on(engine.ui_test_route_match(r#"{"target":"x.org","network":"icmp"}"#)).is_err()
-        );
-    }
-
-    #[test]
-    fn probe_http_loopback_and_tcp() {
-        // ui_endpoint_probe.go against a loopback HTTP server
-        // through the direct outbound.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                std::thread::spawn(move || {
-                    use std::io::{Read, Write};
-                    let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf);
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 204 No Content\r\nServer: probe-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                });
-            }
-        });
-        let engine = engine(
-            r#"{
-              "dns": {"servers": [{"type": "local", "tag": "local"}]},
-              "outbounds": [{"type": "direct", "tag": "direct"}],
-              "route": {"final": "direct"}
-            }"#,
-        );
-        let request = format!(r#"{{"target":"http://127.0.0.1:{}/health"}}"#, addr.port());
-        let result = block_on(engine.ui_probe_endpoint(&request)).unwrap();
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["success"], true, "{result}");
-        assert_eq!(result["mode"], "http");
-        assert_eq!(result["httpStatus"], 204);
-        assert_eq!(result["httpServer"], "probe-test");
-        assert_eq!(result["outbound"], "direct");
-        let request = format!(r#"{{"target":"127.0.0.1:{}","mode":"tcp"}}"#, addr.port());
-        let result = block_on(engine.ui_probe_endpoint(&request)).unwrap();
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["success"], true, "{result}");
-        // Closed port: stage tcp, success false, no error return.
-        let request = r#"{"target":"127.0.0.1:1","mode":"tcp","timeoutMs":1000}"#;
-        let result = block_on(engine.ui_probe_endpoint(request)).unwrap();
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["success"], false);
-        assert_eq!(result["stage"], "tcp");
-        assert!(block_on(engine.ui_probe_endpoint(r#"{"target":""}"#)).is_err());
-        assert!(
-            block_on(engine.ui_probe_endpoint(r#"{"target":"x.org","outbound":"nope"}"#))
-                .unwrap_err()
-                .to_string()
-                .contains("outbound not found")
-        );
     }
 }

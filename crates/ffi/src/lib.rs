@@ -69,8 +69,7 @@
 #[cfg(any(target_os = "android", sbffi_jni_check))]
 mod jni;
 
-use ::platform::ConnectionOwner;
-use adapter::{PacketChannel, TunPlatform};
+use adapter::{ConnectionOwner, PacketChannel, TunPlatform};
 use common::{CoreError, HostEnvironment, LogLevel};
 use engine::Engine;
 use option::TunOptions;

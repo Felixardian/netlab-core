@@ -50,10 +50,10 @@ pub struct Engine {
     /// and prechecks the startup config files, then
     /// `config_reload_notify` wakes the run loop like SIGHUP
     /// (route/router.go Reload -> reloadChan).
-    pub(crate) config_reload_checker: Mutex<Option<host::ConfigReloadChecker>>,
+    pub(crate) config_reload_checker: Mutex<Option<adapter::ConfigReloadChecker>>,
     pub(crate) config_reload_notify: Arc<tokio::sync::Notify>,
-    pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
-    pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
+    pub(crate) clash_mode_hook: Mutex<Option<adapter::ClashModeHook>>,
+    pub(crate) select_hook: Mutex<Option<adapter::SelectHook>>,
 }
 
 /// proto_cache domain state (Phase 3a; 11 fields).
@@ -91,8 +91,8 @@ pub(crate) struct PlatformState {
     /// Applied `set_system_proxy` guards (mixed/http inbounds,
     /// IN-17); restored in reverse order on stop/drop.
     pub(crate) system_proxies: Mutex<Vec<system_proxy::SystemProxyGuard>>,
-    pub(crate) owner_finder: Mutex<Option<host::OwnerFinder>>,
-    pub(crate) owner_cache: Mutex<HashMap<host::OwnerCacheKey, host::OwnerCacheValue>>,
+    pub(crate) owner_finder: Mutex<Option<adapter::OwnerFinder>>,
+    pub(crate) owner_cache: Mutex<HashMap<adapter::OwnerCacheKey, adapter::OwnerCacheValue>>,
 }
 
 // Group connection interruption types and the

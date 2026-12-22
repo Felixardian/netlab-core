@@ -603,33 +603,6 @@ fn detect_default_interface() -> Option<String> {
     None
 }
 
-/// `experimental/libbox/platform.go` `ConnectionOwner`, consumed by
-/// `route/rule/rule_item_process*.go` / `rule_item_package_name.go`).
-#[derive(Debug, Clone, Default)]
-pub struct ConnectionOwner {
-    pub user_id: i32,
-    pub user_name: String,
-    pub process_path: String,
-    pub package_names: Vec<String>,
-}
-
-impl ConnectionOwner {
-    /// Process name derived from the path basename, as upstream
-    /// process search reports both name and path.
-    pub fn process_name(&self) -> Option<String> {
-        let base = self
-            .process_path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default();
-        if base.is_empty() {
-            None
-        } else {
-            Some(base.to_string())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

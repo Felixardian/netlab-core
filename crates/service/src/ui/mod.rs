@@ -14,6 +14,11 @@
 //! editing half). Reimplemented from those files' logic; test
 //! vectors come from the matching `*_test.go`.
 //!
+//! Phase 3g-2 (Phase 0 freeze §3): configuration-document
+//! transforms with no runtime state, moved whole from the
+//! engine into the service domain's `ui` module; the ffi
+//! crate consumes them as `service::ui::*`.
+//!
 //! Documents are edited as ordered values, so key order, fields
 //! unknown to this code and integers beyond float64 precision reach
 //! the core unchanged. The JSON reader accepts the comments and

@@ -572,7 +572,7 @@ pub enum NetError {
 
 /// Injectable HTTP transport: tests mock it, production uses
 /// [`DirectHttpTransport`] (service stopped) or the routed
-/// transport in `engine::ui_runtime` (service running).
+/// transport in `crate::ui_runtime` (service running).
 pub trait HttpTransport: Send + Sync {
     fn round_trip(
         &self,

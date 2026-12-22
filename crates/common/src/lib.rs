@@ -31,7 +31,7 @@ pub use stream::{
 };
 
 /// Standard base64 (RFC 4648, padded). Moved here from the
-/// removed MitM processing module; ui_nodes still needs it.
+/// removed MitM processing module; the service ui transforms still need it.
 pub fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

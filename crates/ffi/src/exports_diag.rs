@@ -288,13 +288,14 @@ pub(crate) unsafe fn impl_service_ui_warp_task_create(
         return fail(err_out, SBFFI_INVALID, "null out_task argument");
     }
     with_running_engine(service, err_out, std::ptr::null_mut(), |engine, runtime| {
-        let transport = Arc::new(engine::ui_runtime::RoutedHttpTransport::new(
-            engine, runtime,
+        let transport = Arc::new(::service::ui_runtime::RoutedHttpTransport::new(
+            engine.service_manager().clone(),
+            runtime,
         ));
         let task = Box::new(SbWarpTask {
-            task: Arc::new(engine::ui_nodes::WarpTask::with_transport(
+            task: Arc::new(::service::ui::WarpTask::with_transport(
                 transport,
-                engine::ui_nodes::WARP_API,
+                ::service::ui::WARP_API,
             )),
         });
         // SAFETY: out_task is a valid SbWarpTask**.

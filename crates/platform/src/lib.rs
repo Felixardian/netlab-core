@@ -22,6 +22,6 @@ pub use platform::{
     set_auto_detect_interface, set_bind_interface, set_default_interface, set_default_mark,
     set_host_interfaces, set_network_namespace_paths, set_socket_mark, set_socket_protector,
     set_vpn_lifecycle, set_vpn_starting_wait_timeout, socket_protector,
-    update_network_namespace_path, vpn_lifecycle, ConnectionOwner, DefaultInterface, HostInterface,
-    SocketProtector, VpnLifecycle, VpnProtectState,
+    update_network_namespace_path, vpn_lifecycle, DefaultInterface, HostInterface, SocketProtector,
+    VpnLifecycle, VpnProtectState,
 };

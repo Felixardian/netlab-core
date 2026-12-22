@@ -37,7 +37,7 @@ pub(crate) unsafe fn impl_ui_set_lan_proxy_enabled(
         Ok(config) => ui_string(
             out,
             err_out,
-            engine::ui_nodes::set_lan_proxy_enabled(&config, enabled != 0, initial_port),
+            ::service::ui::set_lan_proxy_enabled(&config, enabled != 0, initial_port),
         ),
         Err(message) => fail(err_out, SBFFI_INVALID, message),
     })
@@ -63,7 +63,7 @@ pub(crate) unsafe fn impl_ui_read_lan_proxy_listeners(
         ui_string(
             out,
             err_out,
-            engine::ui_nodes::read_lan_proxy_listeners(&config, &addresses),
+            ::service::ui::read_lan_proxy_listeners(&config, &addresses),
         )
     })
 }
@@ -78,7 +78,7 @@ pub(crate) unsafe fn impl_ui_remove_retired_capture_options(
         Ok(config) => ui_string(
             out,
             err_out,
-            engine::ui_nodes::remove_retired_capture_options(&config),
+            ::service::ui::remove_retired_capture_options(&config),
         ),
         Err(message) => fail(err_out, SBFFI_INVALID, message),
     })
@@ -107,7 +107,7 @@ pub(crate) unsafe fn impl_ui_decode_profile_content(
         ui_string(
             out,
             err_out,
-            engine::ui_nodes::decode_profile_content(bytes).map(|content| content.to_json()),
+            ::service::ui::decode_profile_content(bytes).map(|content| content.to_json()),
         )
     })
 }
@@ -115,7 +115,7 @@ pub(crate) unsafe fn impl_ui_decode_profile_content(
 /// Opaque WARP registration task (libbox
 /// `UIWARPRegistrationTask`).
 pub struct SbWarpTask {
-    pub(crate) task: Arc<engine::ui_nodes::WarpTask>,
+    pub(crate) task: Arc<::service::ui::WarpTask>,
 }
 
 /// libbox `NewUIWARPRegistrationTask` (direct/device network;
@@ -131,7 +131,7 @@ pub(crate) unsafe fn impl_ui_warp_task_create(
             return fail(err_out, SBFFI_INVALID, "null out_task argument");
         }
         let task = Box::new(SbWarpTask {
-            task: Arc::new(engine::ui_nodes::WarpTask::new_direct()),
+            task: Arc::new(::service::ui::WarpTask::new_direct()),
         });
         // SAFETY: out_task is a valid SbWarpTask** per contract.
         unsafe { *out_task = Box::into_raw(task) };
@@ -207,7 +207,7 @@ pub(crate) unsafe fn impl_ui_warp_task_destroy(task: *mut SbWarpTask) {
 
 /// Opaque HTTP task (libbox `UIHTTPTask`).
 pub struct SbHttpTask {
-    pub(crate) task: Arc<engine::ui_nodes::HttpTask>,
+    pub(crate) task: Arc<::service::ui::HttpTask>,
 }
 
 /// libbox `NewUIHTTPTask` (direct/device network).
@@ -220,7 +220,7 @@ pub(crate) unsafe fn impl_ui_http_task_create(
             return fail(err_out, SBFFI_INVALID, "null out_task argument");
         }
         let task = Box::new(SbHttpTask {
-            task: Arc::new(engine::ui_nodes::HttpTask::new_direct()),
+            task: Arc::new(::service::ui::HttpTask::new_direct()),
         });
         // SAFETY: out_task is a valid SbHttpTask** per contract.
         unsafe { *out_task = Box::into_raw(task) };

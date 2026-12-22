@@ -23,9 +23,11 @@
 //! engine_tunnel.rs, proto keeps the TUN inbound thin
 //! shell). Service runtimes, clash_api/cache_file/
 //! NTP/v2ray_api/observability and certificate
-//! providers: crates/service (Phase 3g-1; engine
-//! assembly in engine_service.rs, ui_nodes/
-//! ui_runtime/host stay here for Phase 3g-2). Group
+//! providers, UI config-document transforms, CommandServer
+//! ui_* diagnostics and host snapshots: crates/service
+//! (Phase 3g-1/3g-2; engine assembly + host-hook registry
+//! in engine_service.rs, contract records in
+//! adapter::host). Group
 //! selection switching
 //! interrupts existing connections per common/interrupt
 //! (internal always, external only with
@@ -35,15 +37,12 @@
 
 #[cfg(target_os = "linux")]
 pub mod auto_redirect;
-pub mod host;
 pub mod inbounds;
 #[cfg(target_os = "linux")]
 pub mod linux_tun;
 pub mod netns;
 pub mod system_proxy;
 pub mod tor;
-pub mod ui_nodes;
-pub mod ui_runtime;
 
 pub use adapter::RouteDecision;
 

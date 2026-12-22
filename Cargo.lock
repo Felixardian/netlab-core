@@ -5176,6 +5176,7 @@ dependencies = [
  "sing-box-platform",
  "sing-box-proto",
  "sing-box-runtime",
+ "sing-box-service",
  "tokio",
 ]
 
@@ -5365,6 +5366,7 @@ dependencies = [
  "regex",
  "rustls",
  "serde_json",
+ "serde_yaml",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "sing-box-adapter",
@@ -5375,6 +5377,7 @@ dependencies = [
  "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
+ "sing-box-proto",
  "sing-box-runtime",
  "sing-box-tls",
  "sing-box-tunnel",

@@ -21,12 +21,17 @@
 //!   (experimental/cachefile, audit §3 service
 //!   inventory).
 //!
-//! Phase 3g-1 assembly (docs/architecture-phase3-
-//! audit.md §4/§5.3/§6): service_runtime, services,
-//! cert_provider and bbolt plus the ServiceState
-//! fields moved whole into this crate as
-//! [`ServiceManager`]; ui_nodes/ui_runtime/host stay
-//! in the engine for Phase 3g-2. The engine is the
+//! Phase 3g-1/3g-2 assembly (docs/architecture-phase3-
+//! audit.md §4/§5.3/§6, Phase 0 freeze §3):
+//! service_runtime, services, cert_provider and bbolt
+//! plus the ServiceState fields moved whole into this
+//! crate as [`ServiceManager`] (3g-1); the UI
+//! config-document transforms ([`ui`], no runtime
+//! state), the CommandServer ui_* runtime diagnostics
+//! ([`ui_runtime`]) and the CommandServer snapshot
+//! implementation (`command`) followed in 3g-2, with
+//! the host contract records/callbacks in
+//! `adapter::host`. The engine is the
 //! composition root: it injects the configuration
 //! snapshot, shared logger/scope handles and initial
 //! clash mode at construction, then itself weakly as
@@ -47,10 +52,13 @@
 
 pub mod bbolt;
 pub mod cert_provider;
+mod command;
 pub mod host;
 pub mod manager;
 pub mod service_runtime;
 pub mod services;
+pub mod ui;
+pub mod ui_runtime;
 
 pub use host::ServiceHost;
 pub use manager::ServiceManager;

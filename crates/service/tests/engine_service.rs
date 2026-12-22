@@ -1103,3 +1103,171 @@ async fn origin_ca_obtain_against_mock() {
     assert!(key_pem.contains("BEGIN PRIVATE KEY"));
     assert!(seen_auth.lock().unwrap().contains("Bearer test-token"));
 }
+
+// Phase 3g-2: CommandServer ui_* runtime diagnostics
+// tests, moved from the former engine ui_runtime unit
+// tests; they drive the service manager of a full
+// engine (host kept alive alongside).
+
+fn ui_engine(config: &str) -> (Arc<Engine>, Arc<ServiceManager>) {
+    let host = Engine::new(option::parse(config).unwrap());
+    let manager = host.service_manager().clone();
+    (host, manager)
+}
+
+fn ui_block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[test]
+fn ui_runtime_dns_transports_query_and_clear() {
+    // ui_dns_lookup.go shapes; hosts predefined answers.
+    let (_host_engine, engine) = ui_engine(
+        r#"{
+          "dns": {"servers": [
+            {"type": "hosts", "tag": "hosts", "predefined": {"example.com": ["192.0.2.1", "2001:db8::1"]}},
+            {"type": "local", "tag": "local"}
+          ], "final": "hosts"},
+          "outbounds": [{"type": "direct", "tag": "direct"}]
+        }"#,
+    );
+    let transports: Value = serde_json::from_str(&engine.ui_list_dns_transports()).unwrap();
+    assert_eq!(transports["transports"][0]["tag"], "hosts");
+    assert_eq!(transports["transports"][0]["type"], "hosts");
+    assert_eq!(transports["transports"][0]["isDefault"], true);
+    assert_eq!(transports["transports"][1]["isDefault"], false);
+    let result = ui_block_on(
+        engine.ui_query_dns(r#"{"domain":"https://Example.COM/path","recordType":"a"}"#),
+    )
+    .unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["domain"], "example.com");
+    assert_eq!(result["recordType"], "A");
+    assert_eq!(result["rcode"], "NOERROR");
+    assert_eq!(result["answers"][0]["value"], "192.0.2.1");
+    assert_eq!(result["answers"][0]["type"], "A");
+    assert!(result["raw"].as_str().unwrap().contains("ANSWER SECTION"));
+    // Explicit server + unknown server / record type errors.
+    let result =
+        ui_block_on(engine.ui_query_dns(r#"{"domain":"example.com","server":"hosts"}"#)).unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["server"], "hosts");
+    assert_eq!(result["serverType"], "hosts");
+    assert!(
+        ui_block_on(engine.ui_query_dns(r#"{"domain":"example.com","server":"nope"}"#))
+            .unwrap_err()
+            .to_string()
+            .contains("DNS server not found")
+    );
+    assert!(
+        ui_block_on(engine.ui_query_dns(r#"{"domain":"example.com","recordType":"BOGUS"}"#))
+            .is_err()
+    );
+    assert!(ui_block_on(engine.ui_query_dns(r#"{"domain":""}"#)).is_err());
+    engine.ui_clear_dns_cache();
+}
+
+#[test]
+fn ui_runtime_route_match_steps_and_default() {
+    // ui_route_match.go: first final rule wins, steps list
+    // non-terminal actions, default when nothing matches.
+    let (_host_engine, engine) = ui_engine(
+        r#"{
+          "dns": {"servers": [{"type": "local", "tag": "local"}]},
+          "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080}],
+          "outbounds": [
+            {"type": "direct", "tag": "direct"},
+            {"type": "block", "tag": "block"},
+            {"type": "selector", "tag": "proxy", "outbounds": ["direct", "block"], "default": "direct"}
+          ],
+          "route": {"rules": [
+            {"domain_suffix": ["example.com"], "action": "route", "outbound": "proxy"},
+            {"ip_cidr": ["192.0.2.0/24"], "action": "reject"}
+          ], "final": "direct"}
+        }"#,
+    );
+    let result =
+        ui_block_on(engine.ui_test_route_match(r#"{"target":"https://www.example.com/"}"#))
+            .unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["domain"], "www.example.com");
+    assert_eq!(result["port"], 443);
+    assert_eq!(result["protocol"], "tls");
+    assert_eq!(result["matchedIndex"], 0);
+    assert_eq!(result["actionType"], "route");
+    assert_eq!(result["outbound"], "proxy");
+    assert_eq!(result["outboundType"], "selector");
+    assert_eq!(result["outboundChain"][0]["tag"], "proxy");
+    assert_eq!(result["outboundChain"][1]["tag"], "direct");
+    assert_eq!(result["totalRules"], 2);
+    let result = ui_block_on(engine.ui_test_route_match(r#"{"target":"192.0.2.9:8080"}"#)).unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["matchedIndex"], 1);
+    assert_eq!(result["actionType"], "reject");
+    let result = ui_block_on(engine.ui_test_route_match(r#"{"target":"other.org"}"#)).unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["matchedIndex"], -1);
+    assert_eq!(result["actionType"], "default");
+    assert_eq!(result["outbound"], "direct");
+    assert!(ui_block_on(engine.ui_test_route_match(r#"{"target":""}"#)).is_err());
+    assert!(
+        ui_block_on(engine.ui_test_route_match(r#"{"target":"x.org","network":"icmp"}"#)).is_err()
+    );
+}
+
+#[test]
+fn ui_runtime_probe_http_loopback_and_tcp() {
+    // ui_endpoint_probe.go against a loopback HTTP server
+    // through the direct outbound.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nServer: probe-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            });
+        }
+    });
+    let (_host_engine, engine) = ui_engine(
+        r#"{
+          "dns": {"servers": [{"type": "local", "tag": "local"}]},
+          "outbounds": [{"type": "direct", "tag": "direct"}],
+          "route": {"final": "direct"}
+        }"#,
+    );
+    let request = format!(r#"{{"target":"http://127.0.0.1:{}/health"}}"#, addr.port());
+    let result = ui_block_on(engine.ui_probe_endpoint(&request)).unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["mode"], "http");
+    assert_eq!(result["httpStatus"], 204);
+    assert_eq!(result["httpServer"], "probe-test");
+    assert_eq!(result["outbound"], "direct");
+    let request = format!(r#"{{"target":"127.0.0.1:{}","mode":"tcp"}}"#, addr.port());
+    let result = ui_block_on(engine.ui_probe_endpoint(&request)).unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["success"], true, "{result}");
+    // Closed port: stage tcp, success false, no error return.
+    let request = r#"{"target":"127.0.0.1:1","mode":"tcp","timeoutMs":1000}"#;
+    let result = ui_block_on(engine.ui_probe_endpoint(request)).unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["success"], false);
+    assert_eq!(result["stage"], "tcp");
+    assert!(ui_block_on(engine.ui_probe_endpoint(r#"{"target":""}"#)).is_err());
+    assert!(
+        ui_block_on(engine.ui_probe_endpoint(r#"{"target":"x.org","outbound":"nope"}"#))
+            .unwrap_err()
+            .to_string()
+            .contains("outbound not found")
+    );
+}

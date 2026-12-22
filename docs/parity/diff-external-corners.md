@@ -225,7 +225,7 @@ Official (SBR ui_nodes): vmess JSON links map `net` grpc/quic/
 tcp(+http header)/ws/h2/http/xhttp etc. onto transports
 (`experimental/libbox/ui_nodes_scheme.go`, `ui_nodes_link.go` tests
 cover grpc).
-Rust: the ui_nodes path mirrors this (`crates/engine/src/ui_nodes/scheme.rs`
+Rust: the ui_nodes path mirrors this (`crates/service/src/ui/scheme.rs`
 vmess_json handles grpc/quic/tcp/ws/xhttp mapping into link_node),
 but the provider subscription link parser
 (`crates/option/src/provider.rs`) accepts only `""`/`tcp`/`ws` and errors

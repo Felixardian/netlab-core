@@ -331,8 +331,8 @@ yet and must not be assumed:
   `RecordScreenState`/`ResetNetwork`/`NeedWIFIState`/
   `NeedFindProcess` (host drives refresh explicitly).
 - SBR `ui_*.go` batches 1, 2, 3a and 3b (runtime diagnostics)
-  are ported; see `crates/engine/src/ui_nodes/` and
-  `crates/engine/src/ui_runtime.rs`. The MitM/modules/scripts runtime
+  are ported; see `crates/service/src/ui/` and
+  `crates/service/src/ui_runtime.rs`. The MitM/modules/scripts runtime
   was removed 2026-12-20: `sbffi_mitm_generate_ca`,
   `sbffi_ui_generate_capture_ca`, `sbffi_describe_module`,
   `sbffi_module_panels` and `sbffi_run_script_task` fail

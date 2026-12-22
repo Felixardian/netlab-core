@@ -40,7 +40,7 @@ pub(crate) unsafe fn impl_ui_default_config(
     err_out: *mut *mut c_char,
 ) -> i32 {
     guard(err_out, || {
-        write_out(out, engine::ui_nodes::default_config());
+        write_out(out, ::service::ui::default_config());
         SBFFI_OK
     })
 }
@@ -53,7 +53,7 @@ pub(crate) unsafe fn impl_ui_parse_nodes(
     err_out: *mut *mut c_char,
 ) -> i32 {
     guard(err_out, || match cstr_to_string(content) {
-        Ok(content) => ui_string(out, err_out, engine::ui_nodes::parse_nodes(&content)),
+        Ok(content) => ui_string(out, err_out, ::service::ui::parse_nodes(&content)),
         Err(message) => fail(err_out, SBFFI_INVALID, message),
     })
 }
@@ -72,7 +72,7 @@ pub(crate) unsafe fn impl_ui_add_config_nodes(
             (Ok(config), Ok(nodes)) => (config, nodes),
             (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
         };
-        match engine::ui_nodes::add_config_nodes(&config, &nodes, default_profile != 0) {
+        match ::service::ui::add_config_nodes(&config, &nodes, default_profile != 0) {
             Ok(update) => {
                 let text = json!({
                     "config": update.config,
@@ -111,7 +111,7 @@ pub(crate) unsafe fn impl_ui_set_config_node(
         ui_string(
             out,
             err_out,
-            engine::ui_nodes::set_config_node(&config, &tag, &node),
+            ::service::ui::set_config_node(&config, &tag, &node),
         )
     })
 }
@@ -132,7 +132,7 @@ pub(crate) unsafe fn impl_ui_remove_config_nodes(
         ui_string(
             out,
             err_out,
-            engine::ui_nodes::remove_config_nodes(&config, &tags, default_profile != 0),
+            ::service::ui::remove_config_nodes(&config, &tags, default_profile != 0),
         )
     })
 }
@@ -152,7 +152,7 @@ pub(crate) unsafe fn impl_ui_preserve_config_nodes(
         ui_string(
             out,
             err_out,
-            engine::ui_nodes::preserve_config_nodes(&previous, &edited),
+            ::service::ui::preserve_config_nodes(&previous, &edited),
         )
     })
 }
@@ -182,7 +182,7 @@ pub(crate) unsafe fn impl_ui_apply_subscription_nodes(
                 return fail(err_out, SBFFI_INVALID, message)
             }
         };
-        match engine::ui_nodes::apply_subscription_nodes(
+        match ::service::ui::apply_subscription_nodes(
             &config,
             &subscription,
             &previous_tags,
@@ -220,7 +220,7 @@ pub(crate) unsafe fn impl_ui_retain_subscription_nodes(
         ui_string(
             out,
             err_out,
-            engine::ui_nodes::retain_subscription_nodes(&config, &tags),
+            ::service::ui::retain_subscription_nodes(&config, &tags),
         )
     })
 }
@@ -249,7 +249,7 @@ pub(crate) unsafe fn impl_ui_apply_provider_subscription(
         ui_string(
             out,
             err_out,
-            engine::ui_nodes::apply_provider_subscription(&config, &provider, &groups),
+            ::service::ui::apply_provider_subscription(&config, &provider, &groups),
         )
     })
 }
@@ -269,7 +269,7 @@ pub(crate) unsafe fn impl_ui_remove_provider_subscription(
         ui_string(
             out,
             err_out,
-            engine::ui_nodes::remove_provider_subscription(&config, &tag),
+            ::service::ui::remove_provider_subscription(&config, &tag),
         )
     })
 }
@@ -282,11 +282,7 @@ pub(crate) unsafe fn impl_ui_list_config_providers(
     err_out: *mut *mut c_char,
 ) -> i32 {
     guard(err_out, || match cstr_to_string(config) {
-        Ok(config) => ui_string(
-            out,
-            err_out,
-            engine::ui_nodes::list_config_providers(&config),
-        ),
+        Ok(config) => ui_string(out, err_out, ::service::ui::list_config_providers(&config)),
         Err(message) => fail(err_out, SBFFI_INVALID, message),
     })
 }

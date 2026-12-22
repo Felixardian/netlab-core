@@ -33,6 +33,15 @@ dns = { path = "../dns", package = "sing-box-dns" }
 # connection table/statistics are consumed through
 # ServiceHost snapshot queries, never held.
 tunnel = { path = "../tunnel", package = "sing-box-tunnel" }
+# Transitional (Phase 3g-2): the ui config-document
+# construct check validates the VLESS encryption
+# handshake value through proto's parser, exactly as
+# construction does (single call site in ui/mod.rs
+# construct_refusals; the Phase 0 freeze inventory
+# missed this edge). Registered, not hidden; remove
+# when the encryption value validation sinks below
+# proto or the construct check is injected.
+proto = { path = "../proto", package = "sing-box-proto" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }
@@ -52,6 +61,11 @@ zstd = { workspace = true }
 jiff = { workspace = true }
 x509-parser = { workspace = true }
 aws-lc-rs = { workspace = true }
+# ui document transforms (Phase 3g-2): WARP MASQUE
+# client certificate (rcgen) and Clash YAML import
+# (serde_yaml), moved with crates/service/src/ui.
+rcgen = { workspace = true }
+serde_yaml = "0.9"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
@@ -62,4 +76,3 @@ libc = "0.2"
 # certificate provider registry); dev-only cycle,
 # the shipped crate never depends on engine.
 engine = { path = "../engine", package = "sing-box-engine" }
-rcgen = { workspace = true }

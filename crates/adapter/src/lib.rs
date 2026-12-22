@@ -8,6 +8,7 @@ pub mod endpoint;
 pub mod experimental;
 pub mod flow;
 pub mod group;
+pub mod host;
 pub mod inbound;
 pub mod outbound;
 pub mod provider;
@@ -30,6 +31,11 @@ pub use flow::{
 pub use group::{
     group_chain_snapshot, record_group_chain, GroupConnectionRegistry, GroupContext,
     InterruptHandle, InterruptPacket, InterruptStream, GROUP_CHAIN,
+};
+pub use host::{
+    ClashModeHook, ConfigReloadChecker, ConnectionOwner, ConnectionSnapshot, GroupInfo,
+    OutboundInfo, OwnerCacheKey, OwnerCacheValue, OwnerFinder, ProviderInfo, ProviderSubscription,
+    RuleSetInfo, SelectHook,
 };
 pub use inbound::{
     AutoRedirectContext, AutoRedirectJudge, PacketChannel, PacketQueue, TunPlatform,
