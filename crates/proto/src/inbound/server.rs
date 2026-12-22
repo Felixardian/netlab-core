@@ -1513,6 +1513,14 @@ async fn accept_reality_inner(
             "tls: min_version/max_version 1.0/1.1 cannot be combined with reality (legacy TLS backend)",
         ));
     }
+    // C-TLS-2 defense for programmatic construction that
+    // bypassed option parse (incl. engine-injected provider
+    // keys): mutually exclusive fields error before any byte
+    // is read, never silently ignored.
+    let conflicts = tls.inner.reality_conflicts();
+    if !conflicts.is_empty() {
+        return Err(msg(format!("tls: {}", conflicts.join("; "))));
+    }
     let reality = tls.reality.as_ref().unwrap();
     // REALITY server is TLS-1.3-only: inbound min/max bounds
     // are pre-checked before dialing the handshake dest
@@ -4301,6 +4309,52 @@ mod tests {
         assert_eq!(http.protocol.as_deref(), Some("http"));
         assert_eq!(http.domain, None);
     }
+    #[tokio::test]
+    async fn reality_accept_conflicting_fields_rejected() {
+        // C-TLS-2 defense: programmatic construction that
+        // bypassed option parse still errors before reading
+        // any byte (ECH + client auth + kTLS + provider key).
+        let tls = option::InboundTlsOptions {
+            certificate_provider: None,
+            acme: None,
+            inner: common::InboundTlsOptions {
+                enabled: true,
+                server_name: Some("example.com".into()),
+                client_authentication: "require-and-verify".into(),
+                ech_enabled: true,
+                kernel_tx: true,
+                certificate_provider_key: Some("acme".into()),
+                reality: Some(common::InboundRealityOptions {
+                    enabled: true,
+                    handshake_server: "127.0.0.1".into(),
+                    handshake_server_port: 443,
+                    private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let (_client, server_side) = tokio::io::duplex(64 * 1024);
+        let err = match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            accept_tls_optional(Box::pin(server_side), &Some(tls), &[]),
+        )
+        .await
+        {
+            Ok(Err(err)) => err.to_string(),
+            Ok(Ok(_)) => panic!("conflicting REALITY config unexpectedly accepted"),
+            Err(_) => panic!("conflicting REALITY config not rejected promptly"),
+        };
+        for needle in [
+            "client authentication is unavailable in reality",
+            "Reality is conflict with ECH",
+            "kernel_tx/kernel_rx",
+            "certificate_provider is unavailable in reality",
+        ] {
+            assert!(err.contains(needle), "{err}");
+        }
+    }
+
     #[tokio::test]
     async fn reality_accept_silent_peer_times_out() {
         // C-TLS-1: REALITY inbound must honor handshake_timeout

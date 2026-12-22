@@ -359,7 +359,8 @@ pub(crate) fn parse_inbound_tls(
     };
     // REALITY server implemented in tls::tls13
     // (reality_accept); official rejects cert/acme/client-auth
-    // combinations (common/tls/reality_server.go).
+    // combinations (common/tls/reality_server.go) -- enforced
+    // below once every field is parsed (C-TLS-2).
     if reality.as_ref().is_some_and(|r| r.enabled) {
         let reality = reality.as_ref().unwrap();
         if reality.private_key.is_empty() {
@@ -379,7 +380,7 @@ pub(crate) fn parse_inbound_tls(
         Some(v) if !v.is_null() => crate::service::parse_legacy_acme(v)?.map(Box::new),
         _ => None,
     };
-    Ok(Some(InboundTlsOptions {
+    let parsed = InboundTlsOptions {
         certificate_provider,
         acme,
         inner: common::InboundTlsOptions {
@@ -414,7 +415,27 @@ pub(crate) fn parse_inbound_tls(
             ech_key_path,
             ..Default::default()
         },
-    }))
+    };
+    // C-TLS-2: REALITY mutually exclusive fields error at
+    // parse (config.check/startup), listing every conflict;
+    // never silently ignored or fake-enabled. The registry
+    // keys are not injected yet at parse time, so provider /
+    // acme presence is checked from the definitions here;
+    // common::InboundTlsOptions::reality_conflicts covers the
+    // rest (and the injected keys on the accept path).
+    let mut conflicts = parsed.inner.reality_conflicts();
+    if parsed.inner.enabled && parsed.inner.reality.as_ref().is_some_and(|r| r.enabled) {
+        if parsed.certificate_provider.is_some() {
+            conflicts.push("certificate_provider is unavailable in reality");
+        }
+        if parsed.acme.is_some() {
+            conflicts.push("acme is unavailable in reality");
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(invalid(format!("{what}.tls: {}", conflicts.join("; "))));
+    }
+    Ok(Some(parsed))
 }
 
 #[derive(Debug, Clone, Deserialize)]

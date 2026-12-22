@@ -2657,6 +2657,107 @@ mod tests {
     }
 
     #[test]
+    fn reality_inbound_conflicting_fields_rejected() {
+        // C-TLS-2 / official common/tls/reality_server.go
+        // NewRealityServer: certificate_provider, acme (with
+        // domain), curve_preferences, certificate, client
+        // authentication (mode or any client cert/pin), key
+        // and ECH are unavailable/conflicting with REALITY and
+        // error at construction -- never silently ignored.
+        // kTLS is the one deviation: official wraps the
+        // REALITY config in KTlSServerConfig, we do not
+        // implement kTLS-over-REALITY, so it errors explicitly
+        // instead of fake-enabling.
+        let reality = r#""reality":{"enabled":true,"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","handshake":{"server":"example.com","server_port":443}}"#;
+        let config = |extra: &str| {
+            format!(
+                r#"{{"inbounds":[{{"type":"vless","tag":"in","listen_port":8443,"users":[{{"uuid":"00000000-0000-4000-8000-000000000000"}}],"tls":{{"enabled":true,"server_name":"example.com",{extra}{reality}}}}}]}}"#
+            )
+        };
+        // Baseline: REALITY alone parses.
+        parse(&config("")).unwrap();
+        for (extra, needle) in [
+            (
+                r#""client_authentication":"require-and-verify","#,
+                "client authentication is unavailable in reality",
+            ),
+            (
+                r#""client_certificate":["-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"],"#,
+                "client authentication is unavailable in reality",
+            ),
+            (
+                r#""client_certificate_path":["/tmp/ca.pem"],"#,
+                "client authentication is unavailable in reality",
+            ),
+            (
+                r#""client_certificate_sha256":["AAAA"],"#,
+                "client authentication is unavailable in reality",
+            ),
+            (
+                r#""client_certificate_public_key_sha256":["AAAA"],"#,
+                "client authentication is unavailable in reality",
+            ),
+            (
+                r#""ech":{"enabled":true,"key":["-----BEGIN ECH KEYS-----\nAAAA\n-----END ECH KEYS-----"]},"#,
+                "Reality is conflict with ECH",
+            ),
+            (r#""kernel_tx":true,"#, "kernel_tx/kernel_rx"),
+            (r#""kernel_rx":true,"#, "kernel_tx/kernel_rx"),
+            (
+                r#""certificate_provider":"acme","#,
+                "certificate_provider is unavailable in reality",
+            ),
+            (
+                r#""acme":{"domain":"x.example.com"},"#,
+                "acme is unavailable in reality",
+            ),
+            (
+                r#""certificate":["-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"],"#,
+                "certificate is unavailable in reality",
+            ),
+            (
+                r#""certificate_path":"/tmp/cert.pem","#,
+                "certificate is unavailable in reality",
+            ),
+            (
+                r#""key":["-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"],"#,
+                "key is unavailable in reality",
+            ),
+            (
+                r#""key_path":"/tmp/key.pem","#,
+                "key is unavailable in reality",
+            ),
+            (
+                r#""curve_preferences":["X25519"],"#,
+                "curve preferences is unavailable in reality",
+            ),
+        ] {
+            let err = parse(&config(extra)).unwrap_err().to_string();
+            assert!(err.contains(needle), "{extra} -> {err}");
+        }
+        // All conflicts are listed at once, not one per run.
+        let err = parse(&config(
+            r#""client_authentication":"request","kernel_tx":true,"certificate_provider":"acme","#,
+        ))
+        .unwrap_err()
+        .to_string();
+        for needle in [
+            "client authentication is unavailable in reality",
+            "kernel_tx/kernel_rx",
+            "certificate_provider is unavailable in reality",
+        ] {
+            assert!(err.contains(needle), "{err}");
+        }
+        // Disabled REALITY / disabled ECH / client_authentication
+        // "no" do not conflict (official checks enabled state /
+        // NoClientCert only).
+        parse(&config(
+            r#""client_authentication":"no","ech":{"enabled":false},"#,
+        ))
+        .unwrap();
+    }
+
+    #[test]
     fn hop_interval_validated() {
         // hysteria2 hop_interval/hop_interval_max were parsed but
         // never validated: an illegal value silently fell back to

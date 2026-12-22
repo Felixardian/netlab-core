@@ -196,6 +196,63 @@ pub struct InboundTlsOptions {
     pub acme_provider_key: Option<String>,
 }
 
+impl InboundTlsOptions {
+    /// Fields that cannot be combined with an enabled
+    /// REALITY inbound (C-TLS-2). Official
+    /// common/tls/reality_server.go NewRealityServer rejects
+    /// certificate_provider, acme with a domain,
+    /// curve_preferences, certificate, client authentication
+    /// (mode != NoClientCert or any client certificate/pin),
+    /// key, and enabled ECH ("Reality is conflict with ECH")
+    /// at construction. kTLS is the stated deviation:
+    /// official wraps the REALITY config in
+    /// KTlSServerConfig; kTLS-over-REALITY is not implemented
+    /// here, so kernel_tx/kernel_rx error explicitly instead
+    /// of fake-enabling. Provider/acme presence is checked by
+    /// the caller (option holds the definitions, engine
+    /// injects the registry keys checked here). Returns every
+    /// conflict at once; empty when REALITY is not enabled.
+    pub fn reality_conflicts(&self) -> Vec<&'static str> {
+        if !self.enabled || !self.reality.as_ref().is_some_and(|r| r.enabled) {
+            return Vec::new();
+        }
+        let mut conflicts = Vec::new();
+        if self.certificate_provider_key.is_some() {
+            conflicts.push("certificate_provider is unavailable in reality");
+        }
+        if self.acme_provider_key.is_some() {
+            conflicts.push("acme is unavailable in reality");
+        }
+        if !self.curve_preferences.is_empty() {
+            conflicts.push("curve preferences is unavailable in reality");
+        }
+        if !self.certificate.is_empty() || !self.certificate_path.is_empty() {
+            conflicts.push("certificate is unavailable in reality");
+        }
+        if !matches!(self.client_authentication.as_str(), "" | "no")
+            || !self.client_certificate.is_empty()
+            || !self.client_certificate_path.is_empty()
+            || !self.client_certificate_sha256.is_empty()
+            || !self.client_certificate_public_key_sha256.is_empty()
+        {
+            conflicts.push("client authentication is unavailable in reality");
+        }
+        if !self.key.is_empty() || !self.key_path.is_empty() {
+            conflicts.push("key is unavailable in reality");
+        }
+        if self.ech_enabled {
+            conflicts.push("Reality is conflict with ECH");
+        }
+        if self.kernel_tx || self.kernel_rx {
+            conflicts.push(
+                "tls kernel_tx/kernel_rx (kTLS) cannot be combined with reality \
+                 (kTLS over REALITY unimplemented)",
+            );
+        }
+        conflicts
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InboundRealityOptions {
     pub enabled: bool,
