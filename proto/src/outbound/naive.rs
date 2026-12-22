@@ -5,9 +5,13 @@
 //! - `option/naive.go` NaiveOutboundOptions.
 //! - `protocol/naive/outbound.go`: TLS required + cronet TLS
 //!   restrictions (validated in option), username/password,
-//!   insecure_concurrency, extra_headers, stream_receive_window,
-//!   udp_over_tcp (UoT client), quic + quic_congestion_control +
-//!   quic_session_receive_window. Official client is cronet-go
+//!   insecure_concurrency, extra_headers,
+//!   stream/connection_receive_window,
+//!   connection_rotation_interval, udp_over_tcp (UoT client),
+//!   quic + quic_congestion_control; the deprecated
+//!   quic_session_receive_window folds into
+//!   connection_receive_window in QUIC mode (option layer
+//!   resolves it). Official client is cronet-go
 //!   (Chromium network stack); the wire protocol is HTTP/2 (or
 //!   HTTP/3) CONNECT with NaiveProxy padding, reproduced here
 //!   from the server side:
@@ -47,7 +51,22 @@ pub struct NaiveParams {
     pub insecure_concurrency: i64,
     pub extra_headers: Vec<(String, String)>,
     pub stream_receive_window: Option<u64>,
+    pub connection_receive_window: Option<u64>,
+    /// Pooled connections stop taking new streams once this
+    /// old (cronet ConnectionRotationInterval); in-flight
+    /// streams keep their connection.
+    pub connection_rotation_interval: Option<std::time::Duration>,
     pub udp_over_tcp_version: i64,
+}
+
+/// Whether a pooled connection created at `created` may no
+/// longer take new streams at `now`. Injected clock for tests.
+pub(crate) fn connection_expired(
+    created: std::time::Instant,
+    now: std::time::Instant,
+    interval: Option<std::time::Duration>,
+) -> bool {
+    interval.is_some_and(|interval| !interval.is_zero() && now.duration_since(created) >= interval)
 }
 
 /// protocol/naive/inbound_conn.go generatePaddingHeader.
@@ -213,7 +232,8 @@ where
 
 pub struct NaiveClient {
     params: NaiveParams,
-    connections: tokio::sync::Mutex<Vec<h2::client::SendRequest<bytes::Bytes>>>,
+    connections:
+        tokio::sync::Mutex<Vec<(h2::client::SendRequest<bytes::Bytes>, std::time::Instant)>>,
     next: AtomicUsize,
 }
 
@@ -242,13 +262,22 @@ impl NaiveClient {
     {
         let send_request = {
             let mut connections = self.connections.lock().await;
-            connections.retain(|c| c.clone().ready().now_or_never().is_none_or(|r| r.is_ok()));
+            let now = std::time::Instant::now();
+            connections.retain(|(c, created)| {
+                !connection_expired(*created, now, self.params.connection_rotation_interval)
+                    && c.clone().ready().now_or_never().is_none_or(|r| r.is_ok())
+            });
             if connections.len() < self.pool_size() {
                 let stream = connect().await?;
                 let mut builder = h2::client::Builder::new();
                 if let Some(window) = self.params.stream_receive_window.filter(|w| *w > 0) {
                     if let Ok(window) = u32::try_from(window) {
-                        builder.initial_window_size(window);
+                        builder.initial_window_size(window.min(i32::MAX as u32));
+                    }
+                }
+                if let Some(window) = self.params.connection_receive_window.filter(|w| *w > 0) {
+                    if let Ok(window) = u32::try_from(window) {
+                        builder.initial_connection_window_size(window.min(i32::MAX as u32));
                     }
                 }
                 let (send_request, connection) = builder
@@ -258,10 +287,10 @@ impl NaiveClient {
                 common::spawn_scoped(async move {
                     let _ = connection.await;
                 });
-                connections.push(send_request);
+                connections.push((send_request, std::time::Instant::now()));
             }
             let index = self.next.fetch_add(1, Ordering::Relaxed) % connections.len();
-            connections[index].clone()
+            connections[index].0.clone()
         };
         self.dial_on(send_request, target).await
     }
@@ -449,6 +478,31 @@ pub async fn naive_h3_dial(
         },
         rx,
     ))
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    #[test]
+    fn connection_rotation_expiry() {
+        let created = std::time::Instant::now();
+        let interval = Some(std::time::Duration::from_secs(60));
+        assert!(!super::connection_expired(created, created, interval));
+        assert!(!super::connection_expired(
+            created,
+            created + std::time::Duration::from_secs(59),
+            interval
+        ));
+        assert!(super::connection_expired(
+            created,
+            created + std::time::Duration::from_secs(60),
+            interval
+        ));
+        assert!(!super::connection_expired(
+            created,
+            created + std::time::Duration::from_secs(3600),
+            None
+        ));
+    }
 }
 
 #[cfg(test)]

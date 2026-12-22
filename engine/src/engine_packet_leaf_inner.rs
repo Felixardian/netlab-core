@@ -750,6 +750,8 @@ impl Engine {
                 insecure_concurrency,
                 extra_headers,
                 stream_receive_window,
+                connection_receive_window,
+                connection_rotation_interval,
                 udp_over_tcp_enabled,
                 udp_over_tcp_version,
                 quic: naive_quic,
@@ -773,6 +775,11 @@ impl Engine {
                         insecure_concurrency,
                         extra_headers,
                         stream_receive_window,
+                        connection_receive_window,
+                        connection_rotation_interval: connection_rotation_interval
+                            .as_deref()
+                            .and_then(option::parse_duration)
+                            .filter(|d| !d.is_zero()),
                         udp_over_tcp_version,
                     };
                     let magic = proto_udp::uot_magic_target(udp_over_tcp_version, inbound);
@@ -786,7 +793,13 @@ impl Engine {
                             server: &server,
                             server_port,
                             congestion_control: &quic_congestion_control,
-                            session_receive_window: quic_session_receive_window,
+                            stream_receive_window,
+                            connection_receive_window: connection_receive_window
+                                .or(quic_session_receive_window),
+                            connection_rotation_interval: connection_rotation_interval
+                                .as_deref()
+                                .and_then(option::parse_duration)
+                                .filter(|d| !d.is_zero()),
                             tls,
                             domain_resolver: domain_resolver.as_ref(),
                         },
@@ -809,6 +822,11 @@ impl Engine {
                                 insecure_concurrency,
                                 extra_headers,
                                 stream_receive_window,
+                                connection_receive_window,
+                                connection_rotation_interval: connection_rotation_interval
+                                    .as_deref()
+                                    .and_then(option::parse_duration)
+                                    .filter(|d| !d.is_zero()),
                                 udp_over_tcp_version,
                             }))
                         })

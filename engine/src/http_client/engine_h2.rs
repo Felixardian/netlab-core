@@ -90,14 +90,21 @@ impl Engine {
                 transport.shared.state.lock().unwrap().pools[Self::pool_index(resource_download)]
                     .h2
                     .get(&key)
-                    .map(|session| (session.send.clone(), session.task.id()))
+                    .map(|session| {
+                        (
+                            session.send.clone(),
+                            session.task.id(),
+                            session.active.clone(),
+                        )
+                    })
             } else {
                 None
             };
             let reused = pooled.is_some();
-            let pooled_task = pooled.as_ref().map(|(_, id)| *id);
+            let pooled_task = pooled.as_ref().map(|(_, id, _)| *id);
+            let mut active = pooled.as_ref().map(|(_, _, active)| active.clone());
             let mut send_request = match pooled {
-                Some((send_request, _)) => send_request,
+                Some((send_request, _, _)) => send_request,
                 None => {
                     let alpn: &[&str] = if client.disable_version_fallback {
                         &["h2"]
@@ -192,7 +199,9 @@ impl Engine {
                     let session = H2Session {
                         send: send_request.clone(),
                         task: abort_handle,
+                        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     };
+                    active = Some(session.active.clone());
                     match transport.shared.state.lock().unwrap().pools
                         [Self::pool_index(resource_download)]
                     .h2
@@ -208,6 +217,7 @@ impl Engine {
                     send_request
                 }
             };
+            let _active_guard = active.as_ref().map(ActiveGuard::new);
             match http2_exchange(
                 &mut send_request,
                 spec,

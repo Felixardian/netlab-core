@@ -89,6 +89,9 @@ pub struct QuicCache {
 struct Established {
     _endpoint: quinn::Endpoint,
     conn: quinn::Connection,
+    /// Dial completion time; naive connection rotation
+    /// retires the cached connection once it is this old.
+    created_at: std::time::Instant,
     // Dropping the last h3 SendRequest closes the connection.
     _h3_send: Option<h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>>,
 }
@@ -881,6 +884,7 @@ async fn hysteria2_conn(
         _endpoint: endpoint,
         conn: conn.clone(),
         _h3_send: Some(send),
+        created_at: std::time::Instant::now(),
     });
     Ok(conn)
 }
@@ -1048,6 +1052,7 @@ async fn tuic_conn(
         _endpoint: endpoint,
         conn: conn.clone(),
         _h3_send: None,
+        created_at: std::time::Instant::now(),
     });
     Ok(conn)
 }
@@ -1894,6 +1899,7 @@ async fn hysteria1_conn(
         _endpoint: endpoint,
         conn: conn.clone(),
         _h3_send: None,
+        created_at: std::time::Instant::now(),
     });
     Ok(conn)
 }
@@ -2001,7 +2007,12 @@ pub struct NaiveQuicParams<'a> {
     pub server: &'a str,
     pub server_port: u16,
     pub congestion_control: &'a str,
-    pub session_receive_window: Option<u64>,
+    pub stream_receive_window: Option<u64>,
+    /// Effective connection window: connection_receive_window,
+    /// or the deprecated quic_session_receive_window when the
+    /// former is unset (protocol/naive/outbound.go).
+    pub connection_receive_window: Option<u64>,
+    pub connection_rotation_interval: Option<std::time::Duration>,
     pub tls: &'a TlsOptions,
     pub domain_resolver: Option<&'a DomainResolver>,
 }
@@ -2014,12 +2025,21 @@ pub async fn naive_quic_dial(
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
     let mut guard = cache.established.lock().await;
-    if guard
-        .as_ref()
-        .is_none_or(|e| e.conn.close_reason().is_some())
-    {
+    if guard.as_ref().is_none_or(|e| {
+        e.conn.close_reason().is_some()
+            || crate::outbound::naive::connection_expired(
+                e.created_at,
+                std::time::Instant::now(),
+                params.connection_rotation_interval,
+            )
+    }) {
+        // Rotated-out connection: dropping the cache entry
+        // stops new streams; in-flight streams hold their
+        // own h3 halves and drain on the old connection.
+        *guard = None;
         let quic_options = QuicOptions {
-            connection_receive_window: params.session_receive_window,
+            stream_receive_window: params.stream_receive_window,
+            connection_receive_window: params.connection_receive_window,
             ..Default::default()
         };
         let dial = DialParams {
@@ -2055,6 +2075,7 @@ pub async fn naive_quic_dial(
             _endpoint: endpoint,
             conn,
             _h3_send: Some(send_request),
+            created_at: std::time::Instant::now(),
         });
     }
     let established = guard.as_mut().unwrap();
@@ -2142,6 +2163,7 @@ pub async fn http3_open(
             _endpoint: endpoint,
             conn,
             _h3_send: Some(send_request),
+            created_at: std::time::Instant::now(),
         });
     }
     let established = guard.as_mut().unwrap();

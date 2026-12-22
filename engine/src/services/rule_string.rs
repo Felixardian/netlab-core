@@ -253,6 +253,9 @@ pub(crate) fn route_options_descriptions(options: &option::RouteOptionsFields) -
     if options.tls_record_fragment {
         descriptions.push("tls-record-fragment".into());
     }
+    if options.tls_disorder_fragment {
+        descriptions.push("tls-disorder-fragment".into());
+    }
     if let Some(spoof) = &options.tls_spoof {
         descriptions.push(format!("tls-spoof={spoof}"));
         descriptions.push(format!(

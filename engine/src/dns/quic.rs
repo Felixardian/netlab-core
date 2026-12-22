@@ -201,7 +201,7 @@ impl Engine {
         if tls.reality.as_ref().is_some_and(|r| r.enabled) {
             bad.push("reality (unsupported usage for reality over QUIC)".into());
         }
-        if tls.fragment || tls.record_fragment {
+        if tls.fragment || tls.record_fragment || tls.disorder_fragment {
             bad.push("fragment/record_fragment (TCP ClientHello only)".into());
         }
         if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {

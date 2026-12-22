@@ -64,8 +64,7 @@ pub struct HealthCheck {
 /// OverrideAnyTLSOptions), pointer semantics throughout: only
 /// fields present in the override object replace node values.
 /// override_tls is implemented field-wise (provider/parser/
-/// parser.go overrideTLSOption) except fragment="disorder",
-/// which errors explicitly. kernel_tx/kernel_rx apply to the
+/// parser.go overrideTLSOption). kernel_tx/kernel_rx apply to the
 /// node TLS options and are honored/rejected by the transport
 /// kTLS dispatch like a directly configured field.
 #[derive(Debug, Clone, Default)]
@@ -98,8 +97,7 @@ pub struct ProviderOverrides {
     /// override_tls.fragment (+ legacy record_fragment merged
     /// per option/provider.go OverrideTLSOptions unmarshal):
     /// a present pointer replaces the node's fragment method
-    /// wholesale, Disabled included; "disorder" is
-    /// unimplemented and errors at parse.
+    /// wholesale, Disabled included.
     pub tls_fragment: Option<TlsFragmentOverride>,
     pub tls_fragment_fallback_delay: Option<String>,
     pub tls_kernel_tx: Option<bool>,
@@ -145,11 +143,12 @@ pub struct EchOverride {
 }
 
 /// option/tls.go TLSFragment method as an override pointer
-/// value ("" / "segment" / "record"; "disorder" unimplemented).
+/// value ("" / "segment" / "disorder" / "record").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsFragmentOverride {
     Disabled,
     Segment,
+    Disorder,
     Record,
 }
 
@@ -211,14 +210,12 @@ pub(crate) fn parse_health_check(
     })
 }
 
-/// option/provider.go override_* subset. Fields that map onto dialer/TLS
-/// features this kernel has not ported are collected and reported.
+/// option/provider.go override_* subset.
 pub(crate) fn parse_provider_overrides(
     obj: &Map<String, Value>,
-    what: &str,
+    _what: &str,
 ) -> Result<ProviderOverrides, ConfigError> {
     let mut overrides = ProviderOverrides::default();
-    let mut bad: Vec<String> = Vec::new();
     let nonempty = |v: &Value| !v.is_null() && v != &Value::Bool(false);
     if let Some(d) = obj.get("override_dialer").filter(|v| !v.is_null()) {
         let d = obj_of(d, "override_dialer")?;
@@ -367,7 +364,7 @@ pub(crate) fn parse_provider_overrides(
                 "" => overrides.tls_fragment = Some(TlsFragmentOverride::Disabled),
                 "segment" => overrides.tls_fragment = Some(TlsFragmentOverride::Segment),
                 "record" => overrides.tls_fragment = Some(TlsFragmentOverride::Record),
-                "disorder" => bad.push("override_tls.fragment (disorder)".to_string()),
+                "disorder" => overrides.tls_fragment = Some(TlsFragmentOverride::Disorder),
                 other => {
                     return Err(invalid(format!(
                         "override_tls: unknown TLS fragment method: {other}"
@@ -497,14 +494,7 @@ pub(crate) fn parse_provider_overrides(
         check_keys(e, &["on_demand"], "override_endpoint")?;
         overrides.endpoint_on_demand = get_bool_opt(e, "on_demand", "override_endpoint")?;
     }
-    if bad.is_empty() {
-        Ok(overrides)
-    } else {
-        Err(invalid(format!(
-            "{what}: unimplemented fields: {}",
-            bad.join(", ")
-        )))
-    }
+    Ok(overrides)
 }
 
 /// option/provider.go Provider{Local,Remote,Inline}Options;
@@ -1041,10 +1031,11 @@ fn apply_tls_override(slot: &mut Option<TlsOptions>, overrides: &ProviderOverrid
     }
     if let Some(v) = overrides.tls_fragment {
         // Present pointer replaces the method wholesale:
-        // Disabled clears both node flags, Segment/Record set
-        // exactly one (transport splits packet vs records).
+        // Disabled clears all node flags, each method sets
+        // exactly one.
         tls.fragment = v == TlsFragmentOverride::Segment;
         tls.record_fragment = v == TlsFragmentOverride::Record;
+        tls.disorder_fragment = v == TlsFragmentOverride::Disorder;
     }
     if let Some(v) = &overrides.tls_fragment_fallback_delay {
         tls.fragment_fallback_delay = v.clone();
@@ -3493,6 +3484,8 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                         .unwrap_or(0),
                     extra_headers: Vec::new(),
                     stream_receive_window: None,
+                    connection_receive_window: None,
+                    connection_rotation_interval: None,
                     udp_over_tcp_enabled: uot_enabled,
                     udp_over_tcp_version: uot_version,
                     quic: scheme == "naive+quic",

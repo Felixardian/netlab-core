@@ -506,7 +506,7 @@ async fn tls_wrap_alpn_inner(
         ));
         #[cfg(feature = "legacy-tls")]
         {
-            let stream = maybe_spoof(maybe_fragment(stream, tls), Some(tls))?;
+            let stream = maybe_spoof(maybe_fragment(stream, tls)?, Some(tls))?;
             let handshake = async {
                 let (stream, alpn, negotiated) =
                     crate::legacy_tls::dial_legacy(stream, tls, server).await?;
@@ -527,7 +527,7 @@ async fn tls_wrap_alpn_inner(
         server,
         &crate::tls_dispatch::ResolveContext::tcp(vision),
     )?;
-    let stream = maybe_spoof(maybe_fragment(stream, tls), Some(tls))?;
+    let stream = maybe_spoof(maybe_fragment(stream, tls)?, Some(tls))?;
     // common/tls: handshake_timeout defaults to TCPTimeout
     // (15s); without it a REALITY dest-fallback or dead node
     // hangs the dial forever with no error.
@@ -592,6 +592,7 @@ async fn tls_wrap_alpn_inner(
 pub struct RouteTlsFragment {
     pub fragment: bool,
     pub record_fragment: bool,
+    pub disorder_fragment: bool,
     pub fallback_delay: Option<std::time::Duration>,
     /// Route-action tls_spoof/tls_spoof_method
     /// (adapter.InboundContext TLSSpoof/TLSSpoofMethod).
@@ -617,16 +618,26 @@ pub async fn with_route_tls_fragment<'a, T>(
     ROUTE_TLS_FRAGMENT.scope(fragment, future).await
 }
 
-fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
+fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> Result<BoxStream, CoreError> {
     let route = ROUTE_TLS_FRAGMENT
         .try_with(|fragment| fragment.clone())
         .unwrap_or_default();
-    let split_packet = tls.fragment || route.fragment;
-    let split_record = tls.record_fragment || route.record_fragment;
-    if split_packet || split_record {
+    // Outbound and route methods are separate layers upstream
+    // (route wraps the user stream, outbound wraps its own
+    // ClientHello); this merged layer runs one method, with
+    // disorder taking precedence when both layers set one.
+    let disorder = tls.disorder_fragment || route.disorder_fragment;
+    let split_packet = !disorder && (tls.fragment || route.fragment);
+    let split_record = !disorder && (tls.record_fragment || route.record_fragment);
+    if disorder || split_packet || split_record {
         // Keep the underlay fd reachable through the
         // fragment layer (tls_spoof injects on it).
         let underlay_fd = common::box_stream_raw_fd(&stream);
+        if disorder && underlay_fd.is_none() {
+            // common/tlsfragment NewConn: disorder needs the
+            // raw TCP socket to drop the first byte's TTL.
+            return Err(msg("TLS disorder requires a direct TCP connection"));
+        }
         let delay = if let (true, Some(delay)) = (route.fragment, route.fallback_delay) {
             delay
         } else if tls.fragment_fallback_delay.is_empty() {
@@ -635,11 +646,15 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
             option::parse_duration(&tls.fragment_fallback_delay)
                 .unwrap_or(std::time::Duration::from_millis(500))
         };
-        common::preserve_raw_fd(
+        Ok(common::preserve_raw_fd(
             Box::pin(FragmentStream {
                 inner: stream,
                 split_packet,
                 split_record,
+                disorder,
+                fd: underlay_fd,
+                ttl_phase: 0,
+                ttl_restore: None,
                 delay,
                 done: false,
                 pending: Vec::new(),
@@ -648,9 +663,9 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
                 sleep: None,
             }),
             underlay_fd,
-        )
+        ))
     } else {
-        stream
+        Ok(stream)
     }
 }
 
@@ -671,10 +686,22 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
 /// reported consumed and dropped. `poll_flush` and
 /// `poll_shutdown` drain `pending` before completing, so no
 /// accepted byte is ever discarded.
+///
+/// Disorder instead sends the first ClientHello byte with
+/// TTL/hop-limit 1 (it expires in transit, leaving a hole a
+/// middlebox cannot reassemble the SNI from), restores the
+/// TTL, then sends the rest; the retransmission of the first
+/// byte, at normal TTL, completes the hello at the server.
 struct FragmentStream {
     inner: BoxStream,
     split_packet: bool,
     split_record: bool,
+    disorder: bool,
+    fd: Option<i32>,
+    /// 0 = TTL not yet dropped, 1 = low-TTL byte in flight,
+    /// 2 = waiting for send + restore, 3 = restored.
+    ttl_phase: u8,
+    ttl_restore: Option<(i32, i32, i32)>,
     delay: std::time::Duration,
     done: bool,
     pending: Vec<Vec<u8>>,
@@ -737,6 +764,14 @@ fn sni_split_points(hello: &[u8]) -> Option<Vec<usize>> {
 
 impl FragmentStream {
     fn fragment_hello(&self, buf: &[u8]) -> Option<Vec<Vec<u8>>> {
+        if self.disorder {
+            // Only a TLS handshake record is disordered; any
+            // other first write passes through untouched.
+            if buf.len() <= 5 || buf[0] != 22 || buf[1] != 3 || buf[5] != 1 {
+                return None;
+            }
+            return Some(vec![buf[..1].to_vec(), buf[1..].to_vec()]);
+        }
         let splits = sni_split_points(buf)?;
         if splits.is_empty() {
             return None;
@@ -842,13 +877,41 @@ impl AsyncWrite for FragmentStream {
 impl FragmentStream {
     fn drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         while !self.pending.is_empty() {
-            if self.split_packet {
-                if let Some(sleep) = &mut self.sleep {
-                    match sleep.as_mut().poll(cx) {
-                        Poll::Ready(()) => self.sleep = None,
-                        Poll::Pending => return Poll::Pending,
+            if let Some(sleep) = &mut self.sleep {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => self.sleep = None,
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            if self.disorder && self.ttl_phase == 0 {
+                match disorder_set_ttl(self.fd, 1) {
+                    Ok(restore) => {
+                        self.ttl_restore = Some(restore);
+                        self.ttl_phase = 1;
+                    }
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+            if self.disorder && self.ttl_phase == 2 {
+                // The low-TTL byte must actually leave before
+                // the TTL is restored, or it would be sent at
+                // the restored TTL (waitForSend upstream).
+                match disorder_send_pending(self.fd) {
+                    Ok(true) => {
+                        self.sleep = Some(Box::pin(tokio::time::sleep(
+                            std::time::Duration::from_millis(1),
+                        )));
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+                if let Some((level, name, original)) = self.ttl_restore.take() {
+                    if let Err(e) = disorder_restore_ttl(self.fd, level, name, original) {
+                        return Poll::Ready(Err(e));
                     }
                 }
+                self.ttl_phase = 3;
             }
             let chunk_len = self.pending[0].len();
             let result = {
@@ -870,7 +933,9 @@ impl FragmentStream {
                     if self.pending_pos >= chunk_len {
                         self.pending.remove(0);
                         self.pending_pos = 0;
-                        if self.split_packet && !self.pending.is_empty() {
+                        if self.disorder && self.ttl_phase == 1 {
+                            self.ttl_phase = 2;
+                        } else if self.split_packet && !self.pending.is_empty() {
                             self.sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
                         }
                     }
@@ -890,6 +955,130 @@ impl FragmentStream {
         }
         Poll::Ready(Ok(()))
     }
+}
+
+/// Disorder TTL control on the underlay TCP socket
+/// (common/tlsfragment/disorder.go writeWithLowTTL): read the
+/// current TTL/hop-limit, drop it to 1 for the first
+/// ClientHello byte, restore it for the rest.
+#[cfg(unix)]
+fn disorder_ttl_option(fd: i32) -> std::io::Result<(i32, i32)> {
+    // Family from the peer address: IP_TTL for IPv4,
+    // IPV6_UNICAST_HOPS for IPv6 (an IPv4-mapped peer still
+    // takes the IPv6 option on a v6 socket).
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getpeername(
+            fd,
+            &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if i32::from(storage.ss_family) == libc::AF_INET6 {
+        Ok((libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS))
+    } else {
+        Ok((libc::IPPROTO_IP, libc::IP_TTL))
+    }
+}
+
+#[cfg(unix)]
+fn disorder_set_ttl(fd: Option<i32>, ttl: i32) -> std::io::Result<(i32, i32, i32)> {
+    let fd = fd.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "TLS disorder requires a direct TCP connection",
+        )
+    })?;
+    let (level, name) = disorder_ttl_option(fd)?;
+    let mut original: i32 = 0;
+    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            name,
+            &mut original as *mut i32 as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    disorder_restore_ttl(Some(fd), level, name, ttl)?;
+    Ok((level, name, original))
+}
+
+#[cfg(not(unix))]
+fn disorder_set_ttl(_fd: Option<i32>, _ttl: i32) -> std::io::Result<(i32, i32, i32)> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "TLS disorder requires a direct TCP connection",
+    ))
+}
+
+#[cfg(unix)]
+fn disorder_restore_ttl(fd: Option<i32>, level: i32, name: i32, ttl: i32) -> std::io::Result<()> {
+    let fd = fd.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "TLS disorder requires a direct TCP connection",
+        )
+    })?;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            &ttl as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn disorder_restore_ttl(
+    _fd: Option<i32>,
+    _level: i32,
+    _name: i32,
+    _ttl: i32,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// True while bytes are still queued unsent on the socket
+/// (TCP_INFO tcpi_notsent_bytes, wait_linux.go waitForSend).
+/// Other platforms report false, like the upstream stub.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn disorder_send_pending(fd: Option<i32>) -> std::io::Result<bool> {
+    let Some(fd) = fd else { return Ok(false) };
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            &mut info as *mut libc::tcp_info as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.tcpi_notsent_bytes != 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn disorder_send_pending(_fd: Option<i32>) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Effective spoof for one TLS dial: the outbound's own
@@ -1599,7 +1788,7 @@ async fn tls_wrap_exporter_inner(
         server,
         &crate::tls_dispatch::ResolveContext::tcp(vision),
     )?;
-    let stream = maybe_spoof(maybe_fragment(stream, tls), Some(tls))?;
+    let stream = maybe_spoof(maybe_fragment(stream, tls)?, Some(tls))?;
     let handshake = async {
         let (stream, _alpn, exported, negotiated, _peer_certificate) =
             rustls_wrap_exporter(stream, tls, server, Some((label, length))).await?;
@@ -1638,7 +1827,7 @@ pub async fn tls_wrap_peer_certificate(
         &crate::tls_dispatch::ResolveContext::tcp(false),
     )?;
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    let stream = maybe_spoof(maybe_fragment(stream, tls), Some(tls))?;
+    let stream = maybe_spoof(maybe_fragment(stream, tls)?, Some(tls))?;
     let handshake = async {
         let (stream, _alpn, _exported, negotiated, peer_certificate) =
             rustls_wrap_exporter(stream, tls, server, None).await?;
@@ -3112,5 +3301,74 @@ mod dispatch_tests {
         assert!(InsecureVerifier
             .verify_tls12_signature(b"message", &cert_der, &bad)
             .is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod disorder_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn read_ttl(fd: i32) -> i32 {
+        let (level, name) = disorder_ttl_option(fd).unwrap();
+        let mut value: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                name,
+                &mut value as *mut i32 as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        value
+    }
+
+    #[tokio::test]
+    async fn disorder_hello_arrives_whole_and_ttl_restored() {
+        // Loopback does not decrement TTL, so the low-TTL
+        // first byte still arrives locally; the observable
+        // contract here is byte-exact delivery, the split
+        // write path running, and the TTL restored after.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 9];
+            conn.read_exact(&mut buf).await.unwrap();
+            buf
+        });
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        use std::os::fd::AsRawFd;
+        let fd = client.as_raw_fd();
+        let original_ttl = read_ttl(fd);
+        let tls = TlsOptions {
+            enabled: true,
+            disorder_fragment: true,
+            ..Default::default()
+        };
+        let mut stream = maybe_fragment(Box::pin(client), &tls).unwrap();
+        let hello = [22u8, 3, 1, 0, 4, 1, 0, 0, 0];
+        stream.write_all(&hello).await.unwrap();
+        stream.flush().await.unwrap();
+        assert_eq!(server.await.unwrap(), hello);
+        assert_eq!(read_ttl(fd), original_ttl);
+    }
+
+    #[test]
+    fn disorder_requires_direct_tcp() {
+        let (a, _b) = tokio::io::duplex(64);
+        let tls = TlsOptions {
+            enabled: true,
+            disorder_fragment: true,
+            ..Default::default()
+        };
+        let err = maybe_fragment(Box::pin(a), &tls).err().unwrap().to_string();
+        assert!(
+            err.contains("TLS disorder requires a direct TCP connection"),
+            "{err}"
+        );
     }
 }

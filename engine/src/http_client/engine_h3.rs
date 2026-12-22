@@ -365,6 +365,7 @@ impl Engine {
             send: send_request,
             _endpoint: Arc::new(endpoint),
             _conn: conn,
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -374,6 +375,7 @@ impl Engine {
         session: &H3Session,
         spec: &RequestSpec,
     ) -> Result<HttpResponse, CoreError> {
+        let _active_guard = ActiveGuard::new(&session.active);
         let client = &transport.client;
         let (headers, host_override, client_accept_encoding) = effective_headers(client, spec)?;
         let mut send_request = session.send.clone();

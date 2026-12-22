@@ -37,11 +37,32 @@ pub(crate) struct H3Session {
     pub(crate) send: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     pub(crate) _endpoint: Arc<quinn::Endpoint>,
     pub(crate) _conn: quinn::Connection,
+    /// In-flight exchanges; a retired (rotated-out) session
+    /// is dropped only once this reaches zero, mirroring
+    /// managed_transport.go retireEpoch draining.
+    pub(crate) active: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 pub(crate) struct H2Session {
     pub(crate) send: h2::client::SendRequest<bytes::Bytes>,
     pub(crate) task: tokio::task::AbortHandle,
+    pub(crate) active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// RAII in-flight marker for a pooled h2/h3 session.
+pub(crate) struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ActiveGuard {
+    pub(crate) fn new(active: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::SeqCst);
+        Self(active.clone())
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for H2Session {
@@ -64,6 +85,15 @@ pub(crate) struct SharedState {
     pub(crate) pools: [Pool; 2],
     pub(crate) h2_fallback: HashSet<String>,
     pub(crate) h3_broken: HashMap<String, (Instant, Duration)>,
+    /// connection_rotation_interval epoch deadline
+    /// (managed_transport.go transportEpoch): set by the
+    /// first rotating request, after which pooled
+    /// connections retire and a fresh epoch starts.
+    pub(crate) epoch_deadline: Option<Instant>,
+    /// Rotated-out sessions kept alive until their
+    /// in-flight exchanges drain (retireEpoch).
+    pub(crate) retired_h2: Vec<H2Session>,
+    pub(crate) retired_h3: Vec<H3Session>,
 }
 
 /// One shared transport (manager.go sharedManagedTransport):
@@ -85,6 +115,48 @@ impl SharedHttpTransport {
     pub(crate) fn close_idle(&self) {
         let mut state = self.state.lock().unwrap();
         state.pools = [Pool::default(), Pool::default()];
+        state.retired_h2.clear();
+        state.retired_h3.clear();
+        state.epoch_deadline = None;
+    }
+
+    /// managed_transport.go acquireEpoch rotation: the
+    /// first rotating request arms the epoch deadline;
+    /// once it passes, pooled connections retire (idle
+    /// ones drop now, busy ones after their exchanges
+    /// drain) and the next epoch starts. Returns whether
+    /// a rotation happened. `now` is injected for tests.
+    pub(crate) fn rotate_if_due(&self, interval: Duration, now: Instant) -> bool {
+        if interval.is_zero() {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        state
+            .retired_h2
+            .retain(|s| s.active.load(Ordering::SeqCst) > 0);
+        state
+            .retired_h3
+            .retain(|s| s.active.load(Ordering::SeqCst) > 0);
+        match state.epoch_deadline {
+            None => {
+                state.epoch_deadline = Some(now + interval);
+                false
+            }
+            Some(deadline) if now < deadline => false,
+            Some(_) => {
+                let mut retired_h2 = Vec::new();
+                let mut retired_h3 = Vec::new();
+                for pool in &mut state.pools {
+                    pool.h1.clear();
+                    retired_h2.extend(pool.h2.drain().map(|(_, s)| s));
+                    retired_h3.extend(pool.h3.drain().map(|(_, s)| s));
+                }
+                state.retired_h2.extend(retired_h2);
+                state.retired_h3.extend(retired_h3);
+                state.epoch_deadline = Some(now + interval);
+                true
+            }
+        }
     }
 }
 

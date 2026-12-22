@@ -108,6 +108,7 @@ pub struct TargetMeta {
     pub tls_fragment: bool,
     pub tls_fragment_fallback_delay: Option<std::time::Duration>,
     pub tls_record_fragment: bool,
+    pub tls_disorder_fragment: bool,
     /// Route-action tls_spoof/tls_spoof_method
     /// (adapter.InboundContext TLSSpoof/TLSSpoofMethod):
     /// decoy SNI injected as a raw fake ClientHello before

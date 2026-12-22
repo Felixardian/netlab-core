@@ -514,7 +514,7 @@ pub fn resolve(
         if vision {
             problems.push("kernel_tx/kernel_rx with vision splice".into());
         }
-        if tls.fragment || tls.record_fragment {
+        if tls.fragment || tls.record_fragment || tls.disorder_fragment {
             problems.push("kernel_tx/kernel_rx with fragment/record_fragment".into());
         }
         if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {
@@ -627,7 +627,7 @@ pub fn resolve(
         if vision {
             problems.push("vision splice (unsupported on QUIC/config path)".into());
         }
-        if tls.fragment || tls.record_fragment {
+        if tls.fragment || tls.record_fragment || tls.disorder_fragment {
             problems.push("fragment/record_fragment (TCP ClientHello only)".into());
         }
     }
