@@ -161,7 +161,10 @@ pub(crate) async fn read_http1_response(
             return Err(msg("http client: response body too large"));
         }
         let (body, reusable) = if no_body {
-            (Vec::new(), !connection_close)
+            // B-H6: a 101 switches protocols; the connection
+            // is no longer HTTP/1.1 and must never return to
+            // the pool (Go Transport does not reuse it).
+            (Vec::new(), !connection_close && status != 101)
         } else if chunked {
             loop {
                 if buf.len() > MAX_HTTP_RESPONSE_BODY + 64 * 1024 {

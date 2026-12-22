@@ -228,14 +228,12 @@ async fn close_idle_retires_busy_h2_and_clears_fallback_memory() {
         }
     }
     let shared = super::SharedHttpTransport::new();
+    let busy = h2_session(1).await;
+    let idle = h2_session(0).await;
     {
         let mut state = shared.state.lock().unwrap();
-        state.pools[0]
-            .h2
-            .insert("busy|".into(), h2_session(1).await);
-        state.pools[0]
-            .h2
-            .insert("idle|".into(), h2_session(0).await);
+        state.pools[0].h2.insert("busy|".into(), busy);
+        state.pools[0].h2.insert("idle|".into(), idle);
         state.h2_fallback.insert("https://example.com:443".into());
         state.h3_broken.insert(
             "https://example.com:443".into(),
@@ -276,4 +274,44 @@ fn reset_network_covers_inline_transports() {
     super::track_transport(&state, &inline);
     super::close_idle_transports(&state);
     assert!(inline.state.lock().unwrap().h2_fallback.is_empty());
+}
+
+#[tokio::test]
+async fn websocket_upgrade_from_request_headers_and_101_not_pooled() {
+    // B-H6: requestRequiresHTTP1 sees request-level
+    // headers (merged with client headers), and a 101
+    // response connection is never reusable.
+    let options = option::parse(r#"{"http_clients":[{"tag":"a","version":2}]}"#).unwrap();
+    let client = options.http_clients[0].clone();
+    let mut spec = super::RequestSpec {
+        method: "GET".into(),
+        url: super::parse_url("https://example.com/ws").unwrap(),
+        headers: Vec::new(),
+        body: None,
+    };
+    spec.set_header("Connection", "Upgrade".into());
+    spec.set_header("Upgrade", "websocket".into());
+    let (effective, _, _) = super::effective_headers(&client, &spec).unwrap();
+    assert!(super::request_requires_http1(&effective));
+    // Client header replacing Upgrade removes the upgrade.
+    let options =
+        option::parse(r#"{"http_clients":[{"tag":"a","version":2,"headers":{"Upgrade":"h2c"}}]}"#)
+            .unwrap();
+    let (effective, _, _) = super::effective_headers(&options.http_clients[0], &spec).unwrap();
+    assert!(!super::request_requires_http1(&effective));
+
+    use tokio::io::AsyncWriteExt as _;
+    let (mut peer, io) = tokio::io::duplex(65536);
+    peer.write_all(
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut stream: super::BoxStream = Box::pin(io);
+    let mut buf = Vec::new();
+    let (response, reusable) = super::read_http1_response(&mut stream, &mut buf, "GET")
+        .await
+        .unwrap();
+    assert_eq!(response.status, 101);
+    assert!(!reusable, "101 connection must not return to the pool");
 }

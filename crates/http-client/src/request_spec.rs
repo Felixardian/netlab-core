@@ -84,6 +84,22 @@ pub(crate) fn effective_headers(
     Ok((headers, host, client_accept_encoding))
 }
 
+/// helpers.go requestRequiresHTTP1 on the effective
+/// (post-applyHeaders) request headers.
+pub(crate) fn request_requires_http1(headers: &[(String, Vec<String>)]) -> bool {
+    let connection_upgrade = headers.iter().any(|(name, values)| {
+        name.eq_ignore_ascii_case("connection")
+            && values
+                .iter()
+                .any(|v| v.to_ascii_lowercase().contains("upgrade"))
+    });
+    let upgrade_websocket = headers.iter().any(|(name, values)| {
+        name.eq_ignore_ascii_case("upgrade")
+            && values.iter().any(|v| v.eq_ignore_ascii_case("websocket"))
+    });
+    connection_upgrade && upgrade_websocket
+}
+
 pub(crate) fn header_value<'a>(
     headers: &'a [(String, Vec<String>)],
     name: &str,

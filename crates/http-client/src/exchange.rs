@@ -178,13 +178,14 @@ pub(crate) async fn http_round_trip(
         return apple_round_trip(ctx, client, spec).await;
     }
     let https = spec.url.scheme == "https";
-    // requestRequiresHTTP1: websocket upgrade stays HTTP/1.
-    let websocket_upgrade = client.headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("upgrade")
-    }) && client
-        .headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket"));
+    // requestRequiresHTTP1 (helpers.go): websocket upgrade
+    // stays HTTP/1. Official checks the request headers
+    // after applyHeaders, i.e. request headers merged with
+    // client headers replacing by name (B-H6: checking
+    // client headers only missed request-level upgrades
+    // and kept h2/h3 for them).
+    let (effective, _, _) = effective_headers(client, spec)?;
+    let websocket_upgrade = request_requires_http1(&effective);
     if !https || client.version == 1 || websocket_upgrade {
         return http1_round_trip(ctx, transport, spec, resource_download).await;
     }
