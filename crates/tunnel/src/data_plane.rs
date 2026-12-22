@@ -207,9 +207,10 @@ impl TunnelManager {
         accepted: Option<AcceptedUdp>,
         user: Option<String>,
     ) -> Result<(), CoreError> {
-        // route/splice.go packetTimeout: a route-action
-        // udp_timeout wins outright; else the protocol timeout
-        // caps the inbound session timeout.
+        // route/splice.go packetTimeout (B-T5): route-action
+        // udp_timeout, else sniffed-protocol timeout, else
+        // port-protocol timeout — capped by the inbound
+        // session timeout, never overriding it.
         let route_target = Target {
             host: dst.host.clone(),
             port: dst.port,
@@ -247,13 +248,16 @@ impl TunnelManager {
                     .and_then(|plan| plan.options.udp_timeout)
                     .filter(|timeout| !timeout.is_zero())
             });
-        let timeout = match route_udp_timeout {
-            Some(route_timeout) => route_timeout,
-            None => match crate::udp::protocol_timeout(dst.port) {
-                Some(protocol) => timeout.min(protocol),
-                None => timeout,
-            },
-        };
+        let sniffed_protocol = accepted
+            .as_ref()
+            .and_then(|(_, _, _, target)| target.as_ref())
+            .and_then(|target| target.meta.protocol.clone());
+        let timeout = crate::udp::packet_timeout(
+            route_udp_timeout,
+            sniffed_protocol.as_deref(),
+            dst.port,
+            timeout,
+        );
         let host = self.host();
         let inbound_owned = inbound.to_string();
         let dst_owned = dst.clone();
@@ -379,10 +383,7 @@ impl TunnelManager {
             }
             return Ok(());
         }
-        let timeout = match crate::udp::protocol_timeout(dst.port) {
-            Some(protocol) => timeout.min(protocol),
-            None => timeout,
-        };
+        let timeout = crate::udp::packet_timeout(None, None, dst.port, timeout);
         let host = self.host();
         let inbound_owned = inbound.to_string();
         let dst_owned = dst.clone();

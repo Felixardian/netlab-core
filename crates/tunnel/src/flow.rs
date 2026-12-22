@@ -37,6 +37,26 @@ use option::OutboundKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
+/// B-T5: route/splice.go packetTimeout as a verdict value:
+/// route-action udp_timeout, else sniffed-protocol timeout,
+/// else port-protocol timeout. Consumers cap it by the
+/// inbound session timeout (packet_timeout / tun dispatch).
+fn verdict_packet_timeout(
+    route_udp_timeout: Option<std::time::Duration>,
+    target: &Target,
+) -> Option<std::time::Duration> {
+    route_udp_timeout
+        .filter(|t| !t.is_zero())
+        .or_else(|| {
+            target
+                .meta
+                .protocol
+                .as_deref()
+                .and_then(crate::udp::sniffed_protocol_timeout)
+        })
+        .or_else(|| crate::udp::protocol_timeout(target.port))
+}
+
 impl TunnelManager {
     /// JudgeFlow entry (DialContext::judge_flow). Runs inside
     /// a group-chain scope so selector/urltest/loadbalance
@@ -131,8 +151,8 @@ impl TunnelManager {
                 verdict.bypass = true;
                 verdict.dns_hijack_address = request.dns_hijack_address;
                 plan.apply_override(&mut target);
+                verdict.udp_timeout = verdict_packet_timeout(plan.options.udp_timeout, &target);
                 verdict.target = Some(target);
-                verdict.udp_timeout = plan.options.udp_timeout;
                 verdict.local_stack = request.network == "icmp"
                     && (request.local_address || request.dns_hijack_address);
                 return Ok(verdict);
@@ -189,7 +209,7 @@ impl TunnelManager {
         plan.options = merged;
         plan.apply_override(&mut target);
         self.host().promote_route_only_addresses(&mut target, &plan);
-        let udp_timeout = plan.options.udp_timeout.filter(|t| !t.is_zero());
+        let udp_timeout = verdict_packet_timeout(plan.options.udp_timeout, &target);
         let matched_rule = plan.matched_rule;
 
         let decision = plan

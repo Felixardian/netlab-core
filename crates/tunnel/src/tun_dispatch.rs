@@ -1013,7 +1013,9 @@ impl FlowDispatcher {
         }
         if flow.protocol == PROTO_UDP {
             if let Some(timeout) = flow.udp_timeout.filter(|t| !t.is_zero()) {
-                return timeout;
+                // B-T5: route/protocol packet timeout capped
+                // by the TUN inbound udp_timeout.
+                return timeout.min(self.config.udp_timeout);
             }
         }
         let established = flow.established && !flow.fin_forward && !flow.fin_reverse;
@@ -1994,7 +1996,10 @@ impl FlowDispatcher {
             None
         };
         let idle = match (info.protocol, verdict.udp_timeout) {
-            (PROTO_UDP, Some(timeout)) if !timeout.is_zero() => timeout,
+            // B-T5: capped by the TUN inbound udp_timeout.
+            (PROTO_UDP, Some(timeout)) if !timeout.is_zero() => {
+                timeout.min(self.config.udp_timeout)
+            }
             _ => self.idle_timeout(info.protocol, false),
         };
         self.insert_entry(

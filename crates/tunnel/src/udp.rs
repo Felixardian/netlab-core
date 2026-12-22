@@ -122,6 +122,41 @@ pub fn protocol_timeout(port: u16) -> Option<Duration> {
     }
 }
 
+/// B-T5: constant/timeout.go ProtocolTimeouts keyed by the
+/// sniffed protocol (route/splice.go packetTimeout uses
+/// metadata.Protocol before the port protocol).
+pub fn sniffed_protocol_timeout(protocol: &str) -> Option<Duration> {
+    match protocol {
+        "dns" | "ntp" | "stun" => Some(Duration::from_secs(10)),
+        "quic" | "dtls" => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
+
+/// B-T5: effective UDP session timeout. Upstream has two
+/// independent layers: the inbound UDP NAT session timeout
+/// (inbound udp_timeout, default 5m) and the router packet
+/// canceler (route/splice.go packetTimeout: route-action
+/// udp_timeout, else sniffed-protocol timeout, else
+/// port-protocol timeout). The session dies at whichever
+/// fires first, so the route/protocol value is capped by
+/// the inbound timeout instead of overriding it.
+pub fn packet_timeout(
+    route_udp_timeout: Option<Duration>,
+    sniffed_protocol: Option<&str>,
+    dst_port: u16,
+    inbound_timeout: Duration,
+) -> Duration {
+    let candidate = route_udp_timeout
+        .filter(|t| !t.is_zero())
+        .or_else(|| sniffed_protocol.and_then(sniffed_protocol_timeout))
+        .or_else(|| protocol_timeout(dst_port));
+    match candidate {
+        Some(timeout) => timeout.min(inbound_timeout),
+        None => inbound_timeout,
+    }
+}
+
 #[derive(Default)]
 struct SentPeers {
     addrs: HashSet<(String, u16)>,
@@ -1448,5 +1483,53 @@ mod tests {
             "stats {stats:?}"
         );
         sessions.close_all();
+    }
+
+    /// B-T5: route/splice.go packetTimeout — route-action
+    /// udp_timeout, else sniffed-protocol timeout, else
+    /// port-protocol timeout; the inbound session timeout
+    /// caps the result (two independent layers upstream:
+    /// inbound UDP NAT timeout + router packet canceler).
+    #[test]
+    fn packet_timeout_sniffed_protocol_and_inbound_cap() {
+        let inbound = Duration::from_secs(300);
+        // Route timeout longer than inbound cap: capped.
+        assert_eq!(
+            packet_timeout(Some(Duration::from_secs(600)), None, 1234, inbound),
+            inbound
+        );
+        // Route timeout shorter: wins.
+        assert_eq!(
+            packet_timeout(Some(Duration::from_secs(60)), Some("quic"), 443, inbound),
+            Duration::from_secs(60)
+        );
+        // Sniffed protocol respected on a non-standard port.
+        assert_eq!(
+            packet_timeout(None, Some("quic"), 1234, inbound),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            packet_timeout(None, Some("dtls"), 1234, inbound),
+            Duration::from_secs(30)
+        );
+        // Sniffed protocol wins over the port protocol.
+        assert_eq!(
+            packet_timeout(None, Some("dns"), 443, inbound),
+            Duration::from_secs(10)
+        );
+        // No sniff: port protocol.
+        assert_eq!(
+            packet_timeout(None, None, 53, inbound),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            packet_timeout(None, None, 443, inbound),
+            Duration::from_secs(30)
+        );
+        // Neither: inbound timeout.
+        assert_eq!(packet_timeout(None, None, 1234, inbound), inbound);
+        // Unknown sniffed protocol: no protocol timeout
+        // upstream (ProtocolTimeouts miss = 0), inbound cap.
+        assert_eq!(packet_timeout(None, Some("tls"), 1234, inbound), inbound);
     }
 }
