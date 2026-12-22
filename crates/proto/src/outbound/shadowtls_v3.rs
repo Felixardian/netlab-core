@@ -391,13 +391,10 @@ fn validate_tls_fields(tls: &TlsOptions) -> Result<HelloParams, CoreError> {
         }
     }
 
-    // common/tls: handshake_timeout defaults to TCPTimeout (15s).
-    let handshake_timeout = if tls.handshake_timeout.is_empty() {
-        std::time::Duration::from_secs(15)
-    } else {
-        option::parse_duration(&tls.handshake_timeout)
-            .ok_or_else(|| msg("tls: invalid handshake_timeout"))?
-    };
+    // common/tls: handshake_timeout unset/explicit-zero
+    // defaults to TCPTimeout (15s), positive honored.
+    let handshake_timeout = common::resolve_tls_handshake_timeout(Some(&tls.handshake_timeout))
+        .ok_or_else(|| msg("tls: invalid handshake_timeout"))?;
 
     Ok(HelloParams {
         offer13,

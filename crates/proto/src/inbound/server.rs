@@ -1490,6 +1490,21 @@ async fn accept_reality(
     stream: BoxStream,
     tls: &option::InboundTlsOptions,
 ) -> Result<BoxStream, CoreError> {
+    // Official reality_server.go: handshake_timeout defaults
+    // to C.TCPTimeout (15s) and ServerHandshake bounds the
+    // whole REALITY handshake (dest dial included) with it;
+    // a silent peer must not wait forever (C-TLS-1).
+    let timeout = common::resolve_tls_handshake_timeout(tls.handshake_timeout.as_deref())
+        .unwrap_or(common::TLS_HANDSHAKE_TIMEOUT_DEFAULT);
+    tokio::time::timeout(timeout, accept_reality_inner(stream, tls))
+        .await
+        .map_err(|_| msg("tls: handshake timeout"))?
+}
+
+async fn accept_reality_inner(
+    stream: BoxStream,
+    tls: &option::InboundTlsOptions,
+) -> Result<BoxStream, CoreError> {
     // REALITY is a TLS 1.3 handshake; an explicit TLS 1.0/1.1
     // range cannot be honored here (the legacy backend does
     // not cover REALITY), so error instead of ignoring it.
@@ -1579,10 +1594,15 @@ async fn accept_tls_inner(
     }
     match tls {
         Some(tls) if tls.enabled => {
-            let timeout = tls
-                .handshake_timeout
-                .as_deref()
-                .and_then(option::parse_duration);
+            // Unset/explicit-zero -> official 15s default,
+            // never unbounded (C-TLS-1). The value was
+            // validated at option parse; a malformed one
+            // (programmatic construction) falls back to the
+            // default rather than disabling the bound.
+            let timeout = Some(
+                common::resolve_tls_handshake_timeout(tls.handshake_timeout.as_deref())
+                    .unwrap_or(common::TLS_HANDSHAKE_TIMEOUT_DEFAULT),
+            );
             // tls_accept_options also handles server ECH
             // (tls.ech.enabled, tls::ech_server).
             let (stream, _alpn) =
@@ -1621,10 +1641,15 @@ async fn accept_tls_alpn_inner(
     }
     match tls {
         Some(tls) if tls.enabled => {
-            let timeout = tls
-                .handshake_timeout
-                .as_deref()
-                .and_then(option::parse_duration);
+            // Unset/explicit-zero -> official 15s default,
+            // never unbounded (C-TLS-1). The value was
+            // validated at option parse; a malformed one
+            // (programmatic construction) falls back to the
+            // default rather than disabling the bound.
+            let timeout = Some(
+                common::resolve_tls_handshake_timeout(tls.handshake_timeout.as_deref())
+                    .unwrap_or(common::TLS_HANDSHAKE_TIMEOUT_DEFAULT),
+            );
             tls::ech_server::tls_accept_options(stream, tls, default_alpn, timeout).await
         }
         _ => Err(msg(format!(
@@ -1670,10 +1695,15 @@ async fn accept_tls_optional_alpn_inner(
     }
     match tls {
         Some(tls) if tls.enabled => {
-            let timeout = tls
-                .handshake_timeout
-                .as_deref()
-                .and_then(option::parse_duration);
+            // Unset/explicit-zero -> official 15s default,
+            // never unbounded (C-TLS-1). The value was
+            // validated at option parse; a malformed one
+            // (programmatic construction) falls back to the
+            // default rather than disabling the bound.
+            let timeout = Some(
+                common::resolve_tls_handshake_timeout(tls.handshake_timeout.as_deref())
+                    .unwrap_or(common::TLS_HANDSHAKE_TIMEOUT_DEFAULT),
+            );
             tls::ech_server::tls_accept_options(stream, tls, default_alpn, timeout).await
         }
         _ => Ok((stream, None)),
@@ -4270,5 +4300,49 @@ mod tests {
         let http = sniff_bytes(b"GET / HTTP/1.1\r\nHost: 203.0.113.1\r\n\r\n", &[]);
         assert_eq!(http.protocol.as_deref(), Some("http"));
         assert_eq!(http.domain, None);
+    }
+    #[tokio::test]
+    async fn reality_accept_silent_peer_times_out() {
+        // C-TLS-1: REALITY inbound must honor handshake_timeout
+        // (official common/tls/reality_server.go defaults it to
+        // C.TCPTimeout=15s); a silent peer must not hold the
+        // accept task forever.
+        let dest = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_port = dest.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = dest.accept().await {
+                held.push(stream);
+            }
+        });
+        let tls = option::InboundTlsOptions {
+            certificate_provider: None,
+            acme: None,
+            inner: common::InboundTlsOptions {
+                enabled: true,
+                server_name: Some("example.com".into()),
+                handshake_timeout: Some("300ms".into()),
+                reality: Some(common::InboundRealityOptions {
+                    enabled: true,
+                    handshake_server: "127.0.0.1".into(),
+                    handshake_server_port: dest_port,
+                    private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let (_client, server_side) = tokio::io::duplex(64 * 1024);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            accept_tls_optional(Box::pin(server_side), &Some(tls), &[]),
+        )
+        .await;
+        let err = match result {
+            Ok(Err(err)) => err.to_string(),
+            Ok(Ok(_)) => panic!("silent REALITY peer unexpectedly accepted"),
+            Err(_) => panic!("REALITY accept ignored handshake_timeout (still waiting after 3s)"),
+        };
+        assert!(err.contains("handshake timeout"), "{err}");
     }
 }

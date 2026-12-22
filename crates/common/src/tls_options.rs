@@ -1,6 +1,48 @@
 //! TLS/QUIC value types (Phase 1b: moved from option;
 //! option re-exports unchanged).
 
+/// Official default TLS handshake timeout: C.TCPTimeout
+/// (constant/timeout.go). Every official constructor applies
+/// it the same way -- `if options.HandshakeTimeout > 0` use
+/// the configured value, else TCPTimeout (common/tls/
+/// std_client.go, utls_client.go, system_client_engine.go,
+/// std_server.go, reality_server.go; common/tls/server.go
+/// ServerHandshake re-applies it when the config carries 0).
+/// Unset and explicit zero therefore both mean 15s: never an
+/// immediate timeout, never an unbounded wait.
+pub const TLS_HANDSHAKE_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Resolve a raw `handshake_timeout` config value. `None`
+/// (unset), empty, and explicit zero resolve to
+/// [`TLS_HANDSHAKE_TIMEOUT_DEFAULT`]; a positive value is
+/// honored verbatim; `None` is returned only for a malformed
+/// non-empty value so callers can report it.
+pub fn resolve_tls_handshake_timeout(raw: Option<&str>) -> Option<std::time::Duration> {
+    match raw {
+        None | Some("") => Some(TLS_HANDSHAKE_TIMEOUT_DEFAULT),
+        Some(value) => crate::parse_duration(value).map(normalize_tls_handshake_timeout_value),
+    }
+}
+
+/// Normalize an already-parsed handshake timeout: `None` and
+/// zero become [`TLS_HANDSHAKE_TIMEOUT_DEFAULT`].
+pub fn normalize_tls_handshake_timeout(
+    timeout: Option<std::time::Duration>,
+) -> std::time::Duration {
+    timeout.map_or(
+        TLS_HANDSHAKE_TIMEOUT_DEFAULT,
+        normalize_tls_handshake_timeout_value,
+    )
+}
+
+fn normalize_tls_handshake_timeout_value(timeout: std::time::Duration) -> std::time::Duration {
+    if timeout.is_zero() {
+        TLS_HANDSHAKE_TIMEOUT_DEFAULT
+    } else {
+        timeout
+    }
+}
+
 /// OutboundTLSOptions (option/tls.go), all fields modeled.
 #[derive(Debug, Clone, Default)]
 pub struct TlsOptions {

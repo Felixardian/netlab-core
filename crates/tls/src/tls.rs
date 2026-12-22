@@ -2215,13 +2215,13 @@ async fn tls_accept_inner(
 ) -> Result<BoxStream, CoreError> {
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let accept = acceptor.accept(stream);
-    let tls = match handshake_timeout {
-        Some(timeout) if !timeout.is_zero() => tokio::time::timeout(timeout, accept)
-            .await
-            .map_err(|_| msg("tls: handshake timeout"))?,
-        _ => accept.await,
-    }
-    .map_err(|e| msg(format!("tls: handshake: {e}")))?;
+    // None/zero -> official default 15s, never unbounded
+    // (common/tls/server.go ServerHandshake).
+    let timeout = common::normalize_tls_handshake_timeout(handshake_timeout);
+    let tls = tokio::time::timeout(timeout, accept)
+        .await
+        .map_err(|_| msg("tls: handshake timeout"))?
+        .map_err(|e| msg(format!("tls: handshake: {e}")))?;
     Ok(Box::pin(tls))
 }
 
@@ -2247,13 +2247,13 @@ async fn tls_accept_alpn_inner(
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let accept = acceptor.accept(stream);
-    let tls = match handshake_timeout {
-        Some(timeout) if !timeout.is_zero() => tokio::time::timeout(timeout, accept)
-            .await
-            .map_err(|_| msg("tls: handshake timeout"))?,
-        _ => accept.await,
-    }
-    .map_err(|e| msg(format!("tls: handshake: {e}")))?;
+    // None/zero -> official default 15s, never unbounded
+    // (common/tls/server.go ServerHandshake).
+    let timeout = common::normalize_tls_handshake_timeout(handshake_timeout);
+    let tls = tokio::time::timeout(timeout, accept)
+        .await
+        .map_err(|_| msg("tls: handshake timeout"))?
+        .map_err(|e| msg(format!("tls: handshake: {e}")))?;
     // The server config already restricts versions to the
     // resolved inbound range; verify a version was actually
     // negotiated rather than assuming it.

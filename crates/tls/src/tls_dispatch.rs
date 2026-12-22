@@ -763,17 +763,16 @@ pub fn resolve(
             backend.name()
         ));
     }
-    let handshake_timeout = if tls.handshake_timeout.is_empty() {
-        std::time::Duration::from_secs(15)
-    } else {
-        match common::parse_duration(&tls.handshake_timeout) {
+    // Official: unset/explicit-zero -> C.TCPTimeout (15s),
+    // positive honored (common::resolve_tls_handshake_timeout).
+    let handshake_timeout =
+        match common::resolve_tls_handshake_timeout(Some(&tls.handshake_timeout)) {
             Some(timeout) => timeout,
             None => {
                 problems.push("invalid handshake_timeout".into());
-                std::time::Duration::from_secs(15)
+                common::TLS_HANDSHAKE_TIMEOUT_DEFAULT
             }
-        }
-    };
+        };
     if !problems.is_empty() {
         return Err(msg(format!(
             "tls: unsupported combination for backend {}: {}",
@@ -925,6 +924,30 @@ mod tests {
             &ResolveContext::rustls_config(Some(vec![TlsVersion::V13])),
         )
         .is_err());
+    }
+
+    #[test]
+    fn handshake_timeout_unset_and_zero_default_15s() {
+        // Official common/tls/{std_client,utls_client,std_server,
+        // reality_server}.go: `if options.HandshakeTimeout > 0`
+        // else C.TCPTimeout (constant/timeout.go, 15s). An
+        // explicit zero is therefore the default, never an
+        // immediate timeout.
+        for raw in ["", "0", "0s"] {
+            let mut options = tls("", "");
+            options.handshake_timeout = raw.into();
+            assert_eq!(
+                resolve_tcp(&options).unwrap().handshake_timeout,
+                std::time::Duration::from_secs(15),
+                "handshake_timeout={raw:?}"
+            );
+        }
+        let mut options = tls("", "");
+        options.handshake_timeout = "300ms".into();
+        assert_eq!(
+            resolve_tcp(&options).unwrap().handshake_timeout,
+            std::time::Duration::from_millis(300)
+        );
     }
 
     #[test]

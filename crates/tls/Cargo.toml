@@ -49,3 +49,4 @@ openssl-sys = { workspace = true, optional = true }
 [dev-dependencies]
 option = { path = "../option", package = "sing-box-option" }
 rcgen = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

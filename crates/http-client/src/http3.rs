@@ -332,7 +332,10 @@ pub(crate) async fn http3_dial(
         .map_err(|e| msg(format!("http3 connect: {e}")))?;
     // Handshake timeout: tls.handshake_timeout, else the
     // dialer connect timeout (default 5s).
+    // Explicit zero means unset (official `> 0` rule), not an
+    // immediate timeout.
     let handshake_timeout = option::parse_duration(&tls.handshake_timeout)
+        .filter(|timeout| !timeout.is_zero())
         .or(client.dialer.connect_timeout)
         .unwrap_or(Duration::from_secs(5));
     let conn = tokio::time::timeout(handshake_timeout, connecting)

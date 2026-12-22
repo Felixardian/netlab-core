@@ -64,8 +64,9 @@ pub use packet::{
 };
 pub use route_types::{RejectMethod, RouteOptionsFields};
 pub use tls_options::{
-    rand_bytes, CertificateOptions, DomainResolver, EchOptions, InboundRealityOptions,
-    InboundTlsOptions, QuicOptions, RealityOptions, TlsOptions, UtlsOptions,
+    normalize_tls_handshake_timeout, rand_bytes, resolve_tls_handshake_timeout, CertificateOptions,
+    DomainResolver, EchOptions, InboundRealityOptions, InboundTlsOptions, QuicOptions,
+    RealityOptions, TlsOptions, UtlsOptions, TLS_HANDSHAKE_TIMEOUT_DEFAULT,
 };
 pub use tun_options::{TunHttpProxyOptions, TunOptions, TunPlatformOptions};
 

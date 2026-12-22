@@ -1687,6 +1687,10 @@ pub async fn tls_accept_options(
     default_alpn: &[&str],
     handshake_timeout: Option<std::time::Duration>,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
+    // None/zero -> official default 15s (C-TLS-1); every
+    // branch below (legacy, rustls, ECH/kTLS outer) is bounded
+    // by the same resolved value.
+    let handshake_timeout = common::normalize_tls_handshake_timeout(handshake_timeout);
     // Unified inbound version resolution before reading any
     // ClientHello byte: an explicit TLS 1.0/1.1 bound routes
     // to the OpenSSL legacy backend (conflicts and the
@@ -1724,12 +1728,9 @@ pub async fn tls_accept_options(
         #[cfg(feature = "legacy-tls")]
         {
             let accept = crate::legacy_tls::accept_legacy(stream, tls, default_alpn);
-            return match handshake_timeout {
-                Some(timeout) if !timeout.is_zero() => tokio::time::timeout(timeout, accept)
-                    .await
-                    .map_err(|_| msg("tls: handshake timeout"))?,
-                _ => accept.await,
-            };
+            return tokio::time::timeout(handshake_timeout, accept)
+                .await
+                .map_err(|_| msg("tls: handshake timeout"))?;
         }
     }
     crate::tls_dispatch::resolve_server_versions(&tls.min_version, &tls.max_version)?;
@@ -1746,15 +1747,15 @@ pub async fn tls_accept_options(
     }
     if !tls.ech_enabled && !kernel {
         let config = crate::tls::tls_server_config(tls, default_alpn)?;
-        return crate::tls::tls_accept_alpn(stream, config, handshake_timeout).await;
+        return crate::tls::tls_accept_alpn(stream, config, Some(handshake_timeout)).await;
     }
-    let accept = tls13_accept_outer(stream, tls, default_alpn);
-    match handshake_timeout {
-        Some(timeout) if !timeout.is_zero() => tokio::time::timeout(timeout, accept)
-            .await
-            .map_err(|_| msg("tls: handshake timeout"))?,
-        _ => accept.await,
-    }
+    // The outer timeout bounds the whole ECH/kTLS accept;
+    // replay into rustls inherits the remaining budget via
+    // the same deadline instead of a fresh default.
+    let accept = tls13_accept_outer(stream, tls, default_alpn, handshake_timeout);
+    tokio::time::timeout(handshake_timeout, accept)
+        .await
+        .map_err(|_| msg("tls: handshake timeout"))?
 }
 
 /// Read and classify the first ClientHello, then complete
@@ -1767,6 +1768,7 @@ async fn tls13_accept_outer(
     mut stream: BoxStream,
     tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
+    handshake_timeout: std::time::Duration,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     let kernel = tls.kernel_tx || tls.kernel_rx;
     // Combinations this path cannot honor, listed together.
@@ -1841,8 +1843,12 @@ async fn tls13_accept_outer(
             return Err(msg("tls kernel_tx/kernel_rx (kTLS): malformed ClientHello"));
         }
         let config = crate::tls::tls_server_config(tls, default_alpn)?;
-        return crate::tls::tls_accept_alpn(Box::pin(replay(stream, raw_records)), config, None)
-            .await;
+        return crate::tls::tls_accept_alpn(
+            Box::pin(replay(stream, raw_records)),
+            config,
+            Some(handshake_timeout),
+        )
+        .await;
     };
     if tls.ech_enabled {
         if let Some((inner_message, inner)) =
@@ -1888,7 +1894,12 @@ async fn tls13_accept_outer(
     }
     // No ECH offer (or a pre-1.3 hello): rustls, verbatim.
     let config = crate::tls::tls_server_config(tls, default_alpn)?;
-    crate::tls::tls_accept_alpn(Box::pin(replay(stream, raw_records)), config, None).await
+    crate::tls::tls_accept_alpn(
+        Box::pin(replay(stream, raw_records)),
+        config,
+        Some(handshake_timeout),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1924,6 +1935,38 @@ mod tests {
             error.error.to_string().contains("mismatch"),
             "{}",
             error.error
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_accept_unset_timeout_defaults_15s_not_unbounded() {
+        // C-TLS-1: official std_server.go defaults
+        // handshake_timeout to C.TCPTimeout (15s); a silent
+        // peer with no configured timeout must be cut at the
+        // default, not held forever. Paused clock: the only
+        // pending timer is the handshake bound itself.
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["example.com".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let tls = common::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.pem()],
+            key: vec![key.serialize_pem()],
+            ..Default::default()
+        };
+        let (_client, server_io) = tokio::io::duplex(64 * 1024);
+        let started = tokio::time::Instant::now();
+        let err = match tls_accept_options(Box::pin(server_io), &tls, &["h2"], None).await {
+            Ok(_) => panic!("silent peer unexpectedly accepted"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("handshake timeout"), "{err}");
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_secs(15),
+            "unset handshake_timeout must resolve to the official 15s default"
         );
     }
 
