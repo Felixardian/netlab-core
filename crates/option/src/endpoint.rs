@@ -262,6 +262,24 @@ fn parse_endpoint_inner(v: &Value, index: usize) -> Result<Endpoint, ConfigError
         other => Err(invalid(format!("unknown endpoint type: {other}"))),
     }?;
     endpoint.dialer = dialer;
+    if let EndpointKind::OpenConnect(options) = &endpoint.kind {
+        // D-03: protocol/openconnect/client.go NewEndpoint
+        // keepalive resolution: explicit enable (or a
+        // keepalive duration) conflicts with
+        // disable_tcp_keep_alive; with none of them TCP
+        // keepalive defaults OFF for OpenConnect.
+        let enabled = options.tcp_keep_alive_enabled
+            || endpoint.dialer.tcp_keep_alive.is_some()
+            || endpoint.dialer.tcp_keep_alive_interval.is_some();
+        if enabled && endpoint.dialer.disable_tcp_keep_alive {
+            return Err(invalid(
+                "tcp_keep_alive_enabled conflicts with disable_tcp_keep_alive",
+            ));
+        }
+        if !enabled {
+            endpoint.dialer.disable_tcp_keep_alive = true;
+        }
+    }
     Ok(endpoint)
 }
 
@@ -908,6 +926,7 @@ pub struct OpenConnectOptions {
     pub dtls_local_port: u16,
     pub compression_disabled: bool,
     pub ipv6_disabled: bool,
+    pub tcp_keep_alive_enabled: bool,
     pub base_mtu: u32,
     pub dpd_interval: Option<String>,
     pub tls_insecure: bool,
@@ -2495,7 +2514,6 @@ pub(crate) fn parse_openconnect(
             "xml_post_disabled",
             "external_auth_disabled",
             "password_authentication_disabled",
-            "tcp_keep_alive_enabled",
             "pfs",
             "reconnect_timeout",
             "trojan_interval",
@@ -2519,6 +2537,7 @@ pub(crate) fn parse_openconnect(
         dtls_local_port: get_u16(obj, "dtls_local_port").unwrap_or(0),
         compression_disabled: get_bool(obj, "compression_disabled"),
         ipv6_disabled: get_bool(obj, "ipv6_disabled"),
+        tcp_keep_alive_enabled: get_bool(obj, "tcp_keep_alive_enabled"),
         ..Default::default()
     };
     out.base_mtu = strict_u32(obj, "base_mtu", what, &mut problems);

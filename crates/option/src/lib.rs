@@ -4227,4 +4227,29 @@ mod tests {
         .to_string();
         assert!(err.contains("invalid upload speed"), "{err}");
     }
+    #[test]
+    fn openconnect_keepalive_conflict_and_default_off() {
+        // D-03: protocol/openconnect/client.go NewEndpoint.
+        let parse_ep = |extra: &str| {
+            parse(&format!(
+                r#"{{"endpoints":[{{"type":"openconnect","tag":"oc","server":"vpn.example.com"{extra}}}]}}"#
+            ))
+        };
+        // Default: keepalive off.
+        let options = parse_ep("").unwrap();
+        assert!(options.endpoints[0].dialer.disable_tcp_keep_alive);
+        // Explicit enable: on, no conflict.
+        let options = parse_ep(r#","tcp_keep_alive_enabled":true"#).unwrap();
+        assert!(!options.endpoints[0].dialer.disable_tcp_keep_alive);
+        // Enable + disable: conflict error.
+        let err = parse_ep(r#","tcp_keep_alive_enabled":true,"disable_tcp_keep_alive":true"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("tcp_keep_alive_enabled conflicts with disable_tcp_keep_alive"),
+            "{err}"
+        );
+        // A keepalive duration alone also conflicts.
+        assert!(parse_ep(r#","tcp_keep_alive":"30s","disable_tcp_keep_alive":true"#).is_err());
+    }
 }
