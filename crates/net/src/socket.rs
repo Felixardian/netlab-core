@@ -601,16 +601,31 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> 
     connect_tcp_with(addr, &options).await
 }
 
+/// Stagger between starting successive address attempts in
+/// [`connect_tcp_any`] (RFC 8305 Happy Eyeballs recommended
+/// connection-attempt delay). Address *order* is not changed:
+/// the resolver/`domain_strategy` ordering decides which
+/// address is attempted first, this only bounds how long a
+/// slow/blackholed attempt can block the next one.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
 /// Connect to the first reachable address, racing later
-/// addresses after a short stagger (Go `net.Dialer` Happy
-/// Eyeballs fallback delay, 300ms). Trying addresses strictly
+/// addresses Happy-Eyeballs style: the first address starts
+/// immediately, each next address starts
+/// [`HAPPY_EYEBALLS_DELAY`] after the previous start — or
+/// immediately when an in-flight attempt fails — the first
+/// success wins and the remaining attempts are cancelled and
+/// awaited before returning. Trying addresses strictly
 /// serially meant each blackholed IP burned the full 5s
 /// connect timeout before the next was attempted: a node
 /// domain resolving to several addresses (some blocked/dead)
 /// exhausted a urltest probe's whole budget before reaching a
 /// working address, so reachable nodes tested as dead. Every
 /// attempt still goes through [`connect_tcp`], so each socket
-/// is protected before its SYN. The current dialer options are
+/// is protected before its SYN and the dialer constraints
+/// (bind address/interface, mark, netns, network-type
+/// strategy, connect timeout) apply per attempt exactly as
+/// for a single-address dial. The current dialer options are
 /// captured and re-applied inside each spawned attempt (the
 /// task-local does not cross `spawn`).
 pub async fn connect_tcp_any(addrs: &[SocketAddr]) -> io::Result<tokio::net::TcpStream> {
@@ -622,31 +637,139 @@ pub async fn connect_tcp_any(addrs: &[SocketAddr]) -> io::Result<tokio::net::Tcp
         [only] => connect_tcp(*only).await,
         _ => {
             let options = current_dialer_options();
-            let mut set = tokio::task::JoinSet::new();
-            for (index, addr) in addrs.iter().enumerate() {
-                let addr = *addr;
+            race_connect(addrs.to_vec(), HAPPY_EYEBALLS_DELAY, move |addr| {
                 let options = options.clone();
-                set.spawn(async move {
-                    if index > 0 {
-                        tokio::time::sleep(Duration::from_millis(300 * index as u64)).await;
-                    }
-                    with_dialer_options(options, connect_tcp(addr)).await
-                });
-            }
-            let mut last_err = None;
-            while let Some(joined) = set.join_next().await {
-                match joined {
-                    Ok(Ok(stream)) => {
-                        set.abort_all();
-                        return Ok(stream);
-                    }
-                    Ok(Err(error)) => last_err = Some(error),
-                    Err(_) => {}
+                async move { with_dialer_options(options, connect_tcp(addr)).await }
+            })
+            .await
+        }
+    }
+}
+
+/// Generic staggered address race behind [`connect_tcp_any`],
+/// split out so the timing/cancellation semantics are testable
+/// without real sockets. Duplicate addresses are attempted
+/// once, first occurrence wins (input order is preserved).
+/// On success the losing attempts are aborted *and awaited*,
+/// so no socket/future outlives the call; dropping this
+/// future likewise aborts every in-flight attempt (JoinSet
+/// drop). If every attempt fails, the error names each
+/// address and its failure in input order (a single failure
+/// is returned unchanged, preserving its kind/OS error).
+async fn race_connect<T, F, Fut>(
+    addrs: Vec<SocketAddr>,
+    delay: Duration,
+    mut attempt: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>> + Send + 'static,
+{
+    let mut unique: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+    for addr in &addrs {
+        if !unique.contains(addr) {
+            unique.push(*addr);
+        }
+    }
+    if unique.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no addresses to connect to",
+        ));
+    }
+    let mut set: tokio::task::JoinSet<(usize, SocketAddr, io::Result<T>)> =
+        tokio::task::JoinSet::new();
+    let mut next = 0usize;
+    macro_rules! spawn_next {
+        () => {{
+            let addr = unique[next];
+            let index = next;
+            next += 1;
+            let fut = attempt(addr);
+            set.spawn(async move { (index, addr, fut.await) });
+        }};
+    }
+    spawn_next!();
+    let mut deadline = tokio::time::Instant::now() + delay;
+    let mut failures: Vec<(usize, SocketAddr, io::Error)> = Vec::new();
+    let mut panicked = 0usize;
+    loop {
+        if set.is_empty() {
+            // Every started attempt failed and none are left
+            // to start (a failure with addresses remaining
+            // spawns the next one below, so this is terminal).
+            break;
+        }
+        let joined = if next < unique.len() {
+            tokio::select! {
+                joined = set.join_next() => joined,
+                _ = tokio::time::sleep_until(deadline) => {
+                    spawn_next!();
+                    deadline = tokio::time::Instant::now() + delay;
+                    continue;
                 }
             }
-            Err(last_err.unwrap_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no addresses to connect to")
-            }))
+        } else {
+            set.join_next().await
+        };
+        match joined {
+            Some(Ok((_, _, Ok(value)))) => {
+                // First success wins; cancel the rest and wait
+                // for their futures (and sockets) to drop so
+                // nothing races on in the background.
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                return Ok(value);
+            }
+            Some(Ok((index, addr, Err(error)))) => {
+                failures.push((index, addr, error));
+                // A failed attempt frees its slot at once: do
+                // not make the next address wait out the
+                // stagger behind an already-dead attempt.
+                if next < unique.len() {
+                    spawn_next!();
+                    deadline = tokio::time::Instant::now() + delay;
+                }
+            }
+            // A panicked/aborted attempt task counts as a
+            // failure of that address only via the aggregate
+            // below if nothing else succeeds; it must not
+            // wedge the race.
+            Some(Err(_)) => {
+                panicked += 1;
+                if next < unique.len() {
+                    spawn_next!();
+                    deadline = tokio::time::Instant::now() + delay;
+                }
+            }
+            None => break,
+        }
+    }
+    failures.sort_by_key(|(index, _, _)| *index);
+    match failures.len() {
+        0 if panicked > 0 => Err(io::Error::other(
+            "connect attempt task failed before completing",
+        )),
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no addresses to connect to",
+        )),
+        1 => Err(failures.pop().unwrap().2),
+        _ => {
+            let kind = failures[0].2.kind();
+            let detail = failures
+                .iter()
+                .map(|(_, addr, error)| format!("{addr}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(io::Error::new(
+                kind,
+                format!(
+                    "connect to all {} addresses failed: {detail}",
+                    failures.len()
+                ),
+            ))
         }
     }
 }
@@ -1699,6 +1822,175 @@ mod tests {
             started.elapsed()
         );
         assert!(connect_tcp_any(&[]).await.is_err());
+    }
+
+    /// Drop-counting guard proving losing/cancelled attempts
+    /// are actually torn down, not left running.
+    struct DropGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn race_slow_first_address_is_overtaken_and_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slow: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let fast: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let started = std::time::Instant::now();
+        let winner = race_connect(vec![slow, fast], Duration::from_millis(50), {
+            let drops = drops.clone();
+            move |addr| {
+                let guard = DropGuard(drops.clone());
+                async move {
+                    let _guard = guard;
+                    if addr == slow {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                    Ok(addr)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(winner, fast);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        // Both attempt futures dropped before the race
+        // returned: the loser was cancelled and awaited.
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn race_fast_failure_starts_next_address_immediately() {
+        let dead: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let good: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let started = std::time::Instant::now();
+        // A 30s stagger must not delay the second address
+        // once the first has already failed.
+        let winner = race_connect(
+            vec![dead, good],
+            Duration::from_secs(30),
+            move |addr| async move {
+                if addr == dead {
+                    Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+                } else {
+                    Ok(addr)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, good);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn race_stagger_holds_next_address_until_delay() {
+        use std::sync::{Arc, Mutex};
+        let first: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let second: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let t0 = std::time::Instant::now();
+        let winner = race_connect(vec![first, second], Duration::from_millis(120), {
+            let starts = starts.clone();
+            move |addr| {
+                let starts = starts.clone();
+                async move {
+                    starts.lock().unwrap().push((addr, t0.elapsed()));
+                    if addr == first {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                    Ok(addr)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(winner, second);
+        let starts = starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0].0, first, "input order must be preserved");
+        assert!(
+            starts[1].1 >= Duration::from_millis(100),
+            "second attempt started after {:?}, before the stagger",
+            starts[1].1
+        );
+    }
+
+    #[tokio::test]
+    async fn race_all_failures_aggregate_in_input_order() {
+        let a: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let b: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        // b fails first (a is slow), but the aggregate must
+        // still list a before b, naming both addresses.
+        let error = race_connect(
+            vec![a, b, a],
+            Duration::from_millis(30),
+            move |addr| async move {
+                if addr == a {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    Err::<SocketAddr, _>(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "connection refused",
+                    ))
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("all 2 addresses failed"), "{message}");
+        let a_pos = message.find("192.0.2.1:443").expect(&message);
+        let b_pos = message.find("[2001:db8::1]:443").expect(&message);
+        assert!(a_pos < b_pos, "{message}");
+        assert!(message.contains("connect timeout"), "{message}");
+        assert!(message.contains("connection refused"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn race_outer_cancellation_tears_down_attempts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let drops = Arc::new(AtomicUsize::new(0));
+        let addrs: Vec<SocketAddr> = vec![
+            "192.0.2.1:443".parse().unwrap(),
+            "192.0.2.2:443".parse().unwrap(),
+        ];
+        let task = tokio::spawn(race_connect(addrs, Duration::from_millis(30), {
+            let drops = drops.clone();
+            move |addr| {
+                let guard = DropGuard(drops.clone());
+                async move {
+                    let _guard = guard;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(addr)
+                }
+            }
+        }));
+        // Let both attempts start, then cancel the whole race.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        task.abort();
+        let _ = task.await;
+        for _ in 0..100 {
+            if drops.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
