@@ -160,10 +160,7 @@ async fn run_config(outbound_json: String) -> u16 {
     addrs["in"].port()
 }
 
-/// Read a vless request header from `s`, reply [0,0], then echo.
-/// Returns the flow addon if present.
-
-/// Stream replaying a buffered prefix first (http head leftover).
+// Stream replaying a buffered prefix first (http head leftover).
 struct PrefixedStream {
     prefix: std::collections::VecDeque<u8>,
     inner: TcpStream,
@@ -207,6 +204,8 @@ impl tokio::io::AsyncWrite for PrefixedStream {
     }
 }
 
+/// Read a vless request header from `s`, reply [0,0], then echo.
+/// Returns the flow addon if present.
 async fn vless_serve_echo<S>(s: &mut S) -> Option<String>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
