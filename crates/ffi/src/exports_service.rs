@@ -47,6 +47,7 @@ pub(crate) unsafe fn impl_service_create(
                 event_sink: None,
                 #[cfg(unix)]
                 adopted_tun_fds: HashMap::new(),
+                running_ops: RunningOps::new(),
             }),
         }));
         SBFFI_OK

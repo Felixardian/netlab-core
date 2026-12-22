@@ -241,6 +241,10 @@ impl ServiceInner {
     }
 
     pub(crate) fn start(&mut self) -> Result<(), String> {
+        // Reopen the operation gate a previous stop closed;
+        // with_running_engine still refuses until started_at
+        // is set at the end of a successful start.
+        self.running_ops.reopen();
         if self.started_at.is_some() {
             return Err("startup stage pre-start: service is already started".to_string());
         }
@@ -367,6 +371,19 @@ impl ServiceInner {
     }
 
     pub(crate) fn stop(&mut self) {
+        // E6: close the with_running_engine gate and wait for
+        // in-flight operations (urltest, refresh, DNS query,
+        // probes — they run with the service lock dropped)
+        // before tearing the runtime/engine down under them.
+        // Bounded: a wedged operation must not hang stop
+        // forever; a timeout is logged here and surfaced to
+        // the caller by the E7 stop report.
+        if !self.running_ops.close_and_wait(Duration::from_secs(30)) {
+            eprintln!(
+                "sing-box ffi: stop timed out waiting for {} running-engine operation(s) to drain",
+                self.running_ops.in_flight()
+            );
+        }
         // R5: refuse new dials from the moment stop begins
         // (host-managed lifecycle only). The host confirms
         // routes withdrawn after closing the TUN fd and

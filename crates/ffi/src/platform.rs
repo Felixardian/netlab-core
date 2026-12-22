@@ -3,6 +3,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use std::sync::Condvar;
 
 /// Hub event push: (topic, params) to subscribed sessions.
 pub(crate) type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -35,11 +36,109 @@ pub(crate) struct ServiceInner {
     /// the TunOptions when it created the descriptor).
     #[cfg(unix)]
     pub(crate) adopted_tun_fds: HashMap<String, Arc<std::os::fd::OwnedFd>>,
+    /// In-flight `with_running_engine` operations (urltest,
+    /// provider/rule-set refresh, DNS query, probes): they
+    /// run with the service lock dropped, so stop must close
+    /// this gate and wait for them to drain before tearing
+    /// the runtime/engine down under them (E6).
+    pub(crate) running_ops: Arc<RunningOps>,
 }
 
 /// Opaque service handle (libbox `CommandServer`).
 pub struct SbService {
     pub(crate) inner: Mutex<ServiceInner>,
+}
+
+/// Gate + drain counter for `with_running_engine`
+/// operations. Stop closes the gate (new operations are
+/// refused) and waits, bounded, for the in-flight count to
+/// reach zero; start reopens it. The wait is bounded so a
+/// wedged operation (e.g. stuck in a host callback) cannot
+/// hang stop forever — a timeout is reported, never silent
+/// (E7), and the host-callback gate then prevents residual
+/// work from calling into the host.
+pub(crate) struct RunningOps {
+    state: Mutex<RunningOpsState>,
+    drained: Condvar,
+}
+
+struct RunningOpsState {
+    accepting: bool,
+    in_flight: usize,
+}
+
+/// RAII slot held for the whole operation body.
+pub(crate) struct RunningOpGuard(Arc<RunningOps>);
+
+impl Drop for RunningOpGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight -= 1;
+        if state.in_flight == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
+impl RunningOps {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(RunningOpsState {
+                accepting: true,
+                in_flight: 0,
+            }),
+            drained: Condvar::new(),
+        })
+    }
+
+    /// Take an operation slot; `None` once stop has closed
+    /// the gate.
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<RunningOpGuard> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.accepting {
+            return None;
+        }
+        state.in_flight += 1;
+        Some(RunningOpGuard(self.clone()))
+    }
+
+    pub(crate) fn reopen(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accepting = true;
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+    }
+
+    /// Close the gate and wait up to `timeout` for in-flight
+    /// operations to drain. `false` = timed out with
+    /// operations still running (caller must report it).
+    pub(crate) fn close_and_wait(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.accepting = false;
+        while state.in_flight > 0 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, timed_out) = self
+                .drained
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if timed_out.timed_out() && state.in_flight > 0 {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// TunPlatform backed by the host `open_tun` callback: delivers the
@@ -199,5 +298,28 @@ impl TunPlatform for CallbackTunPlatform {
             )));
         }
         proto::inbound::tun::packet_channel_from_fd(fd)
+    }
+}
+
+#[cfg(test)]
+mod running_ops_tests {
+    use super::*;
+
+    #[test]
+    fn gate_refuses_new_ops_and_drains() {
+        let ops = RunningOps::new();
+        let guard = ops.try_acquire().expect("open gate acquires");
+        assert!(
+            !ops.close_and_wait(Duration::from_millis(50)),
+            "in-flight op blocks drain"
+        );
+        assert!(ops.try_acquire().is_none(), "closed gate refuses new ops");
+        drop(guard);
+        assert!(
+            ops.close_and_wait(Duration::from_secs(1)),
+            "drained after guard drop"
+        );
+        ops.reopen();
+        assert!(ops.try_acquire().is_some(), "reopened gate acquires");
     }
 }

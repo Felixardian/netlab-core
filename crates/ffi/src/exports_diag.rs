@@ -28,11 +28,18 @@ pub(crate) fn with_running_engine(
             Ok(service) => service,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
-        let (engine, handle) = {
+        let (engine, handle, _op_guard) = {
             let mut inner = service.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.started_at.is_none() {
                 return fail(err_out, SBFFI_ERROR, "local service is not running");
             }
+            // Register before dropping the service lock: stop
+            // closes this gate and drains it, so the body
+            // below never runs against a torn-down
+            // runtime/engine (E6).
+            let Some(op_guard) = inner.running_ops.try_acquire() else {
+                return fail(err_out, SBFFI_ERROR, "local service is stopping");
+            };
             let engine = match inner.ensure_engine() {
                 Ok(engine) => engine,
                 Err(message) => return fail(err_out, SBFFI_ERROR, message),
@@ -40,7 +47,7 @@ pub(crate) fn with_running_engine(
             let Some(runtime) = inner.runtime.as_ref() else {
                 return fail(err_out, SBFFI_ERROR, "local service is not running");
             };
-            (engine, runtime.handle().clone())
+            (engine, runtime.handle().clone(), op_guard)
         };
         match body(engine, handle) {
             Ok(Some(text)) => {
@@ -398,4 +405,65 @@ pub(crate) unsafe fn impl_unimplemented(feature: *const c_char, err_out: *mut *m
         SBFFI_ERROR,
         format!("libbox feature not implemented in sing-box-rust ffi: {feature}"),
     )
+}
+
+#[cfg(test)]
+mod running_op_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// E6: stop must wait for an in-flight with_running_engine
+    /// operation instead of tearing the runtime/engine down
+    /// under it.
+    #[test]
+    fn stop_waits_for_running_engine_operation() {
+        let config = CString::new(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#).unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: config/err valid for the call.
+        let service = unsafe { impl_service_create(config.as_ptr(), std::ptr::null(), &mut err) };
+        assert!(!service.is_null(), "service create failed");
+        // SAFETY: service from create, err valid.
+        assert_eq!(unsafe { impl_service_start(service, &mut err) }, SBFFI_OK);
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let service_addr = service as usize;
+        let op = std::thread::spawn(move || {
+            let mut err: *mut c_char = std::ptr::null_mut();
+            with_running_engine(
+                service_addr as *mut SbService,
+                &mut err,
+                std::ptr::null_mut(),
+                |_engine, _handle| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(None)
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("operation entered");
+
+        let (stopped_tx, stopped_rx) = mpsc::channel::<()>();
+        let stopper = std::thread::spawn(move || {
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: service from create, err valid.
+            let code = unsafe { impl_service_stop(service_addr as *mut SbService, &mut err) };
+            stopped_tx.send(()).unwrap();
+            code
+        });
+        assert!(
+            stopped_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "stop returned while a with_running_engine operation was still running"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(op.join().unwrap(), SBFFI_OK);
+        stopped_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("stop completes after operation drains");
+        assert_eq!(stopper.join().unwrap(), SBFFI_OK);
+        // SAFETY: service from create, destroyed once.
+        unsafe { impl_service_destroy(service) };
+    }
 }
