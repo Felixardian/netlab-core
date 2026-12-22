@@ -346,3 +346,74 @@ pub trait DialContext: Send + Sync {
         inbound: &'a str,
     ) -> BoxFuture<'a, Result<(), CoreError>>;
 }
+
+/// Narrow host contract for the http-client domain
+/// (Phase 3b extraction, docs/architecture-phase3-audit.md
+/// §4): everything `common/httpclient` needs from the
+/// assembled engine — detour/default-outbound resolution,
+/// leaf dials (TCP + packet for HTTP/3), DNS resolution,
+/// logging, and config-reference existence queries for
+/// manager validation. The engine implements this; the
+/// http-client crate depends only on the trait and never
+/// on the engine. Signatures use common/primitive types
+/// only (adapter sees no option types, Phase 1b).
+pub trait HttpClientContext: Send + Sync {
+    /// Default outbound tag (adapter/outbound manager
+    /// Default(): route.final, else the first outbound,
+    /// else the implicit direct outbound).
+    fn default_outbound_tag(&self) -> String;
+    /// Resolve a selector/urltest/loadbalance group (or a
+    /// plain outbound/endpoint tag) to its current leaf,
+    /// TCP network, depth 0.
+    fn resolve_group(&self, tag: &str) -> Result<String, CoreError>;
+    /// True when `tag` names a dialable outbound (static,
+    /// provider-dynamic, Compatible, implicit direct) or
+    /// an endpoint (static or provider-dynamic).
+    fn outbound_or_endpoint_exists(&self, tag: &str) -> bool;
+    /// True when `tag` is an empty direct outbound for
+    /// http_client detour purposes (common/dialer/detour.go
+    /// and protocol/direct IsEmpty): no inner detour, no
+    /// proxy protocol, empty domain resolver, empty dialer
+    /// options and network list. Distinct from
+    /// DialContext::detour_is_empty_direct (realm), which
+    /// does not check proxy_protocol; the two checks keep
+    /// their existing, different semantics.
+    fn http_detour_is_empty_direct(&self, tag: &str) -> bool;
+    /// Manager validation query: a configured http_client
+    /// detour reference is known (static outbound/endpoint
+    /// tag, provider node prefix, Compatible with
+    /// providers, or implicit direct with no outbounds).
+    fn http_detour_known(&self, detour: &str) -> bool;
+    /// Manager validation query: a configured DNS server
+    /// tag exists.
+    fn dns_server_known(&self, tag: &str) -> bool;
+    /// route.default_domain_resolver as a narrow value.
+    fn default_domain_resolver(&self) -> Option<common::DomainResolver>;
+    /// Tagged log point (logFactory.NewLogger(tag)).
+    fn log_tagged(&self, level: LogLevel, tag: &str, message: String);
+    /// Resolve a host through the DNS router (empty
+    /// inbound, TCP strategy semantics as passed).
+    fn resolve_domain<'a>(
+        &'a self,
+        host: &'a str,
+        server: Option<&'a str>,
+        strategy: Option<&'a str>,
+        inbound: &'a str,
+        tcp: bool,
+    ) -> BoxFuture<'a, Result<Vec<IpAddr>, CoreError>>;
+    /// Dial TCP through a resolved leaf outbound/endpoint
+    /// (depth 0; group-chain interrupt registration and
+    /// exchange-dial guarding stay engine-side).
+    fn dial_leaf<'a>(
+        &'a self,
+        tag: &'a str,
+        target: &'a Target,
+    ) -> BoxFuture<'a, Result<BoxStream, CoreError>>;
+    /// Open a packet connection through a resolved leaf
+    /// (HTTP/3 detour; empty inbound, depth 0).
+    fn listen_packet_leaf<'a>(
+        &'a self,
+        tag: &'a str,
+        dst: &'a UdpAddr,
+    ) -> BoxFuture<'a, Result<crate::outbound::PacketConn, CoreError>>;
+}

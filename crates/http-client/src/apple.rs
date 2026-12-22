@@ -160,16 +160,14 @@ pub(crate) fn tls_version_code(version: &str) -> Option<u16> {
     target_os = "tvos",
     target_os = "visionos"
 )))]
-impl Engine {
-    pub(crate) async fn apple_round_trip(
-        self: &Arc<Self>,
-        _client: &HttpClient,
-        _spec: &RequestSpec,
-    ) -> Result<HttpResponse, CoreError> {
-        Err(msg(
-            "Apple HTTP engine is not available on non-Apple platforms",
-        ))
-    }
+pub(crate) async fn apple_round_trip(
+    _ctx: &Arc<dyn HttpClientContext>,
+    _client: &HttpClient,
+    _spec: &RequestSpec,
+) -> Result<HttpResponse, CoreError> {
+    Err(msg(
+        "Apple HTTP engine is not available on non-Apple platforms",
+    ))
 }
 
 #[cfg(any(
@@ -398,7 +396,7 @@ mod darwin {
     /// One SOCKS5 connection from URLSession, relayed to a
     /// target dialed through the engine (detour honored).
     async fn socks_bridge(
-        engine: Arc<Engine>,
+        engine: Arc<dyn HttpClientContext>,
         client: HttpClient,
         listener: tokio::net::TcpListener,
         username: String,
@@ -479,7 +477,7 @@ mod darwin {
             return;
         }
         let port = u16::from_be_bytes(port);
-        let (mut target, _) = match engine.http_dial_tcp(&client, &host, port, None).await {
+        let (mut target, _) = match http_dial_tcp(&engine, &client, &host, port, None).await {
             Ok(target) => target,
             Err(_) => {
                 let _ = stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
@@ -496,224 +494,221 @@ mod darwin {
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
     }
 
-    impl Engine {
-        pub(crate) async fn apple_round_trip(
-            self: &Arc<Self>,
-            client: &HttpClient,
-            spec: &RequestSpec,
-        ) -> Result<HttpResponse, CoreError> {
-            validate_apple_client(client)?;
-            if header_value(&spec.headers, "Upgrade").is_some()
-                || header_value(&spec.headers, "Connection")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("upgrade"))
+    pub(crate) async fn apple_round_trip(
+        ctx: &Arc<dyn HttpClientContext>,
+        client: &HttpClient,
+        spec: &RequestSpec,
+    ) -> Result<HttpResponse, CoreError> {
+        validate_apple_client(client)?;
+        if header_value(&spec.headers, "Upgrade").is_some()
+            || header_value(&spec.headers, "Connection")
+                .is_some_and(|v| v.eq_ignore_ascii_case("upgrade"))
+        {
+            return Err(msg(
+                "HTTP upgrade requests are unsupported in Apple HTTP engine",
+            ));
+        }
+        if spec.url.scheme != "http" && spec.url.scheme != "https" {
+            return Err(msg(format!(
+                "unsupported protocol scheme \"{}\"",
+                spec.url.scheme
+            )));
+        }
+        if spec.url.scheme == "https" {
+            if let Some(server_name) = client
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.server_name.as_deref())
+                .filter(|name| !name.is_empty())
             {
-                return Err(msg(
-                    "HTTP upgrade requests are unsupported in Apple HTTP engine",
-                ));
-            }
-            if spec.url.scheme != "http" && spec.url.scheme != "https" {
-                return Err(msg(format!(
-                    "unsupported protocol scheme \"{}\"",
-                    spec.url.scheme
-                )));
-            }
-            if spec.url.scheme == "https" {
-                if let Some(server_name) = client
-                    .tls
-                    .as_ref()
-                    .and_then(|tls| tls.server_name.as_deref())
-                    .filter(|name| !name.is_empty())
-                {
-                    if !server_name.eq_ignore_ascii_case(&spec.url.host) {
-                        return Err(msg(
+                if !server_name.eq_ignore_ascii_case(&spec.url.host) {
+                    return Err(msg(
                             "tls.server_name is unsupported in Apple HTTP engine unless it matches request host",
                         ));
-                    }
                 }
             }
-            let (effective_headers_list, _host_override, client_accept_encoding) =
-                effective_headers(client, spec)?;
-            // SOCKS5 bridge for this round trip.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .map_err(|e| msg(format!("apple http socks bridge: {e}")))?;
-            let bridge_port = listener
-                .local_addr()
-                .map_err(|e| msg(e.to_string()))?
-                .port();
-            let username = format!("sb-{}", std::process::id());
-            let password = {
-                let mut seed = [0u8; 8];
-                if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-                    use std::io::Read as _;
-                    let _ = file.read_exact(&mut seed);
-                }
-                format!("{:016x}", u64::from_le_bytes(seed))
-            };
-            let bridge = runtime::spawn_scoped(socks_bridge(
-                self.clone(),
-                client.clone(),
-                listener,
-                username.clone(),
-                password.clone(),
-            ));
-            let insecure = client.tls.as_ref().is_some_and(|tls| tls.insecure);
-            let (notify_tx, notify_rx) = tokio::sync::oneshot::channel::<()>();
-            let task_id = unsafe {
-                // Ephemeral configuration, no cookie storage.
-                let config = objc_msgSend(
-                    class("NSURLSessionConfiguration") as Id,
-                    sel("ephemeralSessionConfiguration"),
-                );
-                objc_msgSend(
-                    config,
-                    sel("setHTTPCookieStorage:"),
-                    std::ptr::null_mut::<c_void>(),
-                );
-                if let Some(tls) = &client.tls {
-                    if let Some(code) = tls_version_code(&tls.min_version) {
-                        objc_msgSend(
-                            config,
-                            sel("setTLSMinimumSupportedProtocolVersion:"),
-                            code as usize,
-                        );
-                    }
-                    if let Some(code) = tls_version_code(&tls.max_version) {
-                        objc_msgSend(
-                            config,
-                            sel("setTLSMaximumSupportedProtocolVersion:"),
-                            code as usize,
-                        );
-                    }
-                }
-                // connectionProxyDictionary: SOCKS5 bridge.
-                let proxy = objc_msgSend(
-                    objc_msgSend(class("NSMutableDictionary") as Id, sel("alloc")),
-                    sel("init"),
-                );
-                let set = |key: &str, value: Id| {
-                    objc_msgSend(proxy, sel("setObject:forKey:"), value, ns_string(key));
-                };
-                let number = |value: usize| {
+        }
+        let (effective_headers_list, _host_override, client_accept_encoding) =
+            effective_headers(client, spec)?;
+        // SOCKS5 bridge for this round trip.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| msg(format!("apple http socks bridge: {e}")))?;
+        let bridge_port = listener
+            .local_addr()
+            .map_err(|e| msg(e.to_string()))?
+            .port();
+        let username = format!("sb-{}", std::process::id());
+        let password = {
+            let mut seed = [0u8; 8];
+            if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+                use std::io::Read as _;
+                let _ = file.read_exact(&mut seed);
+            }
+            format!("{:016x}", u64::from_le_bytes(seed))
+        };
+        let bridge = runtime::spawn_scoped(socks_bridge(
+            ctx.clone(),
+            client.clone(),
+            listener,
+            username.clone(),
+            password.clone(),
+        ));
+        let insecure = client.tls.as_ref().is_some_and(|tls| tls.insecure);
+        let (notify_tx, notify_rx) = tokio::sync::oneshot::channel::<()>();
+        let task_id = unsafe {
+            // Ephemeral configuration, no cookie storage.
+            let config = objc_msgSend(
+                class("NSURLSessionConfiguration") as Id,
+                sel("ephemeralSessionConfiguration"),
+            );
+            objc_msgSend(
+                config,
+                sel("setHTTPCookieStorage:"),
+                std::ptr::null_mut::<c_void>(),
+            );
+            if let Some(tls) = &client.tls {
+                if let Some(code) = tls_version_code(&tls.min_version) {
                     objc_msgSend(
-                        class("NSNumber") as Id,
-                        sel("numberWithUnsignedLong:"),
-                        value,
-                    )
-                };
-                set("SOCKSEnable", number(1));
-                set("SOCKSProxy", ns_string("127.0.0.1"));
-                set("SOCKSPort", number(bridge_port as usize));
-                set("SOCKSUser", ns_string(&username));
-                set("SOCKSPassword", ns_string(&password));
-                objc_msgSend(config, sel("setConnectionProxyDictionary:"), proxy);
-                let delegate = objc_msgSend(
-                    objc_msgSend(delegate_class() as Id, sel("alloc")),
-                    sel("init"),
-                );
-                // delegateQueue nil: session creates a serial
-                // queue (official apple_transport_darwin.m);
-                // mainQueue would need an NSRunLoop.
-                let session = objc_msgSend(
-                    class("NSURLSession") as Id,
-                    sel("sessionWithConfiguration:delegate:delegateQueue:"),
-                    config,
-                    delegate,
-                    std::ptr::null_mut::<c_void>(),
-                );
-                let url = objc_msgSend(
-                    class("NSURL") as Id,
-                    sel("URLWithString:"),
-                    ns_string(&spec.url.raw),
-                );
-                if url.is_null() {
-                    bridge.abort();
-                    return Err(msg(format!("parse {}: invalid URL", spec.url.raw)));
+                        config,
+                        sel("setTLSMinimumSupportedProtocolVersion:"),
+                        code as usize,
+                    );
                 }
-                let request = objc_msgSend(
-                    objc_msgSend(class("NSMutableURLRequest") as Id, sel("alloc")),
-                    sel("initWithURL:"),
-                    url,
-                );
-                objc_msgSend(request, sel("setHTTPMethod:"), ns_string(&spec.method));
-                for (name, values) in &effective_headers_list {
-                    if name.eq_ignore_ascii_case("host")
-                        || name.eq_ignore_ascii_case("content-length")
-                    {
-                        continue;
-                    }
-                    for value in values {
-                        objc_msgSend(
-                            request,
-                            sel("addValue:forHTTPHeaderField:"),
-                            ns_string(value),
-                            ns_string(name),
-                        );
-                    }
+                if let Some(code) = tls_version_code(&tls.max_version) {
+                    objc_msgSend(
+                        config,
+                        sel("setTLSMaximumSupportedProtocolVersion:"),
+                        code as usize,
+                    );
                 }
-                if let Some(userinfo) = &spec.url.userinfo {
+            }
+            // connectionProxyDictionary: SOCKS5 bridge.
+            let proxy = objc_msgSend(
+                objc_msgSend(class("NSMutableDictionary") as Id, sel("alloc")),
+                sel("init"),
+            );
+            let set = |key: &str, value: Id| {
+                objc_msgSend(proxy, sel("setObject:forKey:"), value, ns_string(key));
+            };
+            let number = |value: usize| {
+                objc_msgSend(
+                    class("NSNumber") as Id,
+                    sel("numberWithUnsignedLong:"),
+                    value,
+                )
+            };
+            set("SOCKSEnable", number(1));
+            set("SOCKSProxy", ns_string("127.0.0.1"));
+            set("SOCKSPort", number(bridge_port as usize));
+            set("SOCKSUser", ns_string(&username));
+            set("SOCKSPassword", ns_string(&password));
+            objc_msgSend(config, sel("setConnectionProxyDictionary:"), proxy);
+            let delegate = objc_msgSend(
+                objc_msgSend(delegate_class() as Id, sel("alloc")),
+                sel("init"),
+            );
+            // delegateQueue nil: session creates a serial
+            // queue (official apple_transport_darwin.m);
+            // mainQueue would need an NSRunLoop.
+            let session = objc_msgSend(
+                class("NSURLSession") as Id,
+                sel("sessionWithConfiguration:delegate:delegateQueue:"),
+                config,
+                delegate,
+                std::ptr::null_mut::<c_void>(),
+            );
+            let url = objc_msgSend(
+                class("NSURL") as Id,
+                sel("URLWithString:"),
+                ns_string(&spec.url.raw),
+            );
+            if url.is_null() {
+                bridge.abort();
+                return Err(msg(format!("parse {}: invalid URL", spec.url.raw)));
+            }
+            let request = objc_msgSend(
+                objc_msgSend(class("NSMutableURLRequest") as Id, sel("alloc")),
+                sel("initWithURL:"),
+                url,
+            );
+            objc_msgSend(request, sel("setHTTPMethod:"), ns_string(&spec.method));
+            for (name, values) in &effective_headers_list {
+                if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("content-length")
+                {
+                    continue;
+                }
+                for value in values {
                     objc_msgSend(
                         request,
                         sel("addValue:forHTTPHeaderField:"),
-                        ns_string(&format!(
-                            "Basic {}",
-                            common::base64_encode(userinfo.as_bytes())
-                        )),
-                        ns_string("Authorization"),
+                        ns_string(value),
+                        ns_string(name),
                     );
                 }
-                if let Some(body) = &spec.body {
-                    let data = objc_msgSend(
-                        class("NSData") as Id,
-                        sel("dataWithBytes:length:"),
-                        body.as_ptr(),
-                        body.len(),
-                    );
-                    objc_msgSend(request, sel("setHTTPBody:"), data);
-                }
-                let task = objc_msgSend(session, sel("dataTaskWithRequest:"), request);
-                task_states().lock().unwrap().insert(
-                    task as usize,
-                    TaskState {
-                        body: Vec::new(),
-                        insecure,
-                        done: None,
-                        notify: Some(notify_tx),
-                    },
+            }
+            if let Some(userinfo) = &spec.url.userinfo {
+                objc_msgSend(
+                    request,
+                    sel("addValue:forHTTPHeaderField:"),
+                    ns_string(&format!(
+                        "Basic {}",
+                        common::base64_encode(userinfo.as_bytes())
+                    )),
+                    ns_string("Authorization"),
                 );
-                objc_msgSend(task, sel("resume"));
-                task as usize
-            };
-            let _ = notify_rx.await;
-            bridge.abort();
-            let state = task_states().lock().unwrap().remove(&task_id);
-            let Some(state) = state else {
-                return Err(msg("apple http: task state lost"));
-            };
-            let (status, headers) = state
-                .done
-                .unwrap_or_else(|| Err("apple http: no result".into()))
-                .map_err(msg)?;
-            let header = |name: &str| {
-                headers
-                    .iter()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, value)| value.clone())
-            };
-            let mut response = HttpResponse {
-                status,
-                reason: String::new(),
-                etag: header("etag").unwrap_or_default(),
-                location: header("location"),
-                subscription: None,
-                body: state.body,
-                headers: headers.clone(),
-                // URLSession already decompresses; do not let
-                // finish_response decode again.
-                content_encoding: String::new(),
-            };
-            finish_response(&mut response, client_accept_encoding)?;
-            Ok(response)
-        }
+            }
+            if let Some(body) = &spec.body {
+                let data = objc_msgSend(
+                    class("NSData") as Id,
+                    sel("dataWithBytes:length:"),
+                    body.as_ptr(),
+                    body.len(),
+                );
+                objc_msgSend(request, sel("setHTTPBody:"), data);
+            }
+            let task = objc_msgSend(session, sel("dataTaskWithRequest:"), request);
+            task_states().lock().unwrap().insert(
+                task as usize,
+                TaskState {
+                    body: Vec::new(),
+                    insecure,
+                    done: None,
+                    notify: Some(notify_tx),
+                },
+            );
+            objc_msgSend(task, sel("resume"));
+            task as usize
+        };
+        let _ = notify_rx.await;
+        bridge.abort();
+        let state = task_states().lock().unwrap().remove(&task_id);
+        let Some(state) = state else {
+            return Err(msg("apple http: task state lost"));
+        };
+        let (status, headers) = state
+            .done
+            .unwrap_or_else(|| Err("apple http: no result".into()))
+            .map_err(msg)?;
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        let mut response = HttpResponse {
+            status,
+            reason: String::new(),
+            etag: header("etag").unwrap_or_default(),
+            location: header("location"),
+            subscription: None,
+            body: state.body,
+            headers: headers.clone(),
+            // URLSession already decompresses; do not let
+            // finish_response decode again.
+            content_encoding: String::new(),
+        };
+        finish_response(&mut response, client_accept_encoding)?;
+        Ok(response)
     }
 }

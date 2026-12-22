@@ -81,13 +81,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SubscriptionInfo {
-    pub upload: i64,
-    pub download: i64,
-    pub total: i64,
-    pub expire: i64,
-}
+// subscription-userinfo type + parser live in the
+// http-client crate (Phase 3b); re-exported here for the
+// existing provider-facing path.
+use http_client::parse_subscription_info;
+pub use http_client::SubscriptionInfo;
 
 /// One cancellation generation (remote.go ctx + cancel func).
 /// Background tasks and fetches capture the generation current
@@ -1590,30 +1588,6 @@ impl Engine {
         }
         Ok(())
     }
-}
-
-/// remote.go parseInfo: `upload=..; download=..; total=..; expire=..;`
-pub(crate) fn parse_subscription_info(value: &str) -> Option<SubscriptionInfo> {
-    let mut info = SubscriptionInfo::default();
-    let mut found = false;
-    for part in value.split(';') {
-        let part = part.trim().trim_start_matches('#').trim();
-        let Some((key, raw)) = part.split_once('=') else {
-            continue;
-        };
-        let Ok(number) = raw.trim().parse::<i64>() else {
-            continue;
-        };
-        match key.trim() {
-            "upload" => info.upload = number,
-            "download" => info.download = number,
-            "total" => info.total = number,
-            "expire" => info.expire = number,
-            _ => continue,
-        }
-        found = true;
-    }
-    found.then_some(info)
 }
 
 fn strip_subscription_info(content: &str) -> (Option<SubscriptionInfo>, &str) {

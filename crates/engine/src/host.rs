@@ -70,7 +70,7 @@ pub struct ProviderInfo {
     pub provider_type: String,
     pub nodes: Vec<String>,
     pub updated_at_unix: Option<u64>,
-    pub subscription: Option<crate::provider::SubscriptionInfo>,
+    pub subscription: Option<http_client::SubscriptionInfo>,
 }
 
 #[derive(Debug, Clone)]

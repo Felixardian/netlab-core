@@ -5091,7 +5091,6 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
- "idna",
  "jiff 0.2.46",
  "libc",
  "md-5",
@@ -5106,6 +5105,7 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-endpoint",
+ "sing-box-http-client",
  "sing-box-net",
  "sing-box-netstack",
  "sing-box-option",
@@ -5137,6 +5137,29 @@ dependencies = [
  "sing-box-platform",
  "sing-box-proto",
  "sing-box-runtime",
+ "tokio",
+]
+
+[[package]]
+name = "sing-box-http-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "h2",
+ "h3",
+ "h3-quinn",
+ "http",
+ "idna",
+ "quinn",
+ "rustls",
+ "sing-box-adapter",
+ "sing-box-common",
+ "sing-box-net",
+ "sing-box-option",
+ "sing-box-quic",
+ "sing-box-runtime",
+ "sing-box-tls",
  "tokio",
 ]
 

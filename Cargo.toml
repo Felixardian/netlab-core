@@ -11,6 +11,7 @@ members = [
     "crates/quic",
     "crates/netstack",
     "crates/transport",
+    "crates/http-client",
     "crates/proto",
     "crates/endpoint",
     "crates/engine",

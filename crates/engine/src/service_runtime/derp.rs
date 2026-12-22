@@ -52,7 +52,7 @@ pub(crate) struct DerpState {
     pub(crate) clients: Mutex<HashMap<[u8; 32], Arc<DerpClient>>>,
     pub(crate) watchers: Mutex<Vec<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     pub(crate) verify_keys: Vec<[u8; 32]>,
-    pub(crate) verify_urls: Vec<(String, crate::http_client::HttpTransport)>,
+    pub(crate) verify_urls: Vec<(String, http_client::HttpTransport)>,
     /// verify_client_endpoint tags (official Admission
     /// Sources): resolved lazily per admission because
     /// services start before endpoints here; node keys come

@@ -12,7 +12,7 @@ pub mod provider;
 pub mod route;
 pub mod vpn_auth;
 
-pub use context::{BoxFuture, DialContext, ResolvedHttpClient};
+pub use context::{BoxFuture, DialContext, HttpClientContext, ResolvedHttpClient};
 pub use endpoint::{Endpoint, EndpointDnsConfig, EndpointDnsResolver};
 pub use flow::{
     FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn, FlowTracker,

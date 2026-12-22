@@ -871,7 +871,7 @@ pub(crate) fn parse_legacy_acme(v: &Value) -> Result<Option<CertificateProvider>
 /// tag/engine/version/disable_version_fallback/headers +
 /// HTTP2/QUIC tuning + outbound TLS + DialerOptions).
 ///
-/// Runtime: `engine::http_client` (common/httpclient): version
+/// Runtime: `crates/http-client` (common/httpclient): version
 /// 0/2 = HTTP/2 with HTTP/1.1 fallback + per-authority fallback
 /// memory, version 3 = HTTP/3 racing the HTTP/2 fallback after
 /// `fallback_delay` (default 300ms) with broken-authority

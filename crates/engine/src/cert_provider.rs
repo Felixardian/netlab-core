@@ -51,9 +51,9 @@
 //!   cannot wait, so a handshake before the first fetch
 //!   fails explicitly and new cert domains land on refresh).
 
-use crate::http_client::HttpTransport;
 use crate::Engine;
 use common::{msg, CoreError};
+use http_client::HttpTransport;
 use option::{CertificateProvider, CertificateProviderRef};
 use serde_json::{json, Value};
 use std::collections::HashMap;

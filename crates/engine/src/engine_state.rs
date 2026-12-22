@@ -117,7 +117,7 @@ pub struct Engine {
     pub(crate) route: RouteState,
     pub(crate) tunnel: TunnelState,
     pub(crate) proto_cache: ProtoCacheState,
-    pub(crate) http_client: HttpClientState,
+    pub(crate) http_client: http_client::HttpClientState<protocol::HttpClient>,
     pub(crate) service: ServiceState,
     pub(crate) platform: PlatformState,
     pub(crate) weak: Mutex<std::sync::Weak<Engine>>,
@@ -305,15 +305,6 @@ pub(crate) struct ProtoCacheState {
     /// as in wg_clients) for the DNS transport / certificate
     /// provider downcast.
     pub(crate) tailscale_nodes: Mutex<HashMap<String, Arc<endpoint::tailscale::TailscaleEndpoint>>>,
-}
-
-/// http_client domain state (Phase 3a; 2 fields).
-pub(crate) struct HttpClientState {
-    pub(crate) http_clients: Mutex<HashMap<String, Arc<protocol::HttpClient>>>,
-    /// Shared http_client transports by tag (common/httpclient
-    /// manager sharedTransports + implicit default): connection
-    /// pools, HTTP/2 fallback memory, HTTP/3 broken backoff.
-    pub(crate) http_transports: Mutex<HashMap<String, Arc<http_client::SharedHttpTransport>>>,
 }
 
 /// service domain state (Phase 3a; 18 fields).

@@ -4,22 +4,22 @@
 #[allow(unused_imports)]
 use super::*;
 
-pub(crate) struct HttpResponse {
-    pub(crate) status: u16,
-    pub(crate) reason: String,
-    pub(crate) etag: String,
-    pub(crate) location: Option<String>,
-    pub(crate) subscription: Option<SubscriptionInfo>,
-    pub(crate) body: Vec<u8>,
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: String,
+    pub etag: String,
+    pub location: Option<String>,
+    pub subscription: Option<SubscriptionInfo>,
+    pub body: Vec<u8>,
     /// All response headers, names lowercased (ACME
     /// Replay-Nonce/Location/Link, Retry-After).
-    pub(crate) headers: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
     /// Raw Content-Encoding, consumed by finish_response.
     pub(crate) content_encoding: String,
 }
 
 impl HttpResponse {
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -166,7 +166,7 @@ impl SharedHttpTransport {
 /// calling `close_idle`) releases the shared ref; the pool is
 /// closed only when the last active ref goes idle, mirroring
 /// sharedRef.CloseIdleConnections.
-pub(crate) struct HttpTransport {
+pub struct HttpTransport {
     pub(crate) client: HttpClient,
     pub(crate) shared: Arc<SharedHttpTransport>,
     pub(crate) idle: AtomicBool,
@@ -193,7 +193,7 @@ impl HttpTransport {
         }
     }
 
-    pub(crate) fn close_idle(&self) {
+    pub fn close_idle(&self) {
         if !self.idle.swap(true, Ordering::SeqCst)
             && self.shared.active_refs.fetch_sub(1, Ordering::SeqCst) == 1
         {

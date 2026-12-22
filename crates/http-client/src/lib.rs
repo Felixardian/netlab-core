@@ -46,10 +46,9 @@
 //! keep-alive ping interval/timeout (Go HTTP2Config
 //! SendPingTimeout/PingTimeout equivalents).
 
-use crate::provider::{parse_subscription_info, SubscriptionInfo};
-use crate::Engine;
+use adapter::HttpClientContext;
 use common::{msg, split_host_port, BoxStream, CoreError, Target, UdpAddr};
-use option::{HttpClient, HttpClientRef, OutboundKind};
+use option::{HttpClient, HttpClientRef};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -59,7 +58,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Unified response-body cap for every engine (H1/H2/H3/
 /// apple) and for transparent decompression output. Matches
-/// the provider fetch cap (crates/engine/src/provider.rs 32MiB):
+/// the provider fetch cap (32MiB):
 /// subscriptions/rule-sets/cert downloads fit, unbounded
 /// remote bodies do not exhaust memory.
 pub(crate) const MAX_HTTP_RESPONSE_BODY: usize = 32 << 20;
@@ -72,42 +71,60 @@ pub(crate) fn extend_body_capped(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(),
     Ok(())
 }
 
-// Split into submodules below (move-only refactor); the
-// glob re-exports keep every `crate::...` path unchanged.
+// Phase 3b (docs/architecture-phase3-audit.md): this crate
+// is the former engine http_client module plus
+// HttpClientState, moved whole. The engine assembles it:
+// state + configured clients/default tag are passed in,
+// dial/detour/DNS/log go through the adapter
+// HttpClientContext narrow contract, and option
+// configuration types are a registered transitional
+// dependency. No reverse dependency on the engine.
 mod apple;
-mod engine_exchange;
-mod engine_h2;
-mod engine_h3;
-mod engine_request;
-mod engine_reset;
+mod exchange;
 mod h2_h3_helpers;
 mod http1;
+mod http2;
+mod http3;
+mod manager;
+mod request;
 mod request_spec;
+mod state;
+mod subscription;
 mod transport_types;
 mod url;
 
 #[allow(unused_imports)]
-pub use apple::*;
+pub(crate) use apple::*;
 #[allow(unused_imports)]
-pub use engine_exchange::*;
+pub(crate) use exchange::*;
 #[allow(unused_imports)]
-pub use engine_h2::*;
+pub(crate) use h2_h3_helpers::*;
 #[allow(unused_imports)]
-pub use engine_h3::*;
+pub(crate) use http1::*;
 #[allow(unused_imports)]
-pub use engine_request::*;
+pub(crate) use http2::*;
 #[allow(unused_imports)]
-pub use engine_reset::*;
+pub(crate) use http3::*;
 #[allow(unused_imports)]
-pub use h2_h3_helpers::*;
+pub(crate) use manager::*;
+pub use manager::{
+    close_idle_transports, resolve_http_client, resolve_http_client_direct,
+    start_http_client_manager,
+};
 #[allow(unused_imports)]
-pub use http1::*;
+pub(crate) use request::*;
+pub use request::{http_get, http_post_json, http_request_raw};
 #[allow(unused_imports)]
-pub use request_spec::*;
+pub(crate) use request_spec::*;
+pub use state::HttpClientState;
 #[allow(unused_imports)]
-pub use transport_types::*;
+pub(crate) use subscription::*;
+pub use subscription::{parse_subscription_info, SubscriptionInfo};
 #[allow(unused_imports)]
-pub use url::*;
+pub(crate) use transport_types::*;
+pub use transport_types::{HttpResponse, HttpTransport, SharedHttpTransport};
+#[allow(unused_imports)]
+pub(crate) use url::*;
 
 #[cfg(test)]
 mod tests;

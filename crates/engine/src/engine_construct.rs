@@ -187,10 +187,7 @@ impl Engine {
                 wg_clients: tokio::sync::Mutex::new(HashMap::new()),
                 tailscale_nodes: Mutex::new(HashMap::new()),
             },
-            http_client: HttpClientState {
-                http_clients: Mutex::new(HashMap::new()),
-                http_transports: Mutex::new(HashMap::new()),
-            },
+            http_client: http_client::HttpClientState::new(),
             service: ServiceState {
                 clash_mode: Mutex::new(clash_mode),
                 mode_list,

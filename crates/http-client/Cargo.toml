@@ -1,0 +1,31 @@
+[package]
+name = "sing-box-http-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "http_client"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+runtime = { path = "../runtime", package = "sing-box-runtime" }
+net = { path = "../net", package = "sing-box-net" }
+# Transitional (Phase 3 audit §3/§4): option configuration
+# types (HttpClient/HttpClientRef) are consumed directly
+# until the Builder conversion; registered, not hidden.
+option = { path = "../option", package = "sing-box-option" }
+adapter = { path = "../adapter", package = "sing-box-adapter" }
+tls = { path = "../tls", package = "sing-box-tls" }
+quic = { path = "../quic", package = "sing-box-quic" }
+tokio = { workspace = true }
+flate2 = { workspace = true }
+h2 = { workspace = true }
+idna = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+quinn = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+rustls = { workspace = true }

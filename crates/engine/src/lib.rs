@@ -29,7 +29,6 @@ pub mod dns;
 pub mod flow;
 pub mod geo;
 pub mod host;
-pub mod http_client;
 pub mod inbounds;
 #[cfg(target_os = "linux")]
 pub mod linux_tun;
@@ -70,6 +69,7 @@ mod engine_dial;
 mod engine_dial_leaf;
 mod engine_dial_leaf_inner;
 mod engine_http_dial;
+mod engine_http_manager;
 mod engine_misc;
 mod engine_packet;
 mod engine_packet_leaf_inner;
@@ -89,6 +89,8 @@ pub use engine_dial_leaf::*;
 pub use engine_dial_leaf_inner::*;
 #[allow(unused_imports)]
 pub use engine_http_dial::*;
+#[allow(unused_imports)]
+pub use engine_http_manager::*;
 #[allow(unused_imports)]
 pub use engine_misc::*;
 #[allow(unused_imports)]

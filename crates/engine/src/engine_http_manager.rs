@@ -1,0 +1,292 @@
+// Phase 3b assembly (docs/architecture-phase3-audit.md):
+// the http-client domain lives in crates/http-client; the
+// engine is the composition root. It injects the domain
+// state, the configured clients/default tag, and itself
+// as the adapter HttpClientContext (dial/detour/DNS/log
+// narrow contract). The wrappers keep the existing
+// engine-internal call signatures unchanged; all HTTP/1/2/3,
+// pooling, window and error semantics live in the crate.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    /// route/router.go ResetNetwork: close idle pooled
+    /// connections in every http client transport and reset
+    /// DNS transports (here: the DoH pool and the cached
+    /// network-environment hash). Driven by host
+    /// interface-update callbacks.
+    pub fn reset_network(&self) {
+        http_client::close_idle_transports(&self.http_client);
+        self.dns.dns_state.reset_network();
+    }
+
+    pub(crate) fn resolve_http_client(
+        &self,
+        reference: &Option<option::HttpClientRef>,
+        download_detour: Option<&str>,
+    ) -> Result<http_client::HttpTransport, CoreError> {
+        http_client::resolve_http_client(
+            &self.http_client,
+            self,
+            &self.options.http_clients,
+            self.options.route.default_http_client.as_deref(),
+            reference,
+            download_detour,
+        )
+    }
+
+    pub(crate) fn resolve_http_client_direct(
+        &self,
+        reference: &Option<option::HttpClientRef>,
+    ) -> Result<http_client::HttpTransport, CoreError> {
+        http_client::resolve_http_client_direct(
+            &self.http_client,
+            self,
+            &self.options.http_clients,
+            reference,
+        )
+    }
+
+    pub(crate) fn start_http_client_manager(&self) -> Result<(), CoreError> {
+        http_client::start_http_client_manager(
+            &self.http_client,
+            self,
+            &self.options.http_clients,
+            self.options.route.default_http_client.as_deref(),
+        )
+    }
+
+    pub(crate) async fn http_get(
+        self: &Arc<Self>,
+        url: &str,
+        user_agent: Option<&str>,
+        etag: &str,
+        transport: &http_client::HttpTransport,
+    ) -> Result<http_client::HttpResponse, CoreError> {
+        let ctx: Arc<dyn adapter::HttpClientContext> = self.clone();
+        http_client::http_get(&ctx, url, user_agent, etag, transport).await
+    }
+
+    pub(crate) async fn http_post_json(
+        self: &Arc<Self>,
+        url: &str,
+        transport: &http_client::HttpTransport,
+        body: &[u8],
+    ) -> Result<http_client::HttpResponse, CoreError> {
+        let ctx: Arc<dyn adapter::HttpClientContext> = self.clone();
+        http_client::http_post_json(&ctx, url, transport, body).await
+    }
+
+    pub(crate) async fn http_request_raw(
+        self: &Arc<Self>,
+        method: &str,
+        url: &str,
+        transport: &http_client::HttpTransport,
+        headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+    ) -> Result<http_client::HttpResponse, CoreError> {
+        let ctx: Arc<dyn adapter::HttpClientContext> = self.clone();
+        http_client::http_request_raw(&ctx, method, url, transport, headers, body).await
+    }
+}
+
+impl adapter::HttpClientContext for Engine {
+    fn default_outbound_tag(&self) -> String {
+        Engine::default_outbound_tag(self)
+    }
+
+    fn resolve_group(&self, tag: &str) -> Result<String, CoreError> {
+        Engine::resolve_group(self, tag, 0)
+    }
+
+    fn outbound_or_endpoint_exists(&self, tag: &str) -> bool {
+        self.kind_clone(tag).is_some() || self.is_endpoint(tag)
+    }
+
+    fn http_detour_is_empty_direct(&self, tag: &str) -> bool {
+        // detour.go Dialer(): the empty-direct check applies
+        // to the detour outbound itself, not the group leaf it
+        // currently resolves to — a selector/urltest detour
+        // whose selected member is an empty direct is allowed
+        // upstream (only a direct detour target errors).
+        if let Some(OutboundKind::Direct {
+            detour,
+            domain_resolver,
+            proxy_protocol,
+        }) = self.kind_clone(tag)
+        {
+            // protocol/direct IsEmpty: no proxy protocol, no
+            // direct domain strategy, empty dialer options.
+            let dialer_empty = self
+                .options
+                .outbounds
+                .iter()
+                .find(|o| o.tag == tag)
+                .is_some_and(|o| o.dialer.is_empty() && o.network.is_empty());
+            let resolver_empty = domain_resolver
+                .as_ref()
+                .is_none_or(|r| r.server.is_none() && r.strategy.is_none());
+            if detour.is_none() && proxy_protocol == 0 && resolver_empty && dialer_empty {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn http_detour_known(&self, detour: &str) -> bool {
+        // Mirror option validate check_ref: outbound and
+        // endpoint tags share one namespace, provider
+        // nodes are dynamic, Compatible exists with
+        // providers, and an empty outbound list gets an
+        // implicit direct outbound.
+        let provider_node = detour.split_once('/').is_some_and(|(provider, node)| {
+            !node.is_empty() && self.options.providers.iter().any(|p| p.tag == provider)
+        });
+        self.options.outbounds.iter().any(|o| o.tag == detour)
+            || self.options.endpoints.iter().any(|e| e.tag == detour)
+            || provider_node
+            || (detour == "Compatible" && !self.options.providers.is_empty())
+            || (detour == "direct" && self.options.outbounds.is_empty())
+    }
+
+    fn dns_server_known(&self, tag: &str) -> bool {
+        self.options.dns.servers.iter().any(|s| s.tag == tag)
+    }
+
+    fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
+        self.options.route.default_domain_resolver.clone()
+    }
+
+    fn log_tagged(&self, level: common::LogLevel, tag: &str, message: String) {
+        Engine::log_tagged(self, level, tag, message);
+    }
+
+    fn resolve_domain<'a>(
+        &'a self,
+        host: &'a str,
+        server: Option<&'a str>,
+        strategy: Option<&'a str>,
+        inbound: &'a str,
+        tcp: bool,
+    ) -> adapter::BoxFuture<'a, Result<Vec<std::net::IpAddr>, CoreError>> {
+        self.scoped_box(async move {
+            let engine = self.arc_self()?;
+            engine
+                .resolve_domain(host, server, strategy, inbound, tcp)
+                .await
+        })
+    }
+
+    fn dial_leaf<'a>(
+        &'a self,
+        tag: &'a str,
+        target: &'a Target,
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        self.scoped_box(async move {
+            let engine = self.arc_self()?;
+            engine.dial_leaf(tag, target, 0).await
+        })
+    }
+
+    fn listen_packet_leaf<'a>(
+        &'a self,
+        tag: &'a str,
+        dst: &'a UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
+        self.scoped_box(async move {
+            let engine = self.arc_self()?;
+            engine.listen_packet_leaf(tag, dst, "", 0).await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn referenced_http_client_validation_is_lazy() {
+        // H5: a broken non-default client (dangling detour,
+        // unknown engine) parses and does not block manager
+        // Start; resolving the reference fails then. A missing
+        // referenced tag likewise fails only at resolve, while
+        // a missing default tag fails at Start.
+        let engine = crate::Engine::new(
+            option::parse(
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "http_clients":[{"tag":"good"},
+                        {"tag":"bad","detour":"nope","engine":"bogus"},
+                        {"tag":"bad-resolver","domain_resolver":"nope"}],
+                    "route":{"default_http_client":"good","final":"d"}}"#,
+            )
+            .unwrap(),
+        );
+        engine.start_http_client_manager().unwrap();
+        let tag = |t: &str| Some(option::HttpClientRef::Tag(t.to_string()));
+        let err = engine
+            .resolve_http_client(&tag("bad"), None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("unknown HTTP engine: bogus"), "{err}");
+        let err = engine
+            .resolve_http_client(&tag("bad-resolver"), None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("domain_resolver references unknown dns server: nope"),
+            "{err}"
+        );
+        let err = engine
+            .resolve_http_client(&tag("missing"), None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("http_client not found: missing"), "{err}");
+        // Inline clients validate at resolve too.
+        let inline = option::parse(
+            r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                "providers":[{"type":"remote","tag":"p",
+                    "url":"https://example.com",
+                    "http_client":{"detour":"nope"}}]}"#,
+        )
+        .unwrap();
+        let reference = match &inline.providers[0].kind {
+            option::ProviderKind::Remote { http_client, .. } => http_client.clone(),
+            other => panic!("unexpected provider {other:?}"),
+        };
+        let engine = crate::Engine::new(inline);
+        let err = engine
+            .resolve_http_client(&reference, None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("detour references unknown outbound: nope"),
+            "{err}"
+        );
+        // Default client: validated at manager Start.
+        let engine = crate::Engine::new(
+            option::parse(
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "route":{"default_http_client":"missing","final":"d"}}"#,
+            )
+            .unwrap(),
+        );
+        let err = engine.start_http_client_manager().unwrap_err().to_string();
+        assert!(err.contains("http_client not found: missing"), "{err}");
+        let engine = crate::Engine::new(
+            option::parse(
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "http_clients":[{"tag":"first","detour":"nope"}],
+                    "route":{"final":"d"}}"#,
+            )
+            .unwrap(),
+        );
+        let err = engine.start_http_client_manager().unwrap_err().to_string();
+        assert!(
+            err.contains("detour references unknown outbound: nope"),
+            "{err}"
+        );
+    }
+}
