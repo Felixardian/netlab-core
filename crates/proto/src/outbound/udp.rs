@@ -103,8 +103,8 @@
 
 use adapter::{DatagramTransport, PacketConn, PacketConnection};
 use common::{
-    msg, parse_socksaddr, socks_udp_decode, socks_udp_encode, socksaddr, BoxStream, CoreError,
-    Target, UdpAddr,
+    msg, parse_socksaddr, record_uot_malformed, record_uot_oversized_dropped, socks_udp_decode,
+    socks_udp_encode, socksaddr, BoxStream, CoreError, FrameBudget, Target, UdpAddr,
 };
 use option::DomainResolver;
 use std::net::IpAddr;
@@ -915,6 +915,24 @@ pub struct UotPacket {
     /// UoT v2 request, prepended to the first packet (common/uot
     /// lazy conn writes the request with the first packet).
     pub pending_header: tokio::sync::Mutex<Option<Vec<u8>>>,
+    /// Retained encode scratch, reused across packets instead
+    /// of allocating a fresh frame buffer per packet.
+    pub scratch: tokio::sync::Mutex<Vec<u8>>,
+}
+
+impl UotPacket {
+    pub fn new(
+        write: tokio::io::WriteHalf<BoxStream>,
+        read: tokio::io::ReadHalf<BoxStream>,
+        pending_header: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            write: tokio::sync::Mutex::new(write),
+            read: tokio::sync::Mutex::new(read),
+            pending_header: tokio::sync::Mutex::new(pending_header),
+            scratch: tokio::sync::Mutex::new(Vec::new()),
+        }
+    }
 }
 
 /// UoT packet conn as a standalone PacketConnection (naive
@@ -923,7 +941,69 @@ pub struct UotPacketConn {
     pub write: tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>,
     pub read: tokio::sync::Mutex<tokio::io::ReadHalf<BoxStream>>,
     pub pending_header: tokio::sync::Mutex<Option<Vec<u8>>>,
+    pub scratch: tokio::sync::Mutex<Vec<u8>>,
     pub destination: UdpAddr,
+}
+
+/// UoT frame budget: payload is length-prefixed with a u16
+/// (sing common/uot conn.go), so that is the wire maximum;
+/// buffered adds the largest AddrParser address
+/// (family + len + 255-byte domain + port) and the length
+/// prefix itself. Existing limit, now checked in one place
+/// before encoding/allocation instead of at each call site.
+pub const UOT_FRAME_BUDGET: FrameBudget =
+    FrameBudget::new(u16::MAX as usize, u16::MAX as usize + 259 + 2);
+
+/// Shared UoT client send (PacketConnKind::Uot and
+/// UotPacketConn were byte-identical copies). The payload
+/// budget and the address are validated and the frame is
+/// fully encoded into the retained scratch *before* the
+/// pending request header is taken, so a rejected packet
+/// (oversized / unencodable address) cannot consume the
+/// header and leave the next packet headerless on the wire.
+/// Header and frame are written under the same write lock,
+/// so no other packet can interleave between them.
+async fn uot_send(
+    write: &tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>,
+    pending_header: &tokio::sync::Mutex<Option<Vec<u8>>>,
+    scratch: &tokio::sync::Mutex<Vec<u8>>,
+    payload: &[u8],
+    dst: &UdpAddr,
+) -> Result<(), CoreError> {
+    if UOT_FRAME_BUDGET.check_payload(payload.len()).is_err() {
+        record_uot_oversized_dropped();
+        return Err(msg("uot: packet too large"));
+    }
+    // sing common/uot/conn.go encodePacket (not connect:
+    // AddrParser address + u16 length + payload).
+    let mut write = write.lock().await;
+    let mut frame = scratch.lock().await;
+    frame.clear();
+    uot_encode_into(&mut frame, Some(dst), payload)?;
+    if let Some(header) = pending_header.lock().await.take() {
+        write.write_all(&header).await?;
+    }
+    write.write_all(&frame).await?;
+    Ok(())
+}
+
+/// Shared UoT client receive: AddrParser address + u16
+/// length + payload (sing common/uot/conn.go ReadPacket).
+/// The declared length passes the frame budget before it
+/// sizes the payload allocation.
+async fn uot_recv(
+    read: &tokio::sync::Mutex<tokio::io::ReadHalf<BoxStream>>,
+) -> Result<(UdpAddr, Vec<u8>), CoreError> {
+    let mut read = read.lock().await;
+    let dst = read_uot_addr_stream(&mut read).await?;
+    let mut len = [0u8; 2];
+    read.read_exact(&mut len).await?;
+    let len = UOT_FRAME_BUDGET
+        .check_declared(u16::from_be_bytes(len) as u64)
+        .map_err(|_| msg("uot: packet too large"))?;
+    let mut payload = vec![0u8; len];
+    read.read_exact(&mut payload).await?;
+    Ok((dst, payload))
 }
 
 impl adapter::PacketConnection for UotPacketConn {
@@ -933,34 +1013,18 @@ impl adapter::PacketConnection for UotPacketConn {
         dst: &'a UdpAddr,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
-            if payload.len() > u16::MAX as usize {
-                return Err(msg("uot: packet too large"));
-            }
-            // Header take under the write lock: concurrent
-            // first packets must not let a headerless frame
-            // reach the wire before the request header.
-            let mut write = self.write.lock().await;
-            let mut frame = Vec::new();
-            if let Some(header) = self.pending_header.lock().await.take() {
-                frame.extend_from_slice(&header);
-            }
-            frame.extend_from_slice(&uot_addr_encode(dst)?);
-            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-            frame.extend_from_slice(payload);
-            write.write_all(&frame).await?;
-            Ok(())
+            uot_send(
+                &self.write,
+                &self.pending_header,
+                &self.scratch,
+                payload,
+                dst,
+            )
+            .await
         })
     }
     fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
-        Box::pin(async move {
-            let mut read = self.read.lock().await;
-            let dst = read_uot_addr_stream(&mut read).await?;
-            let mut len = [0u8; 2];
-            read.read_exact(&mut len).await?;
-            let mut payload = vec![0u8; u16::from_be_bytes(len) as usize];
-            read.read_exact(&mut payload).await?;
-            Ok((dst, payload))
-        })
+        Box::pin(async move { uot_recv(&self.read).await })
     }
 }
 
@@ -993,6 +1057,7 @@ pub fn uot_packet_conn(stream: BoxStream, dst: &UdpAddr) -> Arc<dyn adapter::Pac
         write: tokio::sync::Mutex::new(write),
         read: tokio::sync::Mutex::new(read),
         pending_header: tokio::sync::Mutex::new(Some(header)),
+        scratch: tokio::sync::Mutex::new(Vec::new()),
         destination: dst.clone(),
     })
 }
@@ -1114,22 +1179,7 @@ impl PacketConnKind {
                 Ok(())
             }
             PacketConnKind::Uot(uot) => {
-                if payload.len() > u16::MAX as usize {
-                    return Err(msg("uot: packet too large"));
-                }
-                // sing common/uot/conn.go encodePacket (not connect:
-                // AddrParser address + u16 length + payload).
-                // Header take under the write lock (see UoT).
-                let mut write = uot.write.lock().await;
-                let mut frame = Vec::new();
-                if let Some(header) = uot.pending_header.lock().await.take() {
-                    frame.extend_from_slice(&header);
-                }
-                frame.extend_from_slice(&uot_addr_encode(dst)?);
-                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-                frame.extend_from_slice(payload);
-                write.write_all(&frame).await?;
-                Ok(())
+                uot_send(&uot.write, &uot.pending_header, &uot.scratch, payload, dst).await
             }
             PacketConnKind::BoundChannel(bound) => {
                 if payload.len() > 15000 {
@@ -1224,16 +1274,7 @@ impl PacketConnKind {
                 read.read_exact(&mut payload).await?;
                 Ok((dst, payload))
             }
-            PacketConnKind::Uot(uot) => {
-                // sing common/uot/conn.go ReadPacket.
-                let mut read = uot.read.lock().await;
-                let dst = read_uot_addr_stream(&mut read).await?;
-                let mut len = [0u8; 2];
-                read.read_exact(&mut len).await?;
-                let mut payload = vec![0u8; u16::from_be_bytes(len) as usize];
-                read.read_exact(&mut payload).await?;
-                Ok((dst, payload))
-            }
+            PacketConnKind::Uot(uot) => uot_recv(&uot.read).await,
             PacketConnKind::BoundChannel(bound) => {
                 let mut rx = bound.rx.lock().await;
                 let payload = rx
@@ -1461,10 +1502,27 @@ async fn read_socksaddr_stream(
     Ok(parse_socksaddr(&buf)?.0)
 }
 
-/// UoT AddrParser encode (sing common/uot/protocol.go: family
-/// 0=ipv4, 1=ipv6, 2=fqdn).
-pub fn uot_addr_encode(dst: &UdpAddr) -> Result<Vec<u8>, CoreError> {
-    let mut out = Vec::new();
+/// Encoded length of a UoT AddrParser address, validating
+/// the domain length before anything is appended.
+fn uot_addr_len(dst: &UdpAddr) -> Result<usize, CoreError> {
+    Ok(match dst.ip() {
+        Some(IpAddr::V4(_)) => 1 + 4 + 2,
+        Some(IpAddr::V6(_)) => 1 + 16 + 2,
+        None => {
+            if dst.host.len() > 255 {
+                return Err(msg(format!("uot: domain too long: {}", dst.host)));
+            }
+            1 + 1 + dst.host.len() + 2
+        }
+    })
+}
+
+/// UoT AddrParser encode into a retained buffer (sing
+/// common/uot/protocol.go: family 0=ipv4, 1=ipv6, 2=fqdn).
+/// Validation happens before the first append, so a
+/// rejected address leaves `out` untouched.
+pub fn uot_addr_encode_into(out: &mut Vec<u8>, dst: &UdpAddr) -> Result<(), CoreError> {
+    uot_addr_len(dst)?;
     match dst.ip() {
         Some(IpAddr::V4(v4)) => {
             out.push(0x00);
@@ -1475,16 +1533,62 @@ pub fn uot_addr_encode(dst: &UdpAddr) -> Result<Vec<u8>, CoreError> {
             out.extend_from_slice(&v6.octets());
         }
         None => {
-            if dst.host.len() > 255 {
-                return Err(msg(format!("uot: domain too long: {}", dst.host)));
-            }
             out.push(0x02);
             out.push(dst.host.len() as u8);
             out.extend_from_slice(dst.host.as_bytes());
         }
     }
     out.extend_from_slice(&dst.port.to_be_bytes());
+    Ok(())
+}
+
+/// UoT AddrParser encode (sing common/uot/protocol.go: family
+/// 0=ipv4, 1=ipv6, 2=fqdn).
+pub fn uot_addr_encode(dst: &UdpAddr) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::with_capacity(uot_addr_len(dst)?);
+    uot_addr_encode_into(&mut out, dst)?;
     Ok(out)
+}
+
+/// Encode one UoT frame into a retained scratch buffer:
+/// non-connect `[AddrParser address][u16 length][payload]`,
+/// connect (`dst = None`) `[u16 length][payload]` (sing
+/// common/uot conn.go encodePacket). This is the single
+/// encode path for the client senders and both server reply
+/// paths. The payload budget is checked before the length
+/// is narrowed to u16 and before the scratch reserves space,
+/// so an oversized payload is rejected whole instead of
+/// being truncated into a corrupt frame; on any error
+/// `out` is restored to its entry length.
+pub fn uot_encode_into(
+    out: &mut Vec<u8>,
+    dst: Option<&UdpAddr>,
+    payload: &[u8],
+) -> Result<(), CoreError> {
+    if UOT_FRAME_BUDGET.check_payload(payload.len()).is_err() {
+        return Err(msg("uot: packet too large"));
+    }
+    let addr_len = match dst {
+        Some(dst) => uot_addr_len(dst)?,
+        None => 0,
+    };
+    let total = UOT_FRAME_BUDGET
+        .check_frame(addr_len + 2, payload.len())
+        .map_err(|_| msg("uot: packet too large"))?;
+    let start = out.len();
+    out.reserve(total);
+    let encoded = (|| -> Result<(), CoreError> {
+        if let Some(dst) = dst {
+            uot_addr_encode_into(out, dst)?;
+        }
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+        Ok(())
+    })();
+    if encoded.is_err() {
+        out.truncate(start);
+    }
+    encoded
 }
 
 async fn read_uot_addr_stream(
@@ -1507,6 +1611,7 @@ async fn read_uot_addr_stream(
             let mut len = [0u8; 1];
             read.read_exact(&mut len).await?;
             if len[0] == 0 {
+                record_uot_malformed();
                 return Err(msg("uot: empty domain"));
             }
             let mut name = vec![0u8; len[0] as usize];
@@ -1516,9 +1621,15 @@ async fn read_uot_addr_stream(
             // a non-UTF-8 name can never resolve, so reject it
             // explicitly instead of lossy-replacing it into a
             // different name (explicit deviation, stricter).
-            String::from_utf8(name).map_err(|_| msg("uot: domain not utf-8"))?
+            String::from_utf8(name).map_err(|_| {
+                record_uot_malformed();
+                msg("uot: domain not utf-8")
+            })?
         }
-        other => return Err(msg(format!("uot: unknown address family {other}"))),
+        other => {
+            record_uot_malformed();
+            return Err(msg(format!("uot: unknown address family {other}")));
+        }
     };
     let mut port = [0u8; 2];
     read.read_exact(&mut port).await?;
@@ -1804,6 +1915,72 @@ mod tests {
             assert!(parse_xudp_frame(&bad, &mut none).is_err(), "{bad:?}");
         }
     }
+
+    #[test]
+    fn uot_encode_into_budget_and_reuse() {
+        let dst = UdpAddr::new("8.8.8.8", 53);
+        let mut out = Vec::new();
+        uot_encode_into(&mut out, Some(&dst), b"hi").unwrap();
+        assert_eq!(out, [0, 8, 8, 8, 8, 0, 53, 0, 2, b'h', b'i']);
+        // Connect form: length + payload only.
+        out.clear();
+        let capacity = out.capacity();
+        uot_encode_into(&mut out, None, b"hi").unwrap();
+        assert_eq!(out, [0, 2, b'h', b'i']);
+        assert_eq!(out.capacity(), capacity, "scratch allocation reused");
+        // Oversized payload is rejected whole (never narrowed
+        // to a truncated u16 length) and leaves `out` intact.
+        let big = vec![0u8; u16::MAX as usize + 1];
+        assert!(uot_encode_into(&mut out, Some(&dst), &big).is_err());
+        assert_eq!(out, [0, 2, b'h', b'i']);
+        // Unencodable address likewise leaves `out` intact.
+        let long = UdpAddr::new("a".repeat(256), 53);
+        assert!(uot_encode_into(&mut out, Some(&long), b"hi").is_err());
+        assert_eq!(out, [0, 2, b'h', b'i']);
+        // Boundary payload exactly at the budget encodes.
+        out.clear();
+        uot_encode_into(&mut out, None, &vec![7u8; u16::MAX as usize]).unwrap();
+        assert_eq!(&out[..2], &[0xff, 0xff]);
+        assert_eq!(out.len(), 2 + u16::MAX as usize);
+    }
+
+    #[tokio::test]
+    async fn uot_rejected_packet_keeps_pending_header() {
+        use tokio::io::AsyncReadExt;
+        let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(Box::pin(stream) as common::BoxStream);
+        let conn = PacketConnKind::Uot(Box::new(UotPacket::new(
+            write,
+            read,
+            Some(vec![0xAA, 0xBB]),
+        )));
+        let dst = UdpAddr::new("8.8.8.8", 53);
+        // Oversized first packet: rejected, counted, and the
+        // request header must survive for the next packet.
+        let before = common::frame_stats().uot_oversized_dropped;
+        assert!(conn
+            .send_to(&vec![0u8; u16::MAX as usize + 1], &dst)
+            .await
+            .is_err());
+        assert!(common::frame_stats().uot_oversized_dropped > before);
+        conn.send_to(b"hi", &dst).await.unwrap();
+        let mut wire = [0u8; 13];
+        peer.read_exact(&mut wire).await.unwrap();
+        assert_eq!(
+            wire,
+            [0xAA, 0xBB, 0, 8, 8, 8, 8, 0, 53, 0, 2, b'h', b'i'],
+            "header still prepended to the first accepted packet"
+        );
+        // Reply direction round-trips through the same framing.
+        use tokio::io::AsyncWriteExt;
+        peer.write_all(&[0, 1, 1, 1, 1, 0, 53, 0, 2, b'y', b'o'])
+            .await
+            .unwrap();
+        let (src, payload) = conn.recv_from().await.unwrap();
+        assert_eq!(src, UdpAddr::new("1.1.1.1", 53));
+        assert_eq!(payload, b"yo");
+    }
+
     #[test]
     fn packetaddr_boundary_and_fuzz_no_panic() {
         // Exact v4/v6 frames, empty payload allowed.

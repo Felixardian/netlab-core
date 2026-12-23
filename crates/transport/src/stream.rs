@@ -16,7 +16,11 @@
 //! §5.5.2, as gorilla/websocket does for official/meow-rs/
 //! clash-rs clients) and inbound frame length is capped.
 
-use common::{msg, BoxStream, CoreError};
+use common::{
+    msg, record_ws_ignored_frame_dropped, record_ws_malformed_frame, record_ws_oversized_frame,
+    record_ws_pong_dropped, record_ws_relay_cancelled, BoxStream, CoreError, FrameBudget,
+    PendingBuffer,
+};
 use option::{TlsOptions, Transport};
 use tls::tls::tls_wrap_alpn;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -238,114 +242,333 @@ pub fn ws_accept_key(key: &str) -> String {
 /// (typically <= 64 KiB) while bounding per-connection memory.
 const MAX_WS_FRAME: usize = 4 * 1024 * 1024;
 
+/// WebSocket frame budget: the payload cap above, plus a
+/// buffered cap of one maximal frame, its largest header
+/// (2 + 8 length + 4 mask) and one read chunk of coalesced
+/// bytes beyond an incomplete frame — the bound the reader
+/// already had implicitly, now checked before extending.
+const WS_FRAME_BUDGET: FrameBudget = FrameBudget::new(MAX_WS_FRAME, MAX_WS_FRAME + 14 + 16 * 1024);
+
 /// Frame pumps for an established websocket. The reader queues
 /// control replies (pong for ping, close echo) to the writer
 /// task over a channel so all writes to the socket stay in one
 /// task and cannot interleave mid-frame.
+///
+/// Failure propagation is bidirectional: whichever direction
+/// ends first (app EOF, socket EOF/error, malformed or
+/// oversized frame, app read side gone) cancels the other
+/// through a shared token, including a direction currently
+/// blocked in a backpressured write — previously a dead
+/// writer left the reader parked on the socket and the app
+/// read side never saw EOF. The one exception is a peer
+/// close frame: the reader queues the close echo and lets
+/// the writer send it before tearing down (if the echo
+/// cannot be queued, it cancels instead).
+///
+/// Idle behaviour: both tasks park in `select!` on I/O and
+/// the cancellation notify only. There is no timer, interval
+/// or periodic wakeup in the relay; an idle connection
+/// consumes no wakeups until bytes arrive or it is closed.
 fn ws_pump(
     stream: BoxStream,
     leftover: Vec<u8>,
     mut app_rd: tokio::io::ReadHalf<tokio::io::DuplexStream>,
     mut app_wr: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    // Client frames are masked and a normal-closure frame
+    // is sent on exit (official WebsocketConn.Close); server
+    // frames are unmasked and the existing server behaviour
+    // (close echo only, then FIN) is preserved.
+    masked: bool,
+    // Server early data, delivered to the app before any
+    // frame payload; empty on the client side.
+    early: Vec<u8>,
 ) {
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(64);
-    runtime::spawn_scoped(async move {
-        let mut buf = [0u8; 16 * 1024];
-        let mut close_sent = false;
-        loop {
-            tokio::select! {
-                biased;
-                ctrl = ctrl_rx.recv() => {
-                    match ctrl {
-                        Some((opcode, payload)) => {
-                            if opcode == 0x8 {
-                                close_sent = true;
-                            }
-                            if write_ws_frame(&mut wr, opcode, &payload).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
+    let cancel = runtime::CancellationToken::new();
+    // Set by the reader on a clean socket EOF: the writer
+    // should still attempt the normal-closure frame before
+    // shutting down, as it did when it learned of the EOF
+    // through the control channel closing.
+    let send_close_on_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let cancel = cancel.clone();
+        let send_close_on_cancel = send_close_on_cancel.clone();
+        runtime::spawn_scoped(async move {
+            let mut buf = [0u8; 16 * 1024];
+            // Retained frame scratch, reused for every frame
+            // instead of allocating per write.
+            let mut scratch: Vec<u8> = Vec::new();
+            let mut close_sent = false;
+            let mut cancelled = false;
+            'writer: loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cancelled = true;
+                        break;
                     }
-                }
-                read = app_rd.read(&mut buf) => {
-                    match read {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if write_ws_frame(&mut wr, 0x2, &buf[..n]).await.is_err() {
-                                break;
+                    ctrl = ctrl_rx.recv() => {
+                        match ctrl {
+                            Some((opcode, payload)) => {
+                                let is_close = opcode == 0x8;
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        cancelled = true;
+                                        break 'writer;
+                                    }
+                                    written = write_ws_frame(&mut wr, &mut scratch, opcode, &payload, masked) => {
+                                        if written.is_err() {
+                                            break 'writer;
+                                        }
+                                    }
+                                }
+                                if is_close {
+                                    // Peer close echoed: the
+                                    // relay is closing, tear
+                                    // the reader down now
+                                    // instead of waiting for
+                                    // the control channel or
+                                    // the app to close.
+                                    close_sent = true;
+                                    break 'writer;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    read = app_rd.read(&mut buf) => {
+                        match read {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        cancelled = true;
+                                        break 'writer;
+                                    }
+                                    written = write_ws_frame(&mut wr, &mut scratch, 0x2, &buf[..n], masked) => {
+                                        if written.is_err() {
+                                            break 'writer;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        // C-TR-4: official WebsocketConn.Close sends a
-        // StatusNormalClosure close frame before closing
-        // the TCP connection (conn.go); a bare FIN leaves
-        // the peer reporting an abnormal closure. Skip it
-        // only when a close was already echoed.
-        if !close_sent {
-            let _ = write_ws_frame(&mut wr, 0x8, &1000u16.to_be_bytes()).await;
-        }
-        let _ = wr.shutdown().await;
-    });
+            if cancelled {
+                record_ws_relay_cancelled();
+            }
+            // Wake the reader promptly; do not wait for the
+            // close-frame write below to finish first.
+            cancel.cancel();
+            // C-TR-4: official WebsocketConn.Close sends a
+            // StatusNormalClosure close frame before closing
+            // the TCP connection (conn.go); a bare FIN leaves
+            // the peer reporting an abnormal closure. Skip it
+            // when a close was already echoed, or when the
+            // reader failed (malformed/oversized/error: the
+            // peer is not owed a graceful close and the
+            // socket may be unwritable).
+            if masked
+                && !close_sent
+                && (!cancelled || send_close_on_cancel.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                let _ = write_ws_frame(&mut wr, &mut scratch, 0x8, &1000u16.to_be_bytes(), masked)
+                    .await;
+            }
+            let _ = wr.shutdown().await;
+        });
+    }
     runtime::spawn_scoped(async move {
-        let mut pending = leftover;
+        if !early.is_empty() && app_wr.write_all(&early).await.is_err() {
+            let _ = app_wr.shutdown().await;
+            cancel.cancel();
+            return;
+        }
+        let mut pending = PendingBuffer::from_leftover(leftover);
         let mut chunk = [0u8; 16 * 1024];
+        let mut cancelled = false;
+        let mut echo_queued = false;
+        // F-TR3 fragmentation state: Some(true) inside a
+        // binary message, Some(false) inside a text message
+        // (discarded whole, continuations included).
+        let mut fragmented: Option<bool> = None;
         'outer: loop {
-            let frame = loop {
-                match try_parse_frame(&mut pending) {
-                    Ok(Some(f)) => break f,
-                    // Oversized / malformed frame: fail the
-                    // connection instead of buffering forever.
-                    Err(()) => break 'outer,
-                    Ok(None) => {}
+            // Parse one complete frame, reading more only
+            // while the buffered bytes are an incomplete
+            // frame. Declared lengths are budget-checked
+            // from the header, before buffering toward them.
+            let head = loop {
+                match parse_ws_header(pending.as_slice(), !masked) {
+                    Ok(Some(head)) if pending.len() >= head.header_len + head.payload_len => {
+                        break head;
+                    }
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(WsParseError::Oversized) => {
+                        record_ws_oversized_frame();
+                        break 'outer;
+                    }
+                    Err(WsParseError::Malformed) => {
+                        record_ws_malformed_frame();
+                        break 'outer;
+                    }
                 }
-                match rd.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break 'outer,
-                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cancelled = true;
+                        break 'outer;
+                    }
+                    read = rd.read(&mut chunk) => {
+                        match read {
+                            Ok(0) => {
+                                send_close_on_cancel
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                break 'outer;
+                            }
+                            Err(_) => break 'outer,
+                            Ok(n) => {
+                                if pending
+                                    .extend_checked(&WS_FRAME_BUDGET, &chunk[..n])
+                                    .is_err()
+                                {
+                                    record_ws_oversized_frame();
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
                 }
             };
-            let (opcode, payload) = frame;
-            match opcode {
-                // Binary + continuation only; text frames are
-                // discarded (official WebsocketConn.Read).
-                0x0 | 0x2 => {
-                    if app_wr.write_all(&payload).await.is_err() {
-                        break;
+            let total = head.header_len + head.payload_len;
+            if let Some(mask) = head.mask {
+                // Unmask in place in the retained buffer; no
+                // payload copy for data frames.
+                for (i, byte) in pending.as_mut_slice()[head.header_len..total]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *byte ^= mask[i % 4];
+                }
+            }
+            // F-TR3: continuation only inside a fragmented
+            // message; a new data frame inside one is a
+            // protocol error. Text messages are discarded
+            // whole (official WebsocketConn.Read).
+            let deliver = match head.opcode {
+                0x0 => match fragmented {
+                    Some(binary) => {
+                        if head.fin {
+                            fragmented = None;
+                        }
+                        binary
                     }
+                    None => {
+                        record_ws_malformed_frame();
+                        break 'outer;
+                    }
+                },
+                0x1 | 0x2 => {
+                    if fragmented.is_some() {
+                        record_ws_malformed_frame();
+                        break 'outer;
+                    }
+                    if !head.fin {
+                        fragmented = Some(head.opcode == 0x2);
+                    }
+                    head.opcode == 0x2
+                }
+                _ => false,
+            };
+            match head.opcode {
+                0x0 | 0x1 | 0x2 if !deliver => {
+                    record_ws_ignored_frame_dropped();
+                    pending.consume(total);
+                }
+                0x0 | 0x2 => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            cancelled = true;
+                            break 'outer;
+                        }
+                        written = app_wr.write_all(
+                            &pending.as_slice()[head.header_len..total],
+                        ) => {
+                            if written.is_err() {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    pending.consume(total);
                 }
                 // Ping: reply pong with identical payload
                 // (RFC 6455 §5.5.2). Servers that heartbeat with
                 // ping drop clients that never pong.
                 0x9 => {
+                    let payload = pending.as_slice()[head.header_len..total].to_vec();
+                    pending.consume(total);
                     // Bounded queue: a ping flood drops pongs
-                    // instead of growing memory; a dead writer
-                    // ends the connection.
+                    // (counted) instead of growing memory; a
+                    // dead writer ends the connection.
                     match ctrl_tx.try_send((0xA, payload)) {
-                        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            record_ws_pong_dropped();
+                        }
                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 // Close: echo close, then end the read side.
+                // Suppress cancellation only if the echo was
+                // actually queued for the writer to send.
                 0x8 => {
-                    let _ = ctrl_tx.try_send((0x8, payload));
+                    let payload = pending.as_slice()[head.header_len..total].to_vec();
+                    pending.consume(total);
+                    echo_queued = ctrl_tx.try_send((0x8, payload)).is_ok();
                     break;
                 }
-                _ => {} // pong and reserved: ignore
+                _ => {
+                    // Pong, text and reserved: discarded by
+                    // design, now counted.
+                    record_ws_ignored_frame_dropped();
+                    pending.consume(total);
+                }
             }
         }
+        if cancelled {
+            record_ws_relay_cancelled();
+        }
         let _ = app_wr.shutdown().await;
+        if !echo_queued {
+            cancel.cancel();
+        }
     });
 }
 
-/// Frame pumps for an established websocket.
+/// Frame pumps for an established websocket (client side).
 fn ws_bridge(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (app_rd, app_wr) = tokio::io::split(bridge);
-    ws_pump(stream, leftover, app_rd, app_wr);
+    ws_pump(stream, leftover, app_rd, app_wr, true, Vec::new());
+    Box::pin(app)
+}
+
+/// Frame pumps for an accepted websocket (server side):
+/// same relay as the client — frame budget, buffer reuse,
+/// bidirectional failure propagation, counted discards —
+/// with unmasked server frames and `early` data delivered
+/// to the app first. Previously the inbound server carried
+/// a second copy of the frame parser and pumps without
+/// cancellation between directions.
+pub fn ws_server_bridge(stream: BoxStream, early: Vec<u8>) -> BoxStream {
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (app_rd, app_wr) = tokio::io::split(bridge);
+    ws_pump(stream, Vec::new(), app_rd, app_wr, false, early);
     Box::pin(app)
 }
 
@@ -622,40 +845,107 @@ impl tokio::io::AsyncWrite for EarlyWsStream {
     }
 }
 
-async fn write_ws_frame(
-    wr: &mut tokio::io::WriteHalf<BoxStream>,
+/// Encode one frame (masked for clients, plain for
+/// servers, RFC 6455 §5.3) into a retained scratch
+/// buffer (RFC 6455 §5.3). The payload passes the frame
+/// budget before the scratch reserves space for it; masking
+/// is applied in place over the copied payload.
+fn encode_ws_frame_into(
+    scratch: &mut Vec<u8>,
     opcode: u8,
     payload: &[u8],
+    masked: bool,
 ) -> std::io::Result<()> {
-    let mask = random_bytes(4);
-    let mut frame = vec![0x80 | (opcode & 0x0F)];
+    WS_FRAME_BUDGET
+        .check_payload(payload.len())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mask = if masked { random_bytes(4) } else { Vec::new() };
+    let mask_bit = if masked { 0x80 } else { 0 };
+    scratch.clear();
     let n = payload.len();
-    if n < 126 {
-        frame.push(0x80 | n as u8);
+    let header_len = if n < 126 {
+        2
     } else if n <= 0xFFFF {
-        frame.push(0x80 | 126);
-        frame.extend_from_slice(&(n as u16).to_be_bytes());
+        4
     } else {
-        frame.push(0x80 | 127);
-        frame.extend_from_slice(&(n as u64).to_be_bytes());
+        10
+    } + mask.len();
+    scratch.reserve(header_len + n);
+    scratch.push(0x80 | (opcode & 0x0F));
+    if n < 126 {
+        scratch.push(mask_bit | n as u8);
+    } else if n <= 0xFFFF {
+        scratch.push(mask_bit | 126);
+        scratch.extend_from_slice(&(n as u16).to_be_bytes());
+    } else {
+        scratch.push(mask_bit | 127);
+        scratch.extend_from_slice(&(n as u64).to_be_bytes());
     }
-    frame.extend_from_slice(&mask);
-    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-    wr.write_all(&frame).await
+    scratch.extend_from_slice(&mask);
+    let payload_at = scratch.len();
+    scratch.extend_from_slice(payload);
+    if masked {
+        for (i, byte) in scratch[payload_at..].iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+    Ok(())
 }
 
-/// Parse one frame from `buf`. Ok(None) = need more bytes;
-/// Err(()) = malformed/oversized, connection must be dropped.
+async fn write_ws_frame(
+    wr: &mut tokio::io::WriteHalf<BoxStream>,
+    scratch: &mut Vec<u8>,
+    opcode: u8,
+    payload: &[u8],
+    masked: bool,
+) -> std::io::Result<()> {
+    encode_ws_frame_into(scratch, opcode, payload, masked)?;
+    wr.write_all(scratch).await
+}
+
+/// Why an inbound frame header was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsParseError {
+    /// Declared payload above the frame budget.
+    Oversized,
+    /// Framing-rule violation (fragmented or oversized
+    /// control frame, RFC 6455 §5.5).
+    Malformed,
+}
+
+/// Parsed inbound frame header; the payload follows at
+/// `header_len` for `payload_len` bytes in the same buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WsFrameHead {
+    fin: bool,
+    opcode: u8,
+    header_len: usize,
+    payload_len: usize,
+    mask: Option<[u8; 4]>,
+}
+
+/// Parse one frame header from `buf`. Ok(None) = need more
+/// bytes to decide; Err = the connection must be dropped.
+/// The declared length is budget-checked from the header
+/// alone, before the payload is buffered or allocated.
 /// Control frames (opcode >= 0x8) must be unfragmented and
-/// <= 125 bytes (RFC 6455 §5.5); data frames are capped at
-/// MAX_WS_FRAME so the pending buffer stays bounded.
-fn try_parse_frame(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
+/// <= 125 bytes (RFC 6455 §5.5).
+fn parse_ws_header(buf: &[u8], expect_masked: bool) -> Result<Option<WsFrameHead>, WsParseError> {
     if buf.len() < 2 {
         return Ok(None);
     }
     let fin = buf[0] & 0x80 != 0;
     let opcode = buf[0] & 0x0F;
     let masked = buf[1] & 0x80 != 0;
+    // F-TR3: RSV bits must be zero without extensions,
+    // reserved opcodes are protocol errors, and client
+    // frames to a server must be masked (RFC 6455 5.1/5.2).
+    if buf[0] & 0x70 != 0 || matches!(opcode, 0x3..=0x7 | 0xB..=0xF) {
+        return Err(WsParseError::Malformed);
+    }
+    if expect_masked && !masked {
+        return Err(WsParseError::Malformed);
+    }
     let mut len = (buf[1] & 0x7F) as usize;
     let mut pos = 2;
     if len == 126 {
@@ -669,19 +959,18 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
             return Ok(None);
         }
         let len64 = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap());
-        // Reject before the cast / pos+len can overflow and
-        // before buffering toward an absurd declared length.
-        if len64 > MAX_WS_FRAME as u64 {
-            return Err(());
-        }
-        len = len64 as usize;
+        // Reject before the cast / header+len can overflow
+        // and before buffering toward an absurd length.
+        len = WS_FRAME_BUDGET
+            .check_declared(len64)
+            .map_err(|_| WsParseError::Oversized)?;
         pos += 8;
     }
-    if len > MAX_WS_FRAME {
-        return Err(());
+    if WS_FRAME_BUDGET.check_payload(len).is_err() {
+        return Err(WsParseError::Oversized);
     }
     if opcode >= 0x8 && (!fin || len > 125) {
-        return Err(());
+        return Err(WsParseError::Malformed);
     }
     let mask = if masked {
         if buf.len() < pos + 4 {
@@ -693,16 +982,13 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
     } else {
         None
     };
-    if buf.len() < pos + len {
-        return Ok(None);
-    }
-    let mut payload: Vec<u8> = buf.drain(..pos + len).skip(pos).collect();
-    if let Some(mask) = mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
-        }
-    }
-    Ok(Some((opcode, payload)))
+    Ok(Some(WsFrameHead {
+        fin,
+        opcode,
+        header_len: pos,
+        payload_len: len,
+        mask,
+    }))
 }
 
 /// transport/v2rayhttpupgrade client.
@@ -1911,8 +2197,9 @@ async fn wrap_tls_transport_inner(
 #[cfg(test)]
 mod upgrade_request_tests {
     use super::{
-        grpc_frame, grpc_unframe, http_wrap, sanitize_h2_headers, try_parse_frame, upgrade_request,
-        ws_accept_key, ws_bridge, ws_wrap, MAX_WS_FRAME,
+        encode_ws_frame_into, grpc_frame, grpc_unframe, http_wrap, parse_ws_header,
+        sanitize_h2_headers, upgrade_request, ws_accept_key, ws_bridge, ws_server_bridge, ws_wrap,
+        WsParseError, MAX_WS_FRAME,
     };
 
     #[test]
@@ -1975,19 +2262,70 @@ mod upgrade_request_tests {
         // header alone, without buffering the payload.
         let mut buf = vec![0x82u8, 127];
         buf.extend_from_slice(&((MAX_WS_FRAME as u64 + 1).to_be_bytes()));
-        assert!(try_parse_frame(&mut buf).is_err());
+        assert_eq!(parse_ws_header(&buf, false), Err(WsParseError::Oversized));
         let mut buf = vec![0x82u8, 127];
         buf.extend_from_slice(&u64::MAX.to_be_bytes());
-        assert!(try_parse_frame(&mut buf).is_err());
+        assert_eq!(parse_ws_header(&buf, false), Err(WsParseError::Oversized));
         // Fragmented / oversized control frames are malformed.
-        assert!(try_parse_frame(&mut vec![0x09, 0]).is_err());
-        assert!(try_parse_frame(&mut vec![0x89, 126, 0, 126]).is_err());
-        // A normal ping parses.
-        let mut buf = vec![0x89u8, 2, b'h', b'i'];
         assert_eq!(
-            try_parse_frame(&mut buf).unwrap(),
-            Some((0x9, b"hi".to_vec()))
+            parse_ws_header(&[0x09, 0], false),
+            Err(WsParseError::Malformed)
         );
+        assert_eq!(
+            parse_ws_header(&[0x89, 126, 0, 126], false),
+            Err(WsParseError::Malformed)
+        );
+        // A normal ping header parses; payload follows it.
+        let head = parse_ws_header(&[0x89u8, 2, b'h', b'i'], false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.opcode, 0x9);
+        assert_eq!(head.header_len, 2);
+        assert_eq!(head.payload_len, 2);
+        // Incomplete headers need more bytes, not an error.
+        assert_eq!(parse_ws_header(&[0x82], false).unwrap(), None);
+        assert_eq!(parse_ws_header(&[0x82, 127, 0, 0], false).unwrap(), None);
+        // F-TR3: unmasked client frame, RSV bits and
+        // reserved opcodes reject; masked binary parses.
+        assert_eq!(
+            parse_ws_header(&[0x82, 0x01, b'x'], true),
+            Err(WsParseError::Malformed)
+        );
+        assert_eq!(
+            parse_ws_header(&[0xC2, 0x81, 0, 0, 0, 0, b'x'], true),
+            Err(WsParseError::Malformed)
+        );
+        assert_eq!(
+            parse_ws_header(&[0x83, 0x80, 0, 0, 0, 0], true),
+            Err(WsParseError::Malformed)
+        );
+        let head = parse_ws_header(&[0x82, 0x81, 1, 2, 3, 4, b'x' ^ 1], true)
+            .unwrap()
+            .unwrap();
+        assert!(head.fin && head.opcode == 0x2 && head.payload_len == 1);
+    }
+
+    #[test]
+    fn ws_encode_into_reuses_scratch_and_masks() {
+        let mut scratch = Vec::new();
+        encode_ws_frame_into(&mut scratch, 0x2, b"hello", true).unwrap();
+        let capacity = scratch.capacity();
+        assert_eq!(scratch[0], 0x82);
+        assert_eq!(scratch[1], 0x80 | 5);
+        let mask = &scratch[2..6];
+        let payload: Vec<u8> = scratch[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        assert_eq!(payload, b"hello");
+        // Second encode reuses the same allocation.
+        encode_ws_frame_into(&mut scratch, 0x9, b"hi", true).unwrap();
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(scratch.len(), 8);
+        // Oversized payload is rejected by the budget.
+        let big = vec![0u8; MAX_WS_FRAME + 1];
+        assert!(encode_ws_frame_into(&mut scratch, 0x2, &big, true).is_err());
     }
 
     #[tokio::test]
@@ -2066,6 +2404,157 @@ mod upgrade_request_tests {
             .unwrap()
             .unwrap();
         assert_eq!(n, 0, "oversized frame must end the app stream");
+    }
+
+    #[tokio::test]
+    async fn ws_app_close_cancels_reader() {
+        // App write side closes while the peer stays open and
+        // silent: the reader must be cancelled so the app
+        // read side sees EOF promptly instead of parking on
+        // the socket forever.
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_bridge(Box::pin(client_side), Vec::new());
+        app.shutdown().await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), app.read(&mut buf))
+            .await
+            .expect("reader must be cancelled by writer exit")
+            .unwrap();
+        assert_eq!(n, 0);
+        // Peer still receives the normal-closure frame.
+        let mut frame = [0u8; 8];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server_side.read_exact(&mut frame),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame[0], 0x88);
+    }
+
+    #[tokio::test]
+    async fn ws_peer_close_echoed_then_eof() {
+        // Peer close: echo is queued and sent before the app
+        // read side ends; cancellation must not pre-empt it.
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_bridge(Box::pin(client_side), Vec::new());
+        server_side.write_all(&[0x88, 2, 0x03, 0xE8]).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), app.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+        let mut frame = [0u8; 8];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server_side.read_exact(&mut frame),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame[0], 0x88, "close echo opcode");
+        let mask = &frame[2..6];
+        let payload: Vec<u8> = frame[6..8]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        assert_eq!(payload, 1000u16.to_be_bytes());
+    }
+
+    #[tokio::test]
+    async fn ws_peer_failure_cancels_writer() {
+        // Oversized peer frame: counted, app read ends, and
+        // the writer direction is torn down too (app writes
+        // start failing instead of being buffered forever).
+        let before = common::frame_stats().ws_oversized_frame;
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_bridge(Box::pin(client_side), Vec::new());
+        let mut header = vec![0x82u8, 127];
+        header.extend_from_slice(&((MAX_WS_FRAME as u64 + 1).to_be_bytes()));
+        server_side.write_all(&header).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), app.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(common::frame_stats().ws_oversized_frame > before);
+        let write_failed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if app.write_all(&[1u8]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(write_failed.is_ok(), "writer must be cancelled");
+    }
+
+    #[tokio::test]
+    async fn ws_idle_relay_stays_parked_then_flows() {
+        // Idle: no spurious EOF/data and no periodic wakeup
+        // traffic; the relay still delivers after the idle
+        // period. (Absence of a timer is by construction:
+        // both pumps select only on I/O + cancellation.)
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_bridge(Box::pin(client_side), Vec::new());
+        let mut buf = [0u8; 2];
+        let idle =
+            tokio::time::timeout(std::time::Duration::from_millis(150), app.read(&mut buf)).await;
+        assert!(idle.is_err(), "idle relay must not produce EOF/data");
+        server_side.write_all(&[0x82, 2, b'y', b'o']).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"yo");
+    }
+
+    #[tokio::test]
+    async fn ws_server_relay_unmasked_and_cancels() {
+        // Server side shares the relay: early data first,
+        // unmasked binary/pong out, and app close cancels
+        // the reader (app read EOF) while the peer is silent.
+        let (mut peer, server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_server_bridge(Box::pin(server_side), b"early".to_vec());
+        let mut data = [0u8; 5];
+        app.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"early");
+        // Masked client ping "hi" (mask 01 02 03 04).
+        peer.write_all(&[0x89, 0x82, 1, 2, 3, 4, b'h' ^ 1, b'i' ^ 2])
+            .await
+            .unwrap();
+        let mut pong = [0u8; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            peer.read_exact(&mut pong),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pong, [0x8A, 2, b'h', b'i'], "unmasked pong");
+        // App write becomes an unmasked binary frame.
+        app.write_all(b"yo").await.unwrap();
+        let mut frame = [0u8; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            peer.read_exact(&mut frame),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame, [0x82, 2, b'y', b'o']);
+        app.shutdown().await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), app.read(&mut buf))
+            .await
+            .expect("server reader must be cancelled by writer exit")
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

@@ -722,11 +722,7 @@ impl Engine {
                 header.extend_from_slice(&common::socksaddr(&dst.host, dst.port));
                 let (read, write) = tokio::io::split(stream);
                 Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Uot(
-                    Box::new(proto_udp::UotPacket {
-                        write: tokio::sync::Mutex::new(write),
-                        read: tokio::sync::Mutex::new(read),
-                        pending_header: tokio::sync::Mutex::new(Some(header)),
-                    }),
+                    Box::new(proto_udp::UotPacket::new(write, read, Some(header))),
                 )))
             }
             Some(OutboundKind::Ssh { .. }) => {

@@ -15,7 +15,10 @@
 //! ClientHello across packets is not reassembled.
 
 use adapter::{DialContext, NatBehavior, ReplySink, RouteDecision};
-use common::{msg, parse_socksaddr, BoxStream, CoreError, Target, UdpAddr};
+use common::{
+    msg, parse_socksaddr, record_uot_malformed, record_uot_oversized_dropped,
+    record_uot_reply_dropped, BoxStream, CoreError, FrameBudget, PendingBuffer, Target, UdpAddr,
+};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1247,19 +1250,24 @@ pub async fn handle_uot_server(
     supervisor.spawn(runtime::with_engine_scope_opt(
         scope.clone(),
         Box::pin(async move {
+            // Retained encode scratch, reused per reply.
+            let mut frame = Vec::new();
             while let Some((src, data)) = reply_rx.recv().await {
-                if data.len() > u16::MAX as usize {
+                frame.clear();
+                // Single shared UoT encode: an oversized or
+                // unencodable reply is dropped whole and
+                // counted, never truncated into the u16
+                // length field.
+                if crate::outbound::udp::uot_encode_into(
+                    &mut frame,
+                    (!bound).then_some(&src),
+                    &data,
+                )
+                .is_err()
+                {
+                    record_uot_reply_dropped();
                     continue;
                 }
-                let mut frame = Vec::new();
-                if !bound {
-                    match crate::outbound::udp::uot_addr_encode(&src) {
-                        Ok(addr) => frame.extend_from_slice(&addr),
-                        Err(_) => continue,
-                    }
-                }
-                frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                frame.extend_from_slice(&data);
                 if wr.write_all(&frame).await.is_err() {
                     break;
                 }
@@ -1278,57 +1286,84 @@ pub async fn handle_uot_server(
     ));
     let mut stream: BoxStream = Box::pin(bridge);
     let result: Result<(), CoreError> = async {
+        // Retained payload buffer, reused per packet; the
+        // declared length passes the UoT frame budget before
+        // it resizes the buffer.
+        let mut payload_buf: Vec<u8> = Vec::new();
         loop {
-            let (dst, payload) = if bound {
+            let dst = if bound {
                 let mut len = [0u8; 2];
                 if stream.read_exact(&mut len).await.is_err() {
                     break Ok(());
                 }
-                let payload = read_exact_vec(&mut stream, u16::from_be_bytes(len) as usize).await?;
-                (destination.clone(), payload)
+                let len = crate::outbound::udp::UOT_FRAME_BUDGET
+                    .check_declared(u16::from_be_bytes(len) as u64)
+                    .map_err(|_| msg("uot: packet too large"))?;
+                payload_buf.clear();
+                payload_buf.resize(len, 0);
+                stream.read_exact(&mut payload_buf).await?;
+                destination.clone()
             } else {
                 // AddrParser address: family 0=v4, 1=v6, 2=domain.
-                let family = match read_exact_vec(&mut stream, 1).await {
-                    Ok(bytes) => bytes[0],
-                    Err(_) => return Ok(()),
-                };
-                let host = match family {
+                // Same strictness as the other UoT parsers:
+                // empty / non-UTF-8 domains are malformed, not
+                // lossy-replaced into a different name.
+                let mut family = [0u8; 1];
+                if stream.read_exact(&mut family).await.is_err() {
+                    return Ok(());
+                }
+                let host = match family[0] {
                     0 => {
-                        let b = read_exact_vec(&mut stream, 4).await?;
-                        std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()
+                        let mut b = [0u8; 4];
+                        stream.read_exact(&mut b).await?;
+                        std::net::Ipv4Addr::from(b).to_string()
                     }
                     1 => {
-                        let b = read_exact_vec(&mut stream, 16).await?;
-                        let mut octets = [0u8; 16];
-                        octets.copy_from_slice(&b);
-                        std::net::Ipv6Addr::from(octets).to_string()
+                        let mut b = [0u8; 16];
+                        stream.read_exact(&mut b).await?;
+                        std::net::Ipv6Addr::from(b).to_string()
                     }
                     2 => {
-                        let len = read_exact_vec(&mut stream, 1).await?[0] as usize;
-                        String::from_utf8_lossy(&read_exact_vec(&mut stream, len).await?)
-                            .into_owned()
+                        let mut len = [0u8; 1];
+                        stream.read_exact(&mut len).await?;
+                        if len[0] == 0 {
+                            record_uot_malformed();
+                            return Err(msg("uot: empty domain"));
+                        }
+                        let mut name = vec![0u8; len[0] as usize];
+                        stream.read_exact(&mut name).await?;
+                        String::from_utf8(name).map_err(|_| {
+                            record_uot_malformed();
+                            msg("uot: domain not utf-8")
+                        })?
                     }
-                    other => break Err(msg(format!("uot: unknown address family {other}"))),
+                    other => {
+                        record_uot_malformed();
+                        break Err(msg(format!("uot: unknown address family {other}")));
+                    }
                 };
-                let port_bytes = read_exact_vec(&mut stream, 2).await?;
+                let mut port_bytes = [0u8; 2];
+                stream.read_exact(&mut port_bytes).await?;
                 let dst = UdpAddr {
                     host,
-                    port: u16::from_be_bytes([port_bytes[0], port_bytes[1]]),
+                    port: u16::from_be_bytes(port_bytes),
                 };
-                let len_bytes = read_exact_vec(&mut stream, 2).await?;
-                let payload = read_exact_vec(
-                    &mut stream,
-                    u16::from_be_bytes(len_bytes.try_into().unwrap()) as usize,
-                )
-                .await?;
-                (dst, payload)
+                let mut len_bytes = [0u8; 2];
+                stream.read_exact(&mut len_bytes).await?;
+                let len = crate::outbound::udp::UOT_FRAME_BUDGET
+                    .check_declared(u16::from_be_bytes(len_bytes) as u64)
+                    .map_err(|_| msg("uot: packet too large"))?;
+                payload_buf.clear();
+                payload_buf.resize(len, 0);
+                stream.read_exact(&mut payload_buf).await?;
+                dst
             };
             forward_udp(
                 &engine,
                 tag,
                 source,
                 &dst,
-                &payload,
+                &payload_buf,
                 std::time::Duration::from_secs(300),
                 ReplySink::Channel(reply_tx.clone()),
                 user.as_deref(),
@@ -1954,195 +1989,14 @@ async fn accept_websocket_inner(
     }
     response.push_str("\r\n");
     stream.write_all(response.as_bytes()).await?;
-    let (app, bridge) = tokio::io::duplex(64 * 1024);
-    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    let (mut rd, wr) = tokio::io::split(prefixed(leftover, stream));
-    // Shared with the read task so ping frames get a pong
-    // (RFC 6455 5.5.2; gorilla/websocket upstream answers
-    // pings automatically, and keepalive-pinging clients
-    // drop peers that never pong).
-    let wr = Arc::new(tokio::sync::Mutex::new(wr));
-    let pong_wr = wr.clone();
-    runtime::spawn_scoped(async move {
-        if !early.is_empty() && app_wr.write_all(&early).await.is_err() {
-            return;
-        }
-        let mut pending: Vec<u8> = Vec::new();
-        let mut chunk = [0u8; 16 * 1024];
-        // Fragmentation state (F-TR3): Some(true) inside a
-        // binary message, Some(false) inside a text message
-        // (discarded whole, continuations included).
-        let mut fragmented: Option<bool> = None;
-        'outer: loop {
-            let frame = loop {
-                match try_parse_ws_frame(&mut pending) {
-                    Ok(Some(f)) => break f,
-                    // Malformed/oversized: drop the connection
-                    // instead of buffering without bound.
-                    Err(()) => break 'outer,
-                    Ok(None) => {}
-                }
-                match rd.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break 'outer,
-                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
-                }
-            };
-            let (fin, opcode, payload) = frame;
-            match opcode {
-                0x0 => {
-                    // Continuation only inside a fragmented
-                    // message; text continuations discarded.
-                    match fragmented {
-                        Some(true) => {
-                            if app_wr.write_all(&payload).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(false) => {}
-                        None => break,
-                    }
-                    if fin {
-                        fragmented = None;
-                    }
-                }
-                0x1 | 0x2 => {
-                    // New data frame inside a fragmented
-                    // message is a protocol error.
-                    if fragmented.is_some() {
-                        break;
-                    }
-                    if opcode == 0x2 && app_wr.write_all(&payload).await.is_err() {
-                        break;
-                    }
-                    if !fin {
-                        fragmented = Some(opcode == 0x2);
-                    }
-                }
-                0x8 => {
-                    // Echo close (RFC 6455 §5.5.1, wsutil
-                    // control handler), then end.
-                    let mut frame = vec![0x88u8, payload.len().min(125) as u8];
-                    frame.extend_from_slice(&payload[..payload.len().min(125)]);
-                    let _ = pong_wr.lock().await.write_all(&frame).await;
-                    break;
-                }
-                0x9 => {
-                    // Pong echoing the payload, unmasked
-                    // (server frame).
-                    let mut frame = vec![0x8Au8];
-                    if payload.len() < 126 {
-                        frame.push(payload.len() as u8);
-                    } else if payload.len() <= 0xFFFF {
-                        frame.push(126);
-                        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-                    } else {
-                        frame.push(127);
-                        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-                    }
-                    frame.extend_from_slice(&payload);
-                    if pong_wr.lock().await.write_all(&frame).await.is_err() {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let _ = app_wr.shutdown().await;
-    });
-    runtime::spawn_scoped(async move {
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            match app_rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    // Server frames are unmasked binary.
-                    let mut frame = vec![0x82u8];
-                    if n < 126 {
-                        frame.push(n as u8);
-                    } else if n <= 0xFFFF {
-                        frame.push(126);
-                        frame.extend_from_slice(&(n as u16).to_be_bytes());
-                    } else {
-                        frame.push(127);
-                        frame.extend_from_slice(&(n as u64).to_be_bytes());
-                    }
-                    frame.extend_from_slice(&buf[..n]);
-                    if wr.lock().await.write_all(&frame).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        // F-TR3: write-side EOF sends a close frame before
-        // shutdown (RFC 6455 5.5.1), not a bare TCP close.
-        let mut wr = wr.lock().await;
-        let _ = wr.write_all(&[0x88, 0x00]).await;
-        let _ = wr.shutdown().await;
-    });
-    Ok((Box::pin(app), forwarded_source_from_head(&head)))
-}
-
-/// Parse one client frame. Err = malformed/oversized
-/// (declared length above the 4 MiB cap, fragmented or
-/// oversized control frame): the connection must drop
-/// rather than buffer toward an absurd length.
-fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Result<Option<(bool, u8, Vec<u8>)>, ()> {
-    const MAX_WS_FRAME: usize = 4 * 1024 * 1024;
-    if buf.len() < 2 {
-        return Ok(None);
-    }
-    let fin = buf[0] & 0x80 != 0;
-    let rsv = buf[0] & 0x70;
-    let opcode = buf[0] & 0x0F;
-    let masked = buf[1] & 0x80 != 0;
-    // F-TR3 / RFC 6455 5.1-5.3: client frames must be
-    // masked, RSV bits must be zero without extensions,
-    // reserved opcodes are a protocol error.
-    if rsv != 0 || !masked || !matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xA) {
-        return Err(());
-    }
-    let mut len = (buf[1] & 0x7F) as usize;
-    let mut pos = 2;
-    if len == 126 {
-        if buf.len() < pos + 2 {
-            return Ok(None);
-        }
-        len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-        pos += 2;
-    } else if len == 127 {
-        if buf.len() < pos + 8 {
-            return Ok(None);
-        }
-        let len64 = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap());
-        if len64 > MAX_WS_FRAME as u64 {
-            return Err(());
-        }
-        len = len64 as usize;
-        pos += 8;
-    }
-    if len > MAX_WS_FRAME || (opcode >= 0x8 && (!fin || len > 125)) {
-        return Err(());
-    }
-    let mask = if masked {
-        if buf.len() < pos + 4 {
-            return Ok(None);
-        }
-        let m: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
-        pos += 4;
-        Some(m)
-    } else {
-        None
-    };
-    if buf.len() < pos + len {
-        return Ok(None);
-    }
-    let mut payload: Vec<u8> = buf.drain(..pos + len).skip(pos).collect();
-    if let Some(mask) = mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
-        }
-    }
-    Ok(Some((fin, opcode, payload)))
+    // Shared ws relay (transport): frame budget checked
+    // from the header, retained buffers, ping answered with
+    // pong, close echoed, and either direction's failure
+    // cancels the other. Early data is delivered first.
+    Ok(transport::stream::ws_server_bridge(
+        prefixed(leftover, stream),
+        early,
+    ))
 }
 
 /// HTTPUpgrade server accept (transport/v2rayhttpupgrade).
@@ -3738,34 +3592,50 @@ async fn anytls_uot(
     // UoT v2: request header [isConnect][destination
     // socksaddr] (destination always present), then frames
     // (common/uot conn.go).
-    let mut buffered = leftover;
-    while buffered.len() < 2 {
-        match rx.recv().await {
-            Some(item) if item.data.is_some() => {
-                buffered.extend_from_slice(&item.data.unwrap());
-                if buffered.len() > 256 * 1024 {
-                    return Err(msg("anytls: uot frame too large"));
-                }
-            }
-            _ => return Ok(()),
-        }
-    }
-    let is_connect = buffered[0] != 0;
-    let destination = loop {
-        match parse_socksaddr(&buffered[1..]) {
-            Ok((dst, used)) => {
-                buffered.drain(..1 + used);
-                break dst;
-            }
-            Err(_) => match rx.recv().await {
+    //
+    // Buffered bytes live in a cursor buffer: the existing
+    // 256 KiB cap is now checked *before* each extension
+    // (previously the chunk was appended first and measured
+    // after), consumption advances a cursor instead of
+    // shifting the remainder per frame, and the payload is
+    // forwarded as a slice instead of a collected copy.
+    const ANYTLS_UOT_BUDGET: FrameBudget = FrameBudget::new(u16::MAX as usize, 256 * 1024);
+    let mut buffered = PendingBuffer::from_leftover(leftover);
+    // Receive one more chunk into `buffered`; false = stream
+    // ended. A chunk that would exceed the buffered budget
+    // is rejected before it is appended.
+    macro_rules! recv_more {
+        () => {
+            match rx.recv().await {
                 Some(item) if item.data.is_some() => {
-                    buffered.extend_from_slice(&item.data.unwrap());
-                    if buffered.len() > 256 * 1024 {
+                    let data = item.data.unwrap();
+                    if buffered.extend_checked(&ANYTLS_UOT_BUDGET, &data).is_err() {
+                        record_uot_oversized_dropped();
                         return Err(msg("anytls: uot frame too large"));
                     }
+                    true
                 }
-                _ => return Ok(()),
-            },
+                _ => false,
+            }
+        };
+    }
+    while buffered.len() < 2 {
+        if !recv_more!() {
+            return Ok(());
+        }
+    }
+    let is_connect = buffered.as_slice()[0] != 0;
+    let destination = loop {
+        match parse_socksaddr(&buffered.as_slice()[1..]) {
+            Ok((dst, used)) => {
+                buffered.consume(1 + used);
+                break dst;
+            }
+            Err(_) => {
+                if !recv_more!() {
+                    return Ok(());
+                }
+            }
         }
     };
     let connect_dst: Option<UdpAddr> = is_connect.then_some(destination);
@@ -3774,19 +3644,26 @@ async fn anytls_uot(
         let writer = writer.clone();
         let connect_dst = connect_dst.clone();
         runtime::spawn_scoped(async move {
+            // Retained encode scratch, reused per reply.
+            let mut out = Vec::new();
             while let Some((src, data)) = reply_rx.recv().await {
-                // UoT frame (common/uot conn.go encodePacket):
-                // non-connect [AddrParser address][u16 length]
-                // [payload]; connect [u16 length][payload].
-                let mut out = Vec::new();
-                if connect_dst.is_none() {
-                    match crate::outbound::udp::uot_addr_encode(&src) {
-                        Ok(addr) => out.extend_from_slice(&addr),
-                        Err(_) => continue,
-                    }
+                out.clear();
+                // Single shared UoT encode (common/uot
+                // conn.go encodePacket). Previously this
+                // path narrowed `data.len()` to u16 without
+                // a check, truncating an oversized reply
+                // into a corrupt frame; now it is dropped
+                // whole and counted.
+                if crate::outbound::udp::uot_encode_into(
+                    &mut out,
+                    connect_dst.is_none().then_some(&src),
+                    &data,
+                )
+                .is_err()
+                {
+                    record_uot_reply_dropped();
+                    continue;
                 }
-                out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                out.extend_from_slice(&data);
                 if write_anytls_frame(&writer, ANYTLS_PSH, stream_id, &out)
                     .await
                     .is_err()
@@ -3803,59 +3680,48 @@ async fn anytls_uot(
             (dst.clone(), 0)
         } else {
             loop {
-                match parse_uot_addr(&buffered)? {
+                match parse_uot_addr(buffered.as_slice())? {
                     Some((dst, used)) => break (dst, used),
-                    None => match rx.recv().await {
-                        Some(item) if item.data.is_some() => {
-                            buffered.extend_from_slice(&item.data.unwrap());
-                            if buffered.len() > 256 * 1024 {
-                                return Err(msg("anytls: uot frame too large"));
-                            }
+                    None => {
+                        if !recv_more!() {
+                            return Ok(());
                         }
-                        _ => return Ok(()),
-                    },
+                    }
                 }
             }
         };
         while buffered.len() < header_len + 2 {
-            match rx.recv().await {
-                Some(item) if item.data.is_some() => {
-                    buffered.extend_from_slice(&item.data.unwrap());
-                    if buffered.len() > 256 * 1024 {
-                        return Err(msg("anytls: uot frame too large"));
-                    }
-                }
-                _ => return Ok(()),
+            if !recv_more!() {
+                return Ok(());
             }
         }
-        let frame_len =
-            u16::from_be_bytes([buffered[header_len], buffered[header_len + 1]]) as usize;
-        while buffered.len() < header_len + 2 + frame_len {
-            match rx.recv().await {
-                Some(item) if item.data.is_some() => {
-                    buffered.extend_from_slice(&item.data.unwrap());
-                    if buffered.len() > 256 * 1024 {
-                        return Err(msg("anytls: uot frame too large"));
-                    }
-                }
-                _ => return Ok(()),
+        let declared = u16::from_be_bytes([
+            buffered.as_slice()[header_len],
+            buffered.as_slice()[header_len + 1],
+        ]);
+        // Declared length passes the frame budget before we
+        // buffer toward it.
+        let frame_len = ANYTLS_UOT_BUDGET
+            .check_declared(declared as u64)
+            .map_err(|_| msg("anytls: uot frame too large"))?;
+        let total = header_len + 2 + frame_len;
+        while buffered.len() < total {
+            if !recv_more!() {
+                return Ok(());
             }
         }
-        let payload: Vec<u8> = buffered
-            .drain(..header_len + 2 + frame_len)
-            .skip(header_len + 2)
-            .collect();
         forward_udp(
             &engine,
             tag,
             source,
             &dst,
-            &payload,
+            &buffered.as_slice()[header_len + 2..total],
             udp_timeout,
             ReplySink::Channel(reply_tx.clone()),
             auth_user.as_deref(),
         )
         .await?;
+        buffered.consume(total);
     }
 }
 
@@ -3893,18 +3759,24 @@ fn parse_uot_addr(buf: &[u8]) -> Result<Option<(UdpAddr, usize)>, CoreError> {
             }
             let len = buf[1] as usize;
             if len == 0 {
+                record_uot_malformed();
                 return Err(msg("uot: empty domain"));
             }
             if buf.len() < 2 + len {
                 return Ok(None);
             }
             (
-                String::from_utf8(buf[2..2 + len].to_vec())
-                    .map_err(|_| msg("uot: domain not utf-8"))?,
+                String::from_utf8(buf[2..2 + len].to_vec()).map_err(|_| {
+                    record_uot_malformed();
+                    msg("uot: domain not utf-8")
+                })?,
                 2 + len,
             )
         }
-        other => return Err(msg(format!("uot: unknown address family {other}"))),
+        other => {
+            record_uot_malformed();
+            return Err(msg(format!("uot: unknown address family {other}")));
+        }
     };
     if buf.len() < used + 2 {
         return Ok(None);
@@ -4447,20 +4319,43 @@ mod tests {
         assert_eq!(basic_auth_user(&format!("Basic {wrong}"), &users), None);
     }
 
-    #[test]
-    fn ws_server_frame_length_capped() {
-        let mut buf = vec![0x82u8, 127];
-        buf.extend_from_slice(&u64::MAX.to_be_bytes());
-        assert!(try_parse_ws_frame(&mut buf).is_err());
-        // F-TR3: unmasked client frame and RSV bits reject;
-        // masked binary parses with fin.
-        let mut unmasked = vec![0x82u8, 0x01, b'x'];
-        assert!(try_parse_ws_frame(&mut unmasked).is_err());
-        let mut rsv = vec![0xC2u8, 0x81, 0, 0, 0, 0, b'x'];
-        assert!(try_parse_ws_frame(&mut rsv).is_err());
-        let mut masked = vec![0x82u8, 0x81, 0x01, 0x02, 0x03, 0x04, b'x' ^ 0x01];
-        let (fin, opcode, payload) = try_parse_ws_frame(&mut masked).unwrap().unwrap();
-        assert!(fin && opcode == 0x2 && payload == b"x".to_vec());
+    #[tokio::test]
+    async fn ws_server_oversized_frame_closes_and_counts() {
+        // Declared length above the shared frame budget is
+        // rejected from the header: app stream ends and the
+        // discard is counted, without buffering the payload.
+        let before = common::frame_stats().ws_oversized_frame;
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        client_side
+            .write_all(b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+            .await
+            .unwrap();
+        let accept = tokio::spawn(async move {
+            accept_websocket(Box::pin(server_side), Some("/ws"), &[], 0, "").await
+        });
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client_side.read(&mut chunk),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            head.extend_from_slice(&chunk[..n]);
+        }
+        let mut app = accept.await.unwrap().unwrap();
+        let mut header = vec![0x82u8, 127];
+        header.extend_from_slice(&u64::MAX.to_be_bytes());
+        client_side.write_all(&header).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), app.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0, "oversized frame must end the app stream");
+        assert!(common::frame_stats().ws_oversized_frame > before);
     }
 
     #[test]

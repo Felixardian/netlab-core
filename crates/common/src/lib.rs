@@ -6,6 +6,7 @@ pub mod buffer_profile;
 pub mod dialer;
 pub mod error;
 pub mod flow;
+pub mod framing;
 pub mod headers;
 pub mod http_client_options;
 pub mod inbound;
@@ -29,6 +30,12 @@ pub use addr::{
 };
 pub use buffer_profile::{BufferProfile, ProfileParams};
 pub use error::{is_closed_or_canceled, msg, CoreError};
+pub use framing::{
+    append_checked, frame_stats, record_uot_malformed, record_uot_oversized_dropped,
+    record_uot_reply_dropped, record_ws_ignored_frame_dropped, record_ws_malformed_frame,
+    record_ws_oversized_frame, record_ws_pong_dropped, record_ws_relay_cancelled, FrameBudget,
+    FrameReject, FrameStats, PendingBuffer,
+};
 pub use headers::sanitize_h2_headers;
 pub use http_client_options::{HttpClient, HttpClientRef};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
