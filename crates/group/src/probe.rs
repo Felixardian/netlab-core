@@ -1328,7 +1328,7 @@ impl GroupManager {
                 marks.lock().unwrap().summary()
             ),
         );
-        if total_ms >= 1000 {
+        if total_ms >= 500 {
             self.log_tagged(
                 common::LogLevel::Info,
                 &self.host().outbound_log_tag(member),
