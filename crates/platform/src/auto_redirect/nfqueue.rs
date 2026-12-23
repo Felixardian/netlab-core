@@ -464,7 +464,7 @@ pub(crate) fn verdict_for(
     match action {
         Some(FlowAction::Bypass) => (NF_REPEAT, Some(output_mark)),
         Some(FlowAction::Reject {
-            method: option::RejectMethod::Drop,
+            method: common::RejectMethod::Drop,
             ..
         }) => (NF_DROP, None),
         Some(FlowAction::Reject { .. }) => {

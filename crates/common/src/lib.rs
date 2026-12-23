@@ -10,6 +10,7 @@ pub mod headers;
 pub mod inbound;
 pub mod local_dns;
 pub mod log;
+pub mod netns_options;
 pub mod packet;
 pub mod route_types;
 pub mod stream;
@@ -29,6 +30,9 @@ pub use error::{is_closed_or_canceled, msg, CoreError};
 pub use headers::sanitize_h2_headers;
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
 pub use log::{instance_log_tag, Level as LogLevel, LogEntry, LogSink, Logger};
+pub use netns_options::{
+    validate_network_namespaces, validate_network_namespaces_on, NetworkNamespace,
+};
 pub use stream::{
     box_stream_raw_fd, current_vision_splice, preserve_raw_fd, set_tcp_brutal, tag_stream,
     vision_splice_capture, with_vision_splice, with_vision_splice_capture, without_vision_splice,

@@ -53,10 +53,10 @@ use crate::packet_io::{
     gro_coalesce, gso_split, SlabPool, VirtioNetHdr, GSO_MAX_SIZE, PACKET_BATCH_SIZE,
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
-use adapter::{AutoRedirectContext, PacketChannel, PacketQueue, TunPlatform};
+use common::inbound::{AutoRedirectContext, PacketChannel, PacketQueue, TunPlatform};
 use common::BufferProfile;
+use common::TunOptions;
 use common::{msg, CoreError};
-use option::TunOptions;
 use std::io::Write;
 use std::net::IpAddr;
 use std::os::unix::io::AsRawFd;

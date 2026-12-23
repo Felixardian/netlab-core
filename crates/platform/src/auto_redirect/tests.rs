@@ -44,7 +44,7 @@ fn verdict_mapping() {
     assert_eq!(
         verdict_for(
             Some(&FlowAction::Reject {
-                method: option::RejectMethod::Default,
+                method: common::RejectMethod::Default,
                 no_drop: false
             }),
             &packet,

@@ -5177,7 +5177,6 @@ name = "sing-box-platform"
 version = "0.1.0"
 dependencies = [
  "libc",
- "sing-box-adapter",
  "sing-box-common",
  "sing-box-option",
  "tokio",

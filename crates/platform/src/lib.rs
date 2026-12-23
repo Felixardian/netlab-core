@@ -15,10 +15,11 @@
 //! create a platform->net cycle; `net::packet_io` re-exports
 //! it). Orchestration (when to start, holder registry,
 //! guard restore order, logging) stays in `engine`.
-//! `adapter`/`option` are transitional dependencies of the
-//! moved TUN/auto_redirect/netns code (TunOptions and the
-//! adapter TUN contracts), to be narrowed at the Builder
-//! stage like the other domains' option dependencies.
+//! Builder convergence B2: the TUN/auto_redirect/netns
+//! code consumes common stable types only (TunOptions,
+//! inbound/flow contracts, NetworkNamespace); no adapter
+//! or option dependency remains (option is dev-only, for
+//! parsing test fixtures).
 
 #[cfg(target_os = "linux")]
 pub mod auto_redirect;

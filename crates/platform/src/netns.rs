@@ -47,11 +47,10 @@ impl Drop for NetnsHolder {
 /// Manager construction (common/netns NewManager): validate and
 /// publish the ResolvePath table. Returns the construction
 /// error, if any.
-pub fn construct_network_namespaces(options: &option::Options) -> Option<String> {
-    match option::validate_network_namespaces(&options.network_namespaces) {
+pub fn construct_network_namespaces(namespaces: &[common::NetworkNamespace]) -> Option<String> {
+    match common::validate_network_namespaces(namespaces) {
         Ok(()) => {
-            let paths: HashMap<String, String> = options
-                .network_namespaces
+            let paths: HashMap<String, String> = namespaces
                 .iter()
                 .map(|namespace| {
                     let path = if namespace.ns_type == "unshare" {

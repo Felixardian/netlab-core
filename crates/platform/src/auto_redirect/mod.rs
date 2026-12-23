@@ -31,9 +31,10 @@
 //! - No OpenWRT firewall4, Android VPN-service, TPROXY or
 //!   bypass-route-table variants (desktop Linux only).
 
-use adapter::{AutoRedirectContext, AutoRedirectJudge, FlowAction, FlowJudgeRequest};
+use common::flow::{FlowAction, FlowJudgeRequest};
+use common::inbound::{AutoRedirectContext, AutoRedirectJudge};
+use common::TunOptions;
 use common::{msg, CoreError};
-use option::TunOptions;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};

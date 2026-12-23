@@ -103,7 +103,8 @@ impl Engine {
                 .any(route::dns_rule_needs_gateway_mac);
         // box.New: netns manager construction validates declared
         // namespaces and publishes the ResolvePath table.
-        let netns_error = platform::netns::construct_network_namespaces(&options);
+        let netns_error =
+            platform::netns::construct_network_namespaces(&options.network_namespaces);
         // box.New: certificate store construction (eager load
         // for non-system/custom/Android) and registration in
         // the box context, so pre-start dials (tools

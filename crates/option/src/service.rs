@@ -55,6 +55,8 @@ use crate::{
 };
 use serde_json::{Map, Value};
 
+pub use common::{validate_network_namespaces, validate_network_namespaces_on, NetworkNamespace};
+
 /// `option/options.go` LogOptions. Level names: `log/level.go`
 /// ParseLevel (empty = info upstream, `log/log.go` New).
 #[derive(Debug, Clone, Default)]
@@ -1086,18 +1088,6 @@ pub(crate) fn parse_http_client_ref(
     }
 }
 
-/// One `network_namespaces[]` entry (`option/netns.go`).
-#[derive(Debug, Clone)]
-pub struct NetworkNamespace {
-    /// "default" (empty in JSON) or "unshare".
-    pub ns_type: String,
-    pub tag: String,
-    /// default: system namespace name or absolute path.
-    pub path: Option<String>,
-    /// unshare: optional file the holder pid is written to.
-    pub pid_file: Option<String>,
-}
-
 pub(crate) fn parse_network_namespace(v: &Value) -> Result<NetworkNamespace, ConfigError> {
     let obj = obj_of(v, "network_namespaces[]")?;
     let ns_type = get_str(obj, "type").unwrap_or_default();
@@ -1118,48 +1108,6 @@ pub(crate) fn parse_network_namespace(v: &Value) -> Result<NetworkNamespace, Con
         path: get_str(obj, "path").filter(|v| !v.is_empty()),
         pid_file: get_str(obj, "pid_file").filter(|v| !v.is_empty()),
     })
-}
-
-/// `common/netns` NewManager construction validation (box.New,
-/// before Start): on non-Linux any declared namespace fails
-/// immediately (manager_stub.go; Android included — the Linux
-/// manager is GOOS=linux only); on Linux, in declaration order,
-/// missing tag, duplicated tag, and a default namespace
-/// without path fail with the upstream texts.
-pub fn validate_network_namespaces(namespaces: &[NetworkNamespace]) -> Result<(), String> {
-    validate_network_namespaces_on(namespaces, cfg!(target_os = "linux"))
-}
-
-pub(crate) fn validate_network_namespaces_on(
-    namespaces: &[NetworkNamespace],
-    linux: bool,
-) -> Result<(), String> {
-    if !linux {
-        if namespaces.is_empty() {
-            return Ok(());
-        }
-        return Err("network namespaces are only supported on Linux".to_string());
-    }
-    let mut seen: Vec<&str> = Vec::new();
-    for namespace in namespaces {
-        if namespace.tag.is_empty() {
-            return Err("network namespace: missing tag".to_string());
-        }
-        if seen.contains(&namespace.tag.as_str()) {
-            return Err(format!(
-                "network namespace: duplicated tag: {}",
-                namespace.tag
-            ));
-        }
-        seen.push(&namespace.tag);
-        if namespace.ns_type == "default" && namespace.path.is_none() {
-            return Err(format!(
-                "network namespace[{}]: missing path",
-                namespace.tag
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// ListenOptions fields (`option/inbound.go`).

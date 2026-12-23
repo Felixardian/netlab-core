@@ -10,13 +10,10 @@ path = "src/lib.rs"
 
 [dependencies]
 common = { path = "../common", package = "sing-box-common" }
-# Phase 3h transitional: linux_tun/auto_redirect consume the
-# adapter TUN contracts and option::TunOptions; netns
-# construction consumes option::Options. Narrowed at the
-# Builder stage (see lib.rs).
-adapter = { path = "../adapter", package = "sing-box-adapter" }
-option = { path = "../option", package = "sing-box-option" }
 tokio = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+option = { path = "../option", package = "sing-box-option" }
