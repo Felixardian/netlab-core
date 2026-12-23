@@ -1901,8 +1901,32 @@ async fn accept_websocket_inner(
             }
         }
     }
-    let key = header_value(&head, "sec-websocket-key")
-        .ok_or_else(|| msg("websocket: missing Sec-WebSocket-Key"))?;
+    // F-TR3: ws.UpgradeHTTP validates method/Connection/
+    // Upgrade/Sec-WebSocket-Version/Key; only path and key
+    // presence were checked.
+    let method = request_line.split_whitespace().next().unwrap_or_default();
+    let header_has_token = |name: &str, token: &str| {
+        header_value(&head, name).is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    };
+    let key = header_value(&head, "sec-websocket-key");
+    let valid_handshake = method == "GET"
+        && header_has_token("connection", "upgrade")
+        && header_has_token("upgrade", "websocket")
+        && header_value(&head, "sec-websocket-version") == Some("13")
+        && key.is_some_and(|key| {
+            tls::tls::base64_decode(key).is_some_and(|decoded| decoded.len() == 16)
+        });
+    if !valid_handshake {
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Err(msg("websocket: invalid upgrade request"));
+    }
+    let key = key.unwrap();
     let accept = transport::stream::ws_accept_key(key);
     // Configured transport headers ride the 101 response
     // (official upgrader Header = options.Headers).
@@ -1929,6 +1953,10 @@ async fn accept_websocket_inner(
         }
         let mut pending: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
+        // Fragmentation state (F-TR3): Some(true) inside a
+        // binary message, Some(false) inside a text message
+        // (discarded whole, continuations included).
+        let mut fragmented: Option<bool> = None;
         'outer: loop {
             let frame = loop {
                 match try_parse_ws_frame(&mut pending) {
@@ -1943,13 +1971,35 @@ async fn accept_websocket_inner(
                     Ok(n) => pending.extend_from_slice(&chunk[..n]),
                 }
             };
-            let (opcode, payload) = frame;
+            let (fin, opcode, payload) = frame;
             match opcode {
-                // Binary + continuation; text discarded
-                // (official WebsocketConn.Read).
-                0x0 | 0x2 => {
-                    if app_wr.write_all(&payload).await.is_err() {
+                0x0 => {
+                    // Continuation only inside a fragmented
+                    // message; text continuations discarded.
+                    match fragmented {
+                        Some(true) => {
+                            if app_wr.write_all(&payload).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(false) => {}
+                        None => break,
+                    }
+                    if fin {
+                        fragmented = None;
+                    }
+                }
+                0x1 | 0x2 => {
+                    // New data frame inside a fragmented
+                    // message is a protocol error.
+                    if fragmented.is_some() {
                         break;
+                    }
+                    if opcode == 0x2 && app_wr.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                    if !fin {
+                        fragmented = Some(opcode == 0x2);
                     }
                 }
                 0x8 => {
@@ -2007,7 +2057,11 @@ async fn accept_websocket_inner(
                 }
             }
         }
-        let _ = wr.lock().await.shutdown().await;
+        // F-TR3: write-side EOF sends a close frame before
+        // shutdown (RFC 6455 5.5.1), not a bare TCP close.
+        let mut wr = wr.lock().await;
+        let _ = wr.write_all(&[0x88, 0x00]).await;
+        let _ = wr.shutdown().await;
     });
     Ok(Box::pin(app))
 }
@@ -2016,14 +2070,21 @@ async fn accept_websocket_inner(
 /// (declared length above the 4 MiB cap, fragmented or
 /// oversized control frame): the connection must drop
 /// rather than buffer toward an absurd length.
-fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
+fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Result<Option<(bool, u8, Vec<u8>)>, ()> {
     const MAX_WS_FRAME: usize = 4 * 1024 * 1024;
     if buf.len() < 2 {
         return Ok(None);
     }
     let fin = buf[0] & 0x80 != 0;
+    let rsv = buf[0] & 0x70;
     let opcode = buf[0] & 0x0F;
     let masked = buf[1] & 0x80 != 0;
+    // F-TR3 / RFC 6455 5.1-5.3: client frames must be
+    // masked, RSV bits must be zero without extensions,
+    // reserved opcodes are a protocol error.
+    if rsv != 0 || !masked || !matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xA) {
+        return Err(());
+    }
     let mut len = (buf[1] & 0x7F) as usize;
     let mut pos = 2;
     if len == 126 {
@@ -2065,7 +2126,7 @@ fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
             *b ^= mask[i % 4];
         }
     }
-    Ok(Some((opcode, payload)))
+    Ok(Some((fin, opcode, payload)))
 }
 
 /// HTTPUpgrade server accept (transport/v2rayhttpupgrade).
@@ -4335,6 +4396,15 @@ mod tests {
         let mut buf = vec![0x82u8, 127];
         buf.extend_from_slice(&u64::MAX.to_be_bytes());
         assert!(try_parse_ws_frame(&mut buf).is_err());
+        // F-TR3: unmasked client frame and RSV bits reject;
+        // masked binary parses with fin.
+        let mut unmasked = vec![0x82u8, 0x01, b'x'];
+        assert!(try_parse_ws_frame(&mut unmasked).is_err());
+        let mut rsv = vec![0xC2u8, 0x81, 0, 0, 0, 0, b'x'];
+        assert!(try_parse_ws_frame(&mut rsv).is_err());
+        let mut masked = vec![0x82u8, 0x81, 0x01, 0x02, 0x03, 0x04, b'x' ^ 0x01];
+        let (fin, opcode, payload) = try_parse_ws_frame(&mut masked).unwrap().unwrap();
+        assert!(fin && opcode == 0x2 && payload == b"x".to_vec());
     }
 
     #[test]
