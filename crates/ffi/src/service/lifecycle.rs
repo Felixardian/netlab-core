@@ -377,6 +377,26 @@ impl ServiceInner {
                     timeouts.push("tun shutdown timed out (2s)".to_string());
                 }
             }
+            // Cancel engine tasks before the drain: stop must
+            // interrupt a running speed test, not wait it out.
+            // Probe/flow/UDP tasks abort here, which also drops
+            // their TUN egress sender clones so the fd pumps
+            // close the kernel dup promptly (VPN icon). The
+            // engine/runtime stay alive for the drain below
+            // (E6); only their spawned work is cancelled.
+            if let Some(engine) = &self.engine {
+                let drain_engine = engine.clone();
+                let drained = runtime.block_on(async move {
+                    drain_engine.close_tasks();
+                    drain_engine.wait_tasks(Duration::from_secs(2)).await
+                });
+                if !drained {
+                    timeouts.push(format!(
+                        "engine tasks timed out draining (2s, {} still registered)",
+                        engine.task_count()
+                    ));
+                }
+            }
             // E6 drain: in-flight with_running_engine operations
             // finish (bounded) before the runtime/engine is torn
             // down under them. A wedged operation must not hang

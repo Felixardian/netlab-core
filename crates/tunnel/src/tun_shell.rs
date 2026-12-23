@@ -72,15 +72,23 @@ fn wake_pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), CoreError
 
 /// Channel close guard: dropping it (stack task end/abort,
 /// or the host channel dropped before start) wakes both
-/// pump threads so they observe the closed channel and exit,
-/// closing the kernel's dup of the TUN fd.
+/// pump threads so they exit immediately, closing the
+/// kernel's dup of the TUN fd. The shared flag matters as
+/// much as the wake pipe: spawned flow/UDP/DNS tasks can
+/// hold clones of the egress sender long after the stack
+/// task is aborted, so a writer waiting for every sender
+/// to drop (blocking_recv) kept its dup — and with it the
+/// Android VPN interface and status-bar icon — alive for
+/// the whole speed test / session lifetime after stop.
 struct WakeGuard {
     write: std::os::fd::OwnedFd,
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for WakeGuard {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let byte = [1u8; 1];
         // SAFETY: write end is owned and nonblocking; a full
         // pipe (already woken) just errors, which is fine.
@@ -154,7 +162,12 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
     }
     // SAFETY: wake_read_writer is owned by us.
     let wake_read_writer = unsafe { std::os::fd::OwnedFd::from_raw_fd(wake_read_writer) };
-    host.close_guard = Some(Box::new(WakeGuard { write: wake_write }));
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    host.close_guard = Some(Box::new(WakeGuard {
+        write: wake_write,
+        closed: closed.clone(),
+    }));
+    let reader_closed = closed.clone();
     std::thread::spawn(move || {
         let profile = netstack::tcp_engine::BufferProfile::platform_default().params();
         let mut slab = SlabPool::new(profile.slab_pool_low_water);
@@ -165,7 +178,7 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         // wake pipe.
         let mut wake_fallback = false;
         'outer: loop {
-            if tx.is_closed() {
+            if reader_closed.load(std::sync::atomic::Ordering::SeqCst) || tx.is_closed() {
                 break;
             }
             // Idle buffer release (profile readBufferIdle) is
@@ -211,7 +224,7 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                 continue;
             }
             if pfds[1].revents & libc::POLLIN != 0 {
-                if tx.is_closed() {
+                if reader_closed.load(std::sync::atomic::Ordering::SeqCst) || tx.is_closed() {
                     break;
                 }
                 wake_fallback = true;
@@ -264,10 +277,25 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                     unsafe { slot.set_len(rc as usize) };
                     // Exact-size packet for the stack; the
                     // 64 KiB read slot goes back to the pool.
-                    let packet = slot.to_vec();
+                    let mut packet = slot.to_vec();
                     slab.release(slot, false);
-                    if tx.blocking_send(packet).is_err() {
-                        break 'outer;
+                    // Backpressure without an unbounded block:
+                    // a full channel retries briefly, but stop
+                    // (guard dropped) must close read_half at
+                    // once instead of waiting for the stack to
+                    // drain a queue nobody will read.
+                    loop {
+                        match tx.try_send(packet) {
+                            Ok(()) => break,
+                            Err(mpsc::error::TrySendError::Closed(_)) => break 'outer,
+                            Err(mpsc::error::TrySendError::Full(returned)) => {
+                                if reader_closed.load(std::sync::atomic::Ordering::SeqCst) {
+                                    break 'outer;
+                                }
+                                packet = returned;
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                        }
                     }
                 }
             }
@@ -275,6 +303,23 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         // Dropping read_half closes the kernel's dup of the VPN
         // fd; the host closes its original separately.
     });
+    // Egress forwarder: blocking_recv on the tokio channel
+    // returns None only when EVERY sender clone drops, and
+    // spawned flow/UDP/DNS tasks hold clones past stack
+    // abort. The forwarder holds no fd; the writer below
+    // owns write_half and exits on the guard's closed flag
+    // (recv_timeout wakes instantly on a packet, so egress
+    // latency is unchanged; the timeout only bounds how
+    // long stop waits for the dup to close).
+    let (egress_tx, egress_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        while let Some(packet) = rx.blocking_recv() {
+            if egress_tx.send(packet).is_err() {
+                break;
+            }
+        }
+    });
+    let writer_closed = closed.clone();
     std::thread::spawn(move || {
         // Batch drain: one wakeup writes up to
         // PACKET_BATCH_SIZE queued packets, reordered
@@ -297,11 +342,11 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         // until written, the fd dies, or the host channel
         // closes. Only EMSGSIZE drops the single oversized
         // packet.
-        let write_packet = |write_half: &mut std::fs::File,
-                            packet: &[u8],
-                            rx: &mpsc::Receiver<Vec<u8>>|
-         -> bool {
+        let write_packet = |write_half: &mut std::fs::File, packet: &[u8]| -> bool {
             loop {
+                if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return false;
+                }
                 match write_half.write_all(packet) {
                     Ok(()) => return true,
                     Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => return true,
@@ -311,7 +356,7 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                             std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
                         ) =>
                     {
-                        if rx.is_closed() {
+                        if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
                             return false;
                         }
                         let mut pfds = [
@@ -339,7 +384,9 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                         if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                             return false;
                         }
-                        if pfds[1].revents & libc::POLLIN != 0 && rx.is_closed() {
+                        if pfds[1].revents & libc::POLLIN != 0
+                            && writer_closed.load(std::sync::atomic::Ordering::SeqCst)
+                        {
                             return false;
                         }
                     }
@@ -347,20 +394,30 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                 }
             }
         };
-        'outer: while let Some(first) = rx.blocking_recv() {
+        'outer: loop {
+            if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let first = match egress_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(packet) => packet,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let mut batch = vec![first];
             while batch.len() < PACKET_BATCH_SIZE {
-                match rx.try_recv() {
+                match egress_rx.try_recv() {
                     Ok(packet) => batch.push(packet),
                     Err(_) => break,
                 }
             }
             for packet in common::egress_schedule::reorder_batch(batch) {
-                if !write_packet(&mut write_half, &packet, &rx) {
+                if !write_packet(&mut write_half, &packet) {
                     break 'outer;
                 }
             }
         }
+        // Dropping write_half closes the kernel's dup even
+        // while sender clones live on in spawned tasks.
     });
     Ok(host)
 }
@@ -512,6 +569,30 @@ mod fd_tests {
                 "fd not closed after host drop (reader leaked)"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn fd_writer_closes_despite_live_sender_clone() {
+        use std::os::fd::AsRawFd;
+        // Spawned flow/UDP tasks hold egress sender clones
+        // past stack abort; the writer must still close its
+        // dup on guard drop or the VPN interface/icon
+        // outlives stop (speed-test stop regression).
+        let (peer, kernel_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let host = super::packet_channel_from_fd(kernel_end.as_raw_fd()).unwrap();
+        let _sender_clone = host.tx.clone();
+        drop(host);
+        drop(kernel_end);
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut peer = peer;
+        let mut buf = [0u8; 1];
+        use std::io::Read;
+        match peer.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("unexpected {n} bytes from idle fd channel"),
+            Err(error) => panic!("writer dup not closed with live sender clone: {error}"),
         }
     }
 
