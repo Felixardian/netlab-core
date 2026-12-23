@@ -2111,8 +2111,10 @@ pub fn tls_server_config(
             }
         }
     }
-    // QUIC 0-RTT (tuic zero_rtt_handshake / hy2 early data).
-    config.max_early_data_size = u32::MAX;
+    // QUIC 0-RTT is opt-in per protocol (F-Q3): the QUIC
+    // server builder raises this only where official sets
+    // Allow0RTT (tuic zero_rtt_handshake, naive/http h3).
+    config.max_early_data_size = 0;
     Ok(Arc::new(config))
 }
 
@@ -2938,6 +2940,23 @@ mod dispatch_tests {
                 "mode={mode} pin={use_pin} cert={which}"
             );
         }
+    }
+
+    #[test]
+    fn server_config_rejects_early_data_by_default() {
+        // F-Q3: 0-RTT acceptance is per-protocol opt-in; the
+        // shared server config must not enable it (official
+        // Allow0RTT only for tuic zero_rtt_handshake and
+        // naive/http h3, applied by the QUIC builder).
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let server_tls = common::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.cert.pem()],
+            key: vec![cert.key_pair.serialize_pem()],
+            ..Default::default()
+        };
+        let config = tls_server_config(&server_tls, &["h3"]).unwrap();
+        assert_eq!(config.max_early_data_size, 0);
     }
 
     #[test]

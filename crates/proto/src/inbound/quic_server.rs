@@ -16,9 +16,7 @@
 //! (sing-quic `hysteria2/server.go`). Deviations (explicit):
 //! hy2
 //! masquerade string/file/proxy forms are served (proxy:
-//! `masquerade_proxy`, HTTP/1.1 upstream, buffered bodies);
-//! tuic 0-RTT accepted by quinn when
-//! the client offers it.
+//! `masquerade_proxy`, HTTP/1.1 upstream, buffered bodies).
 
 use super::server::{forward_udp, relay_routed, relay_routed_full, target_of};
 use adapter::DialContext;
