@@ -35,6 +35,7 @@ p256 = { workspace = true }
 p384 = { workspace = true }
 p521 = { workspace = true }
 ml-kem = { workspace = true }
+rcgen = { workspace = true }
 boring = { workspace = true, optional = true }
 tokio-boring = { workspace = true, optional = true }
 boring-sys = { workspace = true, optional = true }
@@ -42,5 +43,4 @@ brotli = { workspace = true, optional = true }
 
 [dev-dependencies]
 option = { path = "../option", package = "sing-box-option" }
-rcgen = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

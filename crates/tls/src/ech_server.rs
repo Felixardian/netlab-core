@@ -956,6 +956,28 @@ fn load_server_signer(
             .ok_or_else(|| msg("tls: no common signature scheme for server key"))?;
         return Ok((chain, signer));
     }
+    // F-T2: insecure with neither certificate nor key
+    // generates per-SNI self-signed (std_server.go), ECH
+    // flight included.
+    if tls.insecure
+        && tls.certificate.is_empty()
+        && tls.certificate_path.is_empty()
+        && tls.key.is_empty()
+        && tls.key_path.is_empty()
+    {
+        let certified = crate::tls::generate_self_signed(sni)
+            .ok_or_else(|| msg("tls: generate self-signed certificate"))?;
+        let chain: Vec<Vec<u8>> = certified
+            .cert
+            .iter()
+            .map(|cert| cert.as_ref().to_vec())
+            .collect();
+        let signer = certified
+            .key
+            .choose_scheme(offered_schemes)
+            .ok_or_else(|| msg("tls: no common signature scheme for server key"))?;
+        return Ok((chain, signer));
+    }
     let cert_pem = read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")?
         .ok_or_else(|| msg("tls: missing certificate"))?;
     let key_pem =

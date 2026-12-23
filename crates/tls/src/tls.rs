@@ -2001,7 +2001,17 @@ pub fn tls_server_config(
         }
         None => None,
     };
-    let static_key = if cert_provider.is_none() {
+    // std_server.go: certificate and key both absent +
+    // insecure -> GetCertificate generates a per-SNI
+    // self-signed certificate (mkcert.go GenerateKeyPair).
+    // Only one absent is still missing certificate/key.
+    let insecure_fallback = cert_provider.is_none()
+        && tls.insecure
+        && tls.certificate.is_empty()
+        && tls.certificate_path.is_empty()
+        && tls.key.is_empty()
+        && tls.key_path.is_empty();
+    let static_key = if cert_provider.is_none() && !insecure_fallback {
         let cert_pem = read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")?
             .ok_or_else(|| msg("tls: missing certificate"))?;
         let key_pem = read_pem_source(&tls.key, &tls.key_path, "key")?
@@ -2132,6 +2142,8 @@ pub fn tls_server_config(
             names
         },
         reject_unknown_sni: tls.reject_unknown_sni,
+        insecure_fallback,
+        generated: std::sync::Mutex::new(std::collections::HashMap::new()),
     }));
     config.alpn_protocols = if tls.alpn.is_empty() {
         default_alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
@@ -2244,6 +2256,45 @@ struct SniCertResolver {
     provider: Option<Arc<dyn crate::cert_provider::CertProvider>>,
     server_names: Vec<String>,
     reject_unknown_sni: bool,
+    /// insecure + no certificate/key: generate per-SNI
+    /// self-signed (std_server.go GetCertificate). Cached
+    /// per name; official regenerates per handshake, the
+    /// observable difference is only certificate stability.
+    insecure_fallback: bool,
+    generated: std::sync::Mutex<
+        std::collections::HashMap<String, Arc<rustls::sign::CertifiedKey>>,
+    >,
+}
+
+/// mkcert.go GenerateKeyPair equivalent: self-signed,
+/// SAN = SNI (IP SAN for IP names), short validity.
+pub(crate) fn generate_self_signed(
+    server_name: &str,
+) -> Option<Arc<rustls::sign::CertifiedKey>> {
+    let name = if server_name.is_empty() {
+        "localhost"
+    } else {
+        server_name
+    };
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).ok()?;
+    let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).ok()?;
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    params.not_before =
+        rcgen::date_time_ymd(1970, 1, 1) + now - std::time::Duration::from_secs(3600);
+    params.not_after =
+        rcgen::date_time_ymd(1970, 1, 1) + now + std::time::Duration::from_secs(3600);
+    let cert = params.self_signed(&key_pair).ok()?;
+    let chain = vec![rustls::pki_types::CertificateDer::from(cert.der().to_vec())];
+    let key_der = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).ok()?;
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der).ok()?;
+    Some(Arc::new(rustls::sign::CertifiedKey::new(
+        chain, signing_key,
+    )))
 }
 
 impl std::fmt::Debug for SniCertResolver {
@@ -2273,6 +2324,16 @@ impl rustls::server::ResolvesServerCert for SniCertResolver {
                 .map(|protos| protos.map(|p| p.to_vec()).collect())
                 .unwrap_or_default();
             return provider.resolve(hello.server_name(), &alpn);
+        }
+        if self.certified.is_none() && self.insecure_fallback {
+            let name = hello.server_name().unwrap_or_default().to_string();
+            let mut generated = self.generated.lock().unwrap();
+            if let Some(certified) = generated.get(&name) {
+                return Some(certified.clone());
+            }
+            let certified = generate_self_signed(&name)?;
+            generated.insert(name, certified.clone());
+            return Some(certified);
         }
         self.certified.clone()
     }
@@ -2967,6 +3028,29 @@ mod dispatch_tests {
             );
         }
     }
+    #[test]
+    fn insecure_without_certificate_generates() {
+        // F-T2: std_server.go insecure + no certificate/key
+        // generates per-SNI self-signed instead of erroring;
+        // only one of the pair present still errors.
+        let tls = common::InboundTlsOptions {
+            insecure: true,
+            ..Default::default()
+        };
+        assert!(tls_server_config(&tls, &["h2"]).is_ok());
+        let tls = common::InboundTlsOptions::default();
+        assert!(tls_server_config(&tls, &["h2"]).is_err());
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tls = common::InboundTlsOptions {
+            insecure: true,
+            certificate: vec![cert.cert.pem()],
+            ..Default::default()
+        };
+        assert!(tls_server_config(&tls, &["h2"]).is_err());
+        assert!(generate_self_signed("example.com").is_some());
+        assert!(generate_self_signed("").is_some());
+    }
+
     #[tokio::test]
     async fn client_pin_mode_semantics() {
         // F-T1 official std_server.go matrix: CA/pin alone
