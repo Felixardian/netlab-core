@@ -1553,7 +1553,11 @@ async fn tuic_unauthenticated_bi_stream_not_relayed() {
                 .supported_schemes()
         }
     }
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerify))
         .with_no_client_auth();

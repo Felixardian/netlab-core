@@ -2344,7 +2344,11 @@ mod tests {
         assert_eq!(chain, vec![cert_der.clone()]);
         // require-and-verify + pin: mandatory match.
         assert!(run(&tls_for("require-and-verify", Some(&pin)), &empty_flight()).is_err());
-        assert!(run(&tls_for("require-and-verify", Some(&wrong_pin)), &good_flight(&[])).is_err());
+        assert!(run(
+            &tls_for("require-and-verify", Some(&wrong_pin)),
+            &good_flight(&[])
+        )
+        .is_err());
         // Verify modes without credential: config error.
         for mode in ["verify-if-given", "require-and-verify"] {
             assert!(
