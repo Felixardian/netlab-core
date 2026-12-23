@@ -1,0 +1,112 @@
+//! Split from `tcp_engine.rs` (layout batch 5, pure move).
+
+#[allow(unused_imports)]
+use super::*;
+
+pub(crate) fn seq_diff(a: u32, b: u32) -> i32 {
+    a.wrapping_sub(b) as i32
+}
+
+pub(crate) struct Segment {
+    pub(crate) src: (IpAddr, u16),
+    pub(crate) dst: (IpAddr, u16),
+    pub(crate) seq: u32,
+    pub(crate) ack: u32,
+    pub(crate) flags: u8,
+    pub(crate) window: u16,
+    pub(crate) mss: Option<u16>,
+    pub(crate) ws_shift: Option<u8>,
+    pub(crate) sack_permitted: bool,
+    pub(crate) ts: Option<(u32, u32)>,
+    pub(crate) sack_blocks: Vec<(u32, u32)>,
+    pub(crate) ecn: u8, // IP ECN bits
+    pub(crate) payload: Vec<u8>,
+}
+
+pub(crate) fn parse_segment(packet: &[u8]) -> Option<Segment> {
+    let parsed = parse_ip(packet)?;
+    if parsed.protocol != PROTO_TCP {
+        return None;
+    }
+    let seg = &packet[parsed.payload_offset..];
+    if seg.len() < 20 {
+        return None;
+    }
+    let data_offset = (seg[12] >> 4) as usize * 4;
+    if !(20..=seg.len()).contains(&data_offset) {
+        return None;
+    }
+    let ecn = match parsed.src {
+        IpAddr::V4(_) => packet[1] & 0x03,
+        IpAddr::V6(_) => ((packet[1] & 0x0f) << 2 | packet[2] >> 6) & 0x03,
+    };
+    let mut out = Segment {
+        src: (parsed.src, u16::from_be_bytes([seg[0], seg[1]])),
+        dst: (parsed.dst, u16::from_be_bytes([seg[2], seg[3]])),
+        seq: u32::from_be_bytes([seg[4], seg[5], seg[6], seg[7]]),
+        ack: u32::from_be_bytes([seg[8], seg[9], seg[10], seg[11]]),
+        flags: seg[13],
+        window: u16::from_be_bytes([seg[14], seg[15]]),
+        mss: None,
+        ws_shift: None,
+        sack_permitted: false,
+        ts: None,
+        sack_blocks: Vec::new(),
+        ecn,
+        payload: seg[data_offset..].to_vec(),
+    };
+    let mut pos = 20usize;
+    while pos < data_offset {
+        match seg[pos] {
+            0 => break,
+            1 => pos += 1,
+            kind => {
+                if pos + 1 >= data_offset {
+                    break;
+                }
+                let len = seg[pos + 1] as usize;
+                if len < 2 || pos + len > data_offset {
+                    break;
+                }
+                let body = &seg[pos + 2..pos + len];
+                match (kind, body.len()) {
+                    (2, 2) => out.mss = Some(u16::from_be_bytes([body[0], body[1]])),
+                    (3, 1) => out.ws_shift = Some(body[0].min(14)),
+                    (4, 0) => out.sack_permitted = true,
+                    (8, 8) => {
+                        out.ts = Some((
+                            u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+                            u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+                        ))
+                    }
+                    (5, n) if n % 8 == 0 => {
+                        for block in body.as_chunks::<8>().0 {
+                            out.sack_blocks.push((
+                                u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
+                                u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                pos += len;
+            }
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u16::from_be_bytes(*chunk) as u32;
+    }
+    if let Some(&last) = remainder.first() {
+        sum += (last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
