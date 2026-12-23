@@ -15,7 +15,7 @@
 //! with the server-certificate hash and an HMAC compound MAC
 //! keyed by the PPP higher-layer authentication key), PPP
 //! LCP/IPCP/IPv6CP (RFC 1661/1332/5072), PAP (RFC 1334),
-//! MS-CHAPv2 (RFC 2759, reusing `ikev2_auth::mschapv2`),
+//! MS-CHAPv2 (RFC 2759, reusing `ikev2::auth::mschapv2`),
 //! EAP (RFC 3748) with EAP-MSCHAPv2 (RFC 2759 §5 / draft
 //! EAP-MSCHAPv2), MPPE (RFC 3078/3079, stateless 128-bit
 //! RC4 with per-packet rekey) negotiated in CCP.
@@ -64,7 +64,7 @@
 //! link-local address is used; no reconnect loop (same as
 //! the other endpoint clients here).
 
-use crate::ikev2_auth::{mschap, mschapv2, MsChapV2Result};
+use crate::ikev2::auth::{mschap, mschapv2, MsChapV2Result};
 use crate::stack::{start_stack, user_pool_candidate, Forwarder, StackHandle, StackOptions};
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError, Target};

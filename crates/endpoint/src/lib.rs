@@ -13,7 +13,6 @@
 
 pub mod dtls;
 pub mod ikev2;
-pub mod ikev2_auth;
 pub mod masque;
 pub mod on_demand;
 pub mod openconnect;
