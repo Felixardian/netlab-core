@@ -138,6 +138,7 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
             "modules",
             "observability",
             "urltest_unified_delay",
+            "x_forwarded_for",
         ],
         "experimental",
     )?;
@@ -145,6 +146,9 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
         urltest_unified_delay: get_bool(obj, "urltest_unified_delay"),
         ..Default::default()
     };
+    if let Some(v) = obj.get("x_forwarded_for").filter(|v| !v.is_null()) {
+        out.x_forwarded_for = parse_x_forwarded_for(v)?;
+    }
     if let Some(v) = obj.get("cache_file").filter(|v| !v.is_null()) {
         out.cache_file = Some(parse_cache_file(v)?);
     }
@@ -269,4 +273,87 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
         )));
     }
     Ok(out)
+}
+
+/// F-TR1 frozen XFF policy (extension field; official
+/// sing-box trusts X-Forwarded-For unconditionally and has
+/// no such option). Default disabled: inbound XFF is
+/// stripped, never trusted or generated. Enabling requires
+/// an explicit trusted-proxy CIDR list — no implicit
+/// trust-all.
+pub(crate) fn parse_x_forwarded_for(
+    v: &Value,
+) -> Result<common::XForwardedForOptions, ConfigError> {
+    let obj = obj_of(v, "experimental.x_forwarded_for")?;
+    check_keys(
+        obj,
+        &["enabled", "trusted_proxies"],
+        "experimental.x_forwarded_for",
+    )?;
+    let enabled = get_bool_opt(obj, "enabled", "experimental.x_forwarded_for")?.unwrap_or(false);
+    let trusted_proxies = get_str_list(obj, "trusted_proxies");
+    for cidr in &trusted_proxies {
+        let normalized = if cidr.contains('/') {
+            cidr.clone()
+        } else if cidr.contains(':') {
+            format!("{cidr}/128")
+        } else {
+            format!("{cidr}/32")
+        };
+        if common::util::parse_cidr(&normalized).is_none() {
+            return Err(invalid(format!(
+                "experimental.x_forwarded_for: invalid trusted_proxies: {cidr}"
+            )));
+        }
+    }
+    if enabled && trusted_proxies.is_empty() {
+        return Err(invalid(
+            "experimental.x_forwarded_for: enabled requires a non-empty trusted_proxies list (no implicit trust-all)",
+        ));
+    }
+    Ok(common::XForwardedForOptions {
+        enabled,
+        trusted_proxies,
+    })
+}
+
+#[cfg(test)]
+mod xff_tests {
+    use super::*;
+
+    #[test]
+    fn x_forwarded_for_parse() {
+        // Default: disabled, no trusted proxies.
+        let out = parse_experimental(&serde_json::json!({})).unwrap();
+        assert!(!out.x_forwarded_for.enabled);
+        assert!(out.x_forwarded_for.trusted_proxies.is_empty());
+        // Explicit trusted list.
+        let out = parse_experimental(&serde_json::json!({
+            "x_forwarded_for": {
+                "enabled": true,
+                "trusted_proxies": ["10.0.0.0/8", "2001:db8::1"]
+            }
+        }))
+        .unwrap();
+        assert!(out.x_forwarded_for.enabled);
+        assert_eq!(out.x_forwarded_for.trusted_proxies.len(), 2);
+        // Enabled without a list: no implicit trust-all.
+        assert!(parse_experimental(&serde_json::json!({
+            "x_forwarded_for": {"enabled": true}
+        }))
+        .is_err());
+        // Invalid CIDR and unknown keys are explicit errors.
+        assert!(parse_experimental(&serde_json::json!({
+            "x_forwarded_for": {"enabled": true, "trusted_proxies": ["bogus/8"]}
+        }))
+        .is_err());
+        assert!(parse_experimental(&serde_json::json!({
+            "x_forwarded_for": {"enabled": true, "trusted_proxies": ["10.0.0.0/8"], "trust_all": true}
+        }))
+        .is_err());
+        assert!(parse_experimental(&serde_json::json!({
+            "x_forwarded_for": {"enabled": "yes", "trusted_proxies": ["10.0.0.0/8"]}
+        }))
+        .is_err());
+    }
 }

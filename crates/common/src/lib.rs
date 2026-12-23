@@ -34,6 +34,7 @@ pub mod tun_options;
 pub mod util;
 pub mod vision;
 pub mod vless_encryption;
+pub mod x_forwarded_for;
 
 pub use addr::{
     build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_fragment_time_exceeded,
@@ -89,6 +90,7 @@ pub use vision::{
     without_vision_splice, VisionSplice, VisionSpliceCapture,
 };
 pub use vless_encryption::{parse_vless_encryption, VlessEncryptionConfig};
+pub use x_forwarded_for::XForwardedForOptions;
 
 pub use dialer::{BindAddress, DialerOptions};
 

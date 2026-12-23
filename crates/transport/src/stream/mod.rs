@@ -178,8 +178,8 @@ mod grpc_http;
 #[allow(unused_imports)]
 use grpc_http::*;
 pub use grpc_http::{
-    forwarded_source_first, forwarded_source_last, grpc_frame, grpc_serve, grpc_unframe, grpc_wrap,
-    http_serve, http_wrap, sanitize_h2_headers, H2StreamHandler,
+    grpc_frame, grpc_serve, grpc_unframe, grpc_wrap, http_serve, http_wrap, sanitize_h2_headers,
+    H2StreamHandler,
 };
 #[allow(unused_imports)]
 pub(crate) use grpc_http::{

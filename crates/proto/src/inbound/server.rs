@@ -140,19 +140,31 @@ mod tests {
 
     #[test]
     fn forwarded_source_semantics() {
-        // F-TR1: badhttp first valid IP; grpc last valid.
-        let head = "GET / HTTP/1.1\r\nX-Forwarded-For: bogus, 203.0.113.7, 198.51.100.2\r\n\r\n";
+        // F-TR1 frozen policy: default never trusts XFF;
+        // explicit trusted proxies only, forged prefix and
+        // malformed chains discarded.
+        let peer: std::net::SocketAddr = "10.0.0.2:443".parse().unwrap();
+        let off = common::XForwardedForOptions::default();
+        let head = "GET / HTTP/1.1\r\nX-Forwarded-For: 203.0.113.7, 10.0.0.1\r\n\r\n";
+        assert!(forwarded_source_from_head(head, peer, &off).is_none());
+        let on = common::XForwardedForOptions {
+            enabled: true,
+            trusted_proxies: vec!["10.0.0.0/8".into()],
+        };
         assert_eq!(
-            forwarded_source_from_head(head).unwrap().ip().to_string(),
+            forwarded_source_from_head(head, peer, &on)
+                .unwrap()
+                .ip()
+                .to_string(),
             "203.0.113.7"
         );
-        assert_eq!(
-            transport::stream::forwarded_source_last(&["203.0.113.7, 198.51.100.2:8443"])
-                .unwrap()
-                .to_string(),
-            "198.51.100.2:8443"
-        );
-        assert!(forwarded_source_from_head("GET / HTTP/1.1\r\n\r\n").is_none());
+        // Untrusted direct peer: forgery ignored.
+        let stranger: std::net::SocketAddr = "198.51.100.9:1234".parse().unwrap();
+        assert!(forwarded_source_from_head(head, stranger, &on).is_none());
+        // Malformed chain discarded, connection unaffected.
+        let bad = "GET / HTTP/1.1\r\nX-Forwarded-For: bogus, 10.0.0.1\r\n\r\n";
+        assert!(forwarded_source_from_head(bad, peer, &on).is_none());
+        assert!(forwarded_source_from_head("GET / HTTP/1.1\r\n\r\n", peer, &on).is_none());
     }
 
     #[test]
@@ -183,7 +195,16 @@ mod tests {
             .unwrap();
         // Keep the client half alive in a task reading 101.
         let accept = tokio::spawn(async move {
-            accept_websocket(Box::pin(server_side), Some("/ws"), &[], 1024, "").await
+            accept_websocket(
+                Box::pin(server_side),
+                "127.0.0.1:1".parse().unwrap(),
+                &common::XForwardedForOptions::default(),
+                Some("/ws"),
+                &[],
+                1024,
+                "",
+            )
+            .await
         });
         let mut head = Vec::new();
         let mut chunk = [0u8; 512];
@@ -214,7 +235,14 @@ mod tests {
             .write_all(b"GET /up HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: abc\r\n\r\n")
             .await
             .unwrap();
-        let result = accept_httpupgrade(Box::pin(server_side), "", "/up").await;
+        let result = accept_httpupgrade(
+            Box::pin(server_side),
+            "127.0.0.1:1".parse().unwrap(),
+            &common::XForwardedForOptions::default(),
+            "",
+            "/up",
+        )
+        .await;
         assert!(result.is_err());
         let mut response = [0u8; 64];
         let n = client_side.read(&mut response).await.unwrap();
@@ -254,7 +282,16 @@ mod tests {
             .await
             .unwrap();
         let accept = tokio::spawn(async move {
-            accept_websocket(Box::pin(server_side), Some("/ws"), &[], 0, "").await
+            accept_websocket(
+                Box::pin(server_side),
+                "127.0.0.1:1".parse().unwrap(),
+                &common::XForwardedForOptions::default(),
+                Some("/ws"),
+                &[],
+                0,
+                "",
+            )
+            .await
         });
         let mut head = Vec::new();
         let mut chunk = [0u8; 512];

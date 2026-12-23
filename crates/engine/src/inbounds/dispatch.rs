@@ -68,6 +68,7 @@ impl Engine {
                 None => self.clone(),
             };
             let tag = inbound.tag.clone();
+            let xff_policy = self.options.experimental.x_forwarded_for.clone();
             let udp_timeout = inbound
                 .listen()
                 .map(|l| l.udp_timeout_duration())
@@ -258,6 +259,8 @@ impl Engine {
                     let scope = tag.clone();
                     server::accept_transport_handler(
                         stream,
+                        source,
+                        &xff_policy,
                         transport,
                         Arc::new(move |stream, forwarded| {
                             let engine = engine.clone();
@@ -318,6 +321,8 @@ impl Engine {
                     let scope = tag.clone();
                     server::accept_transport_handler(
                         stream,
+                        source,
+                        &xff_policy,
                         transport,
                         Arc::new(move |stream, forwarded| {
                             let engine = engine.clone();
@@ -375,6 +380,8 @@ impl Engine {
                     let scope = tag.clone();
                     server::accept_transport_handler(
                         stream,
+                        source,
+                        &xff_policy,
                         transport,
                         Arc::new(move |stream, forwarded| {
                             let engine = engine.clone();

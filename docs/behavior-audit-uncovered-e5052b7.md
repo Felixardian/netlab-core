@@ -327,15 +327,20 @@ crates/transport/src/stream.rs grpc_serve/http_serve）；
 mux server 已由 C-TR-7/8/9 覆盖，sip003 为 plugin
 obfs 面不在 v2ray transport 列。
 
-- F-TR1 P2 X-Forwarded-For 源地址不传播。
+- F-TR1 已冻结并实施（用户拍板 2026-12-24）：默认
+  不信任/不透传/不生成 XFF，入站 XFF 默认剥除，
+  source 恒为实际 TCP peer；仅显式配置
+  `experimental.x_forwarded_for {enabled, trusted_proxies}`
+  且直接对端在可信 CIDR 内才解析链（右向左剥离可信
+  跳、首个非可信为客户端、伪造前缀丢弃、转发值重建、
+  非法链整条丢弃）。这是对官方的**有意安全偏差**：
   官方 ws/http/httpupgrade 经 badhttp.SourceAddress
-  取 XFF 首个有效 IP 为 source（common/badhttp/badhttp.go:22，
-  官方有意信任 XFF），grpc 取 XFF 最后一个有效地址
-  （transport/v2raygrpc/server.go:72）。我方 transport
-  accept 不回传 source，handler 恒用 TCP peer。
-  后果：CDN/反代后 source_ip 路由规则与日志源地址
-  与官方不一致。是否跟随官方信任 XFF 属拍板项，
-  差异本身登记。
+  取 XFF 首个有效 IP（common/badhttp/badhttp.go:22），
+  grpc 取最后一个有效地址（transport/v2raygrpc/server.go:72），
+  无条件信任。覆盖面：ws/httpupgrade/http(h1+h2)/grpc
+  transport source、hy2 masquerade proxy 转发头；
+  http 入站与 xhttp 本就不取 XFF。实现
+  `crates/common/src/x_forwarded_for.rs`，真机未验。
 - F-TR2 P2 grpc/http transport server 的
   idle_timeout/ping_timeout/permit_without_stream
   被丢弃。位置：accept_transport_handler
@@ -420,7 +425,7 @@ QUIC server 5（P0×1 P2×4）、transport server 5
 待验证 5 项先复现/查外部源码再立项。
 建议顺序：P0 F-Q1（认证绕过）；P1 F-T1（client
 auth 安全语义）、F-X1、F-X2；P2 其余真实缺陷；
-F-TR1 先拍板是否跟随官方信任 XFF。
+F-TR1 已拍板不跟随官方信任 XFF（见上，2026-12-24 冻结实施）。
 
 ## 7 待验证 5 项核实结论（2026-12-23，外部源码对照）
 

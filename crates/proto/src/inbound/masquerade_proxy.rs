@@ -18,8 +18,11 @@
 //!   masquerade URL authority;
 //! - method, end-to-end headers and body are forwarded;
 //!   hop-by-hop headers (including headers named by
-//!   `Connection`) are dropped; no `X-Forwarded-*` is added
-//!   (the reference Rewrite never calls `SetXForwarded`);
+//!   `Connection`) are dropped; inbound `X-Forwarded-For`
+//!   is stripped by default and only forwarded rebuilt
+//!   under the F-TR1 trusted-proxy policy (deviation from
+//!   the reference, which forwards it verbatim and never
+//!   calls `SetXForwarded`);
 //! - upstream status, end-to-end headers and body are returned
 //!   verbatim (redirects are not followed);
 //! - any upstream failure (bad URL at request time, DNS, dial,
@@ -54,6 +57,8 @@ pub struct ProxyRequest {
     pub authority: Option<String>,
     /// Regular (non-pseudo) request headers.
     pub headers: Vec<(String, String)>,
+    /// F-TR1 rebuilt XFF value; None strips the header.
+    pub forwarded_for: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -459,6 +464,7 @@ fn build_request_head(target: &Target, rewrite_host: bool, request: &ProxyReques
     for (name, value) in &request.headers {
         if name.starts_with(':')
             || name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("x-forwarded-for")
             || name.eq_ignore_ascii_case("content-length")
             || is_hop_by_hop(name, &named)
             || !valid_token(name)
@@ -469,6 +475,9 @@ fn build_request_head(target: &Target, rewrite_host: bool, request: &ProxyReques
         has_user_agent |= name.eq_ignore_ascii_case("user-agent");
         has_authorization |= name.eq_ignore_ascii_case("authorization");
         head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(forwarded_for) = &request.forwarded_for {
+        head.push_str(&format!("X-Forwarded-For: {forwarded_for}\r\n"));
     }
     if !has_authorization {
         if let Some(userinfo) = &target.userinfo {
@@ -757,6 +766,7 @@ mod tests {
             path: path.into(),
             authority: Some("probe.example:443".into()),
             headers: vec![("user-agent".into(), "probe/1".into())],
+            forwarded_for: None,
             body: Vec::new(),
         }
     }
@@ -833,8 +843,21 @@ mod tests {
         );
         assert!(head.contains("Host: probe.example:443\r\n"), "{head}");
         assert!(head.contains("content-type: text/plain\r\n"), "{head}");
-        // Inbound X-Forwarded-For is forwarded as sent; none added.
-        assert!(head.contains("x-forwarded-for: 203.0.113.1\r\n"), "{head}");
+        // F-TR1: inbound X-Forwarded-For is stripped by
+        // default, never forwarded verbatim or generated.
+        assert!(
+            !head.to_ascii_lowercase().contains("x-forwarded-for"),
+            "{head}"
+        );
+        // Trusted-proxy policy: only the rebuilt value rides.
+        req.forwarded_for = Some("203.0.113.7, 10.0.0.1".into());
+        let head = build_request_head(&target, false, &req);
+        assert!(
+            head.contains("X-Forwarded-For: 203.0.113.7, 10.0.0.1\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains("203.0.113.1"), "{head}");
+        req.forwarded_for = None;
         assert!(head.contains("Content-Length: 5\r\n"), "{head}");
         assert!(!head.to_ascii_lowercase().contains("x-remove-me"), "{head}");
         assert!(!head.to_ascii_lowercase().contains("keep-alive"), "{head}");

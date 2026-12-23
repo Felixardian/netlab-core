@@ -293,9 +293,14 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 /// fd-passthrough wrapper: the underlay TCP fd (multiplex
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
-/// X-Forwarded-For source override from an h1 head
-/// (badhttp.ForwardedSource, first valid IP).
-pub(crate) fn forwarded_source_from_head(head: &str) -> Option<SocketAddr> {
+/// F-TR1 client source from an h1 head: only under an
+/// explicit trusted-proxy policy (default: None, the TCP
+/// peer stands; inbound XFF is never trusted verbatim).
+pub(crate) fn forwarded_source_from_head(
+    head: &str,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
+) -> Option<SocketAddr> {
     let values: Vec<&str> = head
         .lines()
         .skip(1)
@@ -306,11 +311,13 @@ pub(crate) fn forwarded_source_from_head(head: &str) -> Option<SocketAddr> {
                 .then(|| value.trim())
         })
         .collect();
-    transport::stream::forwarded_source_first(&values)
+    xff.client_source(peer, &values)
 }
 
 pub async fn accept_websocket(
     stream: BoxStream,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
     expected_path: Option<&str>,
     headers: &[(String, String)],
     max_early_data: u32,
@@ -319,6 +326,8 @@ pub async fn accept_websocket(
     let underlay_fd = common::box_stream_raw_fd(&stream);
     let (stream, source) = accept_websocket_inner(
         stream,
+        peer,
+        xff,
         expected_path,
         headers,
         max_early_data,
@@ -365,6 +374,8 @@ pub(crate) fn percent_decode_path(value: &str) -> String {
 
 async fn accept_websocket_inner(
     mut stream: BoxStream,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
     expected_path: Option<&str>,
     headers: &[(String, String)],
     max_early_data: u32,
@@ -475,7 +486,7 @@ async fn accept_websocket_inner(
     // cancels the other. Early data is delivered first.
     Ok((
         transport::stream::ws_server_bridge(prefixed(leftover, stream), early),
-        forwarded_source_from_head(&head),
+        forwarded_source_from_head(&head, peer, xff),
     ))
 }
 
@@ -485,16 +496,21 @@ async fn accept_websocket_inner(
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_httpupgrade(
     stream: BoxStream,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
     expected_host: &str,
     expected_path: &str,
 ) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    let (stream, source) = accept_httpupgrade_inner(stream, expected_host, expected_path).await?;
+    let (stream, source) =
+        accept_httpupgrade_inner(stream, peer, xff, expected_host, expected_path).await?;
     Ok((common::preserve_raw_fd(stream, underlay_fd), source))
 }
 
 async fn accept_httpupgrade_inner(
     mut stream: BoxStream,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
     expected_host: &str,
     expected_path: &str,
 ) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
@@ -552,7 +568,7 @@ async fn accept_httpupgrade_inner(
         .await?;
     Ok((
         prefixed(leftover, stream),
-        forwarded_source_from_head(&head),
+        forwarded_source_from_head(&head, peer, xff),
     ))
 }
 
@@ -564,6 +580,8 @@ async fn accept_httpupgrade_inner(
 /// first (official reads it before hijacking).
 pub async fn accept_http_h1(
     mut stream: BoxStream,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
     hosts: &[String],
     path: &str,
     method: &str,
@@ -614,7 +632,7 @@ pub async fn accept_http_h1(
     stream.write_all(response.as_bytes()).await?;
     Ok((
         prefixed(leftover, stream),
-        forwarded_source_from_head(&head),
+        forwarded_source_from_head(&head, peer, xff),
     ))
 }
 
@@ -623,15 +641,19 @@ pub async fn accept_http_h1(
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_transport(
     stream: BoxStream,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
     transport: &Option<common::Transport>,
 ) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    let (stream, source) = accept_transport_inner(stream, transport).await?;
+    let (stream, source) = accept_transport_inner(stream, peer, xff, transport).await?;
     Ok((common::preserve_raw_fd(stream, underlay_fd), source))
 }
 
 async fn accept_transport_inner(
     stream: BoxStream,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
     transport: &Option<common::Transport>,
 ) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     match transport {
@@ -644,6 +666,8 @@ async fn accept_transport_inner(
         }) => {
             accept_websocket(
                 stream,
+                peer,
+                xff,
                 path.as_deref(),
                 headers,
                 *max_early_data,
@@ -652,7 +676,7 @@ async fn accept_transport_inner(
             .await
         }
         Some(common::Transport::HttpUpgrade { host, path, .. }) => {
-            accept_httpupgrade(stream, host, path).await
+            accept_httpupgrade(stream, peer, xff, host, path).await
         }
         Some(other) => Err(msg(format!(
             "inbound transport {} requires accept_transport_handler",
@@ -667,6 +691,8 @@ async fn accept_transport_inner(
 /// call `handler` once with the accepted stream.
 pub async fn accept_transport_handler(
     stream: BoxStream,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
     transport: &Option<common::Transport>,
     handler: transport::stream::H2StreamHandler,
     negotiated_alpn: Option<&str>,
@@ -681,6 +707,8 @@ pub async fn accept_transport_handler(
         }) => {
             transport::stream::grpc_serve(
                 stream,
+                peer,
+                xff,
                 service_name,
                 idle_timeout,
                 ping_timeout,
@@ -703,6 +731,8 @@ pub async fn accept_transport_handler(
             if negotiated_alpn == Some("h2") {
                 transport::stream::http_serve(
                     stream,
+                    peer,
+                    xff,
                     host,
                     path,
                     method,
@@ -713,7 +743,8 @@ pub async fn accept_transport_handler(
                 )
                 .await
             } else {
-                let (stream, source) = accept_http_h1(stream, host, path, method, headers).await?;
+                let (stream, source) =
+                    accept_http_h1(stream, peer, xff, host, path, method, headers).await?;
                 handler(stream, source).await;
                 Ok(())
             }
@@ -732,7 +763,7 @@ pub async fn accept_transport_handler(
             .await
         }
         _ => {
-            let (stream, source) = accept_transport(stream, transport).await?;
+            let (stream, source) = accept_transport(stream, peer, xff, transport).await?;
             handler(stream, source).await;
             Ok(())
         }

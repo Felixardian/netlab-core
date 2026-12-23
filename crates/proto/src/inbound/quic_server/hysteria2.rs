@@ -8,6 +8,8 @@ use super::*;
 pub struct Hy2ServerParams {
     pub users: Vec<common::NamedUser>,
     pub masquerade: Option<common::Masquerade>,
+    /// F-TR1 XFF policy for masquerade proxy forwarding.
+    pub x_forwarded_for: common::XForwardedForOptions,
     pub udp_timeout: std::time::Duration,
     /// option/hysteria2.go Hysteria2InboundOptions bandwidth:
     /// up_mbps = server send cap, down_mbps = server receive
@@ -314,6 +316,7 @@ pub(super) async fn hy2_connection_raw(
         let auth = auth.clone();
         let users = params.users.clone();
         let masquerade = params.masquerade.clone();
+        let x_forwarded_for = params.x_forwarded_for.clone();
         let brutal = brutal.clone();
         let (up_mbps, down_mbps, ignore_client_bandwidth, brutal_debug) = (
             params.up_mbps,
@@ -344,6 +347,8 @@ pub(super) async fn hy2_connection_raw(
                     send,
                     recv,
                     first[0],
+                    source,
+                    &x_forwarded_for,
                     &users,
                     &masquerade,
                     &auth,
@@ -679,6 +684,8 @@ pub(super) async fn hy2_h3_request(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     first_byte: u8,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
     users: &[common::NamedUser],
     masquerade: &Option<common::Masquerade>,
     auth: &Arc<tokio::sync::Mutex<Option<Option<String>>>>,
@@ -791,6 +798,14 @@ pub(super) async fn hy2_h3_request(
                                     .filter(|(n, _)| !n.starts_with(':'))
                                     .cloned()
                                     .collect(),
+                                forwarded_for: xff.rebuilt(
+                                    peer,
+                                    &headers
+                                        .iter()
+                                        .filter(|(n, _)| n.eq_ignore_ascii_case("x-forwarded-for"))
+                                        .map(|(_, v)| v.as_str())
+                                        .collect::<Vec<_>>(),
+                                ),
                                 body: request_body,
                             },
                         )

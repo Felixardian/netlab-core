@@ -406,6 +406,7 @@ impl Engine {
                     quic_server::Hy2ServerParams {
                         users: users.clone(),
                         masquerade: masquerade.clone(),
+                        x_forwarded_for: self.options.experimental.x_forwarded_for.clone(),
                         udp_timeout,
                         up_mbps: *up_mbps,
                         down_mbps: *down_mbps,
