@@ -165,7 +165,7 @@ impl Engine {
         let result = self.start_bridges();
         self.log_startup_stage("bridge", stage, &result);
         result?;
-        // urltest initial checks are PostStart upstream (box.go
+        // urltest groups are PostStart upstream (box.go
         // postStart stage, after inbounds): touching here spawned
         // probes that dialed outbounds before the TUN interface
         // was established, racing VpnService.establish(). A probe
@@ -254,9 +254,8 @@ impl Engine {
                 return Err(error);
             }
         };
-        // PostStart: urltest/loadbalance initial checks, now
-        // that TUN + inbounds are up and egress protect() applies
-        // to an established VPN.
+        // PostStart: mark urltest/loadbalance groups started
+        // (no initial probe by user decision 2026-12-23).
         self.urltest_post_start();
         // Official box.go logs started only after every stage
         // (services/endpoints/inbounds) is bound; readiness

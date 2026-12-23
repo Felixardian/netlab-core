@@ -40,7 +40,6 @@ impl GroupManager {
         self: &Arc<Self>,
         tag: String,
         state: Arc<LoadBalanceState>,
-        initial_check: bool,
     ) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
@@ -51,23 +50,11 @@ impl GroupManager {
         let weak = Arc::downgrade(self);
         runtime::spawn_scoped(async move {
             let _loop_guard = LoopGuard(&state.loop_started);
-            // PostStart initial check, Touch ticker every interval,
+            // Touch ticker every interval, first check one
+            // interval after Touch (no startup/first-dial
+            // probe; see urltest_post_start deviation note);
             // stop when idle beyond idle_timeout. Weak like
-            // urltest: no manager<->loop strong cycle. A loop
-            // started by a manual check skips the initial
-            // check: the manual run just probed.
-            if initial_check {
-                let Some(manager) = weak.upgrade() else {
-                    return;
-                };
-                let Some(_host) = manager.host_opt() else {
-                    return;
-                };
-                let _ = manager
-                    .loadbalance_run(&tag, &state, false, None, None)
-                    .await;
-                drop(manager);
-            }
+            // urltest: no manager<->loop strong cycle.
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {

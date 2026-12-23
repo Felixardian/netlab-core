@@ -1228,8 +1228,7 @@ async fn clash_group_delay_returns_member_map() {
     let api = engine.clash_api_addr().expect("clash api bound");
     let url = format!("http%3A%2F%2F127.0.0.1%3A{}%2F", probe.port());
     // A checking conflict returns an empty result immediately
-    // upstream (urlTestGroup.urlTest), and the PostStart
-    // initial check may still be running: retry until the
+    // upstream (urlTestGroup.urlTest): retry until the
     // group check actually runs.
     let mut status_body = (0, String::new());
     for _ in 0..50 {

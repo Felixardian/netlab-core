@@ -4,7 +4,8 @@
 //! - `option/group.go`: Selector/URLTest option fields.
 //! - `protocol/group/urltest.go`: defaults (interval 3m, tolerance 50,
 //!   idle_timeout 30m via `constant/timeout.go`), Select tolerance logic,
-//!   PostStart initial check, Touch-started ticker, idle ticker stop,
+//!   Touch-started ticker, idle ticker stop (PostStart initial
+//!   check removed by user decision, see urltest_post_start),
 //!   batch concurrency 10, failed member history deletion.
 //! - `common/urltest/urltest.go`: default link
 //!   `https://www.gstatic.com/generate_204`, HEAD request, no redirect
@@ -264,52 +265,33 @@ impl GroupManager {
         for tag in chain {
             if let Some(state) = self.urltest.get(tag) {
                 *state.last_active.lock().unwrap() = Instant::now();
-                self.urltest_ensure_loop(tag.clone(), state.clone(), true);
+                self.urltest_ensure_loop(tag.clone(), state.clone());
             }
             if let Some(state) = self.loadbalance.get(tag) {
                 *state.last_active.lock().unwrap() = Instant::now();
-                self.loadbalance_ensure_loop(tag.clone(), state.clone(), true);
+                self.loadbalance_ensure_loop(tag.clone(), state.clone());
             }
         }
     }
 
-    /// protocol/group/urltest.go PostStart: mark started,
-    /// lastActive = now, one initial CheckOutbounds(false).
-    /// No ticker until the first Touch (dial), so an
-    /// undialed group does not keep rechecking until
-    /// idle_timeout.
+    /// PostStart: mark started, lastActive = now. No ticker
+    /// until the first Touch (dial), so an undialed group
+    /// does not keep rechecking until idle_timeout.
+    ///
+    /// Intentional deviation from official
+    /// protocol/group/urltest.go PostStart (user decision
+    /// 2026-12-23): no initial CheckOutbounds at startup, so
+    /// starting the service does not probe every member of
+    /// every urltest/loadbalance group. Selection uses
+    /// cached history or the first member until the first
+    /// interval tick after Touch, a manual check, or an
+    /// interface-switch recheck.
     pub fn urltest_post_start(self: &Arc<Self>) {
-        for (tag, state) in &self.urltest {
+        for state in self.urltest.values() {
             *state.last_active.lock().unwrap() = Instant::now();
-            let weak = Arc::downgrade(self);
-            let tag = tag.clone();
-            let state = state.clone();
-            runtime::spawn_scoped(async move {
-                let Some(manager) = weak.upgrade() else {
-                    return;
-                };
-                let Some(_host) = manager.host_opt() else {
-                    return;
-                };
-                let _ = manager.urltest_run(&tag, &state, false, None, None).await;
-            });
         }
-        for (tag, state) in &self.loadbalance {
+        for state in self.loadbalance.values() {
             *state.last_active.lock().unwrap() = Instant::now();
-            let weak = Arc::downgrade(self);
-            let tag = tag.clone();
-            let state = state.clone();
-            runtime::spawn_scoped(async move {
-                let Some(manager) = weak.upgrade() else {
-                    return;
-                };
-                let Some(_host) = manager.host_opt() else {
-                    return;
-                };
-                let _ = manager
-                    .loadbalance_run(&tag, &state, false, None, None)
-                    .await;
-            });
         }
     }
 
@@ -374,12 +356,7 @@ impl GroupManager {
         }
     }
 
-    pub(crate) fn urltest_ensure_loop(
-        self: &Arc<Self>,
-        tag: String,
-        state: Arc<UrlTestState>,
-        initial_check: bool,
-    ) {
+    pub(crate) fn urltest_ensure_loop(self: &Arc<Self>, tag: String, state: Arc<UrlTestState>) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -393,20 +370,10 @@ impl GroupManager {
         let weak = Arc::downgrade(self);
         runtime::spawn_scoped(async move {
             let _loop_guard = LoopGuard(&state.loop_started);
-            // PostStart: initial check, then ticker every interval;
-            // stop when idle beyond idle_timeout (loopCheck).
-            // A loop started by a manual check skips the
-            // initial check: the manual run just probed.
-            if initial_check {
-                let Some(manager) = weak.upgrade() else {
-                    return;
-                };
-                let Some(_host) = manager.host_opt() else {
-                    return;
-                };
-                let _ = manager.urltest_run(&tag, &state, false, None, None).await;
-                drop(manager);
-            }
+            // Ticker every interval, first check one interval
+            // after Touch (no startup/first-dial probe; see
+            // urltest_post_start deviation note); stop when
+            // idle beyond idle_timeout (loopCheck).
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {

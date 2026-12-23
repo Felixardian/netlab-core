@@ -1213,9 +1213,10 @@ async fn dial_failure_deletes_history_and_reselects() {
 
 /// A6: Touch is per-group (protocol/group/urltest.go
 /// DialContext/ListenPacket/AttachConnection Touch only
-/// their own group; PostStart runs one initial check and
-/// starts no ticker). Traffic through one group must not
-/// keep another group's idle_timeout from expiring.
+/// their own group; PostStart starts no ticker and, by
+/// user decision 2026-12-23, runs no initial check).
+/// Traffic through one group must not keep another
+/// group's idle_timeout from expiring.
 #[tokio::test]
 async fn touch_only_touches_dialed_group() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1259,12 +1260,11 @@ async fn touch_only_touches_dialed_group() {
     );
     let engine = engine(&json);
     engine.start_inbounds().await.unwrap();
-    // PostStart initial check probes both groups once.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while count1.load(Ordering::SeqCst) == 0 || count2.load(Ordering::SeqCst) == 0 {
-        assert!(std::time::Instant::now() < deadline, "initial checks");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // No startup probe (user decision 2026-12-23): well past
+    // one interval, neither group has probed before any dial.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(count1.load(Ordering::SeqCst), 0, "startup probe auto1");
+    assert_eq!(count2.load(Ordering::SeqCst), 0, "startup probe auto2");
     // Keep dialing through auto1 only, well past auto2's
     // idle_timeout: auto1 keeps rechecking, auto2 must not.
     let target = singbox::Target {
@@ -1290,9 +1290,10 @@ async fn touch_only_touches_dialed_group() {
         "dialed group keeps rechecking: {}",
         count1.load(Ordering::SeqCst)
     );
-    assert!(
-        count2.load(Ordering::SeqCst) <= 2,
-        "undialed group must idle out, probes={}",
+    assert_eq!(
+        count2.load(Ordering::SeqCst),
+        0,
+        "undialed group must never probe, probes={}",
         count2.load(Ordering::SeqCst)
     );
     engine.close_tasks();
