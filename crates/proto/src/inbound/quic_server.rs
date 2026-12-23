@@ -1765,18 +1765,22 @@ async fn naive_h3_request(
         let _ = stream.finish().await;
         return Err(msg("naive h3: only CONNECT"));
     }
+    let mut auth_user: Option<String> = None;
     if !users.is_empty() {
-        let ok = request
+        // metadata.User feeds auth_user routing (official
+        // naive/http inbound); scheme case-insensitive.
+        let ok = match request
             .headers()
             .get(http::header::PROXY_AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Basic "))
-            .is_some_and(|b64| {
-                let decoded = super::server::base64_decode_loose(b64.trim());
-                users
-                    .iter()
-                    .any(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
-            });
+            .and_then(|v| super::server::basic_auth_user(v, users))
+        {
+            Some(matched) => {
+                auth_user = matched;
+                true
+            }
+            None => false,
+        };
         if !ok {
             let response = http::Response::builder()
                 .status(407)
@@ -1794,7 +1798,7 @@ async fn naive_h3_request(
         .map(|a| a.to_string())
         .unwrap_or_default();
     let (host, port) = common::split_host_port(&authority, 443);
-    let target = target_of(tag, host, port, "tcp", Some(source), None);
+    let target = target_of(tag, host, port, "tcp", Some(source), auth_user);
     let plan = engine.route_plan(&target, 0, false)?;
     if plan.decision.as_ref().is_some_and(|d| d.is_reject()) {
         let response = http::Response::builder().status(403).body(()).unwrap();

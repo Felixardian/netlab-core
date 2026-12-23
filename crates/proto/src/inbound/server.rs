@@ -1466,6 +1466,23 @@ pub fn base64_decode_loose(s: &str) -> Vec<u8> {
     tls::tls::base64_decode(s).unwrap_or_default()
 }
 
+/// Go net/http parseBasicAuth (badhttp.ParseBasicAuth): the
+/// scheme is case-insensitive. Returns the matched username
+/// (None inside for an empty-username user) for the routing
+/// context (metadata.User / auth_user rules), or None when
+/// authentication fails.
+pub fn basic_auth_user(value: &str, users: &[option::User]) -> Option<Option<String>> {
+    let (scheme, b64) = value.trim().split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64_decode_loose(b64.trim());
+    users
+        .iter()
+        .find(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
+        .map(|u| (!u.username.is_empty()).then(|| u.username.clone()))
+}
+
 pub fn check_users(users: &[option::User], username: &str, password: &str) -> bool {
     users.is_empty()
         || users
@@ -3874,25 +3891,18 @@ async fn naive_h2_request(
         .unwrap_or_default();
     let mut auth_user: Option<String> = None;
     if !users.is_empty() {
-        let ok = parts
+        let ok = match parts
             .headers
             .get(http::header::PROXY_AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Basic "))
-            .is_some_and(|b64| {
-                let decoded = base64_decode_loose(b64.trim());
-                match users
-                    .iter()
-                    .find(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
-                {
-                    Some(matched) => {
-                        auth_user =
-                            (!matched.username.is_empty()).then(|| matched.username.clone());
-                        true
-                    }
-                    None => false,
-                }
-            });
+            .and_then(|v| basic_auth_user(v, users))
+        {
+            Some(matched) => {
+                auth_user = matched;
+                true
+            }
+            None => false,
+        };
         if !ok {
             let response = http::Response::builder()
                 .status(407)
@@ -4241,6 +4251,27 @@ mod tests {
         let mut response = [0u8; 64];
         let n = client_side.read(&mut response).await.unwrap();
         assert!(String::from_utf8_lossy(&response[..n]).starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn basic_auth_scheme_case_insensitive_and_user() {
+        // F-Q5: Go parseBasicAuth scheme is case-insensitive
+        // and the matched user feeds auth_user routing.
+        let users = vec![option::User {
+            username: "alice".into(),
+            password: "secret".into(),
+        }];
+        let b64 = transport::stream::base64_encode(b"alice:secret");
+        for scheme in ["Basic", "basic", "BASIC", "bAsIc"] {
+            assert_eq!(
+                basic_auth_user(&format!("{scheme} {b64}"), &users),
+                Some(Some("alice".to_string())),
+                "{scheme}"
+            );
+        }
+        assert_eq!(basic_auth_user(&format!("Bearer {b64}"), &users), None);
+        let wrong = transport::stream::base64_encode(b"alice:wrong");
+        assert_eq!(basic_auth_user(&format!("Basic {wrong}"), &users), None);
     }
 
     #[test]

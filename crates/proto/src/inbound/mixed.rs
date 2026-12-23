@@ -16,7 +16,7 @@
 //! see `udp.rs`. Deviations (explicit, until ported): loadbalance
 //! is round-robin only.
 
-use super::server::{prefixed, relay_routed, relay_routed_full, target_of};
+use super::server::{basic_auth_user, prefixed, relay_routed, relay_routed_full, target_of};
 use adapter::{DialContext, NatBehavior, ReplySink, RouteDecision};
 use common::{msg, socks_udp_decode, socks_udp_encode, BoxStream, CoreError, Target};
 use std::net::{IpAddr, SocketAddr};
@@ -497,16 +497,9 @@ async fn handle_http(
             if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
                 return false;
             }
-            let Some(b64) = value.trim().strip_prefix("Basic ") else {
-                return false;
-            };
-            let decoded = base64_decode(b64.trim());
-            match users
-                .iter()
-                .find(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
-            {
+            match basic_auth_user(value.trim(), users) {
                 Some(matched) => {
-                    auth_user = (!matched.username.is_empty()).then(|| matched.username.clone());
+                    auth_user = matched;
                     true
                 }
                 None => false,
@@ -592,24 +585,3 @@ pub(crate) fn split_host_port(s: &str, default_port: u16) -> (String, u16) {
     }
 }
 
-fn base64_decode(s: &str) -> Vec<u8> {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::new();
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for c in s.bytes() {
-        if c == b'=' {
-            break;
-        }
-        let Some(v) = TABLE.iter().position(|&t| t == c) else {
-            return Vec::new();
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    out
-}
