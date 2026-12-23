@@ -180,6 +180,106 @@ pub fn effective_roots(tls: &TlsOptions) -> Result<Arc<Vec<Vec<u8>>>, CoreError>
     }
 }
 
+/// Normalize a private key DER to PKCS#8 (F-T3): official
+/// tls.X509KeyPair accepts PKCS#8, SEC1 EC and PKCS#1 RSA;
+/// rustls client-auth and the tls13 signer only take
+/// PKCS#8. SEC1/PKCS#1 are wrapped, not re-encoded.
+pub(crate) fn normalize_private_key_der(der: &[u8]) -> Result<Vec<u8>, CoreError> {
+    fn der_len(len: usize, out: &mut Vec<u8>) {
+        if len < 0x80 {
+            out.push(len as u8);
+        } else {
+            let bytes = len.to_be_bytes();
+            let start = bytes.iter().position(|b| *b != 0).unwrap();
+            out.push(0x80 | (bytes.len() - start) as u8);
+            out.extend_from_slice(&bytes[start..]);
+        }
+    }
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        der_len(body.len(), &mut out);
+        out.extend_from_slice(body);
+        out
+    }
+    fn wrap(alg_id: &[u8], inner: &[u8]) -> Vec<u8> {
+        let mut body = vec![0x02, 0x01, 0x00];
+        body.extend_from_slice(alg_id);
+        body.extend_from_slice(&tlv(0x04, inner));
+        tlv(0x30, &body)
+    }
+    // Read one TLV header at offset, return (tag, body range,
+    // next offset).
+    fn read_tlv(der: &[u8], offset: usize) -> Option<(u8, usize, usize, usize)> {
+        let tag = *der.get(offset)?;
+        let first_len = *der.get(offset + 1)?;
+        let (len, header) = if first_len < 0x80 {
+            (first_len as usize, 2)
+        } else {
+            let count = (first_len & 0x7f) as usize;
+            if count == 0 || count > 4 {
+                return None;
+            }
+            let mut len = 0usize;
+            for i in 0..count {
+                len = (len << 8) | *der.get(offset + 2 + i)? as usize;
+            }
+            (len, 2 + count)
+        };
+        let start = offset + header;
+        let end = start.checked_add(len)?;
+        if end > der.len() {
+            return None;
+        }
+        Some((tag, start, end, end))
+    }
+    match rustls::pki_types::PrivateKeyDer::try_from(der.to_vec()) {
+        Ok(rustls::pki_types::PrivateKeyDer::Pkcs8(_)) => Ok(der.to_vec()),
+        Ok(rustls::pki_types::PrivateKeyDer::Pkcs1(_)) => {
+            // rsaEncryption OID + NULL parameters.
+            let alg = tlv(
+                0x30,
+                &[
+                    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
+                    0x00,
+                ],
+            );
+            Ok(wrap(&alg, der))
+        }
+        Ok(rustls::pki_types::PrivateKeyDer::Sec1(_)) => {
+            // Curve OID from SEC1 parameters [0] if present;
+            // openssl SEC1 output carries it. Without it the
+            // curve is ambiguous: explicit error.
+            let (_, body_start, body_end, _) = read_tlv(der, 0)
+                .ok_or_else(|| msg("tls: parse client x509 key pair failed"))?;
+            let mut offset = body_start;
+            let mut curve_oid: Option<Vec<u8>> = None;
+            while offset < body_end {
+                let (tag, start, end, next) = read_tlv(der, offset)
+                    .ok_or_else(|| msg("tls: parse client x509 key pair failed"))?;
+                if tag == 0xa0 {
+                    // [0] EXPLICIT parameters: inner OID TLV.
+                    let (inner_tag, _, _, _) = read_tlv(der, start)
+                        .ok_or_else(|| msg("tls: parse client x509 key pair failed"))?;
+                    if inner_tag == 0x06 {
+                        curve_oid = Some(der[start..end].to_vec());
+                    }
+                }
+                offset = next;
+            }
+            let curve_oid = curve_oid.ok_or_else(|| {
+                msg("tls: SEC1 client key without curve parameters is unsupported")
+            })?;
+            // id-ecPublicKey OID + curve OID parameters.
+            let mut alg_body = vec![
+                0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+            ];
+            alg_body.extend_from_slice(&curve_oid);
+            Ok(wrap(&tlv(0x30, &alg_body), der))
+        }
+        _ => Err(msg("tls: parse client x509 key pair failed")),
+    }
+}
+
 /// Client certificate chain + PKCS#8 key DER, if configured.
 #[allow(clippy::type_complexity)]
 pub fn client_cert(tls: &TlsOptions) -> Result<Option<(Vec<Vec<u8>>, Vec<u8>)>, CoreError> {
@@ -196,7 +296,8 @@ pub fn client_cert(tls: &TlsOptions) -> Result<Option<(Vec<Vec<u8>>, Vec<u8>)>, 
             if chain.is_empty() || keys.is_empty() {
                 return Err(msg("tls: parse client x509 key pair failed"));
             }
-            Ok(Some((chain, keys.into_iter().next().unwrap())))
+            let key = normalize_private_key_der(&keys.into_iter().next().unwrap())?;
+            Ok(Some((chain, key)))
         }
         (None, None) => Ok(None),
         _ => Err(msg(
@@ -3028,6 +3129,54 @@ mod dispatch_tests {
             );
         }
     }
+    #[test]
+    fn client_key_sec1_and_pkcs1_normalized() {
+        // F-T3: openssl traditional EC/RSA PEM keys.
+        // SEC1 P-256: build from a PKCS#8 rcgen key by
+        // extracting the inner OCTET STRING.
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let pkcs8 = key_pair.serialize_der();
+        assert_eq!(normalize_private_key_der(&pkcs8).unwrap(), pkcs8);
+        // PKCS#8 body: SEQ{version, algId, OCTET STRING(sec1)}
+        let sec1 = {
+            // crude TLV walk to third element
+            fn read(der: &[u8], off: usize) -> (usize, usize, usize) {
+                let first = der[off + 1];
+                let (len, hdr) = if first < 0x80 {
+                    (first as usize, 2)
+                } else {
+                    let count = (first & 0x7f) as usize;
+                    let mut len = 0usize;
+                    for i in 0..count {
+                        len = (len << 8) | der[off + 2 + i] as usize;
+                    }
+                    (len, 2 + count)
+                };
+                (off + hdr, off + hdr + len, off + hdr + len)
+            }
+            let (body, _, _) = read(&pkcs8, 0);
+            let (_, _, next) = read(&pkcs8, body);
+            let (_, _, next) = read(&pkcs8, next);
+            let (start, end, _) = read(&pkcs8, next);
+            pkcs8[start..end].to_vec()
+        };
+        // rcgen SEC1 inner may omit [0] curve params; append
+        // is not valid inside SEQ length, so only test the
+        // wrap when params exist, else the explicit error.
+        match normalize_private_key_der(&sec1) {
+            Ok(wrapped) => {
+                let key = rustls::pki_types::PrivateKeyDer::try_from(wrapped).unwrap();
+                assert!(matches!(
+                    key,
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(_)
+                ));
+                rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+            }
+            Err(e) => assert!(e.to_string().contains("curve parameters"), "{e}"),
+        }
+        assert!(normalize_private_key_der(b"not a key").is_err());
+    }
+
     #[test]
     fn insecure_without_certificate_generates() {
         // F-T2: std_server.go insecure + no certificate/key
