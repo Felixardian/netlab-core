@@ -725,6 +725,7 @@ impl Engine {
                     _ => unreachable!(),
                 }
                 let engine = self.clone();
+                let scope = synthetic.tag.clone();
                 let handler: quic_server::QuicStreamHandler = Arc::new(move |stream, source| {
                     let engine = engine.clone();
                     let synthetic = synthetic.clone();
@@ -746,7 +747,7 @@ impl Engine {
                     endpoint,
                     (**xhttp_options).clone(),
                     handler,
-                    synthetic.tag.clone(),
+                    scope,
                 ));
                 Ok(addr)
             }
