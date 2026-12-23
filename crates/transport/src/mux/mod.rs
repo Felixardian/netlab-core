@@ -1,0 +1,958 @@
+//! Multiplex client (official: `common/mux/client.go` over
+//! sagernet/sing-mux: protocol.go request/stream-request framing,
+//! session.go smux/yamux/h2mux, padding.go, client.go pooling).
+//!
+//! Wire format: underlying connection dials the mux destination
+//! `sp.mux.sing-box.arpa:444` through the outbound protocol, then
+//! a 2-byte request [version, protocol] (+ padding flag/length in
+//! version 1 when padding enabled). Each stream starts with
+//! [flags u16 BE][socksaddr destination]; the server replies
+//! [status u8] (+ varbin message on error) before data.
+//! Protocols: h2mux (default, HTTP/2 CONNECT streams to
+//! https://localhost), smux (sagernet/smux v1 frames), yamux
+//! (hashicorp/yamux frames, 256KiB initial window).
+//!
+//! Pooling: max_connections / min_streams / max_streams follow
+//! sing-mux client.go offer() semantics in simplified form
+//! (least-loaded session reuse; new session when every session is
+//! at max_streams or below min_streams and max_connections allows;
+//! default min_streams=8 when both limits are zero).
+//! Deviation (explicit): new-session establishment is
+//! single-flighted through `common::SessionDialGate` with
+//! bounded failure backoff, so a concurrent burst on an empty
+//! (or saturated) pool dials one underlying connection instead
+//! of stampeding; followers then re-evaluate the pooling rules
+//! above, so max_connections/min_streams growth still happens,
+//! just serialized. Stream-open failures are not establishment
+//! failures and never trip the backoff.
+//!
+//! UDP-over-mux: stream request flags udp|packet-addr, packets
+//! [socksaddr][len u16][payload] both ways after the status byte
+//! (sing-mux client.go ListenPacket / server_conn.go).
+//! Brutal (sing-mux brutal.go): the speed-exchange stream
+//! (_BrutalBwExchange) runs on every new session; the local
+//! setsockopt (TCP_CONGESTION "brutal" + TCP_BRUTAL_PARAMS,
+//! needs the tcp-brutal kernel module) is attempted when the
+//! underlying stream is a bare TCP socket. Client-side
+//! setsockopt failure is non-fatal exactly like official
+//! (debug log only there); server-side failure is returned
+//! in the exchange response like official. The underlay fd
+//! is walked through protocol wrapping layers (TLS,
+//! transports, protocol bridges — common::preserve_raw_fd,
+//! official common.Cast Upstream() walk), so brutal applies
+//! over wrapped underlays too; only underlays with no TCP
+//! socket (QUIC, nested mux) report no fd.
+
+use common::MultiplexOptions;
+use common::{msg, BoxStream, CoreError, Target};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+mod padding;
+#[allow(unused_imports)]
+pub use padding::*;
+mod frame;
+#[allow(unused_imports)]
+pub use frame::*;
+mod h2mux;
+#[allow(unused_imports)]
+pub use h2mux::*;
+mod server;
+#[allow(unused_imports)]
+pub use server::*;
+
+pub const MUX_DESTINATION_HOST: &str = "sp.mux.sing-box.arpa";
+pub const MUX_DESTINATION_PORT: u16 = 444;
+
+const PROTO_SMUX: u8 = 0;
+const PROTO_YAMUX: u8 = 1;
+const PROTO_H2MUX: u8 = 2;
+
+fn protocol_id(name: &str) -> u8 {
+    match name {
+        "smux" => PROTO_SMUX,
+        "yamux" => PROTO_YAMUX,
+        _ => PROTO_H2MUX, // "" and "h2mux" (sing-mux NewClient)
+    }
+}
+
+/// sing-mux EncodeRequest.
+fn encode_request(protocol: u8, padding: bool) -> Vec<u8> {
+    if padding {
+        let padding_len = 256 + (tls::tls13::rand_bytes(2)[0] as usize % 512);
+        let mut out = vec![1u8, protocol, 1];
+        out.extend_from_slice(&(padding_len as u16).to_be_bytes());
+        out.resize(out.len() + padding_len, 0);
+        out
+    } else {
+        vec![0u8, protocol]
+    }
+}
+
+/// sing-mux EncodeStreamRequest (TCP).
+fn encode_stream_request(target: &Target) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_be_bytes()); // flags: TCP
+    out.extend_from_slice(&common::socksaddr(&target.host, target.port));
+    out
+}
+
+pub struct MuxClient {
+    options: MultiplexOptions,
+    sessions: tokio::sync::Mutex<Vec<Arc<Session>>>,
+    /// Single-flight + failure backoff for new-session
+    /// establishment (see module docs).
+    dial_gate: common::SessionDialGate<Arc<Session>>,
+}
+
+impl MuxClient {
+    pub fn new(options: MultiplexOptions) -> Self {
+        Self {
+            options,
+            sessions: tokio::sync::Mutex::new(Vec::new()),
+            dial_gate: common::SessionDialGate::new(),
+        }
+    }
+
+    /// Dial `target` through a mux stream. `dial_underlying`
+    /// produces a stream to the mux destination through the
+    /// outbound protocol (engine dials sp.mux.sing-box.arpa:444).
+    pub async fn dial<F, Fut>(
+        &self,
+        target: &Target,
+        dial_underlying: F,
+    ) -> Result<BoxStream, CoreError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<BoxStream, CoreError>>,
+    {
+        let mut stream = self.open_stream(dial_underlying).await?;
+        stream.write_all(&encode_stream_request(target)).await?;
+        // Read stream response lazily in bridge: first byte
+        // status, error message varbin on failure.
+        let (app, bridge) = tokio::io::duplex(64 * 1024);
+        let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        runtime::spawn_scoped(async move {
+            let _ = tokio::io::copy(&mut app_rd, &mut wr).await;
+            let _ = wr.shutdown().await;
+        });
+        runtime::spawn_scoped(async move {
+            let mut status = [0u8; 1];
+            if rd.read_exact(&mut status).await.is_err() {
+                let _ = app_wr.shutdown().await;
+                return;
+            }
+            if status[0] != 0 {
+                let mut len_buf = [0u8; 2];
+                if rd.read_exact(&mut len_buf).await.is_ok() {
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut message = vec![0u8; len];
+                    let _ = rd.read_exact(&mut message).await;
+                }
+                let _ = app_wr.shutdown().await;
+                return;
+            }
+            let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
+            let _ = app_wr.shutdown().await;
+        });
+        Ok(Box::pin(app))
+    }
+
+    /// UDP-over-mux packet connection to `dst` (packet-addr
+    /// framing, so send_to destinations may vary).
+    pub async fn listen_packet<F, Fut>(
+        &self,
+        dst: &common::UdpAddr,
+        dial_underlying: F,
+    ) -> Result<adapter::PacketConn, CoreError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<BoxStream, CoreError>>,
+    {
+        let mut stream = self.open_stream(dial_underlying).await?;
+        // StreamRequest flags: udp (1) | packet-addr (2).
+        let mut request = Vec::new();
+        request.extend_from_slice(&3u16.to_be_bytes());
+        request.extend_from_slice(&common::socksaddr(&dst.host, dst.port));
+        stream.write_all(&request).await?;
+        let (conn, inject_tx, mut out_rx) = adapter::channel_pair();
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        runtime::spawn_scoped(async move {
+            while let Some((dst, payload)) = out_rx.recv().await {
+                let mut frame = common::socksaddr(&dst.host, dst.port);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&payload);
+                if wr.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+            let _ = wr.shutdown().await;
+        });
+        runtime::spawn_scoped(async move {
+            // Status byte precedes the first reply packet.
+            let mut status = [0u8; 1];
+            if rd.read_exact(&mut status).await.is_err() || status[0] != 0 {
+                return;
+            }
+            loop {
+                let Ok((host, port)) = read_socksaddr_stream(&mut rd).await else {
+                    return;
+                };
+                let mut len_buf = [0u8; 2];
+                if rd.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = u16::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if rd.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                if inject_tx
+                    .send((common::UdpAddr::new(host, port), payload))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Ok(conn)
+    }
+
+    async fn open_stream<F, Fut>(&self, mut dial_underlying: F) -> Result<BoxStream, CoreError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<BoxStream, CoreError>>,
+    {
+        let protocol = protocol_id(&self.options.protocol);
+        let max_connections = self.options.max_connections;
+        let max_streams = self.options.max_streams;
+        let mut min_streams = self.options.min_streams;
+        if max_streams == 0 && max_connections == 0 && min_streams == 0 {
+            min_streams = 8;
+        }
+        // Stream-open failures get one retry (a session may
+        // have died between selection and open); follower
+        // re-evaluations below do not consume that retry.
+        let mut open_failures = 0;
+        loop {
+            let (reusable, need_new) = {
+                let mut sessions = self.sessions.lock().await;
+                sessions.retain(|s| !s.closed());
+                let reusable = sessions
+                    .iter()
+                    .filter(|s| max_streams == 0 || (s.active() as i64) < max_streams)
+                    .min_by_key(|s| s.active())
+                    .cloned();
+                // sing-mux selectSession: brutal always reuses
+                // the single existing session.
+                let need_new = match &reusable {
+                    None => true,
+                    Some(_) if self.options.brutal_enabled => false,
+                    Some(s) => {
+                        (min_streams > 0 && (s.active() as i64) >= min_streams)
+                            && (max_connections == 0 || (sessions.len() as i64) < max_connections)
+                    }
+                };
+                (reusable, need_new)
+            };
+            let session = if need_new {
+                // Single-flight establishment: concurrent
+                // callers that all decided need_new share one
+                // underlying dial. The leader pools its session
+                // before publishing, so followers re-evaluate
+                // the pooling rules against the updated pool
+                // (reuse it, or grow another session when
+                // min_streams/max_connections still demand one)
+                // instead of blindly sharing past max_streams.
+                let options = self.options.clone();
+                let sessions = &self.sessions;
+                let dial_ref = &mut dial_underlying;
+                let (session, leader) = self
+                    .dial_gate
+                    .run(move || async move {
+                        let mut underlying = dial_ref().await?;
+                        let underlying_fd = common::box_stream_raw_fd(&underlying);
+                        underlying
+                            .write_all(&encode_request(protocol, options.padding))
+                            .await?;
+                        let underlying = if options.padding {
+                            padding_wrap(underlying)
+                        } else {
+                            underlying
+                        };
+                        let session = if protocol == PROTO_H2MUX {
+                            Session::H2(H2Session::new(underlying).await?)
+                        } else {
+                            Session::Frame(FrameSession::new(underlying, protocol))
+                        };
+                        let session = Arc::new(session);
+                        if options.brutal_enabled {
+                            brutal_exchange(&session, &options, underlying_fd)
+                                .await
+                                .map_err(|e| msg(format!("brutal exchange: {e}")))?;
+                        }
+                        sessions.lock().await.push(session.clone());
+                        Ok(session)
+                    })
+                    .await?;
+                if !leader {
+                    continue;
+                }
+                session
+            } else {
+                reusable.unwrap()
+            };
+            match session.open().await {
+                Ok(stream) => {
+                    // Session proved live: clear any
+                    // establishment backoff.
+                    self.dial_gate.record_success();
+                    return Ok(stream);
+                }
+                Err(_) => {
+                    open_failures += 1;
+                    if open_failures >= 2 {
+                        return Err(msg("multiplex: failed to open stream"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn read_socksaddr_stream(
+    rd: &mut tokio::io::ReadHalf<BoxStream>,
+) -> Result<(String, u16), CoreError> {
+    let mut head = [0u8; 1];
+    rd.read_exact(&mut head).await?;
+    let host = match head[0] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            rd.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            rd.read_exact(&mut ip).await?;
+            std::net::Ipv6Addr::from(ip).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            rd.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            rd.read_exact(&mut name).await?;
+            String::from_utf8_lossy(&name).into_owned()
+        }
+        other => return Err(msg(format!("mux: unknown address type {other}"))),
+    };
+    let mut port = [0u8; 2];
+    rd.read_exact(&mut port).await?;
+    Ok((host, u16::from_be_bytes(port)))
+}
+
+// ---- mux server (sing-mux server.go / session.go) ----
+
+/// One accepted mux stream request (sing-mux protocol.go
+/// StreamRequest): flags bit0 = UDP, bit1 = packet-addr.
+pub struct MuxStreamRequest {
+    pub udp: bool,
+    pub packet_addr: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+async fn read_socksaddr(rd: &mut BoxStream) -> Result<(String, u16), CoreError> {
+    let mut head = [0u8; 1];
+    rd.read_exact(&mut head).await?;
+    let host = match head[0] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            rd.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            rd.read_exact(&mut ip).await?;
+            std::net::Ipv6Addr::from(ip).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            rd.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            rd.read_exact(&mut name).await?;
+            String::from_utf8_lossy(&name).into_owned()
+        }
+        other => return Err(msg(format!("mux: unknown address type {other}"))),
+    };
+    let mut port = [0u8; 2];
+    rd.read_exact(&mut port).await?;
+    Ok((host, u16::from_be_bytes(port)))
+}
+
+#[cfg(test)]
+mod brutal_tests {
+    use super::*;
+
+    /// Brutal exchange wire format against our own mux
+    /// server: with brutal disabled server-side the client
+    /// surfaces the official remote error; with it enabled
+    /// but no bare fd (duplex underlay) the server returns
+    /// the nested-multiplexing error like sing-mux. The
+    /// setsockopt success path needs the tcp-brutal kernel
+    /// module and is not exercised here.
+    #[tokio::test]
+    async fn brutal_exchange_error_responses() {
+        for (server_brutal, want) in [
+            (None, "brutal is not enabled by the server"),
+            (
+                Some(BrutalOptions {
+                    up_mbps: 10,
+                    down_mbps: 10,
+                }),
+                "nested multiplexing is not supported",
+            ),
+        ] {
+            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+            let handler: MuxHandler = std::sync::Arc::new(|_request, _stream| {
+                Box::pin(async {}) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+            });
+            runtime::spawn_scoped(serve_mux_session(
+                Box::pin(server_side),
+                false,
+                server_brutal,
+                handler,
+            ));
+            let mut options = MultiplexOptions {
+                enabled: true,
+                protocol: "smux".into(),
+                brutal_enabled: true,
+                brutal_up_mbps: 10,
+                brutal_down_mbps: 10,
+                ..Default::default()
+            };
+            options.padding = false;
+            let client = MuxClient::new(options);
+            let target = Target {
+                host: "127.0.0.1".into(),
+                port: 443,
+                network: "tcp".into(),
+                inbound: String::new(),
+                meta: Default::default(),
+            };
+            let mut client_side = Some(Box::pin(client_side) as BoxStream);
+            let result = client
+                .dial(&target, || {
+                    let stream = client_side.take().unwrap();
+                    async move { Ok(stream) }
+                })
+                .await;
+            let error = result.err().expect("brutal exchange must fail").to_string();
+            assert!(error.contains(want), "{error} missing {want}");
+            assert!(error.contains("brutal exchange"), "{error}");
+        }
+    }
+
+    /// Protocol-wrapped underlay (duplex bridge over a real
+    /// TCP socket, fd re-attached with preserve_raw_fd as
+    /// the TLS/transport/protocol layers do): brutal must
+    /// reach setsockopt on the socket instead of failing
+    /// the nested-multiplexing cast. Without the tcp-brutal
+    /// kernel module that surfaces as a setsockopt error;
+    /// with it, the exchange succeeds.
+    #[tokio::test]
+    async fn brutal_exchange_through_wrapped_underlay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server_tcp, _) = listener.accept().await.unwrap();
+        // Wrap each socket in a duplex bridge (the shape of
+        // every protocol layer) and re-attach the fd.
+        let wrap = |tcp: tokio::net::TcpStream| -> BoxStream {
+            let bare: BoxStream = Box::pin(tcp);
+            let fd = common::box_stream_raw_fd(&bare);
+            let (app, bridge) = tokio::io::duplex(64 * 1024);
+            runtime::spawn_scoped(async move {
+                let mut bridge = bridge;
+                let mut bare = bare;
+                let _ = tokio::io::copy_bidirectional(&mut bridge, &mut bare).await;
+            });
+            common::tag_stream(app, fd)
+        };
+        let handler: MuxHandler = std::sync::Arc::new(|_request, _stream| {
+            Box::pin(async {}) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        });
+        runtime::spawn_scoped(serve_mux_session(
+            wrap(server_tcp),
+            true,
+            Some(BrutalOptions {
+                up_mbps: 10,
+                down_mbps: 10,
+            }),
+            handler,
+        ));
+        let options = MultiplexOptions {
+            enabled: true,
+            protocol: "smux".into(),
+            padding: true,
+            brutal_enabled: true,
+            brutal_up_mbps: 10,
+            brutal_down_mbps: 10,
+            ..Default::default()
+        };
+        let client = MuxClient::new(options);
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        let mut client_side = Some(wrap(client_tcp));
+        let result = client
+            .dial(&target, || {
+                let stream = client_side.take().unwrap();
+                async move { Ok(stream) }
+            })
+            .await;
+        match result {
+            Ok(_stream) => {} // tcp-brutal module present
+            Err(error) => {
+                let error = error.to_string();
+                assert!(
+                    !error.contains("nested multiplexing"),
+                    "fd must walk the wrapping layers: {error}"
+                );
+                assert!(
+                    error.contains("setsockopt") || error.contains("TCP Brutal"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mux_hardening_tests {
+    use super::*;
+
+    fn yamux_header(frame_type: u8, flags: u16, stream_id: u32, length: u32) -> [u8; 12] {
+        let mut header = [0u8; 12];
+        header[1] = frame_type;
+        header[2..4].copy_from_slice(&flags.to_be_bytes());
+        header[4..8].copy_from_slice(&stream_id.to_be_bytes());
+        header[8..12].copy_from_slice(&length.to_be_bytes());
+        header
+    }
+
+    /// C-TR-7: a data frame header advertising more than the
+    /// 256KiB stream window must be rejected from the header
+    /// alone, before any payload allocation or read. The peer
+    /// sends no payload at all: the old code pre-allocated the
+    /// advertised length (up to 4GiB) and blocked in read_exact.
+    #[tokio::test]
+    async fn yamux_oversized_frame_rejected_before_allocation() {
+        for length in [256 * 1024 + 1, u32::MAX] {
+            let (mut peer, local) = tokio::io::duplex(1024);
+            let local: BoxStream = Box::pin(local);
+            let (mut rd, _wr) = tokio::io::split(local);
+            peer.write_all(&yamux_header(0, 0, 1, length))
+                .await
+                .unwrap();
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(2), read_yamux_frame(&mut rd))
+                    .await
+                    .expect("oversized frame must error from the header, not block on payload");
+            let error = result.err().expect("oversized frame must error");
+            assert!(error.to_string().contains("frame too large"), "{error}");
+            drop(peer);
+        }
+    }
+
+    /// C-TR-7 boundary: a frame exactly at the 256KiB window
+    /// is legitimate and still delivered intact.
+    #[tokio::test]
+    async fn yamux_max_window_frame_accepted() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let local: BoxStream = Box::pin(local);
+        let (mut rd, _wr) = tokio::io::split(local);
+        let payload = vec![0x5au8; 256 * 1024];
+        let writer = tokio::spawn(async move {
+            peer.write_all(&yamux_header(0, 0, 1, payload.len() as u32))
+                .await
+                .unwrap();
+            peer.write_all(&payload).await.unwrap();
+            peer
+        });
+        let (kind, stream_id, data) = read_yamux_frame(&mut rd).await.unwrap();
+        assert!(matches!(kind, FrameKind::Data));
+        assert_eq!(stream_id, 1);
+        assert_eq!(data.len(), 256 * 1024);
+        assert!(data.iter().all(|b| *b == 0x5a));
+        let _peer = writer.await.unwrap();
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        check()
+    }
+
+    /// C-TR-8: the per-stream receive queue is bounded, so a
+    /// fast peer and a stalled app produce backpressure on
+    /// the underlay instead of unbounded queue growth, and
+    /// no legitimate data is lost once the app drains.
+    /// Old code queued into an unbounded channel: the peer
+    /// write of 2MiB completed while the app never read.
+    #[tokio::test]
+    async fn smux_bounded_queue_backpressure_no_loss() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_SMUX);
+        let mut app = session.open().await.unwrap();
+        let mut syn = [0u8; 8];
+        peer.read_exact(&mut syn).await.unwrap();
+        const FRAMES: usize = 128;
+        const FRAME_LEN: usize = 16 * 1024;
+        let writer = tokio::spawn(async move {
+            for i in 0..FRAMES {
+                let mut frame = vec![1u8, 2];
+                frame.extend_from_slice(&(FRAME_LEN as u16).to_le_bytes());
+                frame.extend_from_slice(&1u32.to_le_bytes());
+                frame.extend_from_slice(&vec![i as u8; FRAME_LEN]);
+                peer.write_all(&frame).await.unwrap();
+            }
+            peer
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !writer.is_finished(),
+            "peer must be backpressured while the app is not reading"
+        );
+        let mut received = vec![0u8; FRAMES * FRAME_LEN];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.read_exact(&mut received),
+        )
+        .await
+        .expect("drain must not hang")
+        .unwrap();
+        for i in 0..FRAMES {
+            assert!(
+                received[i * FRAME_LEN..(i + 1) * FRAME_LEN]
+                    .iter()
+                    .all(|b| *b == i as u8),
+                "frame {i} corrupted or lost"
+            );
+        }
+        let _peer = writer.await.unwrap();
+    }
+
+    /// C-TR-8: yamux window credit is granted only after the
+    /// app side consumed the data, not on receipt. Old code
+    /// sent the window update as soon as the frame arrived,
+    /// defeating flow control entirely.
+    #[tokio::test]
+    async fn yamux_window_update_only_after_consumption() {
+        let (mut peer, local) = tokio::io::duplex(512 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_YAMUX);
+        let mut app = session.open().await.unwrap();
+        let mut syn = [0u8; 12];
+        peer.read_exact(&mut syn).await.unwrap();
+        let payload = vec![0xabu8; 128 * 1024];
+        peer.write_all(&yamux_header(0, 0, 1, payload.len() as u32))
+            .await
+            .unwrap();
+        peer.write_all(&payload).await.unwrap();
+        // App has not read anything: no window update may
+        // arrive yet (the 64KiB app duplex cannot absorb the
+        // whole 128KiB frame either).
+        let mut header = [0u8; 12];
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            peer.read_exact(&mut header),
+        )
+        .await;
+        assert!(early.is_err(), "window update sent before consumption");
+        let mut received = vec![0u8; 128 * 1024];
+        app.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer.read_exact(&mut header),
+        )
+        .await
+        .expect("window update must follow consumption")
+        .unwrap();
+        assert_eq!(header[1], 1, "window update frame type");
+        assert_eq!(
+            u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
+            1
+        );
+        assert_eq!(
+            u32::from_be_bytes([header[8], header[9], header[10], header[11]]),
+            128 * 1024
+        );
+    }
+
+    /// C-TR-8: data beyond the advertised receive window is
+    /// a protocol error terminating the session (hashicorp/
+    /// yamux stream.go readData ErrRecvWindowExceeded), while
+    /// the legitimately received prefix is still delivered.
+    /// Old code queued it all and granted more window.
+    #[tokio::test]
+    async fn yamux_recv_window_violation_terminates_session() {
+        let (mut peer, local) = tokio::io::duplex(512 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_YAMUX);
+        let mut app = session.open().await.unwrap();
+        let mut syn = [0u8; 12];
+        peer.read_exact(&mut syn).await.unwrap();
+        // Fill the whole 256KiB window, then send 1 byte more
+        // without waiting for credit (app never reads, so no
+        // credit is granted).
+        peer.write_all(&yamux_header(0, 0, 1, 256 * 1024))
+            .await
+            .unwrap();
+        peer.write_all(&vec![0x11u8; 256 * 1024]).await.unwrap();
+        peer.write_all(&yamux_header(0, 0, 1, 1)).await.unwrap();
+        peer.write_all(&[0x22]).await.unwrap();
+        let closed = wait_until(|| session.closed.load(Ordering::Relaxed)).await;
+        assert!(closed, "session must terminate on window violation");
+        let mut received = vec![0u8; 256 * 1024];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.read_exact(&mut received),
+        )
+        .await
+        .expect("legitimate prefix must be delivered")
+        .unwrap();
+        assert!(received.iter().all(|b| *b == 0x11));
+        let mut extra = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), app.read(&mut extra))
+            .await
+            .expect("stream must reach EOF after session termination")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// C-TR-8 lifecycle: when the app drops the stream, the
+    /// stream entry is removed once the receive side fails,
+    /// instead of leaking in the session map forever.
+    #[tokio::test]
+    async fn client_stream_entry_removed_after_app_drop() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_YAMUX);
+        let app = session.open().await.unwrap();
+        let mut syn = [0u8; 12];
+        peer.read_exact(&mut syn).await.unwrap();
+        drop(app);
+        peer.write_all(&yamux_header(0, 0, 1, 1024)).await.unwrap();
+        peer.write_all(&vec![0x33u8; 1024]).await.unwrap();
+        let cleaned = wait_until(|| {
+            session.streams.lock().unwrap().is_empty()
+                && session.active.load(Ordering::Relaxed) == 0
+        })
+        .await;
+        assert!(cleaned, "stream entry/active count leaked after app drop");
+    }
+
+    /// C-TR-8 lifecycle: a writer blocked on send window is
+    /// woken when the session dies, instead of leaking the
+    /// bridge task and the active-stream count forever.
+    #[tokio::test]
+    async fn session_close_wakes_window_waiter() {
+        let (mut peer, local) = tokio::io::duplex(4 * 1024 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_YAMUX);
+        let mut app = session.open().await.unwrap();
+        let mut syn = [0u8; 12];
+        peer.read_exact(&mut syn).await.unwrap();
+        // Write past the 256KiB window; the peer never grants
+        // credit, so the bridge blocks in window.take.
+        let writer = tokio::spawn(async move {
+            let _ = app.write_all(&vec![0x44u8; 512 * 1024]).await;
+            app
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(session.active.load(Ordering::Relaxed), 1);
+        drop(peer);
+        let cleaned = wait_until(|| session.active.load(Ordering::Relaxed) == 0).await;
+        assert!(cleaned, "window waiter leaked after session close");
+        let _app = writer.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod session_gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    fn target() -> Target {
+        Target {
+            host: "127.0.0.1".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        }
+    }
+
+    fn echo_handler() -> MuxHandler {
+        Arc::new(|_request, stream| {
+            Box::pin(async move {
+                let (mut rd, mut wr) = tokio::io::split(stream);
+                // Stream response status byte (0 = ok), as the
+                // engine handler writes before relaying.
+                if wr.write_all(&[0]).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy(&mut rd, &mut wr).await;
+            }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        })
+    }
+
+    fn smux_client() -> Arc<MuxClient> {
+        Arc::new(MuxClient::new(MultiplexOptions {
+            enabled: true,
+            protocol: "smux".into(),
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn concurrent_dials_coalesce_into_one_session() {
+        let client = smux_client();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for i in 0..6u8 {
+            let client = client.clone();
+            let attempts = attempts.clone();
+            tasks.push(tokio::spawn(async move {
+                let handler = echo_handler();
+                let mut stream = client
+                    .dial(&target(), move || {
+                        let attempts = attempts.clone();
+                        let handler = handler.clone();
+                        async move {
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                            runtime::spawn_scoped(serve_mux_session(
+                                Box::pin(server_side),
+                                false,
+                                None,
+                                handler,
+                            ));
+                            Ok(Box::pin(client_side) as BoxStream)
+                        }
+                    })
+                    .await
+                    .unwrap();
+                // Independent stream per caller on the shared
+                // session: echo must return our own byte.
+                stream.write_all(&[i]).await.unwrap();
+                let mut buf = [0u8; 1];
+                tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(buf[0], i);
+                stream
+            }));
+        }
+        let mut streams = Vec::new();
+        for task in tasks {
+            streams.push(task.await.unwrap());
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "concurrent dials must share one underlying establishment"
+        );
+        assert_eq!(client.sessions.lock().await.len(), 1);
+        drop(streams);
+    }
+
+    #[tokio::test]
+    async fn establishment_failures_back_off_then_success_resets() {
+        let client = smux_client();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        // First three establishments fail immediately with the
+        // real underlying error.
+        for _ in 0..3 {
+            let attempts = attempts.clone();
+            let handler = echo_handler();
+            let result = client
+                .dial(&target(), move || {
+                    let attempts = attempts.clone();
+                    let _handler = handler.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        Err::<BoxStream, _>(msg("underlying refused"))
+                    }
+                })
+                .await;
+            let error = result.err().expect("dial must fail").to_string();
+            assert!(error.contains("underlying refused"), "{error}");
+        }
+        // Fourth dial waits out the bounded cooldown, then
+        // really dials and succeeds.
+        let start = Instant::now();
+        let attempts2 = attempts.clone();
+        let handler = echo_handler();
+        let mut stream = client
+            .dial(&target(), move || {
+                let attempts = attempts2.clone();
+                let handler = handler.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                    runtime::spawn_scoped(serve_mux_session(
+                        Box::pin(server_side),
+                        false,
+                        None,
+                        handler,
+                    ));
+                    Ok(Box::pin(client_side) as BoxStream)
+                }
+            })
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "cooldown wait missing: {:?}",
+            start.elapsed()
+        );
+        stream.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"x");
+        // Success reset + pooled session: next dial is
+        // immediate and does not re-dial the underlying.
+        let start = Instant::now();
+        let attempts3 = attempts.clone();
+        let _stream2 = client
+            .dial(&target(), move || {
+                let attempts = attempts3.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err::<BoxStream, _>(msg("must not dial"))
+                }
+            })
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    }
+}
