@@ -1488,6 +1488,12 @@ impl TcpEngine {
         let conn = self.conns.get_mut(&id).unwrap();
         conn.cwr_pending = false;
         conn.last_send_ms = now_ms;
+        if !retransmit && len > 0 {
+            // New data re-arms the tail-loss probe (RFC 8985
+            // section 7: PTO armed on transmit while flight
+            // is outstanding), not only ACK advance.
+            conn.tlp_armed = true;
+        }
         conn.ack_pending = 0;
         conn.ack_deadline_ms = None;
         conn.force_ack = false;
@@ -1794,6 +1800,20 @@ impl TcpEngine {
         self.conns.get(&id).map(|c| c.receive_capacity).unwrap_or(0)
     }
 
+    /// Tail-loss probe deadline (RFC 8985 section 7):
+    /// max(2*srtt, 50ms) after the later of last send and
+    /// last ACK advance, while flight is outstanding and
+    /// not in recovery. Shared by `poll` and
+    /// `next_deadline_ms` so the caller actually wakes for
+    /// the probe instead of sleeping through to the RTO.
+    fn tlp_deadline_ms(conn: &Conn) -> Option<u64> {
+        if !conn.tlp_armed || conn.flight() == 0 || conn.recover_off.is_some() {
+            return None;
+        }
+        let probe_after = ((conn.srtt_ms.unwrap_or(1000.0) * 2.0) as u64).max(50);
+        Some(conn.last_send_ms.max(conn.last_ack_advance_ms) + probe_after)
+    }
+
     /// Earliest timer deadline, for the caller's sleep.
     pub fn next_deadline_ms(&self) -> Option<u64> {
         self.conns
@@ -1807,6 +1827,7 @@ impl TcpEngine {
                     c.keepalive_deadline_ms,
                     c.rack_deadline_ms,
                     c.pacing_deadline_ms,
+                    Self::tlp_deadline_ms(c),
                 ]
             })
             .flatten()
@@ -1933,12 +1954,9 @@ impl TcpEngine {
             let Some(conn) = self.conns.get(&id) else {
                 continue;
             };
-            // Tail-loss probe: one probe per ACK epoch.
-            if conn.tlp_armed && conn.flight() > 0 && conn.recover_off.is_none() {
-                let probe_after = ((conn.srtt_ms.unwrap_or(1000.0) * 2.0) as u64).max(50);
-                if now_ms.saturating_sub(conn.last_send_ms) >= probe_after
-                    && now_ms.saturating_sub(conn.last_ack_advance_ms) >= probe_after
-                {
+            // Tail-loss probe: one probe per arming.
+            if let Some(deadline) = Self::tlp_deadline_ms(conn) {
+                if now_ms >= deadline {
                     let conn = self.conns.get_mut(&id).unwrap();
                     conn.tlp_armed = false;
                     if conn.tx.len() > conn.tx_sent {
@@ -2685,6 +2703,38 @@ mod tests {
         assert!(e.take_output().is_empty(), "tokens not yet refilled");
         e.poll(125);
         assert_eq!(e.take_output().len(), 1, "one segment per token refill");
+    }
+
+    #[test]
+    fn tlp_probe_wakeup_before_rto_and_rearm_on_send() {
+        // Tail loss: probe must wake the caller at the probe
+        // deadline (max(2*srtt, 50ms) after last send/ACK),
+        // not sleep through to the RTO floor (300ms) where
+        // cwnd collapses first. Sending new data re-arms it.
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let mss = 1448usize;
+        e.write(id, &vec![1u8; mss * 2], 20);
+        assert_eq!(e.take_output().len(), 2);
+        let ack = client_packet(1001, base + 2 * mss as u32, FLAG_ACK, 65535, &[], &[], 0);
+        e.input(&ack, 30); // srtt = 10ms
+        e.write(id, &vec![2u8; mss], 40); // unacked tail
+        assert_eq!(e.take_output().len(), 1);
+        assert_eq!(e.next_deadline_ms(), Some(90), "TLP wakeup, not RTO");
+        e.poll(89);
+        assert!(e.take_output().is_empty(), "probe not early");
+        e.poll(90);
+        let out = e.take_output();
+        assert_eq!(out.len(), 1, "one tail probe segment");
+        assert_eq!(parse_segment(&out[0]).unwrap().seq, base + 2 * mss as u32);
+        assert_eq!(e.stats().rto_timeouts, 0);
+        // New data after the probe (no ACK advance) re-arms.
+        e.write(id, &vec![3u8; mss], 100);
+        assert_eq!(e.take_output().len(), 1);
+        assert_eq!(e.next_deadline_ms(), Some(150), "re-armed on send");
+        e.poll(150);
+        assert_eq!(e.take_output().len(), 1, "second tail probe");
+        assert_eq!(e.stats().rto_timeouts, 0);
     }
 
     #[test]
