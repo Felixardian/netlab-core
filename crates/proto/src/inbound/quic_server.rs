@@ -1918,11 +1918,13 @@ pub async fn serve_xhttp_h3(
     endpoint: quinn::Endpoint,
     options: option::XHttpOptions,
     handler: QuicStreamHandler,
+    scope: String,
 ) {
     let options = Arc::new(options);
     while let Some(incoming) = endpoint.accept().await {
         let options = options.clone();
         let handler = handler.clone();
+        let scope = scope.clone();
         runtime::spawn_scoped(async move {
             let source = incoming.remote_address();
             let Ok(conn) = incoming.await else { return };
@@ -1930,7 +1932,7 @@ pub async fn serve_xhttp_h3(
                 let handler = handler.clone();
                 Box::pin(async move { handler(stream, source).await })
             });
-            let _ = transport::xhttp::xhttp_serve_h3(conn, &options, handler).await;
+            let _ = transport::xhttp::xhttp_serve_h3(conn, &options, handler, &scope).await;
         });
     }
 }

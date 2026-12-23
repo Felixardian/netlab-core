@@ -740,6 +740,7 @@ impl Engine {
                     endpoint,
                     (**xhttp_options).clone(),
                     handler,
+                    synthetic.tag.clone(),
                 ));
                 Ok(addr)
             }
@@ -1440,6 +1441,7 @@ impl Engine {
                             })
                         }),
                         negotiated_alpn.as_deref(),
+                        &tag,
                     )
                     .await
                 }
@@ -1472,6 +1474,7 @@ impl Engine {
                             })
                         }),
                         negotiated_alpn.as_deref(),
+                        &tag,
                     )
                     .await
                 }
@@ -1518,6 +1521,7 @@ impl Engine {
                             })
                         }),
                         alpn.as_deref(),
+                        &tag,
                     )
                     .await
                 }

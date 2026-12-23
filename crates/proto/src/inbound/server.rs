@@ -2216,6 +2216,7 @@ pub async fn accept_transport_handler(
     transport: &Option<option::Transport>,
     handler: transport::stream::H2StreamHandler,
     negotiated_alpn: Option<&str>,
+    scope: &str,
 ) -> Result<(), CoreError> {
     match transport {
         Some(option::Transport::Grpc { service_name, .. }) => {
@@ -2248,6 +2249,7 @@ pub async fn accept_transport_handler(
                 options,
                 handler,
                 negotiated_alpn,
+                scope,
             ))
             .await
         }

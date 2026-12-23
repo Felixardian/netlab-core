@@ -1980,18 +1980,51 @@ where
 // packet-up (GET download + sequenced POSTs, reordered) over
 // HTTP/1.1 or HTTP/2 (TLS ALPN or h2c prior knowledge).
 // Sessions are shared across connections via a process-wide
-// registry keyed by base path + session id (the
-// per-connection dispatch has no inbound-scoped state slot);
-// entries are removed when the download stream ends. The h3
-// server (xhttp_serve_h3) shares the same session registry,
-// so a download leg on one version can pair with uploads on
-// another when both listeners exist (download_settings).
+// registry keyed by inbound scope + base path + session id
+// (F-X2: two inbounds with the same path must not pair a
+// download leg on one with uploads on the other, and a split
+// download_settings deployment across two inbounds in one
+// process no longer pairs either). Entries are removed when
+// the download stream ends, a duplicate download GET for a
+// live session is rejected (hub.go 403) instead of
+// overwriting it, and idle entries are reaped after
+// SESSION_IDLE_TTL so a download leg that dies without
+// closing cannot leak the entry forever (hub.go only reaps
+// unbound sessions after 30s; ours are always bound, so an
+// activity TTL is the deviation that bounds the leak).
 
 struct XHttpSession {
     upload_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     seq: std::sync::Mutex<(u64, std::collections::BTreeMap<u64, Vec<u8>>)>,
     /// sc_max_buffered_posts (config.go default 30).
     max_buffered_posts: usize,
+    last_activity: std::sync::Mutex<std::time::Instant>,
+}
+
+impl XHttpSession {
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap() = std::time::Instant::now();
+    }
+    fn expired(&self) -> bool {
+        self.last_activity.lock().unwrap().elapsed() > SESSION_IDLE_TTL
+    }
+}
+
+/// Idle bound for registry entries (see registry comment).
+const SESSION_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn session_key(scope: &str, base: &str, session_id: &str) -> String {
+    format!("{scope}\0{base}\0{session_id}")
+}
+
+fn reap_expired_sessions(
+    sessions: &mut std::collections::HashMap<String, std::sync::Arc<XHttpSession>>,
+) {
+    sessions.retain(|_, session| !session.expired());
+}
+
+fn remove_session(key: &str) {
+    xhttp_sessions().lock().unwrap().remove(key);
 }
 
 fn xhttp_sessions(
@@ -2280,12 +2313,21 @@ fn placed_uplink_data(
 
 /// Create a session (GET stream-down): register it for upload
 /// legs, hand the handler its duplex stream, return the
-/// download read half.
+/// download read half. None = a live session already owns
+/// this key (hub.go: duplicate stream-down GET is 403, the
+/// existing session is never overwritten).
 fn register_session(
     key: &str,
     options: &XHttpOptions,
     handler: &crate::stream::H2StreamHandler,
-) -> tokio::io::ReadHalf<tokio::io::DuplexStream> {
+) -> Option<tokio::io::ReadHalf<tokio::io::DuplexStream>> {
+    {
+        let mut sessions = xhttp_sessions().lock().unwrap();
+        reap_expired_sessions(&mut sessions);
+        if sessions.contains_key(key) {
+            return None;
+        }
+    }
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
     let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
@@ -2307,17 +2349,22 @@ fn register_session(
             } else {
                 30
             },
+            last_activity: std::sync::Mutex::new(std::time::Instant::now()),
         }),
     );
     let handler = handler.clone();
     runtime::spawn_scoped(async move {
         handler(Box::pin(app)).await;
     });
-    bridge_rd
+    Some(bridge_rd)
 }
 
 fn lookup_session(key: &str) -> Option<std::sync::Arc<XHttpSession>> {
-    xhttp_sessions().lock().unwrap().get(key).cloned()
+    let mut sessions = xhttp_sessions().lock().unwrap();
+    reap_expired_sessions(&mut sessions);
+    let session = sessions.get(key).cloned()?;
+    session.touch();
+    Some(session)
 }
 
 /// packet-up delivery: buffer by seq, forward the in-order
@@ -2386,6 +2433,7 @@ pub async fn xhttp_serve(
     options: &XHttpOptions,
     handler: crate::stream::H2StreamHandler,
     negotiated_alpn: Option<&str>,
+    scope: &str,
 ) -> Result<(), CoreError> {
     // server.go NewServer: download_settings is client-only.
     if options.download_settings.is_some() {
@@ -2401,8 +2449,8 @@ pub async fn xhttp_serve(
         })
     });
     match negotiated_alpn {
-        Some("h2") => xhttp_serve_h2(stream, options, handler).await,
-        Some("http/1.1") => xhttp_serve_h1(stream, options, handler, Vec::new()).await,
+        Some("h2") => xhttp_serve_h2(stream, options, handler, scope).await,
+        Some("http/1.1") => xhttp_serve_h1(stream, options, handler, Vec::new(), scope).await,
         Some(other) => Err(msg(format!(
             "xhttp server: unexpected negotiated ALPN {other:?}; expected h2 or http/1.1"
         ))),
@@ -2441,9 +2489,9 @@ pub async fn xhttp_serve(
                     let _ = tokio::io::copy(&mut bridge_rd, &mut wr).await;
                     let _ = wr.shutdown().await;
                 });
-                xhttp_serve_h2(Box::pin(app), options, handler).await
+                xhttp_serve_h2(Box::pin(app), options, handler, scope).await
             } else {
-                xhttp_serve_h1(stream, options, handler, prefix).await
+                xhttp_serve_h1(stream, options, handler, prefix, scope).await
             }
         }
     }
@@ -2454,6 +2502,7 @@ async fn xhttp_serve_h1(
     options: &XHttpOptions,
     handler: crate::stream::H2StreamHandler,
     mut prefix: Vec<u8>,
+    scope: &str,
 ) -> Result<(), CoreError> {
     let base = server_base(options);
     let download_head = |options: &XHttpOptions| -> String {
@@ -2500,8 +2549,13 @@ async fn xhttp_serve_h1(
                     .await;
                 return Ok(());
             };
-            let key = format!("{base}\0{session_id}");
-            let mut bridge_rd = register_session(&key, options, &handler);
+            let key = session_key(scope, &base, &session_id);
+            let Some(mut bridge_rd) = register_session(&key, options, &handler) else {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Ok(());
+            };
             stream.write_all(download_head(options).as_bytes()).await?;
             let mut buf = [0u8; 16 * 1024];
             loop {
@@ -2515,7 +2569,7 @@ async fn xhttp_serve_h1(
                 }
             }
             let _ = stream.write_all(b"0\r\n\r\n").await;
-            xhttp_sessions().lock().unwrap().remove(&key);
+            remove_session(&key);
             return Ok(());
         }
 
@@ -2565,7 +2619,7 @@ async fn xhttp_serve_h1(
             return Ok(());
         };
 
-        let key = format!("{base}\0{session_id}");
+        let key = session_key(scope, &base, &session_id);
         let Some(session_state) = lookup_session(&key) else {
             let _ = stream
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
@@ -2599,7 +2653,7 @@ async fn xhttp_serve_h1(
                 body = collected.lock().unwrap().clone();
             }
             if deliver_packet(&session_state, seq, body).await.is_err() {
-                xhttp_sessions().lock().unwrap().remove(&key);
+                remove_session(&key);
                 let _ = stream
                     .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
                     .await;
@@ -2669,6 +2723,7 @@ async fn xhttp_serve_h2(
     stream: BoxStream,
     options: &XHttpOptions,
     handler: crate::stream::H2StreamHandler,
+    scope: &str,
 ) -> Result<(), CoreError> {
     let mut builder = h2::server::Builder::new();
     if options.server_max_header_bytes > 0 {
@@ -2686,8 +2741,9 @@ async fn xhttp_serve_h2(
             accepted.map_err(|e| msg(format!("xhttp server h2 accept: {e}")))?;
         let options = options.clone();
         let handler = handler.clone();
+        let scope = scope.to_string();
         runtime::spawn_scoped(async move {
-            xhttp_handle_h2_request(request, respond, &options, &handler).await;
+            xhttp_handle_h2_request(request, respond, &options, &handler, &scope).await;
         });
     }
     Ok(())
@@ -2739,6 +2795,7 @@ async fn xhttp_handle_h2_request(
     mut respond: h2::server::SendResponse<bytes::Bytes>,
     options: &XHttpOptions,
     handler: &crate::stream::H2StreamHandler,
+    scope: &str,
 ) {
     let method = request.method().to_string();
     let target = request
@@ -2776,10 +2833,13 @@ async fn xhttp_handle_h2_request(
             h2_respond_status(&mut respond, http::StatusCode::BAD_REQUEST);
             return;
         };
-        let key = format!("{base}\0{session_id}");
-        let mut bridge_rd = register_session(&key, options, handler);
+        let key = session_key(scope, &base, &session_id);
+        let Some(mut bridge_rd) = register_session(&key, options, handler) else {
+            h2_respond_status(&mut respond, http::StatusCode::FORBIDDEN);
+            return;
+        };
         let Some(mut send_stream) = h2_respond_download(&mut respond, options) else {
-            xhttp_sessions().lock().unwrap().remove(&key);
+            remove_session(&key);
             return;
         };
         let mut buf = [0u8; 16 * 1024];
@@ -2797,7 +2857,7 @@ async fn xhttp_handle_h2_request(
             }
         }
         let _ = send_stream.send_data(bytes::Bytes::new(), true);
-        xhttp_sessions().lock().unwrap().remove(&key);
+        remove_session(&key);
         return;
     }
 
@@ -2851,7 +2911,7 @@ async fn xhttp_handle_h2_request(
         return;
     };
 
-    let key = format!("{base}\0{session_id}");
+    let key = session_key(scope, &base, &session_id);
     let Some(session_state) = lookup_session(&key) else {
         h2_respond_status(&mut respond, http::StatusCode::NOT_FOUND);
         return;
@@ -2881,7 +2941,7 @@ async fn xhttp_handle_h2_request(
             packet = collected.lock().unwrap().clone();
         }
         if deliver_packet(&session_state, seq, packet).await.is_err() {
-            xhttp_sessions().lock().unwrap().remove(&key);
+            remove_session(&key);
             h2_respond_status(&mut respond, http::StatusCode::INTERNAL_SERVER_ERROR);
             return;
         }
@@ -2938,6 +2998,7 @@ pub async fn xhttp_serve_h3(
     conn: quinn::Connection,
     options: &XHttpOptions,
     handler: crate::stream::H2StreamHandler,
+    scope: &str,
 ) -> Result<(), CoreError> {
     if options.download_settings.is_some() {
         return Err(msg("xhttp: download_settings is a client-only option"));
@@ -2951,8 +3012,9 @@ pub async fn xhttp_serve_h3(
             Ok(Some(resolver)) => {
                 let options = options.clone();
                 let handler = handler.clone();
+                let scope = scope.to_string();
                 runtime::spawn_scoped(async move {
-                    xhttp_handle_h3_request(resolver, &options, &handler).await;
+                    xhttp_handle_h3_request(resolver, &options, &handler, &scope).await;
                 });
             }
             Ok(None) => return Ok(()),
@@ -3005,6 +3067,7 @@ async fn xhttp_handle_h3_request(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, bytes::Bytes>,
     options: &XHttpOptions,
     handler: &crate::stream::H2StreamHandler,
+    scope: &str,
 ) {
     let Ok((request, stream)) = resolver.resolve_request().await else {
         return;
@@ -3045,10 +3108,13 @@ async fn xhttp_handle_h3_request(
             h3_respond_status(&mut send, http::StatusCode::BAD_REQUEST).await;
             return;
         };
-        let key = format!("{base}\0{session_id}");
-        let mut bridge_rd = register_session(&key, options, handler);
+        let key = session_key(scope, &base, &session_id);
+        let Some(mut bridge_rd) = register_session(&key, options, handler) else {
+            h3_respond_status(&mut send, http::StatusCode::FORBIDDEN).await;
+            return;
+        };
         if !h3_respond_download(&mut send, options).await {
-            xhttp_sessions().lock().unwrap().remove(&key);
+            remove_session(&key);
             return;
         }
         let mut buf = [0u8; 16 * 1024];
@@ -3067,7 +3133,7 @@ async fn xhttp_handle_h3_request(
             }
         }
         let _ = send.finish().await;
-        xhttp_sessions().lock().unwrap().remove(&key);
+        remove_session(&key);
         return;
     }
 
@@ -3121,7 +3187,7 @@ async fn xhttp_handle_h3_request(
         return;
     };
 
-    let key = format!("{base}\0{session_id}");
+    let key = session_key(scope, &base, &session_id);
     let Some(session_state) = lookup_session(&key) else {
         h3_respond_status(&mut send, http::StatusCode::NOT_FOUND).await;
         return;
@@ -3151,7 +3217,7 @@ async fn xhttp_handle_h3_request(
             packet = collected.lock().unwrap().clone();
         }
         if deliver_packet(&session_state, seq, packet).await.is_err() {
-            xhttp_sessions().lock().unwrap().remove(&key);
+            remove_session(&key);
             h3_respond_status(&mut send, http::StatusCode::INTERNAL_SERVER_ERROR).await;
             return;
         }
@@ -3197,8 +3263,9 @@ async fn xhttp_handle_h3_request(
 #[cfg(test)]
 mod version_tests {
     use super::{
-        apply_browser_headers, decide_http_version, effective_version, placed_uplink_data,
-        stream_up_padding, uplink_data_headers, XHttpVersion,
+        apply_browser_headers, decide_http_version, effective_version, lookup_session,
+        placed_uplink_data, register_session, remove_session, session_key, stream_up_padding,
+        uplink_data_headers, XHttpVersion,
     };
     use option::TlsOptions;
 
@@ -3358,6 +3425,29 @@ mod version_tests {
         );
         let bad = vec![("X-Data-0".to_string(), "!!!".to_string())];
         assert!(placed_uplink_data(&options, &bad).is_err());
+    }
+
+    #[test]
+    fn session_registry_isolation_duplicate_and_ttl() {
+        // F-X2: same base+session on two inbound scopes are
+        // independent; duplicate download GET on a live
+        // session is rejected instead of overwriting; idle
+        // entries past the TTL are reaped.
+        let options = option::XHttpOptions::default();
+        let handler: crate::stream::H2StreamHandler =
+            std::sync::Arc::new(|_stream| Box::pin(async {}));
+        let key_a = session_key("in-a", "/xh", "sess-x2");
+        let key_b = session_key("in-b", "/xh", "sess-x2");
+        assert!(register_session(&key_a, &options, &handler).is_some());
+        assert!(register_session(&key_b, &options, &handler).is_some());
+        assert!(register_session(&key_a, &options, &handler).is_none());
+        let session = lookup_session(&key_a).unwrap();
+        *session.last_activity.lock().unwrap() =
+            std::time::Instant::now() - super::SESSION_IDLE_TTL - std::time::Duration::from_secs(1);
+        assert!(lookup_session(&key_a).is_none(), "expired entry reaped");
+        assert!(register_session(&key_a, &options, &handler).is_some());
+        remove_session(&key_a);
+        remove_session(&key_b);
     }
 
     #[test]
