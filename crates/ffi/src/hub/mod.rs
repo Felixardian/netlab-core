@@ -5,7 +5,7 @@
 // opens a session, sends one JSON message per call, and gets
 // responses and events back through a receiver — reimplemented
 // for this kernel's surface: the method set is the former
-// `sbffi_*` functions (see hub_methods.rs), dispatch is
+// `sbffi_*` functions (see hub_methods/), dispatch is
 // synchronous on a per-request thread because the underlying
 // operations block (start/stop/urltest/refresh), and reverse
 // platform calls (protect/openTun/local DNS) stay C callbacks

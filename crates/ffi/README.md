@@ -6,7 +6,14 @@ the Concord ffi crate (`abi`/`callback`/`dart`/`hub` files,
 session semantics reimplemented for this kernel). The former
 89 `sbffi_*` functions are hub methods; the C names remain
 only as a deprecated shim forwarding through the same
-dispatch (see "Compatibility decision" below). Header:
+dispatch (see "Compatibility decision" below). Internal
+layout: `hub/` (session/outbox/dispatch/jsonrpc/registry/
+platform_host/adopted_fd), `hub_methods/` (per-domain method
+arms plus params/finish support), `exports/` (the single
+implementation per method), `service/`
+(lifecycle/engine/hooks/access), plus `abi.rs`, `callback.rs`,
+`dart.rs`, `platform.rs`, `shim.rs` (89 legacy symbols kept).
+Header:
 `include/singbox_ffi.h`. Android adds a thin JNI layer
 (`src/jni/`, android-only) exposing the same hub entries to
 the SBR Kotlin client.

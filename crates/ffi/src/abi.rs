@@ -169,7 +169,7 @@ unsafe impl Sync for SbPlatformCallbacks {}
 // ---------------------------------------------------------------------
 // Hub entry points: the whole host surface. A host registers
 // its platform callbacks once, opens a session (Dart port or
-// C callback), and exchanges JSON messages (hub.rs). These
+// C callback), and exchanges JSON messages (hub/). These
 // are the only non-deprecated exports besides the platform
 // callback types above.
 // ---------------------------------------------------------------------

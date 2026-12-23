@@ -33,3 +33,8 @@ duplicate registration, wrong-kind handles, concurrent
 acquire/retire, repeated destroy, address reuse. Service
 batch verifies stop waiting, callback gate, preview engine,
 protector cleanup. Android device hub verification last.
+
+Status: batches 1-5 implemented as independent commits.
+Method count correction: METHODS has 95 entries (audit said
+93); the table itself is unchanged. Android device hub
+verification remains outstanding.

@@ -27,7 +27,7 @@
 //!   `sbffi_hub_adopt_fd` hands over a TUN descriptor named
 //!   later by the `tun.adoptFd` method.
 //! - Every former `sbffi_*` function is a hub method
-//!   (`hub_methods.rs`); the C names remain only as a
+//!   (`hub_methods/`); the C names remain only as a
 //!   deprecated shim (`shim.rs`) forwarding through the same
 //!   dispatch. Header: `crates/ffi/include/singbox_ffi.h`.
 //! - Android: a thin JNI layer (`src/jni/`,

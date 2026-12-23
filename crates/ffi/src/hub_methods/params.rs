@@ -277,7 +277,7 @@ pub(super) fn base64_decode(text: &str) -> Option<Vec<u8>> {
 // (`service` / `task`); the shim passes its raw pointer in
 // the call context. The raw pointer is only a borrowed
 // token naming a registry entry (see the ownership rules in
-// hub.rs): it is validated through the registry exactly
+// hub/registry.rs): it is validated through the registry exactly
 // like an id, and an unknown, destroyed, or wrong-kind
 // pointer is invalid_argument here — never dereferenced and
 // never freed. Either way the call holds an in-flight slot

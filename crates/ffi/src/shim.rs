@@ -7,7 +7,7 @@
 // removed once no host links them.
 //
 // Handle pointers handed to shim functions are borrowed
-// tokens naming registry entries (hub.rs ownership rules):
+// tokens naming registry entries (hub/registry.rs ownership rules):
 // dispatch validates them through the registry, so unknown,
 // destroyed, or wrong-kind pointers error instead of being
 // dereferenced or freed.
