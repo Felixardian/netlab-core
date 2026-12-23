@@ -270,6 +270,7 @@ impl Engine {
                         bind,
                         tls,
                         &["hysteria"],
+                        true,
                         quic,
                         None,
                         (!obfs.is_empty()).then_some(obfs.as_str()),
@@ -368,7 +369,7 @@ impl Engine {
                             None => demuxed,
                         };
                         let server_config =
-                            quic_server::quic_server_config(tls, &["h3"], quic, &congestion)?;
+                            quic_server::quic_server_config(tls, &["h3"], quic, &congestion, true)?;
                         let endpoint = quic_server::quic_endpoint_with_socket(
                             socket_stack,
                             server_config.clone(),
@@ -389,6 +390,7 @@ impl Engine {
                                 bind,
                                 tls,
                                 &["h3"],
+                                true,
                                 quic,
                                 obfs,
                                 None,
@@ -422,9 +424,11 @@ impl Engine {
             InboundKind::Tuic {
                 users,
                 congestion_control,
+                auth_timeout,
+                zero_rtt_handshake,
+                heartbeat,
                 tls,
                 quic,
-                ..
             } => {
                 let tls = tls
                     .as_ref()
@@ -437,6 +441,7 @@ impl Engine {
                         bind,
                         tls,
                         &["h3"],
+                        *zero_rtt_handshake,
                         quic,
                         None,
                         None,
@@ -453,6 +458,18 @@ impl Engine {
                     quic_server::TuicServerParams {
                         users: users.clone(),
                         udp_timeout,
+                        // sing-quic tuic/service.go defaults:
+                        // AuthTimeout 3s, Heartbeat 10s (0 = default).
+                        auth_timeout: auth_timeout
+                            .as_deref()
+                            .and_then(option::parse_duration)
+                            .filter(|d| !d.is_zero())
+                            .unwrap_or(std::time::Duration::from_secs(3)),
+                        heartbeat: heartbeat
+                            .as_deref()
+                            .and_then(option::parse_duration)
+                            .filter(|d| !d.is_zero())
+                            .unwrap_or(std::time::Duration::from_secs(10)),
                     },
                 ));
                 Ok(addr)
@@ -477,6 +494,7 @@ impl Engine {
                             bind,
                             tls,
                             &["h3"],
+                            true,
                             &option::QuicOptions::default(),
                             None,
                             None,
@@ -517,6 +535,7 @@ impl Engine {
                         bind,
                         tls,
                         &["h3"],
+                        true,
                         quic,
                         None,
                         None,
@@ -662,6 +681,7 @@ impl Engine {
                         bind,
                         tls,
                         &["h3"],
+                        true,
                         &quic,
                         None,
                         None,
@@ -755,6 +775,7 @@ impl Engine {
                         bind,
                         tls,
                         &["h3"],
+                        true,
                         &option::QuicOptions::default(),
                         None,
                         None,

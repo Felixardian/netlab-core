@@ -106,6 +106,7 @@ pub async fn quic_endpoint(
     tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
     quic: &option::QuicOptions,
+    allow_early_data: bool,
     obfs_password: Option<&str>,
     xplus_password: Option<&str>,
     congestion: &str,
@@ -116,6 +117,7 @@ pub async fn quic_endpoint(
         tls,
         default_alpn,
         quic,
+        allow_early_data,
         obfs_password,
         xplus_password,
         congestion,
@@ -133,12 +135,13 @@ pub async fn quic_endpoint_and_config(
     tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
     quic: &option::QuicOptions,
+    allow_early_data: bool,
     obfs_password: Option<&str>,
     xplus_password: Option<&str>,
     congestion: &str,
     gecko: Option<(usize, usize)>,
 ) -> Result<(quinn::Endpoint, quinn::ServerConfig), CoreError> {
-    let server_config = quic_server_config(tls, default_alpn, quic, congestion)?;
+    let server_config = quic_server_config(tls, default_alpn, quic, congestion, allow_early_data)?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match (obfs_password, xplus_password) {
         (Some(password), _) => Arc::new(quic::quic::SalamanderSocket::new(
             Arc::new(quic::quic::UdpSocketWrapper(Arc::new(
@@ -187,6 +190,7 @@ pub fn quic_server_config(
     default_alpn: &[&str],
     quic: &option::QuicOptions,
     congestion: &str,
+    allow_early_data: bool,
 ) -> Result<quinn::ServerConfig, CoreError> {
     if tls.kernel_tx || tls.kernel_rx {
         return Err(msg(
@@ -207,7 +211,11 @@ pub fn quic_server_config(
         return Ok(server_config);
     }
     let mut config = (*tls::tls::tls_server_config(tls, default_alpn)?).clone();
-    config.max_early_data_size = u32::MAX;
+    // 0-RTT acceptance is per-protocol (quic-go Allow0RTT):
+    // tuic zero_rtt_handshake, naive/http h3 always; hy2/hy1/
+    // v2rayquic/xhttp never. rustls max_early_data_size=0
+    // rejects early data and issues no 0-RTT-capable ticket.
+    config.max_early_data_size = if allow_early_data { u32::MAX } else { 0 };
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config))
         .map_err(|e| msg(format!("quic server tls: {e}")))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -1319,6 +1327,11 @@ async fn hy1_stream(
 pub struct TuicServerParams {
     pub users: Vec<option::NamedUser>,
     pub udp_timeout: std::time::Duration,
+    /// sing-quic tuic/service.go AuthTimeout (default 3s).
+    pub auth_timeout: std::time::Duration,
+    /// sing-quic tuic/service.go Heartbeat (default 10s):
+    /// server sends heartbeat datagrams at this interval.
+    pub heartbeat: std::time::Duration,
 }
 
 pub async fn serve_tuic(
@@ -1349,6 +1362,43 @@ async fn tuic_connection(
         .await
         .map_err(|e| msg(format!("tuic accept: {e}")))?;
     let auth = Arc::new(tokio::sync::Mutex::new(None::<Option<String>>));
+    // handleAuthTimeout: close when authenticate never arrives.
+    {
+        let conn = conn.clone();
+        let auth = auth.clone();
+        let auth_timeout = params.auth_timeout;
+        runtime::spawn_scoped(async move {
+            tokio::time::sleep(auth_timeout).await;
+            if auth.lock().await.is_none() {
+                conn.close(
+                    quinn::VarInt::from_u64(0).unwrap(),
+                    b"authentication timeout",
+                );
+            }
+        });
+    }
+    // loopHeartbeats: server heartbeat datagrams.
+    {
+        let conn = conn.clone();
+        let heartbeat = params.heartbeat;
+        runtime::spawn_scoped(async move {
+            let mut ticker = tokio::time::interval(heartbeat);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if conn
+                            .send_datagram(bytes::Bytes::from_static(&[5, 4]))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ = conn.closed() => break,
+                }
+            }
+        });
+    }
     // Datagrams: heartbeat [5,4] and packet UDP [5,2,...].
     {
         let engine = engine.clone();
@@ -1523,6 +1573,7 @@ async fn tuic_connection(
         let engine = engine.clone();
         let tag = tag.to_string();
         let auth = auth.clone();
+        let auth_timeout = params.auth_timeout;
         runtime::spawn_scoped(async move {
             let mut header = [0u8; 2];
             if recv.read_exact(&mut header).await.is_err() {
@@ -1539,7 +1590,8 @@ async fn tuic_connection(
             // must never relay (F-Q1).
             let mut auth_user = None;
             let mut authenticated = false;
-            for _ in 0..50 {
+            let deadline = tokio::time::Instant::now() + auth_timeout;
+            while tokio::time::Instant::now() < deadline {
                 {
                     let guard = auth.lock().await;
                     if let Some(user) = &*guard {

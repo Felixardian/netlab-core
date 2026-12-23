@@ -1461,6 +1461,7 @@ async fn stage5_corners_explicit_errors() {
         &["h3"],
         &option::QuicOptions::default(),
         "",
+        false,
     )
     .unwrap_err()
     .to_string();
