@@ -12,10 +12,6 @@ path = "src/lib.rs"
 common = { path = "../common", package = "sing-box-common" }
 runtime = { path = "../runtime", package = "sing-box-runtime" }
 net = { path = "../net", package = "sing-box-net" }
-# Transitional (Phase 3 audit §3/§4): option configuration
-# types (HttpClient/HttpClientRef) are consumed directly
-# until the Builder conversion; registered, not hidden.
-option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 tls = { path = "../tls", package = "sing-box-tls" }
 quic = { path = "../quic", package = "sing-box-quic" }
@@ -29,3 +25,6 @@ quinn = { workspace = true }
 h3 = { workspace = true }
 h3-quinn = { workspace = true }
 rustls = { workspace = true }
+
+[dev-dependencies]
+option = { path = "../option", package = "sing-box-option" }

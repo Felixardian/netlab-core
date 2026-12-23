@@ -7,6 +7,7 @@ pub mod dialer;
 pub mod error;
 pub mod flow;
 pub mod headers;
+pub mod http_client_options;
 pub mod inbound;
 pub mod local_dns;
 pub mod log;
@@ -28,6 +29,7 @@ pub use addr::{
 pub use buffer_profile::{BufferProfile, ProfileParams};
 pub use error::{is_closed_or_canceled, msg, CoreError};
 pub use headers::sanitize_h2_headers;
+pub use http_client_options::{HttpClient, HttpClientRef};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
 pub use log::{instance_log_tag, Level as LogLevel, LogEntry, LogSink, Logger};
 pub use netns_options::{

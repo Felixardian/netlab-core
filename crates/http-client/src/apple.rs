@@ -40,7 +40,7 @@ pub(crate) fn validate_apple_client(client: &HttpClient) -> Result<(), CoreError
     if client
         .connection_rotation_interval
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .is_some_and(|d| !d.is_zero())
     {
         return Err(msg(
@@ -65,7 +65,7 @@ pub(crate) fn validate_apple_client(client: &HttpClient) -> Result<(), CoreError
     Ok(())
 }
 
-fn validate_apple_tls(tls: &option::TlsOptions) -> Result<(), CoreError> {
+fn validate_apple_tls(tls: &common::TlsOptions) -> Result<(), CoreError> {
     let unsupported = |what: &str| msg(format!("{what} is unsupported in Apple HTTP engine"));
     if !tls.engine.is_empty() {
         return Err(unsupported("tls.engine"));

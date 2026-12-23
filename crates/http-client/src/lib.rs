@@ -48,7 +48,7 @@
 
 use adapter::HttpClientContext;
 use common::{msg, split_host_port, BoxStream, CoreError, Target, UdpAddr};
-use option::{HttpClient, HttpClientRef};
+use common::{HttpClient, HttpClientRef};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -76,9 +76,9 @@ pub(crate) fn extend_body_capped(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(),
 // HttpClientState, moved whole. The engine assembles it:
 // state + configured clients/default tag are passed in,
 // dial/detour/DNS/log go through the adapter
-// HttpClientContext narrow contract, and option
-// configuration types are a registered transitional
-// dependency. No reverse dependency on the engine.
+// HttpClientContext narrow contract; the client
+// declaration is the common stable type (Builder B3).
+// No reverse dependency on the engine.
 mod apple;
 mod exchange;
 mod h2_h3_helpers;

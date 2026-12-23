@@ -144,7 +144,7 @@ pub(crate) async fn http2_round_trip_inner(
                     .quic
                     .keep_alive_period
                     .as_deref()
-                    .and_then(option::parse_duration)
+                    .and_then(common::parse_duration)
                     .filter(|d| !d.is_zero());
                 let ping_pong = connection.ping_pong();
                 let (ping_pong, probe) = if keep_alive_period.is_some() {
@@ -183,7 +183,7 @@ pub(crate) async fn http2_round_trip_inner(
                         .quic
                         .idle_timeout
                         .as_deref()
-                        .and_then(option::parse_duration)
+                        .and_then(common::parse_duration)
                         .filter(|d| !d.is_zero())
                         .unwrap_or(Duration::from_secs(15));
                     let shared = transport.shared.clone();

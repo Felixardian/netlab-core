@@ -1,8 +1,8 @@
 //! Manager resolution (common/httpclient/manager.go):
 //! moved from the engine in Phase 3b; the engine injects
 //! its state, the adapter HttpClientContext and the
-//! configured clients/default tag (option types are a
-//! registered transitional dependency).
+//! configured clients/default tag (common stable types,
+//! Builder B3).
 
 #[allow(unused_imports)]
 use super::*;

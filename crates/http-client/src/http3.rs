@@ -261,7 +261,7 @@ pub(crate) async fn http3_dial(
         .quic
         .idle_timeout
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
     {
         transport_config.max_idle_timeout(Some(
@@ -272,7 +272,7 @@ pub(crate) async fn http3_dial(
         .quic
         .keep_alive_period
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
     {
         transport_config.keep_alive_interval(Some(keep_alive));
@@ -382,7 +382,7 @@ pub(crate) async fn http3_dial(
     // dialer connect timeout (default 5s).
     // Explicit zero means unset (official `> 0` rule), not an
     // immediate timeout.
-    let handshake_timeout = option::parse_duration(&tls.handshake_timeout)
+    let handshake_timeout = common::parse_duration(&tls.handshake_timeout)
         .filter(|timeout| !timeout.is_zero())
         .or(client.dialer.connect_timeout)
         .unwrap_or(Duration::from_secs(5));

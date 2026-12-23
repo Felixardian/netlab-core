@@ -195,7 +195,7 @@ pub(crate) async fn http_round_trip(
     if let Some(interval) = client
         .connection_rotation_interval
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
     {
         transport.shared.rotate_if_due(interval, Instant::now());
