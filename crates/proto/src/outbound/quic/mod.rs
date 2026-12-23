@@ -187,6 +187,15 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
         ));
         t.keep_alive_interval(Some(Duration::from_secs(10)));
     }
+    if !p.hy2_defaults {
+        // quic::DEFAULT_*_RECEIVE_WINDOW: static equivalent
+        // of official quic-go flow-control auto-tuning
+        // ceilings (perf B3); user values below override.
+        t.stream_receive_window(
+            quinn::VarInt::from_u64(quic::DEFAULT_STREAM_RECEIVE_WINDOW).unwrap(),
+        );
+        t.receive_window(quinn::VarInt::from_u64(quic::DEFAULT_CONNECTION_RECEIVE_WINDOW).unwrap());
+    }
     // sing-quic quic.go ApplyQUICOptions.
     if let Some(w) = p.quic.stream_receive_window.filter(|w| *w > 0) {
         t.stream_receive_window(
@@ -859,5 +868,60 @@ mod tests {
             !Arc::ptr_eq(&first, &changed),
             "changed server must rebuild the TLS config"
         );
+    }
+
+    #[test]
+    fn default_receive_windows_match_official_autotune_ceilings() {
+        // Perf B3: non-hy2 defaults are the official quic-go
+        // auto-tuning ceilings (6 MiB stream / 15 MiB
+        // connection), not quinn's 1,250,000-byte stream
+        // default with an unbounded connection window.
+        // quinn TransportConfig has setters only; Debug
+        // rendering carries the applied values.
+        let tls: &'static TlsOptions = Box::leak(Box::new(TlsOptions::default()));
+        let params = |quic: QuicOptions, hy2_defaults: bool| DialParams {
+            server: "example.com",
+            server_port: 443,
+            domain_resolver: None,
+            tls,
+            quic: Box::leak(Box::new(quic)),
+            salamander_password: None,
+            xplus_password: None,
+            server_ports: &[],
+            hop_interval: None,
+            hop_interval_max: None,
+            gecko: None,
+            default_alpn: Some("h3"),
+            congestion: "",
+            brutal_bps: 0,
+            brutal_debug: false,
+            logger: None,
+            log_tag: String::new(),
+            detour: None,
+            hy2_defaults,
+            early_data: false,
+        };
+        let debug = format!(
+            "{:?}",
+            transport_config(&params(QuicOptions::default(), false)).unwrap()
+        );
+        assert!(debug.contains("stream_receive_window: 6291456"), "{debug}");
+        assert!(debug.contains("receive_window: 15728640"), "{debug}");
+        // User-configured windows still override the defaults.
+        let user = QuicOptions {
+            stream_receive_window: Some(1_048_576),
+            connection_receive_window: Some(2_097_152),
+            ..Default::default()
+        };
+        let debug = format!("{:?}", transport_config(&params(user, false)).unwrap());
+        assert!(debug.contains("stream_receive_window: 1048576"), "{debug}");
+        assert!(debug.contains("receive_window: 2097152"), "{debug}");
+        // Hysteria2 keeps its official 8 MiB / 20 MiB defaults.
+        let debug = format!(
+            "{:?}",
+            transport_config(&params(QuicOptions::default(), true)).unwrap()
+        );
+        assert!(debug.contains("stream_receive_window: 8388608"), "{debug}");
+        assert!(debug.contains("receive_window: 20971520"), "{debug}");
     }
 }

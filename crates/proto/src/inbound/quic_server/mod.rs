@@ -57,6 +57,15 @@ fn server_transport_base(quic: &common::QuicOptions) -> Result<quinn::TransportC
         .filter(|d| !d.is_zero())
         .unwrap_or(std::time::Duration::from_secs(10));
     t.keep_alive_interval(Some(keep_alive));
+    // quic::DEFAULT_*_RECEIVE_WINDOW: static equivalent of
+    // official quic-go flow-control auto-tuning ceilings
+    // (perf B3); user values below override. Bounds total
+    // receive buffering across the 1024-stream limit,
+    // where quinn's connection window is unbounded.
+    t.stream_receive_window(
+        quinn::VarInt::from_u64(::quic::DEFAULT_STREAM_RECEIVE_WINDOW).unwrap(),
+    );
+    t.receive_window(quinn::VarInt::from_u64(::quic::DEFAULT_CONNECTION_RECEIVE_WINDOW).unwrap());
     if let Some(w) = quic.stream_receive_window.filter(|w| *w > 0) {
         if let Ok(v) = quinn::VarInt::from_u64(w) {
             t.stream_receive_window(v);
@@ -369,6 +378,21 @@ mod qpack_tests {
         assert!(debug.contains("keep_alive_interval: Some(3s)"), "{debug}");
         assert!(debug.contains("initial_mtu: 1400"), "{debug}");
         assert!(debug.contains("mtu_discovery_config: None"), "{debug}");
+        // Perf B3: unset windows default to the official
+        // quic-go auto-tuning ceilings, bounding receive
+        // buffering where quinn's connection window is
+        // unbounded.
+        assert!(debug.contains("stream_receive_window: 6291456"), "{debug}");
+        assert!(debug.contains("receive_window: 15728640"), "{debug}");
+        // User-configured windows still override.
+        let user = common::QuicOptions {
+            stream_receive_window: Some(1_048_576),
+            connection_receive_window: Some(2_097_152),
+            ..Default::default()
+        };
+        let debug = format!("{:?}", server_transport_base(&user).unwrap());
+        assert!(debug.contains("stream_receive_window: 1048576"), "{debug}");
+        assert!(debug.contains("receive_window: 2097152"), "{debug}");
         let bad = common::QuicOptions {
             initial_packet_size: 1000,
             ..Default::default()
