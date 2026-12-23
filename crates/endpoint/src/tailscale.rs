@@ -858,6 +858,21 @@ impl adapter::PacketConnection for LeasePacketConn {
     fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
         self.inner.recv_from()
     }
+    fn send_batch<'a>(
+        &'a self,
+        packets: &'a [(UdpAddr, Vec<u8>)],
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        self.inner.send_batch(packets)
+    }
+    fn recv_batch<'a>(
+        &'a self,
+        max: usize,
+    ) -> adapter::BoxFuture<'a, Result<Vec<(UdpAddr, Vec<u8>)>, CoreError>> {
+        self.inner.recv_batch(max)
+    }
+    fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
+        self.inner.try_recv_from()
+    }
 }
 
 // ----------------------------------------------------------------

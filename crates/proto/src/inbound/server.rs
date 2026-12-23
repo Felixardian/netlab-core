@@ -1239,7 +1239,8 @@ pub async fn handle_uot_server(
     let destination = read_socksaddr(&mut stream).await?;
     let bound = is_connect || version == 1;
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+    let (reply_tx, mut reply_rx) =
+        tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
     // Session supervisor: both helper tasks are registered
     // in one JoinSet and reaped when the main loop exits,
     // instead of relying on channel/duplex closure alone.
@@ -2603,7 +2604,8 @@ pub async fn serve_shadowsocks_udp(
             adapter::record_ss_udp_concurrency_dropped();
             continue;
         };
-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+        let (reply_tx, mut reply_rx) =
+            tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
         {
             let socket = socket.clone();
             runtime::spawn_scoped(async move {
@@ -2710,7 +2712,8 @@ pub async fn serve_shadowsocks_udp_dynamic(
             adapter::record_ss_udp_concurrency_dropped();
             continue;
         };
-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+        let (reply_tx, mut reply_rx) =
+            tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
         {
             let socket = socket.clone();
             let tracker = tracker.clone();
@@ -2871,7 +2874,8 @@ async fn handle_vless_udp(
     let magic = dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
     let xudp = dst.host == "v1.mux.cool";
     let (rd, mut wr) = tokio::io::split(stream);
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+    let (reply_tx, mut reply_rx) =
+        tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
     let bound = dst.clone();
     // The writer must not outlive the read loop: the engine
     // NAT session keeps a reply-sender clone for the whole
@@ -3077,7 +3081,8 @@ pub async fn handle_trojan(
         0x03 => {
             // CommandUDP: socksaddr + len + CRLF + payload frames.
             let (rd, mut wr) = tokio::io::split(stream);
-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+            let (reply_tx, mut reply_rx) =
+                tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
             runtime::spawn_scoped(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
                     let mut frame = common::socksaddr(&src.host, src.port);
@@ -3197,7 +3202,8 @@ pub async fn handle_vmess(
             let magic =
                 dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
             let xudp = dst.host == "v1.mux.cool";
-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+            let (reply_tx, mut reply_rx) =
+                tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
             let pump_engine = engine.clone();
             let pump_tag = tag.to_string();
             runtime::spawn_scoped(async move {
@@ -3639,7 +3645,8 @@ async fn anytls_uot(
         }
     };
     let connect_dst: Option<UdpAddr> = is_connect.then_some(destination);
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+    let (reply_tx, mut reply_rx) =
+        tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
     {
         let writer = writer.clone();
         let connect_dst = connect_dst.clone();
@@ -4058,7 +4065,8 @@ pub async fn handle_cns(
         .await?;
     if udp {
         let packet = crate::outbound::cns::cns_packet(stream, password);
-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+        let (reply_tx, mut reply_rx) =
+            tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
         {
             let packet = packet.clone();
             runtime::spawn_scoped(async move {

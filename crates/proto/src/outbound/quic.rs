@@ -436,7 +436,7 @@ async fn make_endpoint(
             // hy2/tuic egress on the wrong interface whenever the
             // node or route pinned one.
             let socket = net::bind_udp_std(local)?;
-            Arc::new(StdUdpSocket(tokio::net::UdpSocket::from_std(socket)?))
+            Arc::new(StdUdpSocket::new(tokio::net::UdpSocket::from_std(socket)?))
         }
     };
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(password) = p.salamander_password {
@@ -480,28 +480,26 @@ fn random_port_offset() -> usize {
     u16::from_le_bytes(byte) as usize
 }
 
-/// tokio UdpSocket as quinn AsyncUdpSocket (no obfs).
+/// tokio UdpSocket as quinn AsyncUdpSocket (no obfs):
+/// delegates to the quic crate's batch socket
+/// (recvmmsg receive, UDP_SEGMENT transmit).
 #[derive(Debug)]
-pub struct StdUdpSocket(pub tokio::net::UdpSocket);
+pub struct StdUdpSocket(pub Arc<quic::quic::UdpSocketWrapper>);
+
+impl StdUdpSocket {
+    pub fn new(socket: tokio::net::UdpSocket) -> Self {
+        Self(Arc::new(quic::quic::UdpSocketWrapper::new(Arc::new(
+            socket,
+        ))))
+    }
+}
 
 impl quinn::AsyncUdpSocket for StdUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
-        #[derive(Debug)]
-        struct Poller(Arc<StdUdpSocket>);
-        impl quinn::UdpPoller for Poller {
-            fn poll_writable(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                self.0 .0.poll_send_ready(cx)
-            }
-        }
-        Box::pin(Poller(self))
+        self.0.clone().create_io_poller()
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
-        self.0
-            .try_send_to(transmit.contents, transmit.destination)?;
-        Ok(())
+        self.0.try_send(transmit)
     }
     fn poll_recv(
         &self,
@@ -509,25 +507,16 @@ impl quinn::AsyncUdpSocket for StdUdpSocket {
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        let mut read_buf = tokio::io::ReadBuf::new(&mut bufs[0]);
-        match self.0.poll_recv_from(cx, &mut read_buf) {
-            std::task::Poll::Ready(Ok(addr)) => {
-                let len = read_buf.filled().len();
-                meta[0] = quinn::udp::RecvMeta {
-                    addr,
-                    len,
-                    stride: len,
-                    ecn: None,
-                    dst_ip: None,
-                };
-                std::task::Poll::Ready(Ok(1))
-            }
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
+        self.0.poll_recv(cx, bufs, meta)
     }
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.0.local_addr()
+    }
+    fn max_transmit_segments(&self) -> usize {
+        self.0.max_transmit_segments()
+    }
+    fn max_receive_segments(&self) -> usize {
+        self.0.max_receive_segments()
     }
 }
 
@@ -826,7 +815,7 @@ async fn hysteria2_conn(
         let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
         client_config.transport_config(Arc::new(transport_config(&dial)?));
         let base: Arc<dyn quinn::AsyncUdpSocket> =
-            Arc::new(quic::quic::UdpSocketWrapper(realm_dial.socket));
+            Arc::new(quic::quic::UdpSocketWrapper::new(realm_dial.socket));
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
             if let Some(password) = dial.salamander_password {
                 Arc::new(SalamanderSocket::new(

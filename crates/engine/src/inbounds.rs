@@ -357,7 +357,7 @@ impl Engine {
                         let demux = transport::realm::RealmDemux::new(64);
                         let demuxed: Arc<dyn quinn::AsyncUdpSocket> =
                             Arc::new(transport::realm::RealmSocket {
-                                inner: Arc::new(quic::quic::UdpSocketWrapper(socket.clone())),
+                                inner: Arc::new(quic::quic::UdpSocketWrapper::new(socket.clone())),
                                 demux: demux.clone(),
                             });
                         let socket_stack: Arc<dyn quinn::AsyncUdpSocket> = match obfs {
@@ -964,86 +964,93 @@ impl Engine {
         // tasks).
         let gate = Arc::new(runtime::UdpGate::new(256));
         runtime::spawn_scoped(async move {
-            let mut buf = vec![0u8; 65536];
+            // Batch receive (recvmmsg + origdst control):
+            // one syscall drains a burst, slots reused.
+            let mut recv_batch = net::UdpRecvBatch::new();
+            let mut datagrams: Vec<(SocketAddr, SocketAddr, Vec<u8>)> = Vec::new();
             loop {
-                let (n, source, original) = match net::recv_tproxy_udp(&socket, &mut buf).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        engine.log_tagged(
-                            common::LogLevel::Warn,
-                            &engine.inbound_log_tag(&tag),
-                            format!("tproxy udp recv error: {e}"),
-                        );
-                        continue;
-                    }
-                };
-                let Some(permit) = runtime::udp_dispatch_permit(&gate) else {
+                datagrams.clear();
+                if let Err(e) = recv_batch
+                    .recv_batch_tproxy(&socket, 64, &mut datagrams)
+                    .await
+                {
+                    engine.log_tagged(
+                        common::LogLevel::Warn,
+                        &engine.inbound_log_tag(&tag),
+                        format!("tproxy udp recv error: {e}"),
+                    );
                     continue;
-                };
-                let payload = buf[..n].to_vec();
-                let engine = engine.clone();
-                let tag = tag.clone();
-                let listen_dialer = listen_dialer.clone();
-                runtime::spawn_scoped(async move {
-                    let _permit = permit;
-                    let (reply_tx, mut reply_rx) =
-                        tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(64);
-                    // Write-back from each reply's actual source:
-                    // an endpoint-independent session serves many
-                    // destinations through one return channel, so
-                    // binding only the first packet's original
-                    // destination would spoof every later reply
-                    // with the first target's address.
-                    let engine_log = engine.clone();
-                    let log_tag = engine_log.inbound_log_tag(&tag);
+                }
+                for (source, original, payload) in datagrams.drain(..) {
+                    let Some(permit) = runtime::udp_dispatch_permit(&gate) else {
+                        continue;
+                    };
+                    let engine = engine.clone();
+                    let tag = tag.clone();
+                    let listen_dialer = listen_dialer.clone();
                     runtime::spawn_scoped(async move {
-                        let mut writebacks: HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> =
-                            HashMap::new();
-                        while let Some((src, data)) = reply_rx.recv().await {
-                            let Some(src_ip) = src.ip() else {
-                                engine_log.log_tagged(
-                                    common::LogLevel::Warn,
-                                    &log_tag,
-                                    "tproxy udp reply without IP source dropped".to_string(),
-                                );
-                                continue;
-                            };
-                            let reply_source = SocketAddr::new(src_ip, src.port);
-                            if let std::collections::hash_map::Entry::Vacant(entry) =
-                                writebacks.entry(reply_source)
-                            {
-                                match net::bind_tproxy_writeback(reply_source, &listen_dialer) {
-                                    Ok(socket) => {
-                                        entry.insert(Arc::new(socket));
-                                    }
-                                    Err(e) => {
-                                        engine_log.log_tagged(
-                                            common::LogLevel::Warn,
-                                            &log_tag,
-                                            format!("tproxy udp writeback bind error: {e}"),
-                                        );
-                                        continue;
+                        let _permit = permit;
+                        let (reply_tx, mut reply_rx) =
+                            tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(
+                                adapter::UDP_REPLY_QUEUE_CAPACITY,
+                            );
+                        // Write-back from each reply's actual source:
+                        // an endpoint-independent session serves many
+                        // destinations through one return channel, so
+                        // binding only the first packet's original
+                        // destination would spoof every later reply
+                        // with the first target's address.
+                        let engine_log = engine.clone();
+                        let log_tag = engine_log.inbound_log_tag(&tag);
+                        runtime::spawn_scoped(async move {
+                            let mut writebacks: HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> =
+                                HashMap::new();
+                            while let Some((src, data)) = reply_rx.recv().await {
+                                let Some(src_ip) = src.ip() else {
+                                    engine_log.log_tagged(
+                                        common::LogLevel::Warn,
+                                        &log_tag,
+                                        "tproxy udp reply without IP source dropped".to_string(),
+                                    );
+                                    continue;
+                                };
+                                let reply_source = SocketAddr::new(src_ip, src.port);
+                                if let std::collections::hash_map::Entry::Vacant(entry) =
+                                    writebacks.entry(reply_source)
+                                {
+                                    match net::bind_tproxy_writeback(reply_source, &listen_dialer) {
+                                        Ok(socket) => {
+                                            entry.insert(Arc::new(socket));
+                                        }
+                                        Err(e) => {
+                                            engine_log.log_tagged(
+                                                common::LogLevel::Warn,
+                                                &log_tag,
+                                                format!("tproxy udp writeback bind error: {e}"),
+                                            );
+                                            continue;
+                                        }
                                     }
                                 }
+                                if let Some(socket) = writebacks.get(&reply_source) {
+                                    let _ = socket.send_to(&data, source).await;
+                                }
                             }
-                            if let Some(socket) = writebacks.get(&reply_source) {
-                                let _ = socket.send_to(&data, source).await;
-                            }
-                        }
+                        });
+                        let dst = common::UdpAddr::new(original.ip().to_string(), original.port());
+                        let _ = server::forward_udp(
+                            &(engine as Arc<dyn DialContext>),
+                            &tag,
+                            source,
+                            &dst,
+                            &payload,
+                            udp_timeout,
+                            adapter::ReplySink::Channel(reply_tx),
+                            None,
+                        )
+                        .await;
                     });
-                    let dst = common::UdpAddr::new(original.ip().to_string(), original.port());
-                    let _ = server::forward_udp(
-                        &(engine as Arc<dyn DialContext>),
-                        &tag,
-                        source,
-                        &dst,
-                        &payload,
-                        udp_timeout,
-                        adapter::ReplySink::Channel(reply_tx),
-                        None,
-                    )
-                    .await;
-                });
+                }
             }
         });
         Ok(addr)
@@ -1127,54 +1134,66 @@ impl Engine {
         let udp_timeout = listen.udp_timeout_duration();
         let gate = Arc::new(runtime::UdpGate::new(256));
         runtime::spawn_scoped(async move {
-            let mut buf = vec![0u8; 65536];
+            // Batch receive (recvmmsg on Linux/Android):
+            // one syscall drains a burst; slots and the
+            // batch vec are reused across iterations.
+            let mut recv_batch = net::UdpRecvBatch::new();
+            let mut datagrams: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
             loop {
-                let Ok((n, source)) = socket.recv_from(&mut buf).await else {
-                    break;
-                };
-                // Bounded concurrency (was serial: one slow
-                // forward stalled every later packet) under
-                // the same unified gate as tproxy/SS-dynamic.
-                let Some(permit) = runtime::udp_dispatch_permit(&gate) else {
-                    continue;
-                };
-                let payload = buf[..n].to_vec();
-                let dst = common::UdpAddr {
-                    host: override_address
-                        .clone()
-                        .unwrap_or_else(|| addr.ip().to_string()),
-                    port: if override_port != 0 {
-                        override_port
-                    } else {
-                        addr.port()
-                    },
-                };
-                let (reply_tx, mut reply_rx) =
-                    tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(16);
+                datagrams.clear();
+                if recv_batch
+                    .recv_batch(&socket, 64, &mut datagrams)
+                    .await
+                    .is_err()
                 {
-                    let socket = socket.clone();
+                    break;
+                }
+                for (source, payload) in datagrams.drain(..) {
+                    // Bounded concurrency (was serial: one slow
+                    // forward stalled every later packet) under
+                    // the same unified gate as tproxy/SS-dynamic.
+                    let Some(permit) = runtime::udp_dispatch_permit(&gate) else {
+                        continue;
+                    };
+                    let dst = common::UdpAddr {
+                        host: override_address
+                            .clone()
+                            .unwrap_or_else(|| addr.ip().to_string()),
+                        port: if override_port != 0 {
+                            override_port
+                        } else {
+                            addr.port()
+                        },
+                    };
+                    let (reply_tx, mut reply_rx) =
+                        tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(
+                            adapter::UDP_REPLY_QUEUE_CAPACITY,
+                        );
+                    {
+                        let socket = socket.clone();
+                        runtime::spawn_scoped(async move {
+                            while let Some((_src, data)) = reply_rx.recv().await {
+                                let _ = socket.send_to(&data, source).await;
+                            }
+                        });
+                    }
+                    let engine = engine.clone();
+                    let tag = tag.clone();
                     runtime::spawn_scoped(async move {
-                        while let Some((_src, data)) = reply_rx.recv().await {
-                            let _ = socket.send_to(&data, source).await;
-                        }
+                        let _permit = permit;
+                        let _ = server::forward_udp(
+                            &engine,
+                            &tag,
+                            source,
+                            &dst,
+                            &payload,
+                            udp_timeout,
+                            adapter::ReplySink::Channel(reply_tx),
+                            None,
+                        )
+                        .await;
                     });
                 }
-                let engine = engine.clone();
-                let tag = tag.clone();
-                runtime::spawn_scoped(async move {
-                    let _permit = permit;
-                    let _ = server::forward_udp(
-                        &engine,
-                        &tag,
-                        source,
-                        &dst,
-                        &payload,
-                        udp_timeout,
-                        adapter::ReplySink::Channel(reply_tx),
-                        None,
-                    )
-                    .await;
-                });
             }
         });
         Ok(addr)

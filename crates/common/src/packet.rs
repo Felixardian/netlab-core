@@ -43,6 +43,28 @@ pub trait PacketConnection: Send + Sync {
     fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
         None
     }
+    /// Batch receive: wait for one datagram, then drain
+    /// up to `max` already-queued ones without waiting.
+    /// Default composes recv_from + try_recv_from; the
+    /// direct socket conn overrides with one recvmmsg
+    /// (Linux/Android) so a burst costs one syscall.
+    /// Returns at least one datagram or an error.
+    #[allow(clippy::type_complexity)]
+    fn recv_batch<'a>(
+        &'a self,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<(UdpAddr, Vec<u8>)>, CoreError>> {
+        Box::pin(async move {
+            let mut batch = vec![self.recv_from().await?];
+            while batch.len() < max.max(1) {
+                match self.try_recv_from() {
+                    Some(Ok(pair)) => batch.push(pair),
+                    _ => break,
+                }
+            }
+            Ok(batch)
+        })
+    }
 }
 
 /// Route-options `udp_connect` wrapper (route/conn.go
@@ -102,6 +124,30 @@ impl PacketConnection for ConnectedPacket {
                 None => return Some(Ok((self.destination.clone(), payload))),
             }
         }
+    }
+    fn recv_batch<'a>(
+        &'a self,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<(UdpAddr, Vec<u8>)>, CoreError>> {
+        Box::pin(async move {
+            loop {
+                let batch = self.inner.recv_batch(max).await?;
+                let kept: Vec<(UdpAddr, Vec<u8>)> = batch
+                    .into_iter()
+                    .filter_map(|(source, payload)| match self.destination.ip() {
+                        Some(ip) => (source.ip() == Some(ip)
+                            && source.port == self.destination.port)
+                            .then_some((source, payload)),
+                        None => Some((self.destination.clone(), payload)),
+                    })
+                    .collect();
+                if !kept.is_empty() {
+                    return Ok(kept);
+                }
+                // Whole batch was other peers: connected
+                // filtering drops it and waits again.
+            }
+        })
     }
     fn recv_from<'a>(&'a self) -> BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
         Box::pin(async move {
@@ -184,6 +230,26 @@ impl PacketConnection for ChannelPacket {
             }
         }
     }
+    fn recv_batch<'a>(
+        &'a self,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<(UdpAddr, Vec<u8>)>, CoreError>> {
+        Box::pin(async move {
+            let mut rx = self.rx.lock().await;
+            let first = rx
+                .recv()
+                .await
+                .ok_or_else(|| crate::msg("packet channel closed"))?;
+            let mut batch = vec![first];
+            while batch.len() < max.max(1) {
+                match rx.try_recv() {
+                    Ok(pair) => batch.push(pair),
+                    Err(_) => break,
+                }
+            }
+            Ok(batch)
+        })
+    }
 }
 
 pub enum DatagramTransport {
@@ -207,9 +273,10 @@ impl DatagramTransport {
     pub async fn recv(&self) -> Result<Vec<u8>, CoreError> {
         match self {
             DatagramTransport::Socket(socket) => {
-                let mut buf = vec![0u8; 65535];
-                let n = socket.recv(&mut buf).await?;
-                buf.truncate(n);
+                // Capacity only; recv_buf fills spare
+                // capacity without zero-initialising 64 KiB.
+                let mut buf = Vec::with_capacity(65535);
+                socket.recv_buf(&mut buf).await?;
                 Ok(buf)
             }
             DatagramTransport::Packet(conn, _) => Ok(Box::pin(conn.recv_from()).await?.1),

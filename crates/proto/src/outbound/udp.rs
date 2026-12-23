@@ -878,6 +878,10 @@ pub struct DirectPacket {
     /// Outbound `udp_gso` resolved through common/udpgso
     /// Disabled at leaf creation.
     pub disable_gso: bool,
+    /// Batch-receive state (recvmmsg slots + GRO/recvmmsg
+    /// latches), reused for the life of the conn instead
+    /// of a fresh 64 KiB zeroed buffer per datagram.
+    pub recv_state: tokio::sync::Mutex<net::UdpRecvBatch>,
 }
 
 pub struct VlessPacket {
@@ -1208,15 +1212,8 @@ impl PacketConnKind {
     pub async fn recv_from(&self) -> Result<(UdpAddr, Vec<u8>), CoreError> {
         match self {
             PacketConnKind::Direct(direct) => {
-                let mut buf = vec![0u8; 65535];
-                if let Some(peer) = direct.connected {
-                    let n = direct.socket.recv(&mut buf).await?;
-                    buf.truncate(n);
-                    return Ok((UdpAddr::from(peer), buf));
-                }
-                let (n, peer) = direct.socket.recv_from(&mut buf).await?;
-                buf.truncate(n);
-                Ok((UdpAddr::from(peer), buf))
+                let batch = Self::direct_recv_batch(direct, 1).await?;
+                Ok(batch.into_iter().next().expect("recv_batch >= 1"))
             }
             PacketConnKind::Socks { transport, .. } => {
                 let packet = transport.recv().await?;
@@ -1316,6 +1313,48 @@ impl PacketConnKind {
         }
     }
 
+    /// Direct batch receive: one recvmmsg drains a burst
+    /// on Linux/Android (single-datagram drain elsewhere
+    /// or after a latched rejection). A connected socket
+    /// is kernel-filtered to its peer; replies are
+    /// presented from that peer exactly as the former
+    /// `recv` path presented them.
+    async fn direct_recv_batch(
+        direct: &DirectPacket,
+        max: usize,
+    ) -> Result<Vec<(UdpAddr, Vec<u8>)>, CoreError> {
+        let mut state = direct.recv_state.lock().await;
+        let mut datagrams = Vec::new();
+        state
+            .recv_batch(&direct.socket, max, &mut datagrams)
+            .await?;
+        Ok(datagrams
+            .into_iter()
+            .map(|(peer, payload)| (UdpAddr::from(direct.connected.unwrap_or(peer)), payload))
+            .collect())
+    }
+
+    /// Batch receive for the session reply pump: direct
+    /// drains with recvmmsg, generic conns delegate,
+    /// stream-framed kinds return one datagram (their
+    /// try_recv_from is None, so no partial-frame risk).
+    pub async fn recv_batch(&self, max: usize) -> Result<Vec<(UdpAddr, Vec<u8>)>, CoreError> {
+        match self {
+            PacketConnKind::Direct(direct) => Self::direct_recv_batch(direct, max).await,
+            PacketConnKind::Generic(conn) => Box::pin(conn.recv_batch(max)).await,
+            _ => {
+                let mut batch = vec![self.recv_from().await?];
+                while batch.len() < max.max(1) {
+                    match self.try_recv_from() {
+                        Some(Ok(pair)) => batch.push(pair),
+                        _ => break,
+                    }
+                }
+                Ok(batch)
+            }
+        }
+    }
+
     async fn direct_resolve(
         direct: &DirectPacket,
         dst: &UdpAddr,
@@ -1398,24 +1437,21 @@ impl PacketConnKind {
     pub fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
         match self {
             PacketConnKind::Direct(direct) => {
-                let mut buf = vec![0u8; 65535];
-                match direct.connected {
-                    Some(peer) => match direct.socket.try_recv(&mut buf) {
-                        Ok(n) => {
-                            buf.truncate(n);
-                            Some(Ok((UdpAddr::from(peer), buf)))
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
-                        Err(error) => Some(Err(error.into())),
-                    },
-                    None => match direct.socket.try_recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            buf.truncate(n);
-                            Some(Ok((UdpAddr::from(peer), buf)))
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
-                        Err(error) => Some(Err(error.into())),
-                    },
+                // The async batch receiver holds the state
+                // while waiting; a contended try_lock means
+                // that receiver will surface the datagram.
+                let mut state = direct.recv_state.try_lock().ok()?;
+                let mut datagrams = Vec::new();
+                match state.try_recv_batch(&direct.socket, 1, &mut datagrams) {
+                    Ok(_) => {
+                        let (peer, payload) = datagrams.into_iter().next().expect("try batch >= 1");
+                        Some(Ok((
+                            UdpAddr::from(direct.connected.unwrap_or(peer)),
+                            payload,
+                        )))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+                    Err(error) => Some(Err(error.into())),
                 }
             }
             PacketConnKind::Generic(conn) => conn.try_recv_from(),
@@ -1712,6 +1748,12 @@ impl PacketConnection for PacketConnKind {
     }
     fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
         PacketConnKind::try_recv_from(self)
+    }
+    fn recv_batch<'a>(
+        &'a self,
+        max: usize,
+    ) -> adapter::BoxFuture<'a, Result<Vec<(UdpAddr, Vec<u8>)>, CoreError>> {
+        Box::pin(async move { PacketConnKind::recv_batch(self, max).await })
     }
 }
 

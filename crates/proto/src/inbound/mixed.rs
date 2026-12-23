@@ -337,45 +337,47 @@ async fn handle_socks5_udp_associate(
         let socket = socket.clone();
         let inbound_tag = inbound_tag.to_string();
         runtime::spawn_scoped(async move {
-            let mut buf = vec![0u8; 65_536];
+            // Batch receive (recvmmsg on Linux/Android):
+            // one syscall drains already-queued datagrams
+            // (packetConnectionCopy batch) into one session
+            // send_batch instead of a receive + send per
+            // packet. Slots/batch vec reused across loops;
+            // no waiting beyond the first datagram.
+            let mut recv_batch = net::UdpRecvBatch::new();
+            let mut datagrams: Vec<(std::net::SocketAddr, Vec<u8>)> = Vec::new();
             let mut client: Option<std::net::SocketAddr> = None;
             loop {
-                let recv = socket.recv_from(&mut buf);
-                let (n, src) = if client.is_none() {
+                datagrams.clear();
+                let recv = recv_batch.recv_batch(&socket, 64, &mut datagrams);
+                if client.is_none() {
                     match tokio::time::timeout(udp_timeout, recv).await {
-                        Ok(Ok(pair)) => pair,
+                        Ok(Ok(_)) => {}
                         _ => return,
                     }
-                } else {
-                    match recv.await {
-                        Ok(pair) => pair,
-                        Err(_) => return,
-                    }
-                };
-                match client {
-                    None => client = Some(src),
-                    Some(expected) if expected != src => continue,
-                    _ => {}
+                } else if recv.await.is_err() {
+                    return;
                 }
-                let Ok(first) = socks_udp_decode(&buf[..n]) else {
-                    continue;
-                };
-                // Batch-drain already-queued datagrams from
-                // the same client (packetConnectionCopy
-                // batch): one session send_batch (sendmmsg /
-                // UDP_SEGMENT on direct) instead of a send
-                // per packet. No waiting: try_recv only.
-                let mut packets = vec![first];
-                let mut drain_buf = vec![0u8; 65_536];
-                while packets.len() < 64 {
-                    match socket.try_recv_from(&mut drain_buf) {
-                        Ok((n, drain_src)) if drain_src == src => {
-                            if let Ok(packet) = socks_udp_decode(&drain_buf[..n]) {
-                                packets.push(packet);
-                            }
-                        }
-                        _ => break,
+                // Only the first client's source is accepted;
+                // other sources are dropped, as before.
+                let src = match client {
+                    None => {
+                        let src = datagrams[0].0;
+                        client = Some(src);
+                        src
                     }
+                    Some(expected) => expected,
+                };
+                let mut packets = Vec::new();
+                for (drain_src, data) in datagrams.drain(..) {
+                    if drain_src != src {
+                        continue;
+                    }
+                    if let Ok(packet) = socks_udp_decode(&data) {
+                        packets.push(packet);
+                    }
+                }
+                if packets.is_empty() {
+                    continue;
                 }
                 let mut failed = false;
                 let mut batch: Vec<(common::UdpAddr, Vec<u8>)> = Vec::new();

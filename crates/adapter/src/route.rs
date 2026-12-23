@@ -282,6 +282,15 @@ pub fn reply_sink_stats() -> ReplySinkStats {
     }
 }
 
+/// Bounded per-session datagram reply queue
+/// (ReplySink::Channel consumers). Sized to absorb
+/// several 32-datagram receive batches while the
+/// consumer writes to its socket/stream, instead of
+/// stalling the session reply pump every 16/64
+/// datagrams; still strictly bounded (backpressure via
+/// the pump's awaited send, never unbounded growth).
+pub const UDP_REPLY_QUEUE_CAPACITY: usize = 256;
+
 /// Where session replies go back to the client.
 #[derive(Clone)]
 pub enum ReplySink {

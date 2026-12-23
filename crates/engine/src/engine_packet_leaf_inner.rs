@@ -153,6 +153,7 @@ impl Engine {
                         resolved_host: dst.host.clone(),
                         destination_ips: routed_ips,
                         disable_gso: net::udp_gso_disabled(net::current_dialer_options().udp_gso),
+                        recv_state: tokio::sync::Mutex::new(net::UdpRecvBatch::new()),
                     }),
                 )))
             }

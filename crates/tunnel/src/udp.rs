@@ -760,22 +760,16 @@ impl UdpSessions {
                     .saturating_sub(session.last_active.lock().unwrap().elapsed());
                 tokio::select! {
                     _ = session.wait_closed() => break,
-                    result = tokio::time::timeout(remaining, session.conn.recv_from()) => {
+                    result = tokio::time::timeout(remaining, session.conn.recv_batch(64)) => {
                         match result {
-                            Ok(Ok((source, payload))) => {
+                            Ok(Ok(mut batch)) => {
                                 // Batch-drain already-queued
                                 // replies (packetConnectionCopy
-                                // read-waiter batch): datagram
-                                // conns expose try_recv_from,
-                                // stream conns return None and
-                                // keep per-packet delivery.
-                                let mut batch = vec![(source, payload)];
-                                while batch.len() < 64 {
-                                    match session.conn.try_recv_from() {
-                                        Some(Ok(pair)) => batch.push(pair),
-                                        _ => break,
-                                    }
-                                }
+                                // read-waiter batch): the direct
+                                // conn drains with one recvmmsg,
+                                // other datagram conns compose
+                                // recv + try_recv, stream conns
+                                // return a single datagram.
                                 batch.retain(|(source, _)| {
                                     session.sent.lock().unwrap().allow(source, session.filtering)
                                 });

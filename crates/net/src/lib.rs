@@ -9,6 +9,7 @@
 /// TUN pump); re-exported so `net::packet_io` paths stay.
 pub use platform::packet_io;
 pub mod socket;
+pub mod udp_batch;
 
 pub use socket::{
     bind_tcp_listener, bind_tcp_listener_str, bind_tcp_listener_str_with_options, bind_tproxy_tcp,
@@ -19,4 +20,8 @@ pub use socket::{
     effective_netns_path, original_destination, protect_std_udp, recv_tproxy_udp, send_udp_batch,
     udp_gso_disabled, udp_gso_groups, with_dialer_options, with_route_destination_ips,
     with_route_dialer_override, with_udp_connect, RouteDialerOverride,
+};
+pub use udp_batch::{
+    gro_segment_ranges, is_capability_rejection, poll_recv_udp_batch, record_udp_gso_result,
+    try_send_udp_segmented, udp_gso_latched_off, CapabilityLatch, UdpRecvBatch, UDP_BATCH_MAX,
 };

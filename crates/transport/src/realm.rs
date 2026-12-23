@@ -590,12 +590,27 @@ impl quinn::AsyncUdpSocket for RealmSocket {
         loop {
             match self.inner.poll_recv(cx, bufs, meta) {
                 Poll::Ready(Ok(count)) => {
-                    // Inner sockets deliver one datagram per poll.
-                    let len = meta[0].len.min(bufs[0].len());
-                    if count >= 1 && self.demux.divert(&bufs[0][..len], meta[0].addr) {
-                        continue;
+                    // Inner sockets deliver a batch (recvmmsg);
+                    // divert STUN/punch datagrams wherever
+                    // they sit in it and compact the rest to
+                    // a dense prefix.
+                    let mut kept = 0usize;
+                    for index in 0..count {
+                        let len = meta[index].len.min(bufs[index].len());
+                        if self.demux.divert(&bufs[index][..len], meta[index].addr) {
+                            continue;
+                        }
+                        if kept != index {
+                            let (head, tail) = bufs.split_at_mut(index);
+                            head[kept][..len].copy_from_slice(&tail[0][..len]);
+                            meta[kept] = meta[index];
+                        }
+                        kept += 1;
                     }
-                    return Poll::Ready(Ok(count));
+                    if kept > 0 {
+                        return Poll::Ready(Ok(kept));
+                    }
+                    // Whole batch diverted: receive again.
                 }
                 other => return other,
             }
@@ -603,6 +618,12 @@ impl quinn::AsyncUdpSocket for RealmSocket {
     }
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.inner.local_addr()
+    }
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
     }
 }
 

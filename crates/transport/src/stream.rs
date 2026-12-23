@@ -1963,7 +1963,7 @@ pub async fn quic_transport_dial(
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
                 None,
-                std::sync::Arc::new(quic::quic::UdpSocketWrapper(std::sync::Arc::new(
+                std::sync::Arc::new(quic::quic::UdpSocketWrapper::new(std::sync::Arc::new(
                     net::bind_udp(bind).await?,
                 ))),
                 runtime,

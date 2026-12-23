@@ -175,7 +175,9 @@ pub async fn send_udp_batch(
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mut sent = 0;
-        let mut gso = !disable_gso;
+        // Latched capability rejection: never re-probe
+        // UDP_SEGMENT batch after batch.
+        let mut gso = !disable_gso && !crate::udp_batch::udp_gso_latched_off();
         while sent < packets.len() {
             socket.writable().await?;
             match socket.try_io(tokio::io::Interest::WRITABLE, || {
@@ -194,6 +196,11 @@ pub async fn send_udp_batch(
                 Err(error) => {
                     // GSO group rejected before anything was
                     // sent: retry plain, like upstream.
+                    if gso {
+                        crate::udp_batch::record_udp_gso_result(&Err(
+                            io::Error::from_raw_os_error(error.raw_os_error().unwrap_or(0)),
+                        ));
+                    }
                     if gso
                         && matches!(
                             error.raw_os_error(),
@@ -975,7 +982,7 @@ async fn connect_tcp_with(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn sockaddr_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+pub(crate) fn sockaddr_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let len = match addr {
         SocketAddr::V4(v4) => {
@@ -1012,7 +1019,7 @@ fn sockaddr_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn sockaddr_from_storage(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+pub(crate) fn sockaddr_from_storage(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
     // SAFETY: storage was filled by recvmsg for its family.
     unsafe {
         match storage.ss_family as i32 {

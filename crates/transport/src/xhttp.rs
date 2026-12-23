@@ -243,7 +243,7 @@ pub async fn xhttp_h3_dial(
     let runtime = quinn::default_runtime().ok_or_else(|| msg("xhttp h3: no runtime"))?;
     let socket: std::sync::Arc<dyn quinn::AsyncUdpSocket> = match packet {
         Some(packet) => std::sync::Arc::new(quic::quic::PacketConnSocket::new(packet, bind)),
-        None => std::sync::Arc::new(quic::quic::UdpSocketWrapper(std::sync::Arc::new(
+        None => std::sync::Arc::new(quic::quic::UdpSocketWrapper::new(std::sync::Arc::new(
             net::bind_udp(bind).await?,
         ))),
     };

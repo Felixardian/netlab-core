@@ -222,6 +222,70 @@ impl adapter::PacketConnection for CountingPacket {
             Ok((source, payload))
         })
     }
+    // Batch forwarding with whole-batch accounting:
+    // without these the trait defaults degrade to
+    // per-datagram calls and the direct conn's
+    // sendmmsg/recvmmsg never runs behind the tracker.
+    // A failed batch counts nothing (a partial sendmmsg
+    // does not report how much left, so per-datagram
+    // accounting cannot be reconstructed exactly).
+    fn send_batch<'a>(
+        &'a self,
+        packets: &'a [(common::UdpAddr, Vec<u8>)],
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let notified = self.close_notify.clone().notified_owned();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(msg("connection closed via clash_api"));
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    return Err(msg("connection closed via clash_api"));
+                }
+                result = self.inner.send_batch(packets) => result?,
+            }
+            let n: u64 = packets
+                .iter()
+                .map(|(_, payload)| payload.len() as u64)
+                .sum();
+            self.upload.fetch_add(n, Ordering::Relaxed);
+            self.total_up.fetch_add(n, Ordering::Relaxed);
+            for counter in &self.extra_up {
+                counter.fetch_add(n, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    }
+    fn recv_batch<'a>(
+        &'a self,
+        max: usize,
+    ) -> adapter::BoxFuture<'a, Result<Vec<(common::UdpAddr, Vec<u8>)>, CoreError>> {
+        Box::pin(async move {
+            let notified = self.close_notify.clone().notified_owned();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(msg("connection closed via clash_api"));
+            }
+            let batch = tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    return Err(msg("connection closed via clash_api"));
+                }
+                result = self.inner.recv_batch(max) => result?,
+            };
+            let n: u64 = batch.iter().map(|(_, payload)| payload.len() as u64).sum();
+            self.download.fetch_add(n, Ordering::Relaxed);
+            self.total_down.fetch_add(n, Ordering::Relaxed);
+            for counter in &self.extra_down {
+                counter.fetch_add(n, Ordering::Relaxed);
+            }
+            Ok(batch)
+        })
+    }
 }
 
 /// Flow tracker for packet-forwarded flows (sing-tun

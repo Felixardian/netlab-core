@@ -3,11 +3,28 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::io::ReadBuf;
 
-/// tokio UdpSocket as quinn AsyncUdpSocket.
+/// tokio UdpSocket as quinn AsyncUdpSocket, with batch
+/// I/O: poll_recv drains up to 32 queued datagrams with
+/// one recvmmsg on Linux/Android (latched single-receive
+/// fallback), try_send coalesces a segmented transmit
+/// with UDP_SEGMENT (latched split fallback). No GRO:
+/// each buffer holds exactly one datagram so obfs/demux
+/// wrappers above keep per-datagram semantics.
 #[derive(Debug)]
-pub struct UdpSocketWrapper(pub Arc<tokio::net::UdpSocket>);
+pub struct UdpSocketWrapper {
+    socket: Arc<tokio::net::UdpSocket>,
+    recv_latch: net::CapabilityLatch,
+}
+
+impl UdpSocketWrapper {
+    pub fn new(socket: Arc<tokio::net::UdpSocket>) -> Self {
+        Self {
+            socket,
+            recv_latch: net::CapabilityLatch::new(),
+        }
+    }
+}
 
 impl quinn::AsyncUdpSocket for UdpSocketWrapper {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
@@ -15,15 +32,18 @@ impl quinn::AsyncUdpSocket for UdpSocketWrapper {
         struct Poller(Arc<UdpSocketWrapper>);
         impl quinn::UdpPoller for Poller {
             fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
-                self.0 .0.poll_send_ready(cx)
+                self.0.socket.poll_send_ready(cx)
             }
         }
         Box::pin(Poller(self))
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
-        self.0
-            .try_send_to(transmit.contents, transmit.destination)?;
-        Ok(())
+        net::try_send_udp_segmented(
+            &self.socket,
+            transmit.destination,
+            transmit.contents,
+            transmit.segment_size,
+        )
     }
     fn poll_recv(
         &self,
@@ -31,25 +51,36 @@ impl quinn::AsyncUdpSocket for UdpSocketWrapper {
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<std::io::Result<usize>> {
-        let mut read_buf = ReadBuf::new(&mut bufs[0]);
-        match self.0.poll_recv_from(cx, &mut read_buf) {
-            Poll::Ready(Ok(addr)) => {
-                let len = read_buf.filled().len();
-                meta[0] = quinn::udp::RecvMeta {
-                    addr,
-                    len,
-                    stride: len,
-                    ecn: None,
-                    dst_ip: None,
-                };
-                Poll::Ready(Ok(1))
+        let mut out = [(SocketAddr::from(([0, 0, 0, 0], 0)), 0usize); net::UDP_BATCH_MAX];
+        match net::poll_recv_udp_batch(&self.socket, &self.recv_latch, cx, bufs, &mut out) {
+            Poll::Ready(Ok(count)) => {
+                for (index, (addr, len)) in out.iter().take(count).enumerate() {
+                    meta[index] = quinn::udp::RecvMeta {
+                        addr: *addr,
+                        len: *len,
+                        stride: *len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                }
+                Poll::Ready(Ok(count))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
     }
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.0.local_addr()
+        self.socket.local_addr()
+    }
+    fn max_transmit_segments(&self) -> usize {
+        // UDP_SEGMENT coalescing; if the kernel rejects it
+        // the process-wide latch flips and try_send splits
+        // segments individually from then on.
+        if cfg!(any(target_os = "linux", target_os = "android")) && !net::udp_gso_latched_off() {
+            16
+        } else {
+            1
+        }
     }
 }
 
@@ -105,28 +136,53 @@ impl PacketConnSocket {
         let send_packet = packet.clone();
         let fixed_send = fixed.clone();
         runtime::spawn_scoped(async move {
-            while let Some((data, dst)) = send_rx.recv().await {
-                let addr = match &fixed_send {
-                    Some((destination, _)) => destination.clone(),
-                    None => common::UdpAddr::new(dst.ip().to_string(), dst.port()),
-                };
-                if send_packet.send_to(&data, &addr).await.is_err() {
+            // Drain already-queued transmits into one
+            // send_batch (sendmmsg/GSO on a direct detour)
+            // instead of a send per datagram.
+            while let Some(first) = send_rx.recv().await {
+                let mut queued = vec![first];
+                while queued.len() < 64 {
+                    match send_rx.try_recv() {
+                        Ok(item) => queued.push(item),
+                        Err(_) => break,
+                    }
+                }
+                let batch: Vec<(common::UdpAddr, Vec<u8>)> = queued
+                    .into_iter()
+                    .map(|(data, dst)| {
+                        let addr = match &fixed_send {
+                            Some((destination, _)) => destination.clone(),
+                            None => common::UdpAddr::new(dst.ip().to_string(), dst.port()),
+                        };
+                        (addr, data)
+                    })
+                    .collect();
+                if send_packet.send_batch(&batch).await.is_err() {
                     break;
                 }
             }
         });
         runtime::spawn_scoped(async move {
-            while let Ok((src, data)) = packet.recv_from().await {
-                let addr = match &fixed {
-                    Some((_, remote)) => *remote,
-                    None => {
-                        let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
-                            continue;
-                        };
-                        SocketAddr::new(ip, src.port)
+            // Batch receive: one recvmmsg on a direct
+            // detour instead of a receive per datagram.
+            while let Ok(batch) = packet.recv_batch(64).await {
+                let mut closed = false;
+                for (src, data) in batch {
+                    let addr = match &fixed {
+                        Some((_, remote)) => *remote,
+                        None => {
+                            let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
+                                continue;
+                            };
+                            SocketAddr::new(ip, src.port)
+                        }
+                    };
+                    if recv_tx.send((addr, data)).await.is_err() {
+                        closed = true;
+                        break;
                     }
-                };
-                if recv_tx.send((addr, data)).await.is_err() {
+                }
+                if closed {
                     break;
                 }
             }
@@ -164,16 +220,28 @@ impl quinn::AsyncUdpSocket for PacketConnSocket {
         let mut rx = self.recv_rx.lock().unwrap();
         match rx.poll_recv(cx) {
             Poll::Ready(Some((addr, data))) => {
-                let len = data.len().min(bufs[0].len());
-                bufs[0][..len].copy_from_slice(&data[..len]);
-                meta[0] = quinn::udp::RecvMeta {
-                    addr,
-                    len,
-                    stride: len,
-                    ecn: None,
-                    dst_ip: None,
-                };
-                Poll::Ready(Ok(1))
+                let mut count = 0;
+                let mut next = Some((addr, data));
+                while let Some((addr, data)) = next {
+                    let len = data.len().min(bufs[count].len());
+                    bufs[count][..len].copy_from_slice(&data[..len]);
+                    meta[count] = quinn::udp::RecvMeta {
+                        addr,
+                        len,
+                        stride: len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    count += 1;
+                    // Only consume another datagram when a
+                    // buffer slot remains for it.
+                    next = if count < bufs.len() && count < meta.len() {
+                        rx.try_recv().ok()
+                    } else {
+                        None
+                    };
+                }
+                Poll::Ready(Ok(count))
             }
             Poll::Ready(None) => Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
@@ -185,6 +253,30 @@ impl quinn::AsyncUdpSocket for PacketConnSocket {
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         Ok(self.local)
     }
+}
+
+/// Compact batch-receive results after a transforming
+/// wrapper dropped some datagrams: `kept` is
+/// (source index, decoded length) in order; surviving
+/// payloads/meta move to the front so the returned count
+/// describes a dense prefix. Inner sockets now deliver
+/// up to 32 datagrams per poll (recvmmsg), so wrappers
+/// must process every meta, not just meta[0].
+fn compact_recv(
+    bufs: &mut [std::io::IoSliceMut<'_>],
+    meta: &mut [quinn::udp::RecvMeta],
+    kept: &[(usize, usize)],
+) -> usize {
+    for (dst, (src, len)) in kept.iter().enumerate() {
+        if dst != *src {
+            let (head, tail) = bufs.split_at_mut(*src);
+            head[dst][..*len].copy_from_slice(&tail[0][..*len]);
+            meta[dst] = meta[*src];
+        }
+        meta[dst].len = *len;
+        meta[dst].stride = *len;
+    }
+    kept.len()
 }
 
 /// Hysteria2 obfs socket: salamander (sing-quic
@@ -435,35 +527,45 @@ impl quinn::AsyncUdpSocket for SalamanderSocket {
     ) -> Poll<std::io::Result<usize>> {
         loop {
             match self.socket.poll_recv(cx, bufs, meta) {
-                Poll::Ready(Ok(_)) => {
-                    let n = meta[0].len;
-                    match salamander_decode(&self.password, &mut bufs[0][..n]) {
-                        Some(len) => {
-                            if self.gecko.is_some() && len > 0 && bufs[0][0] & 0x80 != 0 {
-                                let frame = bufs[0][..len].to_vec();
-                                match self.gecko_accept(meta[0].addr, &frame) {
-                                    Some(out) if out.len() <= bufs[0].len() => {
-                                        bufs[0][..out.len()].copy_from_slice(&out);
-                                        meta[0].len = out.len();
-                                        meta[0].stride = out.len();
-                                        return Poll::Ready(Ok(1));
-                                    }
-                                    _ => continue,
+                Poll::Ready(Ok(count)) => {
+                    // Decode every datagram in the batch;
+                    // undecodable/gecko-incomplete ones drop
+                    // (official returns a 0-length packet,
+                    // which quinn would drop anyway).
+                    let mut kept: Vec<(usize, usize)> = Vec::with_capacity(count);
+                    for index in 0..count {
+                        let n = meta[index].len.min(bufs[index].len());
+                        let Some(len) = salamander_decode(&self.password, &mut bufs[index][..n])
+                        else {
+                            continue;
+                        };
+                        if self.gecko.is_some() && len > 0 && bufs[index][0] & 0x80 != 0 {
+                            let frame = bufs[index][..len].to_vec();
+                            match self.gecko_accept(meta[index].addr, &frame) {
+                                Some(out) if out.len() <= bufs[index].len() => {
+                                    bufs[index][..out.len()].copy_from_slice(&out);
+                                    kept.push((index, out.len()));
                                 }
+                                _ => continue,
                             }
-                            meta[0].len = len;
-                            meta[0].stride = len;
-                            return Poll::Ready(Ok(1));
+                        } else {
+                            kept.push((index, len));
                         }
-                        // Official returns a 0-length packet; quinn
-                        // would drop it, so just receive again.
-                        None => continue,
                     }
+                    if !kept.is_empty() {
+                        return Poll::Ready(Ok(compact_recv(bufs, meta, &kept)));
+                    }
+                    // Whole batch dropped: receive again.
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+    fn max_transmit_segments(&self) -> usize {
+        // try_send splits coalesced transmits back into
+        // per-datagram obfs writes, so quinn may coalesce.
+        self.socket.max_transmit_segments()
     }
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -568,15 +670,16 @@ impl quinn::AsyncUdpSocket for XPlusSocket {
     ) -> Poll<std::io::Result<usize>> {
         loop {
             match self.socket.poll_recv(cx, bufs, meta) {
-                Poll::Ready(Ok(_)) => {
-                    let n = meta[0].len;
-                    match xplus_decode(&self.key, &mut bufs[0][..n]) {
-                        Some(len) => {
-                            meta[0].len = len;
-                            meta[0].stride = len;
-                            return Poll::Ready(Ok(1));
+                Poll::Ready(Ok(count)) => {
+                    let mut kept: Vec<(usize, usize)> = Vec::with_capacity(count);
+                    for index in 0..count {
+                        let n = meta[index].len.min(bufs[index].len());
+                        if let Some(len) = xplus_decode(&self.key, &mut bufs[index][..n]) {
+                            kept.push((index, len));
                         }
-                        None => continue,
+                    }
+                    if !kept.is_empty() {
+                        return Poll::Ready(Ok(compact_recv(bufs, meta, &kept)));
                     }
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -584,6 +687,9 @@ impl quinn::AsyncUdpSocket for XPlusSocket {
             }
         }
     }
+    // max_transmit_segments stays 1: try_send encodes the
+    // whole transmit as one datagram, so quinn must not
+    // coalesce segments into it.
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.socket.local_addr()
     }
@@ -725,6 +831,12 @@ impl quinn::AsyncUdpSocket for HopSocket {
     }
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.inner.local_addr()
+    }
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
     }
 }
 
@@ -895,5 +1007,114 @@ mod fixed_destination_tests {
         }
         assert_eq!(meta[0].addr, remote);
         assert_eq!(&buf[..meta[0].len], b"pong");
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::{salamander_encode, SalamanderSocket, UdpSocketWrapper};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    fn poll_batch(
+        socket: &dyn quinn::AsyncUdpSocket,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> usize {
+        let waker = std::task::Waker::noop().clone();
+        let mut cx = Context::from_waker(&waker);
+        match socket.poll_recv(&mut cx, bufs, meta) {
+            Poll::Ready(Ok(count)) => count,
+            other => panic!("poll_recv: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapper_poll_recv_drains_batch() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = receiver.local_addr().unwrap();
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for index in 0..6u8 {
+            // Sandboxed dev hosts may prohibit UDP sends.
+            match sender.send_to(&[index; 50], target).await {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+                Err(error) => panic!("send_to: {error}"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let socket = UdpSocketWrapper::new(Arc::new(receiver));
+        let mut storage = [[0u8; 2048]; 8];
+        let mut bufs: Vec<std::io::IoSliceMut<'_>> = storage
+            .iter_mut()
+            .map(|buf| std::io::IoSliceMut::new(buf))
+            .collect();
+        let mut meta = [quinn::udp::RecvMeta::default(); 8];
+        let count = poll_batch(&socket, &mut bufs, &mut meta);
+        // One poll drains the queued burst (recvmmsg on
+        // Linux/Android; the single-receive fallback
+        // returns 1 and the rest stay queued).
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            assert_eq!(count, 6);
+        } else {
+            assert_eq!(count, 1);
+        }
+        for index in 0..count {
+            assert_eq!(meta[index].len, 50);
+            assert_eq!(meta[index].stride, 50);
+            assert_eq!(bufs[index][..50], [index as u8; 50]);
+        }
+    }
+
+    #[tokio::test]
+    async fn salamander_decodes_every_datagram_in_batch() {
+        // Regression: the wrapper used to decode only
+        // meta[0] and silently drop the rest of a batch.
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = receiver.local_addr().unwrap();
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let password = b"secret".to_vec();
+        for index in 0..4u8 {
+            let datagram = salamander_encode(&password, &[index; 8], &[index; 40]);
+            match sender.send_to(&datagram, target).await {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+                Err(error) => panic!("send_to: {error}"),
+            }
+        }
+        // One undecodable (too short) datagram in the middle
+        // of the burst must drop without losing its peers.
+        sender.send_to(b"tiny", target).await.unwrap();
+        let datagram = salamander_encode(&password, &[9; 8], &[9; 40]);
+        sender.send_to(&datagram, target).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let socket = SalamanderSocket::new(
+            Arc::new(UdpSocketWrapper::new(Arc::new(receiver))),
+            password,
+            None,
+        );
+        let mut storage = [[0u8; 2048]; 8];
+        let mut bufs: Vec<std::io::IoSliceMut<'_>> = storage
+            .iter_mut()
+            .map(|buf| std::io::IoSliceMut::new(buf))
+            .collect();
+        let mut meta = [quinn::udp::RecvMeta::default(); 8];
+        let mut received = Vec::new();
+        while received.len() < 5 {
+            let count = poll_batch(&socket, &mut bufs, &mut meta);
+            for index in 0..count {
+                received.push(bufs[index][..meta[index].len].to_vec());
+            }
+        }
+        assert_eq!(
+            received,
+            vec![
+                vec![0u8; 40],
+                vec![1u8; 40],
+                vec![2u8; 40],
+                vec![3u8; 40],
+                vec![9u8; 40]
+            ]
+        );
     }
 }

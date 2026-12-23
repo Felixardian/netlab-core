@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 common = { path = "../common", package = "sing-box-common" }
 runtime = { path = "../runtime", package = "sing-box-runtime" }
+net = { path = "../net", package = "sing-box-net" }
 tls = { path = "../tls", package = "sing-box-tls" }
 tokio = { workspace = true }
 quinn = { workspace = true }

@@ -166,14 +166,14 @@ pub async fn quic_endpoint_and_config(
     let server_config = quic_server_config(tls, default_alpn, quic, congestion, allow_early_data)?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match (obfs_password, xplus_password) {
         (Some(password), _) => Arc::new(quic::quic::SalamanderSocket::new(
-            Arc::new(quic::quic::UdpSocketWrapper(Arc::new(
+            Arc::new(quic::quic::UdpSocketWrapper::new(Arc::new(
                 net::bind_udp(bind).await?,
             ))),
             password.as_bytes().to_vec(),
             gecko,
         )),
         (None, Some(password)) => Arc::new(quic::quic::XPlusSocket {
-            socket: Arc::new(quic::quic::UdpSocketWrapper(Arc::new(
+            socket: Arc::new(quic::quic::UdpSocketWrapper::new(Arc::new(
                 net::bind_udp(bind).await?,
             ))),
             key: password.as_bytes().to_vec(),
@@ -183,7 +183,7 @@ pub async fn quic_endpoint_and_config(
             // caller scoped (netns/bind_interface/mark), like
             // common/listener ListenPacket; no egress protect.
             let socket = net::bind_udp_listener(bind, &net::current_dialer_options()).await?;
-            Arc::new(crate::outbound::quic::StdUdpSocket(socket))
+            Arc::new(crate::outbound::quic::StdUdpSocket::new(socket))
         }
     };
     let endpoint = quic_endpoint_with_socket(socket, server_config.clone())?;

@@ -3149,7 +3149,7 @@ async fn serve_quic_connection(
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
-        Arc::new(crate::outbound::quic::StdUdpSocket(socket)),
+        Arc::new(crate::outbound::quic::StdUdpSocket::new(socket)),
         runtime,
     )
     .map_err(|e| ConnFailure::new(format!("quic endpoint: {e}")))?;

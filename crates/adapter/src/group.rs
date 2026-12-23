@@ -238,6 +238,48 @@ impl crate::outbound::PacketConnection for InterruptPacket {
             }
         })
     }
+    // Batch forwarding: without these the trait defaults
+    // degrade to per-datagram send_to/recv_from and the
+    // direct conn's sendmmsg/recvmmsg never runs behind
+    // a group wrapper.
+    fn send_batch<'a>(
+        &'a self,
+        packets: &'a [(UdpAddr, Vec<u8>)],
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if self.handle.is_closed() {
+                return Err(msg("connection interrupted by group switch"));
+            }
+            tokio::select! {
+                _ = self.handle.notify.clone().notified_owned() => {
+                    Err(msg("connection interrupted by group switch"))
+                }
+                result = self.inner.send_batch(packets) => result,
+            }
+        })
+    }
+    fn recv_batch<'a>(
+        &'a self,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<(UdpAddr, Vec<u8>)>, CoreError>> {
+        Box::pin(async move {
+            if self.handle.is_closed() {
+                return Err(msg("connection interrupted by group switch"));
+            }
+            tokio::select! {
+                _ = self.handle.notify.clone().notified_owned() => {
+                    Err(msg("connection interrupted by group switch"))
+                }
+                result = self.inner.recv_batch(max) => result,
+            }
+        })
+    }
+    fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
+        if self.handle.is_closed() {
+            return Some(Err(msg("connection interrupted by group switch")));
+        }
+        self.inner.try_recv_from()
+    }
 }
 
 /// Narrow host contract for the group domain (Phase 3d

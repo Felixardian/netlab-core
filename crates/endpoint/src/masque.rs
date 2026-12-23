@@ -1698,7 +1698,7 @@ async fn connect_client_attempt(
         let conn = Box::pin(engine.listen_packet_leaf(&leaf, &dst, &tag, 0)).await?;
         Arc::new(quic::quic::PacketConnSocket::new(conn, bind))
     } else {
-        Arc::new(quic::quic::UdpSocketWrapper(Arc::new(
+        Arc::new(quic::quic::UdpSocketWrapper::new(Arc::new(
             net::bind_udp(bind).await?,
         )))
     };
@@ -1911,7 +1911,7 @@ pub async fn start_server(
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
                 Some(server_config),
-                Arc::new(quic::quic::UdpSocketWrapper(Arc::new(
+                Arc::new(quic::quic::UdpSocketWrapper::new(Arc::new(
                     net::bind_udp_listener(bind, &options.listen.dialer).await?,
                 ))),
                 quinn::default_runtime().ok_or_else(|| msg("masque-server: no runtime"))?,

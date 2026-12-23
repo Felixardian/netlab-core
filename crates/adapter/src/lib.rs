@@ -51,7 +51,7 @@ pub use route::{
     record_ss_udp_forward_failed, record_stream_udp_packet_failed,
     record_vless_udp_reply_encode_failed, record_vmess_udp_reply_encode_failed, reply_sink_stats,
     NatBehavior, ReplySink, ReplySinkStats, ResolveRequest, RouteContext, RouteDecision, RoutePlan,
-    SniffRequest,
+    SniffRequest, UDP_REPLY_QUEUE_CAPACITY,
 };
 pub use service::{
     TailscaleServiceNode, TailscaleServiceStatus, TailscaleSession, TailscaleSessionReader,

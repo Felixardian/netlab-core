@@ -5249,6 +5249,7 @@ dependencies = [
  "rustls",
  "sha2 0.10.9",
  "sing-box-common",
+ "sing-box-net",
  "sing-box-runtime",
  "sing-box-tls",
  "tokio",
