@@ -1075,3 +1075,161 @@ async fn dns_tls_full_subfields_handshake() {
         assert!(err.contains("utls"), "{ty}: {err}");
     }
 }
+
+/// DoH upstream whose first connection answers one request
+/// (keep-alive, so the client pools it) and then stalls
+/// forever on the next request over that connection —
+/// a silently dead pooled connection. Fresh connections
+/// answer normally.
+async fn fake_doh_stalling_pooled() -> SocketAddr {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conn_seq = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let conn_id = conn_seq.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut requests = 0usize;
+                loop {
+                    // Read one HTTP request (headers + body).
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let body = loop {
+                        let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+                        if let Some(split) = split {
+                            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+                            let len = head
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= split + 4 + len {
+                                break raw[split + 4..split + 4 + len].to_vec();
+                            }
+                        }
+                        match tls.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    requests += 1;
+                    if conn_id == 0 && requests > 1 {
+                        // Dead pooled connection: never answer.
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        return;
+                    }
+                    let query = Message::decode(&body).unwrap();
+                    let mut resp = query.response_to(0);
+                    if query.questions[0].qtype == TYPE_A {
+                        resp.answers.push(Record::a(
+                            &query.questions[0].name,
+                            300,
+                            Ipv4Addr::new(127, 0, 0, 9),
+                        ));
+                    }
+                    let payload = resp.encode();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                        payload.len()
+                    );
+                    if tls.write_all(head.as_bytes()).await.is_err()
+                        || tls.write_all(&payload).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn dns_group_https_member_recovers_from_dead_pooled_connection() {
+    // Group race (dns/transport/group.go): whichever member
+    // works wins. The good member's detour works, but its
+    // pooled DoH connection silently died; the bad member's
+    // detour blackholes. The pooled attempt must not consume
+    // the whole exchange deadline — the fresh-connection
+    // retry has to run and win the race.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let _stream = stream;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+        }
+    });
+    let doh_addr = fake_doh_stalling_pooled().await;
+    let json = format!(
+        r#"{{
+          "dns": {{
+            "servers": [
+              {{"type":"group","tag":"dns-proxy","servers":["good","bad"]}},
+              {{"type":"https","tag":"good","server":"127.0.0.1","server_port":{},
+               "detour":"wifi","tls":{{"server_name":"localhost","insecure":true}}}},
+              {{"type":"https","tag":"bad","server":"127.0.0.1","server_port":443,
+               "detour":"foreign","tls":{{"server_name":"localhost","insecure":true}}}}
+            ],
+            "final": "dns-proxy",
+            "disable_cache": true,
+            "timeout": "2s"
+          }},
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"selector","tag":"wifi","outbounds":["direct"],"default":"direct"}},
+            {{"type":"http","tag":"lan","server":"127.0.0.1","server_port":{}}},
+            {{"type":"selector","tag":"foreign","outbounds":["lan"],"default":"lan"}}
+          ],
+          "route": {{"final": "direct"}}
+        }}"#,
+        doh_addr.port(),
+        proxy_addr.port()
+    );
+    let engine = Arc::new(Engine::new(option::parse(&json).unwrap()));
+    // Prime the pool: good member wins, connection pooled.
+    let resp = engine
+        .dns_exchange(&Message::query(1, "prime.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(resp.answers.len(), 1);
+    // Second query reuses the now-dead pooled connection.
+    let started = std::time::Instant::now();
+    let resp = engine
+        .dns_exchange(&Message::query(2, "second.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(resp.answers.len(), 1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1800),
+        "fresh retry must win inside the deadline: {:?}",
+        started.elapsed()
+    );
+}

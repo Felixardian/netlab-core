@@ -154,12 +154,49 @@ impl DnsRouter {
                     }
                 }
             };
-            let result = match &mut conn {
-                DohConn::H1(tls) => self.https_round_trip(tls, &request, ctx).await,
-                DohConn::H2 { send, .. } => self
-                    .https_h2_round_trip(send, method, path, &host, headers, &body, ctx)
+            // A pooled connection may be silently dead (detour
+            // session rotated / NAT rebinding / network switch
+            // while idle): the write is buffered and the read
+            // stalls. Bound the pooled attempt well inside the
+            // exchange deadline so the fresh-connection retry
+            // below still has time to dial; without the cap the
+            // pooled attempt consumed the whole deadline and
+            // the retry never ran, so a group member with a
+            // working detour still lost to a dead sibling.
+            // A healthy pooled response is one round trip, far
+            // under the cap; a slower one is abandoned for a
+            // fresh dial, which the remaining budget covers.
+            let pooled_deadline = if from_pool {
+                let remaining = self.ctx_remaining(ctx);
+                Some(tokio::time::Instant::now() + (remaining / 2).min(Duration::from_secs(2)))
+            } else {
+                None
+            };
+            let attempt_ctx;
+            let attempt_ctx = match pooled_deadline {
+                Some(deadline) => {
+                    attempt_ctx = ctx.with_deadline(deadline);
+                    &attempt_ctx
+                }
+                None => ctx,
+            };
+            let round_trip = async {
+                match &mut conn {
+                    DohConn::H1(tls) => self.https_round_trip(tls, &request, attempt_ctx).await,
+                    DohConn::H2 { send, .. } => self
+                        .https_h2_round_trip(send, method, path, &host, headers, &body, attempt_ctx)
+                        .await
+                        .map(|message| (message, true)),
+                }
+            };
+            let result = match pooled_deadline {
+                // Also bounds the h1 write, which has no
+                // internal timeout.
+                Some(deadline) => tokio::time::timeout_at(deadline, round_trip)
                     .await
-                    .map(|message| (message, true)),
+                    .map_err(|_| msg("dns: https pooled connection timeout"))
+                    .and_then(|result| result),
+                None => round_trip.await,
             };
             match result {
                 Ok((message, reusable)) => {

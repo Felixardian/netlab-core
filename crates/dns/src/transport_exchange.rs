@@ -208,11 +208,12 @@ impl DnsRouter {
                 // scans, and scan order must not rewrite which
                 // one finished first.
                 let mut first_err: Option<(CompletionKey, String)> = None;
+                let mut logged_failures: Vec<usize> = Vec::new();
                 loop {
                     poll_exchanges_once(members.iter_mut().map(|(_, exchange)| exchange)).await;
                     let mut pending = false;
                     let mut best_success: Option<(CompletionKey, &String, &Message)> = None;
-                    for (tag, exchange) in &members {
+                    for (index, (tag, exchange)) in members.iter().enumerate() {
                         match &exchange.result {
                             Some(Ok(resp)) => {
                                 let key = exchange.completion_key();
@@ -224,6 +225,21 @@ impl DnsRouter {
                                 }
                             }
                             Some(Err(error)) => {
+                                // Member failures are otherwise
+                                // invisible: only the first error
+                                // surfaces, and a member failing
+                                // after its dial (TLS/DoH/pool)
+                                // logs nothing itself, which made
+                                // a working-detour member look
+                                // like it never ran.
+                                if !logged_failures.contains(&index) {
+                                    logged_failures.push(index);
+                                    self.log_tagged(
+                                        common::LogLevel::Debug,
+                                        ctx.server_log_tag(),
+                                        format!("group member {tag} failed: {error}"),
+                                    );
+                                }
                                 let key = exchange.completion_key();
                                 if first_err
                                     .as_ref()
