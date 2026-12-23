@@ -16,8 +16,9 @@
 //!   `provider.rs`).
 
 use crate::host::GroupHost;
+use crate::loadbalance::LoadBalanceState;
 use crate::provider::{ProviderCancel, ProviderState};
-use crate::urltest::{LoadBalanceState, UrlTestState};
+use crate::urltest::UrlTestState;
 use adapter::{GroupConnectionRegistry, InterruptHandle};
 use common::OutboundKind;
 use common::{msg, CoreError};
@@ -461,5 +462,38 @@ impl GroupConnectionRegistry for GroupManager {
 impl adapter::ProviderMembers for GroupManager {
     fn group_members(&self, group: &str) -> Vec<String> {
         GroupManager::group_members(self, group)
+    }
+}
+
+// Selector selections persistence, moved from `urltest.rs`
+// (layout batch 5, pure move; audit: selections into manager).
+impl GroupManager {
+    /// Selector persistence for the SBR host interface: export current
+    /// selections (only explicitly selected groups).
+    pub fn selections(&self) -> HashMap<String, String> {
+        self.selections.lock().unwrap().clone()
+    }
+
+    /// Restore selections atomically: validate every entry first
+    /// (group exists, is a selector, member belongs), apply none on
+    /// error.
+    pub fn restore_selections(&self, selections: HashMap<String, String>) -> Result<(), CoreError> {
+        let mut problems = Vec::new();
+        for (group, member) in &selections {
+            match self.host().kind_clone(group) {
+                Some(OutboundKind::Selector { .. }) => {
+                    if !self.group_members(group).contains(member) {
+                        problems.push(format!("{member} is not a member of {group}"));
+                    }
+                }
+                Some(_) => problems.push(format!("{group} is not a selector")),
+                None => problems.push(format!("unknown outbound: {group}")),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(msg(problems.join("; ")));
+        }
+        *self.selections.lock().unwrap() = selections;
+        Ok(())
     }
 }

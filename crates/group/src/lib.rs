@@ -40,8 +40,12 @@
 //! unchanged from the former `impl Engine` code.
 
 pub mod host;
+pub mod loadbalance;
 pub mod manager;
+pub mod probe;
 pub mod provider;
+pub mod provider_apply;
+pub mod provider_fetch;
 pub mod urltest;
 
 pub use host::{
