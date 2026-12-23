@@ -787,6 +787,79 @@ fn greased_ch_ua(major: i64, fork: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Default meta keys (splithttp config.go
+/// GetNormalizedSessionKey/SeqKey and uplink data key
+/// defaults): header placement uses X-* names, query/cookie
+/// use x_* names. Client and server must agree (F-X1: the
+/// server defaulted uplink data to x_data for header
+/// placement too, silently dropping the payload).
+fn default_meta_key(placement: &str, header_key: &'static str, other_key: &'static str) -> &'static str {
+    if placement == "header" {
+        header_key
+    } else {
+        other_key
+    }
+}
+
+fn uplink_data_key(options: &XHttpOptions) -> String {
+    if options.uplink_data_key.is_empty() {
+        default_meta_key(&options.uplink_data_placement, "X-Data", "x_data").to_string()
+    } else {
+        options.uplink_data_key.clone()
+    }
+}
+
+/// Header/cookie uplink payload encoding (splithttp
+/// config.go GetRequestHeaderWithPayload /
+/// GetRequestCookiesWithPayload): base64url split into
+/// `<key>-0`, `<key>-1`, ... headers or `<key>_0`, ...
+/// cookies, chunk size random in uplink_chunk_size
+/// (default header 3000-4000, cookie 2048-3072, minimum 64).
+fn uplink_data_headers(
+    options: &XHttpOptions,
+    payload: &[u8],
+) -> Vec<(String, String)> {
+    let key = uplink_data_key(options);
+    let encoded = crate::stream::base64_url_encode(payload);
+    let default_range = if options.uplink_data_placement == "cookie" {
+        (2048, 3072)
+    } else {
+        (3000, 4000)
+    };
+    let range = if options.uplink_chunk_size == (0, 0) {
+        default_range
+    } else if options.uplink_chunk_size.0 < 64 {
+        (64, options.uplink_chunk_size.1.max(64))
+    } else {
+        options.uplink_chunk_size
+    };
+    let mut chunks: Vec<String> = Vec::new();
+    let mut rest = encoded.as_str();
+    while !rest.is_empty() {
+        let size = (rand_range(range, default_range).max(1) as usize).min(rest.len());
+        chunks.push(rest[..size].to_string());
+        rest = &rest[size..];
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    if options.uplink_data_placement == "cookie" {
+        let cookie = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| format!("{key}_{i}={chunk}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        vec![("Cookie".to_string(), cookie)]
+    } else {
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, chunk)| (format!("{key}-{i}"), chunk))
+            .collect()
+    }
+}
+
 fn build_request(
     options: &XHttpOptions,
     method: &str,
@@ -806,7 +879,7 @@ fn build_request(
         place(
             &options.session_placement,
             &options.session_key,
-            "x_session",
+            default_meta_key(&options.session_placement, "X-Session", "x_session"),
             session,
             &mut placement,
         )?;
@@ -815,7 +888,7 @@ fn build_request(
         place(
             &options.seq_placement,
             &options.seq_key,
-            "x_seq",
+            default_meta_key(&options.seq_placement, "X-Seq", "x_seq"),
             &seq.to_string(),
             &mut placement,
         )?;
@@ -1592,18 +1665,8 @@ where
         // current-thread runtime with a LocalSet.
         let max_post =
             rand_range(options.sc_max_each_post_bytes, (1_000_000, 1_000_000)).max(1024) as usize;
-        let chunk_size = rand_range(options.uplink_chunk_size, (0, 0));
         let min_interval_ms = rand_range(options.sc_min_posts_interval_ms, (30, 30)).max(0) as u64;
         let data_placement = options.uplink_data_placement.clone();
-        let data_key = if options.uplink_data_key.is_empty() {
-            // config.go defaultMetaKey for uplink data.
-            match data_placement.as_str() {
-                "cookie" => "x_data".to_string(),
-                _ => "X-Data".to_string(),
-            }
-        } else {
-            options.uplink_data_key.clone()
-        };
         let limits = xmux_limits(&options);
         // The packet-up dials run on a dedicated thread;
         // carry this engine's scope across (cert store /
@@ -1637,11 +1700,7 @@ where
                             if failed.get() {
                                 break 'read;
                             }
-                            let take = if chunk_size > 0 {
-                                (chunk_size as usize).min(n - offset)
-                            } else {
-                                n - offset
-                            };
+                            let take = n - offset;
                             let payload = buf[offset..offset + take].to_vec();
                             offset += take;
                             // sc_min_posts_interval_ms pacing between
@@ -1669,7 +1728,6 @@ where
                             let session = session.clone();
                             let method = method.clone();
                             let data_placement = data_placement.clone();
-                            let data_key = data_key.clone();
                             let h_max_request_times = limits.h_max_request_times;
                             let h_max_reusable_secs = limits.h_max_reusable_secs;
                             let idle_timeout = limits.idle_timeout;
@@ -1734,21 +1792,8 @@ where
                                 let (extra, body): (Vec<(String, String)>, Vec<u8>) =
                                     match data_placement.as_str() {
                                         "" | "body" | "auto" => (Vec::new(), payload),
-                                        "header" => (
-                                            vec![(
-                                                data_key.clone(),
-                                                crate::stream::base64_url_encode(&payload),
-                                            )],
-                                            Vec::new(),
-                                        ),
-                                        "cookie" => (
-                                            vec![(
-                                                "Cookie".to_string(),
-                                                format!(
-                                                    "{data_key}={}",
-                                                    crate::stream::base64_url_encode(&payload)
-                                                ),
-                                            )],
+                                        "header" | "cookie" => (
+                                            uplink_data_headers(&options, &payload),
                                             Vec::new(),
                                         ),
                                         _ => {
@@ -2167,13 +2212,13 @@ fn extract_session_seq(
     let session = placed(
         &options.session_placement,
         &options.session_key,
-        "x_session",
+        default_meta_key(&options.session_placement, "X-Session", "x_session"),
         segments.first().copied(),
     );
     let seq = placed(
         &options.seq_placement,
         &options.seq_key,
-        "x_seq",
+        default_meta_key(&options.seq_placement, "X-Seq", "x_seq"),
         segments.get(1).copied(),
     )
     .and_then(|v| v.parse::<u64>().ok());
@@ -2181,16 +2226,55 @@ fn extract_session_seq(
 }
 
 /// Uplink data placement header/cookie payload, if any.
-fn placed_uplink_data(options: &XHttpOptions, headers: &[(String, String)]) -> Option<Vec<u8>> {
-    let data_key = if options.uplink_data_key.is_empty() {
-        "x_data"
-    } else {
-        options.uplink_data_key.as_str()
+/// Chunked `<key>-N` headers / `<key>_N` cookies reassemble
+/// in order (splithttp hub.go); a single unchunked key is
+/// also accepted (older clients). Invalid base64 is an
+/// error (hub.go 400), never an empty packet.
+fn placed_uplink_data(
+    options: &XHttpOptions,
+    headers: &[(String, String)],
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let key = uplink_data_key(options);
+    let decode = |encoded: String| -> Result<Option<Vec<u8>>, CoreError> {
+        if encoded.is_empty() {
+            return Ok(None);
+        }
+        tls::tls::base64_decode_url(&encoded)
+            .map(Some)
+            .ok_or_else(|| msg("xhttp server: invalid base64 in uplink data"))
     };
     match options.uplink_data_placement.as_str() {
-        "header" => header_get(headers, data_key).and_then(tls::tls::base64_decode_url),
-        "cookie" => cookie_get(headers, data_key).and_then(|v| tls::tls::base64_decode_url(&v)),
-        _ => None,
+        "header" => {
+            let mut encoded = String::new();
+            for i in 0.. {
+                match header_get(headers, &format!("{key}-{i}")) {
+                    Some(chunk) => encoded.push_str(chunk),
+                    None => break,
+                }
+            }
+            if encoded.is_empty() {
+                if let Some(single) = header_get(headers, &key) {
+                    encoded = single.to_string();
+                }
+            }
+            decode(encoded)
+        }
+        "cookie" => {
+            let mut encoded = String::new();
+            for i in 0.. {
+                match cookie_get(headers, &format!("{key}_{i}")) {
+                    Some(chunk) => encoded.push_str(&chunk),
+                    None => break,
+                }
+            }
+            if encoded.is_empty() {
+                if let Some(single) = cookie_get(headers, &key) {
+                    encoded = single;
+                }
+            }
+            decode(encoded)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -2488,7 +2572,15 @@ async fn xhttp_serve_h1(
                 .await;
             return Ok(());
         };
-        let placed_data = placed_uplink_data(options, &headers);
+        let placed_data = match placed_uplink_data(options, &headers) {
+            Ok(data) => data,
+            Err(_) => {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
+        };
         if let Some(seq) = seq {
             // packet-up: collect body, deliver in seq order,
             // then serve the next POST on this connection.
@@ -2764,7 +2856,13 @@ async fn xhttp_handle_h2_request(
         h2_respond_status(&mut respond, http::StatusCode::NOT_FOUND);
         return;
     };
-    let placed_data = placed_uplink_data(options, &headers);
+    let placed_data = match placed_uplink_data(options, &headers) {
+        Ok(data) => data,
+        Err(_) => {
+            h2_respond_status(&mut respond, http::StatusCode::BAD_REQUEST);
+            return;
+        }
+    };
     if let Some(seq) = seq {
         // packet-up: collect the DATA body, deliver in seq
         // order, answer 200 on the same stream.
@@ -3028,7 +3126,13 @@ async fn xhttp_handle_h3_request(
         h3_respond_status(&mut send, http::StatusCode::NOT_FOUND).await;
         return;
     };
-    let placed_data = placed_uplink_data(options, &headers);
+    let placed_data = match placed_uplink_data(options, &headers) {
+        Ok(data) => data,
+        Err(_) => {
+            h3_respond_status(&mut send, http::StatusCode::BAD_REQUEST).await;
+            return;
+        }
+    };
     if let Some(seq) = seq {
         // packet-up: collect the DATA body, deliver in seq
         // order, answer 200 on the same stream.
@@ -3093,8 +3197,8 @@ async fn xhttp_handle_h3_request(
 #[cfg(test)]
 mod version_tests {
     use super::{
-        apply_browser_headers, decide_http_version, effective_version, stream_up_padding,
-        XHttpVersion,
+        apply_browser_headers, decide_http_version, effective_version, placed_uplink_data,
+        stream_up_padding, uplink_data_headers, XHttpVersion,
     };
     use option::TlsOptions;
 
@@ -3207,6 +3311,53 @@ mod version_tests {
         let mut headers = vec![("User-Agent".into(), "golang".into())];
         apply_browser_headers(&mut headers);
         assert!(get(&headers, "user-agent").is_none());
+    }
+
+    #[test]
+    fn uplink_data_default_key_and_chunking() {
+        // F-X1: header placement default key is X-Data on
+        // both sides (server used x_data and dropped the
+        // payload); chunked key-N headers / key_N cookies
+        // reassemble (splithttp config.go/hub.go defaults:
+        // header chunks 3000-4000, cookie 2048-3072).
+        let payload: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+        for placement in ["header", "cookie"] {
+            let options = option::XHttpOptions {
+                mode: "packet-up".into(),
+                uplink_data_placement: placement.into(),
+                ..Default::default()
+            };
+            let headers = uplink_data_headers(&options, &payload);
+            if placement == "header" {
+                assert!(headers.len() > 1, "payload must chunk: {headers:?}");
+                assert!(headers.iter().all(|(k, v)| k.starts_with("X-Data-")
+                    && (3000..=4000).contains(&v.len())
+                    || v.len() < 3000));
+            } else {
+                assert_eq!(headers.len(), 1);
+                assert!(headers[0].1.contains("x_data_0="));
+                assert!(headers[0].1.contains("x_data_1="));
+            }
+            let got = placed_uplink_data(&options, &headers).unwrap().unwrap();
+            assert_eq!(got, payload, "{placement}");
+        }
+        // Legacy single-key header still accepted; invalid
+        // base64 errors instead of delivering an empty packet.
+        let options = option::XHttpOptions {
+            mode: "packet-up".into(),
+            uplink_data_placement: "header".into(),
+            ..Default::default()
+        };
+        let single = vec![(
+            "x-data".to_string(),
+            crate::stream::base64_url_encode(b"hi"),
+        )];
+        assert_eq!(
+            placed_uplink_data(&options, &single).unwrap().unwrap(),
+            b"hi"
+        );
+        let bad = vec![("X-Data-0".to_string(), "!!!".to_string())];
+        assert!(placed_uplink_data(&options, &bad).is_err());
     }
 
     #[test]
