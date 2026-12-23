@@ -225,10 +225,19 @@ impl DnsRouter {
         default_alpn: &[&str],
     ) -> Result<(common::BoxStream, Option<String>), CoreError> {
         let tls = remote.effective_tls(default_alpn, false);
-        tls::tls::with_ech_config_query(
-            self.dns_ech_query_handler(remote),
-            Box::pin(tls::tls::tls_wrap_alpn(stream, &tls, &remote.server)),
-        )
+        // Clear any outer Vision splice: a Vision node dial
+        // resolving its server domain via this DoH/DoT server
+        // runs inside with_vision_splice, and tls_wrap_alpn
+        // would misread that as this connection wanting the
+        // TLS1.3-only CustomTls13 backend, breaking plain
+        // TLS1.2 DoH upstreams (alert 70 / 0xc02b rejected).
+        common::without_vision_splice(async {
+            tls::tls::with_ech_config_query(
+                self.dns_ech_query_handler(remote),
+                Box::pin(tls::tls::tls_wrap_alpn(stream, &tls, &remote.server)),
+            )
+            .await
+        })
         .await
         .map_err(|e| msg(format!("dns: tls handshake: {e}")))
     }
