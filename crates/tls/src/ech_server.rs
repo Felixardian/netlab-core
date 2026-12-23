@@ -2306,48 +2306,51 @@ mod tests {
             verify_client_flight(tls, suite, transcript0, &client_hs, msgs)
         };
 
-        // 107: mode alone decides mandatory; pin never does.
-        for mode in ["", "no", "request", "verify-if-given"] {
-            for pin in [None, Some(pin.as_str())] {
-                // No mode + no pin: no CertificateRequest is
-                // sent, so the client sends Finished only.
-                let flight = if pin.is_none() && matches!(mode, "" | "no") {
-                    vec![fin_msg(transcript0)]
-                } else {
-                    empty_flight()
-                };
-                let chain = run(&tls_for(mode, pin), &flight).unwrap_or_else(|e| {
-                    panic!("{mode} pin={} no-cert: {}", pin.is_some(), e.error)
-                });
-                assert!(chain.is_empty(), "{mode}");
-            }
-        }
-        for mode in ["require-any", "require-and-verify"] {
-            for pin in [None, Some(pin.as_str())] {
-                assert!(
-                    run(&tls_for(mode, pin), &empty_flight()).is_err(),
-                    "{mode} pin={} no-cert must fail",
-                    pin.is_some()
-                );
-            }
-        }
-        // Presented certificate: pin verifies it in every
-        // mode that requested it; returned chain is the
-        // verified identity.
-        for mode in [
-            "request",
-            "verify-if-given",
-            "require-any",
-            "require-and-verify",
-        ] {
-            let chain = run(&tls_for(mode, Some(&pin)), &good_flight(&[]))
-                .unwrap_or_else(|e| panic!("{mode} correct pin: {}", e.error));
-            assert_eq!(chain, vec![cert_der.clone()], "{mode}");
+        // F-T1 official matrix (std_server.go): pin alone
+        // (mode ""/no) promotes to RequireAndVerify;
+        // request/require-any ignore the pin (any cert,
+        // mandatory only for require-any); verify-if-given
+        // optional but presented cert must match;
+        // require-and-verify mandatory match. Verify modes
+        // without pin/CA are config errors.
+        for mode in ["", "no"] {
             assert!(
-                run(&tls_for(mode, Some(&wrong_pin)), &good_flight(&[])).is_err(),
-                "{mode} wrong pin must fail"
+                run(&tls_for(mode, Some(&pin)), &empty_flight()).is_err(),
+                "{mode} pin alone must be mandatory"
             );
+            let chain = run(&tls_for(mode, Some(&pin)), &good_flight(&[])).unwrap();
+            assert_eq!(chain, vec![cert_der.clone()], "{mode}");
+            assert!(run(&tls_for(mode, Some(&wrong_pin)), &good_flight(&[])).is_err());
+            // No pin: no CertificateRequest, Finished only.
+            let chain = run(&tls_for(mode, None), &[fin_msg(transcript0)]).unwrap();
+            assert!(chain.is_empty(), "{mode}");
         }
+        // request + pin: optional, pin ignored.
+        let chain = run(&tls_for("request", Some(&pin)), &empty_flight()).unwrap();
+        assert!(chain.is_empty());
+        let chain = run(&tls_for("request", Some(&wrong_pin)), &good_flight(&[])).unwrap();
+        assert_eq!(chain, vec![cert_der.clone()]);
+        // verify-if-given + pin: optional, presented must match.
+        let chain = run(&tls_for("verify-if-given", Some(&pin)), &empty_flight()).unwrap();
+        assert!(chain.is_empty());
+        assert!(run(&tls_for("verify-if-given", Some(&wrong_pin)), &good_flight(&[])).is_err());
+        // require-any + pin: mandatory, pin ignored.
+        assert!(run(&tls_for("require-any", Some(&pin)), &empty_flight()).is_err());
+        let chain = run(&tls_for("require-any", Some(&wrong_pin)), &good_flight(&[])).unwrap();
+        assert_eq!(chain, vec![cert_der.clone()]);
+        // require-and-verify + pin: mandatory match.
+        assert!(run(&tls_for("require-and-verify", Some(&pin)), &empty_flight()).is_err());
+        assert!(run(&tls_for("require-and-verify", Some(&wrong_pin)), &good_flight(&[])).is_err());
+        // Verify modes without credential: config error.
+        for mode in ["verify-if-given", "require-and-verify"] {
+            assert!(run(&tls_for(mode, None), &empty_flight()).is_err(), "{mode}");
+        }
+        // request/require-any without pin: any cert.
+        let chain = run(&tls_for("request", None), &empty_flight()).unwrap();
+        assert!(chain.is_empty());
+        assert!(run(&tls_for("require-any", None), &empty_flight()).is_err());
+        let chain = run(&tls_for("require-any", None), &good_flight(&[])).unwrap();
+        assert_eq!(chain, vec![cert_der.clone()]);
         // 108: non-empty request context (server sent empty).
         assert!(run(&tls_for("verify-if-given", Some(&pin)), &good_flight(b"x")).is_err());
         // 109: extra Certificate after Finished, duplicate
