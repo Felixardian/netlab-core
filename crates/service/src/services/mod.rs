@@ -166,6 +166,7 @@ mod observability_engine;
 mod observability_state;
 mod pprof;
 mod process_figures;
+mod resource_sampler;
 mod rule_string;
 mod types;
 mod v2ray;

@@ -261,6 +261,10 @@ impl Engine {
         // (services/endpoints/inbounds) is bound; readiness
         // probes key on this line.
         self.log(common::LogLevel::Info, "sing-box started");
+        // C-level measurement: periodic resource sample log
+        // (60s INFO, default on; docs/perf-c-measurement.md).
+        // Scope-registered, aborted on engine stop.
+        self.service.start_resource_sampler();
         Ok((addrs, tun_handles))
     }
 }

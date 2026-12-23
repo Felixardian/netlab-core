@@ -7,15 +7,15 @@ use super::*;
 // ---- process figures (Go runtime equivalents) ----
 
 /// Resident set size for observability status/metrics and
-/// debug /debug/memory (VmRSS on Linux, 0 elsewhere).
+/// debug /debug/memory (VmRSS on Linux/Android, 0 elsewhere).
 pub(crate) fn process_memory_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         std::fs::read_to_string("/proc/self/status")
             .map(|status| status_field_bytes(&status, "VmRSS:"))
             .unwrap_or(0)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         0
     }
@@ -60,13 +60,13 @@ pub(crate) fn clash_memory_inuse_from_status(status: &str) -> u64 {
 
 /// clash_api /memory `inuse` and /connections `memory`.
 pub(crate) fn clash_memory_inuse_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         std::fs::read_to_string("/proc/self/status")
             .map(|status| clash_memory_inuse_from_status(&status))
             .unwrap_or(0)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         0
     }
@@ -89,7 +89,7 @@ fn parse_cgroup_memory_limit(body: &str) -> Option<u64> {
 /// to the root; 0 when unlimited or unknown, matching the
 /// official no-limit report.
 pub(crate) fn clash_memory_oslimit_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mut limits: Vec<u64> = Vec::new();
         // v2: "0::/path" in /proc/self/cgroup.
@@ -124,7 +124,7 @@ pub(crate) fn clash_memory_oslimit_bytes() -> u64 {
         }
         limits.into_iter().min().unwrap_or(0)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         0
     }
@@ -165,7 +165,7 @@ pub(crate) fn clash_version_string(injected: &str) -> String {
 
 /// Virtual memory size (v2ray GetSysStats Sys equivalent).
 pub(crate) fn process_virtual_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
@@ -178,7 +178,7 @@ pub(crate) fn process_virtual_bytes() -> u64 {
         }
         0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         process_memory_bytes()
     }
@@ -186,7 +186,7 @@ pub(crate) fn process_virtual_bytes() -> u64 {
 
 /// OS thread count (NumGoroutine equivalent).
 pub(crate) fn process_thread_count() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
@@ -199,7 +199,7 @@ pub(crate) fn process_thread_count() -> u64 {
         }
         0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         0
     }
@@ -342,6 +342,128 @@ pub(crate) fn base64_raw_url_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+// ---- periodic resource sample (C-level measurement) ----
+
+/// USER_HZ: /proc/self/stat utime/stime are in clock ticks.
+/// 100 on Linux/Android for every architecture we ship
+/// (the kernel exports a fixed USER_HZ=100 to userspace
+/// regardless of the internal HZ).
+pub(crate) const USER_HZ: u64 = 100;
+
+/// Parse utime+stime (fields 14+15) out of a /proc/self/stat
+/// body. comm (field 2) is parenthesised and may itself
+/// contain spaces/parens, so fields are counted from the
+/// last ')': the token after it is field 3 (state), making
+/// utime index 11 and stime index 12 of the remainder.
+pub(crate) fn parse_stat_cpu_ticks(stat: &str) -> Option<u64> {
+    let rest = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some(utime + stime)
+}
+
+/// One plain-integer `Name:\t 1234` field of
+/// /proc/self/status (0 when absent or unparsable).
+fn status_field_u64(status: &str, name: &str) -> u64 {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(name) {
+            if let Ok(value) = rest.trim().parse::<u64>() {
+                return value;
+            }
+        }
+    }
+    0
+}
+
+/// Cumulative process CPU ticks (utime+stime), 0 when
+/// unavailable (non-Linux/Android or unreadable /proc).
+pub(crate) fn process_cpu_ticks() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        std::fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|stat| parse_stat_cpu_ticks(&stat))
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        0
+    }
+}
+
+/// Cumulative context switches (voluntary + nonvoluntary,
+/// /proc/self/status). This is the wakeup/scheduling proxy
+/// for the resource sample: a real kernel counter, but it
+/// counts thread scheduling switches, not literal device
+/// wakeups (see docs/perf-c-measurement.md for the stated
+/// calibre). 0 when unavailable.
+pub(crate) fn process_context_switches() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .map(|status| {
+                status_field_u64(&status, "voluntary_ctxt_switches:")
+                    + status_field_u64(&status, "nonvoluntary_ctxt_switches:")
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        0
+    }
+}
+
+/// CPU percent over one sample interval: 100.0 = one core
+/// fully busy for the whole interval (multi-core load can
+/// exceed 100). 0 when the interval or counters are empty.
+pub(crate) fn cpu_percent(prev_ticks: u64, ticks: u64, wall: Duration) -> f64 {
+    let wall_secs = wall.as_secs_f64();
+    if wall_secs <= 0.0 || ticks <= prev_ticks {
+        return 0.0;
+    }
+    (ticks - prev_ticks) as f64 / USER_HZ as f64 / wall_secs * 100.0
+}
+
+/// One periodic resource sample. Cumulative counters
+/// (cpu_s/up_mb/down_mb) are since process/engine start as
+/// their sources define; cpu_pct/ctx_sw are per-interval.
+/// No node/IP/token data by construction: process figures,
+/// connection count and byte totals only.
+pub(crate) struct ResourceSample {
+    pub rss_bytes: u64,
+    pub anon_bytes: u64,
+    pub cpu_pct: f64,
+    pub cpu_ticks: u64,
+    pub threads: u64,
+    pub conns: usize,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub ctx_sw_delta: u64,
+    pub uptime: Duration,
+}
+
+/// Stable one-line format, greppable as `resource sample`:
+/// `resource sample rss_mb=.. anon_mb=.. cpu_pct=.. cpu_s=..
+/// threads=.. conns=.. up_mb=.. down_mb=.. ctx_sw=..
+/// uptime_s=..` (MiB, one decimal; cpu_pct 100 = one core).
+pub(crate) fn format_resource_sample(sample: &ResourceSample) -> String {
+    let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
+    format!(
+        "resource sample rss_mb={:.1} anon_mb={:.1} cpu_pct={:.1} cpu_s={:.1} threads={} conns={} up_mb={:.1} down_mb={:.1} ctx_sw={} uptime_s={}",
+        mib(sample.rss_bytes),
+        mib(sample.anon_bytes),
+        sample.cpu_pct,
+        sample.cpu_ticks as f64 / USER_HZ as f64,
+        sample.threads,
+        sample.conns,
+        mib(sample.up_bytes),
+        mib(sample.down_bytes),
+        sample.ctx_sw_delta,
+        sample.uptime.as_secs(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +495,42 @@ mod tests {
         // v1 unlimited sentinel.
         assert_eq!(parse_cgroup_memory_limit("9223372036854771712\n"), None);
         assert_eq!(parse_cgroup_memory_limit(""), None);
+    }
+
+    #[test]
+    fn stat_cpu_ticks_parse_past_comm() {
+        // comm with spaces and parens; fields after the last
+        // ')': state ppid pgrp session tty_nr tpgid flags
+        // minflt cminflt majflt cmajflt utime stime ...
+        let stat = "1234 (sing box (test)) S 1 2 3 4 5 6 7 8 9 10 150 50 0 0";
+        assert_eq!(parse_stat_cpu_ticks(stat), Some(200));
+        assert_eq!(parse_stat_cpu_ticks(""), None);
+        assert_eq!(parse_stat_cpu_ticks("1 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn cpu_percent_and_sample_format() {
+        // 300 ticks = 3 CPU-seconds over 60 wall seconds
+        // = 5% of one core.
+        assert!((cpu_percent(100, 400, Duration::from_secs(60)) - 5.0).abs() < 1e-9);
+        assert_eq!(cpu_percent(400, 400, Duration::from_secs(60)), 0.0);
+        assert_eq!(cpu_percent(0, 100, Duration::ZERO), 0.0);
+        let line = format_resource_sample(&ResourceSample {
+            rss_bytes: 128 * 1_048_576,
+            anon_bytes: 64 * 1_048_576,
+            cpu_pct: 5.0,
+            cpu_ticks: 12_340,
+            threads: 42,
+            conns: 7,
+            up_bytes: 10 * 1_048_576,
+            down_bytes: 20 * 1_048_576,
+            ctx_sw_delta: 999,
+            uptime: Duration::from_secs(3600),
+        });
+        assert_eq!(
+            line,
+            "resource sample rss_mb=128.0 anon_mb=64.0 cpu_pct=5.0 cpu_s=123.4 threads=42 conns=7 up_mb=10.0 down_mb=20.0 ctx_sw=999 uptime_s=3600"
+        );
     }
 
     #[test]
