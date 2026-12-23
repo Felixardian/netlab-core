@@ -1994,9 +1994,9 @@ async fn accept_websocket_inner(
     // from the header, retained buffers, ping answered with
     // pong, close echoed, and either direction's failure
     // cancels the other. Early data is delivered first.
-    Ok(transport::stream::ws_server_bridge(
-        prefixed(leftover, stream),
-        early,
+    Ok((
+        transport::stream::ws_server_bridge(prefixed(leftover, stream), early),
+        forwarded_source_from_head(&head),
     ))
 }
 

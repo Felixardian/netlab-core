@@ -1528,12 +1528,12 @@ fn open_tun_inner(
                             }
                         }
                         // Control-first within the batch
-                        // (netstack::egress): a pure ACK queued
+                        // (common::egress_schedule): a pure ACK queued
                         // behind bulk data in the channel is
                         // written before the burst, not after
                         // it. Bulk order is preserved, so GRO
                         // coalescing runs are unaffected.
-                        let batch = netstack::egress::reorder_batch(batch);
+                        let batch = common::egress_schedule::reorder_batch(batch);
                         // Fragment oversized synthesized
                         // packets before coalescing (GRO
                         // candidates are MTU-sized segments).

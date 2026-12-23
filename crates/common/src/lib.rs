@@ -4,6 +4,7 @@
 pub mod addr;
 pub mod buffer_profile;
 pub mod dialer;
+pub mod egress_schedule;
 pub mod error;
 pub mod flow;
 pub mod framing;

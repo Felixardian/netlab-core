@@ -108,7 +108,7 @@ impl Drop for WakeGuard {
 /// exact-size allocation per packet handed to the stack,
 /// the 64 KiB read buffer itself is reused); the writer
 /// batch-drains the egress channel and reorders each batch
-/// control-first (netstack::egress) so ACKs are not stuck
+/// control-first (common::egress_schedule) so ACKs are not stuck
 /// behind a bulk burst already queued in the channel. Both
 /// pumps sleep indefinitely when idle (wake pipe on channel
 /// close; the reader only arms a timer while its slab pool
@@ -280,7 +280,7 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
     std::thread::spawn(move || {
         // Batch drain: one wakeup writes up to
         // PACKET_BATCH_SIZE queued packets, reordered
-        // control-first (netstack::egress) so a pure ACK
+        // control-first (common::egress_schedule) so a pure ACK
         // queued behind bulk data in the channel is written
         // first. The host fd has no virtio header (Android
         // VpnService / desktop fd handed over by the host),
@@ -357,7 +357,7 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                     Err(_) => break,
                 }
             }
-            for packet in netstack::egress::reorder_batch(batch) {
+            for packet in common::egress_schedule::reorder_batch(batch) {
                 if !write_packet(&mut write_half, &packet, &rx) {
                     break 'outer;
                 }
