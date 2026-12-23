@@ -1928,7 +1928,7 @@ pub async fn serve_xhttp_h3(
         runtime::spawn_scoped(async move {
             let source = incoming.remote_address();
             let Ok(conn) = incoming.await else { return };
-            let handler: transport::stream::H2StreamHandler = Arc::new(move |stream| {
+            let handler: transport::stream::H2StreamHandler = Arc::new(move |stream, _source| {
                 let handler = handler.clone();
                 Box::pin(async move { handler(stream, source).await })
             });

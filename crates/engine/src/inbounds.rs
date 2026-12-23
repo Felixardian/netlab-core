@@ -1409,7 +1409,7 @@ impl Engine {
                     server::accept_transport_handler(
                         stream,
                         transport,
-                        Arc::new(move |stream| {
+                        Arc::new(move |stream, forwarded| {
                             let engine = engine.clone();
                             let tag = tag.clone();
                             let users = users.clone();
@@ -1428,6 +1428,13 @@ impl Engine {
                                         }
                                     },
                                     None => stream,
+                                };
+                                let source = match forwarded {
+                                    Some(addr) if addr.port() != 0 => addr,
+                                    Some(addr) => {
+                                        std::net::SocketAddr::new(addr.ip(), source.port())
+                                    }
+                                    None => source,
                                 };
                                 let _ = server::handle_vless(
                                     engine,
@@ -1457,11 +1464,18 @@ impl Engine {
                     server::accept_transport_handler(
                         stream,
                         transport,
-                        Arc::new(move |stream| {
+                        Arc::new(move |stream, forwarded| {
                             let engine = engine.clone();
                             let tag = tag.clone();
                             let users = users.clone();
                             Box::pin(async move {
+                                let source = match forwarded {
+                                    Some(addr) if addr.port() != 0 => addr,
+                                    Some(addr) => {
+                                        std::net::SocketAddr::new(addr.ip(), source.port())
+                                    }
+                                    None => source,
+                                };
                                 let _ = server::handle_vmess(
                                     engine,
                                     stream,
@@ -1502,12 +1516,19 @@ impl Engine {
                     server::accept_transport_handler(
                         stream,
                         transport,
-                        Arc::new(move |stream| {
+                        Arc::new(move |stream, forwarded| {
                             let engine = engine.clone();
                             let tag = tag.clone();
                             let users = users.clone();
                             let fallback = fallback.clone();
                             Box::pin(async move {
+                                let source = match forwarded {
+                                    Some(addr) if addr.port() != 0 => addr,
+                                    Some(addr) => {
+                                        std::net::SocketAddr::new(addr.ip(), source.port())
+                                    }
+                                    None => source,
+                                };
                                 let _ = server::handle_trojan(
                                     engine,
                                     stream,

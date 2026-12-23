@@ -2474,7 +2474,7 @@ fn register_session(
     );
     let handler = handler.clone();
     runtime::spawn_scoped(async move {
-        handler(Box::pin(app)).await;
+        handler(Box::pin(app), None).await;
     });
     Some(bridge_rd)
 }
@@ -2679,10 +2679,10 @@ pub async fn xhttp_serve(
     // fd passthrough: handler streams report the underlay
     // TCP fd (multiplex brutal Upstream() walk).
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    let handler: crate::stream::H2StreamHandler = std::sync::Arc::new(move |stream| {
+    let handler: crate::stream::H2StreamHandler = std::sync::Arc::new(move |stream, source| {
         let handler = handler.clone();
         Box::pin(async move {
-            handler(common::preserve_raw_fd(stream, underlay_fd)).await;
+            handler(common::preserve_raw_fd(stream, underlay_fd), source).await;
         })
     });
     match negotiated_alpn {
@@ -2836,7 +2836,7 @@ async fn xhttp_serve_h1(
             let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
             let handler = handler.clone();
             runtime::spawn_scoped(async move {
-                handler(Box::pin(app)).await;
+                handler(Box::pin(app), None).await;
             });
             stream.write_all(download_head(options).as_bytes()).await?;
             let (mut rd, mut wr) = tokio::io::split(stream);
@@ -3153,7 +3153,7 @@ async fn xhttp_handle_h2_request(
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
         let handler = handler.clone();
         runtime::spawn_scoped(async move {
-            handler(Box::pin(app)).await;
+            handler(Box::pin(app), None).await;
         });
         let Some(mut send_stream) = h2_respond_download(&mut respond, options) else {
             return;
@@ -3453,7 +3453,7 @@ async fn xhttp_handle_h3_request(
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
         let handler = handler.clone();
         runtime::spawn_scoped(async move {
-            handler(Box::pin(app)).await;
+            handler(Box::pin(app), None).await;
         });
         if !h3_respond_download(&mut send, options).await {
             return;
@@ -3760,7 +3760,7 @@ mod version_tests {
         // entries past the TTL are reaped.
         let options = option::XHttpOptions::default();
         let handler: crate::stream::H2StreamHandler =
-            std::sync::Arc::new(|_stream| Box::pin(async {}));
+            std::sync::Arc::new(|_stream, _source| Box::pin(async {}));
         let key_a = session_key("in-a", "/xh", "sess-x2");
         let key_b = session_key("in-b", "/xh", "sess-x2");
         assert!(register_session(&key_a, &options, &handler).is_some());

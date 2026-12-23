@@ -1384,12 +1384,48 @@ async fn http_wrap_inner(
 }
 
 /// Handler for one accepted h2 transport stream (grpc Tun /
-/// http request body) as a duplex proxy stream.
+/// http request body) as a duplex proxy stream. Second
+/// argument is the X-Forwarded-For source override (F-TR1,
+/// official badhttp.SourceAddress / grpc metadata): port 0
+/// means keep the TCP peer port.
 pub type H2StreamHandler = std::sync::Arc<
-    dyn Fn(BoxStream) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    dyn Fn(
+            BoxStream,
+            Option<std::net::SocketAddr>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send
         + Sync,
 >;
+
+/// badhttp.ForwardedSource: first valid IP in
+/// X-Forwarded-For wins.
+pub fn forwarded_source_first(values: &[&str]) -> Option<std::net::SocketAddr> {
+    for value in values {
+        for part in value.split(',') {
+            if let Ok(ip) = part.trim().parse::<std::net::IpAddr>() {
+                return Some(std::net::SocketAddr::new(ip, 0));
+            }
+        }
+    }
+    None
+}
+
+/// v2raygrpc server.go: last valid X-Forwarded-For entry
+/// wins, entries may carry a port (ParseSocksaddr).
+pub fn forwarded_source_last(values: &[&str]) -> Option<std::net::SocketAddr> {
+    let mut source = None;
+    for value in values {
+        for part in value.split(',') {
+            let part = part.trim();
+            if let Ok(addr) = part.parse::<std::net::SocketAddr>() {
+                source = Some(addr);
+            } else if let Ok(ip) = part.parse::<std::net::IpAddr>() {
+                source = Some(std::net::SocketAddr::new(ip, 0));
+            }
+        }
+    }
+    source
+}
 
 /// transport/v2raygrpc server: h2 POST /<service_name>/Tun,
 /// Hunk framing both ways, grpc-status trailer at end. Every
@@ -1497,13 +1533,20 @@ pub async fn grpc_serve(
         let send_stream = respond
             .send_response(response, false)
             .map_err(|e| msg(format!("grpc transport server response: {e}")))?;
+        let xff: Vec<&str> = request
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let source = forwarded_source_last(&xff);
         let bridged = h2_bridge_trailers(send_stream, request.into_body(), true, true);
         let handler = handler.clone();
         let bridged = common::preserve_raw_fd(bridged, underlay_fd);
         active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let active = active.clone();
         runtime::spawn_scoped(async move {
-            handler(bridged).await;
+            handler(bridged, source).await;
             active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
     }
@@ -1586,13 +1629,20 @@ pub async fn http_serve(
         let send_stream = respond
             .send_response(response, false)
             .map_err(|e| msg(format!("http transport server response: {e}")))?;
+        let xff: Vec<&str> = request
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let source = forwarded_source_first(&xff);
         let bridged = h2_bridge(send_stream, request.into_body(), false);
         let handler = handler.clone();
         let bridged = common::preserve_raw_fd(bridged, underlay_fd);
         active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let active = active.clone();
         runtime::spawn_scoped(async move {
-            handler(bridged).await;
+            handler(bridged, source).await;
             active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
     }

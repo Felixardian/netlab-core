@@ -1778,25 +1778,39 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 /// fd-passthrough wrapper: the underlay TCP fd (multiplex
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
+/// X-Forwarded-For source override from an h1 head
+/// (badhttp.ForwardedSource, first valid IP).
+fn forwarded_source_from_head(head: &str) -> Option<SocketAddr> {
+    let values: Vec<&str> = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case("x-forwarded-for")
+                .then(|| value.trim())
+        })
+        .collect();
+    transport::stream::forwarded_source_first(&values)
+}
+
 pub async fn accept_websocket(
     stream: BoxStream,
     expected_path: Option<&str>,
     headers: &[(String, String)],
     max_early_data: u32,
     early_data_header_name: &str,
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    Ok(common::preserve_raw_fd(
-        accept_websocket_inner(
-            stream,
-            expected_path,
-            headers,
-            max_early_data,
-            early_data_header_name,
-        )
-        .await?,
-        underlay_fd,
-    ))
+    let (stream, source) = accept_websocket_inner(
+        stream,
+        expected_path,
+        headers,
+        max_early_data,
+        early_data_header_name,
+    )
+    .await?;
+    Ok((common::preserve_raw_fd(stream, underlay_fd), source))
 }
 
 /// Strict base64 RawURLEncoding (Go
@@ -1838,7 +1852,7 @@ async fn accept_websocket_inner(
     headers: &[(String, String)],
     max_early_data: u32,
     early_data_header_name: &str,
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     // Official http.Server ReadHeaderTimeout = C.TCPTimeout.
     let (head, leftover) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
@@ -2063,7 +2077,7 @@ async fn accept_websocket_inner(
         let _ = wr.write_all(&[0x88, 0x00]).await;
         let _ = wr.shutdown().await;
     });
-    Ok(Box::pin(app))
+    Ok((Box::pin(app), forwarded_source_from_head(&head)))
 }
 
 /// Parse one client frame. Err = malformed/oversized
@@ -2137,19 +2151,18 @@ pub async fn accept_httpupgrade(
     stream: BoxStream,
     expected_host: &str,
     expected_path: &str,
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    Ok(common::preserve_raw_fd(
-        accept_httpupgrade_inner(stream, expected_host, expected_path).await?,
-        underlay_fd,
-    ))
+    let (stream, source) =
+        accept_httpupgrade_inner(stream, expected_host, expected_path).await?;
+    Ok((common::preserve_raw_fd(stream, underlay_fd), source))
 }
 
 async fn accept_httpupgrade_inner(
     mut stream: BoxStream,
     expected_host: &str,
     expected_path: &str,
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     let (head, leftover) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         read_http_head(&mut stream),
@@ -2202,7 +2215,10 @@ async fn accept_httpupgrade_inner(
             b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
         )
         .await?;
-    Ok(prefixed(leftover, stream))
+    Ok((
+        prefixed(leftover, stream),
+        forwarded_source_from_head(&head),
+    ))
 }
 
 /// HTTP/1.1 v2rayhttp server accept (transport/v2rayhttp
@@ -2217,7 +2233,7 @@ pub async fn accept_http_h1(
     path: &str,
     method: &str,
     headers: &[(String, String)],
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     let (head, leftover) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         read_http_head(&mut stream),
@@ -2261,7 +2277,10 @@ pub async fn accept_http_h1(
     }
     response.push_str("\r\n");
     stream.write_all(response.as_bytes()).await?;
-    Ok(prefixed(leftover, stream))
+    Ok((
+        prefixed(leftover, stream),
+        forwarded_source_from_head(&head),
+    ))
 }
 
 /// fd-passthrough wrapper: the underlay TCP fd (multiplex
@@ -2270,20 +2289,18 @@ pub async fn accept_http_h1(
 pub async fn accept_transport(
     stream: BoxStream,
     transport: &Option<option::Transport>,
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    Ok(common::preserve_raw_fd(
-        accept_transport_inner(stream, transport).await?,
-        underlay_fd,
-    ))
+    let (stream, source) = accept_transport_inner(stream, transport).await?;
+    Ok((common::preserve_raw_fd(stream, underlay_fd), source))
 }
 
 async fn accept_transport_inner(
     stream: BoxStream,
     transport: &Option<option::Transport>,
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     match transport {
-        None => Ok(stream),
+        None => Ok((stream, None)),
         Some(option::Transport::WebSocket {
             path,
             headers,
@@ -2361,8 +2378,9 @@ pub async fn accept_transport_handler(
                 )
                 .await
             } else {
-                let stream = accept_http_h1(stream, host, path, method, headers).await?;
-                handler(stream).await;
+                let (stream, source) =
+                    accept_http_h1(stream, host, path, method, headers).await?;
+                handler(stream, source).await;
                 Ok(())
             }
         }
@@ -2380,8 +2398,8 @@ pub async fn accept_transport_handler(
             .await
         }
         _ => {
-            let stream = accept_transport(stream, transport).await?;
-            handler(stream).await;
+            let (stream, source) = accept_transport(stream, transport).await?;
+            handler(stream, source).await;
             Ok(())
         }
     }
@@ -4326,6 +4344,23 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_source_semantics() {
+        // F-TR1: badhttp first valid IP; grpc last valid.
+        let head = "GET / HTTP/1.1\r\nX-Forwarded-For: bogus, 203.0.113.7, 198.51.100.2\r\n\r\n";
+        assert_eq!(
+            forwarded_source_from_head(head).unwrap().ip().to_string(),
+            "203.0.113.7"
+        );
+        assert_eq!(
+            transport::stream::forwarded_source_last(&["203.0.113.7, 198.51.100.2:8443"])
+                .unwrap()
+                .to_string(),
+            "198.51.100.2:8443"
+        );
+        assert!(forwarded_source_from_head("GET / HTTP/1.1\r\n\r\n").is_none());
+    }
+
+    #[test]
     fn ws_early_data_raw_url_strict() {
         // F-TR4c: RawURLEncoding rejects padding/std alphabet.
         assert_eq!(
@@ -4371,7 +4406,7 @@ mod tests {
             head.extend_from_slice(&chunk[..n]);
         }
         assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
-        let mut app = accept.await.unwrap().unwrap();
+        let (mut app, _source) = accept.await.unwrap().unwrap();
         let mut data = [0u8; 5];
         tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut data))
             .await
