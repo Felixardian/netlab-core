@@ -3753,8 +3753,8 @@ mod version_tests {
         assert!(placed_uplink_data(&options, &bad).is_err());
     }
 
-    #[test]
-    fn session_registry_isolation_duplicate_and_ttl() {
+    #[tokio::test]
+    async fn session_registry_isolation_duplicate_and_ttl() {
         // F-X2: same base+session on two inbound scopes are
         // independent; duplicate download GET on a live
         // session is rejected instead of overwriting; idle
