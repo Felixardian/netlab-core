@@ -22,6 +22,20 @@ pub struct HttpParams<'a> {
 /// constant.TCPTimeout).
 const HTTP_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Perf A2: h2 bridge buffering. The duplex is enlarged from
+/// 64 KiB so a fast peer is not throttled by downstream write
+/// stalls, and the reader returns flow-control capacity as
+/// soon as a chunk is queued (not after it is written out).
+/// Backpressure stays bounded: the queue holds at most
+/// `H2_READER_QUEUE_CHUNKS` pieces of at most
+/// `H2_READER_CHUNK` bytes (512 KiB), plus one duplex buffer;
+/// beyond that the reader stops polling the h2 stream, the
+/// receive window (A1) exhausts, and the peer is throttled
+/// by flow control instead of unbounded local buffering.
+const H2_BRIDGE_DUPLEX: usize = 256 * 1024;
+const H2_READER_CHUNK: usize = 16 * 1024;
+const H2_READER_QUEUE_CHUNKS: usize = 32;
+
 /// HTTP/1 CONNECT (transport/http/client.go connect).
 pub async fn http_connect_dial(
     mut stream: BoxStream,
@@ -625,7 +639,7 @@ impl HttpClient {
             // writes flow through the bridge immediately, the
             // response status is verified in the background and
             // a rejection/timeout surfaces on the first read.
-            let (app, peer) = tokio::io::duplex(64 * 1024);
+            let (app, peer) = tokio::io::duplex(H2_BRIDGE_DUPLEX);
             let (app_read, app_write) = tokio::io::split(Box::pin(app) as BoxStream);
             let (peer_read, peer_write) = tokio::io::split(peer);
             spawn_h2_writer(send_stream, peer_read);
@@ -823,7 +837,7 @@ fn h2_body_bridge(
     send_stream: h2::SendStream<bytes::Bytes>,
     recv_stream: h2::RecvStream,
 ) -> BoxStream {
-    let (app, peer) = tokio::io::duplex(64 * 1024);
+    let (app, peer) = tokio::io::duplex(H2_BRIDGE_DUPLEX);
     let (peer_read, peer_write) = tokio::io::split(peer);
     spawn_h2_writer(send_stream, peer_read);
     spawn_h2_reader(recv_stream, peer_write);
@@ -869,15 +883,32 @@ fn spawn_h2_reader(
     mut recv_stream: h2::RecvStream,
     mut peer_write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
 ) {
+    // Bounded queue between the h2 reader and the duplex
+    // writer (perf A2): capacity is returned to the peer as
+    // soon as a piece is queued, so WINDOW_UPDATE is not
+    // delayed by a full duplex / slow downstream. When the
+    // queue is full the reader blocks before releasing more
+    // capacity, which is the backpressure bound.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(H2_READER_QUEUE_CHUNKS);
     runtime::spawn_scoped(async move {
-        while let Some(Ok(data)) = recv_stream.data().await {
-            let len = data.len();
-            if peer_write.write_all(&data).await.is_err() {
+        while let Some(piece) = rx.recv().await {
+            if peer_write.write_all(&piece).await.is_err() {
                 return;
             }
-            let _ = recv_stream.flow_control().release_capacity(len);
         }
         let _ = peer_write.shutdown().await;
+    });
+    runtime::spawn_scoped(async move {
+        while let Some(Ok(mut data)) = recv_stream.data().await {
+            while !data.is_empty() {
+                let take = data.len().min(H2_READER_CHUNK);
+                let piece = data.split_to(take);
+                if tx.send(piece).await.is_err() {
+                    return;
+                }
+                let _ = recv_stream.flow_control().release_capacity(take);
+            }
+        }
     });
 }
 

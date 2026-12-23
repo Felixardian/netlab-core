@@ -36,3 +36,13 @@ HTTP+TLS 前置默认 h2 3.3 Mbps，`version:1` 935 Mbps；
 
 本地单测覆盖默认/覆盖/钳制；四 workflow 同 head；
 真机链式下载与 .29 对照待用户验证，未宣称已提升。
+
+## A2 窗口归还
+
+http 出站 `spawn_h2_reader` 改有界队列：reader 入队即
+`release_capacity`，不再等写满 duplex 后归还；队列上限
+32×16KiB=512KiB，duplex 64KiB→256KiB（bridge 与
+fast-open 两处）。队列满时 reader 停止 poll h2 stream，
+窗口耗尽由流控节流对端，本地缓冲有界。naive/http-client
+原本即入队归还，不动。真机链式下载对照随 rusttest.30
+（A1+A2）验证，未宣称已提升。
