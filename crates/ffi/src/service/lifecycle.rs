@@ -291,18 +291,20 @@ impl ServiceInner {
     /// it instead of silently ignoring the timeout (E7).
     pub(crate) fn stop(&mut self) -> Vec<String> {
         let mut timeouts: Vec<String> = Vec::new();
-        // E6: close the with_running_engine gate and wait for
-        // in-flight operations (urltest, refresh, DNS query,
-        // probes — they run with the service lock dropped)
-        // before tearing the runtime/engine down under them.
-        // Bounded: a wedged operation must not hang stop
-        // forever; a timeout is reported (E7).
-        if !self.running_ops.close_and_wait(Duration::from_secs(30)) {
-            timeouts.push(format!(
-                "running-engine operations timed out draining (30s, {} still in flight)",
-                self.running_ops.in_flight()
-            ));
-        }
+        // E6: close the with_running_engine gate immediately so
+        // no new operation starts, but do NOT wait for in-flight
+        // operations (urltest, refresh, DNS query, probes — they
+        // run with the service lock dropped) yet. The drain used
+        // to run first (up to 30s), ahead of TUN shutdown: the
+        // host closes its TUN fd and stopSelf()s on its own 5s
+        // bound, but the kernel's dup of the TUN fd stayed open
+        // for the whole drain, so the VPN interface and the
+        // status-bar icon outlived the stop whenever the user
+        // stopped during a speed test / exit-IP fetch. TUN
+        // shutdown now runs first (below); the drain still
+        // completes before the runtime/engine is torn down
+        // under the operations.
+        self.running_ops.close();
         // R5: refuse new dials from the moment stop begins
         // (host-managed lifecycle only). The host confirms
         // routes withdrawn after closing the TUN fd and
@@ -355,6 +357,36 @@ impl ServiceInner {
             engine.close_ntp();
         }
         if let Some(runtime) = self.runtime.take() {
+            // TUN first: closing the kernel's dup of the TUN fd
+            // is what actually destroys the VPN interface (the
+            // host already closed its own handle), so it must
+            // not wait behind provider/endpoint joins or the
+            // running-ops drain below.
+            let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();
+            if !handles.is_empty() {
+                let shut = runtime.block_on(async move {
+                    tokio::time::timeout(Duration::from_secs(2), async move {
+                        for handle in handles {
+                            handle.shutdown().await;
+                        }
+                    })
+                    .await
+                    .is_ok()
+                });
+                if !shut {
+                    timeouts.push("tun shutdown timed out (2s)".to_string());
+                }
+            }
+            // E6 drain: in-flight with_running_engine operations
+            // finish (bounded) before the runtime/engine is torn
+            // down under them. A wedged operation must not hang
+            // stop forever; a timeout is reported (E7).
+            if !self.running_ops.close_and_wait(Duration::from_secs(30)) {
+                timeouts.push(format!(
+                    "running-engine operations timed out draining (30s, {} still in flight)",
+                    self.running_ops.in_flight()
+                ));
+            }
             // Close entrances/services first, join provider
             // loops, then cancel the task generation and wait
             // bounded for it to drain; runtime shutdown last.
@@ -380,21 +412,6 @@ impl ServiceInner {
                 });
                 if !closed {
                     timeouts.push("endpoint teardown timed out (3s)".to_string());
-                }
-            }
-            let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();
-            if !handles.is_empty() {
-                let shut = runtime.block_on(async move {
-                    tokio::time::timeout(Duration::from_secs(2), async move {
-                        for handle in handles {
-                            handle.shutdown().await;
-                        }
-                    })
-                    .await
-                    .is_ok()
-                });
-                if !shut {
-                    timeouts.push("tun shutdown timed out (2s)".to_string());
                 }
             }
             if let Some(engine) = &self.engine {
@@ -426,6 +443,14 @@ impl ServiceInner {
             }
         } else {
             self.tun_handles.clear();
+            // No runtime: still drain in-flight operations
+            // before the engine is dropped below (E6).
+            if !self.running_ops.close_and_wait(Duration::from_secs(30)) {
+                timeouts.push(format!(
+                    "running-engine operations timed out draining (30s, {} still in flight)",
+                    self.running_ops.in_flight()
+                ));
+            }
         }
         self.clear_own_protector();
         // R5: kernel stop alone does not prove the host TUN
