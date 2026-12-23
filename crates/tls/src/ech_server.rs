@@ -836,9 +836,12 @@ pub fn ech_config_list(keys: &[EchKey]) -> Vec<u8> {
 }
 
 fn client_auth_requested(tls: &common::InboundTlsOptions) -> bool {
-    !matches!(tls.client_authentication.as_str(), "" | "no")
-        || !tls.client_certificate_sha256.is_empty()
-        || !tls.client_certificate_public_key_sha256.is_empty()
+    // std_server.go promotion included: CA/pin alone (mode
+    // unset) requests and requires a certificate (F-T1).
+    !matches!(
+        crate::tls::client_auth_plan(tls),
+        Ok(crate::tls::ClientAuthPlan::None)
+    )
 }
 
 fn client_roots_der(tls: &common::InboundTlsOptions) -> Result<Vec<Vec<u8>>, CoreError> {
@@ -1144,20 +1147,14 @@ pub fn build_server_flight(
         .map(rustls::SignatureScheme::from)
         .collect();
     let (chain, signer) = load_server_signer(tls, &sni, &client_alpn, &offered_schemes)?;
-    if client_auth_requested(tls)
-        && matches!(
-            tls.client_authentication.as_str(),
-            "require-and-verify" | "verify-if-given"
-        )
-        && tls.client_certificate_sha256.is_empty()
-        && tls.client_certificate_public_key_sha256.is_empty()
-        && client_roots_der(tls)?.is_empty()
-    {
-        return Err(msg(format!(
-            "tls: client_authentication {} requires client_certificate roots",
-            tls.client_authentication
-        ))
-        .into());
+    // Config errors (pin+CA conflict, verify mode without
+    // CA/pin, CA PEM with no certificate) fail before the
+    // flight, like std_server.go construction.
+    match crate::tls::client_auth_plan(tls)? {
+        crate::tls::ClientAuthPlan::VerifyCa { .. } if client_roots_der(tls)?.is_empty() => {
+            return Err(msg("tls: invalid client certificate strings").into());
+        }
+        _ => {}
     }
 
     // ServerHello; ECH accept confirmation (§7.2) when the
@@ -1323,12 +1320,11 @@ pub fn build_server_flight(
 /// re-parsing Certificate messages themselves.
 ///
 /// Official semantics (sing-box std_server.go over Go
-/// crypto/tls, pinned_certificate_test.go): the
-/// client_authentication mode alone decides whether a
-/// certificate is required (require-any /
-/// require-and-verify); pins only verify a presented
-/// certificate and never make it mandatory
-/// (verify-if-given + pin + no certificate succeeds).
+/// crypto/tls, pinned_certificate_test.go, F-T1): CA/pin
+/// alone promotes NoClientCert to RequireAndVerify; pin/CA
+/// apply only in verify-if-given/require-and-verify, while
+/// request/require-any ignore both and accept any
+/// certificate (proof of possession only).
 pub fn verify_client_flight(
     tls: &common::InboundTlsOptions,
     suite: Suite,
@@ -1466,15 +1462,16 @@ pub fn verify_client_flight(
     if !saw_finished {
         return Err(msg("tls: client flight missing Finished").into());
     }
-    if !client_auth_requested(tls) {
+    let plan = crate::tls::client_auth_plan(tls)?;
+    if plan == crate::tls::ClientAuthPlan::None {
         return Ok(client_certs);
     }
-    let has_pins = !tls.client_certificate_sha256.is_empty()
-        || !tls.client_certificate_public_key_sha256.is_empty();
-    let mode = tls.client_authentication.as_str();
-    // Mode alone decides mandatory (107): pins verify a
-    // presented certificate, they do not require one.
-    let cert_required = matches!(mode, "require-and-verify" | "require-any");
+    let cert_required = matches!(
+        plan,
+        crate::tls::ClientAuthPlan::Any { mandatory: true }
+            | crate::tls::ClientAuthPlan::VerifyCa { mandatory: true }
+            | crate::tls::ClientAuthPlan::VerifyPin { mandatory: true }
+    );
     if cert_required && client_certs.is_empty() {
         return Err(FlightError::new(
             116, // certificate_required
@@ -1490,7 +1487,7 @@ pub fn verify_client_flight(
     if client_certs.is_empty() {
         return Ok(client_certs);
     }
-    if has_pins {
+    if matches!(plan, crate::tls::ClientAuthPlan::VerifyPin { .. }) {
         let cert_pins = crate::tls13::decode_pins(&tls.client_certificate_sha256)?;
         let spki_pins = crate::tls13::decode_pins(&tls.client_certificate_public_key_sha256)?;
         crate::tls13::verify_pinned(&cert_pins, &spki_pins, &client_certs).map_err(|e| {
@@ -1501,7 +1498,7 @@ pub fn verify_client_flight(
         })?;
         return Ok(client_certs);
     }
-    if matches!(mode, "require-and-verify" | "verify-if-given") {
+    if matches!(plan, crate::tls::ClientAuthPlan::VerifyCa { .. }) {
         let roots = client_roots_der(tls)?;
         let anchors = crate::tls13::anchors_for_roots(&roots);
         let ee_der = rustls::pki_types::CertificateDer::from(client_certs[0].clone());

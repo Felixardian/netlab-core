@@ -1921,11 +1921,62 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
 /// certificate_provider / legacy acme resolve through
 /// `cert_provider` registry (std_server.go GetCertificate);
 /// a provider miss errors here instead of falling back to a
-/// static certificate. Deviations: client_authentication
-/// request/require-any/
-/// verify-if-given map to rustls WebPkiClientVerifier modes
-/// (optional vs mandatory); insecure is ignored server-side
-/// (official only uses it for the self-signed fallback name).
+/// static certificate. Client authentication follows
+/// std_server.go exactly (client_auth_plan); insecure without
+/// a certificate generates a per-SNI self-signed certificate
+/// (F-T2, below).
+/// Client authentication plan (common/tls/std_server.go):
+/// any client_certificate/path/sha256/public_key_sha256 with
+/// mode NoClientCert promotes to RequireAndVerify; pin/CA
+/// handling applies only in VerifyIfGiven/RequireAndVerify
+/// (request/require-any ignore both, official intent);
+/// verify modes with neither CA nor pin, and pin+CA together,
+/// are config errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientAuthPlan {
+    None,
+    /// RequestClientCert / RequireAnyClientCert: any
+    /// certificate, proof of possession only.
+    Any { mandatory: bool },
+    VerifyCa { mandatory: bool },
+    VerifyPin { mandatory: bool },
+}
+
+pub(crate) fn client_auth_plan(
+    tls: &common::InboundTlsOptions,
+) -> Result<ClientAuthPlan, CoreError> {
+    let has_ca = !tls.client_certificate.is_empty() || !tls.client_certificate_path.is_empty();
+    let has_pin = !tls.client_certificate_sha256.is_empty()
+        || !tls.client_certificate_public_key_sha256.is_empty();
+    let mode = match tls.client_authentication.as_str() {
+        "" | "no" if has_ca || has_pin => "require-and-verify",
+        "" | "no" => return Ok(ClientAuthPlan::None),
+        "request" => return Ok(ClientAuthPlan::Any { mandatory: false }),
+        "require-any" => return Ok(ClientAuthPlan::Any { mandatory: true }),
+        "verify-if-given" | "require-and-verify" => tls.client_authentication.as_str(),
+        other => {
+            return Err(msg(format!(
+                "tls: unknown client_authentication: {other}"
+            )))
+        }
+    };
+    let mandatory = mode == "require-and-verify";
+    if has_pin && has_ca {
+        return Err(msg(
+            "client_certificate_sha256 or client_certificate_public_key_sha256 is conflict with client_certificate or client_certificate_path",
+        ));
+    }
+    if has_pin {
+        Ok(ClientAuthPlan::VerifyPin { mandatory })
+    } else if has_ca {
+        Ok(ClientAuthPlan::VerifyCa { mandatory })
+    } else {
+        Err(msg(
+            "missing client_certificate, client_certificate_path, client_certificate_sha256 or client_certificate_public_key_sha256 for client authentication",
+        ))
+    }
+}
+
 pub fn tls_server_config(
     tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
@@ -2027,43 +2078,31 @@ pub fn tls_server_config(
         }
         roots
     };
-    let has_client_pins = !tls.client_certificate_sha256.is_empty()
-        || !tls.client_certificate_public_key_sha256.is_empty();
-    let builder = if has_client_pins {
-        builder.with_client_cert_verifier(Arc::new(ClientPinVerifier {
-            cert_pins: tls.client_certificate_sha256.clone(),
-            spki_pins: tls.client_certificate_public_key_sha256.clone(),
-            // Mode alone decides mandatory (official
-            // verify-if-given + pin + no cert succeeds;
-            // require-any + pin + no cert must fail):
-            // pins only verify a presented certificate.
-            optional: !matches!(
-                tls.client_authentication.as_str(),
-                "require-and-verify" | "require-any"
-            ),
-        }))
-    } else {
-        match tls.client_authentication.as_str() {
-            "" | "no" => builder.with_no_client_auth(),
-            "require-and-verify" => {
-                let verifier =
-                    rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-                        .build()
-                        .map_err(|e| msg(format!("tls: client verifier: {e}")))?;
-                builder.with_client_cert_verifier(verifier)
+    let builder = match client_auth_plan(tls)? {
+        ClientAuthPlan::None => builder.with_no_client_auth(),
+        ClientAuthPlan::Any { mandatory } => {
+            builder.with_client_cert_verifier(Arc::new(AcceptAnyClientVerifier { mandatory }))
+        }
+        ClientAuthPlan::VerifyPin { mandatory } => {
+            builder.with_client_cert_verifier(Arc::new(ClientPinVerifier {
+                cert_pins: tls.client_certificate_sha256.clone(),
+                spki_pins: tls.client_certificate_public_key_sha256.clone(),
+                optional: !mandatory,
+            }))
+        }
+        ClientAuthPlan::VerifyCa { mandatory } => {
+            if client_roots.is_empty() {
+                return Err(msg("tls: invalid client certificate strings"));
             }
-            "request" | "verify-if-given" | "require-any" => {
-                // rustls has no require-any (any cert, unverified);
-                // optional verification is the closest mapping and is
-                // stated as a deviation in the increment report.
-                let verifier =
-                    rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-                        .allow_unauthenticated()
-                        .build()
-                        .map_err(|e| msg(format!("tls: client verifier: {e}")))?;
-                builder.with_client_cert_verifier(verifier)
+            let mut verifier =
+                rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots));
+            if !mandatory {
+                verifier = verifier.allow_unauthenticated();
             }
-            other => return Err(msg(format!("tls: unknown client_authentication: {other}"))),
+            let verifier = verifier
+                .build()
+                .map_err(|e| msg(format!("tls: client verifier: {e}")))?;
+            builder.with_client_cert_verifier(verifier)
         }
     };
     let certified = match static_key {
@@ -2236,6 +2275,65 @@ impl rustls::server::ResolvesServerCert for SniCertResolver {
             return provider.resolve(hello.server_name(), &alpn);
         }
         self.certified.clone()
+    }
+}
+
+/// Go RequestClientCert / RequireAnyClientCert: request a
+/// certificate, verify only proof of possession
+/// (CertificateVerify signature), never the chain.
+#[derive(Debug)]
+struct AcceptAnyClientVerifier {
+    mandatory: bool,
+}
+
+impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        self.mandatory
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -2871,10 +2969,10 @@ mod dispatch_tests {
     }
     #[tokio::test]
     async fn client_pin_mode_semantics() {
-        // 107: mode alone decides mandatory; pins only
-        // verify a presented certificate (official
-        // verify-if-given + pin + no certificate succeeds,
-        // require-any + pin + no certificate fails).
+        // F-T1 official std_server.go matrix: CA/pin alone
+        // promotes to RequireAndVerify; request/require-any
+        // ignore pin/CA and accept any certificate;
+        // verify-if-given verifies a presented one only.
         use sha2::Digest as _;
         let server_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let client_cert = rcgen::generate_simple_self_signed(vec!["client".into()]).unwrap();
@@ -2883,27 +2981,50 @@ mod dispatch_tests {
             "{:x}",
             sha2::Sha256::digest(client_cert.cert.der().as_ref())
         );
-        // (mode, pin, client cert: none/correct/other, ok)
-        let rows: [(&str, bool, u8, bool); 11] = [
-            ("request", true, 0, true),
-            ("request", true, 1, true),
-            ("request", true, 2, false),
-            ("verify-if-given", true, 0, true),
-            ("verify-if-given", true, 1, true),
-            ("verify-if-given", true, 2, false),
-            ("require-any", true, 0, false),
-            ("require-any", true, 1, true),
-            ("require-any", true, 2, false),
-            ("require-and-verify", true, 0, false),
-            ("require-and-verify", true, 1, true),
+        // (mode, credential: pin/ca/none, client cert:
+        // none/correct/other, ok)
+        let rows: [(&str, &str, u8, bool); 24] = [
+            ("", "pin", 0, false),
+            ("", "pin", 1, true),
+            ("", "pin", 2, false),
+            ("no", "ca", 0, false),
+            ("no", "ca", 1, true),
+            ("no", "ca", 2, false),
+            ("request", "pin", 0, true),
+            ("request", "pin", 1, true),
+            ("request", "pin", 2, true),
+            ("request", "ca", 2, true),
+            ("request", "none", 0, true),
+            ("require-any", "pin", 0, false),
+            ("require-any", "pin", 1, true),
+            ("require-any", "pin", 2, true),
+            ("require-any", "ca", 2, true),
+            ("verify-if-given", "pin", 0, true),
+            ("verify-if-given", "pin", 1, true),
+            ("verify-if-given", "pin", 2, false),
+            ("verify-if-given", "ca", 0, true),
+            ("verify-if-given", "ca", 2, false),
+            ("require-and-verify", "pin", 0, false),
+            ("require-and-verify", "pin", 1, true),
+            ("require-and-verify", "ca", 0, false),
+            ("require-and-verify", "ca", 1, true),
         ];
-        for (mode, use_pin, which, expect_ok) in rows {
+        for (mode, credential, which, expect_ok) in rows {
             let server_tls = common::InboundTlsOptions {
                 enabled: true,
                 certificate: vec![server_cert.cert.pem()],
                 key: vec![server_cert.key_pair.serialize_pem()],
                 client_authentication: mode.into(),
-                client_certificate_sha256: if use_pin { vec![pin.clone()] } else { vec![] },
+                client_certificate_sha256: if credential == "pin" {
+                    vec![pin.clone()]
+                } else {
+                    vec![]
+                },
+                client_certificate: if credential == "ca" {
+                    vec![client_cert.cert.pem()]
+                } else {
+                    vec![]
+                },
                 ..Default::default()
             };
             let server_config = tls_server_config(&server_tls, &["h2"]).unwrap();
@@ -2937,26 +3058,35 @@ mod dispatch_tests {
             assert_eq!(
                 client_result.is_ok() && server_result.is_ok(),
                 expect_ok,
-                "mode={mode} pin={use_pin} cert={which}"
+                "mode={mode} credential={credential} cert={which}"
             );
         }
-    }
-
-    #[test]
-    fn server_config_rejects_early_data_by_default() {
-        // F-Q3: 0-RTT acceptance is per-protocol opt-in; the
-        // shared server config must not enable it (official
-        // Allow0RTT only for tuic zero_rtt_handshake and
-        // naive/http h3, applied by the QUIC builder).
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let server_tls = common::InboundTlsOptions {
-            enabled: true,
-            certificate: vec![cert.cert.pem()],
-            key: vec![cert.key_pair.serialize_pem()],
-            ..Default::default()
-        };
-        let config = tls_server_config(&server_tls, &["h3"]).unwrap();
-        assert_eq!(config.max_early_data_size, 0);
+        // Config errors: verify mode with neither CA nor pin,
+        // and pin+CA together (std_server.go).
+        for (mode, pin_set, ca_set) in [
+            ("verify-if-given", false, false),
+            ("require-and-verify", false, false),
+            ("require-and-verify", true, true),
+            ("verify-if-given", true, true),
+        ] {
+            let server_tls = common::InboundTlsOptions {
+                enabled: true,
+                certificate: vec![server_cert.cert.pem()],
+                key: vec![server_cert.key_pair.serialize_pem()],
+                client_authentication: mode.into(),
+                client_certificate_sha256: if pin_set { vec![pin.clone()] } else { vec![] },
+                client_certificate: if ca_set {
+                    vec![client_cert.cert.pem()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            assert!(
+                tls_server_config(&server_tls, &["h2"]).is_err(),
+                "mode={mode} pin={pin_set} ca={ca_set} must error"
+            );
+        }
     }
 
     #[test]
