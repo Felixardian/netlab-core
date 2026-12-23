@@ -1571,7 +1571,7 @@ async fn accept_reality_inner(
     // bypassed option parse (incl. engine-injected provider
     // keys): mutually exclusive fields error before any byte
     // is read, never silently ignored.
-    let conflicts = tls.inner.reality_conflicts();
+    let conflicts = tls.reality_conflicts();
     if !conflicts.is_empty() {
         return Err(msg(format!("tls: {}", conflicts.join("; "))));
     }
@@ -1624,7 +1624,7 @@ async fn accept_reality_inner(
     tls::tls13::reality_accept(stream, &config, Box::pin(dest)).await
 }
 
-fn reality_enabled(tls: &Option<common::InboundTlsOptions>) -> bool {
+fn reality_enabled(tls: Option<&common::InboundTlsOptions>) -> bool {
     tls.as_ref()
         .is_some_and(|t| t.enabled && t.reality.as_ref().is_some_and(|r| r.enabled))
 }
@@ -1634,7 +1634,7 @@ fn reality_enabled(tls: &Option<common::InboundTlsOptions>) -> bool {
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_tls(
     stream: BoxStream,
-    tls: &Option<common::InboundTlsOptions>,
+    tls: Option<&common::InboundTlsOptions>,
     default_alpn: &[&str],
     what: &str,
 ) -> Result<BoxStream, CoreError> {
@@ -1647,7 +1647,7 @@ pub async fn accept_tls(
 
 async fn accept_tls_inner(
     stream: BoxStream,
-    tls: &Option<common::InboundTlsOptions>,
+    tls: Option<&common::InboundTlsOptions>,
     default_alpn: &[&str],
     what: &str,
 ) -> Result<BoxStream, CoreError> {
@@ -1682,7 +1682,7 @@ async fn accept_tls_inner(
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_tls_alpn(
     stream: BoxStream,
-    tls: &Option<common::InboundTlsOptions>,
+    tls: Option<&common::InboundTlsOptions>,
     default_alpn: &[&str],
     what: &str,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
@@ -1693,7 +1693,7 @@ pub async fn accept_tls_alpn(
 
 async fn accept_tls_alpn_inner(
     stream: BoxStream,
-    tls: &Option<common::InboundTlsOptions>,
+    tls: Option<&common::InboundTlsOptions>,
     default_alpn: &[&str],
     what: &str,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
@@ -1723,7 +1723,7 @@ async fn accept_tls_alpn_inner(
 /// Optional TLS (vless/vmess/http/mixed may run plaintext).
 pub async fn accept_tls_optional(
     stream: BoxStream,
-    tls: &Option<common::InboundTlsOptions>,
+    tls: Option<&common::InboundTlsOptions>,
     default_alpn: &[&str],
 ) -> Result<BoxStream, CoreError> {
     Ok(accept_tls_optional_alpn(stream, tls, default_alpn).await?.0)
@@ -1739,7 +1739,7 @@ pub async fn accept_tls_optional(
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_tls_optional_alpn(
     stream: BoxStream,
-    tls: &Option<common::InboundTlsOptions>,
+    tls: Option<&common::InboundTlsOptions>,
     default_alpn: &[&str],
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
@@ -1749,7 +1749,7 @@ pub async fn accept_tls_optional_alpn(
 
 async fn accept_tls_optional_alpn_inner(
     stream: BoxStream,
-    tls: &Option<common::InboundTlsOptions>,
+    tls: Option<&common::InboundTlsOptions>,
     default_alpn: &[&str],
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     if reality_enabled(tls) {
@@ -4353,7 +4353,7 @@ mod tests {
             .unwrap();
             head.extend_from_slice(&chunk[..n]);
         }
-        let mut app = accept.await.unwrap().unwrap();
+        let (mut app, _) = accept.await.unwrap().unwrap();
         let mut header = vec![0x82u8, 127];
         header.extend_from_slice(&u64::MAX.to_be_bytes());
         client_side.write_all(&header).await.unwrap();
@@ -4432,29 +4432,25 @@ mod tests {
         // bypassed option parse still errors before reading
         // any byte (ECH + client auth + kTLS + provider key).
         let tls = common::InboundTlsOptions {
-            certificate_provider: None,
-            acme: None,
-            inner: common::InboundTlsOptions {
+            enabled: true,
+            server_name: Some("example.com".into()),
+            client_authentication: "require-and-verify".into(),
+            ech_enabled: true,
+            kernel_tx: true,
+            certificate_provider_key: Some("acme".into()),
+            reality: Some(common::InboundRealityOptions {
                 enabled: true,
-                server_name: Some("example.com".into()),
-                client_authentication: "require-and-verify".into(),
-                ech_enabled: true,
-                kernel_tx: true,
-                certificate_provider_key: Some("acme".into()),
-                reality: Some(common::InboundRealityOptions {
-                    enabled: true,
-                    handshake_server: "127.0.0.1".into(),
-                    handshake_server_port: 443,
-                    private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-                    ..Default::default()
-                }),
+                handshake_server: "127.0.0.1".into(),
+                handshake_server_port: 443,
+                private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
                 ..Default::default()
-            },
+            }),
+            ..Default::default()
         };
         let (_client, server_side) = tokio::io::duplex(64 * 1024);
         let err = match tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            accept_tls_optional(Box::pin(server_side), &Some(tls), &[]),
+            accept_tls_optional(Box::pin(server_side), Some(&tls), &[]),
         )
         .await
         {
@@ -4487,26 +4483,22 @@ mod tests {
             }
         });
         let tls = common::InboundTlsOptions {
-            certificate_provider: None,
-            acme: None,
-            inner: common::InboundTlsOptions {
+            enabled: true,
+            server_name: Some("example.com".into()),
+            handshake_timeout: Some("300ms".into()),
+            reality: Some(common::InboundRealityOptions {
                 enabled: true,
-                server_name: Some("example.com".into()),
-                handshake_timeout: Some("300ms".into()),
-                reality: Some(common::InboundRealityOptions {
-                    enabled: true,
-                    handshake_server: "127.0.0.1".into(),
-                    handshake_server_port: dest_port,
-                    private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-                    ..Default::default()
-                }),
+                handshake_server: "127.0.0.1".into(),
+                handshake_server_port: dest_port,
+                private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
                 ..Default::default()
-            },
+            }),
+            ..Default::default()
         };
         let (_client, server_side) = tokio::io::duplex(64 * 1024);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            accept_tls_optional(Box::pin(server_side), &Some(tls), &[]),
+            accept_tls_optional(Box::pin(server_side), Some(&tls), &[]),
         )
         .await;
         let err = match result {

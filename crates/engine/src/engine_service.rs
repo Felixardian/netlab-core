@@ -1111,7 +1111,12 @@ impl service::ServiceHost for Engine {
     ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
         Box::pin(async move {
             let alpn_refs: Vec<&str> = alpn.iter().map(String::as_str).collect();
-            proto::inbound::server::accept_tls_optional(stream, tls, &alpn_refs).await
+            proto::inbound::server::accept_tls_optional(
+                stream,
+                tls.as_ref().map(|t| &t.inner),
+                &alpn_refs,
+            )
+            .await
         })
     }
 }

@@ -1270,7 +1270,12 @@ impl Engine {
                     domain_resolver,
                     ..
                 } => {
-                    let stream = server::accept_tls_optional(stream, tls, &["http/1.1"]).await?;
+                    let stream = server::accept_tls_optional(
+                        stream,
+                        tls.as_ref().map(|t| &t.inner),
+                        &["http/1.1"],
+                    )
+                    .await?;
                     mixed::handle_mixed(
                         engine,
                         stream,
@@ -1322,8 +1327,13 @@ impl Engine {
                             (false, true) => vec!["h2"],
                             _ => vec!["http/1.1"],
                         };
-                        let (stream, negotiated) =
-                            server::accept_tls_alpn(stream, tls, &alpn, "http inbound").await?;
+                        let (stream, negotiated) = server::accept_tls_alpn(
+                            stream,
+                            tls.as_ref().map(|t| &t.inner),
+                            &alpn,
+                            "http inbound",
+                        )
+                        .await?;
                         if negotiated.as_deref() == Some("h2") {
                             server::handle_http_h2(engine, stream, &tag, source, users).await
                         } else {
@@ -1425,8 +1435,12 @@ impl Engine {
                     transport,
                     ..
                 } => {
-                    let (stream, negotiated_alpn) =
-                        server::accept_tls_optional_alpn(stream, tls, &["h2", "http/1.1"]).await?;
+                    let (stream, negotiated_alpn) = server::accept_tls_optional_alpn(
+                        stream,
+                        tls.as_ref().map(|t| &t.inner),
+                        &["h2", "http/1.1"],
+                    )
+                    .await?;
                     // Decryption handshake runs inside TLS +
                     // transport, directly under the VLESS header
                     // (mirrors the outbound encryption order).
@@ -1485,8 +1499,12 @@ impl Engine {
                     transport,
                     ..
                 } => {
-                    let (stream, negotiated_alpn) =
-                        server::accept_tls_optional_alpn(stream, tls, &["h2", "http/1.1"]).await?;
+                    let (stream, negotiated_alpn) = server::accept_tls_optional_alpn(
+                        stream,
+                        tls.as_ref().map(|t| &t.inner),
+                        &["h2", "http/1.1"],
+                    )
+                    .await?;
                     let users = users.clone();
                     let scope = tag.clone();
                     server::accept_transport_handler(
@@ -1528,9 +1546,13 @@ impl Engine {
                     fallback_for_alpn,
                     ..
                 } => {
-                    let (stream, alpn) =
-                        server::accept_tls_alpn(stream, tls, &["h2", "http/1.1"], "trojan inbound")
-                            .await?;
+                    let (stream, alpn) = server::accept_tls_alpn(
+                        stream,
+                        tls.as_ref().map(|t| &t.inner),
+                        &["h2", "http/1.1"],
+                        "trojan inbound",
+                    )
+                    .await?;
                     let fallback = alpn
                         .as_deref()
                         .and_then(|alpn| {
@@ -1583,9 +1605,13 @@ impl Engine {
                     fallback_for_alpn,
                     ..
                 } => {
-                    let (stream, alpn) =
-                        server::accept_tls_alpn(stream, tls, &["h2", "http/1.1"], "anytls inbound")
-                            .await?;
+                    let (stream, alpn) = server::accept_tls_alpn(
+                        stream,
+                        tls.as_ref().map(|t| &t.inner),
+                        &["h2", "http/1.1"],
+                        "anytls inbound",
+                    )
+                    .await?;
                     let fallback = alpn
                         .as_deref()
                         .and_then(|alpn| {
@@ -1632,8 +1658,13 @@ impl Engine {
                     .await
                 }
                 InboundKind::Naive { users, tls, .. } => {
-                    let (stream, alpn) =
-                        server::accept_tls_alpn(stream, tls, &["h2"], "naive inbound").await?;
+                    let (stream, alpn) = server::accept_tls_alpn(
+                        stream,
+                        tls.as_ref().map(|t| &t.inner),
+                        &["h2"],
+                        "naive inbound",
+                    )
+                    .await?;
                     if alpn.as_deref() != Some("h2") {
                         return Err(msg("naive inbound: h2 ALPN required"));
                     }
