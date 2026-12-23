@@ -14,6 +14,8 @@ thiserror = { workspace = true }
 getrandom = { workspace = true }
 md-5 = { workspace = true }
 sha2 = { workspace = true }
+http = { workspace = true }
+ml-kem = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

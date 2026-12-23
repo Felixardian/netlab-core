@@ -54,8 +54,8 @@ use crate::packet_io::{
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
 use adapter::{AutoRedirectContext, PacketChannel, PacketQueue, TunPlatform};
+use common::BufferProfile;
 use common::{msg, CoreError};
-use netstack::tcp_engine::BufferProfile;
 use option::TunOptions;
 use std::io::Write;
 use std::net::IpAddr;

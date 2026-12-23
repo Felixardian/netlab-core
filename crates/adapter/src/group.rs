@@ -30,7 +30,7 @@
 
 use crate::context::BoxFuture;
 use crate::outbound::PacketConn;
-use common::{msg, BoxStream, CoreError, LogLevel, Target, UdpAddr};
+use common::{msg, BoxStream, CoreError, LogLevel, Target, TlsOptions, UdpAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -264,6 +264,17 @@ pub trait GroupContext: Send + Sync {
         tag: &'a str,
         target: &'a Target,
     ) -> BoxFuture<'a, Result<BoxStream, CoreError>>;
+    /// Wrap a probe stream in TLS (URLTest https probe,
+    /// common/urltest Go-default hello). Builder
+    /// convergence B1: the group domain no longer depends
+    /// on the tls crate; the engine implements this with
+    /// tls::tls_wrap_alpn, behavior unchanged.
+    fn tls_wrap_probe<'a>(
+        &'a self,
+        stream: BoxStream,
+        tls: &'a TlsOptions,
+        server: &'a str,
+    ) -> BoxFuture<'a, Result<(BoxStream, Option<String>), CoreError>>;
     /// Whether a group member supports a network
     /// ("tcp"/"udp"/"icmp"; urltest Select(network) member
     /// filter, adapter Network lists).

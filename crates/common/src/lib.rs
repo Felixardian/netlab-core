@@ -2,9 +2,11 @@
 //! (official: `common/`, `adapter/` address types).
 
 pub mod addr;
+pub mod buffer_profile;
 pub mod dialer;
 pub mod error;
 pub mod flow;
+pub mod headers;
 pub mod inbound;
 pub mod local_dns;
 pub mod log;
@@ -13,6 +15,7 @@ pub mod route_types;
 pub mod stream;
 pub mod tls_options;
 pub mod tun_options;
+pub mod vless_encryption;
 
 pub use addr::{
     build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_fragment_time_exceeded,
@@ -21,7 +24,9 @@ pub use addr::{
     socks_udp_decode, socks_udp_encode, socksaddr, split_host_port, HostEnvironment, Target,
     TargetMeta, UdpAddr,
 };
+pub use buffer_profile::{BufferProfile, ProfileParams};
 pub use error::{is_closed_or_canceled, msg, CoreError};
+pub use headers::sanitize_h2_headers;
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
 pub use log::{instance_log_tag, Level as LogLevel, LogEntry, LogSink, Logger};
 pub use stream::{
@@ -29,6 +34,7 @@ pub use stream::{
     vision_splice_capture, with_vision_splice, with_vision_splice_capture, without_vision_splice,
     BoxStream, FdTaggedStream, Io, VisionSplice, VisionSpliceCapture,
 };
+pub use vless_encryption::{parse_vless_encryption, VlessEncryptionConfig};
 
 /// Standard base64 (RFC 4648, padded). Moved here from the
 /// removed MitM processing module; the service ui transforms still need it.

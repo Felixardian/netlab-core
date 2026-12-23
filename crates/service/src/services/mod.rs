@@ -171,6 +171,7 @@ mod types;
 mod v2ray;
 mod v2ray_proto;
 
+pub(crate) use adapter::ConnectionInfo;
 #[allow(unused_imports)]
 pub use cache_dns::*;
 #[allow(unused_imports)]
@@ -225,7 +226,6 @@ pub use pprof::*;
 pub use process_figures::*;
 #[allow(unused_imports)]
 pub use rule_string::*;
-pub(crate) use tunnel::ConnectionInfo;
 #[allow(unused_imports)]
 pub use types::*;
 #[allow(unused_imports)]

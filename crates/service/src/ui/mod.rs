@@ -978,9 +978,7 @@ pub(crate) fn construct_refusals(nodes: &[Object]) -> Vec<(usize, String)> {
         }
         if node.text("type") == "vless" {
             if let Some(Value::Str(encryption)) = node.get("encryption") {
-                if !encryption.is_empty()
-                    && proto::outbound::encryption::VlessEncryption::parse(encryption).is_err()
-                {
+                if !encryption.is_empty() && common::parse_vless_encryption(encryption).is_err() {
                     let reason = redact(
                         &Value::Object(node.clone()),
                         &format!("invalid encryption: {encryption}"),

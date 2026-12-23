@@ -2131,7 +2131,9 @@ impl GroupManager {
             if parsed.scheme == "https" {
                 *probe_phase.lock().unwrap() = "tls";
                 let tls = probe_tls_options();
-                let (wrapped, negotiated) = tls::tls::tls_wrap_alpn(stream, &tls, &parsed.host)
+                let (wrapped, negotiated) = self
+                    .host()
+                    .tls_wrap_probe(stream, &tls, &parsed.host)
                     .await
                     .map_err(|e| msg(format!("tls: {e}")))?;
                 stream = wrapped;

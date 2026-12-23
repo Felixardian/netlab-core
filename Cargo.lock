@@ -4982,8 +4982,10 @@ name = "sing-box-common"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "http",
  "libc",
  "md-5",
+ "ml-kem",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
@@ -5013,7 +5015,6 @@ dependencies = [
  "sing-box-runtime",
  "sing-box-service",
  "sing-box-tls",
- "sing-box-transport",
  "tokio",
 ]
 
@@ -5116,7 +5117,6 @@ dependencies = [
  "sing-box-http-client",
  "sing-box-option",
  "sing-box-runtime",
- "sing-box-tls",
  "tokio",
 ]
 
@@ -5156,6 +5156,9 @@ dependencies = [
 [[package]]
 name = "sing-box-netstack"
 version = "0.1.0"
+dependencies = [
+ "sing-box-common",
+]
 
 [[package]]
 name = "sing-box-option"
@@ -5176,7 +5179,6 @@ dependencies = [
  "libc",
  "sing-box-adapter",
  "sing-box-common",
- "sing-box-netstack",
  "sing-box-option",
  "tokio",
 ]
@@ -5306,10 +5308,8 @@ dependencies = [
  "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
- "sing-box-proto",
  "sing-box-runtime",
  "sing-box-tls",
- "sing-box-tunnel",
  "tokio",
  "tokio-rustls",
  "x25519-dalek 2.0.1",

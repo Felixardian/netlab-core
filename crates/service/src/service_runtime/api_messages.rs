@@ -282,7 +282,7 @@ pub(crate) fn api_status_message(engine: &ServiceManager, uplink: i64, downlink:
 
 pub(crate) fn api_connection_proto(
     engine: &ServiceManager,
-    info: &tunnel::ConnectionInfo,
+    info: &adapter::ConnectionInfo,
 ) -> Vec<u8> {
     use proto_wire as pw;
     // daemon buildConnectionProto; fields this runtime does
@@ -332,7 +332,7 @@ pub(crate) struct ApiConnSnapshot {
     pub(crate) uplink: i64,
     pub(crate) downlink: i64,
     pub(crate) had_traffic: bool,
-    pub(crate) info: Arc<tunnel::ConnectionInfo>,
+    pub(crate) info: Arc<adapter::ConnectionInfo>,
 }
 
 pub(crate) fn api_connection_event(

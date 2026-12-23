@@ -109,7 +109,7 @@ impl DnsRouter {
                     .header("content-type", "application/dns-message")
                     .header("content-length", body.len().to_string());
             }
-            for (k, v) in transport::stream::sanitize_h2_headers(headers) {
+            for (k, v) in common::sanitize_h2_headers(headers) {
                 builder = builder.header(k.as_str(), v.as_str());
             }
             let request = builder

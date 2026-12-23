@@ -29,19 +29,6 @@ http_client = { path = "../http-client", package = "sing-box-http-client" }
 # (stateless); DNS router state is consumed through
 # the ServiceHost narrow contract, never held.
 dns = { path = "../dns", package = "sing-box-dns" }
-# Connection snapshot record type only; the tunnel
-# connection table/statistics are consumed through
-# ServiceHost snapshot queries, never held.
-tunnel = { path = "../tunnel", package = "sing-box-tunnel" }
-# Transitional (Phase 3g-2): the ui config-document
-# construct check validates the VLESS encryption
-# handshake value through proto's parser, exactly as
-# construction does (single call site in ui/mod.rs
-# construct_refusals; the Phase 0 freeze inventory
-# missed this edge). Registered, not hidden; remove
-# when the encryption value validation sinks below
-# proto or the construct check is injected.
-proto = { path = "../proto", package = "sing-box-proto" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }

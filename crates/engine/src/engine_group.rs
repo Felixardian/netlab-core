@@ -345,6 +345,15 @@ impl adapter::GroupContext for Engine {
     fn member_supports_network(&self, tag: &str, network: &str) -> bool {
         Engine::member_supports_network(self, tag, network)
     }
+
+    fn tls_wrap_probe<'a>(
+        &'a self,
+        stream: BoxStream,
+        tls: &'a common::TlsOptions,
+        server: &'a str,
+    ) -> adapter::BoxFuture<'a, Result<(BoxStream, Option<String>), CoreError>> {
+        Box::pin(async move { tls::tls::tls_wrap_alpn(stream, tls, server).await })
+    }
 }
 
 impl group::DynamicNodeFactory for Engine {

@@ -261,58 +261,24 @@ pub struct VlessEncryption {
 }
 
 impl VlessEncryption {
-    /// config.go NewClient. Returns Ok(None) for ""/"none".
+    /// config.go NewClient (parsing in
+    /// common::parse_vless_encryption, Builder B1).
+    /// Returns Ok(None) for ""/"none".
     pub fn parse(encryption: &str) -> Result<Option<Self>, CoreError> {
-        if encryption.is_empty() || encryption == "none" {
+        let Some(config) = common::parse_vless_encryption(encryption)? else {
             return Ok(None);
-        }
+        };
         let invalid = |m: &str| msg(format!("invalid VLESS encryption: {m}"));
-        let parts: Vec<&str> = encryption.split('.').collect();
-        if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
-            return Err(invalid("method"));
-        }
-        let xor_mode = match parts[1] {
-            "native" => 0,
-            "xorpub" => 1,
-            "random" => 2,
-            _ => return Err(invalid("unknown mode")),
-        };
-        let seconds = match parts[2] {
-            "1rtt" => 0,
-            "0rtt" => 1,
-            _ => return Err(invalid("unknown RTT mode")),
-        };
-        let mut paddings: Vec<&str> = Vec::new();
-        let mut keys_bytes: Vec<Vec<u8>> = Vec::new();
-        for field in &parts[3..] {
-            if field.len() < 20 {
-                if !keys_bytes.is_empty() {
-                    return Err(invalid("padding parameter after keys"));
-                }
-                paddings.push(field);
-                continue;
-            }
-            let key = b64url_decode(field).ok_or_else(|| invalid("decode key"))?;
-            if key.len() != 32 && key.len() != MLKEM768_EK {
-                return Err(invalid(&format!("invalid key length: {}", key.len())));
-            }
-            keys_bytes.push(key);
-        }
-        if keys_bytes.is_empty() {
-            return Err(invalid("missing key"));
-        }
         let mut keys = Vec::new();
         let mut hash32s = Vec::new();
         let mut relays_length = 0usize;
-        for key in &keys_bytes {
+        for key in &config.keys_bytes {
             if key.len() == 32 {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(key);
                 keys.push(NfsKey::X25519(arr));
                 relays_length += 64;
             } else {
-                // Validate encapsulation key parses (Go
-                // mlkem.NewEncapsulationKey768 errors likewise).
                 let key_array =
                     ml_kem::array::Array::try_from(key.as_slice()).expect("key length checked");
                 EncapsulationKey768::new(&key_array)
@@ -323,16 +289,15 @@ impl VlessEncryption {
             hash32s.push(*blake3::hash(key).as_bytes());
         }
         relays_length -= 32;
-        let (padding_lens, padding_gaps) = parse_padding(&paddings.join("."))?;
         Ok(Some(Self {
             keys,
-            keys_bytes,
+            keys_bytes: config.keys_bytes,
             hash32s,
             relays_length,
-            xor_mode,
-            seconds,
-            padding_lens,
-            padding_gaps,
+            xor_mode: config.xor_mode,
+            seconds: config.seconds,
+            padding_lens: config.padding_lens,
+            padding_gaps: config.padding_gaps,
             session: Mutex::new(None),
         }))
     }
@@ -563,40 +528,6 @@ fn decode_length(b: &[u8]) -> usize {
 }
 
 #[allow(clippy::type_complexity)]
-fn parse_padding(padding: &str) -> Result<(Vec<[i64; 3]>, Vec<[i64; 3]>), CoreError> {
-    let mut lens = Vec::new();
-    let mut gaps = Vec::new();
-    if padding.is_empty() {
-        return Ok((lens, gaps));
-    }
-    let mut max_len = 0i64;
-    for (i, s) in padding.split('.').enumerate() {
-        let x: Vec<&str> = s.split('-').collect();
-        if x.len() < 3 || x[0].is_empty() || x[1].is_empty() || x[2].is_empty() {
-            return Err(msg("invalid padding length/gap parameter"));
-        }
-        let mut y = [0i64; 3];
-        for j in 0..3 {
-            y[j] = x[j]
-                .parse()
-                .map_err(|_| msg("invalid padding length/gap parameter"))?;
-        }
-        if i == 0 && (y[0] < 100 || y[1] < 35 || y[2] < 35) {
-            return Err(msg("first padding length must not be smaller than 35"));
-        }
-        if i % 2 == 0 {
-            lens.push(y);
-            max_len += y[1].max(y[2]);
-        } else {
-            gaps.push(y);
-        }
-    }
-    if max_len > 18 + 65535 {
-        return Err(msg("total padding length must not be larger than 65553"));
-    }
-    Ok((lens, gaps))
-}
-
 fn create_padding(
     padding_lens: &[[i64; 3]],
     padding_gaps: &[[i64; 3]],
@@ -901,7 +832,8 @@ impl VlessDecryption {
             hash32s.push(*blake3::hash(public_bytes.last().unwrap()).as_bytes());
         }
         relays_length -= 32;
-        let (padding_lens, padding_gaps) = parse_padding(&paddings.join("."))?;
+        let (padding_lens, padding_gaps) =
+            common::vless_encryption::parse_padding(&paddings.join("."))?;
         Ok(Some(Self {
             keys,
             public_bytes,

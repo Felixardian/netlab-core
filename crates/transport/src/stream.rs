@@ -1185,32 +1185,7 @@ async fn grpc_wrap_inner(
 /// (carried by :authority) and `TE` values other than
 /// `trailers`, matching Go. Invalid names/values are dropped
 /// for the same reason: one junk header must not kill the node.
-pub fn sanitize_h2_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .filter(|(k, v)| {
-            let name = k.trim().to_ascii_lowercase();
-            if matches!(
-                name.as_str(),
-                "connection"
-                    | "keep-alive"
-                    | "proxy-connection"
-                    | "transfer-encoding"
-                    | "upgrade"
-                    | "host"
-                    | "content-length"
-            ) {
-                return false;
-            }
-            if name == "te" && !v.trim().eq_ignore_ascii_case("trailers") {
-                return false;
-            }
-            http::HeaderName::from_bytes(k.trim().as_bytes()).is_ok()
-                && http::HeaderValue::from_str(v).is_ok()
-        })
-        .map(|(k, v)| (k.trim().to_string(), v.clone()))
-        .collect()
-}
+pub use common::sanitize_h2_headers;
 
 /// transport/v2rayhttp client: HTTP/2 request, method default PUT.
 #[allow(clippy::too_many_arguments)]

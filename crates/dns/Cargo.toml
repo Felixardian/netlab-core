@@ -20,7 +20,6 @@ net = { path = "../net", package = "sing-box-net" }
 option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 tls = { path = "../tls", package = "sing-box-tls" }
-transport = { path = "../transport", package = "sing-box-transport" }
 tokio = { workspace = true }
 bytes = { workspace = true }
 h2 = { workspace = true }

@@ -162,10 +162,10 @@ pub trait ServiceHost: Send + Sync {
     // -- Tunnel connection statistics: snapshot reads
     //    plus registration/close commands --
     fn next_connection_seq(&self) -> u64;
-    fn insert_connection(&self, info: Arc<tunnel::ConnectionInfo>);
+    fn insert_connection(&self, info: Arc<adapter::ConnectionInfo>);
     fn finish_connection(
         &self,
-        info: &Arc<tunnel::ConnectionInfo>,
+        info: &Arc<adapter::ConnectionInfo>,
         limit: usize,
         ttl: Option<Duration>,
         now_ms: u64,
@@ -173,8 +173,8 @@ pub trait ServiceHost: Send + Sync {
     fn traffic_totals(&self) -> (u64, u64);
     fn traffic_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>);
     fn connection_count(&self) -> usize;
-    fn connections_snapshot(&self) -> Vec<Arc<tunnel::ConnectionInfo>>;
-    fn recent_connections_snapshot(&self) -> Vec<Arc<tunnel::ConnectionInfo>>;
+    fn connections_snapshot(&self) -> Vec<Arc<adapter::ConnectionInfo>>;
+    fn recent_connections_snapshot(&self) -> Vec<Arc<adapter::ConnectionInfo>>;
     fn close_connection(&self, id: &str) -> bool;
     fn close_all_connections(&self);
     /// route/router.go ResetNetwork: close all connections,
