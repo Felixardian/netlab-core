@@ -4,7 +4,6 @@
 
 pub mod cli;
 pub mod instance;
-pub mod lifecycle;
 
 pub use common::{BoxStream, CoreError, HostEnvironment, LogLevel, Logger, Target, TargetMeta};
 pub use engine::Engine;
