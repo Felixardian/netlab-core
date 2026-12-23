@@ -9,10 +9,6 @@
 use crate::{DomainResolver, HttpClientRef, RejectMethod, RouteOptionsFields, TlsOptions};
 use std::collections::BTreeMap;
 
-fn invalid(msg: impl Into<String>) -> String {
-    msg.into()
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct DnsOptions {
     pub servers: Vec<DnsServer>,
@@ -499,14 +495,14 @@ impl Default for RuleAction {
     }
 }
 
-/// Parse route, collecting problems instead of aborting the
-/// whole section: one bad field (e.g. a rule-set
-/// update_interval) must not drop every rule-set definition,
-/// which made validation cascade into misleading
-/// "dns rule references unknown rule-set" errors for sets that
-/// are in fact defined. Salvaged rule-sets keep reference
-/// validation accurate; the config still fails on the real
-/// problem(s).
+// Parse route, collecting problems instead of aborting the
+// whole section: one bad field (e.g. a rule-set
+// update_interval) must not drop every rule-set definition,
+// which made validation cascade into misleading
+// "dns rule references unknown rule-set" errors for sets that
+// are in fact defined. Salvaged rule-sets keep reference
+// validation accurate; the config still fails on the real
+// problem(s).
 
 /// Shared match conditions (option/rule.go RawDefaultRule +
 /// option/rule_set.go DefaultHeadlessRule + option/rule_dns.go

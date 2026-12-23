@@ -506,17 +506,12 @@ mod fd_tests {
         drop(host);
         drop(kernel_end);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            match peer.send(&[0u8; 1]) {
-                Ok(_) => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "fd not closed after host drop (reader leaked)"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(_) => break,
-            }
+        while peer.send(&[0u8; 1]).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fd not closed after host drop (reader leaked)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 

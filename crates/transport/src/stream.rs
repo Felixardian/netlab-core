@@ -484,7 +484,7 @@ fn ws_pump(
                 _ => false,
             };
             match head.opcode {
-                0x0 | 0x1 | 0x2 if !deliver => {
+                0x0..=0x2 if !deliver => {
                     record_ws_ignored_frame_dropped();
                     pending.consume(total);
                 }

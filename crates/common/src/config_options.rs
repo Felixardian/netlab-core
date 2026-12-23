@@ -501,7 +501,6 @@ pub enum OutboundKind {
 
 /// option UDPOverTCPOptions: bool or {enabled, version}
 /// (sing common/uot; version 1/2, default 2).
-
 #[derive(Debug, Clone)]
 pub struct Provider {
     pub tag: String,
@@ -1542,11 +1541,11 @@ impl InboundKind {
     }
 }
 
-/// One `option/outbound.go` DialerOptions object as embedded by
-/// option/cloudflared.go (`control_dialer` / `tunnel_dialer`):
-/// `detour` names an outbound, the rest are socket options.
-/// `domain_resolver` / `domain_strategy` inside these objects
-/// are rejected at parse time (explicit error, not modeled).
+// One `option/outbound.go` DialerOptions object as embedded by
+// option/cloudflared.go (`control_dialer` / `tunnel_dialer`):
+// `detour` names an outbound, the rest are socket options.
+// `domain_resolver` / `domain_strategy` inside these objects
+// are rejected at parse time (explicit error, not modeled).
 
 /// ParseLevel (empty = info upstream, `log/log.go` New).
 #[derive(Debug, Clone, Default)]
