@@ -3,7 +3,10 @@
 //! `experimental/libbox/`). WARP/HTTP run against a mock
 //! transport; no real Cloudflare traffic.
 
-use super::batch3::*;
+use super::http_task::*;
+use super::lan::*;
+use super::profile::*;
+use super::warp::*;
 use super::{decode, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
