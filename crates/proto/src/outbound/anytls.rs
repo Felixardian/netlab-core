@@ -12,6 +12,22 @@
 //! request), `padding.go` (DefaultPaddingScheme, md5), `anytls.go`
 //! (commands, protocol version 2).
 //!
+//! Receive overflow (explicit resource-policy deviation, no
+//! wire change): inbound PSH payloads are parked in a bounded
+//! per-stream queue instead of blocking the session demux
+//! loop on a slow consumer (one stalled stream previously
+//! head-of-line blocked every other stream, FIN/SYNACK and
+//! heartbeats included). A stream whose parked bytes reach
+//! the soft quota gets a stall grace period to make read
+//! progress; exceeding the per-stream hard quota, stalling
+//! past the grace with zero progress, or being the largest
+//! parked hog when the session hard cap binds closes ONLY
+//! that stream: its parked bytes are discarded, the
+//! application read fails with an explicit overflow error
+//! (never a silent EOF/truncation), and a FIN is sent to the
+//! peer. Data parked under the quotas is delivered in order,
+//! and FIN/session-close EOF follows the parked prefix.
+//!
 //! Deviations (explicit): idle cleanup is lazy (on dial/release)
 //! instead of a background timer; a pooled v>=2 session idle
 //! over 2s is heartbeat-probed before reuse and redialed fresh
@@ -45,12 +61,14 @@
 use common::socksaddr;
 use common::{msg, BoxStream, CoreError, Target};
 use sha2::Digest;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 const CMD_WASTE: u8 = 0;
 const CMD_SYN: u8 = 1;
@@ -65,16 +83,29 @@ const CMD_HEART_RESP: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 const FRAME_OVERHEAD: usize = 7;
 const MAX_FRAME: usize = 0xFFFF;
-/// Per-stream receive queue bound (frames). Together with the
-/// session byte budget below this caps how much a peer can make
-/// us buffer for a consumer that stopped reading: read_loop
-/// blocks on send/acquire, which backpressures the underlying
-/// connection instead of growing memory without bound.
-const STREAM_QUEUE_FRAMES: usize = 16;
-/// Session-wide queued receive budget in KiB (4 MiB), shared
-/// across streams so many slow streams cannot each fill their
-/// own queue to the frame bound.
-const SESSION_RECV_BUDGET_KIB: usize = 4096;
+/// Per-stream parked receive soft quota. Reaching it arms
+/// the stall grace timer: the consumer must make read
+/// progress within the grace or the stream is closed with
+/// an explicit overflow error. Demux never blocks either
+/// way, so a slow stream cannot stall the session.
+const STREAM_PARKED_SOFT_QUOTA_BYTES: usize = 256 * 1024;
+/// Per-stream parked receive hard quota: a frame that would
+/// push parked bytes past it closes that stream immediately
+/// (explicit error + FIN), however much grace remains. This
+/// bounds what one stream can park while its grace runs.
+const STREAM_PARKED_HARD_QUOTA_BYTES: usize = 1024 * 1024;
+/// Session-wide parked receive hard cap, shared across
+/// streams so many slow streams cannot each fill their own
+/// hard quota. When it binds, the stream parking the most
+/// bytes is closed (the hog), not an innocent fast stream
+/// whose frame happened to arrive at a full session.
+const SESSION_PARKED_HARD_CAP_BYTES: usize = 4 * 1024 * 1024;
+/// Stall grace after a stream reaches the soft quota with
+/// zero read progress. Long by default because parked bytes
+/// are already bounded by the hard quotas and other streams
+/// are unaffected; the grace only reclaims a stream whose
+/// consumer has truly stopped.
+const STREAM_STALL_GRACE_MS: u64 = 30_000;
 /// How long dial waits for a stream-open ack (SYNACK empty /
 /// first PSH = accepted, SYNACK payload / FIN / close =
 /// refused) before returning the stream optimistically.
@@ -320,7 +351,11 @@ impl AnyTlsClient {
             open_watchdog_armed: AtomicBool::new(false),
             heart_interval_ms: AtomicU64::new(self.params.idle_check_interval.as_millis() as u64),
             heart_deadline_ms: AtomicU64::new(5_000),
-            recv_budget: Arc::new(Semaphore::new(SESSION_RECV_BUDGET_KIB)),
+            recv_queued_bytes: Arc::new(AtomicUsize::new(0)),
+            stream_soft_quota_bytes: AtomicUsize::new(STREAM_PARKED_SOFT_QUOTA_BYTES),
+            stream_hard_quota_bytes: AtomicUsize::new(STREAM_PARKED_HARD_QUOTA_BYTES),
+            session_hard_cap_bytes: AtomicUsize::new(SESSION_PARKED_HARD_CAP_BYTES),
+            stall_grace_ms: AtomicU64::new(STREAM_STALL_GRACE_MS),
         });
         let reader_session = session.clone();
         let reader_task = runtime::spawn_scoped(async move {
@@ -437,26 +472,220 @@ fn frame_header(cmd: u8, stream_id: u32, len: usize) -> Vec<u8> {
     out
 }
 
-/// One queued receive item. The semaphore permit travels with
-/// the payload and is released when the bridge task consumes
-/// (or drops) it, charging queued bytes against the session
-/// budget for exactly as long as they sit in memory.
-struct StreamMsg {
-    data: Option<Vec<u8>>,
-    _permit: Option<OwnedSemaphorePermit>,
+/// Terminal state of a stream's receive queue, observed by
+/// the application only after parked bytes drain (Eof) or
+/// immediately with the parked bytes discarded (Error: an
+/// overflow close must free the session cap it was hogging,
+/// and the error makes the truncation explicit).
+enum RecvTerminal {
+    Eof,
+    Error(String),
 }
 
-impl StreamMsg {
-    fn eof() -> Self {
+struct RecvState {
+    chunks: VecDeque<Vec<u8>>,
+    front_offset: usize,
+    queued_bytes: usize,
+    /// Cumulative bytes the application has read; the stall
+    /// grace compares snapshots to tell a stopped consumer
+    /// from a slow-but-progressing one.
+    consumed_bytes: u64,
+    terminal: Option<RecvTerminal>,
+    waker: Option<Waker>,
+    stall_timer_armed: bool,
+}
+
+/// Bounded parked receive queue for one stream. The demux
+/// loop only ever locks, pushes and wakes: it never awaits
+/// the consumer, so a slow stream cannot block the session.
+/// `session_queued` charges parked bytes against the
+/// session hard cap for exactly as long as they sit here.
+struct RecvQueue {
+    state: Mutex<RecvState>,
+    session_queued: Arc<AtomicUsize>,
+}
+
+impl RecvQueue {
+    fn new(session_queued: Arc<AtomicUsize>) -> Self {
         Self {
-            data: None,
-            _permit: None,
+            state: Mutex::new(RecvState {
+                chunks: VecDeque::new(),
+                front_offset: 0,
+                queued_bytes: 0,
+                consumed_bytes: 0,
+                terminal: None,
+                waker: None,
+                stall_timer_armed: false,
+            }),
+            session_queued,
+        }
+    }
+
+    fn queued_bytes(&self) -> usize {
+        self.state.lock().unwrap().queued_bytes
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.state.lock().unwrap().terminal.is_some()
+    }
+
+    /// Park one payload (admission already checked against
+    /// the quotas) and wake the reader. Returns true when
+    /// this push crossed the soft quota and the caller must
+    /// arm the stall grace timer.
+    fn park(&self, payload: Vec<u8>, soft_quota: usize) -> bool {
+        let (arm_stall, waker) = {
+            let mut state = self.state.lock().unwrap();
+            let before = state.queued_bytes;
+            state.queued_bytes += payload.len();
+            self.session_queued
+                .fetch_add(payload.len(), Ordering::SeqCst);
+            state.chunks.push_back(payload);
+            let arm_stall =
+                before < soft_quota && state.queued_bytes >= soft_quota && !state.stall_timer_armed;
+            if arm_stall {
+                state.stall_timer_armed = true;
+            }
+            (arm_stall, state.waker.take())
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        arm_stall
+    }
+
+    /// Mark EOF after the parked prefix. No-op once a
+    /// terminal state is set (first terminal wins).
+    fn finish_eof(&self) {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            if state.terminal.is_none() {
+                state.terminal = Some(RecvTerminal::Eof);
+            }
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Discard parked bytes and fail reads explicitly,
+    /// uncharging the session cap under the state lock so
+    /// admission never sees a stale overcount.
+    fn fail(&self, message: String) {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            if state.terminal.is_some() {
+                return;
+            }
+            let discarded = state.queued_bytes;
+            state.chunks.clear();
+            state.front_offset = 0;
+            state.queued_bytes = 0;
+            state.terminal = Some(RecvTerminal::Error(message));
+            self.session_queued.fetch_sub(discarded, Ordering::SeqCst);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 }
 
+impl Drop for RecvQueue {
+    fn drop(&mut self) {
+        // Last owner gone (application dropped the stream and
+        // the session entry was removed): uncharge whatever
+        // was still parked so the session cap cannot leak.
+        let queued = self.state.lock().unwrap().queued_bytes;
+        if queued > 0 {
+            self.session_queued.fetch_sub(queued, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Application side of one AnyTLS stream: reads drain the
+/// parked queue directly (so an overflow close surfaces as
+/// a read error, which a duplex bridge could only render
+/// as EOF), writes go through the existing uplink bridge.
+struct AppStream {
+    queue: Arc<RecvQueue>,
+    wr: tokio::io::DuplexStream,
+}
+
+impl AsyncRead for AppStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut state = self.queue.state.lock().unwrap();
+        if !state.chunks.is_empty() {
+            let front_len = state.chunks.front().unwrap().len();
+            let n = (front_len - state.front_offset).min(buf.remaining());
+            buf.put_slice(
+                &state.chunks.front().unwrap()[state.front_offset..state.front_offset + n],
+            );
+            state.front_offset += n;
+            state.queued_bytes -= n;
+            state.consumed_bytes += n as u64;
+            if state.front_offset == front_len {
+                state.chunks.pop_front();
+                state.front_offset = 0;
+            }
+            // Uncharge under the state lock: admission reads
+            // the session counter while holding the streams
+            // lock, and a lagging subtraction could close a
+            // stream on a stale overcount.
+            self.queue.session_queued.fetch_sub(n, Ordering::SeqCst);
+            return Poll::Ready(Ok(()));
+        }
+        match &state.terminal {
+            Some(RecvTerminal::Eof) => Poll::Ready(Ok(())),
+            Some(RecvTerminal::Error(message)) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                message.clone(),
+            ))),
+            None => {
+                state.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl AsyncWrite for AppStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().wr).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().wr).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().wr).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().wr).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.wr.is_write_vectored()
+    }
+}
+
 struct StreamEntry {
-    tx: mpsc::Sender<StreamMsg>,
+    queue: Arc<RecvQueue>,
+    /// Set when a FIN for this stream has been sent (uplink
+    /// end or overflow close), so the two paths cannot FIN
+    /// the same stream twice.
+    fin_sent: Arc<AtomicBool>,
     /// Stream-open proof: resolved Ok on SYNACK (empty) or
     /// first PSH, Err on SYNACK refusal / FIN / session close.
     /// Taken on first resolution; dial waits on it briefly
@@ -503,8 +732,12 @@ pub struct Session {
     open_watchdog_armed: AtomicBool,
     heart_interval_ms: AtomicU64,
     heart_deadline_ms: AtomicU64,
-    /// Session-wide queued-receive byte budget (KiB permits).
-    recv_budget: Arc<Semaphore>,
+    /// Session-wide parked receive bytes, charged per queue.
+    recv_queued_bytes: Arc<AtomicUsize>,
+    stream_soft_quota_bytes: AtomicUsize,
+    stream_hard_quota_bytes: AtomicUsize,
+    session_hard_cap_bytes: AtomicUsize,
+    stall_grace_ms: AtomicU64,
 }
 
 impl Session {
@@ -564,11 +797,9 @@ impl Session {
         let streams: Vec<_> = self.streams.lock().unwrap().drain().collect();
         for (_, mut entry) in streams {
             entry.resolve_ack(Err(msg("anytls: session closed")));
-            // try_send: a full queue already holds the data the
-            // consumer must drain first; dropping the sender
-            // right after closes the channel, so EOF still
-            // follows the queued payload.
-            let _ = entry.tx.try_send(StreamMsg::eof());
+            // EOF follows the parked prefix: data already
+            // received is never dropped by a session close.
+            entry.queue.finish_eof();
         }
         if let Some(task) = self.reader_task.lock().unwrap().take() {
             task.abort();
@@ -591,6 +822,177 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Park one inbound PSH payload without ever awaiting the
+    /// consumer: the demux loop must keep serving other
+    /// streams, FIN/SYNACK and heartbeats while one stream's
+    /// consumer is slow. Admission is bounded by the
+    /// per-stream hard quota and the session hard cap;
+    /// exceeding either closes a stream explicitly (parked
+    /// bytes discarded, application read error, FIN to the
+    /// peer) instead of blocking the session or silently
+    /// dropping the frame. When the session cap binds, the
+    /// stream parking the most bytes is closed first, so a
+    /// fast stream is not punished for a hog's backlog.
+    fn enqueue_psh(self: &Arc<Self>, stream_id: u32, payload: Vec<u8>) {
+        let soft_quota = self.stream_soft_quota_bytes.load(Ordering::SeqCst);
+        let hard_quota = self.stream_hard_quota_bytes.load(Ordering::SeqCst);
+        let session_cap = self.session_hard_cap_bytes.load(Ordering::SeqCst);
+        let mut fin_sids: Vec<(u32, Arc<AtomicBool>)> = Vec::new();
+        let mut arm_stall: Option<Arc<RecvQueue>> = None;
+        {
+            let mut streams = self.streams.lock().unwrap();
+            let Some(entry) = streams.get_mut(&stream_id) else {
+                // Unknown/closed stream: the peer was already
+                // FINed when we closed it, or never opened it.
+                return;
+            };
+            // First data also proves the stream opened (v2
+            // peers that answer with PSH instead of a success
+            // SYNACK), even if this frame then overflows.
+            entry.resolve_ack(Ok(()));
+            if entry.queue.is_terminal() {
+                return;
+            }
+            loop {
+                let entry_queued = streams[&stream_id].queue.queued_bytes();
+                let session_queued = self.recv_queued_bytes.load(Ordering::SeqCst);
+                let over_stream = entry_queued + payload.len() > hard_quota;
+                let over_session = session_queued + payload.len() > session_cap;
+                if !over_stream && !over_session {
+                    let queue = streams[&stream_id].queue.clone();
+                    if queue.park(payload, soft_quota) {
+                        arm_stall = Some(queue);
+                    }
+                    break;
+                }
+                if over_session && !over_stream {
+                    // Close the largest hog (strictly more
+                    // parked than the arriving stream), then
+                    // re-check admission; repeat while hogs
+                    // remain. The arriving stream is closed
+                    // only when it is itself the hog.
+                    let victim = streams
+                        .iter()
+                        .filter(|(id, _)| **id != stream_id)
+                        .map(|(id, entry)| (*id, entry.queue.queued_bytes()))
+                        .filter(|(_, queued)| *queued > entry_queued)
+                        .max_by_key(|(_, queued)| *queued)
+                        .map(|(id, _)| id);
+                    if let Some(victim_id) = victim {
+                        let mut victim = streams.remove(&victim_id).unwrap();
+                        victim.resolve_ack(Err(msg(
+                            "anytls: stream closed: receive overflow (session cap)",
+                        )));
+                        victim.queue.fail(
+                            "anytls: stream receive overflow: session parked cap exceeded"
+                                .to_string(),
+                        );
+                        fin_sids.push((victim_id, victim.fin_sent.clone()));
+                        continue;
+                    }
+                }
+                let mut entry = streams.remove(&stream_id).unwrap();
+                entry.resolve_ack(Err(msg(
+                    "anytls: stream closed: receive overflow (stream quota)",
+                )));
+                entry.queue.fail(format!(
+                    "anytls: stream receive overflow: parked quota exceeded \
+                     (stream {entry_queued}+{} > {hard_quota} or session \
+                     {session_queued}+{} > {session_cap})",
+                    payload.len(),
+                    payload.len()
+                ));
+                fin_sids.push((stream_id, entry.fin_sent.clone()));
+                break;
+            }
+        }
+        for (sid, fin_sent) in fin_sids {
+            self.send_fin(sid, &fin_sent);
+        }
+        if let Some(queue) = arm_stall {
+            self.arm_stall_timer(stream_id, queue);
+        }
+    }
+
+    /// Tell the peer a stream we closed for overflow is gone
+    /// so it stops sending PSH for it. Fire-and-forget: the
+    /// local close (read error) does not wait on the writer.
+    fn send_fin(self: &Arc<Self>, stream_id: u32, fin_sent: &Arc<AtomicBool>) {
+        if self.is_closed() || fin_sent.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let session = self.clone();
+        runtime::spawn_scoped(async move {
+            let _ = session.write_frame(CMD_FIN, stream_id, &[]).await;
+        });
+    }
+
+    /// Stall grace: a stream parked at/over the soft quota
+    /// whose consumer makes zero read progress for a whole
+    /// grace period is closed explicitly. Any progress, or
+    /// draining below the soft quota, keeps it alive (the
+    /// timer re-arms while it stays over quota), so a
+    /// slow-but-progressing consumer is never killed; its
+    /// parked bytes stay bounded by the hard quotas and
+    /// other streams are unaffected throughout.
+    fn arm_stall_timer(self: &Arc<Self>, stream_id: u32, queue: Arc<RecvQueue>) {
+        let session = self.clone();
+        let grace = Duration::from_millis(self.stall_grace_ms.load(Ordering::SeqCst));
+        runtime::spawn_scoped(async move {
+            let mut consumed_snapshot = queue.state.lock().unwrap().consumed_bytes;
+            loop {
+                tokio::time::sleep(grace).await;
+                enum Decision {
+                    Done,
+                    Rearm(u64),
+                    Close(Arc<AtomicBool>),
+                }
+                let decision = {
+                    let mut streams = session.streams.lock().unwrap();
+                    let Some(entry) = streams.get(&stream_id) else {
+                        queue.state.lock().unwrap().stall_timer_armed = false;
+                        return;
+                    };
+                    if !Arc::ptr_eq(&entry.queue, &queue) {
+                        return;
+                    }
+                    let soft_quota = session.stream_soft_quota_bytes.load(Ordering::SeqCst);
+                    let mut state = queue.state.lock().unwrap();
+                    if state.terminal.is_some() || state.queued_bytes < soft_quota {
+                        state.stall_timer_armed = false;
+                        Decision::Done
+                    } else if state.consumed_bytes != consumed_snapshot {
+                        Decision::Rearm(state.consumed_bytes)
+                    } else {
+                        state.stall_timer_armed = false;
+                        drop(state);
+                        // Fail while still holding the streams
+                        // lock so a concurrent admission cannot
+                        // act on this queue's stale parked
+                        // bytes in the session counter.
+                        let mut entry = streams.remove(&stream_id).unwrap();
+                        entry.resolve_ack(Err(msg(
+                            "anytls: stream closed: receive overflow (consumer stalled)",
+                        )));
+                        entry.queue.fail(
+                            "anytls: stream receive overflow: consumer stalled past grace"
+                                .to_string(),
+                        );
+                        Decision::Close(entry.fin_sent.clone())
+                    }
+                };
+                match decision {
+                    Decision::Done => return,
+                    Decision::Rearm(consumed) => consumed_snapshot = consumed,
+                    Decision::Close(fin_sent) => {
+                        session.send_fin(stream_id, &fin_sent);
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     async fn write_packet_locked(
@@ -709,7 +1111,8 @@ impl Session {
             return Err(msg("anytls: session closed"));
         }
         let stream_id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let (tx, mut rx) = mpsc::channel::<StreamMsg>(STREAM_QUEUE_FRAMES);
+        let queue = Arc::new(RecvQueue::new(self.recv_queued_bytes.clone()));
+        let fin_sent = Arc::new(AtomicBool::new(false));
         let (ack_tx, ack_rx) = oneshot::channel();
         {
             // Recheck closed under the streams lock: close()
@@ -724,7 +1127,8 @@ impl Session {
             streams.insert(
                 stream_id,
                 StreamEntry {
-                    tx,
+                    queue: queue.clone(),
+                    fin_sent: fin_sent.clone(),
                     ack: Some(ack_tx),
                 },
             );
@@ -749,8 +1153,12 @@ impl Session {
             self.streams.lock().unwrap().remove(&stream_id);
             return Err(e);
         }
-        let (app, bridge) = tokio::io::duplex(64 * 1024);
-        let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+        // Uplink bridge only: application writes cross a
+        // duplex to the framing task; application reads drain
+        // the parked queue directly (see AppStream).
+        let (app_wr, bridge) = tokio::io::duplex(64 * 1024);
+        let (mut app_rd, bridge_wr) = tokio::io::split(bridge);
+        drop(bridge_wr);
         let session = self.clone();
         runtime::spawn_scoped(async move {
             let mut buf = [0u8; 16 * 1024];
@@ -775,24 +1183,21 @@ impl Session {
                     }
                 }
             }
-            session.streams.lock().unwrap().remove(&stream_id);
+            if let Some(entry) = session.streams.lock().unwrap().remove(&stream_id) {
+                // Application write side ended: EOF after the
+                // parked prefix (the old channel-drop
+                // semantics), unless an overflow error or a
+                // peer FIN already terminated the queue.
+                entry.queue.finish_eof();
+            }
             if !session.is_closed() {
-                let _ = session.write_frame(CMD_FIN, stream_id, &[]).await;
+                if !fin_sent.swap(true, Ordering::SeqCst) {
+                    let _ = session.write_frame(CMD_FIN, stream_id, &[]).await;
+                }
                 session.client.release(session.clone());
             }
         });
-        runtime::spawn_scoped(async move {
-            while let Some(msg) = rx.recv().await {
-                let Some(data) = msg.data else { break };
-                if app_wr.write_all(&data).await.is_err() {
-                    break;
-                }
-                // msg (and its budget permit) drops here, after
-                // the payload reached the app duplex.
-            }
-            let _ = app_wr.shutdown().await;
-        });
-        Ok((Box::pin(app), ack_rx))
+        Ok((Box::pin(AppStream { queue, wr: app_wr }), ack_rx))
     }
 
     async fn read_loop(
@@ -826,43 +1231,20 @@ impl Session {
                     if length == 0 {
                         continue;
                     }
-                    let tx = {
-                        let mut streams = self.streams.lock().unwrap();
-                        streams.get_mut(&stream_id).map(|entry| {
-                            // First data also proves the stream
-                            // opened (v2 peers that answer with
-                            // PSH instead of a success SYNACK).
-                            entry.resolve_ack(Ok(()));
-                            entry.tx.clone()
-                        })
-                    };
-                    if let Some(tx) = tx {
-                        // Charge the payload against the session
-                        // budget before queueing; acquiring (and
-                        // the bounded send) blocks read_loop when
-                        // consumers stall, backpressuring the
-                        // connection instead of buffering without
-                        // bound. A dead consumer drops rx, queued
-                        // permits release, and the send then
-                        // fails and is discarded.
-                        let kib = payload.len().div_ceil(1024).max(1) as u32;
-                        match self.recv_budget.clone().acquire_many_owned(kib).await {
-                            Ok(permit) => {
-                                let _ = tx
-                                    .send(StreamMsg {
-                                        data: Some(payload),
-                                        _permit: Some(permit),
-                                    })
-                                    .await;
-                            }
-                            Err(_) => return Err(msg("anytls: recv budget closed")),
-                        }
-                    }
+                    // Park synchronously under the quotas:
+                    // never await this stream's consumer, or
+                    // one slow stream head-of-line blocks the
+                    // whole session demux (see enqueue_psh).
+                    self.enqueue_psh(stream_id, payload);
                 }
                 CMD_FIN => {
                     if let Some(mut entry) = self.streams.lock().unwrap().remove(&stream_id) {
                         entry.resolve_ack(Err(msg("anytls: stream finished by peer")));
-                        let _ = entry.tx.try_send(StreamMsg::eof());
+                        // EOF after the parked prefix, however
+                        // much is still queued for a slow
+                        // consumer (the old try_send EOF was
+                        // lost when the frame queue was full).
+                        entry.queue.finish_eof();
                     }
                     self.client.release(self.clone());
                 }
@@ -873,11 +1255,12 @@ impl Session {
                         // stream open so a pooled session falls
                         // back to a fresh dial.
                         if let Some(mut entry) = self.streams.lock().unwrap().remove(&stream_id) {
-                            entry.resolve_ack(Err(msg(format!(
+                            let refusal = format!(
                                 "anytls: dial refused by peer: {}",
                                 String::from_utf8_lossy(&payload)
-                            ))));
-                            let _ = entry.tx.try_send(StreamMsg::eof());
+                            );
+                            entry.resolve_ack(Err(msg(refusal.clone())));
+                            entry.queue.fail(refusal);
                         }
                     } else if let Some(entry) = self.streams.lock().unwrap().get_mut(&stream_id) {
                         entry.resolve_ack(Ok(()));
@@ -1404,33 +1787,219 @@ mod tests {
         assert_eq!(&buf, b"hi");
     }
 
+    fn set_quotas(session: &Session, soft: usize, hard: usize, cap: usize, grace_ms: u64) {
+        session
+            .stream_soft_quota_bytes
+            .store(soft, Ordering::SeqCst);
+        session
+            .stream_hard_quota_bytes
+            .store(hard, Ordering::SeqCst);
+        session.session_hard_cap_bytes.store(cap, Ordering::SeqCst);
+        session.stall_grace_ms.store(grace_ms, Ordering::SeqCst);
+    }
+
+    async fn send_psh(server_side: &mut tokio::io::DuplexStream, sid: u32, byte: u8, len: usize) {
+        let mut frame = frame_header(CMD_PSH, sid, len);
+        frame.resize(frame.len() + len, byte);
+        server_side.write_all(&frame).await.unwrap();
+    }
+
     #[tokio::test]
-    async fn recv_queue_backpressures_slow_consumer() {
-        // Peer floods PSH while the app never reads: bounded
-        // queue + session budget must stop read_loop consuming
-        // (server write blocks) instead of buffering unbounded.
+    async fn slow_stream_parked_does_not_block_session_and_overflow_closes_only_it() {
+        // Old behavior: a 16-frame queue + blocking send in
+        // read_loop meant stream 1 filling its queue stalled
+        // demux for every other stream. Now stream 1 parks
+        // under its quota while stream 2 flows, and pushing
+        // stream 1 past its hard quota closes only stream 1
+        // with an explicit read error (not silent EOF) plus
+        // a FIN to the peer.
         let client = client();
-        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let (client_side, mut server_side) = tokio::io::duplex(256 * 1024);
         let session = client.new_session(Box::pin(client_side));
-        let (mut app, _ack) = session.open_stream(&target()).await.unwrap();
-        let flood = runtime::spawn_scoped(async move {
-            let payload = vec![7u8; 60 * 1024];
-            for _ in 0..200 {
-                let mut frame = frame_header(CMD_PSH, 1, payload.len());
-                frame.extend_from_slice(&payload);
-                if server_side.write_all(&frame).await.is_err() {
-                    return;
+        set_quotas(&session, 100_000, 180_000, 4 * 1024 * 1024, 60_000);
+        let (mut slow, _ack) = session.open_stream(&target()).await.unwrap();
+        let (mut fast, _ack) = session.open_stream(&target()).await.unwrap();
+        // 20 frames: past the old 16-frame queue, parked
+        // 163840 bytes for the unread slow stream.
+        for _ in 0..20 {
+            send_psh(&mut server_side, 1, 7, 8192).await;
+        }
+        send_psh(&mut server_side, 2, b'h', 5).await;
+        let mut buf = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(2), fast.read_exact(&mut buf))
+            .await
+            .expect("fast stream must not wait behind slow stream")
+            .unwrap();
+        assert_eq!(&buf, b"hhhhh");
+        assert!(!session.is_closed());
+        // Push the slow stream past its hard quota.
+        send_psh(&mut server_side, 1, 7, 8192).await;
+        send_psh(&mut server_side, 1, 7, 8192).await;
+        // Wait for demux to process the overflow before
+        // reading: a read racing it would legitimately
+        // return parked bytes first.
+        wait_until(|| !session.streams.lock().unwrap().contains_key(&1)).await;
+        let mut one = [0u8; 1];
+        let err = tokio::time::timeout(Duration::from_secs(2), slow.read_exact(&mut one))
+            .await
+            .expect("overflow close must wake the reader")
+            .expect_err("overflow must be an explicit error, not EOF");
+        assert!(err.to_string().contains("overflow"), "err: {err}");
+        // Peer is FINed for the closed stream (skipping the
+        // settings/SYN/PSH/waste frames already buffered).
+        let fin_seen = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let mut header = [0u8; FRAME_OVERHEAD];
+                server_side.read_exact(&mut header).await.unwrap();
+                let len = u16::from_be_bytes(header[5..7].try_into().unwrap()) as usize;
+                let mut payload = vec![0u8; len];
+                server_side.read_exact(&mut payload).await.unwrap();
+                if header[0] == CMD_FIN && u32::from_be_bytes(header[1..5].try_into().unwrap()) == 1
+                {
+                    return true;
                 }
             }
-        });
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!flood.is_finished(), "flood must backpressure, not buffer");
+        })
+        .await
+        .unwrap();
+        assert!(fin_seen);
+        // Session and fast stream survive; parked accounting
+        // returns to zero (slow discarded, fast consumed).
+        send_psh(&mut server_side, 2, b'w', 5).await;
+        fast.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"wwwww");
         assert!(!session.is_closed());
-        // Draining the app side releases budget and data flows.
-        let mut buf = [0u8; 1024];
-        app.read_exact(&mut buf).await.unwrap();
-        assert!(buf.iter().all(|b| *b == 7));
+        wait_until(|| session.recv_queued_bytes.load(Ordering::SeqCst) == 0).await;
         session.close();
-        flood.abort();
+    }
+
+    #[tokio::test]
+    async fn stall_grace_closes_stalled_stream_only() {
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(256 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        set_quotas(&session, 50_000, 1024 * 1024, 4 * 1024 * 1024, 200);
+        let (mut slow, _ack) = session.open_stream(&target()).await.unwrap();
+        let (mut fast, _ack) = session.open_stream(&target()).await.unwrap();
+        // Parked over the soft quota, consumer never reads:
+        // after the grace the stream is closed explicitly.
+        send_psh(&mut server_side, 1, 7, 60_000).await;
+        send_psh(&mut server_side, 2, b'h', 2).await;
+        let mut buf = [0u8; 2];
+        fast.read_exact(&mut buf).await.unwrap();
+        wait_until(|| !session.streams.lock().unwrap().contains_key(&1)).await;
+        let mut one = [0u8; 1];
+        let err = slow
+            .read_exact(&mut one)
+            .await
+            .expect_err("stalled stream must error, not EOF");
+        assert!(err.to_string().contains("stalled"), "err: {err}");
+        send_psh(&mut server_side, 2, b'w', 2).await;
+        fast.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ww");
+        assert!(!session.is_closed());
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn progressing_consumer_survives_grace_and_data_intact() {
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(256 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        set_quotas(&session, 50_000, 1024 * 1024, 4 * 1024 * 1024, 300);
+        let (mut app, _ack) = session.open_stream(&target()).await.unwrap();
+        send_psh(&mut server_side, 1, 1, 60_000).await;
+        send_psh(&mut server_side, 1, 2, 60_000).await;
+        // Read steadily but slowly, staying over the soft
+        // quota across several grace periods: progress must
+        // keep the stream alive and bytes must stay intact.
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut chunk = vec![0u8; 10_000];
+            app.read_exact(&mut chunk).await.unwrap();
+            received.extend_from_slice(&chunk);
+        }
+        assert!(session.streams.lock().unwrap().contains_key(&1));
+        let mut rest = vec![0u8; 70_000];
+        tokio::time::timeout(Duration::from_secs(2), app.read_exact(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        received.extend_from_slice(&rest);
+        assert_eq!(received.len(), 120_000);
+        assert!(received[..60_000].iter().all(|b| *b == 1));
+        assert!(received[60_000..].iter().all(|b| *b == 2));
+        wait_until(|| session.recv_queued_bytes.load(Ordering::SeqCst) == 0).await;
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn session_cap_closes_largest_hog_not_fast_stream() {
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(256 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        set_quotas(&session, 50_000, 1024 * 1024, 200_000, 60_000);
+        let (mut hog, _ack) = session.open_stream(&target()).await.unwrap();
+        let (mut fast, _ack) = session.open_stream(&target()).await.unwrap();
+        for _ in 0..3 {
+            send_psh(&mut server_side, 1, 7, 60_000).await;
+        }
+        // This frame would take the session to 240k > 200k
+        // cap: the hog (180k parked) is closed, the fast
+        // stream's frame is admitted intact.
+        send_psh(&mut server_side, 2, 9, 60_000).await;
+        let mut buf = vec![0u8; 60_000];
+        tokio::time::timeout(Duration::from_secs(2), fast.read_exact(&mut buf))
+            .await
+            .expect("fast stream frame must be admitted")
+            .unwrap();
+        assert!(buf.iter().all(|b| *b == 9));
+        let mut one = [0u8; 1];
+        let err = hog
+            .read_exact(&mut one)
+            .await
+            .expect_err("hog must error explicitly");
+        assert!(err.to_string().contains("overflow"), "err: {err}");
+        assert!(!session.is_closed());
+        wait_until(|| session.recv_queued_bytes.load(Ordering::SeqCst) == 0).await;
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn parked_data_and_fin_delivered_in_order_to_slow_consumer() {
+        // 20 parked frames + FIN while the consumer has not
+        // read anything: every byte arrives in order, then
+        // EOF. (Old queue held 16 frames and the FIN EOF
+        // try_send was lost on a full queue.)
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(256 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        let (mut app, _ack) = session.open_stream(&target()).await.unwrap();
+        for i in 0..20u8 {
+            send_psh(&mut server_side, 1, i, 4096).await;
+        }
+        server_side
+            .write_all(&frame_header(CMD_FIN, 1, 0))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut received = vec![0u8; 20 * 4096];
+        tokio::time::timeout(Duration::from_secs(2), app.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        for i in 0..20usize {
+            assert!(
+                received[i * 4096..(i + 1) * 4096]
+                    .iter()
+                    .all(|b| *b == i as u8),
+                "segment {i} out of order"
+            );
+        }
+        let mut one = [0u8; 1];
+        let n = app.read(&mut one).await.unwrap();
+        assert_eq!(n, 0, "EOF after parked prefix");
+        session.close();
     }
 }
