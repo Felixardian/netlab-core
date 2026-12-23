@@ -206,6 +206,18 @@ impl Engine {
         self.group.urltest_check(group_tag).await
     }
 
+    /// GET `url` through the named outbound/group's
+    /// current leaf (SBR status-card exit-IP query).
+    pub async fn fetch_via_outbound(
+        self: &Arc<Self>,
+        outbound: &str,
+        url: &str,
+    ) -> Result<String, CoreError> {
+        self.group
+            .fetch_via_member(outbound, url, std::time::Duration::from_secs(15))
+            .await
+    }
+
     pub fn manual_delays(&self, group_tag: &str) -> HashMap<String, u16> {
         self.group.manual_delays(group_tag)
     }

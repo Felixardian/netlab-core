@@ -507,6 +507,68 @@ pub(crate) fn probe_tls_options() -> TlsOptions {
     }
 }
 
+/// Parse an HTTP/1.1 response for `fetch_via_member`:
+/// status must be 2xx; body is de-chunked when
+/// `Transfer-Encoding: chunked`, else taken as-is
+/// (Content-Length / close-delimited), capped 256 KiB.
+pub(crate) fn parse_fetch_response(raw: &[u8]) -> Result<String, CoreError> {
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| msg("read: incomplete response head"))?;
+    let head = String::from_utf8_lossy(&raw[..head_end]);
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or_default();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| msg(format!("read: bad status line {status_line:?}")))?;
+    if !(200..300).contains(&status) {
+        return Err(msg(format!("read: HTTP {status}")));
+    }
+    let chunked = lines.any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let body = &raw[head_end + 4..];
+    let decoded: Vec<u8> = if chunked {
+        let mut out = Vec::new();
+        let mut rest = body;
+        loop {
+            let line_end = rest
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .ok_or_else(|| msg("read: bad chunk size line"))?;
+            let size_text = String::from_utf8_lossy(&rest[..line_end]);
+            let size = usize::from_str_radix(size_text.trim().split(';').next().unwrap_or(""), 16)
+                .map_err(|_| msg("read: bad chunk size"))?;
+            rest = &rest[line_end + 2..];
+            if size == 0 {
+                break;
+            }
+            if rest.len() < size {
+                return Err(msg("read: truncated chunk"));
+            }
+            out.extend_from_slice(&rest[..size]);
+            rest = &rest[size..];
+            if rest.starts_with(b"\r\n") {
+                rest = &rest[2..];
+            }
+            if out.len() > 256 * 1024 {
+                return Err(msg("read: response body too large"));
+            }
+        }
+        out
+    } else {
+        if body.len() > 256 * 1024 {
+            return Err(msg("read: response body too large"));
+        }
+        body.to_vec()
+    };
+    String::from_utf8(decoded).map_err(|_| msg("read: response body is not UTF-8"))
+}
+
 /// force=false freshness (urlTestBatch.test): history
 /// younger than the group interval skips the probe.
 pub(crate) fn fresh_history_delay(
@@ -1124,6 +1186,84 @@ impl GroupManager {
             .await
     }
 
+    /// GET `url` through the outbound/group `member`
+    /// (resolved to its current leaf, like a probe) and
+    /// return the response body. SBR extension for the
+    /// status-card exit-IP query: routing rules cannot pick
+    /// a selector per request, so the client asks the
+    /// kernel to dial through a named selector directly.
+    /// One request, `Connection: close`, body capped at
+    /// 256 KiB; non-2xx is an explicit error.
+    pub async fn fetch_via_member(
+        self: &Arc<Self>,
+        member: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<String, CoreError> {
+        let parsed = parse_probe_url(url)?;
+        let leaf = self.resolve_group(member, 0)?;
+        let fetch = async {
+            let target = Target {
+                host: parsed.host.clone(),
+                port: parsed.port,
+                network: "tcp".into(),
+                inbound: String::new(),
+                meta: Default::default(),
+            };
+            let mut stream = self
+                .host()
+                .dial_leaf(&leaf, &target)
+                .await
+                .map_err(|e| msg(format!("dial: {e}")))?;
+            if parsed.scheme == "https" {
+                let tls = probe_tls_options();
+                let (wrapped, _) = self
+                    .host()
+                    .tls_wrap_probe(stream, &tls, &parsed.host)
+                    .await
+                    .map_err(|e| msg(format!("tls: {e}")))?;
+                stream = wrapped;
+            }
+            let auth = parsed
+                .authorization
+                .as_ref()
+                .map(|a| format!("Authorization: {a}\r\n"))
+                .unwrap_or_default();
+            let request = format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\n{auth}User-Agent: sing-box\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+                parsed.path_query, parsed.host_header
+            );
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .map_err(|e| msg(format!("write: {e}")))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| msg(format!("write: {e}")))?;
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = stream
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| msg(format!("read: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > 512 * 1024 {
+                    return Err(msg("read: response too large"));
+                }
+            }
+            let _ = stream.shutdown().await;
+            parse_fetch_response(&raw)
+        };
+        tokio::time::timeout(timeout, fetch)
+            .await
+            .map_err(|_| msg("fetch: timeout"))?
+    }
+
     /// One urlTest pass (common/urltest/urltest.go urlTest):
     /// dial the probe host through the leaf, inner TLS for
     /// https (Go default hello), HEAD, any complete response
@@ -1368,6 +1508,18 @@ mod probe_diag_tests {
             probe_error_summary("head-read: incomplete HTTP response head"),
             "phase=head-read class=other"
         );
+    }
+
+    #[test]
+    fn fetch_response_plain_chunked_and_error() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"a\":1}";
+        assert_eq!(parse_fetch_response(plain).unwrap(), "{\"a\":1}");
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
+        assert_eq!(parse_fetch_response(chunked).unwrap(), "{\"a\":1}");
+        let error = b"HTTP/1.1 503 Nope\r\nContent-Length: 2\r\n\r\n{}";
+        assert!(parse_fetch_response(error).is_err());
+        assert!(parse_fetch_response(b"garbage").is_err());
     }
 
     #[test]

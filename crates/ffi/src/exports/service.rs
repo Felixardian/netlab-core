@@ -237,6 +237,29 @@ pub(crate) unsafe fn impl_urltest(
     })
 }
 
+/// SBR extension: GET `url` through the named
+/// outbound/group's current leaf, returning the body.
+/// Status-card exit-IP query per selector; routing rules
+/// cannot select an outbound per app request.
+pub(crate) unsafe fn impl_fetch_via_outbound(
+    service: *mut SbService,
+    outbound: *const c_char,
+    url: *const c_char,
+    out_body: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let (outbound, url) = match (cstr_to_string(outbound), cstr_to_string(url)) {
+        (Ok(outbound), Ok(url)) => (outbound, url),
+        (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_running_engine(service, err_out, out_body, |engine, handle| {
+        let body = handle
+            .block_on(engine.fetch_via_outbound(&outbound, &url))
+            .map_err(|e| e.to_string())?;
+        Ok(Some(body))
+    })
+}
+
 /// libbox `CommandClient.SetClashMode`. Unknown modes error
 /// explicitly here (the clashmode manager itself no-ops).
 pub(crate) unsafe fn impl_set_clash_mode(

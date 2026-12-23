@@ -202,6 +202,19 @@ pub(super) fn service_url_test(params: &Value, ctx: &CallCtx) -> HubResult {
     finish_string(code, out, err)
 }
 
+pub(super) fn service_fetch_via_outbound(params: &Value, ctx: &CallCtx) -> HubResult {
+    let (service, _guard) = resolve_service(params, ctx)?;
+    let outbound = p_cstring(params, "outbound")?;
+    let url = p_cstring(params, "url")?;
+    let mut out: *mut c_char = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: args converted above; out/err are local slots.
+    let code = unsafe {
+        impl_fetch_via_outbound(service, outbound.as_ptr(), url.as_ptr(), &mut out, &mut err)
+    };
+    finish_string(code, out, err)
+}
+
 pub(super) fn service_write_log(params: &Value, ctx: &CallCtx) -> HubResult {
     let (service, _guard) = resolve_service(params, ctx)?;
     let level = p_i32(params, "level")?;
