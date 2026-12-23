@@ -2242,17 +2242,33 @@ fn extract_session_seq(
             _ => None,
         }
     };
+    // Path segments are consumed only by path-placed fields,
+    // in session-then-seq order (splithttp
+    // ExtractMetaFromRequest): session in query + seq in
+    // path means seq is segments[0], not segments[1] (F-X4).
+    let mut segment_index = 0;
+    let mut next_segment = |placement: &str| -> Option<&str> {
+        if placement.is_empty() || placement == "path" {
+            let value = segments.get(segment_index).copied();
+            segment_index += 1;
+            value
+        } else {
+            None
+        }
+    };
+    let session_segment = next_segment(&options.session_placement);
+    let seq_segment = next_segment(&options.seq_placement);
     let session = placed(
         &options.session_placement,
         &options.session_key,
         default_meta_key(&options.session_placement, "X-Session", "x_session"),
-        segments.first().copied(),
+        session_segment,
     );
     let seq = placed(
         &options.seq_placement,
         &options.seq_key,
         default_meta_key(&options.seq_placement, "X-Seq", "x_seq"),
-        segments.get(1).copied(),
+        seq_segment,
     )
     .and_then(|v| v.parse::<u64>().ok());
     Some((session, seq))
@@ -3264,7 +3280,8 @@ async fn xhttp_handle_h3_request(
 mod version_tests {
     use super::{
         apply_browser_headers, decide_http_version, effective_version, lookup_session,
-        placed_uplink_data, register_session, remove_session, session_key, stream_up_padding,
+        extract_session_seq, placed_uplink_data, register_session, remove_session, session_key,
+        stream_up_padding,
         uplink_data_headers, XHttpVersion,
     };
     use option::TlsOptions;
@@ -3448,6 +3465,26 @@ mod version_tests {
         assert!(register_session(&key_a, &options, &handler).is_some());
         remove_session(&key_a);
         remove_session(&key_b);
+    }
+
+    #[test]
+    fn extract_mixed_placement_path_index() {
+        // F-X4: session in query, seq in path -> seq is the
+        // first path segment.
+        let options = option::XHttpOptions {
+            session_placement: "query".into(),
+            seq_placement: "path".into(),
+            ..Default::default()
+        };
+        let (session, seq) =
+            extract_session_seq(&options, "/xh", "/xh/7", "x_session=abc", &[]).unwrap();
+        assert_eq!(session.as_deref(), Some("abc"));
+        assert_eq!(seq, Some(7));
+        // Both in path keeps session/seq order.
+        let options = option::XHttpOptions::default();
+        let (session, seq) = extract_session_seq(&options, "/xh", "/xh/abc/7", "", &[]).unwrap();
+        assert_eq!(session.as_deref(), Some("abc"));
+        assert_eq!(seq, Some(7));
     }
 
     #[test]
