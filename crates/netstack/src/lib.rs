@@ -4,5 +4,6 @@
 //! events out). No sockets, no platform calls, no routing
 //! decisions — TUN/endpoint dispatchers own those.
 
+pub mod egress;
 pub mod stack;
 pub mod tcp_engine;

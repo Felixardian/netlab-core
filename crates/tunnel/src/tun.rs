@@ -654,6 +654,52 @@ struct Flow {
 /// (16384 full, `stack_go_profile.go`).
 const TCP_TRANSITORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4 * 60);
 
+/// Per-turn byte budget for own-engine flow service in the
+/// stack loop. One turn used to service every flow with no
+/// bound (each up to ~1.25 MiB moved), so with many active
+/// flows a single turn could monopolize the task and delay
+/// ingress dispatch / ACK generation for everyone else.
+/// Service now stops after this many bytes moved and the
+/// loop immediately takes another turn (ingress is polled
+/// between turns, biased first), starting from a rotating
+/// cursor so the same flows do not always consume the
+/// budget first. The first flow of a turn is always
+/// serviced, so progress is guaranteed regardless of size.
+const TURN_BYTE_BUDGET: usize = 8 * 1024 * 1024;
+/// Per-turn cap on judged dispatcher outputs executed;
+/// the remainder is stashed for the next turn instead of
+/// executing an unbounded verdict burst in one turn.
+const TURN_JUDGED_BUDGET: usize = 256;
+
+struct TurnBudget {
+    remaining: usize,
+}
+
+impl TurnBudget {
+    fn new(bytes: usize) -> Self {
+        TurnBudget { remaining: bytes }
+    }
+    fn charge(&mut self, bytes: usize) {
+        self.remaining = self.remaining.saturating_sub(bytes);
+    }
+    fn exhausted(&self) -> bool {
+        self.remaining == 0
+    }
+}
+
+/// Rotate `keys` so service starts at `cursor` (wrapping);
+/// returns the start offset used. The caller advances the
+/// cursor by the number of flows actually serviced, which
+/// round-robins the turn budget across flows.
+fn service_order(keys: &mut [FlowKey], cursor: usize) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let start = cursor % keys.len();
+    keys.rotate_left(start);
+    start
+}
+
 type FlowKey = ((IpAddr, u16), (IpAddr, u16));
 
 /// Stack option (sing-tun `stack.go` NewStack names).
@@ -1014,25 +1060,61 @@ async fn bridge_flow(
     tag: String,
     src: (IpAddr, u16),
     dst: (IpAddr, u16),
-    mut from_stack: mpsc::Receiver<Vec<u8>>,
+    from_stack: mpsc::Receiver<Vec<u8>>,
     to_stack: mpsc::Sender<FlowMsg>,
     wake: Arc<tokio::sync::Notify>,
+    space_wanted: Arc<AtomicBool>,
     hijack_dns: bool,
     verdict: Option<FlowVerdict>,
 ) {
-    let Some(mut upstream) = dial_upstream(&engine, &tag, src, dst, hijack_dns, verdict).await
-    else {
+    let Some(upstream) = dial_upstream(&engine, &tag, src, dst, hijack_dns, verdict).await else {
         let _ = to_stack.send(FlowMsg::Abort).await;
         wake.notify_one();
         return;
     };
+    bridge_pump(upstream, from_stack, to_stack, wake, space_wanted).await;
+}
 
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut stack_eof = false;
-    let mut upstream_eof = false;
-    while !upstream_eof {
-        tokio::select! {
-            chunk = from_stack.recv(), if !stack_eof => {
+/// Pump one accepted flow between the stack channels and
+/// the upstream stream with the two directions decoupled:
+/// stack -> upstream runs in its own task, upstream ->
+/// stack in this one. The previous single `select!` loop
+/// awaited `write_all` / channel `send` inside its
+/// branches, so a blocked upstream write (peer window
+/// closed) stopped upstream reads, and a full stack channel
+/// (client window closed) stopped stack -> upstream
+/// forwarding — half-duplex head-of-line blocking in both
+/// directions. Now each direction only ever waits on its
+/// own sink.
+///
+/// Half-close: upstream EOF sends `FlowMsg::Eof` (FIN to
+/// the client) but the writer keeps forwarding client data
+/// until the stack signals EOF (empty chunk) or the flow
+/// is removed (channel closed); a writer error aborts the
+/// flow (RST) instead of silently dropping client data.
+async fn bridge_pump(
+    upstream: common::BoxStream,
+    mut from_stack: mpsc::Receiver<Vec<u8>>,
+    to_stack: mpsc::Sender<FlowMsg>,
+    wake: Arc<tokio::sync::Notify>,
+    space_wanted: Arc<AtomicBool>,
+) {
+    let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    {
+        let to_stack = to_stack.clone();
+        let wake = wake.clone();
+        runtime::spawn_scoped(async move {
+            let mut stack_eof = false;
+            while !stack_eof {
+                let chunk = from_stack.recv().await;
+                // Freed a channel slot: if the stack loop is
+                // asleep waiting for bridge channel space
+                // (pending_read behind a full to_bridge), wake
+                // it. The flag is only set in that state, so
+                // the common path costs one atomic swap.
+                if space_wanted.swap(false, Ordering::Relaxed) {
+                    wake.notify_one();
+                }
                 match chunk {
                     Some(mut data) if !data.is_empty() => {
                         // Coalesce already-queued chunks into
@@ -1040,33 +1122,38 @@ async fn bridge_flow(
                         while data.len() < 256 * 1024 {
                             match from_stack.try_recv() {
                                 Ok(more) if !more.is_empty() => data.extend_from_slice(&more),
-                                Ok(_) => { stack_eof = true; break; }
+                                Ok(_) => {
+                                    stack_eof = true;
+                                    break;
+                                }
                                 Err(_) => break,
                             }
                         }
-                        if upstream.write_all(&data).await.is_err() {
-                            break;
-                        }
-                        if stack_eof {
-                            let _ = upstream.shutdown().await;
-                        }
-                    }
-                    _ => {
-                        stack_eof = true;
-                        let _ = upstream.shutdown().await;
-                    }
-                }
-            }
-            read = upstream.read(&mut buf) => {
-                match read {
-                    Ok(0) | Err(_) => upstream_eof = true,
-                    Ok(n) => {
-                        if to_stack.send(FlowMsg::Data(buf[..n].to_vec())).await.is_err() {
+                        if upstream_write.write_all(&data).await.is_err() {
+                            let _ = to_stack.send(FlowMsg::Abort).await;
+                            wake.notify_one();
                             return;
                         }
-                        wake.notify_one();
                     }
+                    _ => stack_eof = true,
                 }
+            }
+            let _ = upstream_write.shutdown().await;
+        });
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match upstream_read.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if to_stack
+                    .send(FlowMsg::Data(buf[..n].to_vec()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                wake.notify_one();
             }
         }
     }
@@ -1224,28 +1311,40 @@ async fn run_stack(
     stats
         .queue_count
         .store(queue_count as u64, Ordering::Relaxed);
-    let (ingress_tx, mut ingress_rx) = mpsc::channel::<Vec<u8>>(4096);
-    for mut queue_rx in queue_rxs {
-        let ingress_tx = ingress_tx.clone();
-        runtime::spawn_scoped(async move {
-            // Exit when the stack task goes away even if the
-            // queue is idle, so the queue rx drops and the fd
-            // pump reader sees its channel close (stop/reload
-            // must not leak the interface).
-            loop {
-                tokio::select! {
-                    packet = queue_rx.recv() => {
-                        let Some(packet) = packet else { break };
-                        if ingress_tx.send(packet).await.is_err() {
-                            break;
+    // Single queue (Android VpnService / host fd / desktop
+    // TUN without multi_queue): the stack selects on the
+    // queue channel directly. The merge channel + forwarder
+    // task per queue was an extra channel hop and wakeup
+    // for every packet on the common path. Multi-queue
+    // still merges through forwarder tasks.
+    let mut ingress_rx = if queue_count == 1 {
+        queue_rxs.pop().expect("one queue")
+    } else {
+        let (ingress_tx, ingress_rx) = mpsc::channel::<Vec<u8>>(4096);
+        for mut queue_rx in queue_rxs {
+            let ingress_tx = ingress_tx.clone();
+            runtime::spawn_scoped(async move {
+                // Exit when the stack task goes away even if
+                // the queue is idle, so the queue rx drops
+                // and the fd pump reader sees its channel
+                // close (stop/reload must not leak the
+                // interface).
+                loop {
+                    tokio::select! {
+                        packet = queue_rx.recv() => {
+                            let Some(packet) = packet else { break };
+                            if ingress_tx.send(packet).await.is_err() {
+                                break;
+                            }
                         }
+                        () = ingress_tx.closed() => break,
                     }
-                    () = ingress_tx.closed() => break,
                 }
-            }
-        });
-    }
-    drop(ingress_tx);
+            });
+        }
+        drop(ingress_tx);
+        ingress_rx
+    };
     // Buffer profile (sing-tun stack_go_profile.go): no
     // sing-box config surface selects it upstream
     // (StackOptions.BufferProfile is unset by
@@ -1365,15 +1464,37 @@ async fn run_stack(
     let mut fragments = FragmentCache::default();
     let mut last_sweep = Instant::now();
     let wake = Arc::new(tokio::sync::Notify::new());
+    // Set by the stack loop when a flow's pending_read (or
+    // EOF notice) is stuck behind a full bridge channel;
+    // the bridge writer clears it and wakes the loop when
+    // it consumes a chunk. Without this the deadline-driven
+    // sleep could park that data until an unrelated event.
+    let space_wanted = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
+    // Turn-budget round-robin cursor over own_flows keys,
+    // and judged outputs deferred by the per-turn cap.
+    let mut service_cursor = 0usize;
+    let mut judged_pending: Vec<DispatchOutput> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         let now_ms = started.elapsed().as_millis() as u64;
+        let mut service_deferred = false;
         {
             // Own-engine service: bridge <-> engine per flow,
-            // each flow on its hashed queue's engine.
-            let keys: Vec<FlowKey> = own_flows.keys().copied().collect();
+            // each flow on its hashed queue's engine, under
+            // a per-turn byte budget with a rotating start
+            // (see TURN_BYTE_BUDGET). Flows deferred by the
+            // budget keep the loop hot for the next turn.
+            let mut keys: Vec<FlowKey> = own_flows.keys().copied().collect();
+            let service_start = service_order(&mut keys, service_cursor);
+            let mut budget = TurnBudget::new(TURN_BYTE_BUDGET);
+            let mut serviced = 0usize;
             for key in keys {
+                if serviced > 0 && budget.exhausted() {
+                    service_deferred = true;
+                    break;
+                }
+                serviced += 1;
                 let Some(queue) = own_flows.get(&key).map(|flow| flow.queue) else {
                     continue;
                 };
@@ -1393,7 +1514,10 @@ async fn run_stack(
                         break;
                     }
                     match flow.from_bridge.try_recv() {
-                        Ok(FlowMsg::Data(data)) => flow.inbound.extend(data),
+                        Ok(FlowMsg::Data(data)) => {
+                            budget.charge(data.len());
+                            flow.inbound.extend(data);
+                        }
                         Ok(FlowMsg::Eof) => flow.bridge_eof = true,
                         Ok(FlowMsg::Abort) => {
                             abort = true;
@@ -1422,6 +1546,7 @@ async fn run_stack(
                         break;
                     }
                     let take = flow.inbound.len().min(space).min(256 * 1024);
+                    budget.charge(take);
                     let mut chunk = slab.acquire(take);
                     chunk.extend(flow.inbound.drain(..take));
                     let accepted = engine_tcp.write(conn, &chunk, now_ms);
@@ -1451,6 +1576,7 @@ async fn run_stack(
                 // upstream write per chunk instead of per MSS.
                 if flow.pending_read.is_empty() && engine_tcp.read_ready_len(conn) > 0 {
                     let chunks = engine_tcp.read_chunks(conn, 1024 * 1024, now_ms);
+                    budget.charge(chunks.iter().map(|chunk| chunk.len()).sum());
                     let mut merged: Vec<u8> = Vec::new();
                     for chunk in chunks {
                         if !merged.is_empty() && merged.len() + chunk.len() > 64 * 1024 {
@@ -1491,6 +1617,7 @@ async fn run_stack(
                     }
                 }
             }
+            service_cursor = service_start + serviced;
             for queue in 0..queue_count {
                 if let Some(engine_tcp) = tcp_engines[queue].as_mut() {
                     engine_tcp.poll(now_ms);
@@ -1582,48 +1709,121 @@ async fn run_stack(
                     batch_buffers.shrink_to_fit();
                 }
             }
+            // Judged dispatcher outputs, at most
+            // TURN_JUDGED_BUDGET per turn; the rest stays
+            // stashed and keeps the loop hot (pending below)
+            // instead of executing an unbounded burst.
+            if !judged_pending.is_empty() {
+                let mut chunk = std::mem::take(&mut judged_pending);
+                if chunk.len() > TURN_JUDGED_BUDGET {
+                    judged_pending = chunk.split_off(TURN_JUDGED_BUDGET);
+                }
+                execute_outputs(
+                    &engine,
+                    &tag,
+                    chunk,
+                    &hijack_addrs,
+                    &mut tcp_engines,
+                    &mut own_flows,
+                    now_ms,
+                    &mut flow_index,
+                    &wake,
+                    &space_wanted,
+                    &host_txs,
+                    &stats,
+                    udp_timeout,
+                    udp_mapping,
+                    udp_filtering,
+                    udp_nat_max,
+                    &dispatcher,
+                    &stack_runtime,
+                );
+            }
         }
-        let delay = if own_engine {
-            tcp_engines
-                .iter()
-                .flatten()
-                .filter_map(|engine_tcp| engine_tcp.next_deadline_ms())
-                .min()
-                .map(|deadline| std::time::Duration::from_millis(deadline.saturating_sub(now_ms)))
-                .unwrap_or(std::time::Duration::from_millis(100))
-                .min(std::time::Duration::from_millis(100))
-        } else {
-            std::time::Duration::from_millis(100)
-        };
+        if own_flows.values().any(|flow| {
+            flow.to_bridge.capacity() == 0
+                && (!flow.pending_read.is_empty()
+                    || (!flow.notified_eof
+                        && flow
+                            .conn
+                            .map(|conn| {
+                                tcp_engines[flow.queue]
+                                    .as_ref()
+                                    .is_some_and(|engine_tcp| engine_tcp.peer_eof(conn))
+                            })
+                            .unwrap_or(false)))
+        }) {
+            space_wanted.store(true, Ordering::Relaxed);
+        }
         // Do not sleep while bridge data is waiting for the
-        // engine or engine data is waiting for the bridge.
-        let pending = own_flows.values().any(|flow| {
-            (!flow.inbound.is_empty()
-                && flow
-                    .conn
-                    .map(|conn| {
-                        tcp_engines[flow.queue]
-                            .as_ref()
-                            .map(|engine_tcp| engine_tcp.write_space(conn) > 0)
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false))
-                || (!flow.pending_read.is_empty() && flow.to_bridge.capacity() > 0)
-        });
+        // engine, engine data is waiting for the bridge, or
+        // budgeted work was deferred to the next turn.
+        let pending = service_deferred
+            || !judged_pending.is_empty()
+            || own_flows.values().any(|flow| {
+                (!flow.inbound.is_empty()
+                    && flow
+                        .conn
+                        .map(|conn| {
+                            tcp_engines[flow.queue]
+                                .as_ref()
+                                .map(|engine_tcp| engine_tcp.write_space(conn) > 0)
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false))
+                    || (!flow.pending_read.is_empty() && flow.to_bridge.capacity() > 0)
+            });
         // Engine output backpressured behind a full egress
-        // channel: keep draining as the fd pump frees
-        // capacity instead of sleeping on the deadline, but
-        // pace the retry so a slow fd does not busy-spin.
-        let egress_pending = tcp_engines
-            .iter()
-            .flatten()
-            .any(|engine_tcp| engine_tcp.output_len() > 0);
-        let delay = if pending {
-            std::time::Duration::ZERO
-        } else if egress_pending {
-            delay.min(std::time::Duration::from_millis(1))
+        // channel: wait for channel capacity (reserve)
+        // instead of pacing retries on a 1ms timer. One
+        // queue's reserve is enough to wake the turn; the
+        // service phase drains every queue.
+        let egress_wait_queue = tcp_engines.iter().position(|engine_tcp| {
+            engine_tcp
+                .as_ref()
+                .is_some_and(|engine_tcp| engine_tcp.output_len() > 0)
+        });
+        // Sleep until the next real deadline, not on a fixed
+        // 100ms cadence: the earliest engine timer (RTO /
+        // delayed ACK / pacing / keepalive / ...), or the
+        // 1s sweep gate while sweepable state exists (flows,
+        // fragments, dispatcher entries, system NAT, memory
+        // pressure source, untrimmed idle buffers). With no
+        // deadline at all the loop sleeps until ingress,
+        // judged outputs, a bridge wake, or egress capacity
+        // — an idle TUN costs no periodic wakeups. Shutdown
+        // aborts the task, so no stop poll is needed.
+        let sweepable = !own_flows.is_empty()
+            || !fragments.sets.is_empty()
+            || dispatcher.has_sweepable_state()
+            || pressure_source.is_some()
+            || slab.pooled() > slab.low_water()
+            || batch_buffers.capacity() > 0
+            || stack_runtime.system.as_ref().is_some_and(|system| {
+                let state = system.state.lock().unwrap();
+                state.sessions() > 0 || !state.pending.is_empty()
+            });
+        let delay: Option<std::time::Duration> = if pending {
+            Some(std::time::Duration::ZERO)
         } else {
-            delay
+            let engine_delay = if own_engine {
+                tcp_engines
+                    .iter()
+                    .flatten()
+                    .filter_map(|engine_tcp| engine_tcp.next_deadline_ms())
+                    .min()
+                    .map(|deadline| {
+                        std::time::Duration::from_millis(deadline.saturating_sub(now_ms))
+                    })
+            } else {
+                None
+            };
+            let sweep_delay = sweepable
+                .then(|| std::time::Duration::from_secs(1).saturating_sub(last_sweep.elapsed()));
+            match (engine_delay, sweep_delay) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
         };
         tokio::select! {
             biased;
@@ -1653,7 +1853,7 @@ async fn run_stack(
                         &engine, &tag, packet, &hijack_addrs, &local_addrs,
                         &mut tcp_engines,
                         &mut own_flows, now_ms, &mut flow_index,
-                        &mut fragments, &wake, &host_txs, &stats,
+                        &mut fragments, &wake, &space_wanted, &host_txs, &stats,
                         udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
                         &dispatcher, &judged_tx, &stack_runtime,
                     ).await;
@@ -1661,18 +1861,24 @@ async fn run_stack(
             }
             outputs = judged_rx.recv() => {
                 if let Some(outputs) = outputs {
-                    execute_outputs(
-                        &engine, &tag, outputs, &hijack_addrs,
-                        &mut tcp_engines,
-                        &mut own_flows, now_ms, &mut flow_index,
-                        &wake, &host_txs, &stats,
-                        udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
-                        &dispatcher, &stack_runtime,
-                    );
+                    judged_pending.extend(outputs);
                 }
             }
             _ = wake.notified() => {}
-            _ = tokio::time::sleep(delay) => {}
+            _ = async {
+                match egress_wait_queue {
+                    Some(queue) => {
+                        let _ = host_txs[queue].reserve().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
         }
     }
 }
@@ -2159,6 +2365,7 @@ async fn handle_packet(
     flow_index: &mut HashMap<FlowKey, usize>,
     fragments: &mut FragmentCache,
     wake: &Arc<tokio::sync::Notify>,
+    space_wanted: &Arc<AtomicBool>,
     host_txs: &[mpsc::Sender<Vec<u8>>],
     stats: &Arc<StatsInner>,
     udp_timeout: std::time::Duration,
@@ -2314,6 +2521,7 @@ async fn handle_packet(
             now_ms,
             flow_index,
             wake,
+            space_wanted,
             host_txs,
             stats,
             udp_timeout,
@@ -2398,6 +2606,7 @@ fn execute_outputs(
     now_ms: u64,
     flow_index: &mut HashMap<FlowKey, usize>,
     wake: &Arc<tokio::sync::Notify>,
+    space_wanted: &Arc<AtomicBool>,
     host_txs: &[mpsc::Sender<Vec<u8>>],
     stats: &Arc<StatsInner>,
     udp_timeout: std::time::Duration,
@@ -2509,6 +2718,7 @@ fn execute_outputs(
                             from_stack,
                             to_stack,
                             wake.clone(),
+                            space_wanted.clone(),
                             hijack,
                             verdict,
                         ));
@@ -3066,5 +3276,206 @@ mod dns_hijack_tests {
         let mut response = query();
         response[2] |= 0x80;
         assert!(!looks_like_dns_query(&response));
+    }
+}
+
+#[cfg(test)]
+mod bridge_pump_tests {
+    use super::{bridge_pump, FlowMsg};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+
+    /// A blocked stack -> upstream write (upstream not
+    /// reading) must not stop upstream -> stack delivery.
+    /// The old select!-with-await loop failed this: it sat
+    /// in `write_all` and never polled the read branch.
+    #[tokio::test]
+    async fn blocked_upstream_write_does_not_block_upstream_read() {
+        let (upstream, mut peer) = tokio::io::duplex(1024);
+        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+        let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let pump = tokio::spawn(bridge_pump(
+            Box::pin(upstream),
+            from_stack,
+            to_stack,
+            wake,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+        // 64 KiB into a 1 KiB duplex nobody drains: the
+        // writer task blocks inside write_all.
+        to_bridge.send(vec![0xAB; 64 * 1024]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        peer.write_all(b"hello").await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), from_bridge.recv())
+            .await
+            .expect("upstream data delivered despite blocked write")
+            .expect("channel open");
+        match msg {
+            FlowMsg::Data(data) => assert_eq!(data, b"hello"),
+            _ => panic!("expected Data"),
+        }
+        pump.abort();
+    }
+
+    /// A full stack channel (client window closed) blocks
+    /// the reader task on `send`; stack -> upstream
+    /// forwarding must keep flowing meanwhile.
+    #[tokio::test]
+    async fn blocked_stack_send_does_not_block_stack_forwarding() {
+        let (upstream, mut peer) = tokio::io::duplex(64 * 1024);
+        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+        // Capacity 1: first upstream chunk fills it, the
+        // second blocks the reader task on send.
+        let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(1);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let pump = tokio::spawn(bridge_pump(
+            Box::pin(upstream),
+            from_stack,
+            to_stack,
+            wake,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+        peer.write_all(b"first").await.unwrap();
+        for _ in 0..100 {
+            if from_bridge.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(from_bridge.len(), 1, "first chunk queued");
+        peer.write_all(b"second").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Reader is now blocked sending "second"; the
+        // writer direction must still forward.
+        to_bridge.send(b"ping".to_vec()).await.unwrap();
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut buf))
+            .await
+            .expect("stack data forwarded despite blocked reader")
+            .unwrap();
+        assert_eq!(&buf, b"ping");
+        pump.abort();
+    }
+
+    /// When the stack loop marks bridge channel space as
+    /// wanted (pending_read behind a full channel, loop
+    /// asleep with no deadline), the writer consuming a
+    /// chunk must wake it.
+    #[tokio::test]
+    async fn writer_consumption_wakes_space_wanted_stack() {
+        let (upstream, _peer) = tokio::io::duplex(64 * 1024);
+        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+        let (to_stack, _from_bridge) = mpsc::channel::<FlowMsg>(8);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let space_wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let pump = tokio::spawn(bridge_pump(
+            Box::pin(upstream),
+            from_stack,
+            to_stack,
+            wake.clone(),
+            space_wanted.clone(),
+        ));
+        to_bridge.send(b"data".to_vec()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), wake.notified())
+            .await
+            .expect("writer woke the stack loop");
+        assert!(
+            !space_wanted.load(std::sync::atomic::Ordering::Relaxed),
+            "flag cleared by writer"
+        );
+        pump.abort();
+    }
+
+    /// Upstream EOF half-closes towards the stack but the
+    /// writer keeps forwarding client data until the stack
+    /// signals EOF.
+    #[tokio::test]
+    async fn upstream_eof_half_close_keeps_writer_alive() {
+        let (upstream, mut peer) = tokio::io::duplex(64 * 1024);
+        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+        let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let pump = tokio::spawn(bridge_pump(
+            Box::pin(upstream),
+            from_stack,
+            to_stack,
+            wake,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+        peer.shutdown().await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), from_bridge.recv())
+            .await
+            .expect("eof delivered")
+            .expect("channel open");
+        assert!(matches!(msg, FlowMsg::Eof));
+        // Client data still flows upstream after the FIN.
+        to_bridge.send(b"late".to_vec()).await.unwrap();
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut buf))
+            .await
+            .expect("writer alive after upstream EOF")
+            .unwrap();
+        assert_eq!(&buf, b"late");
+        // Stack EOF ends the writer (upstream write shutdown
+        // is observed as EOF by the peer).
+        to_bridge.send(Vec::new()).await.unwrap();
+        let mut byte = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte))
+            .await
+            .expect("writer shutdown observed")
+            .unwrap();
+        assert_eq!(n, 0);
+        pump.abort();
+    }
+}
+
+#[cfg(test)]
+mod turn_budget_tests {
+    use super::{service_order, FlowKey, TurnBudget};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn key(port: u16) -> FlowKey {
+        (
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), port),
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
+        )
+    }
+
+    #[test]
+    fn budget_charges_and_exhausts() {
+        let mut budget = TurnBudget::new(100);
+        assert!(!budget.exhausted());
+        budget.charge(60);
+        assert!(!budget.exhausted());
+        budget.charge(40);
+        assert!(budget.exhausted());
+        // Overshoot saturates instead of wrapping.
+        budget.charge(usize::MAX);
+        assert!(budget.exhausted());
+    }
+
+    #[test]
+    fn service_order_rotates_and_wraps() {
+        let mut keys = vec![key(1), key(2), key(3), key(4)];
+        // Cursor past the end wraps.
+        let start = service_order(&mut keys, 6);
+        assert_eq!(start, 2);
+        let ports: Vec<u16> = keys.iter().map(|key| key.0 .1).collect();
+        assert_eq!(ports, vec![3, 4, 1, 2]);
+        // Next turn starts where the previous one stopped:
+        // servicing 2 of 4 advances the cursor by 2, so the
+        // deferred flows go first next turn (no flow always
+        // consumes the budget first).
+        let mut keys = vec![key(1), key(2), key(3), key(4)];
+        let start = service_order(&mut keys, start + 2);
+        assert_eq!(start, 0);
+        let ports: Vec<u16> = keys.iter().map(|key| key.0 .1).collect();
+        assert_eq!(ports, vec![1, 2, 3, 4]);
+        // Empty key set is a no-op.
+        let mut keys: Vec<FlowKey> = Vec::new();
+        assert_eq!(service_order(&mut keys, 5), 0);
     }
 }

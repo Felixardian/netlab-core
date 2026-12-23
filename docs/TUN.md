@@ -275,9 +275,12 @@ oom-killer memory-pressure callback) and
   device-wide on failure or EINVAL/EIO/EOPNOTSUPP, with
   plain resend of the segments. TUN chardev has no
   recvmmsg/sendmmsg; burst read + writev is the sing-tun
-  equivalent. Android/host fd path is unchanged except
-  writer batch drain (no virtio header — upstream enables
-  GSO only without a platform interface). Bridge TUN
+  equivalent. Android/host fd path (no virtio header —
+  upstream enables GSO only without a platform interface):
+  the handed-over fd is put in nonblocking mode (shared
+  file status flags; the host gives the kernel exclusive
+  packet IO, as libbox's Go poller does) and burst-read
+  into slab slots, writer batch drain as below. Bridge TUN
   (MTU 65535, above the GSO threshold) burst-reads and
   batch-writes without offload. Deviations: the host
   channel boundary is still one Vec per packet (slab
@@ -288,6 +291,37 @@ oom-killer memory-pressure callback) and
   (no cross-batch table); endpoint stacks keep the
   platform-default profile and have no pressure source
   wired yet.
+- Data-plane scheduling (clean-room, behaviour-level;
+  no sing-tun equivalent — upstream relies on Go
+  goroutine/channel scheduling): egress is class-scheduled
+  instead of single-FIFO (`crates/netstack/src/egress.rs`):
+  pure ACK/SYN/FIN/RST and ICMP (control) are not
+  head-of-line blocked behind bulk data, with a bounded
+  control quantum (8 control : 32 bulk per round, FIFO
+  inside a class, work-conserving) so an ACK flood cannot
+  starve bulk of the channel budget. Applied at the engine
+  output drain (`take_output_up_to`) and re-applied to each
+  fd writer batch (host fd and Linux pumps). The per-flow
+  bridge is direction-decoupled (stack->upstream in its
+  own task; no await inside a select branch, so a blocked
+  write cannot stop reads or vice versa; upstream EOF
+  half-closes and the writer keeps forwarding until stack
+  EOF). The stack loop services flows under a per-turn
+  byte budget (8 MiB, rotating start cursor) and executes
+  judged outputs in capped slices (256/turn), polling
+  ingress between turns; a single device queue selects on
+  its channel directly (no forwarder task/channel hop;
+  multi-queue still merges). Idle behaviour: the loop
+  sleeps until the next engine deadline or the 1s sweep
+  gate while sweepable state exists, and indefinitely
+  otherwise (no 100ms cadence); egress backpressure waits
+  on channel capacity (`reserve`) instead of a 1ms retry
+  timer; fd reader threads poll indefinitely with a
+  self-pipe wake on channel close (idle slab trim is the
+  only timer, and only while the pool is above low-water).
+  Not device-verified: throughput/latency effect on real
+  hardware (iperf) is unmeasured; owner-turn (per-queue
+  stack threads) remains future work.
 
 ## Linux platform (`crates/engine/src/linux_tun.rs`)
 

@@ -705,6 +705,34 @@ fn unset_rules(options: &TunOptions, name: &str, table: i64, rule_start: i64) {
     }
 }
 
+/// Self-pipe waking reader threads out of an indefinite
+/// poll on channel close (level-triggered: the read end is
+/// only polled, never drained, so one write wakes every
+/// queue reader). Returns (read, write); `None` on failure,
+/// in which case readers keep a poll timeout.
+fn wake_pipe() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: fds is a valid two-element array for pipe().
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: pipe() returned two owned fds.
+    let read = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+    let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [&read, &write] {
+        // SAFETY: fcntl on valid fds with integer arguments.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    Some((read, write))
+}
+
 /// Teardown guard parked in the returned `PacketChannel`:
 /// dropping the channel (stack task end/abort on shutdown)
 /// runs unsetRoute + unsetRules synchronously, like
@@ -718,10 +746,28 @@ struct CleanupGuard {
     rule_start: i64,
     routes: Vec<Prefix>,
     redirect: Option<Arc<RedirectState>>,
+    /// Wake-pipe write end: dropping the guard wakes the
+    /// per-queue reader threads out of their indefinite
+    /// poll so they observe the closed channel and exit
+    /// (no periodic idle wakeups). `None` when pipe
+    /// creation failed; readers then poll on a timeout.
+    wake_write: Option<std::os::fd::OwnedFd>,
 }
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
+        if let Some(wake_write) = &self.wake_write {
+            let byte = [1u8; 1];
+            // SAFETY: owned nonblocking write end; a full
+            // pipe (already woken) just errors.
+            unsafe {
+                libc::write(
+                    wake_write.as_raw_fd(),
+                    byte.as_ptr() as *const libc::c_void,
+                    1,
+                )
+            };
+        }
         // Teardown runs in the tun's namespace when netns is
         // set (sing-tun Close under runInNetworkNamespace).
         let options = self.options.clone();
@@ -1276,10 +1322,13 @@ fn open_tun_inner(
 
         // Packet pumps: one reader + one writer thread per
         // queue fd (sing-tun per-queue platform IO). Readers
-        // poll with a timeout and watch tx.is_closed(): a
-        // plain blocking read() on an idle interface would
-        // leak the thread and keep the fd (and interface)
-        // alive across stop/reload. Burst reads drain up to
+        // poll indefinitely on the fd plus a wake pipe the
+        // cleanup guard fires on channel close, watching
+        // tx.is_closed(): a plain blocking read() on an idle
+        // interface would leak the thread and keep the fd
+        // (and interface) alive across stop/reload, and a
+        // poll timeout would wake an idle TUN forever. Burst
+        // reads drain up to
         // PACKET_BATCH_SIZE frames per poll (sing-tun
         // readBurst); virtio aggregates split to MTU packets
         // before the stack channel. Writers batch-drain the
@@ -1287,6 +1336,10 @@ fn open_tun_inner(
         // same-flow packets into one aggregate write.
         let mtu = options.effective_mtu() as usize;
         let gro_enabled = Arc::new(AtomicBool::new(offload));
+        let (wake_read, wake_write) = match wake_pipe() {
+            Some((read, write)) => (Some(read), Some(write)),
+            None => (None, None),
+        };
         let mut queues: Vec<PacketQueue> = Vec::new();
         for file in queue_files {
             let read_file = file
@@ -1300,21 +1353,65 @@ fn open_tun_inner(
             });
             {
                 let from_kernel_tx = from_kernel_tx;
+                // Each queue reader polls its own dup of the
+                // wake pipe read end.
+                let wake_read = wake_read.as_ref().and_then(|wake| {
+                    // SAFETY: wake is a valid fd; dup gives an
+                    // owned handle for this reader thread.
+                    let dup = unsafe { libc::dup(wake.as_raw_fd()) };
+                    if dup < 0 {
+                        None
+                    } else {
+                        use std::os::fd::FromRawFd;
+                        // SAFETY: dup is owned by us.
+                        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) })
+                    }
+                });
                 std::thread::spawn(move || {
                     let profile = BufferProfile::platform_default().params();
                     let mut slab = SlabPool::new(profile.slab_pool_low_water);
                     let mut last_read = std::time::Instant::now();
+                    let mut wake_fallback = false;
                     'outer: loop {
                         if from_kernel_tx.is_closed() {
                             break;
                         }
-                        let mut pfd = libc::pollfd {
-                            fd: read_file.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
+                        // Sleep indefinitely when idle: the
+                        // wake pipe fires on channel close,
+                        // and the only timer is the idle slab
+                        // trim while the pool holds buffers
+                        // above the low-water mark. Without a
+                        // wake pipe (creation failed) keep the
+                        // 200ms closure-check cadence.
+                        let timeout_ms = if wake_read.is_none() || wake_fallback {
+                            200
+                        } else if slab.pooled() > slab.low_water() {
+                            let idle =
+                                std::time::Duration::from_millis(profile.read_buffer_idle_ms);
+                            idle.saturating_sub(last_read.elapsed())
+                                .as_millis()
+                                .min(i32::MAX as u128) as i32
+                        } else {
+                            -1
                         };
-                        // SAFETY: pfd is a valid pollfd for the owned fd.
-                        let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd: read_file.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_read
+                                    .as_ref()
+                                    .map(|wake| wake.as_raw_fd())
+                                    .unwrap_or(-1),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        // SAFETY: pfds are valid pollfds for the
+                        // owned fds (fd -1 is ignored by poll).
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
                         if rc < 0 {
                             if std::io::Error::last_os_error().kind()
                                 == std::io::ErrorKind::Interrupted
@@ -1333,10 +1430,28 @@ fn open_tun_inner(
                             }
                             continue;
                         }
+                        if pfds[1].revents & libc::POLLIN != 0 {
+                            if from_kernel_tx.is_closed() {
+                                break;
+                            }
+                            // Teardown race: guard dropped
+                            // before the channel close was
+                            // observed; poll on a cadence
+                            // instead of spinning on the
+                            // level-triggered wake pipe.
+                            wake_fallback = true;
+                            if pfds[0].revents & libc::POLLIN == 0 {
+                                continue;
+                            }
+                        }
+                        let pfd = pfds[0];
                         if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
                             && pfd.revents & libc::POLLIN == 0
                         {
                             break;
+                        }
+                        if pfd.revents & libc::POLLIN == 0 {
+                            continue;
                         }
                         // Burst: fd is nonblocking, drain until
                         // EAGAIN or the batch cap.
@@ -1412,6 +1527,13 @@ fn open_tun_inner(
                                 Err(_) => break,
                             }
                         }
+                        // Control-first within the batch
+                        // (netstack::egress): a pure ACK queued
+                        // behind bulk data in the channel is
+                        // written before the burst, not after
+                        // it. Bulk order is preserved, so GRO
+                        // coalescing runs are unaffected.
+                        let batch = netstack::egress::reorder_batch(batch);
                         // Fragment oversized synthesized
                         // packets before coalescing (GRO
                         // candidates are MTU-sized segments).
@@ -1492,6 +1614,7 @@ fn open_tun_inner(
                     rule_start,
                     routes,
                     redirect: redirect.clone(),
+                    wake_write,
                 })),
             },
             redirect,

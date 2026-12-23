@@ -677,16 +677,24 @@ impl SlabPool {
         }
     }
 
+    /// Buffers currently pooled. Pump threads use this to
+    /// decide whether an idle-trim timer is needed at all:
+    /// at or below the low-water mark there is nothing to
+    /// release, so the pump can sleep indefinitely.
+    pub fn pooled(&self) -> usize {
+        self.free.len()
+    }
+
+    pub fn low_water(&self) -> usize {
+        self.low_water
+    }
+
     /// Idle trim: shrink the pool to the low-water mark
     /// (sing-tun readBufferIdle release; zero under
     /// pressure).
     pub fn trim_idle(&mut self, pressure: bool) {
         let keep = if pressure { 0 } else { self.low_water };
         self.free.truncate(keep);
-    }
-
-    pub fn pooled(&self) -> usize {
-        self.free.len()
     }
 }
 

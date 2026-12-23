@@ -2686,6 +2686,20 @@ impl FlowDispatcher {
         self.inner.lock().unwrap().entries.len()
     }
 
+    /// Whether the periodic sweep has anything to expire:
+    /// flow entries, held judging packets, accepted-UDP
+    /// sessions, or a pending exhausted-selector log. The
+    /// stack loop uses this to sleep indefinitely when the
+    /// dispatcher is empty instead of waking on a cadence.
+    pub fn has_sweepable_state(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !inner.entries.is_empty()
+            || !inner.judging.is_empty()
+            || !inner.udp_sessions.is_empty()
+            || !inner.udp_by_id.is_empty()
+            || inner.exhausted_pending_log
+    }
+
     /// Whether the selector-exhausted warning should be logged
     /// (rate-limited to once per 5s, sing-tun
     /// exhaustedLogInterval).

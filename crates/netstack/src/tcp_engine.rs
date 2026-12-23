@@ -708,9 +708,14 @@ impl TcpEngine {
     pub fn output_len(&self) -> usize {
         self.out.len()
     }
+    /// Drain up to `max` output packets in egress-scheduled
+    /// order (netstack::egress): pure ACK/SYN/FIN/RST and
+    /// ICMP are not head-of-line blocked behind a bulk data
+    /// burst, and an ACK flood cannot starve bulk data of
+    /// the channel-capacity budget. `take_output` stays a
+    /// plain FIFO drain of everything (test/inspection).
     pub fn take_output_up_to(&mut self, max: usize) -> Vec<Vec<u8>> {
-        let take = max.min(self.out.len());
-        self.out.drain(..take).collect()
+        crate::egress::schedule(&mut self.out, max)
     }
     pub fn take_events(&mut self) -> Vec<TcpEvent> {
         std::mem::take(&mut self.events)
