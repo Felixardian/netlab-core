@@ -6,7 +6,7 @@ use crate::*;
 pub(super) fn ui_add_config_nodes(params: &Value, _ctx: &CallCtx) -> HubResult {
     let config = p_cstring(params, "config")?;
     let nodes = p_cstring(params, "nodes")?;
-    let default_profile = p_i32(params, "default_profile")?;
+    let default_profile = p_bool_i32(params, "default_profile")?;
     let mut out: *mut c_char = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
@@ -45,7 +45,7 @@ pub(super) fn ui_apply_subscription_nodes(params: &Value, _ctx: &CallCtx) -> Hub
     let config = p_cstring(params, "config")?;
     let subscription = p_cstring(params, "subscription")?;
     let previous_tags = p_cstring(params, "previous_tags")?;
-    let default_profile = p_i32(params, "default_profile")?;
+    let default_profile = p_bool_i32(params, "default_profile")?;
     let mut out: *mut c_char = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
@@ -103,7 +103,7 @@ pub(super) fn ui_preserve_config_nodes(params: &Value, _ctx: &CallCtx) -> HubRes
 pub(super) fn ui_remove_config_nodes(params: &Value, _ctx: &CallCtx) -> HubResult {
     let config = p_cstring(params, "config")?;
     let tags = p_cstring(params, "tags")?;
-    let default_profile = p_i32(params, "default_profile")?;
+    let default_profile = p_bool_i32(params, "default_profile")?;
     let mut out: *mut c_char = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.

@@ -185,7 +185,8 @@ pub(super) fn p_i32(params: &Value, key: &str) -> Result<i32, HubError> {
 }
 
 /// Boolean-ish field: hosts send JSON booleans (SBR
-/// is_expensive/routes_withdrawn/enabled), the shim sends
+/// is_expensive/routes_withdrawn/enabled/default_profile),
+/// the shim sends
 /// 0/1 integers; both are the documented shape, anything
 /// else is invalid_params (E14 refinement).
 pub(super) fn p_bool_i32(params: &Value, key: &str) -> Result<i32, HubError> {
@@ -534,6 +535,26 @@ mod param_strictness_tests {
             )
             .is_err(),
             "bool level must error"
+        );
+        // Boolean-ish default_profile: SBR sends a JSON
+        // boolean, the shim sends 0/1; both must work
+        // (node import failed with "must be an integer").
+        for default_profile in [json!(false), json!(true), json!(0), json!(1)] {
+            dispatch(
+                "ui.addConfigNodes",
+                &json!({"config": "{}", "nodes": "[]", "default_profile": default_profile}),
+                &ctx,
+            )
+            .unwrap_or_else(|error| panic!("default_profile {default_profile}: {}", error.message));
+        }
+        assert!(
+            dispatch(
+                "ui.addConfigNodes",
+                &json!({"config": "{}", "nodes": "[]", "default_profile": "yes"}),
+                &ctx,
+            )
+            .is_err(),
+            "string default_profile must error"
         );
         // Platform typo.
         let error = dispatch(
