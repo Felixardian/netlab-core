@@ -1466,9 +1466,7 @@ fn spawn_h2_server_keepalive(
     runtime::spawn_scoped(async move {
         loop {
             tokio::time::sleep(idle).await;
-            if !permit_without_stream
-                && active.load(std::sync::atomic::Ordering::Relaxed) == 0
-            {
+            if !permit_without_stream && active.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                 continue;
             }
             match tokio::time::timeout(ping_timeout, ping_pong.ping(h2::Ping::opaque())).await {

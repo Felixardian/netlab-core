@@ -584,4 +584,3 @@ pub(crate) fn split_host_port(s: &str, default_port: u16) -> (String, u16) {
         _ => (s.to_string(), default_port),
     }
 }
-

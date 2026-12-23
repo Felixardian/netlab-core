@@ -239,8 +239,7 @@ pub(crate) fn normalize_private_key_der(der: &[u8]) -> Result<Vec<u8>, CoreError
             let alg = tlv(
                 0x30,
                 &[
-                    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
-                    0x00,
+                    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
                 ],
             );
             Ok(wrap(&alg, der))
@@ -249,8 +248,8 @@ pub(crate) fn normalize_private_key_der(der: &[u8]) -> Result<Vec<u8>, CoreError
             // Curve OID from SEC1 parameters [0] if present;
             // openssl SEC1 output carries it. Without it the
             // curve is ambiguous: explicit error.
-            let (_, body_start, body_end, _) = read_tlv(der, 0)
-                .ok_or_else(|| msg("tls: parse client x509 key pair failed"))?;
+            let (_, body_start, body_end, _) =
+                read_tlv(der, 0).ok_or_else(|| msg("tls: parse client x509 key pair failed"))?;
             let mut offset = body_start;
             let mut curve_oid: Option<Vec<u8>> = None;
             while offset < body_end {
@@ -270,9 +269,7 @@ pub(crate) fn normalize_private_key_der(der: &[u8]) -> Result<Vec<u8>, CoreError
                 msg("tls: SEC1 client key without curve parameters is unsupported")
             })?;
             // id-ecPublicKey OID + curve OID parameters.
-            let mut alg_body = vec![
-                0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
-            ];
+            let mut alg_body = vec![0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
             alg_body.extend_from_slice(&curve_oid);
             Ok(wrap(&tlv(0x30, &alg_body), der))
         }
@@ -2046,9 +2043,15 @@ pub(crate) enum ClientAuthPlan {
     None,
     /// RequestClientCert / RequireAnyClientCert: any
     /// certificate, proof of possession only.
-    Any { mandatory: bool },
-    VerifyCa { mandatory: bool },
-    VerifyPin { mandatory: bool },
+    Any {
+        mandatory: bool,
+    },
+    VerifyCa {
+        mandatory: bool,
+    },
+    VerifyPin {
+        mandatory: bool,
+    },
 }
 
 pub(crate) fn client_auth_plan(
@@ -2063,11 +2066,7 @@ pub(crate) fn client_auth_plan(
         "request" => return Ok(ClientAuthPlan::Any { mandatory: false }),
         "require-any" => return Ok(ClientAuthPlan::Any { mandatory: true }),
         "verify-if-given" | "require-and-verify" => tls.client_authentication.as_str(),
-        other => {
-            return Err(msg(format!(
-                "tls: unknown client_authentication: {other}"
-            )))
-        }
+        other => return Err(msg(format!("tls: unknown client_authentication: {other}"))),
     };
     let mandatory = mode == "require-and-verify";
     if has_pin && has_ca {
@@ -2370,16 +2369,12 @@ struct SniCertResolver {
     /// per name; official regenerates per handshake, the
     /// observable difference is only certificate stability.
     insecure_fallback: bool,
-    generated: std::sync::Mutex<
-        std::collections::HashMap<String, Arc<rustls::sign::CertifiedKey>>,
-    >,
+    generated: std::sync::Mutex<std::collections::HashMap<String, Arc<rustls::sign::CertifiedKey>>>,
 }
 
 /// mkcert.go GenerateKeyPair equivalent: self-signed,
 /// SAN = SNI (IP SAN for IP names), short validity.
-pub(crate) fn generate_self_signed(
-    server_name: &str,
-) -> Option<Arc<rustls::sign::CertifiedKey>> {
+pub(crate) fn generate_self_signed(server_name: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
     let name = if server_name.is_empty() {
         "localhost"
     } else {
@@ -2402,7 +2397,8 @@ pub(crate) fn generate_self_signed(
     let key_der = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).ok()?;
     let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der).ok()?;
     Some(Arc::new(rustls::sign::CertifiedKey::new(
-        chain, signing_key,
+        chain,
+        signing_key,
     )))
 }
 
@@ -3174,10 +3170,7 @@ mod dispatch_tests {
         match normalize_private_key_der(&sec1) {
             Ok(wrapped) => {
                 let key = rustls::pki_types::PrivateKeyDer::try_from(wrapped).unwrap();
-                assert!(matches!(
-                    key,
-                    rustls::pki_types::PrivateKeyDer::Pkcs8(_)
-                ));
+                assert!(matches!(key, rustls::pki_types::PrivateKeyDer::Pkcs8(_)));
                 rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
             }
             Err(e) => assert!(e.to_string().contains("curve parameters"), "{e}"),
@@ -3188,10 +3181,8 @@ mod dispatch_tests {
     #[test]
     fn cipher_suites_cbc_named_deviation() {
         // F-T4.
-        let err = rustls_cipher_suites(&[
-            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA".to_string(),
-        ])
-        .unwrap_err();
+        let err =
+            rustls_cipher_suites(&["TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA".to_string()]).unwrap_err();
         assert!(err.to_string().contains("CBC"), "{err}");
         assert!(rustls_cipher_suites(&["TLS_NOPE".to_string()]).is_err());
     }

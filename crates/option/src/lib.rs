@@ -2032,9 +2032,7 @@ pub(crate) fn parse_xhttp_range(
                 .as_i64()
                 .ok_or_else(|| invalid(format!("invalid range for {key}: {n}")))?;
             if v < 0 {
-                return Err(invalid(format!(
-                    "xhttp: invalid negative value of {key}"
-                )));
+                return Err(invalid(format!("xhttp: invalid negative value of {key}")));
             }
             Ok((v, v))
         }
@@ -2380,9 +2378,9 @@ fn parse_xhttp_fields(
         sc_max_buffered_posts: match tr.get("sc_max_buffered_posts") {
             None => 0,
             Some(v) => {
-                let value = v.as_i64().ok_or_else(|| {
-                    invalid("xhttp: sc_max_buffered_posts must be an integer")
-                })?;
+                let value = v
+                    .as_i64()
+                    .ok_or_else(|| invalid("xhttp: sc_max_buffered_posts must be an integer"))?;
                 if value < 0 {
                     return Err(invalid(
                         "xhttp: invalid negative value of sc_max_buffered_posts",

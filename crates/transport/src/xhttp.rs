@@ -418,10 +418,12 @@ fn percent_decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = u8::from_str_radix(&value[i + 1..i + 3], 16)
-        {
+        let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            u8::from_str_radix(&value[i + 1..i + 3], 16).ok()
+        } else {
+            None
+        };
+        if let Some(hex) = hex {
             out.push(hex);
             i += 3;
         } else {
@@ -879,7 +881,11 @@ fn greased_ch_ua(major: i64, fork: &str) -> String {
 /// use x_* names. Client and server must agree (F-X1: the
 /// server defaulted uplink data to x_data for header
 /// placement too, silently dropping the payload).
-fn default_meta_key(placement: &str, header_key: &'static str, other_key: &'static str) -> &'static str {
+fn default_meta_key(
+    placement: &str,
+    header_key: &'static str,
+    other_key: &'static str,
+) -> &'static str {
     if placement == "header" {
         header_key
     } else {
@@ -901,10 +907,7 @@ fn uplink_data_key(options: &XHttpOptions) -> String {
 /// `<key>-0`, `<key>-1`, ... headers or `<key>_0`, ...
 /// cookies, chunk size random in uplink_chunk_size
 /// (default header 3000-4000, cookie 2048-3072, minimum 64).
-fn uplink_data_headers(
-    options: &XHttpOptions,
-    payload: &[u8],
-) -> Vec<(String, String)> {
+fn uplink_data_headers(options: &XHttpOptions, payload: &[u8]) -> Vec<(String, String)> {
     let key = uplink_data_key(options);
     let encoded = crate::stream::base64_url_encode(payload);
     let default_range = if options.uplink_data_placement == "cookie" {
@@ -1880,10 +1883,9 @@ where
                                 let (extra, body): (Vec<(String, String)>, Vec<u8>) =
                                     match data_placement.as_str() {
                                         "" | "body" | "auto" => (Vec::new(), payload),
-                                        "header" | "cookie" => (
-                                            uplink_data_headers(&options, &payload),
-                                            Vec::new(),
-                                        ),
+                                        "header" | "cookie" => {
+                                            (uplink_data_headers(&options, &payload), Vec::new())
+                                        }
                                         _ => {
                                             failed.set(true);
                                             return;
@@ -2613,14 +2615,15 @@ fn extract_padding(
     } else {
         options.x_padding_header.as_str()
     };
-    if let Some(cookie) = cookie_get(headers, key)
-        && !cookie.is_empty()
-    {
-        return Some(cookie);
+    if let Some(cookie) = cookie_get(headers, key) {
+        if !cookie.is_empty() {
+            return Some(cookie);
+        }
     }
-    if let Some(value) = header_get(headers, header)
-        && !value.is_empty()
-    {
+    if let Some(value) = header_get(headers, header) {
+        if value.is_empty() {
+            return query_get(query, key).filter(|v| !v.is_empty());
+        }
         if options.x_padding_placement == "header" {
             return Some(value.to_string());
         }
@@ -2787,8 +2790,7 @@ async fn xhttp_serve_h1(
             };
             let _ = stream
                 .write_all(
-                    format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\n\r\n")
-                        .as_bytes(),
+                    format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
                 )
                 .await;
             if status == 200 {
@@ -2921,9 +2923,7 @@ async fn xhttp_serve_h1(
             }
             if overflow {
                 let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n",
-                    )
+                    .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
                     .await;
                 return Ok(());
             }
@@ -3587,10 +3587,10 @@ async fn xhttp_handle_h3_request(
 #[cfg(test)]
 mod version_tests {
     use super::{
-        apply_browser_headers, decide_http_version, effective_version, lookup_session,
-        build_request, extract_session_seq, max_each_post_bytes, placed_uplink_data, register_session, remove_session, session_key,
-        stream_up_padding,
-        uplink_data_headers, XHttpVersion,
+        apply_browser_headers, build_request, decide_http_version, effective_version,
+        extract_session_seq, lookup_session, max_each_post_bytes, placed_uplink_data,
+        register_session, remove_session, session_key, stream_up_padding, uplink_data_headers,
+        XHttpVersion,
     };
     use option::TlsOptions;
 
@@ -3821,13 +3821,29 @@ mod version_tests {
         };
         assert!(build_request(&options, "GET", "example.com", Some("s"), None, None, &[]).is_err());
         options.headers.clear();
-        assert!(build_request(&options, "GET", "exa\r\nmple.com", Some("s"), None, None, &[]).is_err());
+        assert!(build_request(
+            &options,
+            "GET",
+            "exa\r\nmple.com",
+            Some("s"),
+            None,
+            None,
+            &[]
+        )
+        .is_err());
         options.path = "/xh\r\nInjected: 1".into();
         assert!(build_request(&options, "GET", "example.com", Some("s"), None, None, &[]).is_err());
         options.path = "/xh".into();
-        let request =
-            build_request(&options, "POST", "example.com", Some("a/b?c"), Some(3), None, &[])
-                .unwrap();
+        let request = build_request(
+            &options,
+            "POST",
+            "example.com",
+            Some("a/b?c"),
+            Some(3),
+            None,
+            &[],
+        )
+        .unwrap();
         assert!(request.path.contains("/xh/a%2Fb%3Fc/3"), "{}", request.path);
         let (session, seq) =
             extract_session_seq(&options, "/xh", "/xh/a%2Fb%3Fc/3", "", &[]).unwrap();
@@ -3868,14 +3884,7 @@ mod version_tests {
         );
         // Missing padding.
         assert_eq!(
-            validate_server_request(
-                &options,
-                "GET",
-                "",
-                &good_headers[..1],
-                &session,
-                &None
-            ),
+            validate_server_request(&options, "GET", "", &good_headers[..1], &session, &None),
             Some(400)
         );
         // packet-up inbound, no-session POST (stream-one shape).

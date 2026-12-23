@@ -1832,10 +1832,12 @@ fn percent_decode_path(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = u8::from_str_radix(&value[i + 1..i + 3], 16)
-        {
+        let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            u8::from_str_radix(&value[i + 1..i + 3], 16).ok()
+        } else {
+            None
+        };
+        if let Some(hex) = hex {
             out.push(hex);
             i += 3;
         } else {
@@ -2153,8 +2155,7 @@ pub async fn accept_httpupgrade(
     expected_path: &str,
 ) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    let (stream, source) =
-        accept_httpupgrade_inner(stream, expected_host, expected_path).await?;
+    let (stream, source) = accept_httpupgrade_inner(stream, expected_host, expected_path).await?;
     Ok((common::preserve_raw_fd(stream, underlay_fd), source))
 }
 
@@ -2378,8 +2379,7 @@ pub async fn accept_transport_handler(
                 )
                 .await
             } else {
-                let (stream, source) =
-                    accept_http_h1(stream, host, path, method, headers).await?;
+                let (stream, source) = accept_http_h1(stream, host, path, method, headers).await?;
                 handler(stream, source).await;
                 Ok(())
             }
@@ -4363,10 +4363,7 @@ mod tests {
     #[test]
     fn ws_early_data_raw_url_strict() {
         // F-TR4c: RawURLEncoding rejects padding/std alphabet.
-        assert_eq!(
-            base64_decode_raw_url("aGVsbG8").unwrap(),
-            b"hello".to_vec()
-        );
+        assert_eq!(base64_decode_raw_url("aGVsbG8").unwrap(), b"hello".to_vec());
         assert!(base64_decode_raw_url("aGVsbG8=").is_none());
         assert!(base64_decode_raw_url("aGVs+bG8").is_none());
         assert!(base64_decode_raw_url("a").is_none());

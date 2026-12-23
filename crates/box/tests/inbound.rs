@@ -1558,8 +1558,7 @@ async fn tuic_unauthenticated_bi_stream_not_relayed() {
         .with_custom_certificate_verifier(Arc::new(NoVerify))
         .with_no_client_auth();
     tls_config.alpn_protocols = vec![b"h3".to_vec()];
-    let crypto =
-        quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_config)).unwrap();
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_config)).unwrap();
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
     let conn = endpoint
@@ -1574,11 +1573,8 @@ async fn tuic_unauthenticated_bi_stream_not_relayed() {
     req.extend_from_slice(b"must-not-echo");
     send.write_all(&req).await.unwrap();
     let mut got = [0u8; 13];
-    let read = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        recv.read_exact(&mut got),
-    )
-    .await;
+    let read =
+        tokio::time::timeout(std::time::Duration::from_secs(8), recv.read_exact(&mut got)).await;
     match read {
         Ok(Ok(_)) => panic!("unauthenticated tuic stream was relayed: {got:?}"),
         Ok(Err(_)) => {} // stream/connection closed: expected

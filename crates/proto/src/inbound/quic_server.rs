@@ -29,9 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// sing-quic qtls.ApplyQUICOptions (quic.go): every QUICOptions
 /// field lands on the server config; unset fields keep the
 /// protocol defaults already present.
-fn server_transport_base(
-    quic: &option::QuicOptions,
-) -> Result<quinn::TransportConfig, CoreError> {
+fn server_transport_base(quic: &option::QuicOptions) -> Result<quinn::TransportConfig, CoreError> {
     let mut t = quinn::TransportConfig::default();
     t.datagram_receive_buffer_size(Some(65_536));
     t.datagram_send_buffer_size(65_536);
@@ -835,10 +833,12 @@ fn masquerade_file(directory: &str, path: &str) -> (u16, &'static str, Vec<u8>) 
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] == b'%'
-                && i + 2 < bytes.len()
-                && let Ok(hex) = u8::from_str_radix(&value[i + 1..i + 3], 16)
-            {
+            let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
+                u8::from_str_radix(&value[i + 1..i + 3], 16).ok()
+            } else {
+                None
+            };
+            if let Some(hex) = hex {
                 out.push(hex);
                 i += 3;
             } else {
@@ -875,7 +875,9 @@ fn masquerade_file(directory: &str, path: &str) -> (u16, &'static str, Vec<u8>) 
             for entry in read_dir.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let suffix = if entry.path().is_dir() { "/" } else { "" };
-                entries.push(format!("<li><a href=\"{name}{suffix}\">{name}{suffix}</a></li>"));
+                entries.push(format!(
+                    "<li><a href=\"{name}{suffix}\">{name}{suffix}</a></li>"
+                ));
             }
         }
         entries.sort();
@@ -1049,8 +1051,7 @@ async fn hy2_h3_request(
                 }
             }
             "file" => {
-                let (status, content_type, content) =
-                    masquerade_file(&masquerade.directory, &path);
+                let (status, content_type, content) = masquerade_file(&masquerade.directory, &path);
                 (
                     status,
                     vec![("content-type".into(), content_type.into())],
@@ -2030,10 +2031,7 @@ mod qpack_tests {
     fn masquerade_file_decode_index_and_symlink_escape() {
         // Pending-verification item, confirmed against Go
         // http.FileServer semantics.
-        let root = std::env::temp_dir().join(format!(
-            "masquerade-test-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("masquerade-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sub dir")).unwrap();
         std::fs::write(root.join("index.html"), b"root index").unwrap();

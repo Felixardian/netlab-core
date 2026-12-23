@@ -368,8 +368,13 @@ impl Engine {
                             )),
                             None => demuxed,
                         };
-                        let server_config =
-                            quic_server::quic_server_config(tls, &["h3"], quic, &congestion, false)?;
+                        let server_config = quic_server::quic_server_config(
+                            tls,
+                            &["h3"],
+                            quic,
+                            &congestion,
+                            false,
+                        )?;
                         let endpoint = quic_server::quic_endpoint_with_socket(
                             socket_stack,
                             server_config.clone(),
