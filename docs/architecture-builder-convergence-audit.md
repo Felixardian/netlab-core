@@ -125,3 +125,67 @@ box / ffi    -> engine + option 等宿主输入 (非过渡)
 批次顺序可按实测冲突调整；任一批四绿未过不叠下一批推送。
 真机未验（结构迁移以 CI/Interop/Parity/TLS 四绿为据，
 不冒充真机证据）。
+
+## 完成记录（2026-12-23）
+
+B1–B10 全部落地（main，逐批独立提交）：
+
+| 批 | 提交 | 内容 |
+|---|---|---|
+| B1 | `29076dd`+`c9636bc` | 单点领域边：dns→transport、service→proto/tunnel、platform→netstack、group→tls 全消 |
+| B2 | `aba5d47` | platform 删 option/adapter（只剩 common） |
+| B3 | `df270d2` | http-client 删 option |
+| B4 | `be5aa23` | transport 删 option |
+| B5 | `40dd88d`+`b2a62f6` | proto 删 option |
+| B6 | `fe921f9` | endpoint 删 option |
+| B7 | `4fa9fb8` | dns 删 option；rule 类型下沉 common |
+| B8 | `17011d1` | group/route/tunnel/service 删 option |
+| — | `b9ee007` | 修并发 framing 线 ws oversized 测试（未掩码帧是 Malformed 非 Oversized） |
+| B9 | `9bb53da` | service 删 dns（wire codec/cache key/query ctx 下沉 common，interface_name_by_index 移 platform） |
+| B10 | `e54f010` | proto 删 tunnel（TUN 薄壳移 tunnel::tun_shell，dns_servfail 下沉 common） |
+
+做法统一：配置声明类型下沉 `common` 稳定层，`option`
+只做 JSON 解析/校验/转换并转出旧路径；纯解析函数留
+option，经 host trait（group 订阅解析、route plain
+rule-set）或 adapter 配置解析注册表（service ui 校验，
+engine/box/ffi 注册 `option::parse`，未注册显式报错）
+注入。错误文本/默认值/行为未改。
+
+### 最终实测依赖图（normal 内部依赖，cargo metadata）
+
+```
+common: -
+runtime: common
+adapter: common, runtime
+netstack: common
+option: common
+platform: common
+net: common, platform
+tls: common, runtime
+quic: common, net, runtime, tls
+transport: adapter, common, net, quic, runtime, tls
+http-client: adapter, common, net, quic, runtime, tls
+dns: adapter, common, net, platform, runtime, tls
+proto: adapter, common, net, platform, quic, runtime, tls, transport
+endpoint: adapter, common, net, netstack, platform, quic, runtime, tls
+group: adapter, common, http-client, runtime
+route: adapter, common, http-client, runtime
+tunnel: adapter, common, net, netstack, platform, runtime
+service: adapter, common, http-client, net, platform, runtime, tls
+engine/box/ffi: 组装/宿主层，消费 option + 各领域
+```
+
+过渡清零核对：领域 crate 无 normal option（仅
+engine/box/ffi 宿主消费；领域内 option 只剩
+dev-dependency 供测试 fixture）；platform 无
+adapter/netstack/option；service 无 dns/tunnel/proto；
+dns 无 transport；proto 无 tunnel（连带删无用
+netstack）；group 无 tls；领域不反向依赖 engine
+（dns/group/route/service 对 engine 仅 dev）。
+
+四绿说明：同期 honk 优化线并发推送 main，前一 head
+的 CI/Parity/Interop 多次被后继提交 cancel/supersede，
+故多批以包含该批的后继 head 四绿为证据，非每批同
+head 四绿；最终 head 四工作流结果见交付报告。
+真机未验（本阶段纯结构迁移，证据层为 CI/Interop/
+Parity/TLS）。
