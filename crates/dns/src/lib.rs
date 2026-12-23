@@ -128,6 +128,7 @@ mod local;
 mod local_resolved;
 mod mdns_ech;
 mod message;
+mod predefined;
 mod preferred;
 mod query_ctx;
 mod quic;
@@ -171,6 +172,8 @@ pub use local_resolved::*;
 pub use mdns_ech::*;
 #[allow(unused_imports)]
 pub use message::*;
+#[allow(unused_imports)]
+pub use predefined::*;
 #[allow(unused_imports)]
 pub use preferred::*;
 #[allow(unused_imports)]

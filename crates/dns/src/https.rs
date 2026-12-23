@@ -364,3 +364,162 @@ impl DnsRouter {
         Ok((Message::decode(body)?, reusable))
     }
 }
+
+/// 140b: chunk-size line with optional chunk extensions
+/// (RFC 7230 §4.1): `size *( ";" ext-name [ "=" ext-val ] )`,
+/// ext-val is token or quoted-string. Invalid extension
+/// syntax rejects the line.
+pub fn parse_chunk_size_line(line: &[u8]) -> Option<usize> {
+    fn is_tchar(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }
+    fn trim_ows(mut v: &[u8]) -> &[u8] {
+        while v.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            v = &v[1..];
+        }
+        while v.last().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            v = &v[..v.len() - 1];
+        }
+        v
+    }
+    let mut parts = line.split(|b| *b == b';');
+    let size_part = trim_ows(parts.next()?);
+    if size_part.is_empty() || !size_part.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let size = usize::from_str_radix(std::str::from_utf8(size_part).ok()?, 16).ok()?;
+    // Re-join remainder: quoted-string may contain ';'.
+    let rest_start = line.iter().position(|b| *b == b';');
+    let Some(mut rest) = rest_start.map(|i| &line[i..]) else {
+        return Some(size);
+    };
+    while !rest.is_empty() {
+        // rest starts with ';'
+        rest = trim_ows(&rest[1..]);
+        let name_len = rest.iter().take_while(|b| is_tchar(**b)).count();
+        if name_len == 0 {
+            return None;
+        }
+        rest = trim_ows(&rest[name_len..]);
+        if rest.first() == Some(&b'=') {
+            rest = trim_ows(&rest[1..]);
+            if rest.first() == Some(&b'"') {
+                // quoted-string with quoted-pair escapes
+                let mut i = 1;
+                loop {
+                    match rest.get(i) {
+                        None => return None,
+                        Some(b'\\') => {
+                            rest.get(i + 1)?;
+                            i += 2;
+                        }
+                        Some(b'"') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(b) if *b < 0x20 && *b != b'\t' => return None,
+                        Some(_) => i += 1,
+                    }
+                }
+                rest = trim_ows(&rest[i..]);
+            } else {
+                let val_len = rest.iter().take_while(|b| is_tchar(**b)).count();
+                if val_len == 0 {
+                    return None;
+                }
+                rest = trim_ows(&rest[val_len..]);
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+        if rest.first() != Some(&b';') {
+            return None;
+        }
+    }
+    Some(size)
+}
+
+/// True once `raw` holds a full HTTP response head plus a body
+/// satisfying Content-Length, or a terminal chunk. No framing
+/// header means read-to-EOF semantics (not complete).
+pub fn http_response_complete(raw: &[u8]) -> bool {
+    http_response_consumed(raw).is_some()
+}
+
+/// Bytes consumed by one framed response, or None if
+/// incomplete/unframed. Chunked includes the trailer section.
+pub fn http_response_consumed(raw: &[u8]) -> Option<usize> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let body = &raw[split + 4..];
+    if head.contains("transfer-encoding: chunked") {
+        // Terminal 0-chunk + trailers (134).
+        let mut pos = 0;
+        loop {
+            let nl = body[pos..].windows(2).position(|w| w == b"\r\n")?;
+            let size = parse_chunk_size_line(&body[pos..pos + nl])?;
+            pos += nl + 2;
+            if size == 0 {
+                // 134: consume trailer section up to the
+                // terminating empty line before the response
+                // counts complete / connection reusable.
+                loop {
+                    let tnl = body[pos..].windows(2).position(|w| w == b"\r\n")?;
+                    if tnl == 0 {
+                        return Some(split + 4 + pos + 2);
+                    }
+                    pos += tnl + 2;
+                }
+            }
+            if pos + size + 2 > body.len() {
+                return None;
+            }
+            pos += size + 2;
+        }
+    }
+    match head.lines().find_map(|l| {
+        l.strip_prefix("content-length:")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    }) {
+        Some(len) if body.len() >= len => Some(split + 4 + len),
+        _ => None,
+    }
+}
+
+pub fn decode_chunked(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let Some(nl) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let Some(size) = parse_chunk_size_line(&body[pos..pos + nl]) else {
+            break;
+        };
+        pos += nl + 2;
+        if size == 0 || pos + size > body.len() {
+            break;
+        }
+        out.extend_from_slice(&body[pos..pos + size]);
+        pos += size + 2;
+    }
+    out
+}
