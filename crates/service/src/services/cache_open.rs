@@ -17,6 +17,12 @@ impl CacheFile {
         flush_interval: Duration,
         logger: Arc<Logger>,
     ) -> Result<CacheFile, CoreError> {
+        // Absolutize once at open: saves/flush/Drop re-resolve
+        // self.path on every write, and the FFI host restores
+        // cwd to Android "/" on stop, so a relative path
+        // turned every later save into EROFS (fakeip mappings
+        // silently never persisted).
+        let path = cache_registry_key(&path);
         // cache.go start(): open-or-create under the bbolt
         // lifetime flock (databaseOptions Timeout 1s, outer
         // loop 10 attempts: lock timeout retries immediately,
