@@ -258,7 +258,7 @@ pub struct UdpPermit {
 /// new work). `None` = drop the packet; the drop is counted
 /// on the gate that refused it.
 pub fn udp_dispatch_permit(local: &Arc<UdpGate>) -> Option<UdpPermit> {
-    let scope = crate::time::current_engine_scope();
+    let scope = crate::scope::current_engine_scope();
     if let Some(scope) = &scope {
         if scope.tasks_closed() {
             local.dropped.fetch_add(1, Ordering::SeqCst);
