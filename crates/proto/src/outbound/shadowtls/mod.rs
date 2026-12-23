@@ -9,13 +9,12 @@
 //! layer: type 23, version 0x0303, max plaintext 16384, unexpected
 //! record type error), `v3_constrat.go` (constants).
 //!
-//! v3 lives in `shadowtls_v3.rs` (hand-written TLS 1.3 handshake,
+//! v3 lives in `v3.rs` (hand-written TLS 1.3 handshake,
 //! deviations stated there). Note the
 //! official outbound has no `handshake`/`handshake.detour` field
 //! (inbound-only, `option/shadowtls.go`); server reachability is
 //! the dialer `detour`.
 
-#[path = "shadowtls_v3.rs"]
 mod v3;
 
 use common::TlsOptions;
