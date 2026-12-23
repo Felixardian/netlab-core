@@ -57,6 +57,15 @@
 //! clash-rs anytls clients; official client does not probe)
 //! so a silently dead session is closed instead of being
 //! reused from the idle pool.
+//!
+//! Deviation (explicit): fresh-session establishment is
+//! single-flighted through `common::SessionDialGate` with
+//! bounded failure backoff — concurrent dials on an empty
+//! pool share one connect+auth instead of stampeding the
+//! node, each still opening its own stream. `disable_reuse`
+//! bypasses the gate entirely (every dial its own session,
+//! as configured). Per-target stream refusals are not
+//! establishment failures and never trip the backoff.
 
 use common::socksaddr;
 use common::{msg, BoxStream, CoreError, Target};
@@ -236,6 +245,9 @@ pub struct AnyTlsClient {
     padding: Arc<Mutex<PaddingFactory>>,
     idle: Mutex<Vec<(Instant, Arc<Session>)>>,
     ack_wait_ms: AtomicU64,
+    /// Single-flight + failure backoff for fresh-session
+    /// establishment (see module docs).
+    dial_gate: common::SessionDialGate<Arc<Session>>,
 }
 
 impl AnyTlsClient {
@@ -247,6 +259,7 @@ impl AnyTlsClient {
             )),
             idle: Mutex::new(Vec::new()),
             ack_wait_ms: AtomicU64::new(ACK_WAIT_MS),
+            dial_gate: common::SessionDialGate::new(),
         }
     }
 
@@ -407,7 +420,12 @@ impl AnyTlsClient {
                 match session.open_stream(target).await {
                     Ok((stream, ack)) if !session.is_closed() => {
                         match self.wait_open_ack(&session, stream, ack).await {
-                            Ok(stream) => return Ok(stream),
+                            Ok(stream) => {
+                                // Pooled session proved live:
+                                // clear any establishment backoff.
+                                self.dial_gate.record_success();
+                                return Ok(stream);
+                            }
                             // Refused on a pooled session: isolate
                             // it and fall through to a fresh dial
                             // instead of handing the caller a
@@ -419,10 +437,29 @@ impl AnyTlsClient {
                 }
             }
         }
-        let mut stream = connect().await?;
-        stream.write_all(&self.auth_header()).await?;
-        stream.flush().await?;
-        let session = self.new_session(stream);
+        // Fresh session. Unless reuse is disabled, concurrent
+        // dials coalesce into one connect+auth through the
+        // gate and share the session; each caller still opens
+        // its own stream below. Establishment failure is
+        // shared verbatim and feeds the bounded backoff.
+        let session = if self.params.disable_reuse {
+            let mut stream = connect().await?;
+            stream.write_all(&self.auth_header()).await?;
+            stream.flush().await?;
+            self.new_session(stream)
+        } else {
+            let client = self.clone();
+            let (session, _leader) = self
+                .dial_gate
+                .run(move || async move {
+                    let mut stream = connect().await?;
+                    stream.write_all(&client.auth_header()).await?;
+                    stream.flush().await?;
+                    Ok(client.new_session(stream))
+                })
+                .await?;
+            session
+        };
         let (stream, ack) = session.open_stream(target).await?;
         self.wait_open_ack(&session, stream, ack).await
     }
@@ -1802,6 +1839,143 @@ mod tests {
         let mut frame = frame_header(CMD_PSH, sid, len);
         frame.resize(frame.len() + len, byte);
         server_side.write_all(&frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_fresh_dials_coalesce_into_one_session() {
+        // Empty pool + concurrent burst: one connect+auth,
+        // every caller still gets its own stream.
+        let client = client();
+        client.ack_wait_ms.store(50, Ordering::SeqCst);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let client = client.clone();
+            let attempts = attempts.clone();
+            let peers = peers.clone();
+            tasks.push(tokio::spawn(async move {
+                client
+                    .dial(&target(), move || async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                        peers.lock().unwrap().push(server_side);
+                        Ok(Box::pin(client_side) as BoxStream)
+                    })
+                    .await
+            }));
+        }
+        let mut streams = Vec::new();
+        for task in tasks {
+            streams.push(task.await.unwrap().unwrap());
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "concurrent fresh dials must share one establishment"
+        );
+        drop(streams);
+    }
+
+    #[tokio::test]
+    async fn disable_reuse_dials_are_not_coalesced() {
+        let client = Arc::new(AnyTlsClient::new(AnyTlsParams {
+            password: "pw".into(),
+            client_metadata: "test".into(),
+            idle_check_interval: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(30),
+            min_idle_session: 0,
+            disable_reuse: true,
+        }));
+        client.ack_wait_ms.store(10, Ordering::SeqCst);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let client = client.clone();
+            let attempts = attempts.clone();
+            let peers = peers.clone();
+            tasks.push(tokio::spawn(async move {
+                client
+                    .dial(&target(), move || async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                        peers.lock().unwrap().push(server_side);
+                        Ok(Box::pin(client_side) as BoxStream)
+                    })
+                    .await
+            }));
+        }
+        for task in tasks {
+            drop(task.await.unwrap().unwrap());
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            4,
+            "disable_reuse means every dial its own session"
+        );
+    }
+
+    #[tokio::test]
+    async fn establishment_failures_back_off_then_success_resets() {
+        let client = client();
+        client.ack_wait_ms.store(10, Ordering::SeqCst);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        // Three consecutive establishment failures: immediate,
+        // real error each time.
+        for _ in 0..3 {
+            let attempts = attempts.clone();
+            let err = match client
+                .dial(&target(), move || async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err::<BoxStream, _>(msg("connect refused x"))
+                })
+                .await
+            {
+                Ok(_) => panic!("failing connect must fail dial"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("connect refused x"), "{err}");
+        }
+        // Fourth dial waits out the bounded cooldown, then
+        // really dials and succeeds.
+        let start = Instant::now();
+        let attempts2 = attempts.clone();
+        let peers2 = peers.clone();
+        let stream = client
+            .dial(&target(), move || async move {
+                attempts2.fetch_add(1, Ordering::SeqCst);
+                let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                peers2.lock().unwrap().push(server_side);
+                Ok(Box::pin(client_side) as BoxStream)
+            })
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "cooldown wait missing: {:?}",
+            start.elapsed()
+        );
+        drop(stream);
+        // Success reset the breaker: next dial is immediate.
+        // (Clone peers into the closure: moving the last Arc
+        // in would drop the peer side when the closure
+        // returns, breaking the fresh session's writes.)
+        let start = Instant::now();
+        let peers3 = peers.clone();
+        let stream = client
+            .dial(&target(), move || async move {
+                let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                peers3.lock().unwrap().push(server_side);
+                Ok(Box::pin(client_side) as BoxStream)
+            })
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(200));
+        drop(stream);
     }
 
     #[tokio::test]

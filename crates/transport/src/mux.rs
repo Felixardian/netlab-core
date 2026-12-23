@@ -17,6 +17,14 @@
 //! (least-loaded session reuse; new session when every session is
 //! at max_streams or below min_streams and max_connections allows;
 //! default min_streams=8 when both limits are zero).
+//! Deviation (explicit): new-session establishment is
+//! single-flighted through `common::SessionDialGate` with
+//! bounded failure backoff, so a concurrent burst on an empty
+//! (or saturated) pool dials one underlying connection instead
+//! of stampeding; followers then re-evaluate the pooling rules
+//! above, so max_connections/min_streams growth still happens,
+//! just serialized. Stream-open failures are not establishment
+//! failures and never trip the backoff.
 //!
 //! UDP-over-mux: stream request flags udp|packet-addr, packets
 //! [socksaddr][len u16][payload] both ways after the status byte
@@ -925,6 +933,9 @@ impl Session {
 pub struct MuxClient {
     options: MultiplexOptions,
     sessions: tokio::sync::Mutex<Vec<Arc<Session>>>,
+    /// Single-flight + failure backoff for new-session
+    /// establishment (see module docs).
+    dial_gate: common::SessionDialGate<Arc<Session>>,
 }
 
 impl MuxClient {
@@ -932,6 +943,7 @@ impl MuxClient {
         Self {
             options,
             sessions: tokio::sync::Mutex::new(Vec::new()),
+            dial_gate: common::SessionDialGate::new(),
         }
     }
 
@@ -1053,8 +1065,12 @@ impl MuxClient {
         if max_streams == 0 && max_connections == 0 && min_streams == 0 {
             min_streams = 8;
         }
-        for _attempt in 0..2 {
-            let session = {
+        // Stream-open failures get one retry (a session may
+        // have died between selection and open); follower
+        // re-evaluations below do not consume that retry.
+        let mut open_failures = 0;
+        loop {
+            let (reusable, need_new) = {
                 let mut sessions = self.sessions.lock().await;
                 sessions.retain(|s| !s.closed());
                 let reusable = sessions
@@ -1072,41 +1088,70 @@ impl MuxClient {
                             && (max_connections == 0 || (sessions.len() as i64) < max_connections)
                     }
                 };
-                if need_new {
-                    drop(sessions);
-                    let mut underlying = dial_underlying().await?;
-                    let underlying_fd = common::box_stream_raw_fd(&underlying);
-                    underlying
-                        .write_all(&encode_request(protocol, self.options.padding))
-                        .await?;
-                    let underlying = if self.options.padding {
-                        padding_wrap(underlying)
-                    } else {
+                (reusable, need_new)
+            };
+            let session = if need_new {
+                // Single-flight establishment: concurrent
+                // callers that all decided need_new share one
+                // underlying dial. The leader pools its session
+                // before publishing, so followers re-evaluate
+                // the pooling rules against the updated pool
+                // (reuse it, or grow another session when
+                // min_streams/max_connections still demand one)
+                // instead of blindly sharing past max_streams.
+                let options = self.options.clone();
+                let sessions = &self.sessions;
+                let dial_ref = &mut dial_underlying;
+                let (session, leader) = self
+                    .dial_gate
+                    .run(move || async move {
+                        let mut underlying = dial_ref().await?;
+                        let underlying_fd = common::box_stream_raw_fd(&underlying);
                         underlying
-                    };
-                    let session = if protocol == PROTO_H2MUX {
-                        Session::H2(H2Session::new(underlying).await?)
-                    } else {
-                        Session::Frame(FrameSession::new(underlying, protocol))
-                    };
-                    let session = Arc::new(session);
-                    if self.options.brutal_enabled {
-                        brutal_exchange(&session, &self.options, underlying_fd)
-                            .await
-                            .map_err(|e| msg(format!("brutal exchange: {e}")))?;
-                    }
-                    self.sessions.lock().await.push(session.clone());
-                    session
-                } else {
-                    reusable.unwrap()
+                            .write_all(&encode_request(protocol, options.padding))
+                            .await?;
+                        let underlying = if options.padding {
+                            padding_wrap(underlying)
+                        } else {
+                            underlying
+                        };
+                        let session = if protocol == PROTO_H2MUX {
+                            Session::H2(H2Session::new(underlying).await?)
+                        } else {
+                            Session::Frame(FrameSession::new(underlying, protocol))
+                        };
+                        let session = Arc::new(session);
+                        if options.brutal_enabled {
+                            brutal_exchange(&session, &options, underlying_fd)
+                                .await
+                                .map_err(|e| msg(format!("brutal exchange: {e}")))?;
+                        }
+                        sessions.lock().await.push(session.clone());
+                        Ok(session)
+                    })
+                    .await?;
+                if !leader {
+                    continue;
                 }
+                session
+            } else {
+                reusable.unwrap()
             };
             match session.open().await {
-                Ok(stream) => return Ok(stream),
-                Err(_) => continue,
+                Ok(stream) => {
+                    // Session proved live: clear any
+                    // establishment backoff.
+                    self.dial_gate.record_success();
+                    return Ok(stream);
+                }
+                Err(_) => {
+                    open_failures += 1;
+                    if open_failures >= 2 {
+                        return Err(msg("multiplex: failed to open stream"));
+                    }
+                }
             }
         }
-        Err(msg("multiplex: failed to open stream"))
     }
 }
 
@@ -1919,5 +1964,173 @@ mod mux_hardening_tests {
         let cleaned = wait_until(|| session.active.load(Ordering::Relaxed) == 0).await;
         assert!(cleaned, "window waiter leaked after session close");
         let _app = writer.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod session_gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    fn target() -> Target {
+        Target {
+            host: "127.0.0.1".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        }
+    }
+
+    fn echo_handler() -> MuxHandler {
+        Arc::new(|_request, stream| {
+            Box::pin(async move {
+                let (mut rd, mut wr) = tokio::io::split(stream);
+                // Stream response status byte (0 = ok), as the
+                // engine handler writes before relaying.
+                if wr.write_all(&[0]).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy(&mut rd, &mut wr).await;
+            }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        })
+    }
+
+    fn smux_client() -> Arc<MuxClient> {
+        Arc::new(MuxClient::new(MultiplexOptions {
+            enabled: true,
+            protocol: "smux".into(),
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn concurrent_dials_coalesce_into_one_session() {
+        let client = smux_client();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for i in 0..6u8 {
+            let client = client.clone();
+            let attempts = attempts.clone();
+            tasks.push(tokio::spawn(async move {
+                let handler = echo_handler();
+                let mut stream = client
+                    .dial(&target(), move || {
+                        let attempts = attempts.clone();
+                        let handler = handler.clone();
+                        async move {
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                            runtime::spawn_scoped(serve_mux_session(
+                                Box::pin(server_side),
+                                false,
+                                None,
+                                handler,
+                            ));
+                            Ok(Box::pin(client_side) as BoxStream)
+                        }
+                    })
+                    .await
+                    .unwrap();
+                // Independent stream per caller on the shared
+                // session: echo must return our own byte.
+                stream.write_all(&[i]).await.unwrap();
+                let mut buf = [0u8; 1];
+                tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(buf[0], i);
+                stream
+            }));
+        }
+        let mut streams = Vec::new();
+        for task in tasks {
+            streams.push(task.await.unwrap());
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "concurrent dials must share one underlying establishment"
+        );
+        assert_eq!(client.sessions.lock().await.len(), 1);
+        drop(streams);
+    }
+
+    #[tokio::test]
+    async fn establishment_failures_back_off_then_success_resets() {
+        let client = smux_client();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        // First three establishments fail immediately with the
+        // real underlying error.
+        for _ in 0..3 {
+            let attempts = attempts.clone();
+            let handler = echo_handler();
+            let result = client
+                .dial(&target(), move || {
+                    let attempts = attempts.clone();
+                    let _handler = handler.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        Err::<BoxStream, _>(msg("underlying refused"))
+                    }
+                })
+                .await;
+            let error = result.err().expect("dial must fail").to_string();
+            assert!(error.contains("underlying refused"), "{error}");
+        }
+        // Fourth dial waits out the bounded cooldown, then
+        // really dials and succeeds.
+        let start = Instant::now();
+        let attempts2 = attempts.clone();
+        let handler = echo_handler();
+        let mut stream = client
+            .dial(&target(), move || {
+                let attempts = attempts2.clone();
+                let handler = handler.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                    runtime::spawn_scoped(serve_mux_session(
+                        Box::pin(server_side),
+                        false,
+                        None,
+                        handler,
+                    ));
+                    Ok(Box::pin(client_side) as BoxStream)
+                }
+            })
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "cooldown wait missing: {:?}",
+            start.elapsed()
+        );
+        stream.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"x");
+        // Success reset + pooled session: next dial is
+        // immediate and does not re-dial the underlying.
+        let start = Instant::now();
+        let attempts3 = attempts.clone();
+        let _stream2 = client
+            .dial(&target(), move || {
+                let attempts = attempts3.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err::<BoxStream, _>(msg("must not dial"))
+                }
+            })
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
     }
 }
