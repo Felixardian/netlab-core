@@ -1396,9 +1396,63 @@ pub type H2StreamHandler = std::sync::Arc<
 /// Tun stream on the pooled h2 connection is handed to
 /// `handler` as its own proxy connection (official
 /// transport/v2raygrpc server.go).
+/// Server keepalive (F-TR2): grpc KeepaliveParams{Time:
+/// idle, Timeout: ping} / http IdleTimeout. PING every
+/// idle_timeout; no ack within ping_timeout (default 20s,
+/// grpc-go) signals the accept loop to close. Without
+/// permit_without_stream, idle periods with no active
+/// stream do not ping (grpc-go ServerParameters).
+fn spawn_h2_server_keepalive(
+    ping_pong: Option<h2::PingPong>,
+    idle_timeout: &str,
+    ping_timeout: &str,
+    permit_without_stream: bool,
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<Option<tokio::sync::oneshot::Receiver<()>>, CoreError> {
+    if idle_timeout.is_empty() {
+        return Ok(None);
+    }
+    let idle = option::parse_duration(idle_timeout)
+        .ok_or_else(|| msg("transport: invalid idle_timeout"))?;
+    if idle.is_zero() {
+        return Ok(None);
+    }
+    let ping_timeout = if ping_timeout.is_empty() {
+        std::time::Duration::from_secs(20)
+    } else {
+        option::parse_duration(ping_timeout)
+            .ok_or_else(|| msg("transport: invalid ping_timeout"))?
+    };
+    let Some(mut ping_pong) = ping_pong else {
+        return Ok(None);
+    };
+    let (dead_tx, dead_rx) = tokio::sync::oneshot::channel();
+    runtime::spawn_scoped(async move {
+        loop {
+            tokio::time::sleep(idle).await;
+            if !permit_without_stream
+                && active.load(std::sync::atomic::Ordering::Relaxed) == 0
+            {
+                continue;
+            }
+            match tokio::time::timeout(ping_timeout, ping_pong.ping(h2::Ping::opaque())).await {
+                Ok(Ok(_)) => continue,
+                _ => {
+                    let _ = dead_tx.send(());
+                    return;
+                }
+            }
+        }
+    });
+    Ok(Some(dead_rx))
+}
+
 pub async fn grpc_serve(
     stream: BoxStream,
     service_name: &str,
+    idle_timeout: &str,
+    ping_timeout: &str,
+    permit_without_stream: bool,
     handler: H2StreamHandler,
 ) -> Result<(), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
@@ -1406,7 +1460,25 @@ pub async fn grpc_serve(
     let mut connection = h2::server::handshake(stream)
         .await
         .map_err(|e| msg(format!("grpc transport server handshake: {e}")))?;
-    while let Some(accepted) = connection.accept().await {
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut dead = spawn_h2_server_keepalive(
+        connection.ping_pong(),
+        idle_timeout,
+        ping_timeout,
+        permit_without_stream,
+        active.clone(),
+    )?;
+    loop {
+        let accepted = match &mut dead {
+            Some(dead) => {
+                tokio::select! {
+                    accepted = connection.accept() => accepted,
+                    _ = dead => return Ok(()),
+                }
+            }
+            None => connection.accept().await,
+        };
+        let Some(accepted) = accepted else { break };
         let (request, mut respond) =
             accepted.map_err(|e| msg(format!("grpc transport server accept: {e}")))?;
         if request.method() != http::Method::POST || request.uri().path() != expected {
@@ -1428,7 +1500,12 @@ pub async fn grpc_serve(
         let bridged = h2_bridge_trailers(send_stream, request.into_body(), true, true);
         let handler = handler.clone();
         let bridged = common::preserve_raw_fd(bridged, underlay_fd);
-        runtime::spawn_scoped(async move { handler(bridged).await });
+        active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let active = active.clone();
+        runtime::spawn_scoped(async move {
+            handler(bridged).await;
+            active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        });
     }
     Ok(())
 }
@@ -1442,6 +1519,8 @@ pub async fn http_serve(
     path: &str,
     method: &str,
     headers: &[(String, String)],
+    idle_timeout: &str,
+    ping_timeout: &str,
     handler: H2StreamHandler,
 ) -> Result<(), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
@@ -1459,7 +1538,26 @@ pub async fn http_serve(
     let mut connection = h2::server::handshake(stream)
         .await
         .map_err(|e| msg(format!("http transport server handshake: {e}")))?;
-    while let Some(accepted) = connection.accept().await {
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // http IdleTimeout pings regardless of streams.
+    let mut dead = spawn_h2_server_keepalive(
+        connection.ping_pong(),
+        idle_timeout,
+        ping_timeout,
+        true,
+        active.clone(),
+    )?;
+    loop {
+        let accepted = match &mut dead {
+            Some(dead) => {
+                tokio::select! {
+                    accepted = connection.accept() => accepted,
+                    _ = dead => return Ok(()),
+                }
+            }
+            None => connection.accept().await,
+        };
+        let Some(accepted) = accepted else { break };
         let (request, mut respond) =
             accepted.map_err(|e| msg(format!("http transport server accept: {e}")))?;
         let host_ok = hosts.is_empty()
@@ -1491,7 +1589,12 @@ pub async fn http_serve(
         let bridged = h2_bridge(send_stream, request.into_body(), false);
         let handler = handler.clone();
         let bridged = common::preserve_raw_fd(bridged, underlay_fd);
-        runtime::spawn_scoped(async move { handler(bridged).await });
+        active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let active = active.clone();
+        runtime::spawn_scoped(async move {
+            handler(bridged).await;
+            active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        });
     }
     Ok(())
 }

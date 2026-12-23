@@ -2321,21 +2321,45 @@ pub async fn accept_transport_handler(
     scope: &str,
 ) -> Result<(), CoreError> {
     match transport {
-        Some(option::Transport::Grpc { service_name, .. }) => {
-            transport::stream::grpc_serve(stream, service_name, handler).await
+        Some(option::Transport::Grpc {
+            service_name,
+            idle_timeout,
+            ping_timeout,
+            permit_without_stream,
+        }) => {
+            transport::stream::grpc_serve(
+                stream,
+                service_name,
+                idle_timeout,
+                ping_timeout,
+                *permit_without_stream,
+                handler,
+            )
+            .await
         }
         Some(option::Transport::Http {
             host,
             path,
             method,
             headers,
-            ..
+            idle_timeout,
+            ping_timeout,
         }) => {
             // Official http.Server serves h2 only when ALPN
             // negotiated it; otherwise HTTP/1.1 (plaintext or
             // http/1.1 ALPN) with the hijack semantics.
             if negotiated_alpn == Some("h2") {
-                transport::stream::http_serve(stream, host, path, method, headers, handler).await
+                transport::stream::http_serve(
+                    stream,
+                    host,
+                    path,
+                    method,
+                    headers,
+                    idle_timeout,
+                    ping_timeout,
+                    handler,
+                )
+                .await
             } else {
                 let stream = accept_http_h1(stream, host, path, method, headers).await?;
                 handler(stream).await;
