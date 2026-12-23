@@ -1577,6 +1577,14 @@ pub(crate) fn rustls_cipher_suites(
             "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
                 cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
             }
+            // F-T4: official accepts CBC suite names (Go
+            // tls.CipherSuites); rustls/aws-lc has no CBC.
+            // Explicit deviation error, not "unknown".
+            other if other.contains("_CBC_") => {
+                return Err(msg(format!(
+                    "tls: cipher_suites entry {other} is a CBC suite: accepted by official sing-box but unsupported by this backend (no CBC in rustls/aws-lc)"
+                )))
+            }
             other => return Err(msg(format!("tls: unknown cipher_suites entry: {other}"))),
         };
         if !suites.contains(&suite) {
@@ -3175,6 +3183,17 @@ mod dispatch_tests {
             Err(e) => assert!(e.to_string().contains("curve parameters"), "{e}"),
         }
         assert!(normalize_private_key_der(b"not a key").is_err());
+    }
+
+    #[test]
+    fn cipher_suites_cbc_named_deviation() {
+        // F-T4.
+        let err = rustls_cipher_suites(&[
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA".to_string(),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("CBC"), "{err}");
+        assert!(rustls_cipher_suites(&["TLS_NOPE".to_string()]).is_err());
     }
 
     #[test]
