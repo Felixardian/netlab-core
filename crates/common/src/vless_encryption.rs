@@ -7,7 +7,7 @@
 //! parsed config. Error texts unchanged.
 
 use crate::{msg, CoreError};
-use ml_kem::{EncapsulationKey768, KeyExport};
+use ml_kem::EncapsulationKey768;
 
 pub const MLKEM768_EK: usize = 1184;
 
@@ -115,6 +115,7 @@ pub fn parse_vless_encryption(
     }))
 }
 
+#[allow(clippy::type_complexity)]
 pub fn parse_padding(padding: &str) -> Result<(Vec<[i64; 3]>, Vec<[i64; 3]>), CoreError> {
     let mut lens = Vec::new();
     let mut gaps = Vec::new();
