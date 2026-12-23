@@ -46,7 +46,7 @@ impl Engine {
     pub async fn start_tun_with_platform(
         self: &Arc<Self>,
         platform: Arc<dyn adapter::TunPlatform>,
-    ) -> Result<HashMap<String, proto::inbound::tun::TunHandle>, CoreError> {
+    ) -> Result<HashMap<String, tunnel::tun_shell::TunHandle>, CoreError> {
         let handles = self.tunnel.start_tun_with_platform(platform).await?;
         Ok(handles
             .into_iter()
@@ -60,7 +60,7 @@ impl Engine {
         self: &Arc<Self>,
         tag: &str,
         channel: adapter::PacketChannel,
-    ) -> Result<proto::inbound::tun::TunHandle, CoreError> {
+    ) -> Result<tunnel::tun_shell::TunHandle, CoreError> {
         Ok(self.tunnel.start_tun(tag, channel).await?.into())
     }
 

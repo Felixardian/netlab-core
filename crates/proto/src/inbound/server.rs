@@ -1426,7 +1426,7 @@ pub async fn forward_udp(
                     common::LogLevel::Warn,
                     format!("dns hijack exchange failed in {inbound}: {error}"),
                 );
-                let servfail = crate::inbound::tun::dns_servfail(payload);
+                let servfail = common::dns_servfail(payload);
                 if !servfail.is_empty() {
                     sink.deliver(dst, &servfail).await;
                 }

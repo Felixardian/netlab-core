@@ -406,7 +406,7 @@ async fn handle_socks5_udp_associate(
                                     common::LogLevel::Warn,
                                     format!("dns hijack exchange failed in {inbound_tag}: {error}"),
                                 );
-                                let servfail = crate::inbound::tun::dns_servfail(&payload);
+                                let servfail = common::dns_servfail(&payload);
                                 if !servfail.is_empty() {
                                     let packet = socks_udp_encode(&dst, &servfail);
                                     let _ = socket.send_to(&packet, src).await;

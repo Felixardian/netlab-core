@@ -70,6 +70,7 @@ pub mod manager;
 pub mod ping;
 pub mod tun;
 pub mod tun_dispatch;
+pub mod tun_shell;
 pub mod tun_system;
 pub mod udp;
 

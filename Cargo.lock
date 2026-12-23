@@ -5103,6 +5103,7 @@ dependencies = [
  "sing-box-proto",
  "sing-box-runtime",
  "sing-box-service",
+ "sing-box-tunnel",
  "tokio",
 ]
 
@@ -5219,13 +5220,11 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-net",
- "sing-box-netstack",
  "sing-box-platform",
  "sing-box-quic",
  "sing-box-runtime",
  "sing-box-tls",
  "sing-box-transport",
- "sing-box-tunnel",
  "tokio",
  "tokio-rustls",
  "tor-rtcompat",

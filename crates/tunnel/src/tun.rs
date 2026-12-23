@@ -492,54 +492,7 @@ fn next_address_in_prefix(prefix: &str) -> Option<IpAddr> {
     }
 }
 
-/// SERVFAIL response for a hijacked DNS query whose exchange
-/// failed or timed out (sing-tun flow_dns.go answers with the
-/// router error as SERVFAIL instead of dropping silently).
-pub fn dns_servfail(query: &[u8]) -> Vec<u8> {
-    if query.len() < 12 {
-        return Vec::new();
-    }
-    let mut resp = query[..12].to_vec();
-    // QR=1, opcode/RD preserved, RA=1, rcode=SERVFAIL(2).
-    resp[2] |= 0x80;
-    resp[3] = (resp[3] & 0x70) | 0x80 | 2;
-    // Keep question count, drop answer/authority/additional.
-    resp[6..12].copy_from_slice(&[0, 0, 0, 0, 0, 0]);
-    // Append the question section when it parses cleanly.
-    let qd = u16::from_be_bytes([query[4], query[5]]) as usize;
-    let mut pos = 12usize;
-    let mut ok = qd > 0 && qd <= 16;
-    for _ in 0..qd {
-        loop {
-            if pos >= query.len() {
-                ok = false;
-                break;
-            }
-            let len = query[pos] as usize;
-            pos += 1;
-            if len == 0 {
-                break;
-            }
-            if len > 63 || pos + len > query.len() {
-                ok = false;
-                break;
-            }
-            pos += len;
-        }
-        if !ok || pos + 4 > query.len() {
-            ok = false;
-            break;
-        }
-        pos += 4;
-    }
-    if ok {
-        resp.extend_from_slice(&query[12..pos]);
-    } else {
-        resp[4] = 0;
-        resp[5] = 0;
-    }
-    resp
-}
+pub use common::dns_servfail;
 
 /// `name type N` label of the first question, for hijack logs.
 fn dns_question_label(query: &[u8]) -> String {

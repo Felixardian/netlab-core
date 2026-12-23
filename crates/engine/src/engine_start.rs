@@ -58,7 +58,7 @@ impl Engine {
     ) -> Result<
         (
             HashMap<String, SocketAddr>,
-            HashMap<String, proto::inbound::tun::TunHandle>,
+            HashMap<String, tunnel::tun_shell::TunHandle>,
         ),
         CoreError,
     > {
@@ -75,7 +75,7 @@ impl Engine {
     ) -> Result<
         (
             HashMap<String, SocketAddr>,
-            HashMap<String, proto::inbound::tun::TunHandle>,
+            HashMap<String, tunnel::tun_shell::TunHandle>,
         ),
         CoreError,
     > {

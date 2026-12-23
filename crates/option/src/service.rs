@@ -50,8 +50,7 @@ use crate::inbound::{parse_inbound_tls, parse_listen};
 use crate::{
     check_keys, get_bool, get_bool_opt, get_i64_opt, get_str, get_str_list, get_u16, invalid,
     obj_of, opt_resolver, parse_dialer_options, parse_duration, parse_headers, parse_memory_bytes,
-    parse_quic, parse_tls, ConfigError, DomainResolver, InboundTlsOptions, ListenOptions,
-    TlsOptions, DIALER_KEYS, LISTEN_KEYS,
+    parse_quic, parse_tls, ConfigError, DIALER_KEYS, LISTEN_KEYS,
 };
 pub use common::{
     apply_endpoint_overrides, apply_provider_overrides, outbound_detour,

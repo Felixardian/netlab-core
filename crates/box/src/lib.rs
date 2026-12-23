@@ -21,7 +21,7 @@ pub mod quic {
 }
 pub mod tun {
     pub use adapter::{PacketChannel, PacketQueue};
-    pub use proto::inbound::tun::*;
+    pub use tunnel::tun_shell::*;
 }
 pub mod udp {
     pub use common::{socks_udp_decode, socks_udp_encode, UdpAddr};

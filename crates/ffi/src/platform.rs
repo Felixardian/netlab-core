@@ -19,7 +19,7 @@ pub(crate) struct ServiceInner {
     /// first read-only snapshot.
     pub(crate) engine_preview: bool,
     pub(crate) runtime: Option<tokio::runtime::Runtime>,
-    pub(crate) tun_handles: HashMap<String, proto::inbound::tun::TunHandle>,
+    pub(crate) tun_handles: HashMap<String, tunnel::tun_shell::TunHandle>,
     pub(crate) listen_addrs: HashMap<String, std::net::SocketAddr>,
     pub(crate) started_at: Option<i64>,
     pub(crate) host_environment: HostEnvironment,
@@ -343,7 +343,7 @@ impl TunPlatform for CallbackTunPlatform {
             // packet_channel_from_fd dups, so the adopted
             // descriptor stays owned by the service and can
             // serve the next start too.
-            return proto::inbound::tun::packet_channel_from_fd(fd.as_raw_fd());
+            return tunnel::tun_shell::packet_channel_from_fd(fd.as_raw_fd());
         }
         let open_tun = self.callbacks.open_tun.ok_or_else(|| {
             common::msg(format!(
@@ -370,7 +370,7 @@ impl TunPlatform for CallbackTunPlatform {
                 "tun inbound {tag}: host open_tun failed (code {code}, fd {fd})"
             )));
         }
-        proto::inbound::tun::packet_channel_from_fd(fd)
+        tunnel::tun_shell::packet_channel_from_fd(fd)
     }
 }
 

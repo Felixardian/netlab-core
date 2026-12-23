@@ -1,13 +1,10 @@
-//! TUN inbound thin shell (Phase 3f): inbound
-//! lifecycle/registration entry points stay in proto —
-//! `start_tun*`, the [`TunHandle`] wrapper, and the host
-//! fd packet channel — while judge/dispatch/NAT and the
-//! userspace stack live in `crates/tunnel`
-//! (`tunnel::tun` + `tunnel::tun_dispatch` +
-//! `tunnel::tun_system`). The shell delegates start to
-//! the tunnel stack and re-exports its stats/SERVFAIL
-//! surface so existing `proto::inbound::tun::*` paths
-//! (box `singbox::tun`, ffi) are unchanged.
+//! TUN inbound thin shell: `start_tun*` lifecycle entry
+//! points, the [`TunHandle`] wrapper, and the host fd
+//! packet channel, delegating to the tunnel stack
+//! (`crate::tun` + `tun_dispatch` + `tun_system`).
+//! Moved from proto (Builder convergence B10) so proto
+//! no longer depends on tunnel; box `singbox::tun`
+//! re-exports this module unchanged.
 
 use adapter::{DialContext, PacketChannel};
 use common::TunOptions;
@@ -16,7 +13,8 @@ use net::packet_io::{SlabPool, PACKET_BATCH_SIZE};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-pub use tunnel::tun::{dns_servfail, TunStats};
+pub use crate::tun::TunStats;
+pub use common::dns_servfail;
 
 pub use adapter::PacketChannel as TunPacketChannel;
 
@@ -371,7 +369,7 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
 /// the tunnel stack handle; stats/shutdown semantics are
 /// the tunnel handle's, unchanged).
 pub struct TunHandle {
-    inner: tunnel::tun::TunHandle,
+    inner: crate::tun::TunHandle,
 }
 
 impl TunHandle {
@@ -384,8 +382,8 @@ impl TunHandle {
     }
 }
 
-impl From<tunnel::tun::TunHandle> for TunHandle {
-    fn from(inner: tunnel::tun::TunHandle) -> Self {
+impl From<crate::tun::TunHandle> for TunHandle {
+    fn from(inner: crate::tun::TunHandle) -> Self {
         Self { inner }
     }
 }
@@ -400,7 +398,7 @@ pub async fn start_tun(
     channel: PacketChannel,
 ) -> Result<TunHandle, CoreError> {
     Ok(
-        tunnel::tun::start_tun_stack(engine, tag, options, channel, false, &[])
+        crate::tun::start_tun_stack(engine, tag, options, channel, false, &[])
             .await?
             .into(),
     )
@@ -418,7 +416,7 @@ pub async fn start_tun_host_applied(
     channel: PacketChannel,
 ) -> Result<TunHandle, CoreError> {
     Ok(
-        tunnel::tun::start_tun_stack(engine, tag, options, channel, true, &[])
+        crate::tun::start_tun_stack(engine, tag, options, channel, true, &[])
             .await?
             .into(),
     )
@@ -436,7 +434,7 @@ pub async fn start_tun_platform_applied(
     handled_fields: &[&str],
 ) -> Result<TunHandle, CoreError> {
     Ok(
-        tunnel::tun::start_tun_stack(engine, tag, options, channel, true, handled_fields)
+        crate::tun::start_tun_stack(engine, tag, options, channel, true, handled_fields)
             .await?
             .into(),
     )

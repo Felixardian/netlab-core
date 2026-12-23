@@ -30,10 +30,8 @@ adapter = { path = "../adapter", package = "sing-box-adapter" }
 transport = { path = "../transport", package = "sing-box-transport" }
 tls = { path = "../tls", package = "sing-box-tls" }
 quic = { path = "../quic", package = "sing-box-quic" }
-netstack = { path = "../netstack", package = "sing-box-netstack" }
 # TUN inbound thin shell delegates judge/dispatch/NAT
 # stack core to the tunnel domain (Phase 3f).
-tunnel = { path = "../tunnel", package = "sing-box-tunnel" }
 tokio = { workspace = true }
 rustls = { workspace = true }
 aes-gcm = { workspace = true }
