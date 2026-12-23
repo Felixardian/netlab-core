@@ -2026,7 +2026,16 @@ pub(crate) fn parse_xhttp_range(
     match obj.get(key) {
         None => Ok((0, 0)),
         Some(Value::Number(n)) => {
-            let v = n.as_i64().unwrap_or(0);
+            // F-X7: floats / out-of-i64 numbers silently
+            // became 0; they are a config error.
+            let v = n
+                .as_i64()
+                .ok_or_else(|| invalid(format!("invalid range for {key}: {n}")))?;
+            if v < 0 {
+                return Err(invalid(format!(
+                    "xhttp: invalid negative value of {key}"
+                )));
+            }
             Ok((v, v))
         }
         Some(Value::String(s)) => {
@@ -2048,7 +2057,7 @@ pub(crate) fn parse_xhttp_range(
                     .map_err(|_| invalid(format!("invalid range: {s}")))?,
                 None => from,
             };
-            if from > to {
+            if from > to || from < 0 {
                 return Err(invalid(format!("invalid range: {s}")));
             }
             Ok((from, to))
@@ -2368,10 +2377,20 @@ fn parse_xhttp_fields(
         x_padding_method: get_str(tr, "x_padding_method").unwrap_or_default(),
         session_id_table: get_str(tr, "session_id_table").unwrap_or_default(),
         session_id_length: parse_xhttp_range(tr, "session_id_length")?,
-        sc_max_buffered_posts: tr
-            .get("sc_max_buffered_posts")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
+        sc_max_buffered_posts: match tr.get("sc_max_buffered_posts") {
+            None => 0,
+            Some(v) => {
+                let value = v.as_i64().ok_or_else(|| {
+                    invalid("xhttp: sc_max_buffered_posts must be an integer")
+                })?;
+                if value < 0 {
+                    return Err(invalid(
+                        "xhttp: invalid negative value of sc_max_buffered_posts",
+                    ));
+                }
+                value
+            }
+        },
         sc_stream_up_server_secs: parse_xhttp_range(tr, "sc_stream_up_server_secs")?,
         server_max_header_bytes: tr
             .get("server_max_header_bytes")
@@ -2651,6 +2670,28 @@ pub use common::parse_cidr;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xhttp_range_rejects_float_and_negative() {
+        // F-X7: float/overflow silently became 0, negatives
+        // fell back to defaults at use sites.
+        let obj = |v: Value| {
+            let mut map = Map::new();
+            map.insert("k".to_string(), v);
+            map
+        };
+        assert!(parse_xhttp_range(&obj(serde_json::json!(1.5)), "k").is_err());
+        assert!(parse_xhttp_range(&obj(serde_json::json!(-5)), "k").is_err());
+        assert!(parse_xhttp_range(&obj(serde_json::json!("-5-10")), "k").is_err());
+        assert_eq!(
+            parse_xhttp_range(&obj(serde_json::json!("5-10")), "k").unwrap(),
+            (5, 10)
+        );
+        assert_eq!(
+            parse_xhttp_range(&obj(serde_json::json!(7)), "k").unwrap(),
+            (7, 7)
+        );
+    }
 
     #[test]
     fn parse_duration_never_panics() {

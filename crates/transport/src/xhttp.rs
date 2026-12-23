@@ -357,8 +357,12 @@ fn rand_range(range: (i64, i64), default: (i64, i64)) -> i64 {
     if to <= from {
         return from;
     }
-    from + (tls::tls13::rand_bytes(2)[0] as i64 * 256 + tls::tls13::rand_bytes(1)[0] as i64)
-        % (to - from + 1)
+    // F-X7: 16-bit randomness truncated wide ranges
+    // (width > 65536 never reached the top); draw 64 bits.
+    let bytes = tls::tls13::rand_bytes(8);
+    let draw = u64::from_le_bytes(bytes.try_into().unwrap()) as u128;
+    let width = (to as i128 - from as i128 + 1) as u128;
+    from + (draw % width) as i64
 }
 
 fn session_id(options: &XHttpOptions) -> String {
