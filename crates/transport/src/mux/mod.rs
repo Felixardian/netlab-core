@@ -10,7 +10,10 @@
 //! [status u8] (+ varbin message on error) before data.
 //! Protocols: h2mux (default, HTTP/2 CONNECT streams to
 //! https://localhost), smux (sagernet/smux v1 frames), yamux
-//! (hashicorp/yamux frames, 256KiB initial window).
+//! (hashicorp/yamux frames, 256KiB protocol initial
+//! window; we advertise a 4MiB receive window via the
+//! SYN/ACK delta, a stated deviation from the official
+//! 256KiB default, see docs/perf-yamux-window-audit.md).
 //!
 //! Pooling: max_connections / min_streams / max_streams follow
 //! sing-mux client.go offer() semantics in simplified form
@@ -551,13 +554,14 @@ mod mux_hardening_tests {
     }
 
     /// C-TR-7: a data frame header advertising more than the
-    /// 256KiB stream window must be rejected from the header
+    /// 4MiB advertised stream window must be rejected from
+    /// the header
     /// alone, before any payload allocation or read. The peer
     /// sends no payload at all: the old code pre-allocated the
     /// advertised length (up to 4GiB) and blocked in read_exact.
     #[tokio::test]
     async fn yamux_oversized_frame_rejected_before_allocation() {
-        for length in [256 * 1024 + 1, u32::MAX] {
+        for length in [4 * 1024 * 1024 + 1, u32::MAX] {
             let (mut peer, local) = tokio::io::duplex(1024);
             let local: BoxStream = Box::pin(local);
             let (mut rd, _wr) = tokio::io::split(local);
@@ -574,14 +578,16 @@ mod mux_hardening_tests {
         }
     }
 
-    /// C-TR-7 boundary: a frame exactly at the 256KiB window
-    /// is legitimate and still delivered intact.
+    /// C-TR-7 boundary: a frame exactly at the 4MiB
+    /// advertised window is legitimate (a peer with the
+    /// full window may send it as one frame) and still
+    /// delivered intact.
     #[tokio::test]
     async fn yamux_max_window_frame_accepted() {
         let (mut peer, local) = tokio::io::duplex(64 * 1024);
         let local: BoxStream = Box::pin(local);
         let (mut rd, _wr) = tokio::io::split(local);
-        let payload = vec![0x5au8; 256 * 1024];
+        let payload = vec![0x5au8; 4 * 1024 * 1024];
         let writer = tokio::spawn(async move {
             peer.write_all(&yamux_header(0, 0, 1, payload.len() as u32))
                 .await
@@ -592,7 +598,7 @@ mod mux_hardening_tests {
         let (kind, stream_id, data) = read_yamux_frame(&mut rd).await.unwrap();
         assert!(matches!(kind, FrameKind::Data));
         assert_eq!(stream_id, 1);
-        assert_eq!(data.len(), 256 * 1024);
+        assert_eq!(data.len(), 4 * 1024 * 1024);
         assert!(data.iter().all(|b| *b == 0x5a));
         let _peer = writer.await.unwrap();
     }
@@ -667,6 +673,14 @@ mod mux_hardening_tests {
         let mut app = session.open().await.unwrap();
         let mut syn = [0u8; 12];
         peer.read_exact(&mut syn).await.unwrap();
+        // SYN advertises the 4MiB receive window as the
+        // delta beyond the 256KiB protocol initial.
+        assert_eq!(syn[1], 1, "SYN is a window-update frame");
+        assert_eq!(u16::from_be_bytes([syn[2], syn[3]]), 1, "SYN flag");
+        assert_eq!(
+            u32::from_be_bytes([syn[8], syn[9], syn[10], syn[11]]),
+            YAMUX_WINDOW_DELTA
+        );
         let payload = vec![0xabu8; 128 * 1024];
         peer.write_all(&yamux_header(0, 0, 1, payload.len() as u32))
             .await
@@ -715,18 +729,20 @@ mod mux_hardening_tests {
         let mut app = session.open().await.unwrap();
         let mut syn = [0u8; 12];
         peer.read_exact(&mut syn).await.unwrap();
-        // Fill the whole 256KiB window, then send 1 byte more
-        // without waiting for credit (app never reads, so no
-        // credit is granted).
-        peer.write_all(&yamux_header(0, 0, 1, 256 * 1024))
+        // Fill the whole advertised 4MiB window, then send
+        // 1 byte more without waiting for credit (app never
+        // reads, so no credit is granted).
+        peer.write_all(&yamux_header(0, 0, 1, 4 * 1024 * 1024))
             .await
             .unwrap();
-        peer.write_all(&vec![0x11u8; 256 * 1024]).await.unwrap();
+        peer.write_all(&vec![0x11u8; 4 * 1024 * 1024])
+            .await
+            .unwrap();
         peer.write_all(&yamux_header(0, 0, 1, 1)).await.unwrap();
         peer.write_all(&[0x22]).await.unwrap();
         let closed = wait_until(|| session.closed.load(Ordering::Relaxed)).await;
         assert!(closed, "session must terminate on window violation");
-        let mut received = vec![0u8; 256 * 1024];
+        let mut received = vec![0u8; 4 * 1024 * 1024];
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             app.read_exact(&mut received),
@@ -774,8 +790,10 @@ mod mux_hardening_tests {
         let mut app = session.open().await.unwrap();
         let mut syn = [0u8; 12];
         peer.read_exact(&mut syn).await.unwrap();
-        // Write past the 256KiB window; the peer never grants
-        // credit, so the bridge blocks in window.take.
+        // Write past the 256KiB protocol initial window; the
+        // peer never grants credit (no ACK delta), so the
+        // bridge blocks in window.take. Our larger advertised
+        // receive window must not inflate the send window.
         let writer = tokio::spawn(async move {
             let _ = app.write_all(&vec![0x44u8; 512 * 1024]).await;
             app
@@ -786,6 +804,150 @@ mod mux_hardening_tests {
         let cleaned = wait_until(|| session.active.load(Ordering::Relaxed) == 0).await;
         assert!(cleaned, "window waiter leaked after session close");
         let _app = writer.await.unwrap();
+    }
+
+    /// Perf B1: the peer's ACK delta expands our send
+    /// window beyond the 256KiB protocol initial, so a
+    /// 1MiB write completes with no further credit. Old
+    /// code (delta 0 both ways) blocked at 256KiB.
+    #[tokio::test]
+    async fn yamux_ack_delta_expands_send_window() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let session = FrameSession::new(Box::pin(local), PROTO_YAMUX);
+        let mut app = session.open().await.unwrap();
+        let mut syn = [0u8; 12];
+        peer.read_exact(&mut syn).await.unwrap();
+        peer.write_all(&yamux_header(1, 2, 1, YAMUX_WINDOW_DELTA))
+            .await
+            .unwrap();
+        let writer = tokio::spawn(async move {
+            app.write_all(&vec![0x55u8; 1024 * 1024]).await.unwrap();
+            app
+        });
+        let mut received = 0usize;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while received < 1024 * 1024 {
+                let mut header = [0u8; 12];
+                peer.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[1], 0, "data frame");
+                let len =
+                    u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+                let mut payload = vec![0u8; len];
+                peer.read_exact(&mut payload).await.unwrap();
+                assert!(payload.iter().all(|b| *b == 0x55));
+                received += len;
+            }
+        })
+        .await
+        .expect("1MiB must flow on the ACK delta alone");
+        let _app = writer.await.unwrap();
+    }
+
+    /// Perf B1 server side: ACK carries the window delta,
+    /// and a 1MiB stream (past the 256KiB initial) echoes
+    /// end to end on the SYN delta alone, with no
+    /// consumption credit granted by the peer meanwhile.
+    #[tokio::test]
+    async fn yamux_server_ack_delta_and_large_stream() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let handler: MuxHandler = Arc::new(|_request, stream| {
+            Box::pin(async move {
+                let (mut rd, mut wr) = tokio::io::split(stream);
+                if wr.write_all(&[0]).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy(&mut rd, &mut wr).await;
+            }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        });
+        runtime::spawn_scoped(serve_mux_session(Box::pin(local), false, None, handler));
+        peer.write_all(&[0, PROTO_YAMUX]).await.unwrap();
+        peer.write_all(&yamux_header(1, 1, 1, YAMUX_WINDOW_DELTA))
+            .await
+            .unwrap();
+        let mut ack = [0u8; 12];
+        peer.read_exact(&mut ack).await.unwrap();
+        assert_eq!(ack[1], 1, "ACK is a window-update frame");
+        assert_eq!(u16::from_be_bytes([ack[2], ack[3]]), 2, "ACK flag");
+        assert_eq!(
+            u32::from_be_bytes([ack[8], ack[9], ack[10], ack[11]]),
+            YAMUX_WINDOW_DELTA
+        );
+        // Stream request: flags 0, 127.0.0.1:443.
+        let request = [0u8, 0, 1, 127, 0, 0, 1, 0x01, 0xbb];
+        peer.write_all(&yamux_header(0, 0, 1, request.len() as u32))
+            .await
+            .unwrap();
+        peer.write_all(&request).await.unwrap();
+        const TOTAL: usize = 1024 * 1024;
+        let (mut peer_rd, mut peer_wr) = tokio::io::split(peer);
+        let sender = tokio::spawn(async move {
+            let chunk = vec![0x66u8; 64 * 1024];
+            for _ in 0..TOTAL / chunk.len() {
+                peer_wr
+                    .write_all(&yamux_header(0, 0, 1, chunk.len() as u32))
+                    .await
+                    .unwrap();
+                peer_wr.write_all(&chunk).await.unwrap();
+            }
+            peer_wr
+        });
+        // Echo payload: 1 status byte + TOTAL data bytes.
+        let mut received = 0usize;
+        let mut first = true;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while received < TOTAL + 1 {
+                let mut header = [0u8; 12];
+                peer_rd.read_exact(&mut header).await.unwrap();
+                if header[1] == 1 {
+                    // Consumption credit for our sending;
+                    // not echo data.
+                    continue;
+                }
+                assert_eq!(header[1], 0, "data frame");
+                let len =
+                    u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+                let mut payload = vec![0u8; len];
+                peer_rd.read_exact(&mut payload).await.unwrap();
+                if first {
+                    assert_eq!(payload[0], 0, "status byte");
+                    assert!(payload[1..].iter().all(|b| *b == 0x66));
+                    first = false;
+                } else {
+                    assert!(payload.iter().all(|b| *b == 0x66));
+                }
+                received += len;
+            }
+        })
+        .await
+        .expect("1MiB echo must complete on the SYN/ACK deltas");
+        let _peer_wr = sender.await.unwrap();
+    }
+
+    /// C-TR-8 guardrail for the larger window: queued
+    /// bytes draw on the session-wide budget as well as
+    /// the per-stream one, so aggregate queued memory is
+    /// bounded even when a single stream is under its own
+    /// bound; permits return on consumption.
+    #[tokio::test]
+    async fn session_queue_budget_bounds_aggregate() {
+        let (tx, mut rx) = mpsc::channel::<FrameQueueItem>(4);
+        let handles = FrameStreamHandles {
+            sender: tx,
+            send_window: SendWindow::new(),
+            recv_window: RecvWindow::new(),
+            queue_budget: Arc::new(tokio::sync::Semaphore::new(4096)),
+            session_budget: Arc::new(tokio::sync::Semaphore::new(1024)),
+        };
+        enqueue_frame_data(&handles, vec![0u8; 1024]).await.unwrap();
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            enqueue_frame_data(&handles, vec![0u8; 1]),
+        )
+        .await;
+        assert!(blocked.is_err(), "session budget must backpressure");
+        let item = rx.recv().await.unwrap().unwrap();
+        drop(item);
+        enqueue_frame_data(&handles, vec![0u8; 512]).await.unwrap();
     }
 }
 

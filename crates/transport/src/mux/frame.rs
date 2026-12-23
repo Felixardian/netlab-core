@@ -5,11 +5,33 @@ use super::*;
 
 // ---- frame sessions (smux / yamux) ----
 
-/// yamux per-stream window: both sides assume an initial
-/// 256KiB; SYN/ACK window updates carry only the delta
-/// beyond it (hashicorp/yamux mux.go DefaultConfig
-/// MaxStreamWindowSize = initialStreamWindow).
-pub(super) const YAMUX_STREAM_WINDOW: usize = YAMUX_MAX_FRAME_LENGTH;
+/// yamux protocol initial window: both sides assume
+/// 256KiB at stream creation; a larger receive window is
+/// advertised as the delta beyond it in the SYN/ACK
+/// window-update frame (hashicorp/yamux spec: initial
+/// window 256KiB, SYN/ACK may negotiate larger;
+/// stream.go sendWindowUpdate delta =
+/// (MaxStreamWindowSize - bufLen) - recvWindow).
+pub(super) const YAMUX_INITIAL_WINDOW: usize = 256 * 1024;
+
+/// Advertised yamux per-stream receive window (perf B1,
+/// docs/perf-yamux-window-audit.md). Deviation from
+/// official: hashicorp/yamux DefaultConfig
+/// MaxStreamWindowSize = initialStreamWindow (256KiB) and
+/// sing-mux is believed to keep that default, capping one
+/// stream at window/RTT (256KiB/80ms = 26Mbps). We
+/// advertise 4MiB, aligned with the h2 stream window
+/// (A1), via the SYN/ACK delta below; the send window
+/// still starts at the protocol initial 256KiB and only
+/// grows by what the peer grants, so a default-config
+/// official peer still bounds our sending at 256KiB.
+/// Memory is guarded by the queue budgets below, not by
+/// the advertised window alone.
+pub(super) const YAMUX_STREAM_WINDOW: usize = 4 * 1024 * 1024;
+
+/// SYN/ACK window-update delta advertising
+/// YAMUX_STREAM_WINDOW beyond the protocol initial.
+pub(super) const YAMUX_WINDOW_DELTA: u32 = (YAMUX_STREAM_WINDOW - YAMUX_INITIAL_WINDOW) as u32;
 
 /// Cap on accumulated send credit. A compliant peer grants
 /// only consumed bytes, so credit stays near the stream
@@ -22,12 +44,38 @@ pub(super) const YAMUX_MAX_SEND_WINDOW: i64 = 16 * 1024 * 1024;
 /// session reader blocks when either bound is hit, which
 /// backpressures the underlay instead of growing memory;
 /// legitimate data is never dropped to enforce the bound.
-/// The byte bound exceeds the yamux window, so a compliant
-/// yamux peer never stalls the reader; it binds smux, which
-/// has no window (sagernet/smux stream.go pushBytes likewise
-/// blocks the session receive loop on a full stream buffer).
-pub(super) const MUX_STREAM_QUEUE_FRAMES: usize = 64;
-pub(super) const MUX_STREAM_QUEUE_BYTES: usize = 512 * 1024;
+/// Yamux bounds equal the advertised window (256 frames
+/// cover writer-sized 16KiB frames), so a compliant peer
+/// filling its whole window still fits the queue and
+/// never stalls the reader on this bound alone. Smux has
+/// no window, so its pre-B1 bounds stay (sagernet/smux
+/// stream.go pushBytes likewise blocks the session
+/// receive loop on a full stream buffer). Per-stream
+/// bounds alone would let a peer grow memory with stream
+/// count, so queued bytes also draw on the session-wide
+/// budget below.
+pub(super) const YAMUX_STREAM_QUEUE_FRAMES: usize = 256;
+pub(super) const SMUX_STREAM_QUEUE_FRAMES: usize = 64;
+pub(super) const SMUX_STREAM_QUEUE_BYTES: usize = 512 * 1024;
+
+pub(super) fn mux_queue_bounds(protocol: u8) -> (usize, usize) {
+    if protocol == PROTO_YAMUX {
+        (YAMUX_STREAM_QUEUE_FRAMES, YAMUX_STREAM_WINDOW)
+    } else {
+        (SMUX_STREAM_QUEUE_FRAMES, SMUX_STREAM_QUEUE_BYTES)
+    }
+}
+
+/// Session-wide queued-bytes budget (C-TR-8 memory
+/// guardrail for the 4MiB advertised window, aligned
+/// with the A1 h2 connection window): all streams of one
+/// session together queue at most this many bytes before
+/// the reader backpressures the underlay. A stalled
+/// stream can therefore delay the session reader (and
+/// other streams behind it) once the budget is spent,
+/// but queued memory stays bounded regardless of stream
+/// count or peer behaviour.
+pub(super) const MUX_SESSION_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 /// yamux send window: writers block until the peer grants
 /// window via type-1 frames. Closing the window (session
@@ -42,7 +90,7 @@ impl SendWindow {
     pub(super) fn new() -> Self {
         Self {
             inner: Arc::new((
-                Mutex::new((YAMUX_STREAM_WINDOW as i64, false)),
+                Mutex::new((YAMUX_INITIAL_WINDOW as i64, false)),
                 tokio::sync::Notify::new(),
             )),
         }
@@ -110,10 +158,15 @@ impl RecvWindow {
     }
 }
 
-/// One queued receive item: payload plus the queue-budget
-/// permit held until the consumer has written it to the app
-/// side. `None` is the stream FIN, queued in order.
-pub(super) type FrameQueueItem = Option<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>;
+/// One queued receive item: payload plus the per-stream
+/// and session queue-budget permits held until the
+/// consumer has written it to the app side. `None` is
+/// the stream FIN, queued in order.
+pub(super) type FrameQueueItem = Option<(
+    Vec<u8>,
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+)>;
 
 #[derive(Clone)]
 pub(super) struct FrameStreamHandles {
@@ -121,6 +174,7 @@ pub(super) struct FrameStreamHandles {
     pub(super) send_window: SendWindow,
     pub(super) recv_window: RecvWindow,
     pub(super) queue_budget: Arc<tokio::sync::Semaphore>,
+    pub(super) session_budget: Arc<tokio::sync::Semaphore>,
 }
 
 pub(super) type FrameStreams = HashMap<u32, FrameStreamHandles>;
@@ -133,18 +187,24 @@ pub(super) async fn enqueue_frame_data(
     handles: &FrameStreamHandles,
     payload: Vec<u8>,
 ) -> Result<(), ()> {
-    // Frame caps (yamux 256KiB, smux u16 length) keep every
-    // payload below the byte budget, so this cannot wait on
-    // a size that can never be granted.
+    // Frame caps (yamux window, smux u16 length) keep every
+    // payload at or below both byte budgets, so this cannot
+    // wait on a size that can never be granted.
     let permit = handles
         .queue_budget
         .clone()
         .acquire_many_owned(payload.len() as u32)
         .await
         .map_err(|_| ())?;
+    let session_permit = handles
+        .session_budget
+        .clone()
+        .acquire_many_owned(payload.len() as u32)
+        .await
+        .map_err(|_| ())?;
     handles
         .sender
-        .send(Some((payload, permit)))
+        .send(Some((payload, permit, session_permit)))
         .await
         .map_err(|_| ())
 }
@@ -199,12 +259,13 @@ pub(super) fn spawn_frame_consumer(
     runtime::spawn_scoped(async move {
         while let Some(item) = rx.recv().await {
             match item {
-                Some((data, permit)) => {
+                Some((data, permit, session_permit)) => {
                     let len = data.len();
                     if app_wr.write_all(&data).await.is_err() {
                         break;
                     }
                     drop(permit);
+                    drop(session_permit);
                     if protocol == PROTO_YAMUX && len > 0 {
                         recv_window.replenish(len);
                         let mut header = vec![0u8, 1];
@@ -227,6 +288,7 @@ pub(super) struct FrameSession {
     pub(super) protocol: u8,
     pub(super) writer: FrameWriter,
     pub(super) streams: Arc<Mutex<FrameStreams>>,
+    pub(super) session_budget: Arc<tokio::sync::Semaphore>,
     pub(super) next_id: AtomicU32,
     pub(super) closed: AtomicBool,
     pub(super) active: AtomicUsize,
@@ -239,6 +301,7 @@ impl FrameSession {
             protocol,
             writer: Arc::new(tokio::sync::Mutex::new(wr)),
             streams: Arc::new(Mutex::new(HashMap::new())),
+            session_budget: Arc::new(tokio::sync::Semaphore::new(MUX_SESSION_QUEUE_BYTES)),
             next_id: AtomicU32::new(1),
             closed: AtomicBool::new(false),
             active: AtomicUsize::new(0),
@@ -353,12 +416,14 @@ impl FrameSession {
             return Err(msg("mux session closed"));
         }
         let stream_id = self.next_id.fetch_add(2, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel::<FrameQueueItem>(MUX_STREAM_QUEUE_FRAMES);
+        let (queue_frames, queue_bytes) = mux_queue_bounds(self.protocol);
+        let (tx, rx) = mpsc::channel::<FrameQueueItem>(queue_frames);
         let handles = FrameStreamHandles {
             sender: tx,
             send_window: SendWindow::new(),
             recv_window: RecvWindow::new(),
-            queue_budget: Arc::new(tokio::sync::Semaphore::new(MUX_STREAM_QUEUE_BYTES)),
+            queue_budget: Arc::new(tokio::sync::Semaphore::new(queue_bytes)),
+            session_budget: self.session_budget.clone(),
         };
         let window = handles.send_window.clone();
         self.streams
@@ -366,15 +431,17 @@ impl FrameSession {
             .unwrap()
             .insert(stream_id, handles.clone());
         self.active.fetch_add(1, Ordering::Relaxed);
-        // SYN; a failed SYN must not leak the entry or the
-        // active count.
+        // SYN, carrying the window delta that advertises
+        // our 4MiB receive window (smux has no window). A
+        // failed SYN must not leak the entry or the active
+        // count.
         let syn = if self.protocol == PROTO_SMUX {
             let mut header = vec![1u8, 0]; // version 1, cmdSYN
             header.extend_from_slice(&0u16.to_le_bytes());
             header.extend_from_slice(&stream_id.to_le_bytes());
             self.write_raw(&header).await
         } else {
-            self.write_yamux(1, 1, stream_id, 0).await
+            self.write_yamux(1, 1, stream_id, YAMUX_WINDOW_DELTA).await
         };
         if let Err(error) = syn {
             remove_frame_stream(&self.streams, stream_id, &handles.queue_budget);
@@ -487,16 +554,20 @@ pub(super) async fn read_smux_frame(
     Ok((kind, stream_id, payload))
 }
 
-/// Largest yamux data frame we accept: the 256KiB stream
-/// window (hashicorp/yamux mux.go DefaultConfig
-/// MaxStreamWindowSize = initialStreamWindow; stream.go
-/// readData rejects data beyond the receive window with
-/// ErrRecvWindowExceeded). A compliant peer never sends a
-/// frame larger than the window we advertise, so anything
-/// bigger is a protocol error, rejected from the header
-/// before allocating the advertised length (C-TR-7: the
-/// length field alone must not drive a 4GiB pre-allocation).
-pub(super) const YAMUX_MAX_FRAME_LENGTH: usize = 256 * 1024;
+/// Largest yamux data frame we accept: the advertised
+/// stream window. hashicorp/yamux stream.go write sends
+/// up to min(window, len) as one frame with no smaller
+/// frame cap, so advertising 4MiB while rejecting frames
+/// over 256KiB would kill compliant peers doing large
+/// writes; stream.go readData likewise rejects only data
+/// beyond the receive window (ErrRecvWindowExceeded).
+/// Anything bigger than the window is a protocol error,
+/// rejected from the header before allocating the
+/// advertised length (C-TR-7: the length field alone
+/// must not drive a 4GiB pre-allocation; the bound is
+/// now one 4MiB frame, the same order as the WS frame
+/// cap, and the payload then draws on the queue budgets).
+pub(super) const YAMUX_MAX_FRAME_LENGTH: usize = YAMUX_STREAM_WINDOW;
 
 pub(super) async fn read_yamux_frame(
     rd: &mut tokio::io::ReadHalf<BoxStream>,

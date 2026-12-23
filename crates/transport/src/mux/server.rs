@@ -89,6 +89,7 @@ pub(super) async fn serve_frame_session(
     let (mut rd, wr) = tokio::io::split(stream);
     let writer: FrameWriter = Arc::new(tokio::sync::Mutex::new(wr));
     let streams: Arc<Mutex<FrameStreams>> = Arc::new(Mutex::new(HashMap::new()));
+    let session_budget = Arc::new(tokio::sync::Semaphore::new(MUX_SESSION_QUEUE_BYTES));
     'session: loop {
         let frame = if protocol == PROTO_SMUX {
             read_smux_frame(&mut rd).await
@@ -113,8 +114,15 @@ pub(super) async fn serve_frame_session(
                 let handles = match existing {
                     Some(handles) => handles,
                     None => {
-                        spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &streams)
-                            .await
+                        spawn_mux_server_stream(
+                            protocol,
+                            stream_id,
+                            &writer,
+                            &handler,
+                            &streams,
+                            &session_budget,
+                        )
+                        .await
                     }
                 };
                 if protocol == PROTO_YAMUX && !handles.recv_window.try_consume(payload.len()) {
@@ -148,8 +156,15 @@ pub(super) async fn serve_frame_session(
                 let handles = match existing {
                     Some(handles) => handles,
                     None => {
-                        spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &streams)
-                            .await
+                        spawn_mux_server_stream(
+                            protocol,
+                            stream_id,
+                            &writer,
+                            &handler,
+                            &streams,
+                            &session_budget,
+                        )
+                        .await
                     }
                 };
                 handles.send_window.grant(length as i64);
@@ -168,7 +183,15 @@ pub(super) async fn serve_frame_session(
                 if stream_id == 0 || streams.lock().unwrap().contains_key(&stream_id) {
                     continue;
                 }
-                spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &streams).await;
+                spawn_mux_server_stream(
+                    protocol,
+                    stream_id,
+                    &writer,
+                    &handler,
+                    &streams,
+                    &session_budget,
+                )
+                .await;
             }
         }
     }
@@ -189,23 +212,29 @@ pub(super) async fn serve_frame_session(
 /// Create a server stream: bounded receive queue, consumer
 /// granting yamux credit after consumption, writer bridge
 /// honoring the peer window, handler dispatch. For yamux
-/// the ACK (flag 2, zero delta beyond the assumed initial
-/// window, like hashicorp/yamux stream establishment) is
-/// sent once at creation; no per-stream ACK bookkeeping is
-/// retained afterwards (C-TR-8 lifecycle).
+/// the ACK (flag 2, carrying the window delta that
+/// advertises our 4MiB receive window beyond the assumed
+/// initial 256KiB; perf B1 deviation, see frame.rs) is
+/// sent once at creation; no per-stream ACK bookkeeping
+/// is retained afterwards (C-TR-8 lifecycle). The peer's
+/// SYN delta, when it arrives as a window update, grants
+/// our send window in serve_frame_session.
 pub(super) async fn spawn_mux_server_stream(
     protocol: u8,
     stream_id: u32,
     writer: &FrameWriter,
     handler: &MuxHandler,
     streams: &Arc<Mutex<FrameStreams>>,
+    session_budget: &Arc<tokio::sync::Semaphore>,
 ) -> FrameStreamHandles {
-    let (tx, rx) = mpsc::channel::<FrameQueueItem>(MUX_STREAM_QUEUE_FRAMES);
+    let (queue_frames, queue_bytes) = mux_queue_bounds(protocol);
+    let (tx, rx) = mpsc::channel::<FrameQueueItem>(queue_frames);
     let handles = FrameStreamHandles {
         sender: tx,
         send_window: SendWindow::new(),
         recv_window: RecvWindow::new(),
-        queue_budget: Arc::new(tokio::sync::Semaphore::new(MUX_STREAM_QUEUE_BYTES)),
+        queue_budget: Arc::new(tokio::sync::Semaphore::new(queue_bytes)),
+        session_budget: session_budget.clone(),
     };
     let window = handles.send_window.clone();
     streams.lock().unwrap().insert(stream_id, handles.clone());
@@ -292,7 +321,7 @@ pub(super) async fn spawn_mux_server_stream(
         let mut header = vec![0u8, 1];
         header.extend_from_slice(&2u16.to_be_bytes());
         header.extend_from_slice(&stream_id.to_be_bytes());
-        header.extend_from_slice(&0u32.to_be_bytes());
+        header.extend_from_slice(&YAMUX_WINDOW_DELTA.to_be_bytes());
         let mut guard = writer.lock().await;
         let _ = guard.write_all(&header).await;
     }
