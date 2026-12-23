@@ -202,3 +202,13 @@ netlab-core/
 不做：quic/http-client/adapter 全量；shim/leaf_inner/engine_service 拆分；bins/tests 迁出；C 项另批评审。
 
 验收口径：公开路径不变、ffi 符号 nm diff 不变、依赖图除 platform 外零变化、每批四绿实测、真机未验项继续标记。
+
+## 完成状态（2026-12-23，批次 6b 收尾）
+
+批次 1–6 已落地（纯搬家/机械拆分，公开路径/签名/默认值/错误文本不变；
+ffi hub/hub_methods/exports 由并行线拆分，shim 冻结；tls_dispatch 零改动）。
+批次 6b 代码 tip `2bbbea3`（`refactor(layout): batch6b ...` 系列提交，本文档同步提交紧随其后）。
+C 类未做清单保留：DialContext 拆 trait、巨型 parse match 拆函数、PPP 合并、
+http3 opener 归位、shim/leaf_inner/engine_service 拆分、bins/tests 迁出、
+quic/http-client/adapter 全量拆分——均未做，另批评审。
+真机未验（布局批次不改变行为，设备验证仍按行为线矩阵）。

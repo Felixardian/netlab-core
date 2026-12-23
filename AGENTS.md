@@ -3,8 +3,10 @@
 Pure Rust refactor of the sing-box kernel. Client is SBR; this repo is the
 kernel only.
 
-Layout: nine crates under `crates/` (common/option/adapter/transport/
-proto/endpoint/engine/box/ffi), reports under `docs/`, harnesses under
+Layout: 21 crates under `crates/` (adapter/box/common/dns/endpoint/
+engine/ffi/group/http-client/net/netstack/option/platform/proto/quic/
+route/runtime/service/tls/transport/tunnel), reports under `docs/`,
+harnesses under
 `scripts/`, inventory tool under `tools/`; layout blueprint in
 `docs/architecture-concord-correspondence.md`.
 Path citations in docs/comments are repo-root relative

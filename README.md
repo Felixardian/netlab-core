@@ -22,13 +22,15 @@ Field-by-field official parity inventory: see `docs/PARITY.md`
 
 ## Layout
 
-Nine crates under `crates/` (directory names carry no prefix; Cargo
+21 crates under `crates/` (directory names carry no prefix; Cargo
 package names are `sing-box-<name>`, lib names are the short names;
 layout blueprint in
-`docs/architecture-concord-correspondence.md`). Dependency direction:
-common ← option/adapter ← transport ← proto/endpoint/engine ← box/ffi;
-the engine/provider ↔ proto construction cycle is broken through the
-adapter traits.
+`docs/architecture-concord-correspondence.md`). Dependency direction (blueprint in
+`docs/architecture-concord-correspondence.md`): common/runtime at the
+base, domain crates (dns/route/group/tls/quic/transport/proto/
+endpoint/service/tunnel/netstack/platform/net/http-client) in the
+middle, engine/box/ffi on top; construction cycles are broken through
+the adapter traits.
 
 - `crates/common` — shared primitives (addr, error, stream, log).
 - `crates/option` — JSON config parsing + strict validation, split by
@@ -58,6 +60,24 @@ adapter traits.
 - `crates/ffi` — SBR host interface (libbox equivalent): C-ABI `sbffi_*`
   plus Android JNI thin layer; see `crates/ffi/README.md` for the
   libbox inventory, coverage and deviations.
+- `crates/runtime` — task lifecycle, cancellation, per-engine
+  scope/clock.
+- `crates/platform` — host platform capability (socket hooks, egress
+  protection, TUN platform).
+- `crates/net` — network primitives (dial/listen helpers).
+- `crates/netstack` — userspace IP network stack (sing-tun Go stack
+  equivalent).
+- `crates/tls` — TLS layer: rustls plus hand-written TLS 1.3
+  (uTLS shapes, REALITY, ECH server).
+- `crates/quic` — QUIC infrastructure.
+- `crates/http-client` — HTTP client runtime for downloads and
+  control-plane HTTP.
+- `crates/dns` — DNS layer: rule pipeline, transports, cache, fakeip.
+- `crates/route` — route domain: rule matching, rule-sets, geo.
+- `crates/group` — group domain: selector/urltest/loadbalance.
+- `crates/service` — service domain: service runtimes and the ui_*
+  document transforms.
+- `crates/tunnel` — tunnel domain: TUN flow dispatch and stack bridge.
 
 Dependencies: tokio (async runtime), serde/serde_json (config), thiserror.
 
