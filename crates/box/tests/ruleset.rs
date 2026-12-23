@@ -215,6 +215,38 @@ fn srs_roundtrip_and_errors() {
         .contains("unsupported version: 99"));
 }
 
+#[test]
+fn srs_large_domain_set_roundtrip() {
+    // cn-domain-scale set: succinct-set decoding must stay
+    // near-linear (rank/select index), not quadratic in the
+    // bitmap size — that made cached rule-sets take ~4.3s of
+    // every device startup.
+    let suffixes: Vec<String> = (0..60_000)
+        .map(|i| format!("host{i}.example{}.com", i % 997))
+        .collect();
+    let rules = vec![option::HeadlessRule::Default(Box::new(
+        option::Conditions {
+            domain_suffix: suffixes,
+            ..Default::default()
+        },
+    ))];
+    let bytes = singbox::srs::write_srs(&rules).unwrap();
+    let started = std::time::Instant::now();
+    let parsed = singbox::srs::parse_srs(&bytes).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "large srs parse too slow: {:?}",
+        started.elapsed()
+    );
+    let option::HeadlessRule::Default(c) = &parsed[0] else {
+        panic!("expected default rule");
+    };
+    assert_eq!(c.domain_suffix.len(), 60_000);
+    assert!(c
+        .domain_suffix
+        .contains(&"host59999.example179.com".to_string()));
+}
+
 #[tokio::test]
 async fn route_conditions_host_environment_and_logical() {
     let echo = echo_server().await;

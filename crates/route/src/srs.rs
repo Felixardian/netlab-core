@@ -189,13 +189,24 @@ fn read_succinct_keys(r: &mut Reader) -> Result<Vec<Vec<u8>>, CoreError> {
     let get_bit = |bm: &[u64], i: usize| -> bool {
         bm.get(i >> 6).is_some_and(|w| w & (1u64 << (i & 63)) != 0)
     };
+    // Rank/select index over label_bitmap: prefix_ones[i] is the
+    // popcount of words[..i]. The traversal below queries
+    // count_zeros/select_one once per trie node; scanning the
+    // bitmap from word 0 for each query made decoding a large
+    // domain set (cn-domain scale, ~10^5 keys) quadratic and
+    // dominated startup (~4.3s on device for cached sets).
+    // Official set.go keeps the succinct set and walks it with
+    // rank/select; this index gives the same queries in
+    // O(1)/O(log words).
+    let mut prefix_ones: Vec<usize> = Vec::with_capacity(label_bitmap.len() + 1);
+    prefix_ones.push(0);
+    for word in &label_bitmap {
+        prefix_ones.push(prefix_ones.last().unwrap() + word.count_ones() as usize);
+    }
     let count_zeros = |i: usize| -> usize {
         // zeros in label_bitmap[0..i]
-        let full = i >> 6;
-        let mut ones_before: usize = label_bitmap[..full.min(label_bitmap.len())]
-            .iter()
-            .map(|w| w.count_ones() as usize)
-            .sum();
+        let full = (i >> 6).min(label_bitmap.len());
+        let mut ones_before = prefix_ones[full];
         if full < label_bitmap.len() && i & 63 != 0 {
             ones_before += (label_bitmap[full] & ((1u64 << (i & 63)) - 1)).count_ones() as usize;
         }
@@ -203,19 +214,16 @@ fn read_succinct_keys(r: &mut Reader) -> Result<Vec<Vec<u8>>, CoreError> {
     };
     let select_one = |nth: usize| -> usize {
         // position of nth (0-based) set bit
-        let mut seen = 0usize;
-        for (wi, word) in label_bitmap.iter().enumerate() {
-            let count = word.count_ones() as usize;
-            if seen + count > nth {
-                let mut w = *word;
-                for _ in 0..(nth - seen) {
-                    w &= w - 1;
-                }
-                return wi * 64 + w.trailing_zeros() as usize;
-            }
-            seen += count;
+        if nth >= *prefix_ones.last().unwrap() {
+            return label_bitmap.len() * 64;
         }
-        label_bitmap.len() * 64
+        // First word whose cumulative popcount exceeds nth.
+        let wi = prefix_ones.partition_point(|&cum| cum <= nth) - 1;
+        let mut w = label_bitmap[wi];
+        for _ in 0..(nth - prefix_ones[wi]) {
+            w &= w - 1;
+        }
+        wi * 64 + w.trailing_zeros() as usize
     };
     let mut result = Vec::new();
     let mut current: Vec<u8> = Vec::new();
@@ -269,15 +277,20 @@ fn dump_domain_matcher(keys: Vec<Vec<u8>>) -> (Vec<String>, Vec<String>) {
             _ => domains.push(String::from_utf8_lossy(&key).into_owned()),
         }
     }
-    for raw in prefix_raw {
-        if let Some(root) = raw.strip_prefix('.') {
-            if let Some(pos) = domains.iter().position(|d| d == root) {
-                domains.remove(pos);
-                suffixes.push(root.to_string());
-                continue;
+    if !prefix_raw.is_empty() {
+        // Set lookup instead of position+remove per prefix
+        // entry (quadratic on large domain sets).
+        let mut domain_set: std::collections::HashSet<String> = domains.into_iter().collect();
+        for raw in prefix_raw {
+            if let Some(root) = raw.strip_prefix('.') {
+                if domain_set.remove(root) {
+                    suffixes.push(root.to_string());
+                    continue;
+                }
             }
+            suffixes.push(raw);
         }
-        suffixes.push(raw);
+        domains = domain_set.into_iter().collect();
     }
     domains.sort();
     suffixes.sort();
@@ -455,7 +468,7 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
             other => {
                 return Err(msg(format!(
                     "unknown rule item type: {other}, last type: {last_item}"
-                )))
+                )));
             }
         }
         last_item = item;
