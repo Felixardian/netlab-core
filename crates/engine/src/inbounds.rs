@@ -427,6 +427,7 @@ impl Engine {
                 Ok(addr)
             }
             InboundKind::Tuic {
+                listen,
                 users,
                 congestion_control,
                 auth_timeout,
@@ -1411,6 +1412,7 @@ impl Engine {
                     // (mirrors the outbound encryption order).
                     let decryption_server = self.vless_decryption_server(&tag, decryption)?;
                     let users = users.clone();
+                    let scope = tag.clone();
                     server::accept_transport_handler(
                         stream,
                         transport,
@@ -1453,7 +1455,7 @@ impl Engine {
                             })
                         }),
                         negotiated_alpn.as_deref(),
-                        &tag,
+                        &scope,
                     )
                     .await
                 }
@@ -1466,6 +1468,7 @@ impl Engine {
                     let (stream, negotiated_alpn) =
                         server::accept_tls_optional_alpn(stream, tls, &["h2", "http/1.1"]).await?;
                     let users = users.clone();
+                    let scope = tag.clone();
                     server::accept_transport_handler(
                         stream,
                         transport,
@@ -1493,7 +1496,7 @@ impl Engine {
                             })
                         }),
                         negotiated_alpn.as_deref(),
-                        &tag,
+                        &scope,
                     )
                     .await
                 }
@@ -1518,6 +1521,7 @@ impl Engine {
                         })
                         .or_else(|| fallback.clone());
                     let users = users.clone();
+                    let scope = tag.clone();
                     server::accept_transport_handler(
                         stream,
                         transport,
@@ -1547,7 +1551,7 @@ impl Engine {
                             })
                         }),
                         alpn.as_deref(),
-                        &tag,
+                        &scope,
                     )
                     .await
                 }

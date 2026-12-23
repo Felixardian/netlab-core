@@ -2063,12 +2063,12 @@ mod qpack_tests {
             ..Default::default()
         };
         let t = server_transport_base(&quic).unwrap();
-        assert_eq!(
-            t.keep_alive_interval(),
-            Some(std::time::Duration::from_secs(3))
-        );
-        assert_eq!(t.initial_mtu(), 1400);
-        assert!(t.mtu_discovery_config().is_none());
+        // quinn TransportConfig has setters only; Debug
+        // rendering carries the applied values.
+        let debug = format!("{t:?}");
+        assert!(debug.contains("keep_alive_interval: Some(3s)"), "{debug}");
+        assert!(debug.contains("initial_mtu: 1400"), "{debug}");
+        assert!(debug.contains("mtu_discovery_config: None"), "{debug}");
         let bad = option::QuicOptions {
             initial_packet_size: 1000,
             ..Default::default()
