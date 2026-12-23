@@ -1767,10 +1767,14 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 /// 101 upgrade, binary frames. Early data (official
 /// ServeHTTP): empty `early_data_header_name` reads base64url
 /// appended to the request URI after the configured path;
-/// a named header carries it instead. Decoded early data
-/// above `max_early_data` (when nonzero) and undecodable
-/// early data are 400s, never silently dropped. A plain
+/// a named header carries it instead. The server does not
+/// cap decoded length (max_early_data only gates the path
+/// check client-side, F-TR4a); undecodable early data is a
+/// 400, never silently dropped. A plain
 /// Sec-WebSocket-Protocol subprotocol is not early data.
+/// Configured headers ride the 101 response: official sets
+/// upgrader.Header but UpgradeHTTP does not use that
+/// upgrader, so ours is a registered superset (F-TR4).
 /// fd-passthrough wrapper: the underlay TCP fd (multiplex
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
@@ -1793,6 +1797,39 @@ pub async fn accept_websocket(
         .await?,
         underlay_fd,
     ))
+}
+
+/// Strict base64 RawURLEncoding (Go
+/// base64.RawURLEncoding.DecodeString): no padding, URL
+/// alphabet only (F-TR4c).
+fn base64_decode_raw_url(input: &str) -> Option<Vec<u8>> {
+    if input.len() % 4 == 1
+        || !input
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    tls::tls::base64_decode_url(input)
+}
+
+fn percent_decode_path(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = u8::from_str_radix(&value[i + 1..i + 3], 16)
+        {
+            out.push(hex);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 async fn accept_websocket_inner(
@@ -1820,18 +1857,27 @@ async fn accept_websocket_inner(
     });
     // Resolve early data before upgrading (official order:
     // bad path 404, bad early data 400, then upgrade).
+    // Official compares the percent-decoded URL.Path
+    // (query excluded, F-TR4b/c) and decodes the raw
+    // RequestURI suffix after the configured path.
+    let decoded_path = percent_decode_path(uri.split('?').next().unwrap_or(uri));
     let mut early: Vec<u8> = Vec::new();
     if early_data_header_name.is_empty() {
         if let Some(expected) = &expected {
+            if max_early_data == 0 && decoded_path != *expected {
+                stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+                return Err(msg(format!("websocket: unexpected path {uri}")));
+            }
             match uri.strip_prefix(expected.as_str()) {
-                Some(rest) if max_early_data > 0 => {
+                Some(rest) => {
                     if !rest.is_empty() {
-                        early = tls::tls::base64_decode_url(rest)
+                        early = base64_decode_raw_url(rest)
                             .ok_or_else(|| msg("websocket: decode early data failed"))?;
                     }
                 }
-                Some("") => {}
-                _ => {
+                None => {
                     stream
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                         .await?;
@@ -1841,7 +1887,7 @@ async fn accept_websocket_inner(
         }
     } else {
         if let Some(expected) = &expected {
-            if uri.split('?').next() != Some(expected.as_str()) {
+            if decoded_path != *expected {
                 stream
                     .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                     .await?;
@@ -1850,16 +1896,10 @@ async fn accept_websocket_inner(
         }
         if let Some(value) = header_value(&head, early_data_header_name) {
             if !value.is_empty() {
-                early = tls::tls::base64_decode_url(value)
+                early = base64_decode_raw_url(value)
                     .ok_or_else(|| msg("websocket: decode early data failed"))?;
             }
         }
-    }
-    if max_early_data > 0 && early.len() > max_early_data as usize {
-        stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-        return Err(msg("websocket: early data too large"));
     }
     let key = header_value(&head, "sec-websocket-key")
         .ok_or_else(|| msg("websocket: missing Sec-WebSocket-Key"))?;
@@ -4198,6 +4238,19 @@ mod tests {
         bad[0] = b'X';
         assert_eq!(sniff_packet(&bad, &[]).protocol, None);
         assert_eq!(sniff_packet(&disco[..40], &[]).protocol, None);
+    }
+
+    #[test]
+    fn ws_early_data_raw_url_strict() {
+        // F-TR4c: RawURLEncoding rejects padding/std alphabet.
+        assert_eq!(
+            base64_decode_raw_url("aGVsbG8").unwrap(),
+            b"hello".to_vec()
+        );
+        assert!(base64_decode_raw_url("aGVsbG8=").is_none());
+        assert!(base64_decode_raw_url("aGVs+bG8").is_none());
+        assert!(base64_decode_raw_url("a").is_none());
+        assert_eq!(percent_decode_path("/w%73"), "/ws");
     }
 
     #[tokio::test]
