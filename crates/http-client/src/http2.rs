@@ -116,12 +116,12 @@ pub(crate) async fn http2_round_trip_inner(
                 // 2^31-1, the largest legal HTTP/2 flow
                 // window (Go passes the int through and the
                 // peer rejects larger SETTINGS values).
-                if let Some(window) = client.quic.stream_receive_window.filter(|w| *w > 0) {
-                    builder.initial_window_size(window.min(i32::MAX as u64) as u32);
-                }
-                if let Some(window) = client.quic.connection_receive_window.filter(|w| *w > 0) {
-                    builder.initial_connection_window_size(window.min(i32::MAX as u64) as u32);
-                }
+                let (stream_window, connection_window) = common::h2_receive_windows(
+                    client.quic.stream_receive_window,
+                    client.quic.connection_receive_window,
+                );
+                builder.initial_window_size(stream_window);
+                builder.initial_connection_window_size(connection_window);
                 if client.quic.max_concurrent_streams > 0 {
                     builder.max_concurrent_streams(
                         client.quic.max_concurrent_streams.min(u32::MAX as i64) as u32,

@@ -134,6 +134,34 @@ pub struct QuicOptions {
     pub disable_path_mtu_discovery: bool,
 }
 
+/// Default HTTP/2 receive windows when HTTP2Options leaves them
+/// unset. Official sing-box builds on Go x/net/http2 Transport,
+/// whose defaults are stream 4 MiB (`transportDefaultStreamFlow`)
+/// and connection 1 GiB (`transportDefaultConnFlow`). We match
+/// the stream default exactly; the connection default is capped
+/// at 16 MiB as a memory guard (the h2 crate queues in-flight
+/// DATA until the reader releases capacity, so a 1 GiB window is
+/// a 1 GiB buffering promise per pooled session). 16 MiB still
+/// sustains ~1.3 Gbps at 100 ms RTT, far above the chained-proxy
+/// case this fixes. Explicit config values always win; 0 means
+/// unset (H18: an explicit 0 window deadlocks flow control).
+pub const DEFAULT_H2_STREAM_RECEIVE_WINDOW: u32 = 4 << 20;
+pub const DEFAULT_H2_CONNECTION_RECEIVE_WINDOW: u32 = 16 << 20;
+
+/// Resolve (stream, connection) h2 receive windows from optional
+/// config values, applying the defaults above and clamping to
+/// 2^31-1, the largest legal HTTP/2 flow-control window.
+pub fn h2_receive_windows(stream: Option<u64>, connection: Option<u64>) -> (u32, u32) {
+    let resolve = |value: Option<u64>, default: u32| match value.filter(|w| *w > 0) {
+        Some(window) => window.min(i32::MAX as u64) as u32,
+        None => default,
+    };
+    (
+        resolve(stream, DEFAULT_H2_STREAM_RECEIVE_WINDOW),
+        resolve(connection, DEFAULT_H2_CONNECTION_RECEIVE_WINDOW),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct DomainResolver {
     /// DNS server tag; `None` when only a strategy was given
@@ -290,4 +318,33 @@ pub fn rand_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
     getrandom::fill(&mut buf).expect("getrandom");
     buf
+}
+
+#[cfg(test)]
+mod h2_window_tests {
+    use super::*;
+
+    #[test]
+    fn unset_and_zero_use_official_stream_default() {
+        assert_eq!(
+            h2_receive_windows(None, None),
+            (
+                DEFAULT_H2_STREAM_RECEIVE_WINDOW,
+                DEFAULT_H2_CONNECTION_RECEIVE_WINDOW
+            )
+        );
+        assert_eq!(h2_receive_windows(Some(0), Some(0)).0, 4 << 20);
+    }
+
+    #[test]
+    fn explicit_values_win_and_clamp() {
+        assert_eq!(
+            h2_receive_windows(Some(1_000_000), Some(2_000_000)),
+            (1_000_000, 2_000_000)
+        );
+        assert_eq!(
+            h2_receive_windows(Some(u64::MAX), Some(u64::MAX)),
+            (i32::MAX as u32, i32::MAX as u32)
+        );
+    }
 }

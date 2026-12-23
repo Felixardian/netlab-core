@@ -117,9 +117,9 @@ pub use rule_options::{
     HEADLESS_CONDITION_KEYS, ROUTE_CONDITION_KEYS, UNMATCHABLE_KEYS,
 };
 pub use tls_options::{
-    normalize_tls_handshake_timeout, rand_bytes, resolve_tls_handshake_timeout, CertificateOptions,
-    DomainResolver, EchOptions, InboundRealityOptions, InboundTlsOptions, QuicOptions,
-    RealityOptions, TlsOptions, UtlsOptions, TLS_HANDSHAKE_TIMEOUT_DEFAULT,
+    h2_receive_windows, normalize_tls_handshake_timeout, rand_bytes, resolve_tls_handshake_timeout,
+    CertificateOptions, DomainResolver, EchOptions, InboundRealityOptions, InboundTlsOptions,
+    QuicOptions, RealityOptions, TlsOptions, UtlsOptions, TLS_HANDSHAKE_TIMEOUT_DEFAULT,
 };
 pub use transport_options::{
     InboundMultiplexOptions, MultiplexOptions, Transport, XHttpDownloadOptions, XHttpOptions,
