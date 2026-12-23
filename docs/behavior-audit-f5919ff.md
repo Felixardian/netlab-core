@@ -81,3 +81,28 @@ D-06 `102c094`、D-07 `dc9df1b`、D-08 `ea26e3d`、D-11 `6b3b602`、D-09 `71b11d
 - D-10 登记待确认：direct detour/proxy_protocol 为超集（官方 direct 无 detour、proxy_protocol 已移除），保留或对齐等拍板，未改。
 - D-12 架构差异登记：错误类型扁平化（CoreError 字符串），不改。
 未验收：全部真机未验；C-QUIC-1 无单测（需 session-ticket 拒绝服务器）、C-QUIC-3 PMTU 平台分支 compile-time 未实测。
+
+## P2 E9–E23 FFI 中项修复记录（2026-12-23，15 提交）
+逐项核实均属实、逐项独立提交（专项测试随提交）：
+E9 `b203363` dispatch permit 预留后 spawn（per-session 64、notification 子上限 16、全局 256、session 上限 64）；
+E10 `c7ab9e4` status ticker 代际替换、unwatch/shutdown 退役、status 必须带 service；
+E11 `98c1eb6` events.watch `service` 参数兼作事件过滤（缺省广播不变）；
+E12 `cd5d186` create 先预留 handle id、装 sink 后注册；
+E13 `a89256f` inert/removed 方法恢复空参语义，shim 出参形状不符报错；
+E14 `49b0ddf` 参数静默变异/忽略改报错（NUL、bool 作 i32、platform typo、interval 越界、destroy 错类型、base64 内嵌 padding、未知参数、host env 错类型）；
+E15 `c8bc5a4` 错误映射统一（参数类 invalid_argument/2/-32602，运行/状态/配置内容 error/1/-32603）；
+E16 `1ac79c2` JSON-RPC 2.0 严格面 + batch（≤64）+ `$/cancel` 带 id 回执；
+E17 `eed8a62` adoptFd 上限 64、重复 fd 拒绝不关、新增 `tun.releaseFd`、adoptFd 校验 tag/停机态、失败 descriptor 回 pending；
+E18 `ba665f3` preview engine 无宿主副作用（local DNS 探针延至 start，start 重建并回放 selector/clash mode）；
+E19 `6dcee29` 进程全局状态所有权（只有认领的 service 清 globals）、cwd 保存/恢复、updateDefaultInterface 先校验后写全局；
+E20 `8cdbf81` start 失败统一回滚（关 ops gate、丢 engine/runtime、清 globals/claim、恢复 cwd），already-started 先于 reopen 检查；
+E21 `627e5c8` 任务 destroy 先 cancel 再 drain/join（hub destroy 先 acquire+close 再 retire）；
+E22 `904895c` 入口健壮性（NULL deliver 拒绝且 release 照跑、Dart port ≤0 拒绝、adoptFd fcntl 校验、Dart null function 拒绝、buffer callback 4MiB 上限）；
+E23 `ab94910` writeLog 拒绝 panic/fatal 级别、Logger pending 上限 1024 且 clear 同清 pending、新增 `service.logs`、ffi engine 开 observable ring。
+方法数 93→95（`tun.releaseFd`、`service.logs`，均为新增，向后兼容；SBR 消费面未用新方法、无需同步改码，pin bump 与否由出包决定）。
+反驳/登记（未改，登记偏差）：
+- E18 残留：Engine::new 的 netns 全局发布、cert store 加载在 ffi 层避不开，preview 构建仍有此副作用。
+- E19 设计保留：setVpnLifecycle 忽略 service 参数（open_tun 重入路径），不改；host interfaces 全局推送为同宿主数据，不做所有权隔离。
+- E21 残留：cancel 为协作式（transport 检查点），destroy 仍等 in-flight 在检查点退出；rule-set fetch 中途不 abort socket（既有偏差）。
+- E23 保留：events.log 的 ANSI 格式不变（SBR 可能依赖前缀）。
+未验收：真机/JNI/Dart ReceivePort 均未验；timing 型测试（ticker 间隔、notification 洪泛）在 CI 机器负载下可能抖动。CI 绿 ≠ 真机可用。
