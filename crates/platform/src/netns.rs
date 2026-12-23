@@ -22,7 +22,7 @@
 //! CAP_SYS_ADMIN and no user namespace) fails explicitly,
 //! never silently.
 
-use crate::platform::format_os_error;
+use crate::host::format_os_error;
 use common::{msg, CoreError};
 use std::collections::HashMap;
 

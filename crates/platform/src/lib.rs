@@ -25,12 +25,15 @@
 pub mod auto_redirect;
 pub mod dbus;
 pub mod egress;
+pub mod host;
 #[cfg(target_os = "linux")]
 pub mod linux_tun;
 pub mod neighbor;
 pub mod netns;
 pub mod packet_io;
-pub mod platform;
+/// Compatibility alias: the module was `platform` before the
+/// layout batch-2 rename to `host`.
+pub use host as platform;
 pub mod system_proxy;
 pub mod tun_platform;
 
@@ -39,8 +42,7 @@ pub use egress::{
     classify_egress, classify_in, egress_class_alive, egress_prefixes, egress_snapshot,
     interface_addresses, is_global_unicast, select_source_address, EgressPrefix, InterfaceAddress,
 };
-pub use neighbor::interface_name_by_index;
-pub use platform::{
+pub use host::{
     auto_detect_interface, bind_interface, bind_to_interface, clear_socket_protector_if,
     default_interface, default_mark, format_os_error, host_interfaces, interface_for_type,
     interface_index, protect_fd, protect_fd_for, resolve_netns, resolve_netns_path,
@@ -50,3 +52,4 @@ pub use platform::{
     update_network_namespace_path, vpn_lifecycle, DefaultInterface, HostInterface, SocketProtector,
     VpnLifecycle, VpnProtectState,
 };
+pub use neighbor::interface_name_by_index;
