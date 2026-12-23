@@ -3,7 +3,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 // ---------------------------------------------------------------------
 // ui_endpoint_probe.go ProbeUIEndpoint
 
