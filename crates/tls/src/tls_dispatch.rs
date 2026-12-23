@@ -404,6 +404,11 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
 /// Fields the boring Phase0 path does not honor; when any is
 /// set, chrome/edge stays on the hand-written path (which
 /// honors them) instead of silently dropping one.
+/// Registered architecture difference (F-T6, audit
+/// behavior-audit-uncovered): behavior stays correct, but
+/// the chrome/edge hello shape silently switches backend
+/// when one of these fields appears; the choice is recorded
+/// in ResolvedTlsConfig, not an error.
 /// curve_preferences is deliberately absent: official
 /// utls_client.go ignores it with uTLS, so both fingerprint
 /// backends ignore it too.
