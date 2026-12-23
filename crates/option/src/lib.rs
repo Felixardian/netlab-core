@@ -1974,17 +1974,37 @@ pub(crate) fn parse_transport_headers(
     obj: &Map<String, Value>,
     what: &str,
 ) -> Result<Vec<(String, String)>, ConfigError> {
+    // F-X5: header names/values are spliced into h1 request
+    // heads downstream; control characters (CRLF injection
+    // from subscription config) are a config error here.
+    fn valid_header(name: &str, value: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            && !value
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    }
     let mut headers = Vec::new();
     if let Some(h) = obj.get("headers").filter(|v| !v.is_null()) {
         for (k, val) in obj_of(h, what)? {
             match val {
                 Value::Null => {}
-                Value::String(s) => headers.push((k.clone(), s.clone())),
+                Value::String(s) => {
+                    if !valid_header(k, s) {
+                        return Err(invalid(format!("{what}: invalid header {k:?}")));
+                    }
+                    headers.push((k.clone(), s.clone()));
+                }
                 Value::Array(a) => {
                     for item in a {
                         if item.is_null() {
                             headers.push((k.clone(), String::new()));
                         } else if let Some(s) = item.as_str() {
+                            if !valid_header(k, s) {
+                                return Err(invalid(format!("{what}: invalid header {k:?}")));
+                            }
                             headers.push((k.clone(), s.to_string()));
                         } else {
                             return Err(invalid(format!("{what} must be strings")));

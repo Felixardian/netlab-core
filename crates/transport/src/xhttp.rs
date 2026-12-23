@@ -392,6 +392,88 @@ fn session_id(options: &XHttpOptions) -> String {
     )
 }
 
+/// Percent-encode one path segment / query component
+/// (Go url.PathEscape/QueryEscape surface): unreserved
+/// bytes pass, everything else %XX. Session ids from a
+/// custom table and configured keys can otherwise inject
+/// path/query structure (F-X5).
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = u8::from_str_radix(&value[i + 1..i + 3], 16)
+        {
+            out.push(hex);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// F-X5: config values (subscription-supplied host/path/
+/// headers/keys) were spliced raw into the h1 request head;
+/// a CRLF injected arbitrary request lines (C-TR-5 fixed
+/// ws/httpupgrade, xhttp was uncovered; h2/h3 error via the
+/// http crate, h1 did not). Validate the same surface Go's
+/// http.Request write rejects.
+fn validate_request(request: &XHttpRequest) -> Result<(), CoreError> {
+    fn valid_field(value: &str) -> bool {
+        !value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    }
+    fn valid_token(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    }
+    if !valid_token(&request.method) {
+        return Err(msg(format!("xhttp: invalid method {:?}", request.method)));
+    }
+    if request.host.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err(msg(format!("xhttp: invalid host {:?}", request.host)));
+    }
+    if request.path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err(msg(format!("xhttp: invalid path {:?}", request.path)));
+    }
+    for (k, v) in &request.headers {
+        if !valid_token(k) {
+            return Err(msg(format!("xhttp: invalid header field name {k:?}")));
+        }
+        if !valid_field(v) {
+            return Err(msg(format!("xhttp: invalid header field value for {k:?}")));
+        }
+    }
+    for (k, v) in &request.cookies {
+        if !valid_token(k) {
+            return Err(msg(format!("xhttp: invalid cookie name {k:?}")));
+        }
+        if !valid_field(v) || v.contains(';') {
+            return Err(msg(format!("xhttp: invalid cookie value for {k:?}")));
+        }
+    }
+    Ok(())
+}
+
 struct Placement {
     path_suffix: String,
     query: Vec<(String, String)>,
@@ -410,7 +492,7 @@ fn place(
     match placement {
         "" | "path" => {
             out.path_suffix.push('/');
-            out.path_suffix.push_str(value);
+            out.path_suffix.push_str(&percent_encode(value));
         }
         "query" => out.query.push((key.to_string(), value.to_string())),
         "header" => out.headers.push((key.to_string(), value.to_string())),
@@ -917,7 +999,7 @@ fn build_request(
         query.push(q);
     }
     for (k, v) in &placement.query {
-        query.push(format!("{k}={v}"));
+        query.push(format!("{}={}", percent_encode(k), percent_encode(v)));
     }
     // Padding (xpadding.go): default Referer queryInHeader;
     // obfs mode placements cookie/header/query/queryInHeader.
@@ -985,13 +1067,15 @@ fn build_request(
     }
     apply_browser_headers(&mut headers);
     placement.cookies.extend(padding_cookies);
-    Ok(XHttpRequest {
+    let request = XHttpRequest {
         method: method.to_string(),
         host: host.to_string(),
         path,
         headers,
         cookies: placement.cookies,
-    })
+    };
+    validate_request(&request)?;
+    Ok(request)
 }
 
 fn pick_host(options: &XHttpOptions, fallback: &str) -> String {
@@ -2227,7 +2311,11 @@ fn extract_session_seq(
     } else {
         path.strip_prefix(&format!("{base}/"))?.to_string()
     };
-    let segments: Vec<&str> = suffix.split('/').filter(|s| !s.is_empty()).collect();
+    let segments: Vec<String> = suffix
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(percent_decode)
+        .collect();
     let placed = |placement: &str,
                   key: &str,
                   default_key: &str,
@@ -2236,7 +2324,7 @@ fn extract_session_seq(
         let key = if key.is_empty() { default_key } else { key };
         match placement {
             "" | "path" => path_value.map(|s| s.to_string()),
-            "query" => query_get(query, key),
+            "query" => query_get(query, &percent_encode(key)).map(|v| percent_decode(&v)),
             "header" => header_get(headers, key).map(|s| s.to_string()),
             "cookie" => cookie_get(headers, key),
             _ => None,
@@ -2249,7 +2337,7 @@ fn extract_session_seq(
     let mut segment_index = 0;
     let mut next_segment = |placement: &str| -> Option<&str> {
         if placement.is_empty() || placement == "path" {
-            let value = segments.get(segment_index).copied();
+            let value = segments.get(segment_index).map(|s| s.as_str());
             segment_index += 1;
             value
         } else {
@@ -3341,7 +3429,7 @@ async fn xhttp_handle_h3_request(
 mod version_tests {
     use super::{
         apply_browser_headers, decide_http_version, effective_version, lookup_session,
-        extract_session_seq, max_each_post_bytes, placed_uplink_data, register_session, remove_session, session_key,
+        build_request, extract_session_seq, max_each_post_bytes, placed_uplink_data, register_session, remove_session, session_key,
         stream_up_padding,
         uplink_data_headers, XHttpVersion,
     };
@@ -3559,6 +3647,33 @@ mod version_tests {
             ..Default::default()
         };
         assert_eq!(max_each_post_bytes(&options), 200);
+    }
+
+    #[test]
+    fn request_crlf_injection_rejected_and_meta_encoded() {
+        // F-X5: CRLF in configured header/host/path is an
+        // error, never spliced into the h1 head; session ids
+        // with reserved bytes are percent-encoded in path
+        // and decoded back by the server extract.
+        let mut options = option::XHttpOptions {
+            path: "/xh".into(),
+            headers: vec![("X-Test".into(), "ok\r\nInjected: 1".into())],
+            ..Default::default()
+        };
+        assert!(build_request(&options, "GET", "example.com", Some("s"), None, None, &[]).is_err());
+        options.headers.clear();
+        assert!(build_request(&options, "GET", "exa\r\nmple.com", Some("s"), None, None, &[]).is_err());
+        options.path = "/xh\r\nInjected: 1".into();
+        assert!(build_request(&options, "GET", "example.com", Some("s"), None, None, &[]).is_err());
+        options.path = "/xh".into();
+        let request =
+            build_request(&options, "POST", "example.com", Some("a/b?c"), Some(3), None, &[])
+                .unwrap();
+        assert!(request.path.contains("/xh/a%2Fb%3Fc/3"), "{}", request.path);
+        let (session, seq) =
+            extract_session_seq(&options, "/xh", "/xh/a%2Fb%3Fc/3", "", &[]).unwrap();
+        assert_eq!(session.as_deref(), Some("a/b?c"));
+        assert_eq!(seq, Some(3));
     }
 
     #[test]
