@@ -37,7 +37,7 @@
 - C-TR-1 中候选 ALPN 与 transport 不匹配不校验。C-TR-2 中 h2 handshake/HTTP response 无超时。
 - C-TR-5 中候选 WS/httpupgrade/h1 请求拼接 CRLF 注入面。C-TR-6 中 WS early data 错误吞没/200ms/巨额预分配。
 - C-TR-3 低 gRPC 空 service_name 默认 GunService 与官方不一致。C-TR-4 低-中 WS 关闭不发 close frame。C-TR-9 低 mux brutal i64 溢出。
-- 未覆盖：xhttp 全量、TLS rustls/tls13/boring/legacy 全量、QUIC server 全参数、transport server 全量。sing-quic 内部默认值待外部源码/官方二进制确认。
+- 未覆盖项已补（基线 e5052b7）：见 `docs/behavior-audit-uncovered-e5052b7.md`（xhttp/TLS providers/QUIC server/transport server，真实缺陷 22 含 P0 TUIC 未认证 relay；sing-quic 内部默认值仍待外部确认）。
 
 ## D Inbound/Outbound/Endpoint/配置（beta.4 五项已落地；新缺陷 D-01..D-11）
 - 字段面机检无缺失；gateway_mac_address/connection_rotation_interval/disorder/bind CIDR/Naive 窗口均 parse+运行时落地，残留平台面（IPv6 网关/非 Linux、disorder Windows）与真机验收。
