@@ -1,0 +1,650 @@
+//! Split from `ruleset.rs` (layout batch6b, pure move).
+
+#[allow(unused_imports)]
+use super::*;
+
+impl RouteManager {
+    /// Load inline/local rule-sets and fetch remote ones
+    /// (rule_set_remote.go Start; unseeded initial remote
+    /// fetch failure fails the start, see module note).
+    pub async fn start_rule_sets(self: &Arc<Self>) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.start_rule_sets_entry())).await
+    }
+
+    pub(crate) async fn start_rule_sets_entry(self: &Arc<Self>) -> Result<(), CoreError> {
+        {
+            let mut started = self.rule_sets_started.lock().unwrap();
+            if *started {
+                return Ok(());
+            }
+            *started = true;
+        }
+        // New lifecycle generation for background loops.
+        {
+            let mut generation = self.rule_sets_generation.lock().unwrap();
+            *generation += 1;
+            *self.rule_sets_cancel.lock().unwrap() =
+                std::sync::Arc::new(tokio::sync::Notify::new());
+            self.rule_set_loops.lock().unwrap().clear();
+        }
+        let result = self.start_rule_sets_inner().await;
+        if result.is_err() {
+            // A failed start must not latch: retrying the same
+            // engine otherwise silently skips rule-sets forever
+            // (providers_started already resets this way). It
+            // also must not leave the updaters/watchers it
+            // already spawned running: cancel the generation
+            // (loops select on the notify) and clear the
+            // per-tag registry so the retry spawns exactly one
+            // loop per tag.
+            *self.rule_sets_started.lock().unwrap() = false;
+            self.rule_sets_cancel.lock().unwrap().notify_waiters();
+            self.rule_set_loops.lock().unwrap().clear();
+        }
+        result
+    }
+
+    pub(crate) async fn start_rule_sets_inner(self: &Arc<Self>) -> Result<(), CoreError> {
+        // Precheck every entry before spawning any background
+        // loop or installing anything: a config error in a
+        // later entry (mutually exclusive path/initial_path,
+        // initial_path without cache_file, unreadable local
+        // file) must fail the start without leaving earlier
+        // entries' updaters/watchers running.
+        for set in &self.options.route.rule_sets {
+            match &set.kind {
+                RuleSetKind::Remote {
+                    path, initial_path, ..
+                } => {
+                    if path.is_some() && initial_path.is_some() {
+                        return Err(msg("rule-set path and initial_path are mutually exclusive"));
+                    }
+                    if initial_path.is_some() && !self.host().cache_file_exists() {
+                        return Err(msg("rule-set initial_path requires cache_file"));
+                    }
+                }
+                RuleSetKind::Local { path, format } => {
+                    for tag in &set.tags {
+                        let path = path.replace("{tag}", tag);
+                        let content = std::fs::read(&path)
+                            .map_err(|e| msg(format!("load rule-set {tag} from {path}: {e}")))?;
+                        self.parse_rule_set_content(format, &content)?;
+                    }
+                }
+                RuleSetKind::Inline { .. } => {}
+            }
+        }
+        // All remote initial loads run concurrently across
+        // entries, not just within one entry's tags: configs
+        // list each remote set as its own entry, so per-entry
+        // joining still stacked one HTTP timeout per set
+        // (6 sets through a dead detour) before inbounds bound.
+        let mut joins = Vec::new();
+        for set in &self.options.route.rule_sets {
+            match &set.kind {
+                RuleSetKind::Inline { rules } => {
+                    for tag in &set.tags {
+                        self.install_rule_set(
+                            tag,
+                            RuleSetState {
+                                rules: rules.clone(),
+                                loaded: true,
+                                last_updated: Some(std::time::SystemTime::now()),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                }
+                RuleSetKind::Local { .. } => {
+                    for tag in &set.tags {
+                        self.load_local_rule_set(tag)?;
+                        self.spawn_local_rule_set_watcher(tag.clone());
+                    }
+                }
+                RuleSetKind::Remote { .. } => {
+                    for tag in &set.tags {
+                        let manager = self.clone();
+                        // Hold the host strong for the detached
+                        // load, as the former Arc<Engine>
+                        // capture kept the engine alive.
+                        let host = self.host();
+                        let tag = tag.clone();
+                        joins.push(runtime::spawn_scoped(async move {
+                            let _host = host;
+                            manager.load_remote_rule_set_initial(&tag).await
+                        }));
+                    }
+                }
+            }
+        }
+        for join in joins {
+            join.await
+                .map_err(|e| msg(format!("initial rule-set task: {e}")))??;
+        }
+        // RuleSetUpdater.Start runs after the initial loads
+        // (route/rule/rule_set_updater.go): lastUpdated is
+        // known by then, so the first due time aligns to it
+        // instead of to process start (A7). A failed initial
+        // load spawns no updater.
+        for set in &self.options.route.rule_sets {
+            if matches!(set.kind, RuleSetKind::Remote { .. }) {
+                for tag in &set.tags {
+                    self.spawn_remote_rule_set_updater(tag.clone());
+                }
+            }
+        }
+        self.update_rule_set_find_process_level();
+        Ok(())
+    }
+
+    pub(crate) fn rule_set_def(&self, tag: &str) -> Option<(Vec<String>, RuleSetKind)> {
+        self.options
+            .route
+            .rule_sets
+            .iter()
+            .find(|s| s.tags.iter().any(|t| t == tag))
+            .map(|s| (s.tags.clone(), s.kind.clone()))
+    }
+
+    pub(crate) fn parse_rule_set_content(
+        &self,
+        format: &str,
+        content: &[u8],
+    ) -> Result<Vec<HeadlessRule>, CoreError> {
+        match format {
+            "binary" => srs::parse_srs(content),
+            _ => self.host().parse_plain_rule_set(content).map_err(msg),
+        }
+    }
+
+    pub(crate) fn load_local_rule_set(&self, tag: &str) -> Result<(), CoreError> {
+        let (_, kind) = self
+            .rule_set_def(tag)
+            .ok_or_else(|| msg(format!("unknown rule-set: {tag}")))?;
+        let RuleSetKind::Local { path, format } = kind else {
+            return Err(msg(format!("rule-set {tag} is not local")));
+        };
+        let path = path.replace("{tag}", tag);
+        let content = std::fs::read(&path)
+            .map_err(|e| msg(format!("load rule-set {tag} from {path}: {e}")))?;
+        let rules = self.parse_rule_set_content(&format, &content)?;
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        self.install_rule_set(
+            tag,
+            RuleSetState {
+                rules,
+                loaded: true,
+                last_updated: mtime,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Claim the single background loop slot for `tag` in the
+    /// current generation. Returns the generation + cancel
+    /// notify, or None when a loop for this tag already runs
+    /// in this generation (duplicate spawn suppressed).
+    pub(crate) fn claim_rule_set_loop(
+        &self,
+        tag: &str,
+    ) -> Option<(u64, std::sync::Arc<tokio::sync::Notify>)> {
+        let generation = *self.rule_sets_generation.lock().unwrap();
+        let mut loops = self.rule_set_loops.lock().unwrap();
+        if loops.get(tag) == Some(&generation) {
+            return None;
+        }
+        loops.insert(tag.to_string(), generation);
+        Some((generation, self.rule_sets_cancel.lock().unwrap().clone()))
+    }
+
+    pub(crate) fn spawn_local_rule_set_watcher(self: &Arc<Self>, tag: String) {
+        let Some((_generation, cancel)) = self.claim_rule_set_loop(&tag) else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        runtime::spawn_scoped(async move {
+            let mut last: Option<std::time::SystemTime> = None;
+            loop {
+                tokio::select! {
+                    _ = cancel.notified() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                // Hold the host strong across the reload,
+                // as the former weak-Engine upgrade kept
+                // the engine alive; exit once it is gone.
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                let Some((_, RuleSetKind::Local { path, .. })) = manager.rule_set_def(&tag) else {
+                    return;
+                };
+                let path = path.replace("{tag}", &tag);
+                let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if mtime.is_some() && mtime != last {
+                    if last.is_some() {
+                        // Reload failure keeps previous rules
+                        // (rule_set_local.go reloadFile error log).
+                        if let Err(error) = manager.load_local_rule_set(&tag) {
+                            manager.log_tagged(
+                                common::LogLevel::Warn,
+                                "router",
+                                format!("rule-set {tag} reload failed: {error}"),
+                            );
+                        }
+                    }
+                    last = mtime;
+                }
+            }
+        });
+    }
+
+    pub(crate) async fn load_remote_rule_set_initial(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<(), CoreError> {
+        let (_, kind) = self
+            .rule_set_def(tag)
+            .ok_or_else(|| msg(format!("unknown rule-set: {tag}")))?;
+        let RuleSetKind::Remote {
+            url,
+            path,
+            initial_path,
+            format,
+            ..
+        } = &kind
+        else {
+            return Err(msg(format!("rule-set {tag} is not remote")));
+        };
+        if path.is_some() && initial_path.is_some() {
+            return Err(msg("rule-set path and initial_path are mutually exclusive"));
+        }
+        if initial_path.is_some() && !self.host().cache_file_exists() {
+            return Err(msg("rule-set initial_path requires cache_file"));
+        }
+        // rule_set_remote.go loadCacheFile.
+        let url = url.replace("{tag}", tag);
+        let url_hash = common::sha256_hash(url.as_bytes());
+        let mut seeded = false;
+        let saved = self.host().cache_load_rule_set(tag).filter(|saved| {
+            if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
+                self.log_tagged(
+                    common::LogLevel::Info,
+                    "router",
+                    "cached rule-set was downloaded from another URL, will refetch",
+                );
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(path) = path.as_ref().map(|p| p.replace("{tag}", tag)) {
+            if let Ok(content) = std::fs::read(&path) {
+                let valid = match &saved {
+                    Some(saved) => common::md5_hash(&content) == saved.hash,
+                    None => true,
+                };
+                if !valid {
+                    self.log_tagged(
+                        common::LogLevel::Warn,
+                        "router",
+                        "load rule-set cache file failed: validation failed",
+                    );
+                } else if let Ok(rules) = self.parse_rule_set_content(format, &content) {
+                    let etag = saved
+                        .as_ref()
+                        .map(|saved| saved.last_etag.clone())
+                        .filter(|etag| !etag.is_empty())
+                        .unwrap_or_else(|| {
+                            std::fs::read_to_string(format!("{path}.etag")).unwrap_or_default()
+                        });
+                    let last_updated = saved
+                        .as_ref()
+                        .map(|saved| saved.last_updated_unix)
+                        .filter(|unix| *unix > 0)
+                        .map(|unix| {
+                            std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix as u64)
+                        })
+                        .or_else(|| std::fs::metadata(&path).and_then(|m| m.modified()).ok());
+                    self.install_rule_set(
+                        tag,
+                        RuleSetState {
+                            rules,
+                            etag,
+                            loaded: true,
+                            last_updated,
+                        },
+                    )?;
+                    seeded = true;
+                }
+            }
+        } else if let Some(saved) = &saved {
+            if !saved.content.is_empty() {
+                if let Ok(rules) = self.parse_rule_set_content(format, &saved.content) {
+                    self.install_rule_set(
+                        tag,
+                        RuleSetState {
+                            rules,
+                            etag: saved.last_etag.clone(),
+                            loaded: true,
+                            last_updated: (saved.last_updated_unix > 0).then(|| {
+                                std::time::UNIX_EPOCH
+                                    + std::time::Duration::from_secs(saved.last_updated_unix as u64)
+                            }),
+                        },
+                    )?;
+                    seeded = true;
+                }
+            }
+        }
+        if !seeded {
+            if let Some(seed) = initial_path.as_ref().map(|p| p.replace("{tag}", tag)) {
+                match std::fs::read(&seed)
+                    .map_err(|e| e.to_string())
+                    .and_then(|content| {
+                        self.parse_rule_set_content(format, &content)
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok(rules) => {
+                        self.install_rule_set(
+                            tag,
+                            RuleSetState {
+                                rules,
+                                etag: String::new(),
+                                loaded: true,
+                                // rule_set_remote.go: an
+                                // initial_path seed leaves
+                                // lastUpdated zero, so the
+                                // updater's first due time
+                                // (zero + interval) is already
+                                // past and it refreshes
+                                // immediately in the background.
+                                last_updated: None,
+                            },
+                        )?;
+                        seeded = true;
+                    }
+                    Err(error) => {
+                        self.log_tagged(
+                            common::LogLevel::Warn,
+                            "router",
+                            format!("load rule-set initial path failed: {error}"),
+                        );
+                    }
+                }
+            }
+        }
+        if seeded {
+            // Cached/initial rules are usable immediately; a
+            // synchronous revalidation here made every restart
+            // wait on the download detour/DNS even with a fresh
+            // cache. The updater (spawned after initial loads)
+            // refreshes at lastUpdated + update_interval —
+            // immediately when that is already past (stale
+            // cache, initial_path seed), as loopUpdate does.
+            return Ok(());
+        }
+        // Unseeded initial fetch: fail-closed (module note).
+        // No artificial startup bound either — a slow fetch
+        // that would succeed must not fail the start; the
+        // refresh itself is bounded (60s fetch gate).
+        self.refresh_rule_set(tag)
+            .await
+            .map_err(|error| msg(format!("initial rule-set {tag} fetch failed: {error}")))
+    }
+
+    pub(crate) fn spawn_remote_rule_set_updater(self: &Arc<Self>, tag: String) {
+        let Some((
+            _,
+            RuleSetKind::Remote {
+                update_interval, ..
+            },
+        )) = self.rule_set_def(&tag)
+        else {
+            return;
+        };
+        // rule_set_remote.go: default 24h when unset/zero.
+        let interval = update_interval
+            .filter(|d| !d.is_zero())
+            .unwrap_or(std::time::Duration::from_secs(24 * 3600));
+        let Some((_generation, cancel)) = self.claim_rule_set_loop(&tag) else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        runtime::spawn_scoped(async move {
+            // A7: route/rule/rule_set_updater.go loopUpdate —
+            // next due = lastUpdated + updateInterval (zero
+            // lastUpdated is already due); after each attempt
+            // the next due is attempt time + interval, success
+            // or failure. A manual refresh that advanced
+            // lastUpdated while sleeping pushes the due time
+            // out instead of double-fetching.
+            let mut next_due: Option<std::time::SystemTime> = None;
+            loop {
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let due = match next_due {
+                    Some(due) => Some(due),
+                    None => manager
+                        .rule_set_last_updated(&tag)
+                        .map(|updated| updated + interval),
+                };
+                let wait = due
+                    .and_then(|due| due.duration_since(std::time::SystemTime::now()).ok())
+                    .unwrap_or_default();
+                drop(manager);
+                tokio::select! {
+                    _ = cancel.notified() => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let Some(_host) = manager.host_opt() else {
+                    return;
+                };
+                if let Some(updated) = manager.rule_set_last_updated(&tag) {
+                    let aligned_due = updated + interval;
+                    if aligned_due > std::time::SystemTime::now()
+                        && next_due.is_some_and(|due| aligned_due > due)
+                    {
+                        next_due = Some(aligned_due);
+                        continue;
+                    }
+                }
+                let attempt = std::time::SystemTime::now();
+                let _ = manager.refresh_rule_set(&tag).await;
+                next_due = Some(attempt + interval);
+            }
+        });
+    }
+
+    /// Fetch and apply a remote rule-set now; failure keeps the
+    /// previous rules.
+    ///
+    /// Official route/rule/rule_set_remote.go fetch(): a
+    /// fetchGate channel serializes fetches per set (callers
+    /// queue, they are not rejected), `updating` is a status
+    /// flag reset by defer, and Close()/caller cancellation
+    /// ends a hung fetch through the request context. This
+    /// kernel has no engine cancel token, so the gate is a
+    /// per-tag async mutex and the whole refresh (queue wait
+    /// included) is time-bounded instead: an unbounded hung
+    /// fetch otherwise wedged the manual-update task join and
+    /// every later update, and queued nativeStop behind it
+    /// when called through the FFI (stated deviation, same
+    /// shape as the provider fetch bound).
+    pub async fn refresh_rule_set(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.refresh_rule_set_entry(tag)))
+            .await
+    }
+
+    pub(crate) async fn refresh_rule_set_entry(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<(), CoreError> {
+        let gate = self
+            .rule_sets_fetch_locks
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        // Test hook only: shorten the bound in regression tests.
+        let bound = std::env::var("SING_BOX_RULE_SET_UPDATE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(std::time::Duration::from_secs(60));
+        // Queue wait and fetch get separate bounds: a manual
+        // WebUI update queued behind a background initial
+        // fetch otherwise burned its whole bound waiting and
+        // timed out before its own fetch even started
+        // (prism.16 rule update). Official gate queues
+        // unbounded; both bounds here are stated deviations.
+        let _guard = tokio::time::timeout(bound + std::time::Duration::from_secs(5), gate.lock())
+            .await
+            .map_err(|_| {
+                msg(format!(
+                    "rule-set {tag} update timed out waiting for fetch gate"
+                ))
+            })?;
+        tokio::time::timeout(bound, self.refresh_rule_set_inner(tag))
+            .await
+            .map_err(|_| msg(format!("rule-set {tag} update timed out after {bound:?}")))?
+    }
+
+    pub(crate) async fn refresh_rule_set_inner(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<(), CoreError> {
+        let (_, kind) = self
+            .rule_set_def(tag)
+            .ok_or_else(|| msg(format!("unknown rule-set: {tag}")))?;
+        let RuleSetKind::Remote {
+            url,
+            path,
+            download_detour,
+            http_client,
+            format,
+            ..
+        } = kind
+        else {
+            return Err(msg(format!("rule-set {tag} is not remote")));
+        };
+        let client = self
+            .host()
+            .resolve_http_client(&http_client, download_detour.as_deref())?;
+        let url = url.replace("{tag}", tag);
+        let etag = self
+            .rule_sets_state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .map(|s| s.etag.clone())
+            .unwrap_or_default();
+        let response = self.host().http_get(&url, None, &etag, &client).await?;
+        if response.status == 304 {
+            // fetch: refresh lastUpdated and re-save the
+            // cache record, keeping content/hash.
+            let now = std::time::SystemTime::now();
+            {
+                if let Some(mut saved) = self.host().cache_load_rule_set(tag) {
+                    saved.last_updated_unix = now
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    saved.url_hash = common::sha256_hash(url.as_bytes()).to_vec();
+                    self.host().cache_save_rule_set(tag, &saved);
+                }
+            }
+            if let Some(state) = self.rule_sets_state.lock().unwrap().get_mut(tag) {
+                state.last_updated = Some(now);
+            }
+            return Ok(());
+        }
+        if response.status != 200 {
+            return Err(msg(format!(
+                "fetch rule-set {tag}: {} {}",
+                response.status, response.reason
+            )));
+        }
+        let rules = self.parse_rule_set_content(&format, &response.body)?;
+        // Reject metadata that would flip DNS legacy mode
+        // before persisting or installing it
+        // (ValidateRuleSetMetadataUpdate).
+        self.host()
+            .validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&rules))?;
+        if let Some(cache) = &path {
+            let cache = cache.replace("{tag}", tag);
+            // Atomic cache write (temp + rename in the same
+            // directory): a crash mid-write must not leave a
+            // truncated cache the next start seeds from.
+            // Failures are logged, not swallowed.
+            let write_atomic = |target: &str, bytes: &[u8]| -> std::io::Result<()> {
+                if let Some(parent) = std::path::Path::new(target).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                let tmp = format!("{target}.tmp-{}", std::process::id());
+                std::fs::write(&tmp, bytes)?;
+                std::fs::rename(&tmp, target)
+            };
+            if let Err(error) = write_atomic(&cache, &response.body) {
+                self.log_tagged(
+                    common::LogLevel::Warn,
+                    "router",
+                    format!("rule-set {tag} cache write failed: {error}"),
+                );
+            } else if !response.etag.is_empty() {
+                if let Err(error) = write_atomic(&format!("{cache}.etag"), response.etag.as_bytes())
+                {
+                    self.log_tagged(
+                        common::LogLevel::Warn,
+                        "router",
+                        format!("rule-set {tag} etag cache write failed: {error}"),
+                    );
+                }
+            }
+        }
+        if self.host().cache_file_exists() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            self.host().cache_save_rule_set(
+                tag,
+                &adapter::SavedBinary {
+                    hash: if path.is_some() {
+                        common::md5_hash(&response.body)
+                    } else {
+                        [0; 16]
+                    },
+                    content: if path.is_some() {
+                        Vec::new()
+                    } else {
+                        response.body.clone()
+                    },
+                    last_updated_unix: now,
+                    last_etag: response.etag.clone(),
+                    url_hash: common::sha256_hash(url.as_bytes()).to_vec(),
+                },
+            );
+        }
+        self.install_rule_set(
+            tag,
+            RuleSetState {
+                rules,
+                etag: response.etag,
+                loaded: true,
+                last_updated: Some(std::time::SystemTime::now()),
+            },
+        )?;
+        self.update_rule_set_find_process_level();
+        Ok(())
+    }
+}
