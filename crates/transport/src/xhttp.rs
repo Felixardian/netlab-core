@@ -2327,6 +2327,18 @@ fn placed_uplink_data(
     }
 }
 
+/// Server-side packet-up payload cap (hub.go:
+/// scMaxEachPostBytes.To, default 1_000_000; over -> 413).
+/// Collecting without it buffered an unbounded POST body
+/// (and up to sc_max_buffered_posts of them) in memory.
+fn max_each_post_bytes(options: &XHttpOptions) -> usize {
+    if options.sc_max_each_post_bytes.1 > 0 {
+        options.sc_max_each_post_bytes.1 as usize
+    } else {
+        1_000_000
+    }
+}
+
 /// Create a session (GET stream-down): register it for upload
 /// legs, hand the handler its duplex stream, return the
 /// download read half. None = a live session already owns
@@ -2654,19 +2666,38 @@ async fn xhttp_serve_h1(
         if let Some(seq) = seq {
             // packet-up: collect body, deliver in seq order,
             // then serve the next POST on this connection.
+            let limit = max_each_post_bytes(options);
             let mut body = placed_data.unwrap_or_default();
+            let mut overflow = body.len() > limit;
             if body.is_empty() {
                 let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 let sink_collected = collected.clone();
+                let overflow_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let sink_overflow = overflow_flag.clone();
                 pump_body(&mut stream, &headers, leftover, move |data| {
                     let collected = sink_collected.clone();
+                    let overflow_flag = sink_overflow.clone();
                     async move {
-                        collected.lock().unwrap().extend_from_slice(&data);
+                        let mut collected = collected.lock().unwrap();
+                        if collected.len() + data.len() > limit {
+                            overflow_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return false;
+                        }
+                        collected.extend_from_slice(&data);
                         true
                     }
                 })
                 .await;
+                overflow = overflow_flag.load(std::sync::atomic::Ordering::Relaxed);
                 body = collected.lock().unwrap().clone();
+            }
+            if overflow {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+                return Ok(());
             }
             if deliver_packet(&session_state, seq, body).await.is_err() {
                 remove_session(&key);
@@ -2942,19 +2973,34 @@ async fn xhttp_handle_h2_request(
     if let Some(seq) = seq {
         // packet-up: collect the DATA body, deliver in seq
         // order, answer 200 on the same stream.
+        let limit = max_each_post_bytes(options);
         let mut packet = placed_data.unwrap_or_default();
+        let mut overflow = packet.len() > limit;
         if packet.is_empty() {
             let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let sink_collected = collected.clone();
+            let overflow_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sink_overflow = overflow_flag.clone();
             pump_body_h2(body, move |data| {
                 let collected = sink_collected.clone();
+                let overflow_flag = sink_overflow.clone();
                 async move {
-                    collected.lock().unwrap().extend_from_slice(&data);
+                    let mut collected = collected.lock().unwrap();
+                    if collected.len() + data.len() > limit {
+                        overflow_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return false;
+                    }
+                    collected.extend_from_slice(&data);
                     true
                 }
             })
             .await;
+            overflow = overflow_flag.load(std::sync::atomic::Ordering::Relaxed);
             packet = collected.lock().unwrap().clone();
+        }
+        if overflow {
+            h2_respond_status(&mut respond, http::StatusCode::PAYLOAD_TOO_LARGE);
+            return;
         }
         if deliver_packet(&session_state, seq, packet).await.is_err() {
             remove_session(&key);
@@ -3218,19 +3264,34 @@ async fn xhttp_handle_h3_request(
     if let Some(seq) = seq {
         // packet-up: collect the DATA body, deliver in seq
         // order, answer 200 on the same stream.
+        let limit = max_each_post_bytes(options);
         let mut packet = placed_data.unwrap_or_default();
+        let mut overflow = packet.len() > limit;
         if packet.is_empty() {
             let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let sink_collected = collected.clone();
+            let overflow_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sink_overflow = overflow_flag.clone();
             pump_body_h3(recv, move |data| {
                 let collected = sink_collected.clone();
+                let overflow_flag = sink_overflow.clone();
                 async move {
-                    collected.lock().unwrap().extend_from_slice(&data);
+                    let mut collected = collected.lock().unwrap();
+                    if collected.len() + data.len() > limit {
+                        overflow_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return false;
+                    }
+                    collected.extend_from_slice(&data);
                     true
                 }
             })
             .await;
+            overflow = overflow_flag.load(std::sync::atomic::Ordering::Relaxed);
             packet = collected.lock().unwrap().clone();
+        }
+        if overflow {
+            h3_respond_status(&mut send, http::StatusCode::PAYLOAD_TOO_LARGE).await;
+            return;
         }
         if deliver_packet(&session_state, seq, packet).await.is_err() {
             remove_session(&key);
@@ -3280,7 +3341,7 @@ async fn xhttp_handle_h3_request(
 mod version_tests {
     use super::{
         apply_browser_headers, decide_http_version, effective_version, lookup_session,
-        extract_session_seq, placed_uplink_data, register_session, remove_session, session_key,
+        extract_session_seq, max_each_post_bytes, placed_uplink_data, register_session, remove_session, session_key,
         stream_up_padding,
         uplink_data_headers, XHttpVersion,
     };
@@ -3485,6 +3546,19 @@ mod version_tests {
         let (session, seq) = extract_session_seq(&options, "/xh", "/xh/abc/7", "", &[]).unwrap();
         assert_eq!(session.as_deref(), Some("abc"));
         assert_eq!(seq, Some(7));
+    }
+
+    #[test]
+    fn packet_post_cap_default_and_configured() {
+        // F-X3: hub.go cap is scMaxEachPostBytes.To with a
+        // 1_000_000 default.
+        let options = option::XHttpOptions::default();
+        assert_eq!(max_each_post_bytes(&options), 1_000_000);
+        let options = option::XHttpOptions {
+            sc_max_each_post_bytes: (100, 200),
+            ..Default::default()
+        };
+        assert_eq!(max_each_post_bytes(&options), 200);
     }
 
     #[test]
