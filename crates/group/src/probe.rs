@@ -121,7 +121,7 @@ pub fn member_bucket(manager: &GroupManager, member: &str) -> String {
 /// literals keep brackets in the Host header, userinfo
 /// becomes Basic auth, invalid ports/hosts error instead of
 /// silently dialing the default port.
-pub(crate) struct ProbeUrl {
+pub struct ProbeUrl {
     pub scheme: String,
     pub host: String,
     pub port: u16,
@@ -130,7 +130,7 @@ pub(crate) struct ProbeUrl {
     pub authorization: Option<String>,
 }
 
-pub(crate) fn parse_probe_url(url: &str) -> Result<ProbeUrl, CoreError> {
+pub fn parse_probe_url(url: &str) -> Result<ProbeUrl, CoreError> {
     let (scheme_raw, rest) = url
         .split_once("://")
         .ok_or_else(|| msg(format!("invalid urltest url: {url}")))?;
@@ -492,7 +492,7 @@ pub(crate) fn probe_head_request(parsed: &ProbeUrl) -> String {
 /// and P384/P521 included. The rustls aws-lc-rs provider
 /// supplies the MLKEM hybrid key share; P521 comes from the
 /// transport crate's p521 group.
-pub(crate) fn probe_tls_options() -> TlsOptions {
+pub fn probe_tls_options() -> TlsOptions {
     TlsOptions {
         enabled: true,
         alpn: Vec::new(),
@@ -511,7 +511,7 @@ pub(crate) fn probe_tls_options() -> TlsOptions {
 /// status must be 2xx; body is de-chunked when
 /// `Transfer-Encoding: chunked`, else taken as-is
 /// (Content-Length / close-delimited), capped 256 KiB.
-pub(crate) fn parse_fetch_response(raw: &[u8]) -> Result<String, CoreError> {
+pub fn parse_fetch_response(raw: &[u8]) -> Result<String, CoreError> {
     let head_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -566,7 +566,107 @@ pub(crate) fn parse_fetch_response(raw: &[u8]) -> Result<String, CoreError> {
         }
         body.to_vec()
     };
-    String::from_utf8(decoded).map_err(|_| msg("read: response body is not UTF-8"))
+    // Lossy: some domestic IP services answer in GBK; the
+    // ASCII fields (the IP itself) survive replacement,
+    // strict UTF-8 rejected the whole response.
+    Ok(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+/// Whether `raw` already holds a complete fetch response:
+/// head terminator plus, for chunked bodies, the terminal
+/// chunk, or for Content-Length bodies, that many bytes.
+/// Close-delimited bodies are only complete at EOF (the
+/// caller also stops there). Reading to EOF alone hung
+/// until the fetch timeout whenever the exit kept the
+/// connection open despite `Connection: close` (proxies
+/// that do not propagate FIN promptly).
+pub fn fetch_response_complete(raw: &[u8]) -> bool {
+    let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).to_ascii_lowercase();
+    let body = &raw[head_end + 4..];
+    if head.contains("transfer-encoding:") && head.contains("chunked") {
+        // Walk chunks; complete only at the terminal 0 chunk.
+        let mut rest = body;
+        loop {
+            let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
+                return false;
+            };
+            let size_text = String::from_utf8_lossy(&rest[..line_end]);
+            let Ok(size) =
+                usize::from_str_radix(size_text.trim().split(';').next().unwrap_or(""), 16)
+            else {
+                return true; // malformed: let parse report it
+            };
+            rest = &rest[line_end + 2..];
+            if size == 0 {
+                return true;
+            }
+            if rest.len() < size + 2 {
+                return false;
+            }
+            rest = &rest[size + 2..];
+        }
+    }
+    for line in head.lines() {
+        if let Some(value) = line.strip_prefix("content-length:") {
+            if let Ok(length) = value.trim().parse::<usize>() {
+                return body.len() >= length;
+            }
+        }
+    }
+    false
+}
+
+/// One HTTP/1.1 GET over an already-dialed (and TLS-wrapped
+/// for https) stream; returns the decoded body. Shared by
+/// the selector fetch and the routed fetch.
+pub async fn fetch_http_get(
+    stream: &mut common::BoxStream,
+    parsed: &ProbeUrl,
+) -> Result<String, CoreError> {
+    let auth = parsed
+        .authorization
+        .as_ref()
+        .map(|a| format!("Authorization: {a}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\n{auth}User-Agent: sing-box\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        parsed.path_query, parsed.host_header
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| msg(format!("write: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| msg(format!("write: {e}")))?;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if fetch_response_complete(&raw) {
+            break;
+        }
+        let n = match stream.read(&mut chunk).await {
+            Ok(n) => n,
+            // Peer closed without TLS close_notify after the
+            // full response (rustls UnexpectedEof): parse what
+            // arrived instead of failing the fetch.
+            Err(_) if fetch_response_complete(&raw) => break,
+            Err(e) => return Err(msg(format!("read: {e}"))),
+        };
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.len() > 512 * 1024 {
+            return Err(msg("read: response too large"));
+        }
+    }
+    let _ = stream.shutdown().await;
+    parse_fetch_response(&raw)
 }
 
 /// force=false freshness (urlTestBatch.test): history
@@ -1224,44 +1324,25 @@ impl GroupManager {
                     .map_err(|e| msg(format!("tls: {e}")))?;
                 stream = wrapped;
             }
-            let auth = parsed
-                .authorization
-                .as_ref()
-                .map(|a| format!("Authorization: {a}\r\n"))
-                .unwrap_or_default();
-            let request = format!(
-                "GET {} HTTP/1.1\r\nHost: {}\r\n{auth}User-Agent: sing-box\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-                parsed.path_query, parsed.host_header
-            );
-            stream
-                .write_all(request.as_bytes())
-                .await
-                .map_err(|e| msg(format!("write: {e}")))?;
-            stream
-                .flush()
-                .await
-                .map_err(|e| msg(format!("write: {e}")))?;
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                let n = stream
-                    .read(&mut chunk)
-                    .await
-                    .map_err(|e| msg(format!("read: {e}")))?;
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&chunk[..n]);
-                if raw.len() > 512 * 1024 {
-                    return Err(msg("read: response too large"));
-                }
-            }
-            let _ = stream.shutdown().await;
-            parse_fetch_response(&raw)
+            fetch_http_get(&mut stream, &parsed).await
         };
-        tokio::time::timeout(timeout, fetch)
+        let result = tokio::time::timeout(timeout, fetch)
             .await
-            .map_err(|_| msg("fetch: timeout"))?
+            .map_err(|_| msg("fetch: timeout"))?;
+        if let Err(error) = &result {
+            // Host is the public IP-echo service the client
+            // asked for; phase/class only, no leaf/node name.
+            self.log_tagged(
+                common::LogLevel::Warn,
+                "fetch",
+                format!(
+                    "fetchViaOutbound {} failed: {}",
+                    parsed.host,
+                    probe_error_summary(&error.to_string())
+                ),
+            );
+        }
+        result
     }
 
     /// One urlTest pass (common/urltest/urltest.go urlTest):
@@ -1520,6 +1601,17 @@ mod probe_diag_tests {
         let error = b"HTTP/1.1 503 Nope\r\nContent-Length: 2\r\n\r\n{}";
         assert!(parse_fetch_response(error).is_err());
         assert!(parse_fetch_response(b"garbage").is_err());
+        // GBK body (domestic IP services): ASCII IP survives.
+        let gbk = b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\n{\"ip\":\"1.2.3.4\xc9\xee\"}";
+        assert!(parse_fetch_response(gbk).unwrap().contains("1.2.3.4"));
+        // Completeness: no EOF needed once CL/chunked done.
+        assert!(fetch_response_complete(plain));
+        assert!(!fetch_response_complete(&plain[..plain.len() - 1]));
+        assert!(fetch_response_complete(chunked));
+        assert!(!fetch_response_complete(&chunked[..chunked.len() - 5]));
+        assert!(!fetch_response_complete(
+            b"HTTP/1.1 200 OK\r\n\r\nclose-delimited"
+        ));
     }
 
     #[test]

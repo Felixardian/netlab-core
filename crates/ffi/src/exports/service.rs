@@ -260,6 +260,28 @@ pub(crate) unsafe fn impl_fetch_via_outbound(
     })
 }
 
+/// SBR extension: GET `url` through the actual route
+/// rules, returning the body. Status-card exit-IP query:
+/// a domestic IP-echo domain follows the domestic rule
+/// exit, a foreign one the foreign rule exit.
+pub(crate) unsafe fn impl_fetch_routed(
+    service: *mut SbService,
+    url: *const c_char,
+    out_body: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let url = match cstr_to_string(url) {
+        Ok(url) => url,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_running_engine(service, err_out, out_body, |engine, handle| {
+        let body = handle
+            .block_on(engine.fetch_routed(&url))
+            .map_err(|e| e.to_string())?;
+        Ok(Some(body))
+    })
+}
+
 /// libbox `CommandClient.SetClashMode`. Unknown modes error
 /// explicitly here (the clashmode manager itself no-ops).
 pub(crate) unsafe fn impl_set_clash_mode(

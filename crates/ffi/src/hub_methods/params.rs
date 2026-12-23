@@ -74,6 +74,7 @@ pub(super) fn allowed_params(method: &str) -> Option<&'static [&'static str]> {
             "is_constrained",
         ],
         "service.updateHostEnvironment" => &["service", "environment_json"],
+        "service.fetchRouted" => &["service", "url"],
         "service.fetchViaOutbound" => &["service", "outbound", "url"],
         "service.urlTest" => &["service", "group"],
         "service.writeLog" => &["service", "level", "message"],

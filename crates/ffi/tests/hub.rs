@@ -144,12 +144,14 @@ fn hub_hello_and_protocol_errors() {
         .iter()
         .map(|m| m.as_str().unwrap())
         .collect();
-    // 89 former sbffi_* functions + 7 hub-native methods
+    // 89 former sbffi_* functions + 8 hub-native methods
     // (core.hello, events.watch/unwatch, tun.adoptFd,
-    // tun.releaseFd, service.logs, service.fetchViaOutbound).
-    assert_eq!(methods.len(), 96, "{methods:?}");
+    // tun.releaseFd, service.logs, service.fetchViaOutbound,
+    // service.fetchRouted).
+    assert_eq!(methods.len(), 97, "{methods:?}");
     for expected in [
         "service.create",
+        "service.fetchRouted",
         "service.fetchViaOutbound",
         "service.urlTest",
         "ui.addConfigNodes",

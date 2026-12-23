@@ -214,8 +214,53 @@ impl Engine {
         url: &str,
     ) -> Result<String, CoreError> {
         self.group
-            .fetch_via_member(outbound, url, std::time::Duration::from_secs(15))
+            .fetch_via_member(outbound, url, std::time::Duration::from_secs(8))
             .await
+    }
+
+    /// GET `url` through the actual route rules (SBR
+    /// status-card exit-IP query): a domestic IP-echo domain
+    /// follows the domestic rule exit, a foreign one the
+    /// foreign rule exit, exactly as app traffic would.
+    /// Unlike fetch_via_outbound no selector is forced.
+    pub async fn fetch_routed(self: &Arc<Self>, url: &str) -> Result<String, CoreError> {
+        let parsed = group::probe::parse_probe_url(url)?;
+        let fetch = async {
+            let target = Target {
+                host: parsed.host.clone(),
+                port: parsed.port,
+                network: "tcp".into(),
+                inbound: String::new(),
+                meta: Default::default(),
+            };
+            let mut stream = self
+                .dial(&target)
+                .await
+                .map_err(|e| msg(format!("dial: {e}")))?;
+            if parsed.scheme == "https" {
+                let tls = group::probe::probe_tls_options();
+                let (wrapped, _) = tls::tls::tls_wrap_alpn(stream, &tls, &parsed.host)
+                    .await
+                    .map_err(|e| msg(format!("tls: {e}")))?;
+                stream = wrapped;
+            }
+            group::probe::fetch_http_get(&mut stream, &parsed).await
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(8), fetch)
+            .await
+            .map_err(|_| msg("fetch: timeout"))?;
+        if let Err(error) = &result {
+            self.log_tagged(
+                common::LogLevel::Warn,
+                "fetch",
+                format!(
+                    "fetchRouted {} failed: {}",
+                    parsed.host,
+                    group::probe_error_summary(&error.to_string())
+                ),
+            );
+        }
+        result
     }
 
     pub fn manual_delays(&self, group_tag: &str) -> HashMap<String, u16> {
