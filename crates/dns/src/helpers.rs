@@ -44,12 +44,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 /// Signed badoption.Duration for DNS timeout fields: official
 /// accepts negative values (Go time.ParseDuration). Returns
 /// (is_negative, magnitude); malformed input was already
-/// rejected at option parse time.
-pub fn parse_signed_timeout(s: &str) -> Option<(bool, Duration)> {
-    let trimmed = s.trim();
-    let magnitude = common::parse_signed_duration(trimmed)?;
-    Some((trimmed.starts_with('-') && !magnitude.is_zero(), magnitude))
-}
+pub use common::parse_signed_timeout;
 
 /// 162: UDP receive size from request OPT UDP Size
 /// (default/clamp 512..=65535), never unconditional 65535.

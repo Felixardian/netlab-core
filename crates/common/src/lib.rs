@@ -6,6 +6,9 @@ pub mod buffer_profile;
 pub mod cert_options;
 pub mod config_options;
 pub mod dialer;
+pub mod dns_cache_key;
+pub mod dns_message;
+pub mod dns_query_ctx;
 pub mod egress_schedule;
 pub mod endpoint_options;
 pub mod error;
@@ -116,6 +119,21 @@ pub fn base64_encode(data: &[u8]) -> String {
 }
 
 pub use dialer::{BindAddress, DialerOptions};
+/// rejected at option parse time.
+pub fn parse_signed_timeout(s: &str) -> Option<(bool, std::time::Duration)> {
+    let trimmed = s.trim();
+    let magnitude = parse_signed_duration(trimmed)?;
+    Some((trimmed.starts_with('-') && !magnitude.is_zero(), magnitude))
+}
+
+pub use dns_cache_key::{cache_capacity, parse_persistent_cache_key, CacheKey};
+pub use dns_message::{
+    decode_name, encode_name, try_encode_name, validate_svcb_rdata, Edns, Message, Question,
+    Record, TYPE_A, TYPE_AAAA, TYPE_CNAME,
+};
+pub use dns_query_ctx::{
+    OwnedQueryCtx, QueryCtx, ResponseChecker, RESPONSE_REJECTED, RESPONSE_REJECTED_CACHED,
+};
 pub use packet::{
     channel_pair, BoxFuture, ConnectedPacket, DatagramTransport, PacketConn, PacketConnection,
 };

@@ -102,7 +102,7 @@ pub(crate) async fn start_resolved_inner(
                 let tag = tag.clone();
                 runtime::spawn_scoped(async move {
                     let _permit = _permit;
-                    let Ok(query) = dns::Message::decode(&packet) else {
+                    let Ok(query) = common::Message::decode(&packet) else {
                         return;
                     };
                     if let Ok(response) = engine.host().dns_exchange(&query, &tag).await {
@@ -128,7 +128,7 @@ pub(crate) async fn start_resolved_inner(
                 if stream.read_exact(&mut packet).await.is_err() {
                     return;
                 }
-                let Ok(query) = dns::Message::decode(&packet) else {
+                let Ok(query) = common::Message::decode(&packet) else {
                     return;
                 };
                 match engine.host().dns_exchange(&query, &tag).await {

@@ -18,10 +18,6 @@ platform = { path = "../platform", package = "sing-box-platform" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 tls = { path = "../tls", package = "sing-box-tls" }
 http_client = { path = "../http-client", package = "sing-box-http-client" }
-# DNS message codec + cache-key/record types only
-# (stateless); DNS router state is consumed through
-# the ServiceHost narrow contract, never held.
-dns = { path = "../dns", package = "sing-box-dns" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }

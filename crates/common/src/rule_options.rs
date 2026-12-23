@@ -7,7 +7,6 @@
 //! parsing returns message text; callers wrap it.
 
 use crate::{DomainResolver, HttpClientRef, RejectMethod, RouteOptionsFields, TlsOptions};
-use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 fn invalid(msg: impl Into<String>) -> String {

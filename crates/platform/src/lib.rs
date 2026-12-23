@@ -39,6 +39,7 @@ pub use egress::{
     classify_egress, classify_in, egress_class_alive, egress_prefixes, egress_snapshot,
     interface_addresses, is_global_unicast, select_source_address, EgressPrefix, InterfaceAddress,
 };
+pub use neighbor::interface_name_by_index;
 pub use platform::{
     auto_detect_interface, bind_interface, bind_to_interface, clear_socket_protector_if,
     default_interface, default_mark, format_os_error, host_interfaces, interface_for_type,

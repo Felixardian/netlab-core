@@ -551,7 +551,7 @@ pub(crate) async fn handle_derp_http(
             let domain = domain.clone();
             let mut addrs: Vec<String> = Vec::new();
             for qtype in [1u16, 28] {
-                let query = dns::Message::query(0, &domain, qtype);
+                let query = common::Message::query(0, &domain, qtype);
                 if let Ok(response) = engine.host().dns_exchange(&query, "derp").await {
                     for record in &response.answers {
                         if let Some(ip) = record.ip() {

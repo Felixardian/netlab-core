@@ -16,7 +16,6 @@ md-5 = { workspace = true }
 sha2 = { workspace = true }
 http = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 ml-kem = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

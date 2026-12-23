@@ -806,7 +806,7 @@ impl DnsRouter {
     ) -> Result<Option<ResolvedLinkInfo>, CoreError> {
         // loadResolvedLinkScope: unknown interface or one
         // of our own TUN interfaces drops the link.
-        let Some(interface_name) = interface_name_by_index(index) else {
+        let Some(interface_name) = platform::interface_name_by_index(index) else {
             return Ok(None);
         };
         if self.my_interface_names().contains(&interface_name) {

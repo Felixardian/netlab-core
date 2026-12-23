@@ -137,9 +137,9 @@ pub trait ServiceHost: Send + Sync {
     fn dns_restore_fakeip(&self, map: HashMap<String, String>, next4: u32, next6: u128) -> usize;
     fn dns_restore_dns_cache(
         &self,
-        key: dns::CacheKey,
+        key: common::CacheKey,
         expiry: Instant,
-        message: dns::Message,
+        message: common::Message,
         capacity: usize,
     );
     fn dns_optimistic_window(&self) -> Option<Duration>;
@@ -227,16 +227,16 @@ pub trait ServiceHost: Send + Sync {
     ) -> Result<String, CoreError>;
     fn dns_exchange<'a>(
         &'a self,
-        query: &'a dns::Message,
+        query: &'a common::Message,
         inbound: &'a str,
-    ) -> BoxFuture<'a, Result<dns::Message, CoreError>>;
+    ) -> BoxFuture<'a, Result<common::Message, CoreError>>;
     /// UI DNS query (Phase 3g-2): exchange with the full
     /// query context (forced server, cache bypass).
     fn dns_exchange_ctx<'a>(
         &'a self,
-        query: &'a dns::Message,
-        ctx: &'a dns::QueryCtx<'a>,
-    ) -> BoxFuture<'a, Result<dns::Message, CoreError>>;
+        query: &'a common::Message,
+        ctx: &'a common::QueryCtx<'a>,
+    ) -> BoxFuture<'a, Result<common::Message, CoreError>>;
     fn resolve_http_client(
         &self,
         reference: &Option<common::HttpClientRef>,

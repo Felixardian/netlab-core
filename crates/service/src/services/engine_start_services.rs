@@ -385,10 +385,10 @@ impl ServiceManager {
                 {
                     continue;
                 }
-                let Ok(message) = dns::Message::decode(&raw) else {
+                let Ok(message) = common::Message::decode(&raw) else {
                     continue;
                 };
-                let Some(key) = dns::parse_persistent_cache_key(&bucket, &qname, qtype) else {
+                let Some(key) = common::parse_persistent_cache_key(&bucket, &qname, qtype) else {
                     continue;
                 };
                 let expiry = if expire > now {
@@ -402,7 +402,7 @@ impl ServiceManager {
                     key,
                     expiry,
                     message,
-                    dns::cache_capacity(self.options.dns.cache_capacity),
+                    common::cache_capacity(self.options.dns.cache_capacity),
                 );
             }
         }

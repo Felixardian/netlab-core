@@ -45,7 +45,7 @@ use crate::ui::{
 };
 use common::RuleAction;
 use common::{msg, CoreError, Target};
-use dns::{Message, QueryCtx, Record};
+use common::{Message, QueryCtx, Record};
 use serde_json::{json, Map, Value};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};

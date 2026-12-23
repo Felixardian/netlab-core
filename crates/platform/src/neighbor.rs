@@ -104,3 +104,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Interface name for an ifindex (official
+/// InterfaceFinder.ByIndex), from /sys/class/net/*/ifindex.
+/// None for index <= 0 or an unknown index.
+pub fn interface_name_by_index(index: i32) -> Option<String> {
+    if index <= 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir("/sys/class/net").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let found = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok());
+        if found == Some(index) {
+            return Some(name);
+        }
+    }
+    None
+}
