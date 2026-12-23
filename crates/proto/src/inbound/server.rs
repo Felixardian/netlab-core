@@ -4354,8 +4354,11 @@ mod tests {
             head.extend_from_slice(&chunk[..n]);
         }
         let (mut app, _) = accept.await.unwrap().unwrap();
-        let mut header = vec![0x82u8, 127];
+        // Client frames must be masked (RFC 6455 5.1);
+        // declared length is budget-rejected from the header.
+        let mut header = vec![0x82u8, 0xFF];
         header.extend_from_slice(&u64::MAX.to_be_bytes());
+        header.extend_from_slice(&[0, 0, 0, 0]);
         client_side.write_all(&header).await.unwrap();
         let mut buf = [0u8; 1];
         let n = tokio::time::timeout(std::time::Duration::from_secs(5), app.read(&mut buf))
