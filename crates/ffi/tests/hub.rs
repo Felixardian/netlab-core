@@ -40,7 +40,7 @@ impl Client {
         let sender = Box::into_raw(Box::new(sender));
         // SAFETY: callbacks + user_data per contract.
         let session =
-            unsafe { sbffi_hub_open_callback(deliver, sender as *mut c_void, Some(release)) };
+            unsafe { sbffi_hub_open_callback(Some(deliver), sender as *mut c_void, Some(release)) };
         assert_ne!(session, 0);
         Client {
             session,
@@ -687,7 +687,7 @@ fn hub_receiver_may_reenter_hub_send() {
     // SAFETY: callbacks + user_data per contract.
     let session = unsafe {
         sbffi_hub_open_callback(
-            reentrant_deliver,
+            Some(reentrant_deliver),
             state as *mut c_void,
             Some(reentrant_release),
         )
@@ -781,8 +781,9 @@ fn hub_slow_receiver_blocks_only_its_own_session() {
         released: released.clone(),
     }));
     // SAFETY: callbacks + user_data per contract.
-    let session =
-        unsafe { sbffi_hub_open_callback(slow_deliver, state as *mut c_void, Some(slow_release)) };
+    let session = unsafe {
+        sbffi_hub_open_callback(Some(slow_deliver), state as *mut c_void, Some(slow_release))
+    };
     assert_ne!(session, 0);
     let hello =
         json!({"jsonrpc": "2.0", "id": 1, "method": "core.hello", "params": {}}).to_string();

@@ -1160,10 +1160,10 @@ pub unsafe extern "C" fn sbffi_ui_generate_capture_ca(
     err_out: *mut *mut c_char,
 ) -> i32 {
     let params = json!({"public_key_der_base64": shim_bytes(public_key_der, public_key_len)});
-    let ctx = CallCtx {
-        capture_sign: Some((sign, user_data as usize)),
-        ..Default::default()
-    };
+    // Removed method (E13): sign/user_data are ignored,
+    // dispatch always errors with the removal message.
+    let _ = (sign, user_data);
+    let ctx = CallCtx::default();
     let result = dispatch("ui.generateCaptureCa", &params, &ctx);
     shim_string_out(result, out, err_out)
 }

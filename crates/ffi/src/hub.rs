@@ -162,8 +162,8 @@ pub(crate) type HubResult = Result<Value, HubError>;
 /// (None for the deprecated C shim calling dispatch directly)
 /// plus the raw pointers only the shim can supply (service /
 /// task handles it was handed as C pointers, the per-create
-/// platform callbacks struct, the capture signer and script
-/// notification handler function pointers). Hub hosts pass
+/// platform callbacks struct and the script notification
+/// handler function pointer). Hub hosts pass
 /// handle ids in params and register the platform host once.
 #[derive(Default)]
 pub(crate) struct CallCtx {
@@ -171,7 +171,6 @@ pub(crate) struct CallCtx {
     pub(crate) raw_service: usize,
     pub(crate) raw_task: usize,
     pub(crate) platform_callbacks: Option<SbPlatformCallbacks>,
-    pub(crate) capture_sign: Option<(Option<SbCaptureSignFn>, usize)>,
     pub(crate) script_handler: Option<(Option<SbScriptNotificationFn>, usize)>,
 }
 
@@ -1185,6 +1184,7 @@ pub(crate) fn reserve_handle_id() -> u64 {
     registry.next
 }
 
+#[cfg(test)]
 pub(crate) fn register_handle(ptr: usize, kind: HandleKind) -> u64 {
     let id = reserve_handle_id();
     register_handle_with_id(ptr, kind, id);

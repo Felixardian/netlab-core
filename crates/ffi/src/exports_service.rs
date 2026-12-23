@@ -7,7 +7,9 @@ use super::*;
 /// Create a service from config JSON (libbox `NewCommandServer`
 /// plus config). `callbacks` may be NULL (no platform). The
 /// config is validated now; the engine starts on
-/// `sbffi_service_start`.
+/// `sbffi_service_start`. Test-only wrapper: dispatch
+/// uses the with_code form for error mapping (E15).
+#[cfg(test)]
 pub(crate) unsafe fn impl_service_create(
     config: *const c_char,
     callbacks: *const SbPlatformCallbacks,

@@ -1585,10 +1585,6 @@ fn finish_started_at(code: i32, value: i64, err: *mut c_char) -> HubResult {
     }
 }
 
-fn finish_task(code: i32, ptr: usize, err: *mut c_char, kind: HandleKind) -> HubResult {
-    finish_task_reserved(code, ptr, err, kind, reserve_handle_id())
-}
-
 /// Register a just-created task under an id reserved
 /// before creation, so the task (a rule-set update starts
 /// fetching inside create) is never reachable through a
