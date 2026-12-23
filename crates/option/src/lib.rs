@@ -2408,10 +2408,7 @@ pub(crate) const SS_METHODS: &[&str] = &[
     "xchacha20",
 ];
 
-pub fn parse_signed_duration(s: &str) -> Option<std::time::Duration> {
-    // Magnitude only; sign handled by caller via the leading '-'.
-    parse_duration(s.trim().strip_prefix('-').unwrap_or(s.trim()))
-}
+pub use common::parse_signed_duration;
 
 pub use common::parse_duration;
 

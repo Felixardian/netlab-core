@@ -350,12 +350,12 @@ impl DnsRouter {
                     break;
                 }
                 let result = if link.dns_over_tls {
-                    let remote = option::RemoteDns {
+                    let remote = common::RemoteDns {
                         server: ip.to_string(),
                         server_port: Some(*port),
                         detour: None,
                         domain_resolver: None,
-                        tls: Some(option::TlsOptions {
+                        tls: Some(common::TlsOptions {
                             enabled: true,
                             server_name: Some(server_name.clone()),
                             ..Default::default()

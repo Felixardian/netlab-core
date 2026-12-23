@@ -48,7 +48,7 @@ impl DnsRouter {
         } else {
             "inet4_range"
         };
-        let (base, prefix) = match option::parse_cidr(range) {
+        let (base, prefix) = match common::parse_cidr(range) {
             Some((base, prefix, is_v6)) if is_v6 == want_v6 => {
                 if bits - prefix < 2 {
                     return Err(msg(format!("{name} must have at least 2 host bits")));

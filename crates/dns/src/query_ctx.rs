@@ -162,7 +162,7 @@ impl OwnedQueryCtx {
             server_log_tag: ctx.server_log_tag.clone(),
         }
     }
-    pub fn with_options(&self, options: &option::DnsActionOptions) -> Self {
+    pub fn with_options(&self, options: &common::DnsActionOptions) -> Self {
         Self {
             inbound: self.inbound.clone(),
             server: self.server.clone(),

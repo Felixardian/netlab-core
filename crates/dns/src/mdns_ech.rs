@@ -191,7 +191,7 @@ impl DnsRouter {
     pub async fn fetch_ech_config_list(
         self: &Arc<Self>,
         query_name: &str,
-        resolver: Option<&option::DomainResolver>,
+        resolver: Option<&common::DomainResolver>,
         inbound: &str,
     ) -> Result<Vec<u8>, CoreError> {
         let name = query_name.trim_end_matches('.').to_string();
@@ -275,7 +275,7 @@ impl DnsRouter {
 
     /// The outbound's domain_resolver (dialer options), for the
     /// ECH query handler installed around dial_leaf.
-    pub fn domain_resolver_for(&self, tag: &str) -> Option<option::DomainResolver> {
+    pub fn domain_resolver_for(&self, tag: &str) -> Option<common::DomainResolver> {
         self.ctx().domain_resolver_for(tag)
     }
 

@@ -1,0 +1,840 @@
+//! Route/DNS rule + rule-set declarations
+//! (option/route.go, option/rule.go, option/rule_dns.go,
+//! option/rule_set.go, option/dns.go). Sunk from option
+//! (Builder convergence B7): dns/route domains consume
+//! the stable types from common; option parses JSON into
+//! them and re-exports the old paths. Headless-rule
+//! parsing returns message text; callers wrap it.
+
+use crate::{DomainResolver, HttpClientRef, RejectMethod, RouteOptionsFields, TlsOptions};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+fn invalid(msg: impl Into<String>) -> String {
+    msg.into()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DnsOptions {
+    pub servers: Vec<DnsServer>,
+    pub rules: Vec<DnsRule>,
+    pub final_server: Option<String>,
+    pub strategy: Option<String>,
+    pub timeout: Option<String>,
+    pub disable_cache: bool,
+    /// Deprecated upstream (dns/router.go only reports it):
+    /// the cache key always contains the transport tag, so
+    /// this is parsed and ignored.
+    pub independent_cache: bool,
+    pub cache_capacity: Option<u32>,
+    /// option/dns.go RawDNSOptions.reverse_mapping.
+    pub reverse_mapping: bool,
+    /// DNSClientOptions.disable_expire: cache entries never expire.
+    pub disable_expire: bool,
+    /// DNSClientOptions.optimistic (bool or {enabled, timeout}).
+    pub optimistic: bool,
+    pub optimistic_timeout: Option<String>,
+    /// DNSClientOptions.client_subnet (EDNS ECS prefix).
+    pub client_subnet: Option<String>,
+    pub default_reject_rcode: Option<u16>,
+    pub allow_resolver_discovery: bool,
+    pub round_robin_cache: bool,
+    pub min_cache_ttl: u32,
+    pub max_cache_ttl: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DnsServer {
+    pub tag: String,
+    pub kind: DnsServerKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum DnsServerKind {
+    Udp(RemoteDns),
+    Tcp(RemoteDns),
+    Tls(RemoteDns),
+    Https {
+        remote: RemoteDns,
+        path: Option<String>,
+        method: Option<String>,
+        headers: Vec<(String, String)>,
+    },
+    /// DNS over QUIC (constant/dns.go DNSTypeQUIC, ALPN "doq",
+    /// default port 853; dns/transport/quic/quic.go).
+    Quic(RemoteDns),
+    /// DNS over HTTP/3 (DNSTypeHTTP3, ALPN "h3", port 443;
+    /// dns/transport/quic/http3.go).
+    H3 {
+        remote: RemoteDns,
+        path: Option<String>,
+        method: Option<String>,
+        headers: Vec<(String, String)>,
+    },
+    Local {
+        detour: Option<String>,
+        prefer_go: bool,
+        neighbor_domain: Vec<String>,
+    },
+    /// DHCP-discovered servers (option/dns.go
+    /// DHCPDNSServerOptions: LocalDNSServerOptions + interface).
+    /// Runtime: dns/transport/dhcp (DISCOVER -> OFFER DNS/search
+    /// options, then UDP exchange to the discovered servers).
+    Dhcp {
+        interface: Option<String>,
+        detour: Option<String>,
+        prefer_go: bool,
+        neighbor_domain: Vec<String>,
+    },
+    /// mDNS (MDNSDNSServerOptions: LocalDNSServerOptions +
+    /// listable interface). Runtime: dns/transport/mdns
+    /// (multicast query to 224.0.0.251/ff02::fb:5353 per usable
+    /// interface, merged answers).
+    Mdns {
+        interface: Vec<String>,
+        detour: Option<String>,
+        prefer_go: bool,
+        neighbor_domain: Vec<String>,
+    },
+    /// Endpoint-bound servers (tailscale/ikev2/openconnect/
+    /// openvpn/sstp): queries go through the endpoint to the
+    /// resolvers pushed by the VPN server (SSTP: IPCP DNS).
+    Endpoint {
+        type_name: String,
+        endpoint: Option<String>,
+        accept_default_resolvers: bool,
+        accept_search_domain: bool,
+    },
+    /// systemd-resolved service (option/resolved.go
+    /// ResolvedDNSServerOptions).
+    Resolved {
+        service: String,
+        accept_default_resolvers: bool,
+    },
+    Hosts {
+        path: Vec<String>,
+        predefined: Vec<(String, HostsPredefined)>,
+    },
+    FakeIp {
+        inet4_range: Option<String>,
+        inet6_range: Option<String>,
+    },
+    /// SBR/reF1nd extension (not in official sing-box).
+    Group {
+        servers: Vec<String>,
+    },
+}
+
+/// Hosts predefined value (option/dns.go
+/// HostsDNSPredefinedValue): a string is either one IP
+/// address or an alias domain resolved recursively; an
+/// array is IP addresses only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostsPredefined {
+    Addresses(Vec<String>),
+    Domain(String),
+}
+
+impl DnsServerKind {
+    /// Official type name (`constant/dns.go`).
+    pub fn type_name(&self) -> &str {
+        match self {
+            DnsServerKind::Udp(_) => "udp",
+            DnsServerKind::Tcp(_) => "tcp",
+            DnsServerKind::Tls(_) => "tls",
+            DnsServerKind::Https { .. } => "https",
+            DnsServerKind::Quic(_) => "quic",
+            DnsServerKind::H3 { .. } => "h3",
+            DnsServerKind::Local { .. } => "local",
+            DnsServerKind::Dhcp { .. } => "dhcp",
+            DnsServerKind::Mdns { .. } => "mdns",
+            DnsServerKind::Endpoint { type_name, .. } => type_name,
+            DnsServerKind::Hosts { .. } => "hosts",
+            DnsServerKind::FakeIp { .. } => "fakeip",
+            DnsServerKind::Group { .. } => "group",
+            DnsServerKind::Resolved { .. } => "resolved",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteDns {
+    pub server: String,
+    pub server_port: Option<u16>,
+    pub detour: Option<String>,
+    pub domain_resolver: Option<DomainResolver>,
+    /// Full option.OutboundTLSOptions (option/dns.go
+    /// RemoteTLSDNSServerOptions embeds
+    /// OutboundTLSOptionsContainer; D5). Only the
+    /// tls/https/quic/h3 transports carry it; udp/tcp have
+    /// no `tls` field upstream and reject it at parse.
+    pub tls: Option<TlsOptions>,
+    pub dialer: crate::DialerOptions,
+}
+
+impl RemoteDns {
+    /// Configured `tls.server_name`, if non-empty (the DoH
+    /// Host fallback in dns/transport/https.go NewHTTPS /
+    /// quic/http3.go NewHTTP3 uses the TLS server name, not
+    /// certificate_server_name).
+    pub fn tls_server_name(&self) -> Option<&str> {
+        self.tls
+            .as_ref()
+            .and_then(|tls| tls.server_name.as_deref())
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Effective client TLS options for one DNS transport
+    /// (dns/transport/tls.go NewTLS, https.go NewHTTPS,
+    /// quic/quic.go NewQUIC, quic/http3.go NewHTTP3):
+    /// `enabled` is forced true even when the config omits
+    /// `tls` or sets `enabled:false`; ALPN defaults apply
+    /// only when the user configured none (https:
+    /// h2+http/1.1, quic: doq, tls: none), except h3 which
+    /// forces `h3` over any user ALPN (`force_alpn`).
+    pub fn effective_tls(&self, default_alpn: &[&str], force_alpn: bool) -> TlsOptions {
+        let mut tls = self.tls.clone().unwrap_or_default();
+        tls.enabled = true;
+        // common/tls std_client.go: empty server_name falls
+        // back to the server address.
+        if tls.server_name.as_deref() == Some("") {
+            tls.server_name = None;
+        }
+        if force_alpn || tls.alpn.is_empty() {
+            tls.alpn = default_alpn.iter().map(|proto| proto.to_string()).collect();
+        }
+        tls
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DnsRule {
+    Default {
+        conditions: Box<Conditions>,
+        /// Response-binding conditions (option/rule_dns.go
+        /// RawDefaultDNSRule match_response / ip_accept_any /
+        /// response_*), kept out of the shared `Conditions`
+        /// because they match against an evaluated response,
+        /// not the query metadata.
+        response: DnsResponseMatch,
+        /// DNSRuleAction.race (option/rule_action.go): a final
+        /// action that commits as soon as its bound response
+        /// arrives and matches, ahead of earlier armed rules.
+        race: bool,
+        action: DnsAction,
+    },
+    Logical {
+        mode: String,
+        rules: Vec<DnsRule>,
+        invert: bool,
+        race: bool,
+        action: DnsAction,
+    },
+}
+
+impl DnsRule {
+    pub fn action(&self) -> &DnsAction {
+        match self {
+            DnsRule::Default { action, .. } | DnsRule::Logical { action, .. } => action,
+        }
+    }
+    pub fn race(&self) -> bool {
+        match self {
+            DnsRule::Default { race, .. } | DnsRule::Logical { race, .. } => *race,
+        }
+    }
+    /// Evaluate tags this rule binds via `match_response`
+    /// (route/rule/rule_dns.go MatchResponseTags; logical rules
+    /// collect their sub-rules', deduplicated).
+    pub fn match_response_tags(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        self.collect_response_tags(&mut tags);
+        tags
+    }
+    fn collect_response_tags(&self, tags: &mut Vec<String>) {
+        match self {
+            DnsRule::Default { response, .. } => {
+                if let Some(Some(tag)) = &response.match_response {
+                    if !tags.contains(tag) {
+                        tags.push(tag.clone());
+                    }
+                }
+            }
+            DnsRule::Logical { rules, .. } => {
+                for rule in rules {
+                    rule.collect_response_tags(tags);
+                }
+            }
+        }
+    }
+    /// Whether this rule binds the anonymous evaluated
+    /// response (`match_response: true`, MatchResponseAnonymous).
+    pub fn match_response_anonymous(&self) -> bool {
+        match self {
+            DnsRule::Default { response, .. } => {
+                matches!(response.match_response, Some(None))
+            }
+            DnsRule::Logical { rules, .. } => rules.iter().any(DnsRule::match_response_anonymous),
+        }
+    }
+    pub fn has_response_bindings(&self) -> bool {
+        self.match_response_anonymous() || !self.match_response_tags().is_empty()
+    }
+}
+
+/// Response-match fields of a default DNS rule
+/// (option/rule_dns.go RawDefaultDNSRule).
+#[derive(Debug, Clone, Default)]
+pub struct DnsResponseMatch {
+    /// `match_response`: `None` = disabled, `Some(None)` =
+    /// anonymous evaluated response, `Some(Some(tag))` = the
+    /// tagged evaluate result (DNSRuleMatchResponse).
+    pub match_response: Option<Option<String>>,
+    /// `ip_accept_any`: the bound response carries at least
+    /// one address (rule_item_ip_accept_any.go).
+    pub ip_accept_any: bool,
+    /// option/dns_record.go DNSRCode: unbounded int, compared
+    /// directly (out-of-range values simply never match).
+    pub response_rcode: Option<i64>,
+    /// Expected records in zone-file string form
+    /// (DNSRecordOptions), matched with IsDuplicate semantics.
+    pub response_answer: Vec<String>,
+    pub response_ns: Vec<String>,
+    pub response_extra: Vec<String>,
+}
+
+impl DnsResponseMatch {
+    pub fn is_enabled(&self) -> bool {
+        self.match_response.is_some()
+    }
+    pub fn tag(&self) -> Option<&str> {
+        self.match_response.as_ref().and_then(|tag| tag.as_deref())
+    }
+    /// dns/router.go hasResponseMatchFields: response
+    /// records only; ip_accept_any is an address-filter
+    /// field (legacy-needed without match_response).
+    pub fn has_response_fields(&self) -> bool {
+        self.response_rcode.is_some()
+            || !self.response_answer.is_empty()
+            || !self.response_ns.is_empty()
+            || !self.response_extra.is_empty()
+    }
+}
+
+/// AbstractDNSRouteActionOptions (option/rule_action.go).
+#[derive(Debug, Clone, Default)]
+pub struct DnsActionOptions {
+    /// AbstractDNSRouteActionOptions.strategy: applied to the
+    /// raw exchange (dns/client.go strategy rejection + HTTPS
+    /// hint stripping) and, in legacy mode, to Lookup family
+    /// selection. `None` = as_is.
+    pub strategy: Option<String>,
+    pub timeout: Option<String>,
+    pub disable_cache: bool,
+    pub disable_optimistic_cache: bool,
+    pub rewrite_ttl: Option<u32>,
+    pub client_subnet: Option<String>,
+    pub remove_client_subnet: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum DnsAction {
+    Route {
+        server: Option<String>,
+        speculative: bool,
+        options: DnsActionOptions,
+    },
+    /// Evaluate via a server and continue matching; the response
+    /// feeds later response-based conditions and `respond`
+    /// (dns/router.go launchDNSEvaluate).
+    Evaluate {
+        server: Option<String>,
+        tag: Option<String>,
+        speculative: bool,
+        options: DnsActionOptions,
+    },
+    /// Return the evaluated response (dns/router.go).
+    Respond,
+    /// Non-terminal query options for later actions.
+    RouteOptions { options: DnsActionOptions },
+    /// option/rule_action.go DNSRejectActionOptions: method
+    /// default (REFUSED reply, or `rcode` when set) / drop; the
+    /// route-only `reply` method is unknown here.
+    Reject {
+        method: RejectMethod,
+        no_drop: bool,
+        rcode: Option<u16>,
+    },
+    Predefined {
+        rcode: Option<u16>,
+        answer: Vec<String>,
+        ns: Vec<String>,
+        extra: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Route {
+    pub rules: Vec<Rule>,
+    pub rule_sets: Vec<RuleSet>,
+    pub final_outbound: Option<String>,
+    pub default_domain_resolver: Option<DomainResolver>,
+    pub find_process: bool,
+    /// option/route.go AutoDetectInterface: egress dials bind to /
+    /// are protected on the host default interface.
+    pub auto_detect_interface: bool,
+    /// DefaultInterface: egress sockets bind to this interface
+    /// (SO_BINDTODEVICE on Linux/Android).
+    pub default_interface: Option<String>,
+    /// DefaultMark (FwMark): SO_MARK on egress sockets
+    /// (Linux/Android).
+    pub default_mark: u32,
+    /// DefaultHTTPClient: tag of the http_clients entry used by
+    /// remote providers/rule-sets without their own http_client.
+    pub default_http_client: Option<String>,
+    /// FindNeighbor: resolve source MAC/hostname from the
+    /// neighbor table / DHCP leases for source_mac_address /
+    /// source_hostname conditions.
+    pub find_neighbor: bool,
+    pub dhcp_lease_files: Vec<String>,
+    pub default_network_strategy: Option<String>,
+    pub default_network_type: Vec<String>,
+    pub default_fallback_network_type: Vec<String>,
+    pub default_fallback_delay: Option<std::time::Duration>,
+    pub default_domain_match_strategy: Option<String>,
+    pub geoip: Option<GeoDbOptions>,
+    pub geosite: Option<GeoDbOptions>,
+    pub override_android_vpn: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GeoDbOptions {
+    pub path: Option<String>,
+    pub download_url: Option<String>,
+    pub download_detour: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Rule {
+    Default {
+        conditions: Box<Conditions>,
+        action: RuleAction,
+    },
+    Logical {
+        mode: String,
+        rules: Vec<Rule>,
+        invert: bool,
+        action: RuleAction,
+    },
+}
+
+impl Rule {
+    pub fn action(&self) -> &RuleAction {
+        match self {
+            Rule::Default { action, .. } | Rule::Logical { action, .. } => action,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuleAction {
+    Route {
+        outbound: String,
+        options: RouteOptionsFields,
+    },
+    /// Non-terminal: set route options, keep matching
+    /// (option/rule_action.go RouteOptionsActionOptions).
+    RouteOptions {
+        options: RouteOptionsFields,
+    },
+    /// Bypass (option/rule_action.go BypassOptions =
+    /// RouteActionOptions): with an outbound it is terminal and
+    /// routes there (in TUN pre-match the flow bypasses the stack
+    /// toward that outbound/endpoint); without one, normal
+    /// matching continues (route/route.go matchRule) and only
+    /// TUN pre-match returns PreMatchBypass.
+    Bypass {
+        outbound: Option<String>,
+        options: RouteOptionsFields,
+    },
+    /// Non-terminal: sniff protocol/domain, keep matching
+    /// (option/rule_action.go RouteActionSniff; common/sniff).
+    Sniff {
+        sniffers: Vec<String>,
+        timeout: Option<String>,
+    },
+    /// Non-terminal: replace an IP destination with the sniffed
+    /// domain, keep matching (route/route.go
+    /// actionSniffOverrideDestination).
+    SniffOverrideDestination,
+    Reject {
+        method: RejectMethod,
+        no_drop: bool,
+    },
+    HijackDns,
+    /// Non-terminal: resolve destination domain, keep matching
+    /// (option/rule_action.go RouteActionResolve; official
+    /// route_only routes by the resolved IPs while forwarding
+    /// the destination domain to proxies that support it;
+    /// SBR match_only fills CacheIPs for ip matching without
+    /// replacing the dial destination).
+    Resolve {
+        route_only: bool,
+        server: Option<String>,
+        timeout: Option<String>,
+        strategy: Option<String>,
+        disable_cache: bool,
+        disable_optimistic_cache: bool,
+        rewrite_ttl: Option<u32>,
+        client_subnet: Option<String>,
+        match_only: bool,
+    },
+}
+
+impl Default for RuleAction {
+    fn default() -> Self {
+        RuleAction::Reject {
+            method: RejectMethod::Default,
+            no_drop: false,
+        }
+    }
+}
+
+/// Parse route, collecting problems instead of aborting the
+/// whole section: one bad field (e.g. a rule-set
+/// update_interval) must not drop every rule-set definition,
+/// which made validation cascade into misleading
+/// "dns rule references unknown rule-set" errors for sets that
+/// are in fact defined. Salvaged rule-sets keep reference
+/// validation accurate; the config still fails on the real
+/// problem(s).
+
+/// Shared match conditions (option/rule.go RawDefaultRule +
+/// option/rule_set.go DefaultHeadlessRule + option/rule_dns.go
+/// RawDefaultDNSRule union). Empty vec / false / None = condition
+/// absent. All present conditions must match (AND), `invert` negates.
+#[derive(Debug, Clone, Default)]
+pub struct Conditions {
+    pub inbound: Vec<String>,
+    pub ip_version: Option<u8>,
+    pub network: Vec<String>,
+    pub auth_user: Vec<String>,
+    pub protocol: Vec<String>,
+    pub client: Vec<String>,
+    pub domain: Vec<String>,
+    pub domain_suffix: Vec<String>,
+    pub domain_keyword: Vec<String>,
+    pub domain_regex: Vec<String>,
+    /// SBR extension (option/rule.go DomainIsECH).
+    pub domain_is_ech: bool,
+    pub source_ip_cidr: Vec<String>,
+    pub source_ip_is_private: bool,
+    pub ip_cidr: Vec<String>,
+    pub ip_is_private: bool,
+    pub source_port: Vec<u16>,
+    pub source_port_range: Vec<String>,
+    pub port: Vec<u16>,
+    pub port_range: Vec<String>,
+    pub process_name: Vec<String>,
+    pub process_path: Vec<String>,
+    pub process_path_regex: Vec<String>,
+    pub package_name: Vec<String>,
+    pub package_name_regex: Vec<String>,
+    pub user: Vec<String>,
+    pub user_id: Vec<i32>,
+    /// Official route rule: single string; SBR: listable. Stored list.
+    pub clash_mode: Vec<String>,
+    pub network_type: Vec<String>,
+    pub network_is_expensive: bool,
+    pub network_is_constrained: bool,
+    pub wifi_ssid: Vec<String>,
+    pub wifi_bssid: Vec<String>,
+    /// option/rule.go + option/rule_dns.go GatewayMACAddress
+    /// (beta.4): default-route gateway MACs. Route/DNS rules
+    /// only — headless rules do not carry it upstream.
+    pub gateway_mac_address: Vec<String>,
+    pub source_mac_address: Vec<String>,
+    pub source_hostname: Vec<String>,
+    pub rule_set: Vec<String>,
+    pub rule_set_ip_cidr_match_source: bool,
+    /// DNS-rule-only (option/rule_dns.go
+    /// RuleSetIPCIDRAcceptEmpty): destination ip_cidr items
+    /// inside the referenced rule-set match when no address
+    /// is available. Forces legacy DNS mode.
+    pub rule_set_ip_cidr_accept_empty: bool,
+    /// SRS binary carried an ip_cidr item (IPSet != nil)
+    /// even when it expands to zero ranges; metadata
+    /// ContainsIPCIDRRule counts it. Not a JSON field.
+    pub ip_set_present: bool,
+    pub query_type: Vec<u16>,
+    pub invert: bool,
+    /// AdGuard domain rules recovered from SRS binary rule-sets
+    /// (option/rule_set.go AdGuardDomain, not a JSON field).
+    pub adguard_domain: Vec<String>,
+    /// interface_address / network_interface_address /
+    /// default_interface_address prefixes by key ("" = default).
+    /// Only populated from SRS binary; JSON form errors explicitly.
+    pub interface_address: BTreeMap<String, Vec<String>>,
+    pub network_interface_address: BTreeMap<String, Vec<String>>,
+    pub default_interface_address: Vec<String>,
+    pub preferred_by: Vec<String>,
+    pub dns_server_address: BTreeMap<String, Vec<String>>,
+    pub dns_search_domain: BTreeMap<String, Vec<String>>,
+    pub domain_match_strategy: Option<String>,
+    pub geoip: Vec<String>,
+    pub geosite: Vec<String>,
+    pub source_geoip: Vec<String>,
+}
+
+impl Conditions {
+    /// route/rule/rule_set.go ContainsNonIPCIDRRule: a
+    /// headless rule is IP-only when only ip_cidr / IPSet /
+    /// invert are set; any other condition makes it non-IP.
+    pub fn has_non_ip_cidr_fields(&self) -> bool {
+        let mut probe = self.clone();
+        probe.ip_cidr.clear();
+        probe.ip_set_present = false;
+        probe.invert = false;
+        // DNS-rule-only flag, never set on headless rules.
+        probe.rule_set_ip_cidr_accept_empty = false;
+        format!("{probe:?}") != format!("{:?}", Conditions::default())
+    }
+    pub fn is_empty(&self) -> bool {
+        let mut empty = self.clone();
+        empty.invert = false;
+        format!("{empty:?}") == format!("{:?}", Conditions::default())
+    }
+}
+
+/// Condition keys accepted in route rules (option/rule.go).
+pub const ROUTE_CONDITION_KEYS: &[&str] = &[
+    "inbound",
+    "ip_version",
+    "network",
+    "auth_user",
+    "protocol",
+    "client",
+    "domain",
+    "domain_suffix",
+    "domain_keyword",
+    "domain_regex",
+    "domain_is_ech",
+    "domain_match_strategy",
+    "geosite",
+    "source_geoip",
+    "geoip",
+    "source_ip_cidr",
+    "source_ip_is_private",
+    "ip_cidr",
+    "ip_is_private",
+    "source_port",
+    "source_port_range",
+    "port",
+    "port_range",
+    "process_name",
+    "process_path",
+    "process_path_regex",
+    "package_name",
+    "package_name_regex",
+    "user",
+    "user_id",
+    "clash_mode",
+    "network_type",
+    "network_is_expensive",
+    "network_is_constrained",
+    "wifi_ssid",
+    "wifi_bssid",
+    "interface_address",
+    "network_interface_address",
+    "default_interface_address",
+    "gateway_mac_address",
+    "source_mac_address",
+    "source_hostname",
+    "preferred_by",
+    "dns_server_address",
+    "dns_search_domain",
+    "rule_set",
+    "rule_set_ip_cidr_match_source",
+    "rule_set_ipcidr_match_source",
+    "invert",
+];
+
+/// Condition keys accepted in headless (rule-set) rules
+/// (option/rule_set.go DefaultHeadlessRule).
+pub const HEADLESS_CONDITION_KEYS: &[&str] = &[
+    "query_type",
+    "network",
+    "domain",
+    "domain_suffix",
+    "domain_keyword",
+    "domain_regex",
+    "source_ip_cidr",
+    "ip_cidr",
+    "source_port",
+    "source_port_range",
+    "port",
+    "port_range",
+    "process_name",
+    "process_path",
+    "process_path_regex",
+    "package_name",
+    "package_name_regex",
+    "network_type",
+    "network_is_expensive",
+    "network_is_constrained",
+    "wifi_ssid",
+    "wifi_bssid",
+    "network_interface_address",
+    "default_interface_address",
+    "invert",
+];
+
+/// Condition keys accepted in DNS rules (option/rule_dns.go).
+pub const DNS_CONDITION_KEYS: &[&str] = &[
+    "inbound",
+    "ip_version",
+    "query_type",
+    "query_client_subnet",
+    "query_dnssec",
+    "network",
+    "auth_user",
+    "protocol",
+    "domain",
+    "domain_suffix",
+    "domain_keyword",
+    "domain_regex",
+    "source_ip_cidr",
+    "source_ip_is_private",
+    "source_port",
+    "source_port_range",
+    "port",
+    "port_range",
+    "process_name",
+    "process_path",
+    "process_path_regex",
+    "package_name",
+    "package_name_regex",
+    "user",
+    "user_id",
+    "outbound",
+    "clash_mode",
+    "network_type",
+    "network_is_expensive",
+    "network_is_constrained",
+    "wifi_ssid",
+    "wifi_bssid",
+    "interface_address",
+    "network_interface_address",
+    "default_interface_address",
+    "gateway_mac_address",
+    "source_mac_address",
+    "source_hostname",
+    "preferred_by",
+    "dns_server_address",
+    "dns_search_domain",
+    "rule_set",
+    "rule_set_ip_cidr_match_source",
+    "rule_set_ipcidr_match_source",
+    "match_response",
+    "ip_cidr",
+    "ip_is_private",
+    "ip_accept_any",
+    "response_rcode",
+    "response_answer",
+    "response_ns",
+    "response_extra",
+    "geosite",
+    "source_geoip",
+    "geoip",
+    "rule_set_ip_cidr_accept_empty",
+    "invert",
+];
+
+/// Fields modeled but not yet matchable; present-and-nonempty errors
+/// listing all of them (never silently ignored).
+pub const UNMATCHABLE_KEYS: &[&str] = &[
+    "query_client_subnet",
+    "query_dnssec",
+    "match_response",
+    "ip_accept_any",
+    "response_rcode",
+    "response_answer",
+    "response_ns",
+    "response_extra",
+];
+
+pub fn parse_port_range(s: &str) -> Option<(u16, u16)> {
+    let (start, end) = s.split_once(':')?;
+    let start: u16 = if start.is_empty() {
+        0
+    } else {
+        start.parse().ok()?
+    };
+    let end: u16 = if end.is_empty() {
+        65535
+    } else {
+        end.parse().ok()?
+    };
+    (start <= end).then_some((start, end))
+}
+
+#[derive(Debug, Clone)]
+pub enum HeadlessRule {
+    Default(Box<Conditions>),
+    Logical {
+        mode: String,
+        rules: Vec<HeadlessRule>,
+        invert: bool,
+    },
+}
+
+impl HeadlessRule {
+    pub fn is_valid(&self) -> bool {
+        match self {
+            HeadlessRule::Default(c) => !c.is_empty(),
+            HeadlessRule::Logical { rules, .. } => {
+                !rules.is_empty() && rules.iter().all(HeadlessRule::is_valid)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RuleSetKind {
+    Inline {
+        rules: Vec<HeadlessRule>,
+    },
+    Local {
+        path: String,
+        format: String,
+    },
+    Remote {
+        url: String,
+        /// SBR extension: local cache file path.
+        path: Option<String>,
+        initial_path: Option<String>,
+        download_detour: Option<String>,
+        http_client: Option<HttpClientRef>,
+        update_interval: Option<std::time::Duration>,
+        format: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleSet {
+    pub tags: Vec<String>,
+    pub kind: RuleSetKind,
+}
+
+pub fn default_format(path: &str) -> Option<&'static str> {
+    // option/rule_set.go ruleSetDefaultFormat: extension of the URL
+    // path (query stripped).
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    if path.ends_with(".json") {
+        Some("source")
+    } else if path.ends_with(".srs") {
+        Some("binary")
+    } else {
+        None
+    }
+}

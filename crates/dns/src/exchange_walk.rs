@@ -737,14 +737,14 @@ impl DnsRouter {
         &self,
         query: &Message,
         rule_index: usize,
-        method: option::RejectMethod,
+        method: common::RejectMethod,
         no_drop: bool,
         rcode: Option<u16>,
     ) -> Result<Message, CoreError> {
         let method = self
             .ctx()
             .reject_effective_method("dns", rule_index, method, no_drop);
-        if method == option::RejectMethod::Drop {
+        if method == common::RejectMethod::Drop {
             return Err(msg("dns: query dropped by reject rule"));
         }
         // dns/router.go dnsRejectResponse: default reject

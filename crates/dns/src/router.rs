@@ -17,20 +17,20 @@ use std::sync::Weak;
 
 /// Route conditions matcher injected by the engine
 /// (route/rule conditions_match). Typed here because
-/// `option::Conditions` is a configuration type and adapter
+/// `common::Conditions` is a configuration type and adapter
 /// must not depend on option (Phase 1b); the dns crate
 /// already carries the transitional option dependency.
 /// DNS and Route never hold each other's state: matching
 /// crosses only this callback and the adapter contract.
-pub type ConditionsMatcher = Arc<dyn Fn(&option::Conditions, &Target, bool) -> bool + Send + Sync>;
+pub type ConditionsMatcher = Arc<dyn Fn(&common::Conditions, &Target, bool) -> bool + Send + Sync>;
 
 /// DNS router: rule pipeline, transports, cache and fakeip
 /// state for one engine instance (official dns.Router +
 /// dns.Client state, plus the SBR/reF1nd group server).
 pub struct DnsRouter {
-    /// dns options (option::DnsOptions), cloned at engine
+    /// dns options (common::DnsOptions), cloned at engine
     /// construction; options are immutable after construct.
-    pub options: option::DnsOptions,
+    pub options: common::DnsOptions,
     /// TUN inbound interface names from the config
     /// (my-interface exclusion for mdns/local-resolved).
     pub tun_interface_names: Vec<String>,
@@ -57,7 +57,7 @@ pub struct DnsRouter {
 
 impl DnsRouter {
     pub fn new(
-        options: option::DnsOptions,
+        options: common::DnsOptions,
         tun_interface_names: Vec<String>,
         dns_rule_uuids: Vec<String>,
         dns_rule_disabled: Vec<AtomicBool>,
@@ -110,7 +110,7 @@ impl DnsRouter {
     /// Route conditions matching via the injected matcher.
     pub fn conditions_match(
         &self,
-        conditions: &option::Conditions,
+        conditions: &common::Conditions,
         target: &Target,
         match_source: bool,
     ) -> bool {

@@ -24,144 +24,15 @@
 //! requires it (route/router.go findProcessLevel).
 
 use crate::*;
+pub use common::{
+    parse_port_range, Conditions, DnsAction, DnsActionOptions, DnsOptions, DnsResponseMatch,
+    DnsRule, DnsServer, DnsServerKind, GeoDbOptions, HeadlessRule, HostsPredefined, RemoteDns,
+    Route, Rule, RuleAction, RuleSet, RuleSetKind, DNS_CONDITION_KEYS, HEADLESS_CONDITION_KEYS,
+    ROUTE_CONDITION_KEYS, UNMATCHABLE_KEYS,
+};
 pub use common::{RejectMethod, RouteOptionsFields};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Default)]
-pub struct Route {
-    pub rules: Vec<Rule>,
-    pub rule_sets: Vec<RuleSet>,
-    pub final_outbound: Option<String>,
-    pub default_domain_resolver: Option<DomainResolver>,
-    pub find_process: bool,
-    /// option/route.go AutoDetectInterface: egress dials bind to /
-    /// are protected on the host default interface.
-    pub auto_detect_interface: bool,
-    /// DefaultInterface: egress sockets bind to this interface
-    /// (SO_BINDTODEVICE on Linux/Android).
-    pub default_interface: Option<String>,
-    /// DefaultMark (FwMark): SO_MARK on egress sockets
-    /// (Linux/Android).
-    pub default_mark: u32,
-    /// DefaultHTTPClient: tag of the http_clients entry used by
-    /// remote providers/rule-sets without their own http_client.
-    pub default_http_client: Option<String>,
-    /// FindNeighbor: resolve source MAC/hostname from the
-    /// neighbor table / DHCP leases for source_mac_address /
-    /// source_hostname conditions.
-    pub find_neighbor: bool,
-    pub dhcp_lease_files: Vec<String>,
-    pub default_network_strategy: Option<String>,
-    pub default_network_type: Vec<String>,
-    pub default_fallback_network_type: Vec<String>,
-    pub default_fallback_delay: Option<std::time::Duration>,
-    pub default_domain_match_strategy: Option<String>,
-    pub geoip: Option<GeoDbOptions>,
-    pub geosite: Option<GeoDbOptions>,
-    pub override_android_vpn: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct GeoDbOptions {
-    pub path: Option<String>,
-    pub download_url: Option<String>,
-    pub download_detour: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub enum Rule {
-    Default {
-        conditions: Box<Conditions>,
-        action: RuleAction,
-    },
-    Logical {
-        mode: String,
-        rules: Vec<Rule>,
-        invert: bool,
-        action: RuleAction,
-    },
-}
-
-impl Rule {
-    pub fn action(&self) -> &RuleAction {
-        match self {
-            Rule::Default { action, .. } | Rule::Logical { action, .. } => action,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum RuleAction {
-    Route {
-        outbound: String,
-        options: RouteOptionsFields,
-    },
-    /// Non-terminal: set route options, keep matching
-    /// (option/rule_action.go RouteOptionsActionOptions).
-    RouteOptions {
-        options: RouteOptionsFields,
-    },
-    /// Bypass (option/rule_action.go BypassOptions =
-    /// RouteActionOptions): with an outbound it is terminal and
-    /// routes there (in TUN pre-match the flow bypasses the stack
-    /// toward that outbound/endpoint); without one, normal
-    /// matching continues (route/route.go matchRule) and only
-    /// TUN pre-match returns PreMatchBypass.
-    Bypass {
-        outbound: Option<String>,
-        options: RouteOptionsFields,
-    },
-    /// Non-terminal: sniff protocol/domain, keep matching
-    /// (option/rule_action.go RouteActionSniff; common/sniff).
-    Sniff {
-        sniffers: Vec<String>,
-        timeout: Option<String>,
-    },
-    /// Non-terminal: replace an IP destination with the sniffed
-    /// domain, keep matching (route/route.go
-    /// actionSniffOverrideDestination).
-    SniffOverrideDestination,
-    Reject {
-        method: RejectMethod,
-        no_drop: bool,
-    },
-    HijackDns,
-    /// Non-terminal: resolve destination domain, keep matching
-    /// (option/rule_action.go RouteActionResolve; official
-    /// route_only routes by the resolved IPs while forwarding
-    /// the destination domain to proxies that support it;
-    /// SBR match_only fills CacheIPs for ip matching without
-    /// replacing the dial destination).
-    Resolve {
-        route_only: bool,
-        server: Option<String>,
-        timeout: Option<String>,
-        strategy: Option<String>,
-        disable_cache: bool,
-        disable_optimistic_cache: bool,
-        rewrite_ttl: Option<u32>,
-        client_subnet: Option<String>,
-        match_only: bool,
-    },
-}
-
-impl Default for RuleAction {
-    fn default() -> Self {
-        RuleAction::Reject {
-            method: RejectMethod::Default,
-            no_drop: false,
-        }
-    }
-}
-
-/// Parse route, collecting problems instead of aborting the
-/// whole section: one bad field (e.g. a rule-set
-/// update_interval) must not drop every rule-set definition,
-/// which made validation cascade into misleading
-/// "dns rule references unknown rule-set" errors for sets that
-/// are in fact defined. Salvaged rule-sets keep reference
-/// validation accurate; the config still fails on the real
-/// problem(s).
 pub(crate) fn parse_route(v: &Value, problems: &mut Vec<String>) -> Route {
     match parse_route_inner(v) {
         Ok(route) => route,

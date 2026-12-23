@@ -20,6 +20,7 @@ pub mod netns_options;
 pub mod packet;
 pub mod proto_options;
 pub mod route_types;
+pub mod rule_options;
 pub mod session_gate;
 pub mod stream;
 pub mod tls_options;
@@ -34,6 +35,12 @@ pub use addr::{
     socks_udp_decode, socks_udp_encode, socksaddr, split_host_port, HostEnvironment, Target,
     TargetMeta, UdpAddr,
 };
+
+pub fn parse_signed_duration(s: &str) -> Option<std::time::Duration> {
+    // Magnitude only; sign handled by caller via the leading '-'.
+    parse_duration(s.trim().strip_prefix('-').unwrap_or(s.trim()))
+}
+
 pub use buffer_profile::{BufferProfile, ProfileParams};
 pub use cert_options::{
     AcmeDns01Options, CertificateProvider, CertificateProviderRef, SecretString,
@@ -106,6 +113,12 @@ pub use proto_options::{
     Hy2Realm, Masquerade, NamedUser, SsDestination, User,
 };
 pub use route_types::{RejectMethod, RouteOptionsFields};
+pub use rule_options::{
+    default_format, parse_port_range, Conditions, DnsAction, DnsActionOptions, DnsOptions,
+    DnsResponseMatch, DnsRule, DnsServer, DnsServerKind, GeoDbOptions, HeadlessRule,
+    HostsPredefined, RemoteDns, Route, Rule, RuleAction, RuleSet, RuleSetKind, DNS_CONDITION_KEYS,
+    HEADLESS_CONDITION_KEYS, ROUTE_CONDITION_KEYS, UNMATCHABLE_KEYS,
+};
 pub use tls_options::{
     normalize_tls_handshake_timeout, rand_bytes, resolve_tls_handshake_timeout, CertificateOptions,
     DomainResolver, EchOptions, InboundRealityOptions, InboundTlsOptions, QuicOptions,

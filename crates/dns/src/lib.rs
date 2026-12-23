@@ -102,7 +102,7 @@
 //! SO_BINDTODEVICE via the dialer bind_interface.
 
 use common::{msg, CoreError, Target};
-use option::{DnsAction, DnsRule, DnsServerKind, HostsPredefined, RemoteDns};
+use common::{DnsAction, DnsRule, DnsServerKind, HostsPredefined, RemoteDns};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

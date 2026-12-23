@@ -1071,7 +1071,7 @@ impl DnsRouter {
                 server_port: Some(port),
                 detour: None,
                 domain_resolver: None,
-                tls: Some(option::TlsOptions {
+                tls: Some(common::TlsOptions {
                     enabled: true,
                     server_name: Some(server_name),
                     ..Default::default()

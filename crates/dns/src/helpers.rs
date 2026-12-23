@@ -38,7 +38,7 @@ pub fn rand_id() -> u16 {
 
 pub fn parse_duration(s: &str) -> Option<Duration> {
     // Single central parser (option): Go units plus d/w/y.
-    option::parse_duration(s)
+    common::parse_duration(s)
 }
 
 /// Signed badoption.Duration for DNS timeout fields: official
@@ -47,7 +47,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 /// rejected at option parse time.
 pub fn parse_signed_timeout(s: &str) -> Option<(bool, Duration)> {
     let trimmed = s.trim();
-    let magnitude = option::parse_signed_duration(trimmed)?;
+    let magnitude = common::parse_signed_duration(trimmed)?;
     Some((trimmed.starts_with('-') && !magnitude.is_zero(), magnitude))
 }
 

@@ -339,7 +339,7 @@ impl DnsRouter {
         self: &Arc<Self>,
         query: &Message,
         tag: &str,
-        server: &option::DnsServer,
+        server: &common::DnsServer,
         ctx: &QueryCtx<'_>,
         key: &CacheKey,
         cacheable: bool,
