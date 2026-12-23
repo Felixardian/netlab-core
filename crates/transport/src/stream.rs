@@ -68,7 +68,8 @@ async fn read_http_head(stream: &mut BoxStream) -> Result<(String, Vec<u8>), Cor
             let head = String::from_utf8_lossy(&buf[..pos + 4]).into_owned();
             return Ok((head, buf[pos + 4..].to_vec()));
         }
-        if buf.len() > 64 * 1024 {
+        // F-TR5: official http.DefaultMaxHeaderBytes (1MiB).
+        if buf.len() > 1024 * 1024 {
             return Err(msg("transport: HTTP response head too large"));
         }
     }
