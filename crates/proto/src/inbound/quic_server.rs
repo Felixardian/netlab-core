@@ -825,6 +825,92 @@ impl QpackPeer {
     }
 }
 
+/// Masquerade file mode (official http.FileServer):
+/// percent-decoded path, directory serves index.html or a
+/// listing, symlink escape outside the root is refused.
+/// Returns (status, content-type, body).
+fn masquerade_file(directory: &str, path: &str) -> (u16, &'static str, Vec<u8>) {
+    fn percent_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(hex) = u8::from_str_radix(&value[i + 1..i + 3], 16)
+            {
+                out.push(hex);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    let decoded = percent_decode(path.split('?').next().unwrap_or(path));
+    let rel = decoded.trim_start_matches('/');
+    if rel.split('/').any(|part| part == "..") {
+        return (404, "text/plain; charset=utf-8", Vec::new());
+    }
+    let root = std::path::Path::new(directory);
+    let Ok(root_canonical) = root.canonicalize() else {
+        return (404, "text/plain; charset=utf-8", Vec::new());
+    };
+    let target = root.join(rel);
+    let Ok(canonical) = target.canonicalize() else {
+        return (404, "text/plain; charset=utf-8", Vec::new());
+    };
+    if !canonical.starts_with(&root_canonical) {
+        return (404, "text/plain; charset=utf-8", Vec::new());
+    }
+    if canonical.is_dir() {
+        let index = canonical.join("index.html");
+        if let Ok(content) = std::fs::read(&index) {
+            return (200, "text/html; charset=utf-8", content);
+        }
+        // Go FileServer directory listing.
+        let mut entries: Vec<String> = Vec::new();
+        if let Ok(read_dir) = std::fs::read_dir(&canonical) {
+            for entry in read_dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let suffix = if entry.path().is_dir() { "/" } else { "" };
+                entries.push(format!("<li><a href=\"{name}{suffix}\">{name}{suffix}</a></li>"));
+            }
+        }
+        entries.sort();
+        let body = format!(
+            "<!doctype html><meta name=\"viewport\" content=\"width=device-width\"><pre>{}</pre>",
+            entries.join("\n")
+        );
+        return (200, "text/html; charset=utf-8", body.into_bytes());
+    }
+    match std::fs::read(&canonical) {
+        Ok(content) => {
+            let content_type = match canonical
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "html" | "htm" => "text/html; charset=utf-8",
+                "css" => "text/css; charset=utf-8",
+                "js" => "text/javascript; charset=utf-8",
+                "json" => "application/json",
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "svg" => "image/svg+xml",
+                "txt" => "text/plain; charset=utf-8",
+                _ => "application/octet-stream",
+            };
+            (200, content_type, content)
+        }
+        Err(_) => (404, "text/plain; charset=utf-8", Vec::new()),
+    }
+}
+
 /// Minimal HTTP/3 request handling for hy2 auth/masquerade:
 /// HEADERS frame decoded by quic::qpack (full dynamic
 /// table; encoder stream fed from the connection's uni
@@ -963,22 +1049,14 @@ async fn hy2_h3_request(
                 }
             }
             "file" => {
-                let rel = path.trim_start_matches('/');
-                let safe = !rel.split('/').any(|part| part == "..");
-                let file = std::path::Path::new(&masquerade.directory).join(rel);
-                match if safe {
-                    std::fs::read(&file).ok()
-                } else {
-                    None
-                } {
-                    Some(content) => (
-                        200,
-                        vec![("content-type".into(), "application/octet-stream".into())],
-                        content,
-                        None,
-                    ),
-                    None => (404, Vec::new(), Vec::new(), None),
-                }
+                let (status, content_type, content) =
+                    masquerade_file(&masquerade.directory, &path);
+                (
+                    status,
+                    vec![("content-type".into(), content_type.into())],
+                    content,
+                    None,
+                )
             }
             _ => {
                 let status = if masquerade.status_code > 0 {
@@ -1939,10 +2017,40 @@ pub async fn serve_xhttp_h3(
 
 #[cfg(test)]
 mod qpack_tests {
-    use super::{hy2_server_brutal_bps, hy2_server_cc_rx, server_transport_base, HY2_MBPS_TO_BPS};
+    use super::{
+        hy2_server_brutal_bps, hy2_server_cc_rx, masquerade_file, server_transport_base,
+        HY2_MBPS_TO_BPS,
+    };
 
     fn qpack_decode(block: &[u8]) -> Result<Vec<(String, String)>, common::CoreError> {
         quic::qpack::QpackDecoder::new().decode(block, None)
+    }
+
+    #[test]
+    fn masquerade_file_decode_index_and_symlink_escape() {
+        // Pending-verification item, confirmed against Go
+        // http.FileServer semantics.
+        let root = std::env::temp_dir().join(format!(
+            "masquerade-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub dir")).unwrap();
+        std::fs::write(root.join("index.html"), b"root index").unwrap();
+        std::fs::write(root.join("sub dir/page.html"), b"page").unwrap();
+        let dir = root.to_str().unwrap();
+        assert_eq!(masquerade_file(dir, "/").2, b"root index".to_vec());
+        assert_eq!(
+            masquerade_file(dir, "/sub%20dir/page.html").2,
+            b"page".to_vec()
+        );
+        assert_eq!(masquerade_file(dir, "/../etc/passwd").0, 404);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", root.join("escape")).unwrap();
+            assert_eq!(masquerade_file(dir, "/escape/passwd").0, 404);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
