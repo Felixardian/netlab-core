@@ -2511,6 +2511,123 @@ async fn deliver_packet(session: &XHttpSession, seq: u64, body: Vec<u8>) -> Resu
     Ok(())
 }
 
+/// Server request validation (splithttp hub.go ServeHTTP,
+/// F-X6): host allow-list (404), CORS preflight (200),
+/// padding presence/length (400), mode gating (400).
+/// Returns Some(status) when the request must be answered
+/// with that status instead of dispatched. hub.go does not
+/// validate uplink_http_method (any non-GET, or GET with a
+/// seq, is uplink), so neither do we.
+fn validate_server_request(
+    options: &XHttpOptions,
+    method: &str,
+    query: &str,
+    headers: &[(String, String)],
+    session: &Option<String>,
+    seq: &Option<u64>,
+) -> Option<u16> {
+    if !options.host.is_empty() {
+        let request_host = header_get(headers, "host").unwrap_or_default();
+        let valid = options.host.iter().any(|config| {
+            let request = request_host.to_ascii_lowercase();
+            let config = config.to_ascii_lowercase();
+            // internet.IsValidHTTPHost: strip request port.
+            let request = match request.rsplit_once(':') {
+                Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h.to_string(),
+                _ => request,
+            };
+            request == config
+        });
+        if !valid {
+            return Some(404);
+        }
+    }
+    if method.eq_ignore_ascii_case("OPTIONS")
+        && header_get(headers, "access-control-request-method").is_some()
+    {
+        return Some(200);
+    }
+    // Padding (xpadding.go ExtractXPaddingFromRequest +
+    // IsPaddingValid).
+    let padding = extract_padding(options, query, headers);
+    let (from, to) = if options.x_padding_bytes.1 > 0 {
+        options.x_padding_bytes
+    } else {
+        (100, 1000)
+    };
+    let valid = match padding {
+        Some(value) if !value.is_empty() => {
+            if options.x_padding_obfs_mode && options.x_padding_method == "tokenish" {
+                let bits: usize = value.bytes().map(huffman_bits).sum();
+                let huff_len = bits.div_ceil(8) as i64;
+                huff_len >= (from - 32).max(0) && huff_len <= to + 32
+            } else {
+                let len = value.len() as i64;
+                len >= from && len <= to
+            }
+        }
+        _ => false,
+    };
+    if !valid {
+        return Some(400);
+    }
+    let mode = options.mode.as_str();
+    if session.is_none() && !matches!(mode, "" | "auto" | "stream-one" | "stream-up") {
+        return Some(400);
+    }
+    let is_uplink = !method.eq_ignore_ascii_case("GET") || seq.is_some();
+    if is_uplink && session.is_some() {
+        if seq.is_none() && !matches!(mode, "" | "auto" | "stream-up") {
+            return Some(400);
+        }
+        if seq.is_some() && !matches!(mode, "" | "auto" | "packet-up") {
+            return Some(400);
+        }
+    }
+    None
+}
+
+fn extract_padding(
+    options: &XHttpOptions,
+    query: &str,
+    headers: &[(String, String)],
+) -> Option<String> {
+    if !options.x_padding_obfs_mode {
+        if let Some(referer) = header_get(headers, "referer") {
+            let (_, referer_query) = referer.split_once('?')?;
+            return query_get(referer_query, "x_padding");
+        }
+        return query_get(query, "x_padding");
+    }
+    let key = if options.x_padding_key.is_empty() {
+        "x_padding"
+    } else {
+        options.x_padding_key.as_str()
+    };
+    let header = if options.x_padding_header.is_empty() {
+        "X-Padding"
+    } else {
+        options.x_padding_header.as_str()
+    };
+    if let Some(cookie) = cookie_get(headers, key)
+        && !cookie.is_empty()
+    {
+        return Some(cookie);
+    }
+    if let Some(value) = header_get(headers, header)
+        && !value.is_empty()
+    {
+        if options.x_padding_placement == "header" {
+            return Some(value.to_string());
+        }
+        if let Some((_, header_query)) = value.split_once('?') {
+            return query_get(header_query, key);
+        }
+        return None;
+    }
+    query_get(query, key).filter(|v| !v.is_empty())
+}
+
 /// Stream-up response padding (server.go handleStreamUp):
 /// periodic X writes of x_padding_bytes length every
 /// sc_stream_up_server_secs (default 20-80), only for clients
@@ -2656,8 +2773,27 @@ async fn xhttp_serve_h1(
                 .await;
             return Ok(());
         };
+        if let Some(status) =
+            validate_server_request(options, &method, &query, &headers, &session, &seq)
+        {
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                _ => "Bad Request",
+            };
+            let _ = stream
+                .write_all(
+                    format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await;
+            if status == 200 {
+                continue;
+            }
+            return Ok(());
+        }
 
-        if method.eq_ignore_ascii_case("GET") {
+        if method.eq_ignore_ascii_case("GET") && seq.is_none() {
             // Download stream: create session + handler stream.
             let Some(session_id) = session else {
                 let _ = stream
@@ -2961,8 +3097,17 @@ async fn xhttp_handle_h2_request(
         h2_respond_status(&mut respond, http::StatusCode::NOT_FOUND);
         return;
     };
+    if let Some(status) =
+        validate_server_request(options, &method, &query, &headers, &session, &seq)
+    {
+        h2_respond_status(
+            &mut respond,
+            http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_REQUEST),
+        );
+        return;
+    }
 
-    if method.eq_ignore_ascii_case("GET") {
+    if method.eq_ignore_ascii_case("GET") && seq.is_none() {
         // Download stream: create session + handler stream.
         let Some(session_id) = session else {
             h2_respond_status(&mut respond, http::StatusCode::BAD_REQUEST);
@@ -3251,8 +3396,18 @@ async fn xhttp_handle_h3_request(
         h3_respond_status(&mut send, http::StatusCode::NOT_FOUND).await;
         return;
     };
+    if let Some(status) =
+        validate_server_request(options, &method, &query, &headers, &session, &seq)
+    {
+        h3_respond_status(
+            &mut send,
+            http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_REQUEST),
+        )
+        .await;
+        return;
+    }
 
-    if method.eq_ignore_ascii_case("GET") {
+    if method.eq_ignore_ascii_case("GET") && seq.is_none() {
         // Download stream: create session + handler stream.
         let Some(session_id) = session else {
             h3_respond_status(&mut send, http::StatusCode::BAD_REQUEST).await;
@@ -3674,6 +3829,78 @@ mod version_tests {
             extract_session_seq(&options, "/xh", "/xh/a%2Fb%3Fc/3", "", &[]).unwrap();
         assert_eq!(session.as_deref(), Some("a/b?c"));
         assert_eq!(seq, Some(3));
+    }
+
+    #[test]
+    fn server_request_validation() {
+        // F-X6: host 404, missing padding 400, mode gating
+        // 400, CORS preflight 200 (hub.go ServeHTTP order).
+        let options = option::XHttpOptions {
+            host: vec!["example.com".into()],
+            mode: "packet-up".into(),
+            ..Default::default()
+        };
+        let padding = "X".repeat(200);
+        let good_headers = vec![
+            ("host".to_string(), "example.com:443".to_string()),
+            (
+                "referer".to_string(),
+                format!("https://example.com/xh?x_padding={padding}"),
+            ),
+        ];
+        let session = Some("s".to_string());
+        assert_eq!(
+            validate_server_request(&options, "GET", "", &good_headers, &session, &None),
+            None
+        );
+        // Wrong host.
+        let bad_host = vec![
+            ("host".to_string(), "evil.com".to_string()),
+            good_headers[1].clone(),
+        ];
+        assert_eq!(
+            validate_server_request(&options, "GET", "", &bad_host, &session, &None),
+            Some(404)
+        );
+        // Missing padding.
+        assert_eq!(
+            validate_server_request(
+                &options,
+                "GET",
+                "",
+                &good_headers[..1],
+                &session,
+                &None
+            ),
+            Some(400)
+        );
+        // packet-up inbound, no-session POST (stream-one shape).
+        assert_eq!(
+            validate_server_request(&options, "POST", "", &good_headers, &None, &None),
+            Some(400)
+        );
+        // packet-up inbound, stream-up shape (session, no seq).
+        assert_eq!(
+            validate_server_request(&options, "POST", "", &good_headers, &session, &None),
+            Some(400)
+        );
+        // packet-up shape passes; GET with seq is uplink.
+        assert_eq!(
+            validate_server_request(&options, "GET", "", &good_headers, &session, &Some(0)),
+            None
+        );
+        // CORS preflight bypasses padding/mode.
+        let preflight = vec![
+            ("host".to_string(), "example.com".to_string()),
+            (
+                "access-control-request-method".to_string(),
+                "POST".to_string(),
+            ),
+        ];
+        assert_eq!(
+            validate_server_request(&options, "OPTIONS", "", &preflight, &None, &None),
+            Some(200)
+        );
     }
 
     #[test]
