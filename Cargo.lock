@@ -5364,7 +5364,6 @@ dependencies = [
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-net",
- "sing-box-option",
  "sing-box-quic",
  "sing-box-runtime",
  "sing-box-tls",

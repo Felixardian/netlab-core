@@ -43,8 +43,8 @@
 //! over wrapped underlays too; only underlays with no TCP
 //! socket (QUIC, nested mux) report no fd.
 
+use common::MultiplexOptions;
 use common::{msg, BoxStream, CoreError, Target};
-use option::MultiplexOptions;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};

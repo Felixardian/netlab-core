@@ -81,8 +81,8 @@ pub fn validate_plugin(plugin: &str, plugin_opts: &str) -> Result<(), CoreError>
 /// the sing-vmess mux count (websocket only; quic never wraps).
 #[derive(Debug, Clone)]
 pub struct V2RayPlugin {
-    pub transport: option::Transport,
-    pub tls: Option<option::TlsOptions>,
+    pub transport: common::Transport,
+    pub tls: Option<common::TlsOptions>,
     pub mux: i64,
 }
 
@@ -90,7 +90,7 @@ pub fn parse_v2ray_plugin(opts: &[(String, String)]) -> Result<V2RayPlugin, Core
     // Presence, not value: `tls`, `tls=1` and `tls=false` all
     // enable TLS (pluginOpts.Get loaded check). cert/certRaw
     // only fill the TLS options; without `tls` they are inert.
-    let mut tls = option::TlsOptions {
+    let mut tls = common::TlsOptions {
         enabled: opt_get(opts, "tls").is_some(),
         ..Default::default()
     };
@@ -119,7 +119,7 @@ pub fn parse_v2ray_plugin(opts: &[(String, String)]) -> Result<V2RayPlugin, Core
                 None => 1,
             };
             Ok(V2RayPlugin {
-                transport: option::Transport::WebSocket {
+                transport: common::Transport::WebSocket {
                     path: Some(path.to_string()),
                     headers: vec![("Host".to_string(), host.to_string())],
                     max_early_data: 0,
@@ -134,7 +134,7 @@ pub fn parse_v2ray_plugin(opts: &[(String, String)]) -> Result<V2RayPlugin, Core
         // not read in this branch, so no mux wrapper either.
         "quic" => match tls {
             Some(tls) => Ok(V2RayPlugin {
-                transport: option::Transport::Quic,
+                transport: common::Transport::Quic,
                 tls: Some(tls),
                 mux: 0,
             }),
@@ -823,7 +823,7 @@ mod tests {
         let p = plan("").unwrap();
         assert!(matches!(
             &p.transport,
-            option::Transport::WebSocket { path, headers, .. }
+            common::Transport::WebSocket { path, headers, .. }
                 if path.as_deref() == Some("/")
                     && headers == &[("Host".to_string(), "cloudfront.com".to_string())]
         ));
@@ -838,7 +838,7 @@ mod tests {
     #[test]
     fn v2ray_plugin_quic() {
         let p = plan("mode=quic;tls;host=example.com;certRaw=QUJD").unwrap();
-        assert!(matches!(p.transport, option::Transport::Quic));
+        assert!(matches!(p.transport, common::Transport::Quic));
         assert_eq!(p.mux, 0);
         let tls = p.tls.unwrap();
         assert!(tls.enabled);

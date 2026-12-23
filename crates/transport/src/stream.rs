@@ -19,9 +19,8 @@
 use common::{
     msg, record_ws_ignored_frame_dropped, record_ws_malformed_frame, record_ws_oversized_frame,
     record_ws_pong_dropped, record_ws_relay_cancelled, BoxStream, CoreError, FrameBudget,
-    PendingBuffer,
+    PendingBuffer, TlsOptions, Transport,
 };
-use option::{TlsOptions, Transport};
 use tls::tls::tls_wrap_alpn;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1357,12 +1356,12 @@ async fn h2_client_with_timeout(
     if !idle_timeout.is_empty() {
         // keepalive.ClientParameters approximation: PING every
         // idle_timeout, close if no ack within ping_timeout.
-        let idle = option::parse_duration(idle_timeout)
+        let idle = common::parse_duration(idle_timeout)
             .ok_or_else(|| msg("transport: invalid idle_timeout"))?;
         let ping_timeout = if ping_timeout.is_empty() {
             std::time::Duration::from_secs(20)
         } else {
-            option::parse_duration(ping_timeout)
+            common::parse_duration(ping_timeout)
                 .ok_or_else(|| msg("transport: invalid ping_timeout"))?
         };
         runtime::spawn_scoped(async move {
@@ -1709,7 +1708,7 @@ fn spawn_h2_server_keepalive(
     if idle_timeout.is_empty() {
         return Ok(None);
     }
-    let idle = option::parse_duration(idle_timeout)
+    let idle = common::parse_duration(idle_timeout)
         .ok_or_else(|| msg("transport: invalid idle_timeout"))?;
     if idle.is_zero() {
         return Ok(None);
@@ -1717,7 +1716,7 @@ fn spawn_h2_server_keepalive(
     let ping_timeout = if ping_timeout.is_empty() {
         std::time::Duration::from_secs(20)
     } else {
-        option::parse_duration(ping_timeout)
+        common::parse_duration(ping_timeout)
             .ok_or_else(|| msg("transport: invalid ping_timeout"))?
     };
     let Some(mut ping_pong) = ping_pong else {
@@ -2783,7 +2782,7 @@ mod h2_timeout_tests {
 #[cfg(test)]
 mod alpn_tests {
     use super::check_transport_alpn;
-    use option::Transport;
+    use common::Transport;
 
     #[test]
     fn negotiated_alpn_must_match_transport() {

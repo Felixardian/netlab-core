@@ -76,7 +76,7 @@
 //! fetch variant) with date-extrapolated versions.
 
 use common::{msg, BoxStream, CoreError};
-use option::{TlsOptions, XHttpOptions};
+use common::{TlsOptions, XHttpOptions};
 use std::future::Future;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3592,7 +3592,7 @@ mod version_tests {
         register_session, remove_session, session_key, stream_up_padding, uplink_data_headers,
         validate_server_request, XHttpVersion,
     };
-    use option::TlsOptions;
+    use common::TlsOptions;
 
     fn tls(alpn: &[&str]) -> TlsOptions {
         TlsOptions {
@@ -3642,7 +3642,7 @@ mod version_tests {
         );
         // REALITY -> h2 regardless of ALPN.
         let mut reality = tls(&["http/1.1"]);
-        reality.reality = Some(option::RealityOptions {
+        reality.reality = Some(common::RealityOptions {
             enabled: true,
             ..Default::default()
         });
@@ -3714,7 +3714,7 @@ mod version_tests {
         // header chunks 3000-4000, cookie 2048-3072).
         let payload: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
         for placement in ["header", "cookie"] {
-            let options = option::XHttpOptions {
+            let options = common::XHttpOptions {
                 mode: "packet-up".into(),
                 uplink_data_placement: placement.into(),
                 ..Default::default()
@@ -3735,7 +3735,7 @@ mod version_tests {
         }
         // Legacy single-key header still accepted; invalid
         // base64 errors instead of delivering an empty packet.
-        let options = option::XHttpOptions {
+        let options = common::XHttpOptions {
             mode: "packet-up".into(),
             uplink_data_placement: "header".into(),
             ..Default::default()
@@ -3758,7 +3758,7 @@ mod version_tests {
         // independent; duplicate download GET on a live
         // session is rejected instead of overwriting; idle
         // entries past the TTL are reaped.
-        let options = option::XHttpOptions::default();
+        let options = common::XHttpOptions::default();
         let handler: crate::stream::H2StreamHandler =
             std::sync::Arc::new(|_stream, _source| Box::pin(async {}));
         let key_a = session_key("in-a", "/xh", "sess-x2");
@@ -3779,7 +3779,7 @@ mod version_tests {
     fn extract_mixed_placement_path_index() {
         // F-X4: session in query, seq in path -> seq is the
         // first path segment.
-        let options = option::XHttpOptions {
+        let options = common::XHttpOptions {
             session_placement: "query".into(),
             seq_placement: "path".into(),
             ..Default::default()
@@ -3789,7 +3789,7 @@ mod version_tests {
         assert_eq!(session.as_deref(), Some("abc"));
         assert_eq!(seq, Some(7));
         // Both in path keeps session/seq order.
-        let options = option::XHttpOptions::default();
+        let options = common::XHttpOptions::default();
         let (session, seq) = extract_session_seq(&options, "/xh", "/xh/abc/7", "", &[]).unwrap();
         assert_eq!(session.as_deref(), Some("abc"));
         assert_eq!(seq, Some(7));
@@ -3799,9 +3799,9 @@ mod version_tests {
     fn packet_post_cap_default_and_configured() {
         // F-X3: hub.go cap is scMaxEachPostBytes.To with a
         // 1_000_000 default.
-        let options = option::XHttpOptions::default();
+        let options = common::XHttpOptions::default();
         assert_eq!(max_each_post_bytes(&options), 1_000_000);
-        let options = option::XHttpOptions {
+        let options = common::XHttpOptions {
             sc_max_each_post_bytes: (100, 200),
             ..Default::default()
         };
@@ -3814,7 +3814,7 @@ mod version_tests {
         // error, never spliced into the h1 head; session ids
         // with reserved bytes are percent-encoded in path
         // and decoded back by the server extract.
-        let mut options = option::XHttpOptions {
+        let mut options = common::XHttpOptions {
             path: "/xh".into(),
             headers: vec![("X-Test".into(), "ok\r\nInjected: 1".into())],
             ..Default::default()
@@ -3855,7 +3855,7 @@ mod version_tests {
     fn server_request_validation() {
         // F-X6: host 404, missing padding 400, mode gating
         // 400, CORS preflight 200 (hub.go ServeHTTP order).
-        let options = option::XHttpOptions {
+        let options = common::XHttpOptions {
             host: vec!["example.com".into()],
             mode: "packet-up".into(),
             ..Default::default()
@@ -3918,7 +3918,7 @@ mod version_tests {
 
     #[test]
     fn stream_up_padding_gating() {
-        let options = option::XHttpOptions::default();
+        let options = common::XHttpOptions::default();
         // No Referer marker and no obfs -> no padding.
         assert!(stream_up_padding(&options, &[]).is_none());
         let headers = vec![("referer".into(), "https://example.com/".into())];
@@ -3926,7 +3926,7 @@ mod version_tests {
         assert_eq!(range, (20, 80));
         assert!((100..=1000).contains(&len));
         // Explicit range respected.
-        let options = option::XHttpOptions {
+        let options = common::XHttpOptions {
             sc_stream_up_server_secs: (1, 1),
             x_padding_bytes: (10, 10),
             ..Default::default()

@@ -19,6 +19,7 @@ pub mod route_types;
 pub mod session_gate;
 pub mod stream;
 pub mod tls_options;
+pub mod transport_options;
 pub mod tun_options;
 pub mod vless_encryption;
 
@@ -89,6 +90,10 @@ pub use tls_options::{
     normalize_tls_handshake_timeout, rand_bytes, resolve_tls_handshake_timeout, CertificateOptions,
     DomainResolver, EchOptions, InboundRealityOptions, InboundTlsOptions, QuicOptions,
     RealityOptions, TlsOptions, UtlsOptions, TLS_HANDSHAKE_TIMEOUT_DEFAULT,
+};
+pub use transport_options::{
+    InboundMultiplexOptions, MultiplexOptions, Transport, XHttpDownloadOptions, XHttpOptions,
+    XHttpXmuxOptions,
 };
 pub use tun_options::{TunHttpProxyOptions, TunOptions, TunPlatformOptions};
 
