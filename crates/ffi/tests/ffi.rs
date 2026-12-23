@@ -511,7 +511,9 @@ fn ffi_service_real_chain() {
     assert!(socks5_echo(proxy, echo, b"nope").is_err());
     let mode = cstring("Bogus");
     let result = call_void(|err| unsafe { sbffi_set_clash_mode(service, mode.as_ptr(), err) });
-    assert_eq!(result.code, SBFFI_ERROR);
+    // Unknown enum/mode is a caller-argument failure:
+    // SBFFI_INVALID under the E15 mapping.
+    assert_eq!(result.code, SBFFI_INVALID);
     assert!(result.err.unwrap().contains("unknown clash mode"));
     let mode = cstring("Rule");
     let result = call_void(|err| unsafe { sbffi_set_clash_mode(service, mode.as_ptr(), err) });

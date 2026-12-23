@@ -1887,16 +1887,6 @@ mod dispatch_bound_tests {
     #[test]
     fn notification_flood_is_bounded() {
         let ctx = CallCtx::default();
-        let created = crate::hub_methods::dispatch(
-            "service.create",
-            &json!({"config": "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}", "platform": "none"}),
-            &ctx,
-        )
-        .expect("service.create");
-        let service_id = created["service"].as_u64().unwrap();
-        crate::hub_methods::dispatch("service.start", &json!({"service": service_id}), &ctx)
-            .expect("service.start");
-
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let session_id = hub().open(Box::new(Collect(inbox.clone())));
         assert_ne!(session_id, 0);
@@ -1905,6 +1895,18 @@ mod dispatch_bound_tests {
             session: Some(session),
             ..Default::default()
         };
+        // Create through the session so the service gets
+        // its event sink (log pushes), as on the real hub.
+        let created = crate::hub_methods::dispatch(
+            "service.create",
+            &json!({"config": "{\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}", "platform": "none"}),
+            &watch_ctx,
+        )
+        .expect("service.create");
+        let service_id = created["service"].as_u64().unwrap();
+        crate::hub_methods::dispatch("service.start", &json!({"service": service_id}), &ctx)
+            .expect("service.start");
+
         crate::hub_methods::dispatch("events.watch", &json!({"topics": ["log"]}), &watch_ctx)
             .expect("events.watch");
 

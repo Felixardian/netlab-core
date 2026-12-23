@@ -144,8 +144,10 @@ fn hub_hello_and_protocol_errors() {
         .iter()
         .map(|m| m.as_str().unwrap())
         .collect();
-    // 89 former sbffi_* functions + 4 hub-native methods.
-    assert_eq!(methods.len(), 93, "{methods:?}");
+    // 89 former sbffi_* functions + 6 hub-native methods
+    // (core.hello, events.watch/unwatch, tun.adoptFd,
+    // tun.releaseFd, service.logs).
+    assert_eq!(methods.len(), 95, "{methods:?}");
     for expected in [
         "service.create",
         "service.urlTest",

@@ -672,7 +672,7 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
         "service.setVpnLifecycle" => {
             let (service, _guard) = resolve_service(params, ctx)?;
             let state = p_i32(params, "state")?;
-            let routes_withdrawn = p_i32(params, "routes_withdrawn")?;
+            let routes_withdrawn = p_bool_i32(params, "routes_withdrawn")?;
             let mut err: *mut c_char = std::ptr::null_mut();
             // SAFETY: args converted above; out/err are local slots.
             let code =
@@ -724,8 +724,8 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
             let interface_name = p_cstring(params, "interface_name")?;
             let interface_index = p_i32(params, "interface_index")?;
             let interface_type = p_i32(params, "interface_type")?;
-            let is_expensive = p_i32(params, "is_expensive")?;
-            let is_constrained = p_i32(params, "is_constrained")?;
+            let is_expensive = p_bool_i32(params, "is_expensive")?;
+            let is_constrained = p_bool_i32(params, "is_constrained")?;
             let mut err: *mut c_char = std::ptr::null_mut();
             // SAFETY: args converted above; out/err are local slots.
             let code = unsafe {
@@ -1100,7 +1100,7 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
         }
         "ui.setLanProxyEnabled" => {
             let config = p_cstring(params, "config")?;
-            let enabled = p_i32(params, "enabled")?;
+            let enabled = p_bool_i32(params, "enabled")?;
             let initial_port = p_i32(params, "initial_port")?;
             let mut out: *mut c_char = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
@@ -1242,6 +1242,17 @@ fn p_i32(params: &Value, key: &str) -> Result<i32, HubError> {
         None => Err(HubError::invalid_params(format!(
             "param {key} must be an integer"
         ))),
+    }
+}
+
+/// Boolean-ish field: hosts send JSON booleans (SBR
+/// is_expensive/routes_withdrawn/enabled), the shim sends
+/// 0/1 integers; both are the documented shape, anything
+/// else is invalid_params (E14 refinement).
+fn p_bool_i32(params: &Value, key: &str) -> Result<i32, HubError> {
+    match params.get(key) {
+        Some(Value::Bool(value)) => Ok(i32::from(*value)),
+        _ => p_i32(params, key),
     }
 }
 
