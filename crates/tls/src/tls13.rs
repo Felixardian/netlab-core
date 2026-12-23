@@ -64,6 +64,15 @@
 //! rejected as unverified (official additionally fires a fallback
 //! HTTPS request before returning the error; omitted here).
 //! REALITY requires the x25519 key share, so it is always sent.
+//!
+//! Diagnostics (honk A6, principle only): ServerHello parsing
+//! classifies HelloRetryRequest apart from the final
+//! ServerHello (`ServerHelloKind`), and REALITY mask/auth
+//! failures are classified and counted (`RealityFailure`)
+//! without changing wire behaviour — a failed client still
+//! errors, a failed server auth still splices to the dest
+//! (mask) exactly as before; only the internal error label
+//! and counters say why.
 
 use common::TlsOptions;
 use common::{msg, BoxStream, CoreError};
@@ -1119,8 +1128,8 @@ pub(crate) fn der_children(content: &[u8]) -> Vec<&[u8]> {
 
 pub(crate) fn der_content(tlv: &[u8]) -> &[u8] {
     match der_tlv(tlv) {
-        Some((_, header, len)) => &tlv[header..header + len],
-        None => &[],
+        Some((_, header, len)) if header + len <= tlv.len() => &tlv[header..header + len],
+        _ => &[],
     }
 }
 
@@ -1415,6 +1424,161 @@ const HRR_RANDOM: [u8; 32] = [
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 
+/// ServerHello-shaped message classification (RFC 8446
+/// §4.1.3): the magic random makes it a HelloRetryRequest,
+/// anything else is the final ServerHello. Callers must
+/// not treat an HRR as a completed negotiation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ServerHelloKind {
+    ServerHello,
+    HelloRetryRequest,
+}
+
+/// REALITY mask/auth failure classification (diagnostic
+/// only). Client classes describe what answered instead of
+/// a REALITY server; server classes describe why a
+/// ClientHello was diverted to the dest (mask). The class
+/// is recorded in a process-wide counter and appended to
+/// the internal error as `[class=...]`; it is never sent
+/// to the peer, so mask behaviour is unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RealityFailure {
+    /// Client: leaf is not an ed25519 REALITY cert at all —
+    /// the dest/mask site (or a plain TLS server) answered,
+    /// i.e. auth was rejected/diverted upstream.
+    MaskFallback,
+    /// Client: ed25519 leaf present but its signature is
+    /// not HMAC-SHA512(authKey, publicKey) — a forged or
+    /// mismatched REALITY cert (wrong short_id/time instead
+    /// divert to the mask and surface as MaskFallback).
+    AuthMismatch,
+    /// Client: leaf certificate does not parse as DER
+    /// certificate parts.
+    CertMalformed,
+    /// Client: REALITY verification failed and the normal
+    /// chain+name verification failed too.
+    ChainInvalid,
+    /// Client: Finished arrived without CertificateVerify
+    /// and without REALITY verification.
+    MissingCertificateVerify,
+    /// Client: empty certificate list under REALITY.
+    EmptyCertificate,
+    /// Server: no x25519 / X25519MLKEM768 share to derive
+    /// the auth key from.
+    NoAuthShare,
+    /// Server: ECDH shared secret is all zero (small-order
+    /// peer share).
+    ZeroSharedSecret,
+    /// Server: SNI does not match the configured server_name.
+    SniMismatch,
+    /// Server: session_id is not the 32-byte sealed form.
+    SessionIdLength,
+    /// Server: session_id AEAD open failed (probe, wrong
+    /// key, or tampered hello).
+    SessionIdDecrypt,
+    /// Server: sealed timestamp outside max_time_difference.
+    TimeSkew,
+    /// Server: sealed short_id not in the configured list.
+    ShortIdMismatch,
+    /// Server: dest answered HelloRetryRequest instead of
+    /// a final ServerHello to mirror.
+    DestHelloRetryRequest,
+    /// Server: dest ServerHello unreadable / not handshake /
+    /// unparseable.
+    DestServerHelloInvalid,
+    /// Server: dest selected a group the client did not
+    /// offer a share for (or the share is unusable).
+    DestShareMissing,
+    /// Server: dest selected a group this server cannot
+    /// complete (not x25519 / X25519MLKEM768).
+    DestGroupUnsupported,
+}
+
+impl RealityFailure {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MaskFallback => "mask-fallback",
+            Self::AuthMismatch => "auth-mismatch",
+            Self::CertMalformed => "cert-malformed",
+            Self::ChainInvalid => "chain-invalid",
+            Self::MissingCertificateVerify => "missing-certificate-verify",
+            Self::EmptyCertificate => "empty-certificate",
+            Self::NoAuthShare => "no-auth-share",
+            Self::ZeroSharedSecret => "zero-shared-secret",
+            Self::SniMismatch => "sni-mismatch",
+            Self::SessionIdLength => "session-id-length",
+            Self::SessionIdDecrypt => "session-id-decrypt",
+            Self::TimeSkew => "time-skew",
+            Self::ShortIdMismatch => "short-id-mismatch",
+            Self::DestHelloRetryRequest => "dest-hello-retry-request",
+            Self::DestServerHelloInvalid => "dest-server-hello-invalid",
+            Self::DestShareMissing => "dest-share-missing",
+            Self::DestGroupUnsupported => "dest-group-unsupported",
+        }
+    }
+
+    const ALL: [Self; 17] = [
+        Self::MaskFallback,
+        Self::AuthMismatch,
+        Self::CertMalformed,
+        Self::ChainInvalid,
+        Self::MissingCertificateVerify,
+        Self::EmptyCertificate,
+        Self::NoAuthShare,
+        Self::ZeroSharedSecret,
+        Self::SniMismatch,
+        Self::SessionIdLength,
+        Self::SessionIdDecrypt,
+        Self::TimeSkew,
+        Self::ShortIdMismatch,
+        Self::DestHelloRetryRequest,
+        Self::DestServerHelloInvalid,
+        Self::DestShareMissing,
+        Self::DestGroupUnsupported,
+    ];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|c| *c == self).unwrap()
+    }
+}
+
+static REALITY_FAILURE_COUNTS: [std::sync::atomic::AtomicU64; 17] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 17];
+
+/// Count one classified REALITY failure (diagnostic only).
+pub fn record_reality_failure(class: RealityFailure) {
+    REALITY_FAILURE_COUNTS[class.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Process-wide REALITY failure counts by class label,
+/// nonzero classes only, in declaration order.
+pub fn reality_failure_counts() -> Vec<(&'static str, u64)> {
+    RealityFailure::ALL
+        .iter()
+        .filter_map(|class| {
+            let count =
+                REALITY_FAILURE_COUNTS[class.index()].load(std::sync::atomic::Ordering::Relaxed);
+            (count > 0).then_some((class.label(), count))
+        })
+        .collect()
+}
+
+/// Classify a leaf certificate under REALITY auth:
+/// `(verified, failure class when not verified)`.
+fn classify_reality_cert(cert: &[u8], auth_key: &[u8]) -> (bool, Option<RealityFailure>) {
+    match cert_parts(cert) {
+        None => (false, Some(RealityFailure::CertMalformed)),
+        Some((_, _, None)) => (false, Some(RealityFailure::MaskFallback)),
+        Some((_, signature, Some(ed_pub))) => {
+            if hmac::<sha2::Sha512>(auth_key, &ed_pub, 128) == signature {
+                (true, None)
+            } else {
+                (false, Some(RealityFailure::AuthMismatch))
+            }
+        }
+    }
+}
+
 pub(crate) async fn read_record(stream: &mut BoxStream) -> Result<(u8, Vec<u8>), CoreError> {
     let mut header = [0u8; 5];
     stream
@@ -1628,7 +1792,8 @@ pub async fn dial_tls13(
             CHANGE_CIPHER_SPEC => continue,
             _ => return Err(msg("tls13: unexpected record before ServerHello")),
         };
-        let (message, suite, group, share, is_hrr, cookie, session_id) = parsed;
+        let (message, suite, group, share, kind, cookie, session_id) = parsed;
+        let is_hrr = kind == ServerHelloKind::HelloRetryRequest;
         // RFC 8446 4.1.3: ServerHello echoes the ClientHello
         // session_id (meow-rs checks this explicitly; a cover
         // site / MITM that does not echo is not our server).
@@ -1777,6 +1942,7 @@ pub async fn dial_tls13(
     let mut seq: u64 = 0;
     let mut server_finished = false;
     let mut reality_verified = false;
+    let mut reality_failure: Option<RealityFailure> = None;
     let mut cv_verified = false;
     while !server_finished {
         let (content_type, payload) = read_record(&mut stream).await?;
@@ -1868,6 +2034,12 @@ pub async fn dial_tls13(
                         // Empty certificate list: error, never
                         // index certs[0] (REALITY verification
                         // below panicked on this).
+                        if reality_auth_key.is_some() {
+                            record_reality_failure(RealityFailure::EmptyCertificate);
+                            return Err(msg(
+                                "reality: verification failed [class=empty-certificate]",
+                            ));
+                        }
                         return Err(msg("tls13: empty certificate list"));
                     }
                     if pinning {
@@ -1877,15 +2049,19 @@ pub async fn dial_tls13(
                         verify_certificate_pin(tls, server, &certs)?;
                     }
                     if let Some(auth_key) = &reality_auth_key {
-                        // realityVerifier.VerifyPeerCertificate.
-                        if let Some((_, signature, Some(ed_pub))) = cert_parts(&certs[0]) {
-                            let expected = hmac::<sha2::Sha512>(auth_key, &ed_pub, 128);
-                            if expected == signature {
-                                reality_verified = true;
-                            }
-                        }
+                        // realityVerifier.VerifyPeerCertificate,
+                        // with the failure classified for
+                        // diagnostics (mask vs auth vs malformed).
+                        let (verified, class) = classify_reality_cert(&certs[0], auth_key);
+                        reality_verified = verified;
+                        reality_failure = class;
                         if !reality_verified && !tls.insecure {
-                            verify_chain(tls, server, &certs, roots_der)?;
+                            if let Err(err) = verify_chain(tls, server, &certs, roots_der) {
+                                record_reality_failure(RealityFailure::ChainInvalid);
+                                return Err(msg(format!(
+                                    "reality: verification failed [class=chain-invalid]: {err}"
+                                )));
+                            }
                         }
                     } else if !tls.insecure && !pinning && tls.certificate_pin_sha256.is_empty() {
                         verify_chain(tls, server, &certs, roots_der)?;
@@ -1936,11 +2112,22 @@ pub async fn dial_tls13(
         }
     }
     if !reality_verified && !cv_verified {
+        if reality_auth_key.is_some() {
+            record_reality_failure(RealityFailure::MissingCertificateVerify);
+            return Err(msg(
+                "reality: verification failed [class=missing-certificate-verify]",
+            ));
+        }
         return Err(msg("tls13: server Finished without CertificateVerify"));
     }
     if reality_auth_key.is_some() && !reality_verified {
         // Official fires a fallback HTTPS request, then errors.
-        return Err(msg("reality: verification failed"));
+        let class = reality_failure.unwrap_or(RealityFailure::AuthMismatch);
+        record_reality_failure(class);
+        return Err(msg(format!(
+            "reality: verification failed [class={}]",
+            class.label()
+        )));
     }
 
     // Client flight: [Certificate, CertificateVerify,] Finished.
@@ -2100,7 +2287,18 @@ fn is_tls12_suite(id: u16) -> bool {
 #[allow(clippy::type_complexity)]
 fn parse_server_hello(
     payload: &[u8],
-) -> Result<(Vec<u8>, Suite, u16, Vec<u8>, bool, Option<Vec<u8>>, Vec<u8>), CoreError> {
+) -> Result<
+    (
+        Vec<u8>,
+        Suite,
+        u16,
+        Vec<u8>,
+        ServerHelloKind,
+        Option<Vec<u8>>,
+        Vec<u8>,
+    ),
+    CoreError,
+> {
     let mut reader = Reader::new(payload);
     if reader.u8()? != 2 {
         return Err(msg("tls13: expected ServerHello"));
@@ -2110,7 +2308,12 @@ fn parse_server_hello(
     let mut sh = Reader::new(&body);
     sh.take(2)?;
     let random = sh.take(32)?.to_vec();
-    let is_hrr = random == HRR_RANDOM;
+    let kind = if random == HRR_RANDOM {
+        ServerHelloKind::HelloRetryRequest
+    } else {
+        ServerHelloKind::ServerHello
+    };
+    let is_hrr = kind == ServerHelloKind::HelloRetryRequest;
     let session_id = sh.vec8()?.to_vec();
     let suite_id = sh.u16()?;
     sh.u8()?;
@@ -2194,7 +2397,7 @@ fn parse_server_hello(
         suite,
         group,
         share,
-        is_hrr,
+        kind,
         cookie,
         session_id,
     ))
@@ -2819,13 +3022,99 @@ fn ed25519_cert_der(public_key: &[u8], signature: &[u8]) -> Vec<u8> {
     der_wrap(0x30, &cert)
 }
 
-async fn splice(mut a: BoxStream, mut b: BoxStream) -> Result<BoxStream, CoreError> {
+async fn splice(
+    mut a: BoxStream,
+    mut b: BoxStream,
+    class: RealityFailure,
+) -> Result<BoxStream, CoreError> {
     // Fallback: bidirectional copy until either side closes;
     // the returned stream is already consumed, so signal error
     // after splicing (upstream returns "processed invalid
-    // connection" to the inbound handler).
+    // connection" to the inbound handler). The failure class
+    // is counted before splicing (a mask connection may live
+    // long) and only labels the internal error — the peer
+    // sees the dest exactly as before.
+    record_reality_failure(class);
     let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
-    Err(msg("reality: processed invalid connection"))
+    Err(msg(format!(
+        "reality: processed invalid connection [class={}]",
+        class.label()
+    )))
+}
+
+/// Server-side REALITY session-ID authentication with
+/// classified failures (see `RealityFailure`): ECDH server
+/// private_key x client x25519 share (standalone or the
+/// x25519 half of X25519MLKEM768), HKDF-SHA256
+/// salt=random[:20] info="REALITY", AES-256-GCM
+/// nonce=random[20:], AAD=hello with zeroed session ID,
+/// then SNI / time / short_id checks in the original order.
+fn authenticate_reality_client(
+    info: &ClientHelloInfo,
+    hello_message: &[u8],
+    config: &RealityServerConfig,
+) -> Result<Vec<u8>, RealityFailure> {
+    let peer_pub = info
+        .key_shares
+        .iter()
+        .find(|(g, d)| *g == 29 && d.len() == 32)
+        .map(|(_, d)| d.clone())
+        .or_else(|| {
+            info.key_shares
+                .iter()
+                .find(|(g, d)| *g == 4588 && d.len() == 1184 + 32)
+                .map(|(_, d)| d[1184..].to_vec())
+        })
+        .ok_or(RealityFailure::NoAuthShare)?;
+    let secret = x25519_dalek::StaticSecret::from(config.private_key);
+    let peer_arr: [u8; 32] = peer_pub
+        .as_slice()
+        .try_into()
+        .map_err(|_| RealityFailure::NoAuthShare)?;
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer_arr));
+    if shared.as_bytes() == &[0u8; 32] {
+        return Err(RealityFailure::ZeroSharedSecret);
+    }
+    let auth_key = hkdf_sha256(shared.as_bytes(), &info.random[..20], b"REALITY", 32);
+    if info.server_name != config.server_name {
+        return Err(RealityFailure::SniMismatch);
+    }
+    if info.session_id.len() != 32 {
+        return Err(RealityFailure::SessionIdLength);
+    }
+    let mut aad = hello_message.to_vec();
+    // Session ID offset in handshake message: 4 + 2 + 32 + 1.
+    if aad.len() < 71 {
+        return Err(RealityFailure::SessionIdDecrypt);
+    }
+    aad[39..71].fill(0);
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(&auth_key)
+        .map_err(|_| RealityFailure::SessionIdDecrypt)?;
+    let plain = cipher
+        .decrypt(
+            (&info.random[20..32]).into(),
+            Payload {
+                msg: &info.session_id,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| RealityFailure::SessionIdDecrypt)?;
+    if plain.len() != 16 {
+        return Err(RealityFailure::SessionIdDecrypt);
+    }
+    let client_time = u32::from_be_bytes(plain[4..8].try_into().unwrap()) as i64;
+    if let Some(max_diff) = config.max_time_difference {
+        let now = runtime::unix_now_secs() as i64;
+        if (now - client_time).abs() > max_diff.as_secs() as i64 {
+            return Err(RealityFailure::TimeSkew);
+        }
+    }
+    let short_id: [u8; 8] = plain[8..16].try_into().unwrap();
+    if !config.short_ids.contains(&short_id) {
+        return Err(RealityFailure::ShortIdMismatch);
+    }
+    Ok(auth_key)
 }
 
 pub async fn reality_accept(
@@ -2848,81 +3137,36 @@ pub async fn reality_accept(
     if dest.write_all(&record).await.is_err() {
         return Err(msg("reality: failed to write to dest"));
     }
-    // Authenticate session ID.
-    let peer_pub = info
-        .key_shares
-        .iter()
-        .find(|(g, d)| *g == 29 && d.len() == 32)
-        .map(|(_, d)| d.clone())
-        .or_else(|| {
-            info.key_shares
-                .iter()
-                .find(|(g, d)| *g == 4588 && d.len() == 1184 + 32)
-                .map(|(_, d)| d[1184..].to_vec())
-        });
-    let auth_key = peer_pub.as_ref().and_then(|peer| {
-        let secret = x25519_dalek::StaticSecret::from(config.private_key);
-        let peer_arr: [u8; 32] = peer.as_slice().try_into().ok()?;
-        let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer_arr));
-        if shared.as_bytes() == &[0u8; 32] {
-            return None;
-        }
-        Some(hkdf_sha256(
-            shared.as_bytes(),
-            &info.random[..20],
-            b"REALITY",
-            32,
-        ))
-    });
-    let authenticated = (|| -> Option<Vec<u8>> {
-        let auth_key = auth_key.clone()?;
-        if info.server_name != config.server_name || info.session_id.len() != 32 {
-            return None;
-        }
-        let mut aad = hello_message.clone();
-        // Session ID offset in handshake message: 4 + 2 + 32 + 1.
-        aad[39..71].fill(0);
-        use aes_gcm::aead::{Aead, KeyInit, Payload};
-        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&auth_key).ok()?;
-        let plain = cipher
-            .decrypt(
-                (&info.random[20..32]).into(),
-                Payload {
-                    msg: &info.session_id,
-                    aad: &aad,
-                },
-            )
-            .ok()?;
-        if plain.len() != 16 {
-            return None;
-        }
-        let client_time = u32::from_be_bytes(plain[4..8].try_into().unwrap()) as i64;
-        if let Some(max_diff) = config.max_time_difference {
-            let now = runtime::unix_now_secs() as i64;
-            if (now - client_time).abs() > max_diff.as_secs() as i64 {
-                return None;
-            }
-        }
-        let short_id: [u8; 8] = plain[8..16].try_into().unwrap();
-        if !config.short_ids.contains(&short_id) {
-            return None;
-        }
-        Some(auth_key)
-    })();
-    let Some(auth_key) = authenticated else {
-        return splice(stream, dest).await;
+    // Authenticate session ID, classifying every failure
+    // for diagnostics; any failure still splices to dest.
+    let auth_key = authenticate_reality_client(&info, &hello_message, config);
+    let auth_key = match auth_key {
+        Ok(auth_key) => auth_key,
+        Err(class) => return splice(stream, dest, class).await,
     };
     // Destination ServerHello determines suite + group.
     let (dest_type, dest_hello) = match read_record(&mut dest).await {
         Ok(v) => v,
-        Err(_) => return splice(stream, dest).await,
+        Err(_) => {
+            return splice(stream, dest, RealityFailure::DestServerHelloInvalid).await;
+        }
     };
     if dest_type != HANDSHAKE {
-        return splice(stream, dest).await;
+        return splice(stream, dest, RealityFailure::DestServerHelloInvalid).await;
     }
     let (sh_message, suite, group, dest_share) = match parse_server_hello(&dest_hello) {
-        Ok((message, suite, group, share, false, _, _)) => (message, suite, group, share),
-        _ => return splice(stream, dest).await,
+        Ok((message, suite, group, share, ServerHelloKind::ServerHello, _, _)) => {
+            (message, suite, group, share)
+        }
+        // Dest asked for a retry: there is no final
+        // ServerHello to mirror, so this authenticated
+        // connection still falls back to the dest.
+        Ok((.., ServerHelloKind::HelloRetryRequest, _, _)) => {
+            return splice(stream, dest, RealityFailure::DestHelloRetryRequest).await;
+        }
+        Err(_) => {
+            return splice(stream, dest, RealityFailure::DestServerHelloInvalid).await;
+        }
     };
     // Our key share + shared secret for the selected group.
     let client_share = info
@@ -2931,7 +3175,7 @@ pub async fn reality_accept(
         .find(|(g, _)| *g == group)
         .map(|(_, d)| d.clone());
     let Some(client_share) = client_share else {
-        return splice(stream, dest).await;
+        return splice(stream, dest, RealityFailure::DestShareMissing).await;
     };
     let (server_share, shared) = match group {
         29 => {
@@ -2941,7 +3185,9 @@ pub async fn reality_accept(
             let public = x25519_dalek::PublicKey::from(&private).as_bytes().to_vec();
             let peer: [u8; 32] = match client_share.as_slice().try_into() {
                 Ok(p) => p,
-                Err(_) => return splice(stream, dest).await,
+                Err(_) => {
+                    return splice(stream, dest, RealityFailure::DestShareMissing).await;
+                }
             };
             let shared = private
                 .diffie_hellman(&x25519_dalek::PublicKey::from(peer))
@@ -2951,15 +3197,19 @@ pub async fn reality_accept(
         }
         4588 => {
             if client_share.len() != 1184 + 32 {
-                return splice(stream, dest).await;
+                return splice(stream, dest, RealityFailure::DestShareMissing).await;
             }
             let ek_array = match ml_kem::array::Array::try_from(&client_share[..1184]) {
                 Ok(a) => a,
-                Err(_) => return splice(stream, dest).await,
+                Err(_) => {
+                    return splice(stream, dest, RealityFailure::DestShareMissing).await;
+                }
             };
             let ek = match ml_kem::EncapsulationKey768::new(&ek_array) {
                 Ok(ek) => ek,
-                Err(_) => return splice(stream, dest).await,
+                Err(_) => {
+                    return splice(stream, dest, RealityFailure::DestShareMissing).await;
+                }
             };
             let mut m = [0u8; 32];
             m.copy_from_slice(&rand_bytes(32));
@@ -2975,10 +3225,10 @@ pub async fn reality_accept(
             shared.extend_from_slice(x_shared.as_bytes());
             (share, shared)
         }
-        _ => return splice(stream, dest).await,
+        _ => return splice(stream, dest, RealityFailure::DestGroupUnsupported).await,
     };
     if server_share.len() != dest_share.len() {
-        return splice(stream, dest).await;
+        return splice(stream, dest, RealityFailure::DestShareMissing).await;
     }
     drop(dest);
     // ServerHello: destination's, key share substituted in place.
@@ -3364,8 +3614,8 @@ mod grease_tests {
         let mut message = vec![2u8];
         message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
         message.extend_from_slice(&body);
-        let (_, _, group, share, is_hrr, cookie, _) = parse_server_hello(&message).unwrap();
-        assert!(is_hrr);
+        let (_, _, group, share, kind, cookie, _) = parse_server_hello(&message).unwrap();
+        assert_eq!(kind, ServerHelloKind::HelloRetryRequest);
         assert_eq!(group, 0, "cookie-only HRR has no selected group");
         assert!(share.is_empty());
         assert_eq!(cookie.as_deref(), Some(b"abc".as_slice()));
@@ -3869,5 +4119,181 @@ mod grease_tests {
         let (content, inner_type) = strip_inner(&plain).unwrap();
         assert_eq!(inner_type, APPLICATION_DATA);
         assert_eq!(content, b"ping");
+    }
+    #[test]
+    fn server_hello_kind_distinguishes_hrr_key_share() {
+        fn hello(random: &[u8; 32], key_share: &[u8]) -> Vec<u8> {
+            let mut body = vec![0x03, 0x03];
+            body.extend_from_slice(random);
+            body.push(0);
+            body.extend_from_slice(&0x1301u16.to_be_bytes());
+            body.push(0);
+            let mut exts = Vec::new();
+            ext(&mut exts, 43, &[0x03, 0x04]);
+            ext(&mut exts, 51, key_share);
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&exts);
+            let mut message = vec![2u8];
+            message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+            message.extend_from_slice(&body);
+            message
+        }
+        // Real ServerHello: key_share carries group + share.
+        let mut ks = 29u16.to_be_bytes().to_vec();
+        ks.extend_from_slice(&32u16.to_be_bytes());
+        ks.extend_from_slice(&[1u8; 32]);
+        let (_, _, group, share, kind, _, _) = parse_server_hello(&hello(&[7u8; 32], &ks)).unwrap();
+        assert_eq!(kind, ServerHelloKind::ServerHello);
+        assert_eq!(group, 29);
+        assert_eq!(share.len(), 32);
+        // HRR: same shape, magic random, key_share is only
+        // the selected group — classified apart, no share.
+        let (_, _, group, share, kind, _, _) =
+            parse_server_hello(&hello(&HRR_RANDOM, &23u16.to_be_bytes())).unwrap();
+        assert_eq!(kind, ServerHelloKind::HelloRetryRequest);
+        assert_eq!(group, 23);
+        assert!(share.is_empty());
+    }
+
+    #[test]
+    fn reality_cert_classification_mask_vs_auth() {
+        let auth_key = [6u8; 32];
+        let ed_pub = [5u8; 32];
+        let signature = hmac::<sha2::Sha512>(&auth_key, &ed_pub, 128);
+        let cert = ed25519_cert_der(&ed_pub, &signature);
+        assert_eq!(classify_reality_cert(&cert, &auth_key), (true, None));
+        // Ed leaf, wrong HMAC: auth mismatch, not mask.
+        let forged = ed25519_cert_der(&ed_pub, &[0u8; 64]);
+        assert_eq!(
+            classify_reality_cert(&forged, &auth_key),
+            (false, Some(RealityFailure::AuthMismatch))
+        );
+        // Non-ed leaf (OID mutated): the mask/dest answered.
+        let mut mask_cert = cert.clone();
+        let mut i = 0;
+        while i + 3 <= mask_cert.len() {
+            if mask_cert[i..i + 3] == [0x2b, 0x65, 0x70] {
+                mask_cert[i..i + 3].copy_from_slice(&[0x2a, 0x86, 0x48]);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        assert_eq!(
+            classify_reality_cert(&mask_cert, &auth_key),
+            (false, Some(RealityFailure::MaskFallback))
+        );
+        assert_eq!(
+            classify_reality_cert(&[1, 2, 3], &auth_key),
+            (false, Some(RealityFailure::CertMalformed))
+        );
+    }
+
+    #[test]
+    fn reality_failure_counters_record_by_class() {
+        let before = reality_failure_counts()
+            .into_iter()
+            .find(|(label, _)| *label == "dest-group-unsupported")
+            .map(|(_, count)| count)
+            .unwrap_or(0);
+        record_reality_failure(RealityFailure::DestGroupUnsupported);
+        let after = reality_failure_counts()
+            .into_iter()
+            .find(|(label, _)| *label == "dest-group-unsupported")
+            .map(|(_, count)| count)
+            .unwrap_or(0);
+        assert_eq!(after, before + 1);
+        assert_eq!(RealityFailure::MaskFallback.label(), "mask-fallback");
+    }
+
+    #[test]
+    fn reality_server_auth_failure_classes() {
+        let config = RealityServerConfig {
+            server_name: "example.com".into(),
+            alpn: Vec::new(),
+            private_key: [7u8; 32],
+            short_ids: vec![[1u8; 8]],
+            max_time_difference: Some(std::time::Duration::from_secs(60)),
+        };
+        let client_secret = x25519_dalek::StaticSecret::from([9u8; 32]);
+        let client_pub = x25519_dalek::PublicKey::from(&client_secret);
+        let server_pub =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([7u8; 32]));
+        let random = [3u8; 32];
+        let hello_message = vec![0u8; 100];
+        let seal = |plain: &[u8; 16]| -> Vec<u8> {
+            let shared = client_secret.diffie_hellman(&server_pub);
+            let auth_key = hkdf_sha256(shared.as_bytes(), &random[..20], b"REALITY", 32);
+            use aes_gcm::aead::{Aead, KeyInit, Payload};
+            let cipher = aes_gcm::Aes256Gcm::new_from_slice(&auth_key).unwrap();
+            cipher
+                .encrypt(
+                    (&random[20..32]).into(),
+                    Payload {
+                        msg: plain,
+                        aad: &hello_message,
+                    },
+                )
+                .unwrap()
+        };
+        let plain = |time: u32, short_id: [u8; 8]| -> [u8; 16] {
+            let mut plain = [0u8; 16];
+            plain[0] = 26;
+            plain[4..8].copy_from_slice(&time.to_be_bytes());
+            plain[8..16].copy_from_slice(&short_id);
+            plain
+        };
+        let now = runtime::unix_now_secs() as u32;
+        let info = |session_id: Vec<u8>, shares: Vec<(u16, Vec<u8>)>| ClientHelloInfo {
+            random,
+            session_id,
+            server_name: "example.com".into(),
+            alpn: Vec::new(),
+            key_shares: shares,
+        };
+        let shares = vec![(29u16, client_pub.as_bytes().to_vec())];
+        // Valid auth passes and yields the auth key.
+        let good = info(seal(&plain(now, [1u8; 8])), shares.clone());
+        assert_eq!(
+            authenticate_reality_client(&good, &hello_message, &config)
+                .unwrap()
+                .len(),
+            32
+        );
+        let class = |info: &ClientHelloInfo| {
+            authenticate_reality_client(info, &hello_message, &config).unwrap_err()
+        };
+        assert_eq!(
+            class(&info(seal(&plain(now, [1u8; 8])), Vec::new())),
+            RealityFailure::NoAuthShare
+        );
+        assert_eq!(
+            class(&info(
+                seal(&plain(now, [1u8; 8])),
+                vec![(29u16, vec![0u8; 32])]
+            )),
+            RealityFailure::ZeroSharedSecret
+        );
+        let mut wrong_sni = info(seal(&plain(now, [1u8; 8])), shares.clone());
+        wrong_sni.server_name = "other.example".into();
+        assert_eq!(class(&wrong_sni), RealityFailure::SniMismatch);
+        assert_eq!(
+            class(&info(vec![0u8; 16], shares.clone())),
+            RealityFailure::SessionIdLength
+        );
+        let mut tampered = seal(&plain(now, [1u8; 8]));
+        tampered[0] ^= 1;
+        assert_eq!(
+            class(&info(tampered, shares.clone())),
+            RealityFailure::SessionIdDecrypt
+        );
+        assert_eq!(
+            class(&info(seal(&plain(now - 3600, [1u8; 8])), shares.clone())),
+            RealityFailure::TimeSkew
+        );
+        assert_eq!(
+            class(&info(seal(&plain(now, [2u8; 8])), shares)),
+            RealityFailure::ShortIdMismatch
+        );
     }
 }

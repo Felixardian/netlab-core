@@ -265,6 +265,13 @@ pub struct VisionSplice {
     diag_cipher: std::sync::atomic::AtomicU16,
     diag_uplink_command: std::sync::atomic::AtomicU8,
     diag_server_hello_seen: AtomicBool,
+    /// Inner HelloRetryRequest seen before the real
+    /// ServerHello (diagnostic only; distinguishes an HRR
+    /// round from a missing/failed ServerHello).
+    diag_hrr_seen: AtomicBool,
+    /// Inbound Vision padding frames rejected for exceeding
+    /// the 8192-byte content/padding hard cap.
+    diag_oversized_frames: AtomicU64,
     /// Per-connection block/record sequence for failure
     /// diagnosis (lengths and command/type bytes only, never
     /// payload): which padding blocks arrived downlink, when
@@ -298,6 +305,8 @@ impl Default for VisionSplice {
             diag_cipher: std::sync::atomic::AtomicU16::new(0),
             diag_uplink_command: std::sync::atomic::AtomicU8::new(u8::MAX),
             diag_server_hello_seen: AtomicBool::new(false),
+            diag_hrr_seen: AtomicBool::new(false),
+            diag_oversized_frames: AtomicU64::new(0),
             diag_seq: std::sync::Mutex::new(VisionDiagSeq::default()),
             bridge_armed: AtomicBool::new(false),
         }
@@ -442,6 +451,22 @@ impl VisionSplice {
             self.diag_server_hello_seen.store(true, Ordering::SeqCst);
         }
     }
+    pub fn set_diag_hrr(&self, seen: bool) {
+        if seen {
+            self.diag_hrr_seen.store(true, Ordering::SeqCst);
+        }
+    }
+    pub fn diag_hrr_seen(&self) -> bool {
+        self.diag_hrr_seen.load(Ordering::SeqCst)
+    }
+    /// Count one inbound padding frame rejected by the
+    /// 8192-byte hard cap (see proto vision).
+    pub fn diag_oversized_frame(&self) {
+        self.diag_oversized_frames.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn diag_oversized_frames(&self) -> u64 {
+        self.diag_oversized_frames.load(Ordering::SeqCst)
+    }
     pub fn set_diag_uplink_command(&self, command: u8) {
         self.diag_uplink_command.store(command, Ordering::SeqCst);
     }
@@ -470,12 +495,14 @@ impl VisionSplice {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "vision xtls={} cipher={:#06x} server_hello={} uplink_cmd={} raw_read={} raw_write={} \
+            "vision xtls={} cipher={:#06x} server_hello={} hrr={} oversized={} uplink_cmd={} raw_read={} raw_write={} \
              down=[{}] down_total={} raw_read_at={} up=[{}] up_total={} \
              fed=[{}] fed_total={} ack={} handed={} wev=[{}] wev_total={}",
             self.diag_enable_xtls.load(Ordering::SeqCst),
             self.diag_cipher.load(Ordering::SeqCst),
             self.diag_server_hello_seen.load(Ordering::SeqCst),
+            self.diag_hrr_seen(),
+            self.diag_oversized_frames(),
             match self.diag_uplink_command.load(Ordering::SeqCst) {
                 u8::MAX => "none".to_string(),
                 command => command.to_string(),
@@ -693,6 +720,8 @@ mod splice_scope_tests {
         member.diag_up_block(2, 100, 800);
         member.diag_fed(&[22, 3, 3, 0, 4, 1, 2]);
         member.diag_fed(&[3, 4, 23, 3, 3, 0, 2, 9, 9]);
+        member.set_diag_hrr(true);
+        member.diag_oversized_frame();
         member.ack(565);
         member.diag_handed(565);
         let summary = member.diag_summary();
@@ -701,6 +730,9 @@ mod splice_scope_tests {
         assert!(summary.contains("up=[0:517+900,2:100+800]"), "{summary}");
         assert!(summary.contains("fed=[22:4,23:2]"), "{summary}");
         assert!(summary.contains("ack=565 handed=565"), "{summary}");
+        assert!(summary.contains("hrr=true oversized=1"), "{summary}");
+        assert!(member.diag_hrr_seen());
+        assert_eq!(member.diag_oversized_frames(), 1);
     }
 
     #[tokio::test]

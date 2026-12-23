@@ -44,7 +44,15 @@
 //! a reassembled ServerHello instead of only the first block,
 //! content is chunked at 8192 bytes instead of reshapeBuffer,
 //! and the write path is an async task instead of vision.go's
-//! synchronous Write.
+//! synchronous Write. Diagnostics/limits (honk A6, principle
+//! only): every padding frame is hard-capped at 8192 bytes of
+//! content and 8192 bytes of padding — the write side splits
+//! longer buffers into capped frames (terminal command on the
+//! last frame only), the read side rejects an over-cap frame
+//! and counts it on the splice diag instead of trusting the
+//! peer's u16 lengths; an inner HelloRetryRequest (RFC 8446
+//! magic random) is classified apart from the real
+//! ServerHello and never enables XTLS by itself.
 
 use common::BoxStream;
 use std::sync::{Arc, Mutex};
@@ -53,7 +61,31 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const COMMAND_CONTINUE: u8 = 0;
 const COMMAND_DIRECT: u8 = 2;
 const COMMAND_END: u8 = 1;
-const CHUNK: usize = 8192;
+/// Hard cap for one padding frame's content (and, on the
+/// read side, its padding): official buffers are reshaped
+/// to this size, so a peer declaring more is not speaking
+/// Vision framing.
+const MAX_FRAME_CONTENT: usize = 8192;
+const MAX_FRAME_PADDING: usize = 8192;
+const CHUNK: usize = MAX_FRAME_CONTENT;
+
+/// RFC 8446 §4.1.3 HelloRetryRequest magic random: a
+/// ServerHello-shaped message carrying it is an HRR, not
+/// the final ServerHello.
+const HRR_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
+/// Classification of the inner ServerHello-shaped record
+/// currently being reassembled by [`Filter`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum ServerHelloKind {
+    #[default]
+    Unknown,
+    HelloRetryRequest,
+    ServerHello,
+}
 
 #[derive(Default)]
 struct Filter {
@@ -74,6 +106,11 @@ struct Filter {
     server_hello: Vec<u8>,
     server_hello_expected: usize,
     server_hello_done: bool,
+    /// HRR vs real ServerHello for the record being
+    /// reassembled (Unknown until the random has arrived).
+    server_hello_kind: ServerHelloKind,
+    /// Completed inner HelloRetryRequests seen.
+    hrr_count: u32,
 }
 
 impl Filter {
@@ -105,7 +142,10 @@ impl Filter {
 
     /// vision.go filterTLS, read direction (ServerHello).
     /// A ServerHello is always parsed until complete, even if
-    /// the packet budget ran out on earlier fragments.
+    /// the packet budget ran out on earlier fragments. An
+    /// HRR completing mid-buffer does not consume the rest
+    /// of the buffer: the real ServerHello may be coalesced
+    /// right behind it and must still be classified.
     fn filter_read(&mut self, buffer: &[u8]) {
         // Shared budget: every read buffer counts, like
         // filterTLS over the unPadding buffers. Reassembly
@@ -116,48 +156,70 @@ impl Filter {
         if filtering {
             self.packets_left -= 1;
         }
-        if self.server_hello_expected > 0 && !self.server_hello_done {
-            let want = self.server_hello_expected - self.server_hello.len();
-            let take = want.min(buffer.len());
-            self.server_hello.extend_from_slice(&buffer[..take]);
-            self.parse_server_hello();
-            return;
-        }
-        if self.server_hello_done {
-            return;
-        }
-        let is_server_hello = buffer.len() > 6
-            && buffer[0] == 22
-            && buffer[1] == 3
-            && buffer[2] == 3
-            && buffer[5] == 2;
-        if !is_server_hello {
-            if filtering && buffer.len() > 6 && buffer[0] == 22 && buffer[1] == 3 {
-                self.is_tls = true;
+        let mut rest = buffer;
+        loop {
+            if self.server_hello_expected > 0 && !self.server_hello_done {
+                let want = self.server_hello_expected - self.server_hello.len();
+                let take = want.min(rest.len());
+                self.server_hello.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                let hrr_before = self.hrr_count;
+                self.parse_server_hello();
+                // HRR just completed and bytes remain: keep
+                // classifying them (real ServerHello next).
+                if self.hrr_count > hrr_before && !rest.is_empty() {
+                    continue;
+                }
+                return;
             }
-            return;
+            if self.server_hello_done {
+                return;
+            }
+            let is_server_hello =
+                rest.len() > 6 && rest[0] == 22 && rest[1] == 3 && rest[2] == 3 && rest[5] == 2;
+            if !is_server_hello {
+                if filtering && rest.len() > 6 && rest[0] == 22 && rest[1] == 3 {
+                    self.is_tls = true;
+                }
+                return;
+            }
+            self.is_tls = true;
+            self.is_tls12_or_above = true;
+            let record_len = ((rest[3] as usize) << 8) | rest[4] as usize;
+            // TLSPlaintext fragment cap is 2^14 (RFC 8446
+            // §5.1); a larger claimed ServerHello record is
+            // not a legal handshake record. Stop detection
+            // instead of accumulating up to 64KiB on a
+            // peer-controlled length, and never enable XTLS
+            // from it.
+            if record_len > 16_384 {
+                self.server_hello_done = true;
+                self.packets_left = 0;
+                return;
+            }
+            self.server_hello_expected = record_len + 5;
+            self.server_hello_kind = ServerHelloKind::Unknown;
+            // Loop back into the reassembly branch above so
+            // a coalesced HRR + ServerHello is handled by
+            // the same completion path.
         }
-        self.is_tls = true;
-        self.is_tls12_or_above = true;
-        let record_len = ((buffer[3] as usize) << 8) | buffer[4] as usize;
-        // TLSPlaintext fragment cap is 2^14 (RFC 8446
-        // §5.1); a larger claimed ServerHello record is
-        // not a legal handshake record. Stop detection
-        // instead of accumulating up to 64KiB on a
-        // peer-controlled length, and never enable XTLS
-        // from it.
-        if record_len > 16_384 {
-            self.server_hello_done = true;
-            self.packets_left = 0;
-            return;
-        }
-        self.server_hello_expected = record_len + 5;
-        let take = self.server_hello_expected.min(buffer.len());
-        self.server_hello.extend_from_slice(&buffer[..take]);
-        self.parse_server_hello();
     }
 
     fn parse_server_hello(&mut self) {
+        // Classify HRR vs real ServerHello as soon as the
+        // random is in: record header (5) + handshake type
+        // and length (4) + legacy version (2) puts it at
+        // offset 11. An HRR carries supported_versions and
+        // a TLS 1.3 cipher too, so without this it would
+        // enable XTLS and zero the filter budget before the
+        // real ServerHello ever arrived.
+        if self.server_hello_kind == ServerHelloKind::Unknown && self.server_hello.len() >= 43 {
+            self.server_hello_kind = if self.server_hello[11..43] == HRR_RANDOM {
+                ServerHelloKind::HelloRetryRequest
+            } else {
+                ServerHelloKind::ServerHello
+            };
+        }
         let buffer = &self.server_hello;
         // Cipher sits after version+random+session id; parse as
         // soon as those bytes have arrived, whatever the
@@ -175,16 +237,30 @@ impl Filter {
         // fragments still matches. Cipher set is official
         // tls13CipherSuiteDic minus TLS_AES_128_CCM_8_SHA256
         // (0x1305), which vision.go explicitly excludes.
-        if buffer
-            .windows(6)
-            .any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04])
+        if self.server_hello_kind == ServerHelloKind::ServerHello
+            && buffer
+                .windows(6)
+                .any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04])
             && [0x1301, 0x1302, 0x1303, 0x1304].contains(&self.cipher)
         {
             self.enable_xtls = true;
         }
-        if self.server_hello.len() >= self.server_hello_expected {
-            self.server_hello_done = true;
-            self.packets_left = 0;
+        if self.server_hello_expected > 0 && self.server_hello.len() >= self.server_hello_expected {
+            if self.server_hello_kind == ServerHelloKind::HelloRetryRequest {
+                // Not the final ServerHello: count it, drop
+                // the reassembled record and the HRR cipher
+                // (the real ServerHello may select another),
+                // and keep filtering — the packet budget is
+                // not zeroed by an HRR.
+                self.hrr_count += 1;
+                self.server_hello.clear();
+                self.server_hello_expected = 0;
+                self.server_hello_kind = ServerHelloKind::Unknown;
+                self.cipher = 0;
+            } else {
+                self.server_hello_done = true;
+                self.packets_left = 0;
+            }
         }
     }
 }
@@ -213,7 +289,31 @@ fn starts_app_data(data: &[u8]) -> bool {
     data.len() > 6 && data[..3] == [23, 3, 3]
 }
 
+/// Validate one inbound padding frame header against the
+/// 8192 hard cap. `Err` carries the diagnostic class:
+/// `oversized-frame` for a content/padding length over the
+/// cap, `invalid-command` for a command byte outside
+/// continue/end/direct.
+fn validate_frame_header(
+    command: u8,
+    content_len: usize,
+    padding_len: usize,
+) -> Result<(), &'static str> {
+    if command > COMMAND_DIRECT {
+        return Err("invalid-command");
+    }
+    if content_len > MAX_FRAME_CONTENT || padding_len > MAX_FRAME_PADDING {
+        return Err("oversized-frame");
+    }
+    Ok(())
+}
+
 fn padding_block(uuid: Option<&[u8; 16]>, command: u8, content: &[u8], is_tls: bool) -> Vec<u8> {
+    // Hard cap, last line of defence: a single frame never
+    // carries more than MAX_FRAME_CONTENT bytes (callers
+    // split via padding_blocks, so this truncation only
+    // fires on a caller bug — never a silent u16 wrap).
+    let content = &content[..content.len().min(MAX_FRAME_CONTENT)];
     let rand = tls::tls13::rand_bytes(2);
     let padding_len = if content.len() < 900 && is_tls {
         900 - content.len() + ((rand[0] as usize * 256 + rand[1] as usize) % 500)
@@ -230,6 +330,40 @@ fn padding_block(uuid: Option<&[u8; 16]>, command: u8, content: &[u8], is_tls: b
     out.extend_from_slice(content);
     out.resize(out.len() + padding_len, 0);
     out
+}
+
+/// Split one write buffer into capped padding frames:
+/// content over the 8192 hard cap travels as continue
+/// frames and only the last frame carries the terminal
+/// command (end/direct), so splitting never ends padding
+/// early. The UUID prefixes the first frame only.
+fn padding_blocks(
+    uuid: Option<&[u8; 16]>,
+    command: u8,
+    content: &[u8],
+    is_tls: bool,
+) -> Vec<Vec<u8>> {
+    if content.len() <= MAX_FRAME_CONTENT {
+        return vec![padding_block(uuid, command, content, is_tls)];
+    }
+    let chunks: Vec<&[u8]> = content.chunks(MAX_FRAME_CONTENT).collect();
+    let last = chunks.len() - 1;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            padding_block(
+                if index == 0 { uuid } else { None },
+                if index == last {
+                    command
+                } else {
+                    COMMAND_CONTINUE
+                },
+                chunk,
+                is_tls,
+            )
+        })
+        .collect()
 }
 
 /// Wrap a vless stream (request already written) with response
@@ -318,6 +452,7 @@ fn wrap_vless(
                     if let Some(splice) = &splice_write {
                         let f = write_filter.lock().unwrap();
                         splice.set_diag(f.enable_xtls, f.cipher, f.server_hello_done);
+                        splice.set_diag_hrr(f.hrr_count > 0);
                     }
                     // vision.go Write: the first inner
                     // application-data record ends padding —
@@ -362,22 +497,39 @@ fn wrap_vless(
                     // window for a queued next record: a
                     // Finished-only direct block is followed
                     // by the HEAD record raw.
-                    let block = padding_block(write_uuid.as_ref(), command, &data, is_tls);
-                    if let Some(splice) = &splice_write {
-                        splice.diag_up_block(
-                            command,
-                            data.len(),
-                            block.len()
-                                - data.len()
-                                - 5
-                                - if write_uuid.is_some() { 16 } else { 0 },
-                        );
-                    }
+                    let had_uuid = write_uuid.is_some();
+                    let blocks = padding_blocks(write_uuid.as_ref(), command, &data, is_tls);
                     write_uuid = None;
-                    if wr.write_all(&block).await.is_err() {
+                    let mut write_failed = false;
+                    for (index, block) in blocks.iter().enumerate() {
+                        if let Some(splice) = &splice_write {
+                            let content_len = data
+                                .len()
+                                .saturating_sub(index * MAX_FRAME_CONTENT)
+                                .min(MAX_FRAME_CONTENT);
+                            let block_command = if index + 1 == blocks.len() {
+                                command
+                            } else {
+                                COMMAND_CONTINUE
+                            };
+                            splice.diag_up_block(
+                                block_command,
+                                content_len,
+                                block.len()
+                                    - content_len
+                                    - 5
+                                    - if index == 0 && had_uuid { 16 } else { 0 },
+                            );
+                        }
+                        if wr.write_all(block).await.is_err() {
+                            write_failed = true;
+                            break;
+                        }
+                        written_bytes += block.len() as u64;
+                    }
+                    if write_failed {
                         break;
                     }
-                    written_bytes += block.len() as u64;
                     if command == COMMAND_DIRECT {
                         // Barrier: raw bytes may only follow
                         // once the TLS bridge has encrypted and
@@ -580,7 +732,24 @@ fn wrap_vless(
                         );
                     }
                     pending.drain(..5);
-                    if current_command > COMMAND_DIRECT {
+                    if let Err(class) = validate_frame_header(
+                        current_command,
+                        remaining_content as usize,
+                        remaining_padding as usize,
+                    ) {
+                        // Over-cap / invalid frame: the peer
+                        // is not speaking Vision framing.
+                        // Count it (diagnostic) and terminate
+                        // instead of buffering on peer-declared
+                        // u16 lengths.
+                        if let Some(splice) = &splice {
+                            if class == "oversized-frame" {
+                                splice.diag_oversized_frame();
+                            }
+                            splice.diag_write_event(format!(
+                                "frame_rejected class={class} cmd={current_command} content={remaining_content} padding={remaining_padding}"
+                            ));
+                        }
                         break 'outer;
                     }
                 } else if remaining_content > 0 {
@@ -594,6 +763,7 @@ fn wrap_vless(
                         f.filter_read(&data);
                         if let Some(splice) = &splice {
                             splice.set_diag(f.enable_xtls, f.cipher, f.server_hello_done);
+                            splice.set_diag_hrr(f.hrr_count > 0);
                         }
                     }
                     if let Some(splice) = &splice {
@@ -682,6 +852,12 @@ mod tests {
         hello[3..5].copy_from_slice(&record_len.to_be_bytes());
         let hs_len = (hello.len() - 9) as u32;
         hello[6..9].copy_from_slice(&hs_len.to_be_bytes()[1..]);
+        hello
+    }
+
+    fn hello_retry_request(cipher: [u8; 2]) -> Vec<u8> {
+        let mut hello = server_hello(cipher);
+        hello[11..43].copy_from_slice(&HRR_RANDOM);
         hello
     }
 
@@ -1176,5 +1352,132 @@ mod tests {
             assert_eq!(filter.cipher, u16::from_be_bytes(cipher));
             assert_eq!(filter.enable_xtls, expected, "cipher {cipher:02x?}");
         }
+    }
+    #[test]
+    fn frame_header_hard_cap_8192() {
+        assert!(validate_frame_header(COMMAND_CONTINUE, 8192, 8192).is_ok());
+        assert!(validate_frame_header(COMMAND_DIRECT, 0, 0).is_ok());
+        assert_eq!(
+            validate_frame_header(COMMAND_CONTINUE, 8193, 0),
+            Err("oversized-frame")
+        );
+        assert_eq!(
+            validate_frame_header(COMMAND_CONTINUE, 0, 8193),
+            Err("oversized-frame")
+        );
+        assert_eq!(validate_frame_header(3, 1, 0), Err("invalid-command"));
+    }
+
+    #[test]
+    fn padding_blocks_split_over_cap_terminal_command_last() {
+        let uuid = [4u8; 16];
+        let content: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let blocks = padding_blocks(Some(&uuid), COMMAND_DIRECT, &content, false);
+        assert_eq!(blocks.len(), 3);
+        let mut reassembled = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            let header_at = if index == 0 { 16 } else { 0 };
+            if index == 0 {
+                assert_eq!(&block[..16], &uuid);
+            }
+            let command = block[header_at];
+            let content_len =
+                u16::from_be_bytes([block[header_at + 1], block[header_at + 2]]) as usize;
+            let padding_len =
+                u16::from_be_bytes([block[header_at + 3], block[header_at + 4]]) as usize;
+            assert!(content_len <= MAX_FRAME_CONTENT, "frame {index} over cap");
+            assert_eq!(
+                command,
+                if index == blocks.len() - 1 {
+                    COMMAND_DIRECT
+                } else {
+                    COMMAND_CONTINUE
+                }
+            );
+            assert_eq!(block.len(), header_at + 5 + content_len + padding_len);
+            reassembled.extend_from_slice(&block[header_at + 5..header_at + 5 + content_len]);
+        }
+        assert_eq!(reassembled, content);
+        // Single-frame truncation guard: padding_block alone
+        // never emits an over-cap (or u16-wrapped) length.
+        let block = padding_block(None, COMMAND_CONTINUE, &content, false);
+        assert_eq!(
+            u16::from_be_bytes([block[1], block[2]]) as usize,
+            MAX_FRAME_CONTENT
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_oversized_frame_rejected_and_counted() {
+        let uuid = [6u8; 16];
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let splice = common::VisionSplice::new();
+        splice.set_bridge_armed();
+        let mut stream = common::with_vision_splice(splice.clone(), async move {
+            wrap_vless_response(Box::pin(client), Some(uuid), 0)
+        })
+        .await;
+        // Header declares 8193 content bytes: rejected at
+        // the header, before any content arrives.
+        let mut wire = vec![0u8, 0];
+        wire.extend_from_slice(&uuid);
+        wire.push(COMMAND_CONTINUE);
+        wire.extend_from_slice(&8193u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        server.write_all(&wire).await.unwrap();
+        let mut got = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut got))
+            .await
+            .expect("oversized frame must terminate the stream")
+            .unwrap();
+        assert_eq!(n, 0, "no content may be delivered from an over-cap frame");
+        assert_eq!(splice.diag_oversized_frames(), 1);
+        assert!(
+            splice.diag_summary().contains("oversized=1"),
+            "{}",
+            splice.diag_summary()
+        );
+    }
+
+    #[test]
+    fn filter_distinguishes_hrr_from_server_hello() {
+        // HRR alone: TLS 1.3 cipher + supported_versions are
+        // present, yet XTLS must not enable, the budget must
+        // not zero, and the real ServerHello must still be
+        // classified afterwards.
+        let mut filter = Filter::new();
+        filter.filter_read(&hello_retry_request([0x13, 0x01]));
+        assert!(!filter.enable_xtls, "HRR must not enable xtls");
+        assert!(!filter.server_hello_done);
+        assert_eq!(filter.hrr_count, 1);
+        assert_eq!(filter.packets_left(), 7);
+        filter.filter_read(&server_hello([0x13, 0x02]));
+        assert!(filter.enable_xtls);
+        assert!(filter.server_hello_done);
+        assert_eq!(filter.cipher, 0x1302);
+        assert_eq!(filter.packets_left(), 0);
+    }
+
+    #[test]
+    fn filter_hrr_split_and_coalesced_with_server_hello() {
+        // Split HRR fragments, then HRR + real ServerHello
+        // coalesced in one buffer: both classify correctly.
+        let mut filter = Filter::new();
+        for chunk in hello_retry_request([0x13, 0x01]).chunks(9) {
+            filter.filter_read(chunk);
+        }
+        assert_eq!(filter.hrr_count, 1);
+        assert!(!filter.enable_xtls);
+        let mut filter = Filter::new();
+        let mut coalesced = hello_retry_request([0x13, 0x01]);
+        coalesced.extend_from_slice(&server_hello([0x13, 0x03]));
+        filter.filter_read(&coalesced);
+        assert_eq!(filter.hrr_count, 1);
+        assert!(
+            filter.enable_xtls,
+            "coalesced real ServerHello must classify"
+        );
+        assert_eq!(filter.cipher, 0x1303);
+        assert!(filter.server_hello_done);
     }
 }
