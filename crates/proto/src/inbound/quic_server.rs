@@ -26,13 +26,26 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn server_transport_base(quic: &option::QuicOptions) -> quinn::TransportConfig {
+/// sing-quic qtls.ApplyQUICOptions (quic.go): every QUICOptions
+/// field lands on the server config; unset fields keep the
+/// protocol defaults already present.
+fn server_transport_base(
+    quic: &option::QuicOptions,
+) -> Result<quinn::TransportConfig, CoreError> {
     let mut t = quinn::TransportConfig::default();
     t.datagram_receive_buffer_size(Some(65_536));
     t.datagram_send_buffer_size(65_536);
     t.max_concurrent_bidi_streams(quinn::VarInt::from_u64(1024).unwrap());
     t.max_concurrent_uni_streams(quinn::VarInt::from_u64(1024).unwrap());
-    t.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    // hysteria DefaultKeepAlivePeriod; keep_alive_period
+    // overrides it (ApplyQUICOptions KeepAlivePeriod > 0).
+    let keep_alive = quic
+        .keep_alive_period
+        .as_deref()
+        .and_then(option::parse_duration)
+        .filter(|d| !d.is_zero())
+        .unwrap_or(std::time::Duration::from_secs(10));
+    t.keep_alive_interval(Some(keep_alive));
     if let Some(w) = quic.stream_receive_window.filter(|w| *w > 0) {
         if let Ok(v) = quinn::VarInt::from_u64(w) {
             t.stream_receive_window(v);
@@ -58,11 +71,24 @@ fn server_transport_base(quic: &option::QuicOptions) -> quinn::TransportConfig {
             t.max_idle_timeout(Some(timeout));
         }
     }
-    t
+    if quic.initial_packet_size > 0 {
+        let mtu = u16::try_from(quic.initial_packet_size)
+            .ok()
+            .filter(|m| *m >= 1200)
+            .ok_or_else(|| msg("initial_packet_size must be at least 1200"))?;
+        t.initial_mtu(mtu);
+    }
+    if quic.disable_path_mtu_discovery {
+        t.mtu_discovery_config(None);
+    }
+    Ok(t)
 }
 
-fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::TransportConfig {
-    let mut t = server_transport_base(quic);
+fn server_transport(
+    quic: &option::QuicOptions,
+    congestion: &str,
+) -> Result<quinn::TransportConfig, CoreError> {
+    let mut t = server_transport_base(quic)?;
     match congestion {
         "bbr" => {
             t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
@@ -93,7 +119,7 @@ fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::Tran
         }
         _ => {}
     }
-    t
+    Ok(t)
 }
 
 /// Build a QUIC server endpoint on `bind` (salamander obfs when
@@ -205,7 +231,7 @@ pub fn quic_server_config(
         // No 0-RTT acceptance (no session tickets issued).
         let crypto = quic::ech_quic::EchQuicServerConfig::new(tls, default_alpn)?;
         let mut server_config = quinn::ServerConfig::with_crypto(crypto);
-        server_config.transport_config(Arc::new(server_transport(quic, congestion)));
+        server_config.transport_config(Arc::new(server_transport(quic, congestion)?));
         return Ok(server_config);
     }
     let mut config = (*tls::tls::tls_server_config(tls, default_alpn)?).clone();
@@ -217,7 +243,7 @@ pub fn quic_server_config(
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config))
         .map_err(|e| msg(format!("quic server tls: {e}")))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server_config.transport_config(Arc::new(server_transport(quic, congestion)));
+    server_config.transport_config(Arc::new(server_transport(quic, congestion)?));
     Ok(server_config)
 }
 
@@ -310,7 +336,17 @@ pub async fn serve_hysteria2(
         // handle + cloned server config, switched by the auth
         // handler once Hysteria-CC-RX is known (逐连接).
         let handle = quic::brutal::DynamicBrutalHandle::new();
-        let mut transport = server_transport_base(&params.quic);
+        let mut transport = match server_transport_base(&params.quic) {
+            Ok(transport) => transport,
+            Err(e) => {
+                engine.log_tagged(
+                    common::LogLevel::Warn,
+                    &common::instance_log_tag("inbound", "hysteria2", &tag),
+                    format!("hysteria2 inbound[{tag}] transport config error: {e}"),
+                );
+                continue;
+            }
+        };
         transport.congestion_controller_factory(Arc::new(quic::brutal::DynamicBrutalConfig {
             fallback: hy2_fallback_factory(&params.bbr_profile),
             handle: handle.clone(),
@@ -1897,10 +1933,35 @@ pub async fn serve_xhttp_h3(
 
 #[cfg(test)]
 mod qpack_tests {
-    use super::{hy2_server_brutal_bps, hy2_server_cc_rx, HY2_MBPS_TO_BPS};
+    use super::{hy2_server_brutal_bps, hy2_server_cc_rx, server_transport_base, HY2_MBPS_TO_BPS};
 
     fn qpack_decode(block: &[u8]) -> Result<Vec<(String, String)>, common::CoreError> {
         quic::qpack::QpackDecoder::new().decode(block, None)
+    }
+
+    #[test]
+    fn server_transport_applies_quic_options() {
+        // F-Q4: keep_alive_period / initial_packet_size /
+        // disable_path_mtu_discovery were silently ignored
+        // server-side (qtls.ApplyQUICOptions).
+        let quic = option::QuicOptions {
+            keep_alive_period: Some("3s".into()),
+            initial_packet_size: 1400,
+            disable_path_mtu_discovery: true,
+            ..Default::default()
+        };
+        let t = server_transport_base(&quic).unwrap();
+        assert_eq!(
+            t.keep_alive_interval(),
+            Some(std::time::Duration::from_secs(3))
+        );
+        assert_eq!(t.initial_mtu(), 1400);
+        assert!(t.mtu_discovery_config().is_none());
+        let bad = option::QuicOptions {
+            initial_packet_size: 1000,
+            ..Default::default()
+        };
+        assert!(server_transport_base(&bad).is_err());
     }
 
     #[test]
