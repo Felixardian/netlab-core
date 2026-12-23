@@ -1562,7 +1562,7 @@ async fn tuic_unauthenticated_bi_stream_not_relayed() {
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
     let conn = endpoint
-        .connect(("127.0.0.1", port).into(), "localhost")
+        .connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)), "localhost")
         .unwrap()
         .await
         .unwrap();
