@@ -72,7 +72,7 @@ use adapter::DialContext;
 use aes_gcm::aead::{Aead, KeyInit, Payload as AeadPayload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use common::{msg, CoreError};
-use option::{IkeV2ClientOptions, IkeV2ServerOptions};
+use common::{IkeV2ClientOptions, IkeV2ServerOptions};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -2759,7 +2759,7 @@ impl RekeyPolicy {
         // to local policy); a configured zero disables local
         // initiation for that SA (peer rekeys still answered).
         let parse = |value: Option<&str>, default: Duration| {
-            value.and_then(option::parse_duration).unwrap_or(default)
+            value.and_then(common::parse_duration).unwrap_or(default)
         };
         Self {
             ike_lifetime: parse(ike_lifetime, Duration::from_secs(24 * 3600)),
@@ -4820,7 +4820,7 @@ fn verify_responder_auth(
     }
     let roots;
     let roots_ref: &[Vec<u8>] = if configured_roots.is_empty() {
-        roots = (*tls::tls::effective_roots(&option::TlsOptions::default())?).clone();
+        roots = (*tls::tls::effective_roots(&common::TlsOptions::default())?).clone();
         &roots
     } else {
         configured_roots
@@ -5342,7 +5342,7 @@ pub async fn start_client(
     let mut eap_tls_peer: Option<EapTlsPeer> = None;
     if let Some((roots, chain, key_der, server_name, _)) = &eap_tls_material {
         let roots = if roots.is_empty() {
-            (*tls::tls::effective_roots(&option::TlsOptions::default())?).clone()
+            (*tls::tls::effective_roots(&common::TlsOptions::default())?).clone()
         } else {
             roots.clone()
         };
@@ -5751,7 +5751,7 @@ pub async fn start_client(
     let dpd_interval = options
         .dpd_interval
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .unwrap_or(Duration::from_secs(120));
     let policy = RekeyPolicy::from_options(
         options.ike_lifetime.as_deref(),
@@ -6276,7 +6276,7 @@ pub async fn start_server(
         dpd_interval: options
             .dpd_interval
             .as_deref()
-            .and_then(option::parse_duration)
+            .and_then(common::parse_duration)
             .unwrap_or(Duration::from_secs(120)),
         tag,
         options,

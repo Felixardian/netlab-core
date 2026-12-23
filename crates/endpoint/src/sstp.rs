@@ -68,7 +68,7 @@ use crate::ikev2_auth::{mschap, mschapv2, MsChapV2Result};
 use crate::stack::{start_stack, user_pool_candidate, Forwarder, StackHandle, StackOptions};
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError, Target};
-use option::{SstpClientOptions, SstpServerOptions};
+use common::{SstpClientOptions, SstpServerOptions};
 use sha1::Digest as _;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -810,7 +810,7 @@ struct SessionConfig {
     /// username when empty).
     identity: String,
     password: String,
-    users: Vec<option::VpnUser>,
+    users: Vec<common::VpnUser>,
     auth: Vec<AuthMethod>,
     /// option/sstp.go mppe: negotiate CCP MPPE (official
     /// default off; requires MS-CHAP keying material).
@@ -3104,7 +3104,7 @@ mod tests {
             username: String::new(),
             identity: String::new(),
             password: String::new(),
-            users: vec![option::VpnUser {
+            users: vec![common::VpnUser {
                 username: "alice".into(),
                 password: "secret".into(),
                 address: Vec::new(),
@@ -3461,7 +3461,7 @@ mod tests {
 
         let engine: Arc<dyn DialContext> = Arc::new(StubEngine {});
         let mut server_options = SstpServerOptions {
-            users: vec![option::VpnUser {
+            users: vec![common::VpnUser {
                 username: "alice".into(),
                 password: "secret".into(),
                 address: Vec::new(),
@@ -3494,7 +3494,7 @@ mod tests {
             password: "secret".into(),
             auth_methods: vec!["mschapv2".into()],
             mppe: true,
-            tls: Some(option::TlsOptions {
+            tls: Some(common::TlsOptions {
                 enabled: true,
                 insecure: true,
                 server_name: Some("127.0.0.1".into()),
@@ -3517,7 +3517,7 @@ mod tests {
             password: "wrong".into(),
             auth_methods: vec!["mschapv2".into()],
             mppe: true,
-            tls: Some(option::TlsOptions {
+            tls: Some(common::TlsOptions {
                 enabled: true,
                 insecure: true,
                 server_name: Some("127.0.0.1".into()),

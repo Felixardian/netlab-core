@@ -48,7 +48,7 @@ use crate::stack::{
 };
 use adapter::DialContext;
 use common::{msg, CoreError};
-use option::{MasqueClientOptions, MasqueServerOptions};
+use common::{MasqueClientOptions, MasqueServerOptions};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -935,7 +935,7 @@ impl quinn::congestion::ControllerFactory for NoCongestionConfig {
 /// QUIC transport from flattened QUICOptions (option/http.go)
 /// plus h3_congestion_control (option/h3_congestion.go).
 fn transport_config(
-    quic: &option::QuicOptions,
+    quic: &common::QuicOptions,
     h3_congestion_control: &str,
 ) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
@@ -944,13 +944,13 @@ fn transport_config(
     let idle = quic
         .idle_timeout
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .unwrap_or(Duration::from_secs(60));
     transport.max_idle_timeout(Some(idle.try_into().unwrap()));
     let keep_alive = quic
         .keep_alive_period
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .unwrap_or(Duration::from_secs(15));
     transport.keep_alive_interval(Some(keep_alive));
     if let Some(window) = quic.stream_receive_window.filter(|w| *w > 0) {
@@ -2343,7 +2343,7 @@ pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     tls::tls::base64_decode(input)
 }
 
-fn apply_h2_tuning_client(builder: &mut h2::client::Builder, quic: &option::QuicOptions) {
+fn apply_h2_tuning_client(builder: &mut h2::client::Builder, quic: &common::QuicOptions) {
     if let Some(window) = quic.stream_receive_window.filter(|w| *w > 0) {
         builder.initial_window_size(window.min(u32::MAX as u64) as u32);
     }
@@ -2355,7 +2355,7 @@ fn apply_h2_tuning_client(builder: &mut h2::client::Builder, quic: &option::Quic
     }
 }
 
-fn apply_h2_tuning_server(builder: &mut h2::server::Builder, quic: &option::QuicOptions) {
+fn apply_h2_tuning_server(builder: &mut h2::server::Builder, quic: &common::QuicOptions) {
     if let Some(window) = quic.stream_receive_window.filter(|w| *w > 0) {
         builder.initial_window_size(window.min(u32::MAX as u64) as u32);
     }

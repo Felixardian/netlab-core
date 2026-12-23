@@ -31,6 +31,7 @@
 //! packet-count budget (host channel capacity) either.
 
 const PROTO_TCP: u8 = 6;
+#[allow(dead_code)]
 const PROTO_UDP: u8 = 17;
 const PROTO_ICMPV4: u8 = 1;
 const PROTO_ICMPV6: u8 = 58;

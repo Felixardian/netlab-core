@@ -44,8 +44,8 @@
 
 use crate::on_demand::{OnDemandController, OnDemandLease};
 use adapter::{DialContext, PacketConn};
+use common::TailscaleOptions;
 use common::{msg, BoxStream, CoreError, LogLevel, Target, UdpAddr};
-use option::TailscaleOptions;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -1583,7 +1583,7 @@ pub async fn start_endpoint(
         udp_timeout: options
             .udp_timeout
             .as_deref()
-            .and_then(option::parse_duration),
+            .and_then(common::parse_duration),
         dial_timeout: dialer.connect_timeout.unwrap_or(DEFAULT_DIAL_TIMEOUT),
         status: Mutex::new(status),
         tasks: Mutex::new(tasks),

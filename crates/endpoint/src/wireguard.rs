@@ -95,13 +95,13 @@ use crate::stack::{nat_behavior, start_stack, Forwarder, StackHandle, StackOptio
 use adapter::{DialContext, FlowPort, PacketConn};
 use bytes::BytesMut;
 use common::UdpAddr;
+use common::WireGuardOptions;
 use common::{msg, BoxStream, CoreError};
 use gotatun::noise::index_table::IndexTable;
 use gotatun::noise::rate_limiter::RateLimiter;
 use gotatun::noise::{PresharedKey, Tunn, TunnResult};
 use gotatun::packet::{Packet, WgKind};
 use gotatun::x25519::{PublicKey, StaticSecret};
-use option::WireGuardOptions;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -128,7 +128,7 @@ fn wg_bytes(kind: WgKind) -> Vec<u8> {
 }
 
 fn key32(s: &str) -> Option<[u8; 32]> {
-    option::base64_decode_strict(s)?.try_into().ok()
+    common::base64_decode_strict(s)?.try_into().ok()
 }
 
 /// (network, bits, is_v6) prefix match, longest-prefix wins.
@@ -439,7 +439,7 @@ pub async fn start_endpoint(
                 .allowed_ips
                 .iter()
                 .map(|p| {
-                    option::parse_cidr(p)
+                    common::parse_cidr(p)
                         .ok_or_else(|| msg(format!("wireguard: invalid allowed_ips prefix: {p}")))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
@@ -485,7 +485,7 @@ pub async fn start_endpoint(
     let udp_timeout = options
         .udp_timeout
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .unwrap_or(std::time::Duration::from_secs(5 * 60));
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(1024);
     if options.detour.is_none() {
@@ -1310,7 +1310,7 @@ mod tests {
                 index_table,
                 rate_limiter,
             ),
-            allowed_ips: option::parse_cidr(allowed).into_iter().collect(),
+            allowed_ips: common::parse_cidr(allowed).into_iter().collect(),
             reserved: [0; 3],
             endpoint,
             detour_conn: None,

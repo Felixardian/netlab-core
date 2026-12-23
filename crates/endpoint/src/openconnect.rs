@@ -50,8 +50,8 @@ use adapter::vpn_auth::{
     FIELD_KIND_PASSWORD, FIELD_KIND_SELECT, FIELD_KIND_TEXT,
 };
 use adapter::DialContext;
+use common::OpenConnectOptions;
 use common::{msg, BoxStream, CoreError, Target};
-use option::OpenConnectOptions;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -357,7 +357,7 @@ async fn connect_tls(
     let stream = engine
         .dial_detour(options.common.detour.as_deref(), &target)
         .await?;
-    let tls = option::TlsOptions {
+    let tls = common::TlsOptions {
         enabled: true,
         insecure: options.tls_insecure,
         server_name: if options.tls_server_name.is_empty() {
@@ -691,7 +691,7 @@ async fn finish_with_response(
     let dpd = options
         .dpd_interval
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .or_else(|| {
             response
                 .header("x-cstp-dpd")
@@ -2410,7 +2410,7 @@ async fn start_gp(
     let dpd = options
         .dpd_interval
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .unwrap_or(Duration::from_secs(60));
     let pump_engine = engine.clone();
     let pump_log_tag = common::instance_log_tag("endpoint", "openconnect", &tag);
@@ -3569,7 +3569,7 @@ fn oc_dpd(options: &OpenConnectOptions) -> Duration {
     options
         .dpd_interval
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .unwrap_or(Duration::from_secs(60))
 }
 

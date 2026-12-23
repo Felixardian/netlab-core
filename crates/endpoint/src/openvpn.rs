@@ -66,7 +66,7 @@ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as AesKeyInit};
 use aes_gcm::aead::{Aead, Payload as AeadPayload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use common::{msg, CoreError, Target};
-use option::{OpenVpnClientOptions, OpenVpnServerOptions, OpenVpnTlsOptions};
+use common::{OpenVpnClientOptions, OpenVpnServerOptions, OpenVpnTlsOptions};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1325,7 +1325,7 @@ struct RenegotiateOptions {
 impl RenegotiateOptions {
     fn from_fields(interval: &Option<String>, disabled: bool, bytes: u64, packets: u64) -> Self {
         Self {
-            interval: interval.as_deref().and_then(option::parse_duration),
+            interval: interval.as_deref().and_then(common::parse_duration),
             disabled,
             bytes,
             packets,
@@ -1426,7 +1426,7 @@ impl MultiKeyChannel {
 struct PushedOptions {
     routes: Vec<String>,
     dns: Vec<String>,
-    dns_servers: Vec<option::OpenVpnPushDnsServer>,
+    dns_servers: Vec<common::OpenVpnPushDnsServer>,
     search_domains: Vec<String>,
     /// dhcp-option DOMAIN-ROUTE split-DNS suffixes.
     domain_routes: Vec<String>,
@@ -1445,13 +1445,13 @@ struct PushConfig {
     ping_interval: Duration,
     routes: Vec<String>,
     dns: Vec<String>,
-    dns_servers: Vec<option::OpenVpnPushDnsServer>,
+    dns_servers: Vec<common::OpenVpnPushDnsServer>,
     search_domains: Vec<String>,
 }
 
 /// Encode one push.dns_servers entry as the OpenVPN 2.6
 /// `dns server` pushed option.
-fn encode_dns_server_option(server: &option::OpenVpnPushDnsServer) -> String {
+fn encode_dns_server_option(server: &common::OpenVpnPushDnsServer) -> String {
     let mut out = format!("dns server {}", server.priority);
     for address in &server.addresses {
         out += &format!(" address {address}");
@@ -1477,8 +1477,8 @@ fn encode_dns_server_option(server: &option::OpenVpnPushDnsServer) -> String {
 }
 
 /// Parse the tokens after `dns server <priority>`.
-fn parse_dns_server_option(parts: &[&str]) -> Option<option::OpenVpnPushDnsServer> {
-    let mut entry = option::OpenVpnPushDnsServer {
+fn parse_dns_server_option(parts: &[&str]) -> Option<common::OpenVpnPushDnsServer> {
+    let mut entry = common::OpenVpnPushDnsServer {
         priority: parts.get(2)?.parse().ok()?,
         ..Default::default()
     };
@@ -2906,7 +2906,7 @@ fn openvpn_dns_config(pushed: &PushedOptions) -> adapter::EndpointDnsConfig {
     split_domains.sort();
     split_domains.dedup();
     let resolvers = if !pushed.dns_servers.is_empty() {
-        let mut groups: Vec<&option::OpenVpnPushDnsServer> = pushed.dns_servers.iter().collect();
+        let mut groups: Vec<&common::OpenVpnPushDnsServer> = pushed.dns_servers.iter().collect();
         groups.sort_by_key(|group| group.priority);
         groups
             .into_iter()
@@ -2967,7 +2967,7 @@ async fn start_client_attempt(
     let ping_interval = options
         .ping_interval
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .unwrap_or(Duration::from_secs(10));
     let mtu = if options.common.mtu == 0 {
         1500
@@ -3671,7 +3671,7 @@ mod ep9_tests {
         // Boundary: plain transport is omitted on the wire and
         // parses back as unset; malformed dns server is skipped,
         // unknown cipher errors.
-        let plain = option::OpenVpnPushDnsServer {
+        let plain = common::OpenVpnPushDnsServer {
             priority: -1,
             addresses: vec!["1.1.1.1".into()],
             transport: "plain".into(),

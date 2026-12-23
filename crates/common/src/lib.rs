@@ -3,14 +3,17 @@
 
 pub mod addr;
 pub mod buffer_profile;
+pub mod cert_options;
 pub mod dialer;
 pub mod egress_schedule;
+pub mod endpoint_options;
 pub mod error;
 pub mod flow;
 pub mod framing;
 pub mod headers;
 pub mod http_client_options;
 pub mod inbound;
+pub mod listen_options;
 pub mod local_dns;
 pub mod log;
 pub mod netns_options;
@@ -32,6 +35,17 @@ pub use addr::{
     TargetMeta, UdpAddr,
 };
 pub use buffer_profile::{BufferProfile, ProfileParams};
+pub use cert_options::{
+    AcmeDns01Options, CertificateProvider, CertificateProviderRef, SecretString,
+};
+pub use endpoint_options::{
+    build_vpn_address_pools, Endpoint, EndpointKind, IkeV2ClientEapTlsOptions, IkeV2ClientOptions,
+    IkeV2ServerEapTlsOptions, IkeV2ServerOptions, MasqueClientOptions, MasqueServerOptions,
+    MasqueWarpOptions, OpenConnectFormEntry, OpenConnectOptions, OpenVpnClientOptions,
+    OpenVpnPushDnsServer, OpenVpnRemote, OpenVpnServerOptions, OpenVpnTlsOptions,
+    SstpClientEapTlsOptions, SstpClientOptions, SstpServerEapTlsOptions, SstpServerOptions,
+    TailscaleOptions, VpnCommon, VpnUser, WireGuardOptions, WireGuardPeer,
+};
 pub use error::{is_closed_or_canceled, msg, CoreError};
 pub use framing::{
     append_checked, frame_stats, record_uot_malformed, record_uot_oversized_dropped,
@@ -41,6 +55,7 @@ pub use framing::{
 };
 pub use headers::sanitize_h2_headers;
 pub use http_client_options::{HttpClient, HttpClientRef};
+pub use listen_options::{socket_addr_of, InboundTlsConfig, ListenOptions};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
 pub use log::{instance_log_tag, Level as LogLevel, LogEntry, LogSink, Logger};
 pub use netns_options::{

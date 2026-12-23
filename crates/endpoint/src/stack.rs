@@ -80,7 +80,7 @@ pub struct StackOptions {
 }
 
 impl StackOptions {
-    pub fn from_common(common: &option::VpnCommon) -> Self {
+    pub fn from_common(common: &common::VpnCommon) -> Self {
         Self {
             tcp_congestion_control: common.tcp_congestion_control.clone(),
             udp_mapping: common.udp_mapping.clone(),
@@ -103,7 +103,7 @@ impl StackOptions {
 /// inbound detour injection and PROXY protocol parsing are not
 /// implemented for endpoint listeners, so setting them errors
 /// explicitly instead of being silently ignored.
-pub fn listen_problems(listen: &option::ListenOptions) -> Vec<String> {
+pub fn listen_problems(listen: &common::ListenOptions) -> Vec<String> {
     let mut problems = Vec::new();
     if listen.detour.is_some() {
         problems.push("detour (inbound detour unimplemented for endpoints)".into());
@@ -1455,7 +1455,7 @@ mod system_bridge_tests {
         assert_eq!(congestion_control("cubic"), CongestionControl::Cubic);
         assert_eq!(congestion_control("reno"), CongestionControl::Reno);
         assert_eq!(congestion_control("bbr"), CongestionControl::Bbr);
-        let common = option::VpnCommon {
+        let common = common::VpnCommon {
             tcp_congestion_control: "bbr".into(),
             system: true,
             name: "wg0".into(),
@@ -1467,14 +1467,14 @@ mod system_bridge_tests {
         let system = options.system.unwrap();
         assert_eq!(system.name, "wg0");
         assert!(system.gso);
-        let common = option::VpnCommon {
+        let common = common::VpnCommon {
             gso: Some(false),
             system: true,
             ..Default::default()
         };
         assert!(!StackOptions::from_common(&common).system.unwrap().gso);
         // Userspace: no system device, gso is a no-op.
-        let common = option::VpnCommon {
+        let common = common::VpnCommon {
             gso: Some(true),
             ..Default::default()
         };
