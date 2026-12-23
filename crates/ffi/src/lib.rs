@@ -107,15 +107,7 @@ mod abi;
 mod callback;
 mod convert;
 mod dart;
-mod exports_capture;
-mod exports_config;
-mod exports_diag;
-mod exports_host;
-mod exports_processing;
-mod exports_service;
-mod exports_state;
-mod exports_ui_nodes;
-mod exports_ui_tasks;
+mod exports;
 mod guard;
 mod helpers;
 mod hub;
@@ -131,23 +123,7 @@ pub use callback::*;
 #[allow(unused_imports)]
 pub use convert::*;
 #[allow(unused_imports)]
-pub use exports_capture::*;
-#[allow(unused_imports)]
-pub use exports_config::*;
-#[allow(unused_imports)]
-pub use exports_diag::*;
-#[allow(unused_imports)]
-pub use exports_host::*;
-#[allow(unused_imports)]
-pub use exports_processing::*;
-#[allow(unused_imports)]
-pub use exports_service::*;
-#[allow(unused_imports)]
-pub use exports_state::*;
-#[allow(unused_imports)]
-pub use exports_ui_nodes::*;
-#[allow(unused_imports)]
-pub use exports_ui_tasks::*;
+pub use exports::*;
 #[allow(unused_imports)]
 pub use guard::*;
 #[allow(unused_imports)]

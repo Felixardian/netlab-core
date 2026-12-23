@@ -2,7 +2,7 @@
 // items are re-exported from the parent module.
 
 #[allow(unused_imports)]
-use super::*;
+use crate::*;
 
 /// JSON array `[{tag,type}]` incl. provider nodes and endpoints
 /// (libbox `CommandOutbounds`).

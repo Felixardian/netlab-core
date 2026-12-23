@@ -2,7 +2,7 @@
 // items are re-exported from the parent module.
 
 #[allow(unused_imports)]
-use super::*;
+use crate::*;
 
 /// Create a service from config JSON (libbox `NewCommandServer`
 /// plus config). `callbacks` may be NULL (no platform). The

@@ -2,7 +2,7 @@
 // items are re-exported from the parent module.
 
 #[allow(unused_imports)]
-use super::*;
+use crate::*;
 
 /// Kernel version string (static, do not free).
 pub(crate) fn impl_version() -> *const c_char {

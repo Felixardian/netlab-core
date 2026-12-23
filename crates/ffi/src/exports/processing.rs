@@ -12,7 +12,7 @@
 // parse (option::parse_experimental).
 
 #[allow(unused_imports)]
-use super::*;
+use crate::*;
 
 pub(crate) const REMOVED_PROCESSING: &str =
     "MitM/http_rewrite/scripts/modules were removed from this kernel and are not supported";

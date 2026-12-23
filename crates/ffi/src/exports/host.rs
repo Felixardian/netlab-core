@@ -2,7 +2,7 @@
 // items are re-exported from the parent module.
 
 #[allow(unused_imports)]
-use super::*;
+use crate::*;
 
 /// libbox `CommandServer.WriteMessage`: inject a host log line
 /// (level: 2 error .. 6 trace, `log/level.go`). Panic (0)

@@ -2,7 +2,7 @@
 // items are re-exported from the parent module.
 
 #[allow(unused_imports)]
-use super::*;
+use crate::*;
 
 /// libbox `ReadUICaptureStatus`: processing state JSON. Service
 /// may be NULL (not running) — then the inactive shape Go's
