@@ -421,3 +421,28 @@ QUIC server 5（P0×1 P2×4）、transport server 5
 建议顺序：P0 F-Q1（认证绕过）；P1 F-T1（client
 auth 安全语义）、F-X1、F-X2；P2 其余真实缺陷；
 F-TR1 先拍板是否跟随官方信任 XFF。
+
+## 7 待验证 5 项核实结论（2026-12-23，外部源码对照）
+
+对照 XTLS/Xray-core splithttp、SagerNet/sing-quic 源码后：
+
+- header/cookie placement `uplink_chunk_size` 未设默认分片：
+  属实。Xray config.go 默认 header chunk 3000-4000、cookie
+  2048-3072（随机区间、最小 64），payload 以 `<key>-N`
+  header / `<key>_N` cookie 分片。已随 F-X1 修复。
+- obfs padding 默认 header 名与 queryInHeader 形态：
+  不属实（已一致）。默认 header `X-Padding`、key
+  `x_padding`，queryInHeader 为 header 值是带
+  `?key=padding` 的 URL，与 xpadding.go 一致；服务端
+  extract 顺序 cookie→header→query 已随 F-X6 落地。
+- `session_id_table` 设而 `session_id_length` 未设回落
+  UUID：不属实（已一致）。Xray GenerateSessionID 仅在
+  table 非空且 length>0 时按表生成，否则 UUID。
+- hy2 未认证连接 auth 超时：不属实。sing-quic
+  hysteria2 service 无 auth 超时，未认证连接靠
+  MaxIdleTimeout（默认 30s）回收；我方 TCP/UDP 转发均在
+  auth 后才放行，与官方一致，不新增超时。
+- masquerade file 模式 percent-decode/index/symlink：
+  属实。官方 http.FileServer 解码路径、目录 index/列表；
+  我方原为 raw join、目录 404、symlink 逃逸不查。已修复
+  （解码、index.html/列表、canonical containment）。
