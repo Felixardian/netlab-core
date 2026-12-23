@@ -1772,7 +1772,7 @@ pub async fn dial_tls13(
     let pinning = reality_auth_key.is_none() && (!cert_pins.is_empty() || !spki_pins.is_empty());
     let mut certs: Vec<Vec<u8>> = Vec::new();
     let mut negotiated_alpn: Option<String> = None;
-    let mut cert_request: Option<Vec<u16>> = None;
+    let mut cert_request: Option<(Vec<u8>, Vec<u16>)> = None;
     let mut pending: Vec<u8> = Vec::new();
     let mut seq: u64 = 0;
     let mut server_finished = false;
@@ -1835,7 +1835,9 @@ pub async fn dial_tls13(
                 13 => {
                     // CertificateRequest: context vec8, extensions vec16
                     let mut r = Reader::new(body);
-                    let _context = r.vec8()?;
+                    // F-T5: context must be echoed in the
+                    // client Certificate (RFC 8446 4.4.2).
+                    let context = r.vec8()?.to_vec();
                     let extensions = r.vec16()?.to_vec();
                     let mut er = Reader::new(&extensions);
                     let mut schemes = Vec::new();
@@ -1851,7 +1853,7 @@ pub async fn dial_tls13(
                             }
                         }
                     }
-                    cert_request = Some(schemes);
+                    cert_request = Some((context, schemes));
                 }
                 11 => {
                     let mut r = Reader::new(body);
@@ -1948,10 +1950,11 @@ pub async fn dial_tls13(
     let server_app = suite.derive_secret(&master, "s ap traffic", &transcript);
 
     let mut client_flight: Vec<u8> = Vec::new();
-    if let Some(schemes) = &cert_request {
+    if let Some((context, schemes)) = &cert_request {
         match client_cert {
             Some((chain, key_der)) => {
-                let mut cert_body = vec![0u8]; // empty context
+                let mut cert_body = vec![context.len() as u8];
+                cert_body.extend_from_slice(context);
                 let mut list = Vec::new();
                 for cert in chain {
                     list.extend_from_slice(&(cert.len() as u32).to_be_bytes()[1..]);
@@ -1978,8 +1981,14 @@ pub async fn dial_tls13(
                 transcript.extend_from_slice(&cv_msg);
             }
             None => {
-                // Empty certificate list (no client cert configured).
-                let cert_msg = [11u8, 0, 0, 4, 0, 0, 0, 0];
+                // Empty certificate list (no client cert
+                // configured), context still echoed.
+                let mut cert_body = vec![context.len() as u8];
+                cert_body.extend_from_slice(context);
+                cert_body.extend_from_slice(&[0, 0, 0]);
+                let mut cert_msg = vec![11u8];
+                cert_msg.extend_from_slice(&(cert_body.len() as u32).to_be_bytes()[1..]);
+                cert_msg.extend_from_slice(&cert_body);
                 client_flight.extend_from_slice(&cert_msg);
                 transcript.extend_from_slice(&cert_msg);
             }
