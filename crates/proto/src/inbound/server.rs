@@ -1507,7 +1507,7 @@ pub fn base64_decode_loose(s: &str) -> Vec<u8> {
 /// (None inside for an empty-username user) for the routing
 /// context (metadata.User / auth_user rules), or None when
 /// authentication fails.
-pub fn basic_auth_user(value: &str, users: &[option::User]) -> Option<Option<String>> {
+pub fn basic_auth_user(value: &str, users: &[common::User]) -> Option<Option<String>> {
     let (scheme, b64) = value.trim().split_once(char::is_whitespace)?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
@@ -1519,7 +1519,7 @@ pub fn basic_auth_user(value: &str, users: &[option::User]) -> Option<Option<Str
         .map(|u| (!u.username.is_empty()).then(|| u.username.clone()))
 }
 
-pub fn check_users(users: &[option::User], username: &str, password: &str) -> bool {
+pub fn check_users(users: &[common::User], username: &str, password: &str) -> bool {
     users.is_empty()
         || users
             .iter()
@@ -1541,7 +1541,7 @@ pub fn ip_of(addr: SocketAddr) -> IpAddr {
 /// tls::tls13::reality_accept.
 async fn accept_reality(
     stream: BoxStream,
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
 ) -> Result<BoxStream, CoreError> {
     // Official reality_server.go: handshake_timeout defaults
     // to C.TCPTimeout (15s) and ServerHandshake bounds the
@@ -1556,7 +1556,7 @@ async fn accept_reality(
 
 async fn accept_reality_inner(
     stream: BoxStream,
-    tls: &option::InboundTlsOptions,
+    tls: &common::InboundTlsOptions,
 ) -> Result<BoxStream, CoreError> {
     // REALITY is a TLS 1.3 handshake and TLS 1.0/1.1 support
     // was removed; an explicit below-1.2 bound errors instead
@@ -1619,12 +1619,12 @@ async fn accept_reality_inner(
         max_time_difference: reality
             .max_time_difference
             .as_deref()
-            .and_then(option::parse_duration),
+            .and_then(common::parse_duration),
     };
     tls::tls13::reality_accept(stream, &config, Box::pin(dest)).await
 }
 
-fn reality_enabled(tls: &Option<option::InboundTlsOptions>) -> bool {
+fn reality_enabled(tls: &Option<common::InboundTlsOptions>) -> bool {
     tls.as_ref()
         .is_some_and(|t| t.enabled && t.reality.as_ref().is_some_and(|r| r.enabled))
 }
@@ -1634,7 +1634,7 @@ fn reality_enabled(tls: &Option<option::InboundTlsOptions>) -> bool {
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_tls(
     stream: BoxStream,
-    tls: &Option<option::InboundTlsOptions>,
+    tls: &Option<common::InboundTlsOptions>,
     default_alpn: &[&str],
     what: &str,
 ) -> Result<BoxStream, CoreError> {
@@ -1647,7 +1647,7 @@ pub async fn accept_tls(
 
 async fn accept_tls_inner(
     stream: BoxStream,
-    tls: &Option<option::InboundTlsOptions>,
+    tls: &Option<common::InboundTlsOptions>,
     default_alpn: &[&str],
     what: &str,
 ) -> Result<BoxStream, CoreError> {
@@ -1682,7 +1682,7 @@ async fn accept_tls_inner(
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_tls_alpn(
     stream: BoxStream,
-    tls: &Option<option::InboundTlsOptions>,
+    tls: &Option<common::InboundTlsOptions>,
     default_alpn: &[&str],
     what: &str,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
@@ -1693,7 +1693,7 @@ pub async fn accept_tls_alpn(
 
 async fn accept_tls_alpn_inner(
     stream: BoxStream,
-    tls: &Option<option::InboundTlsOptions>,
+    tls: &Option<common::InboundTlsOptions>,
     default_alpn: &[&str],
     what: &str,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
@@ -1723,7 +1723,7 @@ async fn accept_tls_alpn_inner(
 /// Optional TLS (vless/vmess/http/mixed may run plaintext).
 pub async fn accept_tls_optional(
     stream: BoxStream,
-    tls: &Option<option::InboundTlsOptions>,
+    tls: &Option<common::InboundTlsOptions>,
     default_alpn: &[&str],
 ) -> Result<BoxStream, CoreError> {
     Ok(accept_tls_optional_alpn(stream, tls, default_alpn).await?.0)
@@ -1739,7 +1739,7 @@ pub async fn accept_tls_optional(
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_tls_optional_alpn(
     stream: BoxStream,
-    tls: &Option<option::InboundTlsOptions>,
+    tls: &Option<common::InboundTlsOptions>,
     default_alpn: &[&str],
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
@@ -1749,7 +1749,7 @@ pub async fn accept_tls_optional_alpn(
 
 async fn accept_tls_optional_alpn_inner(
     stream: BoxStream,
-    tls: &Option<option::InboundTlsOptions>,
+    tls: &Option<common::InboundTlsOptions>,
     default_alpn: &[&str],
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     if reality_enabled(tls) {
@@ -2144,7 +2144,7 @@ pub async fn accept_http_h1(
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_transport(
     stream: BoxStream,
-    transport: &Option<option::Transport>,
+    transport: &Option<common::Transport>,
 ) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     let (stream, source) = accept_transport_inner(stream, transport).await?;
@@ -2153,11 +2153,11 @@ pub async fn accept_transport(
 
 async fn accept_transport_inner(
     stream: BoxStream,
-    transport: &Option<option::Transport>,
+    transport: &Option<common::Transport>,
 ) -> Result<(BoxStream, Option<SocketAddr>), CoreError> {
     match transport {
         None => Ok((stream, None)),
-        Some(option::Transport::WebSocket {
+        Some(common::Transport::WebSocket {
             path,
             headers,
             max_early_data,
@@ -2172,7 +2172,7 @@ async fn accept_transport_inner(
             )
             .await
         }
-        Some(option::Transport::HttpUpgrade { host, path, .. }) => {
+        Some(common::Transport::HttpUpgrade { host, path, .. }) => {
             accept_httpupgrade(stream, host, path).await
         }
         Some(other) => Err(msg(format!(
@@ -2188,13 +2188,13 @@ async fn accept_transport_inner(
 /// call `handler` once with the accepted stream.
 pub async fn accept_transport_handler(
     stream: BoxStream,
-    transport: &Option<option::Transport>,
+    transport: &Option<common::Transport>,
     handler: transport::stream::H2StreamHandler,
     negotiated_alpn: Option<&str>,
     scope: &str,
 ) -> Result<(), CoreError> {
     match transport {
-        Some(option::Transport::Grpc {
+        Some(common::Transport::Grpc {
             service_name,
             idle_timeout,
             ping_timeout,
@@ -2210,7 +2210,7 @@ pub async fn accept_transport_handler(
             )
             .await
         }
-        Some(option::Transport::Http {
+        Some(common::Transport::Http {
             host,
             path,
             method,
@@ -2239,7 +2239,7 @@ pub async fn accept_transport_handler(
                 Ok(())
             }
         }
-        Some(option::Transport::XHttp(options)) => {
+        Some(common::Transport::XHttp(options)) => {
             // Boxed: xhttp_serve's future is ~70KB; inlining it
             // inflates every dispatch_conn future (vless/vmess/
             // trojan arms) and overflows the stack in debug.
@@ -2321,7 +2321,7 @@ pub async fn handle_shadowsocks(
     source: SocketAddr,
     method: &str,
     password: &str,
-    users: &[option::NamedUser],
+    users: &[common::NamedUser],
 ) -> Result<(), CoreError> {
     handle_shadowsocks_with(engine, stream, tag, source, method, password, users, None).await
 }
@@ -2337,7 +2337,7 @@ pub async fn handle_shadowsocks_with(
     source: SocketAddr,
     method: &str,
     password: &str,
-    users: &[option::NamedUser],
+    users: &[common::NamedUser],
     tracker: Option<Arc<dyn adapter::TrafficTracker>>,
 ) -> Result<(), CoreError> {
     let mut passwords: Vec<String> = Vec::new();
@@ -2373,7 +2373,7 @@ pub async fn handle_shadowsocks_destinations(
     tag: &str,
     source: SocketAddr,
     method: &str,
-    destinations: &[option::SsDestination],
+    destinations: &[common::SsDestination],
 ) -> Result<(), CoreError> {
     let passwords: Vec<String> = destinations.iter().map(|d| d.password.clone()).collect();
     let (stream, dst, index) =
@@ -2442,7 +2442,7 @@ pub async fn serve_shadowsocks_udp_destinations(
     socket: Arc<tokio::net::UdpSocket>,
     tag: String,
     method: String,
-    destinations: Vec<option::SsDestination>,
+    destinations: Vec<common::SsDestination>,
     timeout: std::time::Duration,
 ) {
     let codecs = ss_udp_codecs(&method, destinations.iter().map(|d| d.password.as_str()));
@@ -2558,7 +2558,7 @@ pub async fn serve_shadowsocks_udp(
     tag: String,
     method: String,
     password: String,
-    users: Vec<option::NamedUser>,
+    users: Vec<common::NamedUser>,
     timeout: std::time::Duration,
 ) {
     let mut passwords: Vec<String> = Vec::new();
@@ -2653,7 +2653,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
     socket: Arc<tokio::net::UdpSocket>,
     tag: String,
     method: String,
-    users_fn: Arc<dyn Fn() -> Vec<option::NamedUser> + Send + Sync>,
+    users_fn: Arc<dyn Fn() -> Vec<common::NamedUser> + Send + Sync>,
     tracker: Option<Arc<dyn adapter::TrafficTracker>>,
     timeout: std::time::Duration,
 ) {
@@ -2765,7 +2765,7 @@ pub async fn handle_vless(
     mut stream: BoxStream,
     tag: &str,
     source: SocketAddr,
-    users: &[option::NamedUser],
+    users: &[common::NamedUser],
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
     let head = read_exact_vec(&mut stream, 18).await?;
@@ -3029,7 +3029,7 @@ pub async fn handle_trojan(
     mut stream: BoxStream,
     tag: &str,
     source: SocketAddr,
-    users: &[option::NamedUser],
+    users: &[common::NamedUser],
     fallback: Option<(String, u16)>,
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
@@ -3180,7 +3180,7 @@ pub async fn handle_vmess(
     stream: BoxStream,
     tag: &str,
     source: SocketAddr,
-    users: &[option::NamedUser],
+    users: &[common::NamedUser],
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
     use crate::outbound::udp::{packetaddr_decode, packetaddr_encode, xudp_encode};
@@ -3314,7 +3314,7 @@ pub async fn handle_anytls(
     mut stream: BoxStream,
     tag: &str,
     source: SocketAddr,
-    users: &[option::NamedUser],
+    users: &[common::NamedUser],
     padding_scheme: &[String],
     fallback: Option<(String, u16)>,
     udp_timeout: std::time::Duration,
@@ -3807,7 +3807,7 @@ pub async fn handle_shadowtls(
     source: SocketAddr,
     version: i64,
     password: &str,
-    users: &[option::NamedUser],
+    users: &[common::NamedUser],
     handshake: Option<(String, u16)>,
     handshake_for_server_name: &[(String, String, u16)],
     strict_mode: bool,
@@ -3854,7 +3854,7 @@ pub async fn handle_naive_h2(
     stream: BoxStream,
     tag: &str,
     source: SocketAddr,
-    users: &[option::User],
+    users: &[common::User],
 ) -> Result<(), CoreError> {
     handle_connect_h2(engine, stream, tag, source, users, true).await
 }
@@ -3865,7 +3865,7 @@ pub async fn handle_http_h2(
     stream: BoxStream,
     tag: &str,
     source: SocketAddr,
-    users: &[option::User],
+    users: &[common::User],
 ) -> Result<(), CoreError> {
     handle_connect_h2(engine, stream, tag, source, users, false).await
 }
@@ -3875,7 +3875,7 @@ async fn handle_connect_h2(
     stream: BoxStream,
     tag: &str,
     source: SocketAddr,
-    users: &[option::User],
+    users: &[common::User],
     padding: bool,
 ) -> Result<(), CoreError> {
     let mut connection = h2::server::handshake(stream)
@@ -3900,7 +3900,7 @@ async fn naive_h2_request(
     respond: &mut h2::server::SendResponse<bytes::Bytes>,
     tag: &str,
     source: SocketAddr,
-    users: &[option::User],
+    users: &[common::User],
     padding: bool,
 ) -> Result<(), CoreError> {
     let (parts, mut body) = request.into_parts();
@@ -4310,7 +4310,7 @@ mod tests {
     fn basic_auth_scheme_case_insensitive_and_user() {
         // F-Q5: Go parseBasicAuth scheme is case-insensitive
         // and the matched user feeds auth_user routing.
-        let users = vec![option::User {
+        let users = vec![common::User {
             username: "alice".into(),
             password: "secret".into(),
         }];
@@ -4431,7 +4431,7 @@ mod tests {
         // C-TLS-2 defense: programmatic construction that
         // bypassed option parse still errors before reading
         // any byte (ECH + client auth + kTLS + provider key).
-        let tls = option::InboundTlsOptions {
+        let tls = common::InboundTlsOptions {
             certificate_provider: None,
             acme: None,
             inner: common::InboundTlsOptions {
@@ -4486,7 +4486,7 @@ mod tests {
                 held.push(stream);
             }
         });
-        let tls = option::InboundTlsOptions {
+        let tls = common::InboundTlsOptions {
             certificate_provider: None,
             acme: None,
             inner: common::InboundTlsOptions {

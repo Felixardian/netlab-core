@@ -360,7 +360,7 @@ pub struct HttpClientParams {
     /// Proxy server authority (for extended CONNECT URI).
     pub authority: String,
     pub tls_enabled: bool,
-    pub quic: option::QuicOptions,
+    pub quic: common::QuicOptions,
 }
 
 impl HttpClientParams {

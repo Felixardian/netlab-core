@@ -10,9 +10,9 @@
 //! (box `singbox::tun`, ffi) are unchanged.
 
 use adapter::{DialContext, PacketChannel};
+use common::TunOptions;
 use common::{msg, CoreError};
 use net::packet_io::{SlabPool, PACKET_BATCH_SIZE};
-use option::TunOptions;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 

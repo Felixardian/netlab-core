@@ -41,8 +41,8 @@
 //! v3 authenticator anyway).
 
 use super::HmacSha1;
+use common::TlsOptions;
 use common::{msg, BoxStream, CoreError};
-use option::TlsOptions;
 use sha1::Digest as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

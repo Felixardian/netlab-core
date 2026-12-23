@@ -89,7 +89,7 @@ pub fn validate_url(url: &str) -> Result<(), CoreError> {
 
 /// Forward one masquerade request; never errors — failures map
 /// to the reference ErrorHandler's bare 502.
-pub async fn proxy(masquerade: &option::Masquerade, request: ProxyRequest) -> ProxyResponse {
+pub async fn proxy(masquerade: &common::Masquerade, request: ProxyRequest) -> ProxyResponse {
     match proxy_inner(masquerade, &request).await {
         Ok(response) => response,
         Err(_) => ProxyResponse::bad_gateway(),
@@ -97,7 +97,7 @@ pub async fn proxy(masquerade: &option::Masquerade, request: ProxyRequest) -> Pr
 }
 
 async fn proxy_inner(
-    masquerade: &option::Masquerade,
+    masquerade: &common::Masquerade,
     request: &ProxyRequest,
 ) -> Result<ProxyResponse, CoreError> {
     let target = parse_target(&masquerade.url)?;
@@ -136,7 +136,7 @@ async fn proxy_inner(
         .map_err(|e| msg(format!("masquerade proxy: dial: {e}")))?;
     let mut stream: BoxStream = Box::pin(tcp);
     if https {
-        let tls = option::TlsOptions {
+        let tls = common::TlsOptions {
             enabled: true,
             alpn: vec!["http/1.1".into()],
             ..Default::default()
@@ -742,8 +742,8 @@ async fn read_response(stream: BoxStream, method: &str) -> Result<ProxyResponse,
 mod tests {
     use super::*;
 
-    fn masquerade(url: &str, rewrite_host: bool) -> option::Masquerade {
-        option::Masquerade {
+    fn masquerade(url: &str, rewrite_host: bool) -> common::Masquerade {
+        common::Masquerade {
             kind: "proxy".into(),
             url: url.into(),
             rewrite_host,

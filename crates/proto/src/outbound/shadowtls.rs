@@ -18,8 +18,8 @@
 #[path = "shadowtls_v3.rs"]
 mod v3;
 
+use common::TlsOptions;
 use common::{msg, BoxStream, CoreError};
-use option::TlsOptions;
 use sha1::Digest;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};

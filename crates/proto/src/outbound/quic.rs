@@ -51,7 +51,7 @@
 
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
-use option::{DomainResolver, QuicOptions, TlsOptions};
+use common::{DomainResolver, QuicOptions, TlsOptions};
 use quic::quic::{varint_decode, varint_encode, SalamanderSocket};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -192,7 +192,7 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
         .quic
         .keep_alive_period
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
     {
         t.keep_alive_interval(Some(d));
@@ -201,7 +201,7 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
         .quic
         .idle_timeout
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
     {
         t.max_idle_timeout(Some(
@@ -735,7 +735,7 @@ pub struct Hysteria2Params<'a> {
     /// Realm rendezvous (sing-quic hysteria2/realm): when set,
     /// server/server_port are unused (server carries the realm
     /// server_url hostname for TLS server_name default).
-    pub realm: Option<&'a option::Hy2Realm>,
+    pub realm: Option<&'a common::Hy2Realm>,
     pub bbr_profile: &'a str,
     pub brutal_debug: bool,
     /// outbound/hysteria2[<tag>] logger tag.
@@ -1094,11 +1094,11 @@ fn tuic_handshake(
     params: &TuicParams<'_>,
     zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
 ) {
-    let uuid = option::parse_uuid(params.uuid).unwrap_or([0u8; 16]);
+    let uuid = common::parse_uuid(params.uuid).unwrap_or([0u8; 16]);
     let password = params.password.to_string();
     let heartbeat = params
         .heartbeat
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(10));
     let conn = conn.clone();
@@ -2379,7 +2379,7 @@ mod tests {
             "example.org"
         );
         // Error: ECH+disable_sni over QUIC stays explicit.
-        tls.ech = Some(option::EchOptions {
+        tls.ech = Some(common::EchOptions {
             enabled: true,
             ..Default::default()
         });

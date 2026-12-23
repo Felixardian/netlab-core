@@ -1,4 +1,5 @@
 use crate::*;
+pub use common::GroupProviders;
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone)]
@@ -150,15 +151,6 @@ pub enum TlsFragmentOverride {
     Segment,
     Disorder,
     Record,
-}
-
-/// `option/group.go` GroupCommonOption provider binding.
-#[derive(Debug, Clone, Default)]
-pub struct GroupProviders {
-    pub providers: Vec<String>,
-    pub exclude: Option<String>,
-    pub include: Option<String>,
-    pub use_all_providers: bool,
 }
 
 pub(crate) fn parse_group_providers(

@@ -73,8 +73,8 @@
 //!   on process exit (same deviation as hysteria2 realm).
 
 use adapter::DialContext;
+use common::CloudflaredOptions;
 use common::{msg, BoxStream, CoreError, LogLevel, Target};
-use option::CloudflaredOptions;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1356,7 +1356,7 @@ impl Default for OriginRequest {
 
 fn parse_config_duration(value: &serde_json::Value) -> Option<Duration> {
     match value {
-        serde_json::Value::String(text) => option::parse_duration(text),
+        serde_json::Value::String(text) => common::parse_duration(text),
         serde_json::Value::Number(n) => {
             let v = n.as_f64()?;
             if v < 0.0 {

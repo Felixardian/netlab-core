@@ -15,6 +15,7 @@ pub mod local_dns;
 pub mod log;
 pub mod netns_options;
 pub mod packet;
+pub mod proto_options;
 pub mod route_types;
 pub mod session_gate;
 pub mod stream;
@@ -84,6 +85,10 @@ pub fn base64_encode(data: &[u8]) -> String {
 pub use dialer::{BindAddress, DialerOptions};
 pub use packet::{
     channel_pair, BoxFuture, ConnectedPacket, DatagramTransport, PacketConn, PacketConnection,
+};
+pub use proto_options::{
+    base64_decode_strict, parse_uuid, CloudflaredDialer, CloudflaredOptions, GroupProviders,
+    Hy2Realm, Masquerade, NamedUser, SsDestination, User,
 };
 pub use route_types::{RejectMethod, RouteOptionsFields};
 pub use tls_options::{

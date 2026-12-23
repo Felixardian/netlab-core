@@ -4,4 +4,4 @@
 //! proto code has one import site (official:
 //! `protocol/group/{selector,urltest,loadbalance}.go`).
 
-pub use option::GroupProviders;
+pub use common::GroupProviders;

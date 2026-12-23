@@ -15,7 +15,7 @@
 use adapter::DialContext;
 use adapter::ResolvedHttpClient;
 use common::{msg, BoxStream, CoreError, LogLevel, Target};
-use option::{HttpClientRef, Hy2Realm};
+use common::{HttpClientRef, Hy2Realm};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -210,12 +210,12 @@ fn port_mapping_options(realm: &Hy2Realm) -> Option<PortMappingOptions> {
         timeout: realm
             .port_mapping_timeout
             .as_deref()
-            .and_then(option::parse_duration)
+            .and_then(common::parse_duration)
             .unwrap_or_default(),
         lifetime: realm
             .port_mapping_lifetime
             .as_deref()
-            .and_then(option::parse_duration)
+            .and_then(common::parse_duration)
             .unwrap_or_default(),
     })
 }

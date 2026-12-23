@@ -16,6 +16,9 @@
 //! when set to a non-default value, listing all of them.
 
 use crate::*;
+pub use common::{
+    CloudflaredDialer, CloudflaredOptions, Masquerade, NamedUser, SsDestination, User,
+};
 pub use common::{TunHttpProxyOptions, TunOptions, TunPlatformOptions};
 use serde_json::{Map, Value};
 
@@ -455,38 +458,6 @@ pub(crate) fn parse_inbound_tls(
     Ok(Some(parsed))
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct User {
-    #[serde(default)]
-    pub username: String,
-    #[serde(default)]
-    pub password: String,
-}
-
-/// Users with a display name (trojan/vless/vmess/anytls/hy2/tuic/
-/// shadowtls/shadowsocks user lists in their option files).
-#[derive(Debug, Clone, Default)]
-pub struct NamedUser {
-    pub name: String,
-    pub password: String,
-    /// option/snell.go SnellUser.UserKey.
-    pub userkey: String,
-    pub uuid: String,
-    pub alter_id: i64,
-    pub flow: String,
-    /// option/snell.go SnellUser.PSK (psk multi-user auth).
-    pub psk: String,
-}
-
-/// option/shadowsocks.go ShadowsocksDestination (EIH relay).
-#[derive(Debug, Clone, Default)]
-pub struct SsDestination {
-    pub name: String,
-    pub password: String,
-    pub server: String,
-    pub server_port: u16,
-}
-
 fn parse_users(obj: &Map<String, Value>, what: &str) -> Result<Vec<User>, ConfigError> {
     match obj.get("users") {
         Some(u) => {
@@ -595,19 +566,6 @@ fn parse_inbound_transport(
         // ws/httpupgrade/grpc/http/quic/xhttp.
         Some(_) => parse_transport(obj, what),
     }
-}
-
-/// option/hysteria2.go Hysteria2Masquerade.
-#[derive(Debug, Clone, Default)]
-pub struct Masquerade {
-    /// "file" | "proxy" | "string"
-    pub kind: String,
-    pub directory: String,
-    pub url: String,
-    pub rewrite_host: bool,
-    pub status_code: i64,
-    pub headers: Vec<(String, String)>,
-    pub content: String,
 }
 
 #[derive(Debug, Clone)]
@@ -880,40 +838,6 @@ impl InboundKind {
 /// `detour` names an outbound, the rest are socket options.
 /// `domain_resolver` / `domain_strategy` inside these objects
 /// are rejected at parse time (explicit error, not modeled).
-#[derive(Debug, Clone, Default)]
-pub struct CloudflaredDialer {
-    pub detour: Option<String>,
-    pub dialer: common::DialerOptions,
-}
-
-/// `option/cloudflared.go` CloudflaredInboundOptions. Token-only
-/// remotely-managed tunnel: ingress rules are pushed by
-/// Cloudflare (updateConfiguration), origin services are dialed
-/// through `tunnel_dialer`, edge connections through
-/// `control_dialer`. Defaults follow the cloudflared library
-/// (ha_connections 4, protocol auto = QUIC with HTTP/2
-/// fallback, grace_period 30s capped at 3m, datagram_version
-/// v3); empty/zero fields mean "library default".
-#[derive(Debug, Clone, Default)]
-pub struct CloudflaredOptions {
-    pub token: String,
-    /// 0 = default (4). connIndex on the wire is UInt8.
-    pub ha_connections: u32,
-    /// "", "auto", "quic", "http2" or legacy "h2mux"
-    /// (upgraded to http2 with a warning, as upstream does).
-    pub protocol: String,
-    pub post_quantum: bool,
-    /// 0 = auto, 4 or 6.
-    pub edge_ip_version: i64,
-    /// "", "v2" or "v3".
-    pub datagram_version: String,
-    pub grace_period: Option<std::time::Duration>,
-    /// Edge region prefix ("us", "fed", ...); empty = global.
-    pub region: String,
-    pub control_dialer: CloudflaredDialer,
-    pub tunnel_dialer: CloudflaredDialer,
-}
-
 fn keys_with(extra: &'static [&'static str]) -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = vec!["type", "tag"];
     keys.extend_from_slice(LISTEN_KEYS);
@@ -1460,7 +1384,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             // per-connection after auth (quic_server).
             let realm = parse_hy2_realm(obj, "hysteria2 inbound")?;
             if let Some(realm) = &realm {
-                realm.validate("hysteria2 inbound")?;
+                realm.validate("hysteria2 inbound").map_err(invalid)?;
                 // protocol/hysteria2/inbound.go ip_version vs
                 // listen address conflict.
                 if realm.ip_version != 0 {

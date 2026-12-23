@@ -102,11 +102,11 @@
 //!   identical).
 
 use adapter::{DatagramTransport, PacketConn, PacketConnection};
+use common::DomainResolver;
 use common::{
     msg, parse_socksaddr, record_uot_malformed, record_uot_oversized_dropped, socks_udp_decode,
     socks_udp_encode, socksaddr, BoxStream, CoreError, FrameBudget, Target, UdpAddr,
 };
-use option::DomainResolver;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

@@ -983,7 +983,7 @@ fn parse_vmess_header(header: &[u8]) -> Result<VmessHeader, CoreError> {
 /// decrypts the header, connection dropped.
 pub async fn vmess_accept(
     mut stream: BoxStream,
-    users: &[option::NamedUser],
+    users: &[common::NamedUser],
 ) -> Result<VmessAccepted, CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     // Peek the first 16 bytes: AEAD AuthID or legacy id hash.

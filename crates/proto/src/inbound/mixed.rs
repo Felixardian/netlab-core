@@ -31,11 +31,11 @@ pub async fn handle_mixed(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
     inbound_tag: &str,
-    users: &[option::User],
+    users: &[common::User],
     udp_timeout: std::time::Duration,
     source: SocketAddr,
     local: SocketAddr,
-    domain_resolver: Option<&option::DomainResolver>,
+    domain_resolver: Option<&common::DomainResolver>,
     listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
     let mut first = [0u8; 1];
@@ -69,11 +69,11 @@ pub async fn handle_socks(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
     inbound_tag: &str,
-    users: &[option::User],
+    users: &[common::User],
     udp_timeout: std::time::Duration,
     source: SocketAddr,
     local: SocketAddr,
-    domain_resolver: Option<&option::DomainResolver>,
+    domain_resolver: Option<&common::DomainResolver>,
     listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
     let mut first = [0u8; 1];
@@ -102,7 +102,7 @@ async fn handle_socks4(
     mut stream: BoxStream,
     inbound_tag: &str,
     source: SocketAddr,
-    domain_resolver: Option<&option::DomainResolver>,
+    domain_resolver: Option<&common::DomainResolver>,
 ) -> Result<(), CoreError> {
     let mut head = [0u8; 8];
     stream.read_exact(&mut head).await?;
@@ -146,14 +146,14 @@ pub async fn handle_http_inbound(
     engine: Arc<dyn DialContext>,
     stream: BoxStream,
     inbound_tag: &str,
-    users: &[option::User],
+    users: &[common::User],
     source: SocketAddr,
-    domain_resolver: Option<&option::DomainResolver>,
+    domain_resolver: Option<&common::DomainResolver>,
 ) -> Result<(), CoreError> {
     handle_http(engine, stream, inbound_tag, users, source, domain_resolver).await
 }
 
-fn set_domain_resolver(target: &mut Target, resolver: Option<&option::DomainResolver>) {
+fn set_domain_resolver(target: &mut Target, resolver: Option<&common::DomainResolver>) {
     if let Some(resolver) = resolver {
         target.meta.domain_resolver = Some((resolver.server.clone(), resolver.strategy.clone()));
     }
@@ -164,11 +164,11 @@ async fn handle_socks5(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
     inbound_tag: &str,
-    users: &[option::User],
+    users: &[common::User],
     udp_timeout: std::time::Duration,
     source: SocketAddr,
     local: SocketAddr,
-    domain_resolver: Option<&option::DomainResolver>,
+    domain_resolver: Option<&common::DomainResolver>,
     listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
     let mut head = [0u8; 2];
@@ -462,9 +462,9 @@ async fn handle_http(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
     inbound_tag: &str,
-    users: &[option::User],
+    users: &[common::User],
     source: SocketAddr,
-    domain_resolver: Option<&option::DomainResolver>,
+    domain_resolver: Option<&common::DomainResolver>,
 ) -> Result<(), CoreError> {
     // Read request head (until CRLFCRLF), bounded.
     let mut buf = Vec::new();

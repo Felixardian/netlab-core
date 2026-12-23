@@ -477,7 +477,7 @@ pub fn decrypt_host(value: &str, password: &str) -> Option<String> {
     if password.is_empty() {
         return Some(value.to_string());
     }
-    let mut data = option::base64_decode_strict(value)?;
+    let mut data = common::base64_decode_strict(value)?;
     xorcrypt(&mut data, password.as_bytes(), 0);
     if data.last() == Some(&0) {
         data.pop();

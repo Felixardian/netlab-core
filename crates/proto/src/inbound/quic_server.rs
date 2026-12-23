@@ -29,7 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// sing-quic qtls.ApplyQUICOptions (quic.go): every QUICOptions
 /// field lands on the server config; unset fields keep the
 /// protocol defaults already present.
-fn server_transport_base(quic: &option::QuicOptions) -> Result<quinn::TransportConfig, CoreError> {
+fn server_transport_base(quic: &common::QuicOptions) -> Result<quinn::TransportConfig, CoreError> {
     let mut t = quinn::TransportConfig::default();
     t.datagram_receive_buffer_size(Some(65_536));
     t.datagram_send_buffer_size(65_536);
@@ -40,7 +40,7 @@ fn server_transport_base(quic: &option::QuicOptions) -> Result<quinn::TransportC
     let keep_alive = quic
         .keep_alive_period
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
         .unwrap_or(std::time::Duration::from_secs(10));
     t.keep_alive_interval(Some(keep_alive));
@@ -62,7 +62,7 @@ fn server_transport_base(quic: &option::QuicOptions) -> Result<quinn::TransportC
     if let Some(d) = quic
         .idle_timeout
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
     {
         if let Ok(timeout) = quinn::IdleTimeout::try_from(d) {
@@ -83,7 +83,7 @@ fn server_transport_base(quic: &option::QuicOptions) -> Result<quinn::TransportC
 }
 
 fn server_transport(
-    quic: &option::QuicOptions,
+    quic: &common::QuicOptions,
     congestion: &str,
 ) -> Result<quinn::TransportConfig, CoreError> {
     let mut t = server_transport_base(quic)?;
@@ -127,7 +127,7 @@ pub async fn quic_endpoint(
     bind: SocketAddr,
     tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
-    quic: &option::QuicOptions,
+    quic: &common::QuicOptions,
     allow_early_data: bool,
     obfs_password: Option<&str>,
     xplus_password: Option<&str>,
@@ -156,7 +156,7 @@ pub async fn quic_endpoint_and_config(
     bind: SocketAddr,
     tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
-    quic: &option::QuicOptions,
+    quic: &common::QuicOptions,
     allow_early_data: bool,
     obfs_password: Option<&str>,
     xplus_password: Option<&str>,
@@ -210,7 +210,7 @@ pub fn quic_endpoint_with_socket(
 pub fn quic_server_config(
     tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
-    quic: &option::QuicOptions,
+    quic: &common::QuicOptions,
     congestion: &str,
     allow_early_data: bool,
 ) -> Result<quinn::ServerConfig, CoreError> {
@@ -252,8 +252,8 @@ fn quic_stream(send: quinn::SendStream, recv: quinn::RecvStream) -> BoxStream {
 // ---- hysteria2 server ----
 
 pub struct Hy2ServerParams {
-    pub users: Vec<option::NamedUser>,
-    pub masquerade: Option<option::Masquerade>,
+    pub users: Vec<common::NamedUser>,
+    pub masquerade: Option<common::Masquerade>,
     pub udp_timeout: std::time::Duration,
     /// option/hysteria2.go Hysteria2InboundOptions bandwidth:
     /// up_mbps = server send cap, down_mbps = server receive
@@ -264,7 +264,7 @@ pub struct Hy2ServerParams {
     pub ignore_client_bandwidth: bool,
     pub brutal_debug: bool,
     pub bbr_profile: String,
-    pub quic: option::QuicOptions,
+    pub quic: common::QuicOptions,
     /// Template cloned per accepted connection so each gets
     /// its own dynamic-brutal transport config.
     pub server_config: quinn::ServerConfig,
@@ -922,8 +922,8 @@ async fn hy2_h3_request(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     first_byte: u8,
-    users: &[option::NamedUser],
-    masquerade: &Option<option::Masquerade>,
+    users: &[common::NamedUser],
+    masquerade: &Option<common::Masquerade>,
     auth: &Arc<tokio::sync::Mutex<Option<Option<String>>>>,
     qpack: &QpackPeer,
     stream_id: u64,
@@ -1168,7 +1168,7 @@ fn qpack_string(out: &mut Vec<u8>, pattern: u8, prefix_bits: u8, value: &str) {
 // fragmented client UDP datagrams dropped (as hy2 server).
 
 pub struct Hy1ServerParams {
-    pub users: Vec<option::NamedUser>,
+    pub users: Vec<common::NamedUser>,
     pub send_bps: u64,
     pub receive_bps: u64,
     pub udp_timeout: std::time::Duration,
@@ -1438,7 +1438,7 @@ async fn hy1_stream(
 // ---- tuic server ----
 
 pub struct TuicServerParams {
-    pub users: Vec<option::NamedUser>,
+    pub users: Vec<common::NamedUser>,
     pub udp_timeout: std::time::Duration,
     /// sing-quic tuic/service.go AuthTimeout (default 3s).
     pub auth_timeout: std::time::Duration,
@@ -1603,7 +1603,7 @@ async fn tuic_connection(
                             let token = &buf[18..50];
                             let matched = users
                                 .iter()
-                                .find(|u| option::parse_uuid(&u.uuid) == Some(uuid));
+                                .find(|u| common::parse_uuid(&u.uuid) == Some(uuid));
                             let Some(user) = matched else {
                                 conn.close(quinn::VarInt::from_u64(0).unwrap(), b"unknown user");
                                 return;
@@ -1778,7 +1778,7 @@ pub async fn serve_naive_h3(
     engine: Arc<dyn DialContext>,
     endpoint: quinn::Endpoint,
     tag: String,
-    users: Vec<option::User>,
+    users: Vec<common::User>,
 ) {
     serve_connect_h3(engine, endpoint, tag, users, true).await
 }
@@ -1788,7 +1788,7 @@ pub async fn serve_http_h3(
     engine: Arc<dyn DialContext>,
     endpoint: quinn::Endpoint,
     tag: String,
-    users: Vec<option::User>,
+    users: Vec<common::User>,
 ) {
     serve_connect_h3(engine, endpoint, tag, users, false).await
 }
@@ -1797,7 +1797,7 @@ async fn serve_connect_h3(
     engine: Arc<dyn DialContext>,
     endpoint: quinn::Endpoint,
     tag: String,
-    users: Vec<option::User>,
+    users: Vec<common::User>,
     padding: bool,
 ) {
     let users = Arc::new(users);
@@ -1831,7 +1831,7 @@ async fn naive_h3_request(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, bytes::Bytes>,
     tag: &str,
     source: SocketAddr,
-    users: &[option::User],
+    users: &[common::User],
     padding: bool,
 ) -> Result<(), CoreError> {
     let (request, mut stream) = resolver
@@ -1995,7 +1995,7 @@ pub async fn serve_v2ray_quic(endpoint: quinn::Endpoint, handler: QuicStreamHand
 /// one xhttp request handed to `handler` as a proxy stream.
 pub async fn serve_xhttp_h3(
     endpoint: quinn::Endpoint,
-    options: option::XHttpOptions,
+    options: common::XHttpOptions,
     handler: QuicStreamHandler,
     scope: String,
 ) {
@@ -2056,7 +2056,7 @@ mod qpack_tests {
         // F-Q4: keep_alive_period / initial_packet_size /
         // disable_path_mtu_discovery were silently ignored
         // server-side (qtls.ApplyQUICOptions).
-        let quic = option::QuicOptions {
+        let quic = common::QuicOptions {
             keep_alive_period: Some("3s".into()),
             initial_packet_size: 1400,
             disable_path_mtu_discovery: true,
@@ -2069,7 +2069,7 @@ mod qpack_tests {
         assert!(debug.contains("keep_alive_interval: Some(3s)"), "{debug}");
         assert!(debug.contains("initial_mtu: 1400"), "{debug}");
         assert!(debug.contains("mtu_discovery_config: None"), "{debug}");
-        let bad = option::QuicOptions {
+        let bad = common::QuicOptions {
             initial_packet_size: 1000,
             ..Default::default()
         };

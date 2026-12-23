@@ -6,16 +6,16 @@ license.workspace = true
 
 [features]
 default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_sstp", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
-with_wireguard = ["option/with_wireguard", "adapter/with_wireguard"]
-with_tailscale = ["option/with_tailscale", "adapter/with_tailscale"]
-with_ikev2 = ["option/with_ikev2", "adapter/with_ikev2"]
-with_sstp = ["option/with_sstp", "adapter/with_sstp"]
-with_openconnect = ["option/with_openconnect", "adapter/with_openconnect"]
-with_openvpn = ["option/with_openvpn", "adapter/with_openvpn"]
-with_quic = ["option/with_quic", "adapter/with_quic"]
-with_ccm = ["option/with_ccm", "adapter/with_ccm"]
-with_ocm = ["option/with_ocm", "adapter/with_ocm"]
-with_usbip = ["option/with_usbip", "adapter/with_usbip"]
+with_wireguard = ["adapter/with_wireguard"]
+with_tailscale = ["adapter/with_tailscale"]
+with_ikev2 = ["adapter/with_ikev2"]
+with_sstp = ["adapter/with_sstp"]
+with_openconnect = ["adapter/with_openconnect"]
+with_openvpn = ["adapter/with_openvpn"]
+with_quic = ["adapter/with_quic"]
+with_ccm = ["adapter/with_ccm"]
+with_ocm = ["adapter/with_ocm"]
+with_usbip = ["adapter/with_usbip"]
 
 [lib]
 name = "proto"
@@ -26,7 +26,6 @@ common = { path = "../common", package = "sing-box-common" }
 platform = { path = "../platform", package = "sing-box-platform" }
 net = { path = "../net", package = "sing-box-net" }
 runtime = { path = "../runtime", package = "sing-box-runtime" }
-option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 transport = { path = "../transport", package = "sing-box-transport" }
 tls = { path = "../tls", package = "sing-box-tls" }

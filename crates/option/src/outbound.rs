@@ -982,7 +982,7 @@ fn parse_outbound_kind(
             // rides the detour outbound's UDP relay.
             let realm = parse_hy2_realm(obj, "hysteria2 outbound")?;
             if let Some(realm) = &realm {
-                realm.validate("hysteria2 outbound")?;
+                realm.validate("hysteria2 outbound").map_err(invalid)?;
                 // protocol/hysteria2/outbound.go
                 // outboundTLSOptions + client.go realm checks.
                 let has_server = get_str(obj, "server").is_some_and(|s| !s.is_empty())
