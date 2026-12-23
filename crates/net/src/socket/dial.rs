@@ -1,0 +1,602 @@
+//! Split from `socket.rs` (layout batch 5, pure move).
+
+#[allow(unused_imports)]
+use super::*;
+
+/// TCP connect with pre-connect fd protection and the current
+/// dialer options (bind/mark/keepalive/timeout/network type).
+pub async fn connect_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> {
+    let options = current_dialer_options();
+    if !options.network_type.is_empty() || !options.fallback_network_type.is_empty() {
+        return connect_tcp_network_types(addr, &options).await;
+    }
+    connect_tcp_with(addr, &options).await
+}
+
+/// Stagger between starting successive address attempts in
+/// [`connect_tcp_any`] (RFC 8305 Happy Eyeballs recommended
+/// connection-attempt delay). Address *order* is not changed:
+/// the resolver/`domain_strategy` ordering decides which
+/// address is attempted first, this only bounds how long a
+/// slow/blackholed attempt can block the next one.
+pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+/// Connect to the first reachable address, racing later
+/// addresses Happy-Eyeballs style: the first address starts
+/// immediately, each next address starts
+/// [`HAPPY_EYEBALLS_DELAY`] after the previous start — or
+/// immediately when an in-flight attempt fails — the first
+/// success wins and the remaining attempts are cancelled and
+/// awaited before returning. Trying addresses strictly
+/// serially meant each blackholed IP burned the full 5s
+/// connect timeout before the next was attempted: a node
+/// domain resolving to several addresses (some blocked/dead)
+/// exhausted a urltest probe's whole budget before reaching a
+/// working address, so reachable nodes tested as dead. Every
+/// attempt still goes through [`connect_tcp`], so each socket
+/// is protected before its SYN and the dialer constraints
+/// (bind address/interface, mark, netns, network-type
+/// strategy, connect timeout) apply per attempt exactly as
+/// for a single-address dial. The current dialer options are
+/// captured and re-applied inside each spawned attempt (the
+/// task-local does not cross `spawn`).
+pub async fn connect_tcp_any(addrs: &[SocketAddr]) -> io::Result<tokio::net::TcpStream> {
+    match addrs {
+        [] => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no addresses to connect to",
+        )),
+        [only] => connect_tcp(*only).await,
+        _ => {
+            let options = current_dialer_options();
+            race_connect(addrs.to_vec(), HAPPY_EYEBALLS_DELAY, move |addr| {
+                let options = options.clone();
+                async move { with_dialer_options(options, connect_tcp(addr)).await }
+            })
+            .await
+        }
+    }
+}
+
+/// Generic staggered address race behind [`connect_tcp_any`],
+/// split out so the timing/cancellation semantics are testable
+/// without real sockets. Duplicate addresses are attempted
+/// once, first occurrence wins (input order is preserved).
+/// On success the losing attempts are aborted *and awaited*,
+/// so no socket/future outlives the call; dropping this
+/// future likewise aborts every in-flight attempt (JoinSet
+/// drop). If every attempt fails, the error names each
+/// address and its failure in input order (a single failure
+/// is returned unchanged, preserving its kind/OS error).
+pub(crate) async fn race_connect<T, F, Fut>(
+    addrs: Vec<SocketAddr>,
+    delay: Duration,
+    mut attempt: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>> + Send + 'static,
+{
+    let mut unique: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+    for addr in &addrs {
+        if !unique.contains(addr) {
+            unique.push(*addr);
+        }
+    }
+    if unique.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no addresses to connect to",
+        ));
+    }
+    let mut set: tokio::task::JoinSet<(usize, SocketAddr, io::Result<T>)> =
+        tokio::task::JoinSet::new();
+    let mut next = 0usize;
+    macro_rules! spawn_next {
+        () => {{
+            let addr = unique[next];
+            let index = next;
+            next += 1;
+            let fut = attempt(addr);
+            set.spawn(async move { (index, addr, fut.await) });
+        }};
+    }
+    spawn_next!();
+    let mut deadline = tokio::time::Instant::now() + delay;
+    let mut failures: Vec<(usize, SocketAddr, io::Error)> = Vec::new();
+    let mut panicked = 0usize;
+    loop {
+        if set.is_empty() {
+            // Every started attempt failed and none are left
+            // to start (a failure with addresses remaining
+            // spawns the next one below, so this is terminal).
+            break;
+        }
+        let joined = if next < unique.len() {
+            tokio::select! {
+                joined = set.join_next() => joined,
+                _ = tokio::time::sleep_until(deadline) => {
+                    spawn_next!();
+                    deadline = tokio::time::Instant::now() + delay;
+                    continue;
+                }
+            }
+        } else {
+            set.join_next().await
+        };
+        match joined {
+            Some(Ok((_, _, Ok(value)))) => {
+                // First success wins; cancel the rest and wait
+                // for their futures (and sockets) to drop so
+                // nothing races on in the background.
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                return Ok(value);
+            }
+            Some(Ok((index, addr, Err(error)))) => {
+                failures.push((index, addr, error));
+                // A failed attempt frees its slot at once: do
+                // not make the next address wait out the
+                // stagger behind an already-dead attempt.
+                if next < unique.len() {
+                    spawn_next!();
+                    deadline = tokio::time::Instant::now() + delay;
+                }
+            }
+            // A panicked/aborted attempt task counts as a
+            // failure of that address only via the aggregate
+            // below if nothing else succeeds; it must not
+            // wedge the race.
+            Some(Err(_)) => {
+                panicked += 1;
+                if next < unique.len() {
+                    spawn_next!();
+                    deadline = tokio::time::Instant::now() + delay;
+                }
+            }
+            None => break,
+        }
+    }
+    failures.sort_by_key(|(index, _, _)| *index);
+    match failures.len() {
+        0 if panicked > 0 => Err(io::Error::other(
+            "connect attempt task failed before completing",
+        )),
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no addresses to connect to",
+        )),
+        1 => Err(failures.pop().unwrap().2),
+        _ => {
+            let kind = failures[0].2.kind();
+            let detail = failures
+                .iter()
+                .map(|(_, addr, error)| format!("{addr}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(io::Error::new(
+                kind,
+                format!(
+                    "connect to all {} addresses failed: {detail}",
+                    failures.len()
+                ),
+            ))
+        }
+    }
+}
+
+/// Blocking TCP connect for synchronous callers (script
+/// $httpClient, UI direct probe): same pre-connect egress
+/// protection as [`connect_tcp`]. `TcpStream::connect_timeout`
+/// alone would send the SYN through the tun interface before
+/// any protect could run.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::net::TcpStream> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let domain = if addr.is_ipv6() {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
+    let options = current_dialer_options();
+    let stream = with_netns(&options, move || {
+        // SAFETY: plain socket creation; fd owned by the stream.
+        let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd just created and owned here.
+        Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
+    })?;
+    let fd = stream.as_raw_fd();
+    if let Some(bind) = bind_address(&options, addr)? {
+        // Best-effort parity with connect_tcp_with's bind.
+        let (storage, len) = sockaddr_storage(bind);
+        // SAFETY: storage holds a valid sockaddr of length len.
+        if unsafe { libc::bind(fd, &storage as *const _ as *const libc::sockaddr, len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    apply_dialer_options(stream.as_raw_fd(), &options, true)?;
+    stream.set_nodelay(true)?;
+    protect_fd_for(stream.as_raw_fd(), Some(addr.ip()))?;
+    stream.set_nonblocking(true)?;
+    let (storage, len) = sockaddr_storage(addr);
+    // SAFETY: storage holds a valid sockaddr of length len.
+    let rc = unsafe { libc::connect(fd, &storage as *const _ as *const libc::sockaddr, len) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error);
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: poll on the owned fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, millis) };
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("connect {addr} timeout"),
+            ));
+        }
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut err: i32 = 0;
+        let mut err_len = std::mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: getsockopt SO_ERROR into local.
+        unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut err as *mut i32 as *mut libc::c_void,
+                &mut err_len,
+            );
+        }
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::net::TcpStream> {
+    // No pre-connect fd control ported here; the protector
+    // callback is the Android/Linux mechanism above.
+    let options = current_dialer_options();
+    with_netns(&options, move || {
+        std::net::TcpStream::connect_timeout(&addr, timeout)
+    })
+}
+
+pub(crate) async fn connect_tcp_network_types(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::TcpStream> {
+    let strategy = options.network_strategy.as_deref().unwrap_or("default");
+    let primary: Vec<String> = options
+        .network_type
+        .iter()
+        .filter_map(|t| interface_for_type(t))
+        .collect();
+    let fallback: Vec<String> = options
+        .fallback_network_type
+        .iter()
+        .filter_map(|t| interface_for_type(t))
+        .collect();
+    if primary.is_empty() && fallback.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "no host interface of network_type {:?} / fallback {:?} (host must push interfaces)",
+                options.network_type, options.fallback_network_type
+            ),
+        ));
+    }
+    let attempt = |interface: String| {
+        let mut opts = options.clone();
+        opts.bind_interface = Some(interface);
+        opts.network_type.clear();
+        opts.fallback_network_type.clear();
+        async move { connect_tcp_with(addr, &opts).await }
+    };
+    match strategy {
+        "hybrid" if !primary.is_empty() && !fallback.is_empty() => {
+            tokio::select! {
+                result = attempt(primary[0].clone()) => result,
+                result = attempt(fallback[0].clone()) => result,
+            }
+        }
+        "fallback" if !primary.is_empty() && !fallback.is_empty() => {
+            let delay = options.fallback_delay.unwrap_or(Duration::from_secs(1));
+            tokio::select! {
+                result = attempt(primary[0].clone()) => {
+                    match result {
+                        Ok(stream) => Ok(stream),
+                        Err(_) => attempt(fallback[0].clone()).await,
+                    }
+                }
+                _ = tokio::time::sleep(delay) => {
+                    tokio::select! {
+                        result = attempt(primary[0].clone()) => result,
+                        result = attempt(fallback[0].clone()) => result,
+                    }
+                }
+            }
+        }
+        _ => {
+            let mut last_err = None;
+            for interface in primary.iter().chain(fallback.iter()) {
+                match attempt(interface.clone()).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no network interface available")
+            }))
+        }
+    }
+}
+
+pub(crate) async fn connect_tcp_with(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::TcpStream> {
+    let timeout = options.connect_timeout.unwrap_or(Duration::from_secs(5));
+    let connect = async {
+        if options.tcp_multi_path {
+            return connect_mptcp(addr, options).await;
+        }
+        let make_socket = || {
+            if addr.is_ipv6() {
+                tokio::net::TcpSocket::new_v6()
+            } else {
+                tokio::net::TcpSocket::new_v4()
+            }
+        };
+        let socket = with_netns(options, make_socket)?;
+        if let Some(bind) = bind_address(options, addr)? {
+            socket.bind(bind)?;
+        }
+        apply_dialer_options(raw_fd(&socket), options, true)?;
+        // Go net.Dialer defaults TCP_NODELAY on; without it the
+        // small handshake writes (TLS ClientHello, vless header,
+        // inner ClientHello, HEAD) stall on Nagle + delayed ACK
+        // at every stage, adding 40-200ms per round trip to
+        // dials and urltest probes.
+        socket.set_nodelay(true)?;
+        protect_fd_for(raw_fd(&socket), Some(addr.ip()))?;
+        socket.connect(addr).await
+    };
+    match tokio::time::timeout(timeout, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("connect {addr} timeout"),
+        )),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn sockaddr_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let len = match addr {
+        SocketAddr::V4(v4) => {
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = v4.port().to_be();
+            sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    &sin as *const libc::sockaddr_in as *const u8,
+                    &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                    std::mem::size_of::<libc::sockaddr_in>(),
+                );
+            }
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+        }
+        SocketAddr::V6(v6) => {
+            let mut sin: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin.sin6_port = v6.port().to_be();
+            sin.sin6_addr.s6_addr = v6.ip().octets();
+            sin.sin6_scope_id = v6.scope_id();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    &sin as *const libc::sockaddr_in6 as *const u8,
+                    &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                    std::mem::size_of::<libc::sockaddr_in6>(),
+                );
+            }
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+        }
+    };
+    (storage, len)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn sockaddr_from_storage(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    // SAFETY: storage was filled by recvmsg for its family.
+    unsafe {
+        match storage.ss_family as i32 {
+            libc::AF_INET => {
+                let sin = &*(storage as *const _ as *const libc::sockaddr_in);
+                let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                Some(SocketAddr::new(ip.into(), u16::from_be(sin.sin_port)))
+            }
+            libc::AF_INET6 => {
+                let sin = &*(storage as *const _ as *const libc::sockaddr_in6);
+                let ip = std::net::Ipv6Addr::from(sin.sin6_addr.s6_addr);
+                Some(SocketAddr::new(ip.into(), u16::from_be(sin.sin6_port)))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) async fn connect_mptcp(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::TcpStream> {
+    // IPPROTO_MPTCP (262): create the socket manually, connect
+    // non-blocking, hand to tokio.
+    let make = || -> io::Result<std::net::TcpStream> {
+        let domain = if addr.is_ipv6() {
+            libc::AF_INET6
+        } else {
+            libc::AF_INET
+        };
+        // SAFETY: plain socket creation.
+        let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 262) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        use std::os::fd::FromRawFd;
+        // SAFETY: fd just created and owned here.
+        Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
+    };
+    let stream = with_netns(options, make)?;
+    use std::os::fd::AsRawFd;
+    apply_dialer_options(stream.as_raw_fd(), options, true)?;
+    stream.set_nodelay(true)?;
+    protect_fd_for(stream.as_raw_fd(), Some(addr.ip()))?;
+    stream.set_nonblocking(true)?;
+    let connect_result = {
+        let (storage, len) = match addr {
+            SocketAddr::V4(v4) => {
+                let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                sin.sin_family = libc::AF_INET as libc::sa_family_t;
+                sin.sin_port = v4.port().to_be();
+                sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+                let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &sin as *const libc::sockaddr_in as *const u8,
+                        &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                        std::mem::size_of::<libc::sockaddr_in>(),
+                    );
+                }
+                (
+                    storage,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+            SocketAddr::V6(v6) => {
+                let mut sin: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sin.sin6_port = v6.port().to_be();
+                sin.sin6_addr.s6_addr = v6.ip().octets();
+                sin.sin6_scope_id = v6.scope_id();
+                let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &sin as *const libc::sockaddr_in6 as *const u8,
+                        &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                        std::mem::size_of::<libc::sockaddr_in6>(),
+                    );
+                }
+                (
+                    storage,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        };
+        // SAFETY: storage holds a valid sockaddr of length len.
+        let rc = unsafe {
+            libc::connect(
+                stream.as_raw_fd(),
+                &storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+                len,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    match connect_result {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            // Own a dup in the blocking task: capturing the raw
+            // fd would dangle (and possibly alias a reused fd)
+            // if this future is cancelled and `stream` dropped
+            // while poll is still running.
+            let poll_stream = stream.try_clone()?;
+            tokio::task::spawn_blocking(move || {
+                let fd = poll_stream.as_raw_fd();
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: poll on the dup owned by this task.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
+                if rc <= 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "mptcp connect timeout",
+                    ));
+                }
+                let mut err: i32 = 0;
+                let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+                // SAFETY: getsockopt SO_ERROR into local.
+                unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        &mut err as *mut i32 as *mut libc::c_void,
+                        &mut len,
+                    );
+                }
+                if err == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(err))
+                }
+            })
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))??;
+        }
+        Err(e) => return Err(e),
+    }
+    tokio::net::TcpStream::from_std(stream)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) async fn connect_mptcp(
+    _addr: SocketAddr,
+    _options: &DialerOptions,
+) -> io::Result<tokio::net::TcpStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "`tcp_multi_path` is only supported on Linux/Android",
+    ))
+}
+
+/// TCP connect to a host name through the same factory as
+/// [`connect_tcp`]: resolve first (system resolver; callers with
+/// an engine DNS layer resolve there and call [`connect_tcp_any`]
+/// directly), then protect-before-connect per address. Side
+/// connections (shadowtls handshake server, UPnP gateway, ...)
+/// must use this instead of `TcpStream::connect((host, port))`,
+/// which resolves AND connects with no fd protection, looping
+/// into the TUN on Android.
+pub async fn connect_tcp_resolved(host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return connect_tcp(SocketAddr::new(ip, port)).await;
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    connect_tcp_any(&addrs).await
+}
