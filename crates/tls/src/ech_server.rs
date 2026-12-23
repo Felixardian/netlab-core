@@ -2333,7 +2333,11 @@ mod tests {
         // verify-if-given + pin: optional, presented must match.
         let chain = run(&tls_for("verify-if-given", Some(&pin)), &empty_flight()).unwrap();
         assert!(chain.is_empty());
-        assert!(run(&tls_for("verify-if-given", Some(&wrong_pin)), &good_flight(&[])).is_err());
+        assert!(run(
+            &tls_for("verify-if-given", Some(&wrong_pin)),
+            &good_flight(&[])
+        )
+        .is_err());
         // require-any + pin: mandatory, pin ignored.
         assert!(run(&tls_for("require-any", Some(&pin)), &empty_flight()).is_err());
         let chain = run(&tls_for("require-any", Some(&wrong_pin)), &good_flight(&[])).unwrap();
@@ -2343,7 +2347,10 @@ mod tests {
         assert!(run(&tls_for("require-and-verify", Some(&wrong_pin)), &good_flight(&[])).is_err());
         // Verify modes without credential: config error.
         for mode in ["verify-if-given", "require-and-verify"] {
-            assert!(run(&tls_for(mode, None), &empty_flight()).is_err(), "{mode}");
+            assert!(
+                run(&tls_for(mode, None), &empty_flight()).is_err(),
+                "{mode}"
+            );
         }
         // request/require-any without pin: any cert.
         let chain = run(&tls_for("request", None), &empty_flight()).unwrap();

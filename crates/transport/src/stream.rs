@@ -1554,6 +1554,7 @@ pub async fn grpc_serve(
 /// transport/v2rayhttp server: h2 request (method default PUT,
 /// path default /), raw body both ways; every request stream
 /// on the pooled connection goes to `handler`.
+#[allow(clippy::too_many_arguments)]
 pub async fn http_serve(
     stream: BoxStream,
     hosts: &[String],

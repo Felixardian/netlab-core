@@ -3590,8 +3590,7 @@ mod version_tests {
         apply_browser_headers, build_request, decide_http_version, effective_version,
         extract_session_seq, lookup_session, max_each_post_bytes, placed_uplink_data,
         register_session, remove_session, session_key, stream_up_padding, uplink_data_headers,
-        validate_server_request,
-        XHttpVersion,
+        validate_server_request, XHttpVersion,
     };
     use option::TlsOptions;
 
