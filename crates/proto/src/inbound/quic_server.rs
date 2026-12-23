@@ -1531,18 +1531,27 @@ async fn tuic_connection(
             if header != [5, 1] {
                 return;
             }
-            // Wait briefly for auth (client sends it first, but
-            // stream order is not guaranteed).
+            // Wait for auth (client sends it first, but stream
+            // order is not guaranteed). sing-quic tuic
+            // service.go handleStream blocks on authDone and
+            // handleAuthTimeout closes the connection when it
+            // never arrives: an unauthenticated connect stream
+            // must never relay (F-Q1).
             let mut auth_user = None;
+            let mut authenticated = false;
             for _ in 0..50 {
                 {
                     let guard = auth.lock().await;
                     if let Some(user) = &*guard {
                         auth_user = user.clone();
+                        authenticated = true;
                         break;
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if !authenticated {
+                return;
             }
             let Ok(dst) = read_tuic_addr(&mut recv).await else {
                 return;

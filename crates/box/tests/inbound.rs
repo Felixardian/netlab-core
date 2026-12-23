@@ -1500,3 +1500,88 @@ async fn mixed_inbound_dispatches_socks4_and_4a() {
     stream.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"socks4a-mixed");
 }
+
+/// F-Q1: a TUIC client that never sends the authenticate uni
+/// stream must not get its connect bi stream relayed (official
+/// sing-quic tuic service closes after auth_timeout).
+#[tokio::test]
+#[ignore]
+async fn tuic_unauthenticated_bi_stream_not_relayed() {
+    require_udp();
+    let echo = echo_server().await;
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"tuic","tag":"tuic-in","listen":"127.0.0.1","listen_port":0,
+              "users":[{{"name":"alice","uuid":"{UUID}","password":"secret"}}],
+              "auth_timeout":"1s","tls":{}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+        tls_inbound_json()
+    ))
+    .await;
+    let port = addrs["tuic-in"].port();
+    #[derive(Debug)]
+    struct NoVerify;
+    impl rustls::client::danger::ServerCertVerifier for NoVerify {
+        fn verify_server_cert(
+            &self,
+            _e: &rustls::pki_types::CertificateDer<'_>,
+            _i: &[rustls::pki_types::CertificateDer<'_>],
+            _s: &rustls::pki_types::ServerName<'_>,
+            _o: &[u8],
+            _n: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _m: &[u8],
+            _c: &rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _m: &[u8],
+            _c: &rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    let mut tls_config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth();
+    tls_config.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto =
+        quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_config)).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let conn = endpoint
+        .connect(("127.0.0.1", port).into(), "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    // No authenticate stream: straight to connect.
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut req = vec![5u8, 1, 1, 127, 0, 0, 1];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    req.extend_from_slice(b"must-not-echo");
+    send.write_all(&req).await.unwrap();
+    let mut got = [0u8; 13];
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        recv.read_exact(&mut got),
+    )
+    .await;
+    match read {
+        Ok(Ok(_)) => panic!("unauthenticated tuic stream was relayed: {got:?}"),
+        Ok(Err(_)) => {} // stream/connection closed: expected
+        Err(_) => panic!("unauthenticated tuic stream neither relayed nor closed in 8s"),
+    }
+}
