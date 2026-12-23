@@ -2,6 +2,7 @@
 //! Route/inbound/outbound/endpoint code depends only on these
 //! traits, never on each other's concrete implementations.
 
+pub mod config_parser;
 pub mod connection;
 pub mod context;
 pub mod dns;
@@ -18,6 +19,7 @@ pub mod service;
 pub mod tunnel;
 pub mod vpn_auth;
 
+pub use config_parser::{parse_config, register_config_parser, ConfigParser};
 pub use connection::ConnectionInfo;
 pub use context::{BoxFuture, DialContext, HttpClientContext, ResolvedHttpClient};
 pub use dns::{

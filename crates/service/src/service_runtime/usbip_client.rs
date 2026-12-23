@@ -8,7 +8,7 @@ use super::*;
 /// the full DialerOptions (service/usbip/client.go).
 pub(crate) async fn usbip_client_connect(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<BoxStream, CoreError> {
     let server = service.server.clone().unwrap_or_default();
     let port = service.server_port.unwrap_or(3240);
@@ -74,7 +74,7 @@ pub(crate) fn vhci_free_port(status: &str) -> Option<u32> {
 /// detour/dialer socket has no usable raw fd) and root.
 pub(crate) async fn usbip_vhci_attach(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
     device: &UsbDeviceInfo,
 ) {
     #[cfg(not(target_os = "linux"))]
@@ -253,7 +253,7 @@ pub(crate) async fn usbip_vhci_attach(
 
 pub(crate) async fn start_usbip_client(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     let Some(server) = &service.server else {
         return Err(msg("usbip-client: missing server"));

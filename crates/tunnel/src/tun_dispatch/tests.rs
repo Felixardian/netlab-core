@@ -396,7 +396,7 @@ fn reject_verdicts_preserve_method_semantics() {
     // TCP reject default: SYN goes to the stack (RST there),
     // cached for retransmits.
     let mut verdict = FlowVerdict::new(FlowAction::Reject {
-        method: option::RejectMethod::Default,
+        method: common::RejectMethod::Default,
         no_drop: false,
     });
     let outputs = judge(
@@ -407,7 +407,7 @@ fn reject_verdicts_preserve_method_semantics() {
     assert!(matches!(outputs[0], DispatchOutput::Stack { .. }));
     // TCP reject drop: silent.
     verdict.action = FlowAction::Reject {
-        method: option::RejectMethod::Drop,
+        method: common::RejectMethod::Drop,
         no_drop: false,
     };
     let outputs = judge(
@@ -418,7 +418,7 @@ fn reject_verdicts_preserve_method_semantics() {
     assert!(matches!(outputs[0], DispatchOutput::Consumed));
     // UDP reject default: ICMP port-unreachable golden shape.
     verdict.action = FlowAction::Reject {
-        method: option::RejectMethod::Default,
+        method: common::RejectMethod::Default,
         no_drop: false,
     };
     let outputs = judge(

@@ -6,6 +6,7 @@ use super::*;
 
 impl Engine {
     pub fn new(mut options: Options) -> Arc<Self> {
+        adapter::register_config_parser(|input| option::parse(input).map_err(|e| e.to_string()));
         // Phase 2b: resolve certificate_provider/acme
         // definitions to registry keys and inject into the
         // common TLS fields; tls reads only the injected key.

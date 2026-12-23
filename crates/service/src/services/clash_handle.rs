@@ -5,7 +5,7 @@
 use super::*;
 
 impl ServiceManager {
-    pub(crate) fn cors_headers(&self, api: &option::ClashApiOptions) -> String {
+    pub(crate) fn cors_headers(&self, api: &common::ClashApiOptions) -> String {
         // experimental/clashapi/server.go CORS defaults.
         let origin = if api.access_control_allow_origin.is_empty() {
             "*".to_string()
@@ -27,7 +27,7 @@ impl ServiceManager {
     pub(crate) async fn respond<W: tokio::io::AsyncWrite + Unpin>(
         &self,
         stream: &mut W,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         status: u16,
         content_type: &str,
         body: &[u8],
@@ -47,7 +47,7 @@ impl ServiceManager {
     pub(crate) async fn respond_json<W: tokio::io::AsyncWrite + Unpin>(
         &self,
         stream: &mut W,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         status: u16,
         value: Value,
     ) {
@@ -59,7 +59,7 @@ impl ServiceManager {
     pub(crate) async fn respond_error<W: tokio::io::AsyncWrite + Unpin>(
         &self,
         stream: &mut W,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         status: u16,
         message: &str,
     ) {
@@ -71,7 +71,7 @@ impl ServiceManager {
     pub(crate) async fn handle_clash_api(
         self: &Arc<Self>,
         mut stream: TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
     ) {
         let Some(request) = read_request(&mut stream).await else {
             return;

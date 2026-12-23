@@ -32,8 +32,8 @@
 
 use crate::manager::TunnelManager;
 use adapter::{FlowAction, FlowJudgeRequest, FlowPort, FlowVerdict, RouteDecision};
+use common::OutboundKind;
 use common::{msg, CoreError, Target};
-use option::OutboundKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -135,7 +135,7 @@ impl TunnelManager {
         let mut from = 0usize;
         let mut collected_override: Option<String> = None;
         let mut collected_override_port = 0u16;
-        let mut collected_options = option::RouteOptionsFields::default();
+        let mut collected_options = common::RouteOptionsFields::default();
         let plan = loop {
             let plan = self.host().route_plan(&target, from, true)?;
             // Bypass without outbound returns at that rule,
@@ -324,7 +324,7 @@ impl TunnelManager {
                             ),
                         );
                         let mut verdict = FlowVerdict::new(FlowAction::Reject {
-                            method: option::RejectMethod::Default,
+                            method: common::RejectMethod::Default,
                             no_drop: false,
                         });
                         verdict.target = Some(target);
@@ -336,7 +336,7 @@ impl TunnelManager {
                 Some(OutboundKind::Direct { detour: None, .. }) if request.network == "icmp" => {
                     if self.in_tun_range(dst_ip) {
                         let mut verdict = FlowVerdict::new(FlowAction::Reject {
-                            method: option::RejectMethod::Default,
+                            method: common::RejectMethod::Default,
                             no_drop: false,
                         });
                         verdict.target = Some(target);
@@ -433,7 +433,7 @@ impl TunnelManager {
         Ok(Some(SocketAddr::new(ip, target.port)))
     }
 
-    fn leaf_domain_resolver(&self, leaf: &str) -> Option<option::DomainResolver> {
+    fn leaf_domain_resolver(&self, leaf: &str) -> Option<common::DomainResolver> {
         if self.is_endpoint(leaf) {
             // endpoint_clone covers static + provider-injected
             // dynamic endpoints (131).
@@ -472,7 +472,7 @@ impl TunnelManager {
     /// (direct isMyLoopbackAddress).
     fn in_tun_range(&self, dst: IpAddr) -> bool {
         self.options.inbounds.iter().any(|inbound| {
-            let option::InboundKind::Tun(options) = &inbound.kind else {
+            let common::InboundKind::Tun(options) = &inbound.kind else {
                 return false;
             };
             options.address.iter().any(|prefix| {

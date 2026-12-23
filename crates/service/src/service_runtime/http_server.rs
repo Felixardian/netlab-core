@@ -266,7 +266,7 @@ pub(crate) async fn write_json(
 /// `handler` receives the (possibly TLS-wrapped) stream.
 pub(crate) async fn serve_tcp<F, Fut>(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
     default_alpn: &[&str],
     handler: F,
 ) -> Result<SocketAddr, CoreError>
@@ -286,7 +286,7 @@ where
 /// speaking it broke h2 clients.
 pub(crate) async fn serve_tcp_http<F, Fut>(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
     default_alpn: &[&str],
     handler: F,
 ) -> Result<SocketAddr, CoreError>
@@ -299,7 +299,7 @@ where
 
 pub(crate) async fn serve_tcp_inner<F, Fut>(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
     default_alpn: &[&str],
     http_h2: bool,
     handler: F,

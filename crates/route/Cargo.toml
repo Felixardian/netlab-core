@@ -11,12 +11,6 @@ path = "src/lib.rs"
 [dependencies]
 common = { path = "../common", package = "sing-box-common" }
 runtime = { path = "../runtime", package = "sing-box-runtime" }
-# Transitional (Phase 3 audit §3/§4): option configuration
-# types (route/DNS rules, rule-sets, the injected Options
-# snapshot the reference manager scans) are consumed
-# directly until the Builder conversion; registered, not
-# hidden.
-option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 # Rule-set remote fetch transport (download_detour /
 # named http_client resolution stays engine assembly

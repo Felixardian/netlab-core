@@ -11,7 +11,7 @@
 use crate::geo::GeoDb;
 use crate::host::RouteHost;
 use crate::ruleset::{RuleSetState, RuleSetsState};
-use option::Options;
+use common::Options;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -56,7 +56,7 @@ pub fn new_rule_uuid() -> String {
 /// Process find level (common/process FindLevel): 0 none,
 /// 1 owner (process_name/package/user), 2 path
 /// (process_path/process_path_regex, or route.find_process).
-pub fn conditions_find_process_level(conditions: &option::Conditions) -> u8 {
+pub fn conditions_find_process_level(conditions: &common::Conditions) -> u8 {
     if !conditions.process_path.is_empty() || !conditions.process_path_regex.is_empty() {
         2
     } else if !conditions.process_name.is_empty()
@@ -71,19 +71,19 @@ pub fn conditions_find_process_level(conditions: &option::Conditions) -> u8 {
     }
 }
 
-pub fn rule_find_process_level(rule: &option::Rule) -> u8 {
+pub fn rule_find_process_level(rule: &common::Rule) -> u8 {
     match rule {
-        option::Rule::Default { conditions, .. } => conditions_find_process_level(conditions),
-        option::Rule::Logical { rules, .. } => {
+        common::Rule::Default { conditions, .. } => conditions_find_process_level(conditions),
+        common::Rule::Logical { rules, .. } => {
             rules.iter().map(rule_find_process_level).max().unwrap_or(0)
         }
     }
 }
 
-pub fn dns_rule_find_process_level(rule: &option::DnsRule) -> u8 {
+pub fn dns_rule_find_process_level(rule: &common::DnsRule) -> u8 {
     match rule {
-        option::DnsRule::Default { conditions, .. } => conditions_find_process_level(conditions),
-        option::DnsRule::Logical { rules, .. } => rules
+        common::DnsRule::Default { conditions, .. } => conditions_find_process_level(conditions),
+        common::DnsRule::Logical { rules, .. } => rules
             .iter()
             .map(dns_rule_find_process_level)
             .max()
@@ -91,10 +91,10 @@ pub fn dns_rule_find_process_level(rule: &option::DnsRule) -> u8 {
     }
 }
 
-pub fn headless_find_process_level(rule: &option::HeadlessRule) -> u8 {
+pub fn headless_find_process_level(rule: &common::HeadlessRule) -> u8 {
     match rule {
-        option::HeadlessRule::Default(conditions) => conditions_find_process_level(conditions),
-        option::HeadlessRule::Logical { rules, .. } => rules
+        common::HeadlessRule::Default(conditions) => conditions_find_process_level(conditions),
+        common::HeadlessRule::Logical { rules, .. } => rules
             .iter()
             .map(headless_find_process_level)
             .max()
@@ -102,17 +102,17 @@ pub fn headless_find_process_level(rule: &option::HeadlessRule) -> u8 {
     }
 }
 
-pub fn rule_needs_gateway_mac(rule: &option::Rule) -> bool {
+pub fn rule_needs_gateway_mac(rule: &common::Rule) -> bool {
     match rule {
-        option::Rule::Default { conditions, .. } => !conditions.gateway_mac_address.is_empty(),
-        option::Rule::Logical { rules, .. } => rules.iter().any(rule_needs_gateway_mac),
+        common::Rule::Default { conditions, .. } => !conditions.gateway_mac_address.is_empty(),
+        common::Rule::Logical { rules, .. } => rules.iter().any(rule_needs_gateway_mac),
     }
 }
 
-pub fn dns_rule_needs_gateway_mac(rule: &option::DnsRule) -> bool {
+pub fn dns_rule_needs_gateway_mac(rule: &common::DnsRule) -> bool {
     match rule {
-        option::DnsRule::Default { conditions, .. } => !conditions.gateway_mac_address.is_empty(),
-        option::DnsRule::Logical { rules, .. } => rules.iter().any(dns_rule_needs_gateway_mac),
+        common::DnsRule::Default { conditions, .. } => !conditions.gateway_mac_address.is_empty(),
+        common::DnsRule::Logical { rules, .. } => rules.iter().any(dns_rule_needs_gateway_mac),
     }
 }
 
@@ -324,7 +324,7 @@ impl RouteManager {
     /// load at NewRouter).
     pub fn load_inline_rule_sets(&self) {
         for set in &self.options.route.rule_sets {
-            if let option::RuleSetKind::Inline { rules } = &set.kind {
+            if let common::RuleSetKind::Inline { rules } = &set.kind {
                 for tag in &set.tags {
                     if let Err(error) = self.install_rule_set(
                         tag,

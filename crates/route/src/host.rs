@@ -19,7 +19,7 @@
 
 use adapter::BoxFuture;
 use common::CoreError;
-use option::{Endpoint, OutboundKind};
+use common::{Endpoint, OutboundKind};
 
 /// Narrow host contract for the route domain: the
 /// adapter primitive half plus the configuration-typed
@@ -40,9 +40,14 @@ pub trait RouteHost: adapter::RouteContext {
     /// (download detour / named http_client).
     fn resolve_http_client(
         &self,
-        reference: &Option<option::HttpClientRef>,
+        reference: &Option<common::HttpClientRef>,
         download_detour: Option<&str>,
     ) -> Result<http_client::HttpTransport, CoreError>;
+    /// Parse a source-format rule-set document (Builder
+    /// convergence B8: headless-rule parsing is option
+    /// config parsing, injected by the engine; error text
+    /// preserved).
+    fn parse_plain_rule_set(&self, content: &[u8]) -> Result<Vec<common::HeadlessRule>, String>;
     /// One rule-set GET through the resolved transport
     /// (ETag revalidation in the http-client domain).
     fn http_get<'a>(

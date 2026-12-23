@@ -37,7 +37,7 @@
 //!   explicit selection, then default, then first member.
 //!
 //! Deviations (explicit): per-node build failures are detected
-//! at subscription parse (option::FailedSubscriptionNode) rather
+//! at subscription parse (common::FailedSubscriptionNode) rather
 //! than at outbound construction, since this kernel validates
 //! options while parsing; retention/aggregation then follow
 //! UpdateNodes. Unchanged-node detection compares the parsed
@@ -70,13 +70,13 @@
 
 use crate::host::{DynamicNodeRegistry, PreparedDynamicNode};
 use crate::manager::GroupManager;
-use common::{msg, CoreError};
-use option::{
+use common::{
     apply_endpoint_overrides, apply_provider_overrides, outbound_domain_resolver_mut,
-    parse_duration, parse_signed_duration, parse_subscription_nodes, rewrite_inline_detour,
-    rewrite_inline_endpoint_detour, Endpoint, FailedSubscriptionNode, GroupProviders, HealthCheck,
-    HttpClientRef, Outbound, OutboundKind, ProviderKind,
+    parse_duration, parse_signed_duration, rewrite_inline_detour, rewrite_inline_endpoint_detour,
+    Endpoint, FailedSubscriptionNode, GroupProviders, HealthCheck, HttpClientRef, Outbound,
+    OutboundKind, ProviderKind,
 };
+use common::{msg, CoreError};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -754,11 +754,11 @@ impl GroupManager {
         &self,
         provider_tag: &str,
         content: &str,
-        overrides: &option::ProviderOverrides,
+        overrides: &common::ProviderOverrides,
         exclude: Option<&str>,
         include: Option<&str>,
     ) -> Result<Vec<String>, CoreError> {
-        let parsed = parse_subscription_nodes(content).map_err(|e| msg(e.to_string()))?;
+        let parsed = self.host().parse_subscription_nodes(content).map_err(msg)?;
         let mut nodes = parsed.outbounds;
         let mut endpoints = parsed.endpoints;
         let mut failed = parsed.failed;
@@ -834,7 +834,7 @@ impl GroupManager {
         &self,
         tag: &str,
         path: &str,
-        overrides: &option::ProviderOverrides,
+        overrides: &common::ProviderOverrides,
         only_if_changed: bool,
     ) -> Result<(), CoreError> {
         let content = std::fs::read(path)
@@ -1180,7 +1180,7 @@ impl GroupManager {
         self: &Arc<Self>,
         tag: String,
         path: String,
-        overrides: option::ProviderOverrides,
+        overrides: common::ProviderOverrides,
     ) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
@@ -1436,7 +1436,7 @@ impl GroupManager {
         user_agent: Option<&str>,
         exclude: Option<&str>,
         include: Option<&str>,
-        overrides: &option::ProviderOverrides,
+        overrides: &common::ProviderOverrides,
         download_detour: Option<&str>,
         http_client: &Option<HttpClientRef>,
         cancel: &ProviderCancel,

@@ -385,7 +385,7 @@ pub(crate) async fn dial_upstream(
         .dial_detour(proxy.detour.as_deref(), &target)
         .await?;
     if scheme == "https" {
-        let tls = option::TlsOptions {
+        let tls = common::TlsOptions {
             enabled: true,
             server_name: Some(host.clone()),
             alpn: vec!["http/1.1".into()],

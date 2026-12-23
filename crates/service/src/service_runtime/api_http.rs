@@ -26,7 +26,7 @@ pub(crate) async fn write_grpc_web_chunk(
 pub(crate) async fn handle_api(
     engine: Arc<ServiceManager>,
     mut stream: BoxStream,
-    service: Arc<option::Service>,
+    service: Arc<common::Service>,
 ) {
     let Some((request, rest)) = read_http_request(&mut stream, 4 * 1024 * 1024).await else {
         return;

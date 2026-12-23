@@ -8,7 +8,7 @@ impl ServiceManager {
     pub(crate) async fn websocket_upgrade(
         &self,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         request: &Request,
     ) -> bool {
         let is_upgrade = request
@@ -33,7 +33,7 @@ impl ServiceManager {
     /// restore etag/lastUpdated from cache_file, synchronous
     /// checkAndDownload before listening (failure only logs),
     /// then the update loop when an interval is set.
-    pub(crate) async fn start_external_ui(self: &Arc<Self>, api: &option::ClashApiOptions) {
+    pub(crate) async fn start_external_ui(self: &Arc<Self>, api: &common::ClashApiOptions) {
         let Some(dir) = api.external_ui.clone() else {
             return;
         };
@@ -73,7 +73,7 @@ impl ServiceManager {
         let interval = api
             .external_ui_update_interval
             .as_deref()
-            .and_then(option::parse_duration)
+            .and_then(common::parse_duration)
             .filter(|d| !d.is_zero())
             .map(|d| d.max(Duration::from_secs(3600)));
         if let Some(interval) = interval {
@@ -117,7 +117,7 @@ impl ServiceManager {
     /// server_resources.go checkAndDownloadExternalUIContext.
     pub(crate) async fn check_and_download_external_ui(
         self: &Arc<Self>,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         dir: &str,
         url: &str,
         update: bool,
@@ -158,7 +158,7 @@ impl ServiceManager {
     /// server_resources.go downloadExternalUIContext.
     pub(crate) async fn download_external_ui(
         self: &Arc<Self>,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         dir: &str,
         url: &str,
     ) -> Result<(), CoreError> {

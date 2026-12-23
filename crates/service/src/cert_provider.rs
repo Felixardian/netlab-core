@@ -53,8 +53,8 @@
 
 use crate::ServiceManager;
 use common::{msg, CoreError};
+use common::{CertificateProvider, CertificateProviderRef};
 use http_client::HttpTransport;
-use option::{CertificateProvider, CertificateProviderRef};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1621,7 +1621,7 @@ async fn dns01_present(
     let ttl: u32 = dns
         .ttl
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .map(|d| d.as_secs() as u32)
         .filter(|ttl| *ttl > 0)
         .unwrap_or(120);
@@ -1678,7 +1678,7 @@ async fn dns01_present(
         if let Some(delay) = dns
             .propagation_delay
             .as_deref()
-            .and_then(option::parse_duration)
+            .and_then(common::parse_duration)
         {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -1686,7 +1686,7 @@ async fn dns01_present(
         }
         let timeout = match dns.propagation_timeout.as_deref() {
             Some(raw) if raw.starts_with('-') => None,
-            Some(raw) => option::parse_duration(raw),
+            Some(raw) => common::parse_duration(raw),
             None => Some(Duration::from_secs(120)),
         };
         if let Some(timeout) = timeout {
@@ -1714,7 +1714,7 @@ async fn dns01_present(
     Ok(record)
 }
 
-fn dns_resolvers(dns: &option::AcmeDns01Options) -> Vec<String> {
+fn dns_resolvers(dns: &common::AcmeDns01Options) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |server: &str| {
         let server = server.trim();
@@ -3197,7 +3197,7 @@ pub async fn origin_ca_obtain_at(
 /// tailscale endpoint reference checks from
 /// protocol/tailscale/certificate_provider.go Start). Called
 /// from Engine::unimplemented_services.
-pub fn provider_problems(options: &option::Options) -> Vec<String> {
+pub fn provider_problems(options: &common::Options) -> Vec<String> {
     let mut problems = Vec::new();
     let tags: Vec<&str> = options
         .certificate_providers
@@ -3215,7 +3215,7 @@ pub fn provider_problems(options: &option::Options) -> Vec<String> {
             .map(|error| error.to_string())
     }
     fn tailscale_endpoint_problem(
-        options: &option::Options,
+        options: &common::Options,
         provider: &CertificateProvider,
     ) -> Option<String> {
         if provider.provider_type != "tailscale" || provider.endpoint.is_empty() {
@@ -3227,7 +3227,7 @@ pub fn provider_problems(options: &option::Options) -> Vec<String> {
             .find(|endpoint| endpoint.tag == provider.endpoint)
         {
             None => Some(format!("endpoint not found: {}", provider.endpoint)),
-            Some(endpoint) if !matches!(endpoint.kind, option::EndpointKind::Tailscale(_)) => {
+            Some(endpoint) if !matches!(endpoint.kind, common::EndpointKind::Tailscale(_)) => {
                 Some(format!("endpoint is not Tailscale: {}", provider.endpoint))
             }
             Some(_) => None,
@@ -3912,7 +3912,7 @@ mod tests {
 
     /// Origin CA wire: CSR + Bearer auth + envelope parsing +
     /// issued-certificate matching (service/origin_ca).
-    fn provider() -> option::CertificateProvider {
+    fn provider() -> common::CertificateProvider {
         let options = option::parse(
             r#"{"inbounds":[{"type":"trojan","tag":"in","listen_port":443,
                 "tls":{"enabled":true,"certificate_provider":{
@@ -3922,7 +3922,7 @@ mod tests {
         )
         .unwrap();
         match &options.all_inbound_tls()[0].certificate_provider {
-            Some(option::CertificateProviderRef::Inline(provider)) => (**provider).clone(),
+            Some(common::CertificateProviderRef::Inline(provider)) => (**provider).clone(),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -3941,10 +3941,10 @@ mod tests {
             "_acme-challenge.other.example".to_string();
         assert_ne!(base_key, inline_key(&changed), "override_domain");
         let mut changed = base.clone();
-        changed.http_client = Some(option::HttpClientRef::Tag("download".to_string()));
+        changed.http_client = Some(common::HttpClientRef::Tag("download".to_string()));
         assert_ne!(base_key, inline_key(&changed), "http_client tag");
         let mut changed = base;
-        changed.http_client = Some(option::HttpClientRef::Inline(Box::default()));
+        changed.http_client = Some(common::HttpClientRef::Inline(Box::default()));
         assert_ne!(base_key, inline_key(&changed), "http_client inline");
     }
 }
@@ -4026,8 +4026,8 @@ pub fn inline_key(provider: &CertificateProvider) -> String {
     }
     match &provider.http_client {
         None => field("http_client", ""),
-        Some(option::HttpClientRef::Tag(tag)) => field("http_client.tag", tag),
-        Some(option::HttpClientRef::Inline(client)) => {
+        Some(common::HttpClientRef::Tag(tag)) => field("http_client.tag", tag),
+        Some(common::HttpClientRef::Inline(client)) => {
             field("http_client.inline", &format!("{client:?}"))
         }
     }
@@ -4040,7 +4040,7 @@ pub fn inline_key(provider: &CertificateProvider) -> String {
 mod inline_key_tests {
     use super::*;
 
-    fn provider() -> option::CertificateProvider {
+    fn provider() -> common::CertificateProvider {
         let options = option::parse(
             r#"{"inbounds":[{"type":"trojan","tag":"in","listen_port":443,
                 "tls":{"enabled":true,"certificate_provider":{
@@ -4050,7 +4050,7 @@ mod inline_key_tests {
         )
         .unwrap();
         match &options.all_inbound_tls()[0].certificate_provider {
-            Some(option::CertificateProviderRef::Inline(provider)) => (**provider).clone(),
+            Some(common::CertificateProviderRef::Inline(provider)) => (**provider).clone(),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -4069,10 +4069,10 @@ mod inline_key_tests {
             "_acme-challenge.other.example".to_string();
         assert_ne!(base_key, inline_key(&changed), "override_domain");
         let mut changed = base.clone();
-        changed.http_client = Some(option::HttpClientRef::Tag("download".to_string()));
+        changed.http_client = Some(common::HttpClientRef::Tag("download".to_string()));
         assert_ne!(base_key, inline_key(&changed), "http_client tag");
         let mut changed = base;
-        changed.http_client = Some(option::HttpClientRef::Inline(Box::default()));
+        changed.http_client = Some(common::HttpClientRef::Inline(Box::default()));
         assert_ne!(base_key, inline_key(&changed), "http_client inline");
     }
 }

@@ -49,8 +49,8 @@
 
 use crate::manager::TunnelManager;
 use adapter::{FlowPort, FlowReturn};
+use common::OutboundKind;
 use common::{msg, CoreError};
-use option::OutboundKind;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};

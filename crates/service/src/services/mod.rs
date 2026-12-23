@@ -124,8 +124,8 @@
 //!   does not happen; the ticker simply resumes after wake.
 
 use crate::ServiceManager;
+use common::OutboundKind;
 use common::{msg, BoxStream, CoreError, LogLevel, Logger, Target};
-use option::OutboundKind;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io;

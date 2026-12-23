@@ -160,7 +160,7 @@ pub(crate) async fn usbip_forward_urbs(
 }
 
 /// Enumerate /sys/bus/usb/devices (Linux default provider).
-pub(crate) fn usbip_enumerate_sysfs(matches: &[option::UsbipDeviceMatch]) -> Vec<UsbDeviceInfo> {
+pub(crate) fn usbip_enumerate_sysfs(matches: &[common::UsbipDeviceMatch]) -> Vec<UsbDeviceInfo> {
     let mut devices = Vec::new();
     let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else {
         return devices;
@@ -235,7 +235,7 @@ pub(crate) async fn handle_usbip_server(
     mut stream: BoxStream,
     tag: String,
     provider: String,
-    matches: Vec<option::UsbipDeviceMatch>,
+    matches: Vec<common::UsbipDeviceMatch>,
 ) {
     let mut header = [0u8; 8];
     if stream.read_exact(&mut header).await.is_err() {
@@ -315,7 +315,7 @@ pub(crate) async fn handle_usbip_server(
 
 pub(crate) async fn start_usbip_server(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     let provider = service.usbip_provider.clone();
     let matches = service.usbip_devices.clone();

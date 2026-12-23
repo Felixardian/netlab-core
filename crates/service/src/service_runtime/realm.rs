@@ -521,7 +521,7 @@ pub(crate) fn realm_take_event_rx(session_id: &str) -> Option<RealmEventRx> {
 
 pub(crate) async fn start_hysteria_realm(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     let state = Arc::new(RealmState {
         token_map: service

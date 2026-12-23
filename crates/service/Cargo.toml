@@ -15,13 +15,6 @@ net = { path = "../net", package = "sing-box-net" }
 # resolved D-Bus wire types live in platform
 # (platform::dbus, re-exported by service_runtime).
 platform = { path = "../platform", package = "sing-box-platform" }
-# Transitional (Phase 3 audit §3/§4): option
-# configuration types (service/experimental/
-# certificate-provider kinds and the injected Options
-# snapshot the manager scans) are consumed directly
-# until the Builder conversion; registered, not
-# hidden.
-option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 tls = { path = "../tls", package = "sing-box-tls" }
 http_client = { path = "../http-client", package = "sing-box-http-client" }
@@ -58,6 +51,7 @@ serde_yaml = "0.9"
 libc = "0.2"
 
 [dev-dependencies]
+option = { path = "../option", package = "sing-box-option" }
 # Integration tests (tests/engine_service.rs) drive
 # a full engine (service start, NTP detour,
 # certificate provider registry); dev-only cycle,

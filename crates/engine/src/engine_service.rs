@@ -1106,7 +1106,7 @@ impl service::ServiceHost for Engine {
     fn accept_service_tls<'a>(
         &'a self,
         stream: BoxStream,
-        tls: &'a Option<option::InboundTlsOptions>,
+        tls: &'a Option<common::InboundTlsConfig>,
         alpn: Vec<String>,
     ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
         Box::pin(async move {

@@ -24,7 +24,7 @@
 use crate::manager::RouteManager;
 use crate::srs;
 use common::{msg, CoreError, Target};
-use option::{parse_plain_rule_set, parse_port_range, Conditions, HeadlessRule, RuleSetKind};
+use common::{parse_port_range, Conditions, HeadlessRule, RuleSetKind};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -151,7 +151,7 @@ impl RouteManager {
                         let path = path.replace("{tag}", tag);
                         let content = std::fs::read(&path)
                             .map_err(|e| msg(format!("load rule-set {tag} from {path}: {e}")))?;
-                        Self::parse_rule_set_content(format, &content)?;
+                        self.parse_rule_set_content(format, &content)?;
                     }
                 }
                 RuleSetKind::Inline { .. } => {}
@@ -230,12 +230,13 @@ impl RouteManager {
     }
 
     fn parse_rule_set_content(
+        &self,
         format: &str,
         content: &[u8],
     ) -> Result<Vec<HeadlessRule>, CoreError> {
         match format {
             "binary" => srs::parse_srs(content),
-            _ => parse_plain_rule_set(content).map_err(|e| msg(e.to_string())),
+            _ => self.host().parse_plain_rule_set(content).map_err(msg),
         }
     }
 
@@ -249,7 +250,7 @@ impl RouteManager {
         let path = path.replace("{tag}", tag);
         let content = std::fs::read(&path)
             .map_err(|e| msg(format!("load rule-set {tag} from {path}: {e}")))?;
-        let rules = Self::parse_rule_set_content(&format, &content)?;
+        let rules = self.parse_rule_set_content(&format, &content)?;
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         self.install_rule_set(
             tag,
@@ -368,7 +369,7 @@ impl RouteManager {
                         "router",
                         "load rule-set cache file failed: validation failed",
                     );
-                } else if let Ok(rules) = Self::parse_rule_set_content(format, &content) {
+                } else if let Ok(rules) = self.parse_rule_set_content(format, &content) {
                     let etag = saved
                         .as_ref()
                         .map(|saved| saved.last_etag.clone())
@@ -398,7 +399,7 @@ impl RouteManager {
             }
         } else if let Some(saved) = &saved {
             if !saved.content.is_empty() {
-                if let Ok(rules) = Self::parse_rule_set_content(format, &saved.content) {
+                if let Ok(rules) = self.parse_rule_set_content(format, &saved.content) {
                     self.install_rule_set(
                         tag,
                         RuleSetState {
@@ -420,7 +421,8 @@ impl RouteManager {
                 match std::fs::read(&seed)
                     .map_err(|e| e.to_string())
                     .and_then(|content| {
-                        Self::parse_rule_set_content(format, &content).map_err(|e| e.to_string())
+                        self.parse_rule_set_content(format, &content)
+                            .map_err(|e| e.to_string())
                     }) {
                     Ok(rules) => {
                         self.install_rule_set(
@@ -641,7 +643,7 @@ impl RouteManager {
                 response.status, response.reason
             )));
         }
-        let rules = Self::parse_rule_set_content(&format, &response.body)?;
+        let rules = self.parse_rule_set_content(&format, &response.body)?;
         // Reject metadata that would flip DNS legacy mode
         // before persisting or installing it
         // (ValidateRuleSetMetadataUpdate).
@@ -925,10 +927,10 @@ impl RouteManager {
     ) -> Option<(Vec<IpAddr>, Vec<String>)> {
         let server = self.options.dns.servers.iter().find(|s| s.tag == tag)?;
         match &server.kind {
-            option::DnsServerKind::Local { .. }
-            | option::DnsServerKind::Dhcp { .. }
-            | option::DnsServerKind::Resolved { .. }
-            | option::DnsServerKind::Endpoint { .. } => {
+            common::DnsServerKind::Local { .. }
+            | common::DnsServerKind::Dhcp { .. }
+            | common::DnsServerKind::Resolved { .. }
+            | common::DnsServerKind::Endpoint { .. } => {
                 Some((meta.dns_servers.clone(), meta.dns_search_domains.clone()))
             }
             _ => None,
@@ -967,7 +969,7 @@ impl RouteManager {
             .collect();
         tags.iter().any(|tag| {
             if let Some(endpoint) = self.options.endpoints.iter().find(|e| &e.tag == tag) {
-                if let option::EndpointKind::WireGuard(options) = &endpoint.kind {
+                if let common::EndpointKind::WireGuard(options) = &endpoint.kind {
                     return addresses.iter().any(|ip| {
                         options
                             .peers
@@ -979,7 +981,7 @@ impl RouteManager {
             }
             matches!(
                 self.host_opt().and_then(|ctx| ctx.kind_clone(tag)),
-                Some(option::OutboundKind::Bridge { .. })
+                Some(common::OutboundKind::Bridge { .. })
             ) && meta.pre_match
                 && !addresses.is_empty()
                 && addresses.iter().any(|ip| !is_private_ip(*ip))

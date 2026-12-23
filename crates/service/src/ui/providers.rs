@@ -69,7 +69,7 @@ const MANAGED_KEYS: &[&str] = &[
 
 fn encode_checked(root: &Object) -> UiResult<String> {
     let content = encode(&Value::Object(root.clone()), true);
-    option::parse(&content).map_err(|error| super::UiError::new(error.to_string()))?;
+    super::parse_config_checked(&content).map_err(super::UiError::new)?;
     Ok(content)
 }
 

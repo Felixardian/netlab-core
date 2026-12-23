@@ -51,6 +51,15 @@ mod scheme;
 mod subscription;
 mod xhttp;
 
+/// Full config parse for ui validation (Builder B8):
+/// injected parser in production, option dev-dependency
+/// registered here under cfg(test).
+pub(crate) fn parse_config_checked(content: &str) -> Result<common::Options, String> {
+    #[cfg(test)]
+    adapter::register_config_parser(|input| option::parse(input).map_err(|e| e.to_string()));
+    adapter::parse_config(content)
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -898,8 +907,8 @@ pub(crate) fn check_options(node: &Object, is_endpoint: bool) -> UiResult<()> {
         root.set("outbounds", Value::List(outbounds));
     }
     let content = encode(&Value::Object(root), false);
-    option::parse(&content)
-        .map_err(|error| UiError::new(redact(&Value::Object(node.clone()), &error.to_string())))?;
+    parse_config_checked(&content)
+        .map_err(|error| UiError::new(redact(&Value::Object(node.clone()), &error)))?;
     Ok(())
 }
 

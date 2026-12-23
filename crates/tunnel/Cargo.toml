@@ -13,13 +13,6 @@ common = { path = "../common", package = "sing-box-common" }
 runtime = { path = "../runtime", package = "sing-box-runtime" }
 net = { path = "../net", package = "sing-box-net" }
 netstack = { path = "../netstack", package = "sing-box-netstack" }
-# Transitional (Phase 3 audit §3/§4): option configuration
-# types (tun/bridge/endpoint/outbound kinds and the
-# injected Options snapshot the manager scans for tun
-# inbounds, bridge outbounds, endpoints and route
-# udp_timeout rules) are consumed directly until the
-# Builder conversion; registered, not hidden.
-option = { path = "../option", package = "sing-box-option" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 # Bridge darwin/windows backends live in platform
 # (tun_platform); the audit target graph did not list
@@ -32,3 +25,6 @@ serde_json = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
 
+
+[dev-dependencies]
+option = { path = "../option", package = "sing-box-option" }

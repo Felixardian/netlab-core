@@ -19,8 +19,8 @@ use crate::host::GroupHost;
 use crate::provider::{ProviderCancel, ProviderState};
 use crate::urltest::{LoadBalanceState, UrlTestState};
 use adapter::{GroupConnectionRegistry, InterruptHandle};
+use common::OutboundKind;
 use common::{msg, CoreError};
-use option::OutboundKind;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
@@ -40,7 +40,7 @@ pub(crate) struct GroupConnection {
 /// engine-owned registry behind the injected
 /// registry/factory build interface
 /// (`crate::host::DynamicNodeFactory`), so no
-/// `option::Outbound`/`option::Endpoint` body is stored
+/// `common::Outbound`/`common::Endpoint` body is stored
 /// in this crate; the remaining sixteen fields move
 /// as-is. The engine owns the manager and injects itself
 /// weakly as [`GroupHost`]; background loops hold the
@@ -104,7 +104,7 @@ impl GroupManager {
     /// outbounds (urltest/loadbalance group states are
     /// built from their kinds; the configuration itself
     /// is not stored).
-    pub fn new(outbounds: &[option::Outbound], urltest_unified_delay: bool) -> Arc<Self> {
+    pub fn new(outbounds: &[common::Outbound], urltest_unified_delay: bool) -> Arc<Self> {
         Arc::new(Self {
             selections: Mutex::new(HashMap::new()),
             manual_delays: Mutex::new(HashMap::new()),

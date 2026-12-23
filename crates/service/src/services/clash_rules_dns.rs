@@ -16,8 +16,8 @@ impl ServiceManager {
             entry.insert(
                 "type".into(),
                 json!(match rule {
-                    option::DnsRule::Default { .. } => "default",
-                    option::DnsRule::Logical { .. } => "logical",
+                    common::DnsRule::Default { .. } => "default",
+                    common::DnsRule::Logical { .. } => "logical",
                 }),
             );
             entry.insert("payload".into(), json!(dns_rule_string(rule)));
@@ -35,8 +35,8 @@ impl ServiceManager {
             entry.insert(
                 "type".into(),
                 json!(match rule {
-                    option::Rule::Default { .. } => "default",
-                    option::Rule::Logical { .. } => "logical",
+                    common::Rule::Default { .. } => "default",
+                    common::Rule::Logical { .. } => "logical",
                 }),
             );
             entry.insert("payload".into(), json!(rule_string(rule)));
@@ -61,13 +61,13 @@ impl ServiceManager {
             // format field. SRS sets report BINARY, not the
             // mihomo "classical" behavior.
             let (vehicle, behavior) = match &set.kind {
-                option::RuleSetKind::Remote { format, .. } => {
+                common::RuleSetKind::Remote { format, .. } => {
                     ("REMOTE".to_string(), format.to_uppercase())
                 }
-                option::RuleSetKind::Local { format, .. } => {
+                common::RuleSetKind::Local { format, .. } => {
                     ("LOCAL".to_string(), format.to_uppercase())
                 }
-                option::RuleSetKind::Inline { .. } => ("INLINE".to_string(), "SOURCE".to_string()),
+                common::RuleSetKind::Inline { .. } => ("INLINE".to_string(), "SOURCE".to_string()),
             };
             for tag in &set.tags {
                 let updated = self
@@ -97,7 +97,7 @@ impl ServiceManager {
     pub(crate) async fn handle_rule_provider(
         self: &Arc<Self>,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         request: &Request,
         rest: &str,
     ) {
@@ -137,7 +137,7 @@ impl ServiceManager {
                 // 500, not 503.
                 let is_remote = self.options.route.rule_sets.iter().any(|set| {
                     set.tags.iter().any(|t| t == name)
-                        && matches!(set.kind, option::RuleSetKind::Remote { .. })
+                        && matches!(set.kind, common::RuleSetKind::Remote { .. })
                 });
                 if !is_remote {
                     self.respond(stream, api, 204, "text/plain", b"", "").await;
@@ -163,7 +163,7 @@ impl ServiceManager {
     pub(crate) async fn handle_dns_query(
         self: &Arc<Self>,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         request: &Request,
     ) {
         let name = request.query.get("name").cloned().unwrap_or_default();

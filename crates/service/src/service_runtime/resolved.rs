@@ -33,7 +33,7 @@ pub fn resolved_udp_try_admit() -> Option<tokio::sync::OwnedSemaphorePermit> {
 
 pub(crate) async fn start_resolved(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     // service/resolved/stub.go: non-Linux builds reject the
     // service at construction. Go's linux build tag includes
@@ -53,7 +53,7 @@ pub(crate) async fn start_resolved(
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) async fn start_resolved_inner(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     // service.go Start: register org.freedesktop.resolve1 on
     // the system bus (failure is a startup error). Android

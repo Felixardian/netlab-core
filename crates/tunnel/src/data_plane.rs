@@ -234,9 +234,9 @@ impl TunnelManager {
             .rules
             .iter()
             .any(|rule| match rule.action() {
-                option::RuleAction::Route { options, .. }
-                | option::RuleAction::RouteOptions { options }
-                | option::RuleAction::Bypass { options, .. } => options.udp_timeout.is_some(),
+                common::RuleAction::Route { options, .. }
+                | common::RuleAction::RouteOptions { options }
+                | common::RuleAction::Bypass { options, .. } => options.udp_timeout.is_some(),
                 _ => false,
             });
         let route_udp_timeout = route_timeout
@@ -359,9 +359,9 @@ impl TunnelManager {
         let any_udp_timeout = self.options.route.rules.iter().any(|rule| {
             matches!(
                 rule.action(),
-                option::RuleAction::Route { options, .. }
-                    | option::RuleAction::RouteOptions { options }
-                    | option::RuleAction::Bypass { options, .. }
+                common::RuleAction::Route { options, .. }
+                    | common::RuleAction::RouteOptions { options }
+                    | common::RuleAction::Bypass { options, .. }
                     if options.udp_timeout.is_some()
             )
         });

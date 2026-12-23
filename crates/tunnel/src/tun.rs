@@ -162,6 +162,7 @@ use crate::tun_system::{build_tcp_rst, rewrite_tcp, system_addresses, SystemAddr
 use adapter::{
     DialContext, FlowAction, FlowJudgeRequest, FlowVerdict, PacketChannel, RouteDecision,
 };
+use common::TunOptions;
 use common::{
     build_icmp_echo_reply, build_icmp_fragment_time_exceeded, build_icmp_protocol_unreachable,
     build_udp_packet, msg, CoreError, Target,
@@ -169,7 +170,6 @@ use common::{
 use net::packet_io::{flow_hash, SlabPool};
 use netstack::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 use netstack::tcp_engine::{BufferProfile, ConnId, MemoryPressure, TcpEngine, TcpEngineConfig};
-use option::TunOptions;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1381,7 +1381,7 @@ async fn run_stack(
     let udp_timeout = options
         .udp_timeout
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .unwrap_or(std::time::Duration::from_secs(5 * 60));
     let udp_mapping = adapter::NatBehavior::parse(&options.udp_mapping);
     let udp_filtering = adapter::NatBehavior::parse(&options.udp_filtering);

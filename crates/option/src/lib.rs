@@ -92,7 +92,45 @@ pub use rule_set::*;
 pub use service::*;
 pub(crate) use validate::validate;
 
+pub use common::{
+    apply_endpoint_overrides, apply_provider_overrides, outbound_detour,
+    outbound_domain_resolver_mut, rewrite_inline_detour, rewrite_inline_endpoint_detour,
+    set_outbound_detour, CacheFileOptions, ClashApiOptions, DebugOptions, DerpMeshWith,
+    DerpVerifyClientUrl, EchOverride, ExperimentalOptions, FailedSubscriptionNode, HealthCheck,
+    Inbound, InboundKind, LogOptions, NtpOptions, ObservabilityOptions, Options, Outbound,
+    OutboundKind, Provider, ProviderKind, ProviderOverrides, RealityOverride, Service,
+    SubscriptionNodes, TlsFragmentOverride, UsbipDeviceMatch, UtlsOverride, V2RayApiOptions,
+    LOG_LEVELS,
+};
 use serde_json::{Map, Value};
+
+pub(crate) const LISTEN_KEYS: &[&str] = &[
+    "listen",
+    "listen_port",
+    "bind_interface",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "disable_tcp_keep_alive",
+    "tcp_keep_alive",
+    "tcp_keep_alive_interval",
+    "tcp_keep_alive_count",
+    "udp_gso",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "udp_timeout",
+    "detour",
+    "proxy_protocol",
+    "proxy_protocol_accept_no_header",
+    // Legacy inbound fields: recognized for the official rejection.
+    "sniff",
+    "sniff_override_destination",
+    "sniff_timeout",
+    "domain_strategy",
+    "udp_disable_domain_unmapping",
+];
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -126,91 +164,6 @@ pub(crate) const TOP_KEYS: &[&str] = &[
     "services",
     "experimental",
 ];
-
-#[derive(Debug, Clone, Default)]
-pub struct Options {
-    pub log: LogOptions,
-    pub ntp: NtpOptions,
-    pub certificate: CertificateOptions,
-    pub certificate_providers: Vec<CertificateProvider>,
-    pub http_clients: Vec<HttpClient>,
-    pub network_namespaces: Vec<NetworkNamespace>,
-    pub services: Vec<Service>,
-    pub experimental: ExperimentalOptions,
-    pub inbounds: Vec<Inbound>,
-    pub outbounds: Vec<Outbound>,
-    pub endpoints: Vec<Endpoint>,
-    pub providers: Vec<Provider>,
-    pub route: Route,
-    pub dns: DnsOptions,
-}
-
-impl Options {
-    /// Every inbound-TLS options block in the config
-    /// (inbounds, services, masque-server endpoints): the
-    /// engine scans these at startup to create inline
-    /// certificate providers / legacy ACME, mirroring
-    /// manager.Resolve at each std_server construction.
-    pub fn all_inbound_tls(&self) -> Vec<&InboundTlsOptions> {
-        let mut out: Vec<&InboundTlsOptions> = Vec::new();
-        for inbound in &self.inbounds {
-            if let Some(tls) = inbound.kind.tls() {
-                out.push(tls);
-            }
-        }
-        for service in &self.services {
-            if let Some(tls) = &service.tls {
-                out.push(tls);
-            }
-        }
-        for endpoint in &self.endpoints {
-            if let EndpointKind::MasqueServer(server) = &endpoint.kind {
-                if let Some(tls) = &server.tls {
-                    out.push(tls);
-                }
-            }
-            if let EndpointKind::SstpServer(server) = &endpoint.kind {
-                if let Some(tls) = &server.tls {
-                    out.push(tls);
-                }
-            }
-        }
-        out
-    }
-
-    /// Mutable variant: the engine injects cert-provider
-    /// registry keys into the common TLS fields at construct
-    /// time (Phase 2b).
-    pub fn all_inbound_tls_mut(&mut self) -> Vec<&mut InboundTlsOptions> {
-        let mut out: Vec<&mut InboundTlsOptions> = Vec::new();
-        for inbound in &mut self.inbounds {
-            if let Some(tls) = inbound.kind.tls_mut() {
-                out.push(tls);
-            }
-        }
-        for service in &mut self.services {
-            if let Some(tls) = &mut service.tls {
-                out.push(tls);
-            }
-        }
-        for endpoint in &mut self.endpoints {
-            match &mut endpoint.kind {
-                EndpointKind::MasqueServer(server) => {
-                    if let Some(tls) = &mut server.tls {
-                        out.push(tls);
-                    }
-                }
-                EndpointKind::SstpServer(server) => {
-                    if let Some(tls) = &mut server.tls {
-                        out.push(tls);
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
-    }
-}
 
 /// DialerOptions keys (option/outbound.go).
 pub(crate) const DIALER_KEYS: &[&str] = &[

@@ -80,7 +80,7 @@
 
 use crate::manager::GroupManager;
 use common::{msg, CoreError, Target};
-use option::{parse_duration, OutboundKind, TlsOptions};
+use common::{parse_duration, OutboundKind, TlsOptions};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -200,7 +200,7 @@ impl UrlTestState {
 /// can be correlated across log lines without printing its
 /// name (node names, domains and addresses must not leak into
 /// exported logs).
-fn transport_name(transport: Option<&option::Transport>) -> String {
+fn transport_name(transport: Option<&common::Transport>) -> String {
     transport
         .map(|t| {
             format!("{t:?}")
@@ -526,16 +526,16 @@ pub(crate) type ProbeCallback = dyn Fn(&str, Option<u16>) + Send + Sync;
 /// http3 available, or http2 initialized, which requires
 /// resolved version >= 2 and TLS).
 pub(crate) fn multiplex_enabled(kind: &OutboundKind) -> bool {
-    fn mux(multiplex: &Option<option::MultiplexOptions>) -> bool {
+    fn mux(multiplex: &Option<common::MultiplexOptions>) -> bool {
         multiplex.as_ref().is_some_and(|m| m.enabled)
     }
-    fn transport_mux(transport: &Option<option::Transport>) -> bool {
+    fn transport_mux(transport: &Option<common::Transport>) -> bool {
         matches!(
             transport,
             Some(
-                option::Transport::Http { .. }
-                    | option::Transport::Quic
-                    | option::Transport::Grpc { .. }
+                common::Transport::Http { .. }
+                    | common::Transport::Quic
+                    | common::Transport::Grpc { .. }
             )
         )
     }
@@ -722,7 +722,7 @@ fn now_unix_ms() -> i64 {
 
 impl GroupManager {
     pub(crate) fn build_urltest_states(
-        outbounds: &[option::Outbound],
+        outbounds: &[common::Outbound],
     ) -> HashMap<String, Arc<UrlTestState>> {
         outbounds
             .iter()
@@ -1733,7 +1733,7 @@ impl GroupManager {
     // ---- loadbalance (protocol/group/loadbalance.go) ----
 
     pub(crate) fn build_loadbalance_states(
-        outbounds: &[option::Outbound],
+        outbounds: &[common::Outbound],
     ) -> HashMap<String, Arc<LoadBalanceState>> {
         outbounds
             .iter()

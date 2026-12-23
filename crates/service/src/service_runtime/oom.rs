@@ -382,7 +382,7 @@ impl OomRecorder {
 
 pub(crate) fn start_oom_killer(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     // service/oomkiller/timer.go buildTimerConfig validation.
     let parse_interval =
@@ -390,7 +390,7 @@ pub(crate) fn start_oom_killer(
             match value {
                 None => Ok(None),
                 Some(text) => {
-                    let duration = option::parse_duration(text)
+                    let duration = common::parse_duration(text)
                         .ok_or_else(|| msg(format!("oom-killer: invalid {name}")))?;
                     if duration.is_zero() {
                         return Err(msg(format!("{name} must be greater than 0")));

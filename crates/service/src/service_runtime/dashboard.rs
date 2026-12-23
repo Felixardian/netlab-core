@@ -9,7 +9,7 @@ use super::*;
 pub(crate) const DEFAULT_DASHBOARD_URL: &str =
     "https://github.com/SagerNet/sing-box-dashboard/archive/refs/heads/gh-pages.zip";
 
-pub(crate) fn dashboard_dir(service: &option::Service) -> String {
+pub(crate) fn dashboard_dir(service: &common::Service) -> String {
     let path = service
         .dashboard_path
         .clone()
@@ -67,7 +67,7 @@ pub(crate) fn dashboard_state(dir: &str) -> (u8, String, Option<std::time::Syste
 
 pub(crate) async fn dashboard_fetch(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
     dir: &str,
     etag: &str,
 ) -> Result<String, CoreError> {
@@ -268,7 +268,7 @@ pub(crate) fn zip_single_directory(entries: &[ZipEntry]) -> bool {
 }
 
 /// dashboard start + loopUpdate.
-pub(crate) fn start_dashboard(engine: &Arc<ServiceManager>, service: &option::Service) {
+pub(crate) fn start_dashboard(engine: &Arc<ServiceManager>, service: &common::Service) {
     if !service.dashboard_enabled {
         return;
     }
@@ -285,7 +285,7 @@ pub(crate) fn start_dashboard(engine: &Arc<ServiceManager>, service: &option::Se
     let interval = service
         .dashboard_update_interval
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
         .unwrap_or_else(|| Duration::from_secs(24 * 3600));
     let engine = engine.clone();

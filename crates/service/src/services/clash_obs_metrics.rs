@@ -8,14 +8,14 @@ impl ServiceManager {
     pub(crate) async fn observability_events<W: tokio::io::AsyncWrite + Unpin>(
         self: &Arc<Self>,
         stream: &mut W,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         state: &Arc<ObservabilityState>,
         request: &Request,
         started: Instant,
     ) {
         let heartbeat = match request.query.get("heartbeat") {
             None => Duration::from_secs(15),
-            Some(text) => match option::parse_duration(text) {
+            Some(text) => match common::parse_duration(text) {
                 Some(duration)
                     if duration >= Duration::from_secs(1)
                         && duration <= Duration::from_secs(60) =>

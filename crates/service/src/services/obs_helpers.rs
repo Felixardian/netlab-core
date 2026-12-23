@@ -88,7 +88,7 @@ pub(crate) fn parse_obs_window(
 ) -> Result<Duration, ObsHttpError> {
     match request.query.get("window") {
         None => Ok(recent_ttl),
-        Some(text) => match option::parse_duration(text) {
+        Some(text) => match common::parse_duration(text) {
             Some(window) if !window.is_zero() && window <= recent_ttl => Ok(window),
             _ => Err(ObsHttpError::invalid(
                 "window",

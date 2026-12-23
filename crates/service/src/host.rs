@@ -22,7 +22,7 @@
 
 use adapter::BoxFuture;
 use common::{BoxStream, CoreError, Target, UdpAddr};
-use option::{Endpoint, OutboundKind};
+use common::{Endpoint, OutboundKind};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicU64;
@@ -124,7 +124,7 @@ pub trait ServiceHost: Send + Sync {
     /// the pass-outbound check, exactly as the live router
     /// evaluates them.
     fn with_host_environment(&self, target: &Target) -> Target;
-    fn rule_matches(&self, rule: &option::Rule, target: &Target) -> bool;
+    fn rule_matches(&self, rule: &common::Rule, target: &Target) -> bool;
     fn is_pass_outbound(&self, tag: &str) -> bool;
     fn rule_set_loaded(&self, tag: &str) -> bool;
     fn rule_set_rule_count(&self, tag: &str) -> usize;
@@ -239,12 +239,12 @@ pub trait ServiceHost: Send + Sync {
     ) -> BoxFuture<'a, Result<dns::Message, CoreError>>;
     fn resolve_http_client(
         &self,
-        reference: &Option<option::HttpClientRef>,
+        reference: &Option<common::HttpClientRef>,
         download_detour: Option<&str>,
     ) -> Result<http_client::HttpTransport, CoreError>;
     fn resolve_http_client_direct(
         &self,
-        reference: &Option<option::HttpClientRef>,
+        reference: &Option<common::HttpClientRef>,
     ) -> Result<http_client::HttpTransport, CoreError>;
     fn http_get<'a>(
         &'a self,
@@ -278,7 +278,7 @@ pub trait ServiceHost: Send + Sync {
     fn accept_service_tls<'a>(
         &'a self,
         stream: BoxStream,
-        tls: &'a Option<option::InboundTlsOptions>,
+        tls: &'a Option<common::InboundTlsConfig>,
         alpn: Vec<String>,
     ) -> BoxFuture<'a, Result<BoxStream, CoreError>>;
 }

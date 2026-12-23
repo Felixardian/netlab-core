@@ -56,29 +56,29 @@ pub(crate) fn api_outbound_type(engine: &ServiceManager, tag: &str) -> Option<&'
         return Some(endpoint.type_name());
     }
     Some(match engine.host().kind_clone(tag)? {
-        option::OutboundKind::Direct { .. } => "direct",
-        option::OutboundKind::Block => "block",
-        option::OutboundKind::Pass => "pass",
-        option::OutboundKind::Socks { .. } => "socks",
-        option::OutboundKind::Selector { .. } => "selector",
-        option::OutboundKind::UrlTest { .. } => "urltest",
-        option::OutboundKind::LoadBalance { .. } => "loadbalance",
-        option::OutboundKind::Shadowsocks { .. } => "shadowsocks",
-        option::OutboundKind::Vless { .. } => "vless",
-        option::OutboundKind::Vmess { .. } => "vmess",
-        option::OutboundKind::Trojan { .. } => "trojan",
-        option::OutboundKind::AnyTls { .. } => "anytls",
-        option::OutboundKind::ShadowTls { .. } => "shadowtls",
-        option::OutboundKind::Hysteria2 { .. } => "hysteria2",
-        option::OutboundKind::Tuic { .. } => "tuic",
-        option::OutboundKind::Ssh { .. } => "ssh",
-        option::OutboundKind::Http { .. } => "http",
-        option::OutboundKind::Naive { .. } => "naive",
-        option::OutboundKind::Snell { .. } => "snell",
-        option::OutboundKind::Hysteria { .. } => "hysteria",
-        option::OutboundKind::Cns { .. } => "cns",
-        option::OutboundKind::Tor { .. } => "tor",
-        option::OutboundKind::Bridge { .. } => "bridge",
+        common::OutboundKind::Direct { .. } => "direct",
+        common::OutboundKind::Block => "block",
+        common::OutboundKind::Pass => "pass",
+        common::OutboundKind::Socks { .. } => "socks",
+        common::OutboundKind::Selector { .. } => "selector",
+        common::OutboundKind::UrlTest { .. } => "urltest",
+        common::OutboundKind::LoadBalance { .. } => "loadbalance",
+        common::OutboundKind::Shadowsocks { .. } => "shadowsocks",
+        common::OutboundKind::Vless { .. } => "vless",
+        common::OutboundKind::Vmess { .. } => "vmess",
+        common::OutboundKind::Trojan { .. } => "trojan",
+        common::OutboundKind::AnyTls { .. } => "anytls",
+        common::OutboundKind::ShadowTls { .. } => "shadowtls",
+        common::OutboundKind::Hysteria2 { .. } => "hysteria2",
+        common::OutboundKind::Tuic { .. } => "tuic",
+        common::OutboundKind::Ssh { .. } => "ssh",
+        common::OutboundKind::Http { .. } => "http",
+        common::OutboundKind::Naive { .. } => "naive",
+        common::OutboundKind::Snell { .. } => "snell",
+        common::OutboundKind::Hysteria { .. } => "hysteria",
+        common::OutboundKind::Cns { .. } => "cns",
+        common::OutboundKind::Tor { .. } => "tor",
+        common::OutboundKind::Bridge { .. } => "bridge",
     })
 }
 
@@ -167,7 +167,7 @@ pub(crate) fn api_groups_message(engine: &ServiceManager) -> Vec<u8> {
     for tag in api_all_outbound_tags(engine) {
         let kind = engine.host().kind_clone(&tag);
         let (selectable, selected) = match &kind {
-            Some(option::OutboundKind::Selector { default, .. }) => {
+            Some(common::OutboundKind::Selector { default, .. }) => {
                 let members = engine.host().group_members(&tag);
                 let selected = engine
                     .host()
@@ -178,7 +178,7 @@ pub(crate) fn api_groups_message(engine: &ServiceManager) -> Vec<u8> {
                     .unwrap_or_default();
                 (true, selected)
             }
-            Some(option::OutboundKind::UrlTest { .. }) => (
+            Some(common::OutboundKind::UrlTest { .. }) => (
                 false,
                 engine
                     .host()
@@ -186,7 +186,7 @@ pub(crate) fn api_groups_message(engine: &ServiceManager) -> Vec<u8> {
                     .or_else(|| engine.host().group_members(&tag).first().cloned())
                     .unwrap_or_default(),
             ),
-            Some(option::OutboundKind::LoadBalance { .. }) => (
+            Some(common::OutboundKind::LoadBalance { .. }) => (
                 false,
                 engine
                     .host()
@@ -528,7 +528,7 @@ pub fn api_endpoint_status_message(engine: &ServiceManager, endpoint_type: &str)
                 .collect();
             let mut tunnel = Vec::new();
             match &endpoint.kind {
-                option::EndpointKind::OpenConnect(options) => {
+                common::EndpointKind::OpenConnect(options) => {
                     pw::string(&mut tunnel, 1, &options.server);
                     pw::string(
                         &mut tunnel,
@@ -559,7 +559,7 @@ pub fn api_endpoint_status_message(engine: &ServiceManager, endpoint_type: &str)
                         pw::int64(&mut tunnel, 8, record.connected_since as i64);
                     }
                 }
-                option::EndpointKind::OpenVpnClient(options) => {
+                common::EndpointKind::OpenVpnClient(options) => {
                     let server = if !options.server.is_empty() {
                         options.server.clone()
                     } else {
@@ -598,7 +598,7 @@ pub fn api_endpoint_status_message(engine: &ServiceManager, endpoint_type: &str)
                         pw::string(&mut tunnel, 9, &options.cipher);
                     }
                 }
-                option::EndpointKind::IkeV2Client(options) => {
+                common::EndpointKind::IkeV2Client(options) => {
                     pw::string(&mut tunnel, 1, &options.server);
                     pw::string(
                         &mut tunnel,
@@ -860,7 +860,7 @@ pub fn api_vpn_status_message(engine: &ServiceManager) -> Vec<u8> {
         if state == "connected" {
             let mut tunnel = Vec::new();
             match &endpoint.kind {
-                option::EndpointKind::OpenConnect(options) => {
+                common::EndpointKind::OpenConnect(options) => {
                     pw::string(&mut tunnel, 1, &options.server);
                     pw::string(&mut tunnel, 2, "tcp");
                     pw::string(
@@ -873,7 +873,7 @@ pub fn api_vpn_status_message(engine: &ServiceManager) -> Vec<u8> {
                         },
                     );
                 }
-                option::EndpointKind::OpenVpnClient(options) => {
+                common::EndpointKind::OpenVpnClient(options) => {
                     let server = if !options.server.is_empty() {
                         options.server.clone()
                     } else {
@@ -895,7 +895,7 @@ pub fn api_vpn_status_message(engine: &ServiceManager) -> Vec<u8> {
                     );
                     pw::string(&mut tunnel, 5, &options.cipher);
                 }
-                option::EndpointKind::IkeV2Client(options) => {
+                common::EndpointKind::IkeV2Client(options) => {
                     pw::string(&mut tunnel, 1, &options.server);
                     pw::string(
                         &mut tunnel,

@@ -50,6 +50,7 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 pub(crate) fn guard(err_out: *mut *mut c_char, body: impl FnOnce() -> i32) -> i32 {
     install_crash_hook();
+    adapter::register_config_parser(|input| option::parse(input).map_err(|e| e.to_string()));
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(code) => code,
         // Surface the payload: a bare "internal panic" left the

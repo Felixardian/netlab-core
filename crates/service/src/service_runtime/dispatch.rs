@@ -20,8 +20,8 @@ use super::*;
 /// listen detour is therefore accepted and ignored upstream,
 /// and here too.
 pub(crate) fn service_unimplemented(
-    options: &option::Options,
-    service: &option::Service,
+    options: &common::Options,
+    service: &common::Service,
 ) -> Vec<String> {
     let mut bad = Vec::new();
     let label = format!("service {}[{}]", service.service_type, service.tag);
@@ -35,7 +35,7 @@ pub(crate) fn service_unimplemented(
                 Some(inbound) => {
                     let is_tailcat = matches!(
                         &inbound.kind,
-                        option::InboundKind::Unimplemented { type_name, .. }
+                        common::InboundKind::Unimplemented { type_name, .. }
                             if type_name == "tailcat"
                     );
                     if is_tailcat {

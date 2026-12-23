@@ -12,17 +12,17 @@ impl ServiceManager {
             // MASQUE/OpenVPN/OpenConnect/IKEv2 nodes lie to
             // panels.
             return Some(match endpoint.kind {
-                option::EndpointKind::WireGuard(_) => "WireGuard",
-                option::EndpointKind::MasqueClient(_) => "MASQUE Client",
-                option::EndpointKind::MasqueServer(_) => "MASQUE Server",
-                option::EndpointKind::OpenVpnClient(_) => "OpenVPN Client",
-                option::EndpointKind::OpenVpnServer(_) => "OpenVPN Server",
-                option::EndpointKind::OpenConnect(_) => "OpenConnect",
-                option::EndpointKind::IkeV2Client(_) => "IKEv2 Client",
-                option::EndpointKind::IkeV2Server(_) => "IKEv2 Server",
-                option::EndpointKind::SstpClient(_) => "SSTP Client",
-                option::EndpointKind::SstpServer(_) => "SSTP Server",
-                option::EndpointKind::Tailscale(_) => "Tailscale",
+                common::EndpointKind::WireGuard(_) => "WireGuard",
+                common::EndpointKind::MasqueClient(_) => "MASQUE Client",
+                common::EndpointKind::MasqueServer(_) => "MASQUE Server",
+                common::EndpointKind::OpenVpnClient(_) => "OpenVPN Client",
+                common::EndpointKind::OpenVpnServer(_) => "OpenVPN Server",
+                common::EndpointKind::OpenConnect(_) => "OpenConnect",
+                common::EndpointKind::IkeV2Client(_) => "IKEv2 Client",
+                common::EndpointKind::IkeV2Server(_) => "IKEv2 Server",
+                common::EndpointKind::SstpClient(_) => "SSTP Client",
+                common::EndpointKind::SstpServer(_) => "SSTP Server",
+                common::EndpointKind::Tailscale(_) => "Tailscale",
             });
         }
         // constant/proxy.go ProxyDisplayName; block -> Reject
@@ -263,7 +263,7 @@ impl ServiceManager {
     pub(crate) async fn handle_group_delay(
         self: &Arc<Self>,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         request: &Request,
         name: &str,
     ) {
@@ -297,7 +297,7 @@ impl ServiceManager {
     pub(crate) async fn handle_proxy_delay(
         self: &Arc<Self>,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         request: &Request,
         name: &str,
     ) {
@@ -357,7 +357,7 @@ impl ServiceManager {
     pub(crate) async fn handle_proxy(
         self: &Arc<Self>,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         request: &Request,
         rest: &str,
     ) {

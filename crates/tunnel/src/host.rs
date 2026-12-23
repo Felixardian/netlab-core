@@ -24,7 +24,7 @@
 
 use adapter::BoxFuture;
 use common::CoreError;
-use option::{Endpoint, EndpointKind, OutboundKind};
+use common::{Endpoint, EndpointKind, OutboundKind};
 use std::sync::Arc;
 
 /// One concrete endpoint built by the engine factory:

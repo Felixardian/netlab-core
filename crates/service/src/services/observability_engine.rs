@@ -138,7 +138,7 @@ impl ServiceManager {
 
 /// Apply the experimental.debug knobs as stated
 /// approximations; returns one description per knob set.
-fn apply_debug_knobs(engine: &Arc<ServiceManager>, debug: &option::DebugOptions) -> Vec<String> {
+fn apply_debug_knobs(engine: &Arc<ServiceManager>, debug: &common::DebugOptions) -> Vec<String> {
     let mut applied = Vec::new();
     if let Some(value) = &debug.trace_back {
         // debug.SetTraceback levels -> RUST_BACKTRACE.

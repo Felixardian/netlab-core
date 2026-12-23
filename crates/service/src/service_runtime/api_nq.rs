@@ -673,7 +673,7 @@ impl NqClient {
             None => stream,
         };
         let stream: BoxStream = if url.scheme == "https" {
-            let tls = option::TlsOptions {
+            let tls = common::TlsOptions {
                 enabled: true,
                 server_name: Some(url.host.clone()),
                 alpn: vec!["http/1.1".into()],

@@ -124,7 +124,7 @@ pub(crate) fn ws_accept_key(key: &str) -> String {
 pub(crate) async fn handle_api_websocket(
     engine: Arc<ServiceManager>,
     stream: BoxStream,
-    service: Arc<option::Service>,
+    service: Arc<common::Service>,
     request: HttpRequest,
     rest: Vec<u8>,
     cors: &[(String, String)],

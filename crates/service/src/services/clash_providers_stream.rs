@@ -13,9 +13,9 @@ impl ServiceManager {
             // (reF1nd): Remote/Local/Inline, not the mihomo
             // HTTP/File/Compatible vehicle names.
             let vehicle = match &provider.kind {
-                option::ProviderKind::Remote { .. } => "Remote",
-                option::ProviderKind::Local { .. } => "Local",
-                option::ProviderKind::Inline { .. } => "Inline",
+                common::ProviderKind::Remote { .. } => "Remote",
+                common::ProviderKind::Local { .. } => "Local",
+                common::ProviderKind::Inline { .. } => "Inline",
             };
             // provider.go providerInfo: updatedAt is the
             // provider's real UpdatedAt, subscriptionInfo is
@@ -37,9 +37,9 @@ impl ServiceManager {
             // providerInfo.testUrl: the health-check URL panels
             // probe with; empty made panel delay tests no-ops.
             let test_url = match &provider.kind {
-                option::ProviderKind::Remote { health_check, .. }
-                | option::ProviderKind::Local { health_check, .. }
-                | option::ProviderKind::Inline { health_check, .. } => health_check
+                common::ProviderKind::Remote { health_check, .. }
+                | common::ProviderKind::Local { health_check, .. }
+                | common::ProviderKind::Inline { health_check, .. } => health_check
                     .url
                     .clone()
                     .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into()),
@@ -70,7 +70,7 @@ impl ServiceManager {
     pub(crate) async fn handle_provider(
         self: &Arc<Self>,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         request: &Request,
         rest: &str,
     ) {
@@ -102,7 +102,7 @@ impl ServiceManager {
                     // (their watchers reload on change), a
                     // remote failure is 503.
                     let is_remote = self.options.providers.iter().any(|p| {
-                        p.tag == rest && matches!(p.kind, option::ProviderKind::Remote { .. })
+                        p.tag == rest && matches!(p.kind, common::ProviderKind::Remote { .. })
                     });
                     if !is_remote {
                         self.respond(stream, api, 204, "text/plain", b"", "").await;
@@ -169,7 +169,7 @@ impl ServiceManager {
     pub(crate) async fn stream_traffic(
         &self,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         request: &Request,
     ) {
         // server.go traffic(): one {"up":n,"down":n} per second
@@ -210,7 +210,7 @@ impl ServiceManager {
     pub(crate) async fn stream_logs(
         &self,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         request: &Request,
     ) {
         // server.go getLogs(): ?level= defaults to info, invalid
@@ -267,7 +267,7 @@ impl ServiceManager {
     pub(crate) async fn serve_external_ui(
         &self,
         stream: &mut TcpStream,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         rest: &str,
     ) {
         let Some(dir) = &api.external_ui else {

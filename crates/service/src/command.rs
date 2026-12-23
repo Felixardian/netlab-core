@@ -17,7 +17,7 @@
 
 use crate::manager::ServiceManager;
 use adapter::{ConnectionSnapshot, GroupInfo, OutboundInfo, ProviderInfo, RuleSetInfo};
-use option::OutboundKind;
+use common::OutboundKind;
 use std::sync::atomic::Ordering;
 
 impl ServiceManager {
@@ -122,9 +122,9 @@ impl ServiceManager {
             .map(|provider| ProviderInfo {
                 tag: provider.tag.clone(),
                 provider_type: match &provider.kind {
-                    option::ProviderKind::Local { .. } => "local",
-                    option::ProviderKind::Remote { .. } => "remote",
-                    option::ProviderKind::Inline { .. } => "inline",
+                    common::ProviderKind::Local { .. } => "local",
+                    common::ProviderKind::Remote { .. } => "remote",
+                    common::ProviderKind::Inline { .. } => "inline",
                 }
                 .to_string(),
                 nodes: host.provider_nodes(&provider.tag),
@@ -149,9 +149,9 @@ impl ServiceManager {
         let mut out = Vec::new();
         for set in &self.options.route.rule_sets {
             let rule_set_type = match &set.kind {
-                option::RuleSetKind::Inline { .. } => "inline",
-                option::RuleSetKind::Local { .. } => "local",
-                option::RuleSetKind::Remote { .. } => "remote",
+                common::RuleSetKind::Inline { .. } => "inline",
+                common::RuleSetKind::Local { .. } => "local",
+                common::RuleSetKind::Remote { .. } => "remote",
             };
             for tag in &set.tags {
                 out.push(RuleSetInfo {
@@ -215,6 +215,6 @@ impl ServiceManager {
         self.options
             .inbounds
             .iter()
-            .any(|i| matches!(i.kind, option::InboundKind::Tun(_)))
+            .any(|i| matches!(i.kind, common::InboundKind::Tun(_)))
     }
 }

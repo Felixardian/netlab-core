@@ -319,7 +319,7 @@ pub fn api_vpn_auth_dispatch(
     };
     if !matches!(
         endpoint.kind,
-        option::EndpointKind::OpenConnect(_) | option::EndpointKind::OpenVpnClient(_)
+        common::EndpointKind::OpenConnect(_) | common::EndpointKind::OpenVpnClient(_)
     ) {
         return (
             GRPC_INVALID_ARGUMENT,
@@ -352,7 +352,7 @@ pub fn api_vpn_auth_dispatch(
         let pending_form = broker
             .pending()
             .is_some_and(|challenge| challenge.form.is_some());
-        if matches!(endpoint.kind, option::EndpointKind::OpenVpnClient(_)) || pending_form {
+        if matches!(endpoint.kind, common::EndpointKind::OpenVpnClient(_)) || pending_form {
             return (
                 2, // gRPC Unknown (raw error upstream)
                 "challenge is not answerable with a browser response".into(),

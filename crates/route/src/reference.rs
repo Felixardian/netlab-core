@@ -30,7 +30,7 @@
 //! is not).
 
 use crate::manager::RouteManager;
-use option::{InboundKind, OutboundKind};
+use common::{InboundKind, OutboundKind};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,22 +107,22 @@ fn evaluate_logical(matches: &[StaticMatch], mode: &str, invert: bool) -> Static
 }
 
 /// Conditions other than clash_mode/invert present?
-fn other_conditions(conditions: &option::Conditions) -> bool {
+fn other_conditions(conditions: &common::Conditions) -> bool {
     let mut probe = conditions.clone();
     probe.clash_mode.clear();
     probe.invert = false;
     !probe.is_empty()
 }
 
-fn evaluate_rule(rule: &option::Rule, mode: &str) -> StaticMatch {
+fn evaluate_rule(rule: &common::Rule, mode: &str) -> StaticMatch {
     match rule {
-        option::Rule::Default { conditions, .. } => evaluate_clash_mode(
+        common::Rule::Default { conditions, .. } => evaluate_clash_mode(
             &conditions.clash_mode,
             mode,
             conditions.invert,
             other_conditions(conditions),
         ),
-        option::Rule::Logical {
+        common::Rule::Logical {
             mode: logical,
             rules,
             invert,
@@ -135,9 +135,9 @@ fn evaluate_rule(rule: &option::Rule, mode: &str) -> StaticMatch {
     }
 }
 
-fn evaluate_dns_rule(rule: &option::DnsRule, mode: &str) -> StaticMatch {
+fn evaluate_dns_rule(rule: &common::DnsRule, mode: &str) -> StaticMatch {
     match rule {
-        option::DnsRule::Default {
+        common::DnsRule::Default {
             conditions,
             response,
             ..
@@ -150,7 +150,7 @@ fn evaluate_dns_rule(rule: &option::DnsRule, mode: &str) -> StaticMatch {
                 || response.has_response_fields()
                 || response.ip_accept_any,
         ),
-        option::DnsRule::Logical {
+        common::DnsRule::Logical {
             mode: logical,
             rules,
             invert,
@@ -165,12 +165,12 @@ fn evaluate_dns_rule(rule: &option::DnsRule, mode: &str) -> StaticMatch {
     }
 }
 
-fn collect_preferred_by(rule: &option::Rule, outbounds: &mut Vec<String>) {
+fn collect_preferred_by(rule: &common::Rule, outbounds: &mut Vec<String>) {
     match rule {
-        option::Rule::Default { conditions, .. } => {
+        common::Rule::Default { conditions, .. } => {
             outbounds.extend(conditions.preferred_by.iter().cloned());
         }
-        option::Rule::Logical { rules, .. } => {
+        common::Rule::Logical { rules, .. } => {
             for rule in rules {
                 collect_preferred_by(rule, outbounds);
             }
@@ -178,12 +178,12 @@ fn collect_preferred_by(rule: &option::Rule, outbounds: &mut Vec<String>) {
     }
 }
 
-fn collect_dns_preferred_by(rule: &option::DnsRule, outbounds: &mut Vec<String>) {
+fn collect_dns_preferred_by(rule: &common::DnsRule, outbounds: &mut Vec<String>) {
     match rule {
-        option::DnsRule::Default { conditions, .. } => {
+        common::DnsRule::Default { conditions, .. } => {
             outbounds.extend(conditions.preferred_by.iter().cloned());
         }
-        option::DnsRule::Logical { rules, .. } => {
+        common::DnsRule::Logical { rules, .. } => {
             for rule in rules {
                 collect_dns_preferred_by(rule, outbounds);
             }
@@ -191,13 +191,13 @@ fn collect_dns_preferred_by(rule: &option::DnsRule, outbounds: &mut Vec<String>)
     }
 }
 
-fn collect_rule_transports(rule: &option::Rule, transports: &mut Vec<String>) {
+fn collect_rule_transports(rule: &common::Rule, transports: &mut Vec<String>) {
     match rule {
-        option::Rule::Default { conditions, .. } => {
+        common::Rule::Default { conditions, .. } => {
             transports.extend(conditions.dns_server_address.keys().cloned());
             transports.extend(conditions.dns_search_domain.keys().cloned());
         }
-        option::Rule::Logical { rules, .. } => {
+        common::Rule::Logical { rules, .. } => {
             for rule in rules {
                 collect_rule_transports(rule, transports);
             }
@@ -205,13 +205,13 @@ fn collect_rule_transports(rule: &option::Rule, transports: &mut Vec<String>) {
     }
 }
 
-fn collect_dns_rule_transports(rule: &option::DnsRule, transports: &mut Vec<String>) {
+fn collect_dns_rule_transports(rule: &common::DnsRule, transports: &mut Vec<String>) {
     match rule {
-        option::DnsRule::Default { conditions, .. } => {
+        common::DnsRule::Default { conditions, .. } => {
             transports.extend(conditions.dns_server_address.keys().cloned());
             transports.extend(conditions.dns_search_domain.keys().cloned());
         }
-        option::DnsRule::Logical { rules, .. } => {
+        common::DnsRule::Logical { rules, .. } => {
             for rule in rules {
                 collect_dns_rule_transports(rule, transports);
             }
@@ -262,23 +262,23 @@ impl RouteManager {
             collect_dns_rule_transports(rule, &mut transport_queue);
             let mut final_action = false;
             match rule.action() {
-                option::DnsAction::Route { server, .. } => {
+                common::DnsAction::Route { server, .. } => {
                     if let Some(server) = server {
                         transport_queue.push(server.clone());
                     }
                     final_action = true;
                 }
-                option::DnsAction::Evaluate { server, .. } => {
+                common::DnsAction::Evaluate { server, .. } => {
                     if let Some(server) = server {
                         transport_queue.push(server.clone());
                     }
                 }
-                option::DnsAction::Respond
-                | option::DnsAction::Reject { .. }
-                | option::DnsAction::Predefined { .. } => {
+                common::DnsAction::Respond
+                | common::DnsAction::Reject { .. }
+                | common::DnsAction::Predefined { .. } => {
                     final_action = true;
                 }
-                option::DnsAction::RouteOptions { .. } => {}
+                common::DnsAction::RouteOptions { .. } => {}
             }
             if final_action && matched == StaticMatch::Always {
                 dns_shadowed = true;
@@ -318,27 +318,27 @@ impl RouteManager {
             collect_rule_transports(rule, &mut transport_queue);
             let mut final_action = false;
             match rule.action() {
-                option::RuleAction::Route { outbound, .. } => {
+                common::RuleAction::Route { outbound, .. } => {
                     outbound_queue.push(outbound.clone());
                     final_action = !self.is_pass_outbound(outbound);
                 }
-                option::RuleAction::Bypass { outbound, .. } => {
+                common::RuleAction::Bypass { outbound, .. } => {
                     if let Some(outbound) = outbound {
                         outbound_queue.push(outbound.clone());
                         final_action = true;
                     }
                 }
-                option::RuleAction::Reject { .. } | option::RuleAction::HijackDns => {
+                common::RuleAction::Reject { .. } | common::RuleAction::HijackDns => {
                     final_action = true;
                 }
-                option::RuleAction::Resolve { server, .. } => {
+                common::RuleAction::Resolve { server, .. } => {
                     if let Some(server) = server {
                         transport_queue.push(server.clone());
                     }
                 }
-                option::RuleAction::RouteOptions { .. }
-                | option::RuleAction::Sniff { .. }
-                | option::RuleAction::SniffOverrideDestination => {}
+                common::RuleAction::RouteOptions { .. }
+                | common::RuleAction::Sniff { .. }
+                | common::RuleAction::SniffOverrideDestination => {}
             }
             if final_action && matched == StaticMatch::Always {
                 route_shadowed = true;
@@ -451,11 +451,11 @@ impl RouteManager {
                     outbound_queue.extend(self.host().group_members(&tag));
                 }
                 _ => {
-                    if let Some(detour) = option::outbound_detour(&kind) {
+                    if let Some(detour) = common::outbound_detour(&kind) {
                         outbound_queue.push(detour.to_string());
                     }
                     let mut kind = kind.clone();
-                    if let Some(resolver) = option::outbound_domain_resolver_mut(&mut kind) {
+                    if let Some(resolver) = common::outbound_domain_resolver_mut(&mut kind) {
                         if let Some(server) =
                             resolver.as_ref().and_then(|resolver| resolver.server_tag())
                         {
@@ -469,9 +469,9 @@ impl RouteManager {
     }
 
     /// Static + provider-injected endpoints.
-    pub fn all_endpoints(&self) -> Vec<option::Endpoint> {
+    pub fn all_endpoints(&self) -> Vec<common::Endpoint> {
         let mut endpoints = self.options.endpoints.clone();
-        let mut dynamic: Vec<option::Endpoint> = self.host().dynamic_endpoints();
+        let mut dynamic: Vec<common::Endpoint> = self.host().dynamic_endpoints();
         dynamic.sort_by(|a, b| a.tag.cmp(&b.tag));
         endpoints.extend(dynamic);
         endpoints
@@ -485,11 +485,11 @@ impl RouteManager {
         outbound_queue: &mut Vec<String>,
         transport_queue: &mut Vec<String>,
     ) {
-        let http_client_ref = |reference: &Option<option::HttpClientRef>,
+        let http_client_ref = |reference: &Option<common::HttpClientRef>,
                                outbound_queue: &mut Vec<String>,
                                transport_queue: &mut Vec<String>| {
             match reference {
-                Some(option::HttpClientRef::Tag(tag)) => {
+                Some(common::HttpClientRef::Tag(tag)) => {
                     if let Some(client) = self.options.http_clients.iter().find(|c| &c.tag == tag) {
                         if let Some(detour) = &client.detour {
                             outbound_queue.push(detour.clone());
@@ -503,7 +503,7 @@ impl RouteManager {
                         }
                     }
                 }
-                Some(option::HttpClientRef::Inline(client)) => {
+                Some(common::HttpClientRef::Inline(client)) => {
                     if let Some(detour) = &client.detour {
                         outbound_queue.push(detour.clone());
                     }
@@ -541,7 +541,7 @@ impl RouteManager {
         }
         // Remote rule-sets / providers download detours.
         for rule_set in &self.options.route.rule_sets {
-            if let option::RuleSetKind::Remote {
+            if let common::RuleSetKind::Remote {
                 download_detour,
                 http_client,
                 ..
@@ -554,7 +554,7 @@ impl RouteManager {
             }
         }
         for provider in &self.options.providers {
-            if let option::ProviderKind::Remote {
+            if let common::ProviderKind::Remote {
                 download_detour,
                 http_client,
                 ..
@@ -660,12 +660,12 @@ impl RouteManager {
     /// transports reference their endpoint).
     fn transport_references(
         &self,
-        server: &option::DnsServer,
+        server: &common::DnsServer,
         outbound_queue: &mut Vec<String>,
         transport_queue: &mut Vec<String>,
     ) {
-        use option::DnsServerKind as Kind;
-        let mut remote = |remote: &option::RemoteDns| {
+        use common::DnsServerKind as Kind;
+        let mut remote = |remote: &common::RemoteDns| {
             if let Some(detour) = &remote.detour {
                 outbound_queue.push(detour.clone());
             }

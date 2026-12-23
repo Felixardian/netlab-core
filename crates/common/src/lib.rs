@@ -4,6 +4,7 @@
 pub mod addr;
 pub mod buffer_profile;
 pub mod cert_options;
+pub mod config_options;
 pub mod dialer;
 pub mod egress_schedule;
 pub mod endpoint_options;
@@ -44,6 +45,16 @@ pub fn parse_signed_duration(s: &str) -> Option<std::time::Duration> {
 pub use buffer_profile::{BufferProfile, ProfileParams};
 pub use cert_options::{
     AcmeDns01Options, CertificateProvider, CertificateProviderRef, SecretString,
+};
+pub use config_options::{
+    apply_endpoint_overrides, apply_provider_overrides, outbound_detour,
+    outbound_domain_resolver_mut, rewrite_inline_detour, rewrite_inline_endpoint_detour,
+    set_outbound_detour, CacheFileOptions, ClashApiOptions, DebugOptions, DerpMeshWith,
+    DerpVerifyClientUrl, EchOverride, ExperimentalOptions, FailedSubscriptionNode, HealthCheck,
+    Inbound, InboundKind, LogOptions, NtpOptions, ObservabilityOptions, Options, Outbound,
+    OutboundKind, Provider, ProviderKind, ProviderOverrides, RealityOverride, Service,
+    SubscriptionNodes, TlsFragmentOverride, UsbipDeviceMatch, UtlsOverride, V2RayApiOptions,
+    LOG_LEVELS,
 };
 pub use endpoint_options::{
     build_vpn_address_pools, Endpoint, EndpointKind, IkeV2ClientEapTlsOptions, IkeV2ClientOptions,

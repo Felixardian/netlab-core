@@ -15,7 +15,7 @@
 //! the engine and never holds its state.
 //!
 //! Provider dynamic nodes are the load-bearing part:
-//! parsed `option::Outbound`/`option::Endpoint` bodies
+//! parsed `common::Outbound`/`common::Endpoint` bodies
 //! are transient configuration values inside one update;
 //! they are never stored in this crate. The engine's
 //! [`DynamicNodeFactory`] builds each node into a
@@ -29,7 +29,7 @@
 
 use adapter::BoxFuture;
 use common::CoreError;
-use option::{Endpoint, Outbound, OutboundKind, Provider, ProviderKind};
+use common::{Endpoint, Outbound, OutboundKind, Provider, ProviderKind};
 use std::any::Any;
 
 /// One provider node built by the engine factory, ready
@@ -188,7 +188,7 @@ pub trait GroupHost: adapter::GroupContext + DynamicNodeFactory {
     /// (download detour / named http_client).
     fn resolve_http_client(
         &self,
-        reference: &Option<option::HttpClientRef>,
+        reference: &Option<common::HttpClientRef>,
         download_detour: Option<&str>,
     ) -> Result<http_client::HttpTransport, CoreError>;
     /// One provider subscription GET through the resolved
@@ -215,6 +215,11 @@ pub trait GroupHost: adapter::GroupContext + DynamicNodeFactory {
     fn cache_store_selected(&self, group: &str, member: &str);
     /// Host select hook (libbox selector callback).
     fn fire_select_hook(&self, group: &str, member: &str);
+    /// Parse subscription content into nodes (Builder
+    /// convergence B8: subscription parsing is option
+    /// config parsing, injected by the engine; error text
+    /// preserved).
+    fn parse_subscription_nodes(&self, content: &str) -> Result<common::SubscriptionNodes, String>;
     /// Reference manager re-evaluation after a selection
     /// or provider-node change (route/reference.go).
     fn update_references(&self);

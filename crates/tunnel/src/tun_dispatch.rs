@@ -311,7 +311,7 @@ struct UdpSessionKey {
 enum EntryKind {
     Accept(Box<AcceptState>),
     Flow(Box<FlowState>),
-    Reject(option::RejectMethod),
+    Reject(common::RejectMethod),
     Drop,
     HijackDns,
     Tombstone(Option<Box<FlowState>>),
@@ -1503,7 +1503,7 @@ impl FlowDispatcher {
         &self,
         info: &PacketInfo,
         packet: &[u8],
-        method: option::RejectMethod,
+        method: common::RejectMethod,
     ) -> DispatchOutput {
         // Preserve existing TUN reject semantics: TCP
         // default/reply leaves the SYN to the stack (RST),
@@ -1517,7 +1517,7 @@ impl FlowDispatcher {
         }
         match info.protocol {
             PROTO_TCP => {
-                if method == option::RejectMethod::Drop {
+                if method == common::RejectMethod::Drop {
                     DispatchOutput::Consumed
                 } else {
                     DispatchOutput::Stack {
@@ -1527,7 +1527,7 @@ impl FlowDispatcher {
                 }
             }
             PROTO_UDP => {
-                if method == option::RejectMethod::Drop {
+                if method == common::RejectMethod::Drop {
                     DispatchOutput::Consumed
                 } else {
                     let reply = build_icmp_unreachable(packet, true);
@@ -1540,9 +1540,9 @@ impl FlowDispatcher {
             }
             _ => {
                 let reply = match method {
-                    option::RejectMethod::Default => build_icmp_unreachable(packet, false),
-                    option::RejectMethod::Drop => Vec::new(),
-                    option::RejectMethod::Reply => build_icmp_echo_reply(packet),
+                    common::RejectMethod::Default => build_icmp_unreachable(packet, false),
+                    common::RejectMethod::Drop => Vec::new(),
+                    common::RejectMethod::Reply => build_icmp_echo_reply(packet),
                 };
                 if reply.is_empty() {
                     DispatchOutput::Consumed
@@ -2076,14 +2076,14 @@ impl FlowDispatcher {
                             self.install_simple(
                                 inner,
                                 key,
-                                EntryKind::Reject(option::RejectMethod::Default),
+                                EntryKind::Reject(common::RejectMethod::Default),
                                 info.protocol,
                                 now,
                             );
                             return vec![self.reject_output(
                                 info,
                                 &packet,
-                                option::RejectMethod::Default,
+                                common::RejectMethod::Default,
                             )];
                         }
                         CreateFlow::Unsupported => {}

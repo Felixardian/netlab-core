@@ -3478,6 +3478,7 @@ fn api_tailscale_cli(client: &ApiClient, args: &[String]) -> Result<String, Stri
 }
 
 pub fn main_entry(args: Vec<String>) -> ExitCode {
+    adapter::register_config_parser(|input| option::parse(input).map_err(|e| e.to_string()));
     let mut global = Global {
         initial_dir: std::env::current_dir().unwrap_or_default(),
         ..Global::default()

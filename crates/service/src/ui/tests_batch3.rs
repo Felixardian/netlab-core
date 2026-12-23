@@ -407,7 +407,7 @@ fn warp_two_phase_masque_registration() {
                 assert_eq!(text(&body, "tunnel_type"), "wireguard");
                 assert_eq!(text(&body, "serial_number").len(), 16);
                 assert!(!text(&body, "tos").is_empty());
-                let key = option::base64_decode_strict(&text(&body, "key")).unwrap();
+                let key = common::base64_decode_strict(&text(&body, "key")).unwrap();
                 assert_eq!(key.len(), 32);
                 ok(r#"{"id":"mock-device","token":"mock-secret-api-token"}"#)
             }
@@ -420,7 +420,7 @@ fn warp_two_phase_masque_registration() {
                 );
                 assert_eq!(text(&body, "key_type"), "secp256r1");
                 assert_eq!(text(&body, "tunnel_type"), "masque");
-                let der = option::base64_decode_strict(&text(&body, "key")).unwrap();
+                let der = common::base64_decode_strict(&text(&body, "key")).unwrap();
                 assert_eq!(der.len(), 91); // SPKI P-256
                 ok(&enrollment)
             }
@@ -551,7 +551,7 @@ fn warp_wireguard_registration_and_merge() {
             Value::Num("255".into())
         ])
     );
-    let private = option::base64_decode_strict(&text(&node, "private_key")).unwrap();
+    let private = common::base64_decode_strict(&text(&node, "private_key")).unwrap();
     assert_eq!(private.len(), 32);
     assert_eq!(private[0] & 7, 0);
     assert_eq!(private[31] & 128, 0);

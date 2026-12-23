@@ -408,6 +408,10 @@ impl group::DynamicNodeFactory for Engine {
 }
 
 impl group::GroupHost for Engine {
+    fn parse_subscription_nodes(&self, content: &str) -> Result<common::SubscriptionNodes, String> {
+        option::parse_subscription_nodes(content).map_err(|e| e.to_string())
+    }
+
     fn kind_clone(&self, tag: &str) -> Option<OutboundKind> {
         Engine::kind_clone(self, tag)
     }

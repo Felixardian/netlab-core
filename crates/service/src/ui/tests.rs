@@ -1357,8 +1357,8 @@ fn xhttp_share_download_settings() {
             text(&Value::Object(node.clone()))
         ))
         .unwrap();
-        let option::OutboundKind::Vless {
-            transport: Some(option::Transport::XHttp(xhttp)),
+        let common::OutboundKind::Vless {
+            transport: Some(common::Transport::XHttp(xhttp)),
             ..
         } = &options.outbounds[0].kind
         else {

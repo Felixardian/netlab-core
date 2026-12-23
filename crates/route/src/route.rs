@@ -12,7 +12,7 @@
 use crate::manager::RouteManager;
 use adapter::{ResolveRequest, RouteDecision, RoutePlan, SniffRequest};
 use common::{msg, CoreError, Target};
-use option::{OutboundKind, Rule, RuleAction};
+use common::{OutboundKind, Rule, RuleAction};
 
 impl RouteManager {
     /// Terminal route decision for a target without dialing
@@ -79,7 +79,7 @@ impl RouteManager {
         fn apply_options(
             plan: &mut RoutePlan,
             target: &mut Target,
-            options: &option::RouteOptionsFields,
+            options: &common::RouteOptionsFields,
         ) {
             plan.options.merge(options);
             if let Some(address) = &options.override_address {
@@ -170,7 +170,7 @@ impl RouteManager {
                             sniffers: sniffers.clone(),
                             timeout: timeout
                                 .as_deref()
-                                .and_then(option::parse_duration)
+                                .and_then(common::parse_duration)
                                 .filter(|d| !d.is_zero())
                                 .unwrap_or(std::time::Duration::from_millis(300)),
                         });
@@ -201,7 +201,7 @@ impl RouteManager {
                             server: server.clone(),
                             timeout: timeout
                                 .as_deref()
-                                .and_then(option::parse_duration)
+                                .and_then(common::parse_duration)
                                 .filter(|d| !d.is_zero())
                                 .unwrap_or_else(|| self.host().dns_timeout()),
                             strategy: strategy.clone(),
@@ -382,7 +382,7 @@ impl RouteManager {
         let mut from = 0usize;
         let mut override_address: Option<String> = None;
         let mut override_port = 0u16;
-        let mut options = option::RouteOptionsFields::default();
+        let mut options = common::RouteOptionsFields::default();
         let mut bypass = false;
         let mut bypass_rule = None;
         loop {
@@ -444,10 +444,10 @@ impl RouteManager {
         &self,
         kind: &'static str,
         rule_index: usize,
-        method: option::RejectMethod,
+        method: common::RejectMethod,
         no_drop: bool,
-    ) -> option::RejectMethod {
-        if no_drop || method == option::RejectMethod::Drop {
+    ) -> common::RejectMethod {
+        if no_drop || method == common::RejectMethod::Drop {
             return method;
         }
         let now = std::time::Instant::now();
@@ -461,7 +461,7 @@ impl RouteManager {
         }
         window.push_back(now);
         if window.len() > 50 {
-            option::RejectMethod::Drop
+            common::RejectMethod::Drop
         } else {
             method
         }

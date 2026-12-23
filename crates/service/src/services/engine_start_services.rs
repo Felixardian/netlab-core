@@ -143,16 +143,16 @@ impl ServiceManager {
                 .map_err(|e| msg(format!("write {kind} database: {e}")))?;
         }
         self.host().reload_geo_db();
-        fn rule_uses(rule: &option::Rule, geoip: bool) -> bool {
+        fn rule_uses(rule: &common::Rule, geoip: bool) -> bool {
             match rule {
-                option::Rule::Default { conditions, .. } => {
+                common::Rule::Default { conditions, .. } => {
                     if geoip {
                         !conditions.geoip.is_empty() || !conditions.source_geoip.is_empty()
                     } else {
                         !conditions.geosite.is_empty()
                     }
                 }
-                option::Rule::Logical { rules, .. } => {
+                common::Rule::Logical { rules, .. } => {
                     rules.iter().any(|rule| rule_uses(rule, geoip))
                 }
             }
@@ -188,7 +188,7 @@ impl ServiceManager {
         let mut fakeip_range6 = None;
         let mut fakeip_tags: Vec<String> = Vec::new();
         for server in &self.options.dns.servers {
-            if let option::DnsServerKind::FakeIp {
+            if let common::DnsServerKind::FakeIp {
                 inet4_range,
                 inet6_range,
             } = &server.kind
@@ -197,14 +197,14 @@ impl ServiceManager {
                 if fakeip_range4.is_none() {
                     fakeip_range4 = inet4_range
                         .as_deref()
-                        .and_then(option::parse_cidr)
+                        .and_then(common::parse_cidr)
                         .filter(|(_, _, v6)| !v6)
                         .map(|(base, prefix, _)| (base, prefix));
                 }
                 if fakeip_range6.is_none() {
                     fakeip_range6 = inet6_range
                         .as_deref()
-                        .and_then(option::parse_cidr)
+                        .and_then(common::parse_cidr)
                         .filter(|(_, _, v6)| *v6)
                         .map(|(base, prefix, _)| (base, prefix));
                 }
@@ -255,7 +255,7 @@ impl ServiceManager {
             options
                 .rdrc_timeout
                 .as_deref()
-                .and_then(option::parse_duration)
+                .and_then(common::parse_duration)
                 .filter(|d| !d.is_zero())
                 .unwrap_or(Duration::from_secs(7 * 24 * 3600))
         } else {
@@ -310,7 +310,7 @@ impl ServiceManager {
                         options
                             .flush_interval
                             .as_deref()
-                            .and_then(option::parse_duration)
+                            .and_then(common::parse_duration)
                             .unwrap_or(Duration::ZERO),
                         self.logger.clone(),
                     )?);

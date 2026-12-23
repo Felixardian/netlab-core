@@ -62,7 +62,7 @@ pub(crate) fn stun_binding_response(packet: &[u8], source: SocketAddr) -> Option
 pub(crate) async fn derp_mesh_loop(
     engine: Arc<ServiceManager>,
     state: Arc<DerpState>,
-    mesh: option::DerpMeshWith,
+    mesh: common::DerpMeshWith,
 ) {
     // Host keep-alive: former Arc<Engine> capture
     let _host_keepalive = engine.host();
@@ -93,7 +93,7 @@ pub(crate) async fn derp_mesh_loop(
 pub(crate) async fn derp_mesh_session(
     engine: &Arc<ServiceManager>,
     state: &Arc<DerpState>,
-    mesh: &option::DerpMeshWith,
+    mesh: &common::DerpMeshWith,
     id: u64,
 ) -> Result<(), CoreError> {
     use adapter::DialContext;
@@ -282,7 +282,7 @@ pub(crate) async fn derp_mesh_session(
 
 pub(crate) async fn start_derp(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     // service/derp/service.go NewService validation.
     if !service.tls.as_ref().is_some_and(|tls| tls.enabled) {

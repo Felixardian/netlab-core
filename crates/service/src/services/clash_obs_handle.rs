@@ -31,7 +31,7 @@ impl ServiceManager {
                 return;
             }
         }
-        let api = option::ClashApiOptions::default();
+        let api = common::ClashApiOptions::default();
         let request = Request {
             method: method.to_string(),
             path: path.to_string(),
@@ -46,7 +46,7 @@ impl ServiceManager {
     pub(crate) async fn handle_observability<W: tokio::io::AsyncWrite + Unpin>(
         self: &Arc<Self>,
         stream: &mut W,
-        api: &option::ClashApiOptions,
+        api: &common::ClashApiOptions,
         method: &str,
         path: &str,
         request: &Request,

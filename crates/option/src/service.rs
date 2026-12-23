@@ -51,7 +51,17 @@ use crate::{
     check_keys, get_bool, get_bool_opt, get_i64_opt, get_str, get_str_list, get_u16, invalid,
     obj_of, opt_resolver, parse_dialer_options, parse_duration, parse_headers, parse_memory_bytes,
     parse_quic, parse_tls, ConfigError, DomainResolver, InboundTlsOptions, ListenOptions,
-    TlsOptions,
+    TlsOptions, DIALER_KEYS, LISTEN_KEYS,
+};
+pub use common::{
+    apply_endpoint_overrides, apply_provider_overrides, outbound_detour,
+    outbound_domain_resolver_mut, rewrite_inline_detour, rewrite_inline_endpoint_detour,
+    set_outbound_detour, CacheFileOptions, ClashApiOptions, DebugOptions, DerpMeshWith,
+    DerpVerifyClientUrl, EchOverride, ExperimentalOptions, FailedSubscriptionNode, HealthCheck,
+    Inbound, InboundKind, LogOptions, NtpOptions, ObservabilityOptions, Options, Outbound,
+    OutboundKind, Provider, ProviderKind, ProviderOverrides, RealityOverride, Service,
+    SubscriptionNodes, TlsFragmentOverride, UsbipDeviceMatch, UtlsOverride, V2RayApiOptions,
+    LOG_LEVELS,
 };
 use serde_json::{Map, Value};
 
@@ -62,19 +72,6 @@ pub use common::{
 };
 
 /// `option/options.go` LogOptions. Level names: `log/level.go`
-/// ParseLevel (empty = info upstream, `log/log.go` New).
-#[derive(Debug, Clone, Default)]
-pub struct LogOptions {
-    pub disabled: bool,
-    pub level: Option<String>,
-    pub output: Option<String>,
-    pub timestamp: bool,
-}
-
-pub const LOG_LEVELS: &[&str] = &[
-    "trace", "debug", "info", "warn", "warning", "error", "fatal", "panic",
-];
-
 pub(crate) fn parse_log(v: &Value) -> Result<LogOptions, ConfigError> {
     let obj = obj_of(v, "log")?;
     check_keys(obj, &["disabled", "level", "output", "timestamp"], "log")?;
@@ -102,77 +99,6 @@ pub(crate) fn parse_log(v: &Value) -> Result<LogOptions, ConfigError> {
 }
 
 /// `option/ntp.go` NTPOptions (+ ServerOptions + DialerOptions).
-#[derive(Debug, Clone, Default)]
-pub struct NtpOptions {
-    pub enabled: bool,
-    pub interval: Option<String>,
-    pub write_to_system: bool,
-    pub server: Option<String>,
-    pub server_port: Option<u16>,
-    pub detour: Option<String>,
-    pub domain_resolver: Option<String>,
-    /// Legacy dialer domain_strategy / domain_resolver.strategy.
-    pub domain_strategy: Option<String>,
-    pub dialer: common::DialerOptions,
-}
-
-impl NtpOptions {
-    /// sing `common/ntp` NewService: an empty/invalid server
-    /// defaults to `time.apple.com` (never a startup error).
-    pub fn server_or_default(&self) -> &str {
-        self.server
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("time.apple.com")
-    }
-
-    /// sing `common/ntp` NewService: port 0 defaults to 123.
-    pub fn server_port_or_default(&self) -> u16 {
-        match self.server_port {
-            Some(port) if port != 0 => port,
-            _ => 123,
-        }
-    }
-
-    /// sing `common/ntp` NewService: interval <= 0 (unset, "0",
-    /// or negative) defaults to 30 minutes; a positive interval
-    /// is used as-is.
-    pub fn interval_or_default(&self) -> std::time::Duration {
-        self.interval
-            .as_deref()
-            .and_then(parse_duration)
-            .filter(|d| !d.is_zero())
-            .unwrap_or(std::time::Duration::from_secs(30 * 60))
-    }
-}
-
-const DIALER_KEYS: &[&str] = &[
-    "detour",
-    "domain_resolver",
-    "bind_interface",
-    "inet4_bind_address",
-    "inet6_bind_address",
-    "bind_address_no_port",
-    "protect_path",
-    "routing_mark",
-    "reuse_addr",
-    "netns",
-    "connect_timeout",
-    "tcp_fast_open",
-    "tcp_multi_path",
-    "disable_tcp_keep_alive",
-    "tcp_keep_alive",
-    "tcp_keep_alive_interval",
-    "udp_fragment",
-    "network_strategy",
-    "network_type",
-    "fallback_network_type",
-    "fallback_delay",
-    "domain_strategy",
-    "tcp_keep_alive_count",
-    "udp_gso",
-];
-
 fn domain_resolver_tag(obj: &Map<String, Value>) -> Option<String> {
     // An empty server tag is "no explicit resolver" upstream
     // (`common/dialer` NewWithOptions checks Server != "").
@@ -708,26 +634,6 @@ pub(crate) fn parse_network_namespace(v: &Value) -> Result<NetworkNamespace, Con
     })
 }
 
-/// ListenOptions fields (`option/inbound.go`).
-const LISTEN_KEYS: &[&str] = &[
-    "listen",
-    "listen_port",
-    "bind_interface",
-    "routing_mark",
-    "reuse_addr",
-    "netns",
-    "disable_tcp_keep_alive",
-    "tcp_keep_alive",
-    "tcp_keep_alive_interval",
-    "tcp_fast_open",
-    "tcp_multi_path",
-    "udp_fragment",
-    "udp_timeout",
-    "detour",
-    "proxy_protocol",
-    "proxy_protocol_accept_no_header",
-];
-
 /// One `services[]` entry with typed fields per type. Runtimes
 /// live in service::service_runtime; fields whose runtime subset
 /// cannot honor them fail startup listing all of them.
@@ -735,91 +641,6 @@ const LISTEN_KEYS: &[&str] = &[
 /// embedded HTTPClientOptions (http_client field).
 /// option/tailscale.go DERPMeshOptions: server options + host
 /// + tls + dialer options.
-#[derive(Debug, Clone, Default)]
-pub struct DerpMeshWith {
-    pub server: String,
-    pub server_port: u16,
-    pub host: String,
-    pub tls: Option<TlsOptions>,
-    pub detour: Option<String>,
-    pub domain_resolver: Option<DomainResolver>,
-    pub dialer: common::DialerOptions,
-}
-
-#[derive(Debug, Clone)]
-pub struct DerpVerifyClientUrl {
-    pub url: String,
-    pub http_client: Option<HttpClientRef>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Service {
-    pub service_type: String,
-    pub tag: String,
-    pub listen: Option<ListenOptions>,
-    pub tls: Option<InboundTlsOptions>,
-    /// api secret / derp home etc. per type below.
-    pub secret: Option<String>,
-    pub access_control_allow_origin: Vec<String>,
-    pub access_control_allow_private_network: bool,
-    /// api dashboard (enabled, path); download_url/http_client/
-    /// update_interval are recorded as unimplemented flags.
-    pub dashboard_enabled: bool,
-    pub dashboard_path: Option<String>,
-    pub dashboard_download_url: Option<String>,
-    pub dashboard_http_client: Option<HttpClientRef>,
-    pub dashboard_update_interval: Option<String>,
-    /// ssm-api: (route prefix, inbound tag) in config order
-    /// (`option/ssmapi.go` Servers TypedMap).
-    pub ssm_servers: Vec<(String, String)>,
-    pub cache_path: Option<String>,
-    /// derp (`option/tailscale.go` DERPServiceOptions).
-    pub config_path: Option<String>,
-    pub verify_client_endpoint: Vec<String>,
-    pub verify_client_url: Vec<DerpVerifyClientUrl>,
-    pub verify_client_inbound: Vec<String>,
-    pub verify_client_key: Vec<String>,
-    pub home: Option<String>,
-    pub mesh_with: Vec<DerpMeshWith>,
-    pub mesh_psk: Option<String>,
-    pub mesh_psk_file: Option<String>,
-    pub stun_listen: Option<ListenOptions>,
-    pub stun_enabled: bool,
-    /// hysteria-realm users (name, token, max_realms).
-    pub realm_users: Vec<(String, String, i64)>,
-    /// oom-killer (`option/oom_killer.go`).
-    pub memory_limit: Option<u64>,
-    pub safety_margin: Option<u64>,
-    pub min_interval: Option<String>,
-    pub max_interval: Option<String>,
-    /// usbip (`option/usbip.go`).
-    pub usbip_provider: String,
-    pub usbip_devices: Vec<UsbipDeviceMatch>,
-    pub server: Option<String>,
-    pub server_port: Option<u16>,
-    pub detour: Option<String>,
-    /// usbip-client dialer domain_resolver/domain_strategy.
-    pub domain_resolver: Option<DomainResolver>,
-    /// usbip-client full DialerOptions (`option/usbip.go`
-    /// USBIPClientServiceOptions embeds DialerOptions); applied
-    /// to the server dial like `service/usbip/client.go`.
-    pub dialer: common::DialerOptions,
-    /// ccm/ocm (SBR `option/ccm.go`, `option/ocm.go`).
-    pub credential_path: Option<String>,
-    pub users: Vec<(String, String)>,
-    pub headers: Vec<(String, String)>,
-    pub usages_path: Option<String>,
-}
-
-/// `option/usbip.go` USBIPDeviceMatch.
-#[derive(Debug, Clone, Default)]
-pub struct UsbipDeviceMatch {
-    pub bus_id: String,
-    pub vendor_id: u16,
-    pub product_id: u16,
-    pub serial: String,
-}
-
 fn parse_usbip_devices(obj: &Map<String, Value>) -> Result<Vec<UsbipDeviceMatch>, ConfigError> {
     let mut out = Vec::new();
     if let Some(devices) = obj.get("devices").filter(|v| !v.is_null()) {
@@ -1211,104 +1032,6 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
 }
 
 /// `option/experimental.go` CacheFileOptions.
-#[derive(Debug, Clone, Default)]
-pub struct CacheFileOptions {
-    pub enabled: bool,
-    pub path: Option<String>,
-    pub cache_id: Option<String>,
-    pub store_fakeip: bool,
-    pub store_dns: bool,
-    pub buffer_size: Option<u64>,
-    pub flush_interval: Option<String>,
-    /// Deprecated upstream, replaced by store_dns.
-    pub store_rdrc: bool,
-    pub rdrc_timeout: Option<String>,
-}
-
-/// `option/experimental.go` ClashAPIOptions (+ SBR external-ui
-/// http client / update interval).
-#[derive(Debug, Clone, Default)]
-pub struct ClashApiOptions {
-    pub external_controller: Option<String>,
-    pub external_ui: Option<String>,
-    pub external_ui_download_url: Option<String>,
-    pub external_ui_download_detour: Option<String>,
-    pub external_ui_http_client: Option<HttpClientRef>,
-    pub external_ui_update_interval: Option<String>,
-    /// Kernel extension (not upstream/reF1nd): bound for one
-    /// external_ui download. Absent or "0" = no cap (upstream
-    /// synchronous download); set it to keep a stalled
-    /// dashboard download from holding startup (prism.13).
-    pub external_ui_download_timeout: Option<String>,
-    pub secret: Option<String>,
-    pub default_mode: Option<String>,
-    pub access_control_allow_origin: Vec<String>,
-    pub access_control_allow_private_network: bool,
-    /// Deprecated pre-1.8 fields; upstream rejects them at server
-    /// construction (`experimental/clashapi/server.go` NewServer).
-    pub deprecated_cache_fields: bool,
-}
-
-impl ClashApiOptions {
-    /// Parsed `external_ui_download_timeout`; None = unbounded.
-    pub fn external_ui_download_timeout(&self) -> Option<std::time::Duration> {
-        self.external_ui_download_timeout
-            .as_deref()
-            .and_then(parse_duration)
-            .filter(|d| !d.is_zero())
-    }
-}
-
-/// `option/experimental.go` V2RayAPIOptions.
-#[derive(Debug, Clone, Default)]
-pub struct V2RayApiOptions {
-    pub listen: Option<String>,
-    pub stats_enabled: bool,
-    pub stats_inbounds: Vec<String>,
-    pub stats_outbounds: Vec<String>,
-    pub stats_users: Vec<String>,
-}
-
-/// SBR `option/experimental.go` ObservabilityOptions.
-#[derive(Debug, Clone, Default)]
-pub struct ObservabilityOptions {
-    pub enabled: bool,
-    pub recent_connections: i64,
-    pub recent_ttl: Option<String>,
-    pub top_k_size: i64,
-    pub expose_sensitive: bool,
-}
-
-/// `option/debug.go` DebugOptions. The Go runtime knobs
-/// (gc_percent/max_stack/max_threads/panic_on_fault/trace_back/
-/// memory_limit) have no Rust runtime equivalent: they are
-/// modeled and accepted, applied as far as this kernel can
-/// (see engine services debug handling), never silently
-/// dropped at parse time. `oom_killer` presence is rejected
-/// at startup with the upstream text (debug.go
-/// checkDebugOptions).
-#[derive(Debug, Clone, Default)]
-pub struct DebugOptions {
-    pub listen: Option<String>,
-    pub gc_percent: Option<i64>,
-    pub max_stack: Option<i64>,
-    pub max_threads: Option<i64>,
-    pub panic_on_fault: Option<bool>,
-    pub trace_back: Option<String>,
-    pub memory_limit: Option<u64>,
-    pub oom_killer: Option<bool>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ExperimentalOptions {
-    pub cache_file: Option<CacheFileOptions>,
-    pub clash_api: Option<ClashApiOptions>,
-    pub v2ray_api: Option<V2RayApiOptions>,
-    pub debug: Option<DebugOptions>,
-    pub observability: Option<ObservabilityOptions>,
-    pub urltest_unified_delay: bool,
-}
-
 fn parse_cache_file(v: &Value) -> Result<CacheFileOptions, ConfigError> {
     let obj = obj_of(v, "experimental.cache_file")?;
     check_keys(

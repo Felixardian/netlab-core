@@ -60,13 +60,13 @@ impl SsmCounters {
 /// State of one managed shadowsocks inbound
 /// (`service/ssmapi` UserManager + TrafficManager).
 pub struct SsmState {
-    pub(crate) users: Mutex<Vec<option::NamedUser>>,
+    pub(crate) users: Mutex<Vec<common::NamedUser>>,
     pub(crate) global: SsmCounters,
     pub(crate) per_user: Mutex<HashMap<String, Arc<SsmCounters>>>,
 }
 
 impl SsmState {
-    pub fn new(initial: Vec<option::NamedUser>) -> Self {
+    pub fn new(initial: Vec<common::NamedUser>) -> Self {
         let per_user = initial
             .iter()
             .map(|u| (u.name.clone(), Arc::new(SsmCounters::default())))
@@ -78,7 +78,7 @@ impl SsmState {
         }
     }
 
-    pub fn current_users(&self) -> Vec<option::NamedUser> {
+    pub fn current_users(&self) -> Vec<common::NamedUser> {
         self.users.lock().unwrap().clone()
     }
 
@@ -93,7 +93,7 @@ impl SsmState {
 
     /// UserManager.UpdateUsers: swap the user set, keep counters
     /// of surviving users, drop removed ones.
-    pub(crate) fn set_users(&self, users: Vec<option::NamedUser>) {
+    pub(crate) fn set_users(&self, users: Vec<common::NamedUser>) {
         {
             let mut per_user = self.per_user.lock().unwrap();
             per_user.retain(|name, _| users.iter().any(|u| &u.name == name));
@@ -219,7 +219,7 @@ impl ServiceManager {
 
 pub(crate) fn ssm_user_object(
     state: &SsmState,
-    user: &option::NamedUser,
+    user: &common::NamedUser,
     with_psk: bool,
 ) -> serde_json::Value {
     let counters = state.counters_for(&user.name).snapshot();
@@ -310,7 +310,7 @@ pub(crate) async fn handle_ssm_api(
                 .await;
                 return;
             }
-            users.push(option::NamedUser {
+            users.push(common::NamedUser {
                 name: username,
                 password: upsk,
                 ..Default::default()
@@ -526,9 +526,9 @@ pub(crate) fn ssm_load_cache(
             get("global_udp_sessions"),
         ]);
         if let Some(users) = endpoint["users"].as_object() {
-            let restored: Vec<option::NamedUser> = users
+            let restored: Vec<common::NamedUser> = users
                 .iter()
-                .map(|(name, psk)| option::NamedUser {
+                .map(|(name, psk)| common::NamedUser {
                     name: name.clone(),
                     password: psk.as_str().unwrap_or_default().to_string(),
                     ..Default::default()
@@ -581,7 +581,7 @@ pub(crate) fn ssm_load_cache(
 
 pub(crate) async fn start_ssm_api(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     // service/ssmapi/server.go NewService validation.
     let mut routes: Vec<(String, Arc<SsmState>)> = Vec::new();
@@ -597,7 +597,7 @@ pub(crate) async fn start_ssm_api(
                 ))
             })?;
         match &inbound.kind {
-            option::InboundKind::Shadowsocks { managed, users, .. } if *managed => {
+            common::InboundKind::Shadowsocks { managed, users, .. } if *managed => {
                 let state = engine
                     .ssm_states
                     .lock()

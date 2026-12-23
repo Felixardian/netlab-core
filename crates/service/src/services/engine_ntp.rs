@@ -65,8 +65,8 @@ impl ServiceManager {
                 return false;
             }
             visited.push(tag.to_string());
-            let pending = |provider: &option::Provider| {
-                !matches!(provider.kind, option::ProviderKind::Inline { .. })
+            let pending = |provider: &common::Provider| {
+                !matches!(provider.kind, common::ProviderKind::Inline { .. })
             };
             // `<provider>/<node>` (or the provider tag itself)
             // of a not-yet-loaded provider.
@@ -102,7 +102,7 @@ impl ServiceManager {
                             .any(|member| waits(engine, member, visited))
                 }
                 Some(kind) => {
-                    option::outbound_detour(&kind).is_some_and(|next| waits(engine, next, visited))
+                    common::outbound_detour(&kind).is_some_and(|next| waits(engine, next, visited))
                 }
                 None => match engine.host().endpoint_clone(tag) {
                     Some(endpoint) => endpoint

@@ -56,7 +56,7 @@ impl tokio::io::AsyncWrite for PrefixStream {
 pub(crate) async fn handle_api_h2(
     engine: Arc<ServiceManager>,
     stream: PrefixStream,
-    service: Arc<option::Service>,
+    service: Arc<common::Service>,
 ) {
     let mut builder = h2::server::Builder::new();
     builder.enable_connect_protocol();
@@ -80,7 +80,7 @@ pub(crate) async fn handle_api_h2_request(
     engine: Arc<ServiceManager>,
     request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<bytes::Bytes>,
-    service: Arc<option::Service>,
+    service: Arc<common::Service>,
 ) {
     let path = request.uri().path().to_string();
     let authorized = match &service.secret {
@@ -257,7 +257,7 @@ pub(crate) async fn handle_api_h2_request(
 pub(crate) async fn handle_api_mux(
     engine: Arc<ServiceManager>,
     mut stream: BoxStream,
-    service: Arc<option::Service>,
+    service: Arc<common::Service>,
 ) {
     const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     let mut prefix = Vec::new();
@@ -292,7 +292,7 @@ pub(crate) async fn handle_api_mux(
 
 pub(crate) async fn start_api(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     start_dashboard(engine, service);
     let service = Arc::new(service.clone());

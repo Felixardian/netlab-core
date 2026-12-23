@@ -12,8 +12,8 @@
 
 use crate::manager::TunnelManager;
 use adapter::{DialContext, PacketConn};
+use common::InboundKind;
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
-use option::InboundKind;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct InnerResolvingPacket {
     pub(crate) inner: PacketConn,
     pub(crate) host: std::sync::Weak<dyn crate::host::TunnelHost>,
-    pub(crate) resolver: Option<option::DomainResolver>,
+    pub(crate) resolver: Option<common::DomainResolver>,
     pub(crate) inbound: String,
 }
 
@@ -183,7 +183,7 @@ impl TunnelManager {
         }
     }
 
-    pub fn tun_options(&self, tag: &str) -> Option<option::TunOptions> {
+    pub fn tun_options(&self, tag: &str) -> Option<common::TunOptions> {
         self.options.inbounds.iter().find_map(|inbound| {
             if inbound.tag != tag {
                 return None;
@@ -270,7 +270,7 @@ impl TunnelManager {
                         let udp_timeout = options
                             .udp_timeout
                             .as_deref()
-                            .and_then(option::parse_duration)
+                            .and_then(common::parse_duration)
                             .unwrap_or(std::time::Duration::from_secs(5 * 60));
                         let port = self
                             .host()
@@ -402,15 +402,15 @@ impl TunnelManager {
         crate::tun::start_tun_stack(ctx, tag, options, channel, false, &[]).await
     }
 
-    pub fn endpoint_options(&self, tag: &str) -> Option<option::WireGuardOptions> {
+    pub fn endpoint_options(&self, tag: &str) -> Option<common::WireGuardOptions> {
         match &self.endpoint_clone(tag)?.kind {
-            option::EndpointKind::WireGuard(options) => Some((**options).clone()),
+            common::EndpointKind::WireGuard(options) => Some((**options).clone()),
             _ => None,
         }
     }
 
     /// Static or provider-injected endpoint by tag.
-    pub fn endpoint_clone(&self, tag: &str) -> Option<option::Endpoint> {
+    pub fn endpoint_clone(&self, tag: &str) -> Option<common::Endpoint> {
         if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
             return Some(endpoint.clone());
         }
@@ -425,7 +425,7 @@ impl TunnelManager {
     /// Outbound kind by tag (static, provider-dynamic,
     /// implicit Compatible/direct), via the host
     /// contract.
-    pub fn kind_clone(&self, tag: &str) -> Option<option::OutboundKind> {
+    pub fn kind_clone(&self, tag: &str) -> Option<common::OutboundKind> {
         self.host().kind_clone(tag)
     }
 
@@ -468,7 +468,7 @@ impl TunnelManager {
         // background and dials wait for readiness.
         if matches!(
             endpoint.kind,
-            option::EndpointKind::OpenConnect(_) | option::EndpointKind::OpenVpnClient(_)
+            common::EndpointKind::OpenConnect(_) | common::EndpointKind::OpenVpnClient(_)
         ) {
             host.validate_async_vpn(tag, endpoint)?;
             let broker = adapter::AuthChallengeBroker::new();

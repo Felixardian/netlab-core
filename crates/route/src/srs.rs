@@ -20,7 +20,7 @@
 //! trie; match results are equivalent for recovered lists.
 
 use common::{msg, CoreError};
-use option::{Conditions, HeadlessRule};
+use common::{Conditions, HeadlessRule};
 use std::collections::BTreeMap;
 use std::io::Read;
 

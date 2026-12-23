@@ -237,7 +237,7 @@ pub(crate) async fn handle_credential_proxy(
 
 pub(crate) async fn start_credential_proxy(
     engine: &Arc<ServiceManager>,
-    service: &option::Service,
+    service: &common::Service,
 ) -> Result<(), CoreError> {
     // usageTracker Load at Start; a corrupt usages file logs
     // and disables tracking (service.go Start).

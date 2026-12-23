@@ -26,7 +26,7 @@ pub(crate) fn numbers_description<T: std::fmt::Display>(
 }
 
 /// rule_default.go allItems order.
-pub(crate) fn conditions_description(c: &option::Conditions) -> String {
+pub(crate) fn conditions_description(c: &common::Conditions) -> String {
     let mut items: Vec<String> = Vec::new();
     let mut push = |item: Option<String>| {
         if let Some(item) = item {
@@ -147,10 +147,10 @@ pub(crate) fn conditions_description(c: &option::Conditions) -> String {
     }
 }
 
-pub(crate) fn rule_string(rule: &option::Rule) -> String {
+pub(crate) fn rule_string(rule: &common::Rule) -> String {
     match rule {
-        option::Rule::Default { conditions, .. } => conditions_description(conditions),
-        option::Rule::Logical {
+        common::Rule::Default { conditions, .. } => conditions_description(conditions),
+        common::Rule::Logical {
             mode,
             rules,
             invert,
@@ -175,9 +175,9 @@ pub(crate) fn rule_string(rule: &option::Rule) -> String {
     }
 }
 
-pub(crate) fn dns_rule_string(rule: &option::DnsRule) -> String {
+pub(crate) fn dns_rule_string(rule: &common::DnsRule) -> String {
     match rule {
-        option::DnsRule::Default {
+        common::DnsRule::Default {
             conditions,
             response,
             ..
@@ -192,7 +192,7 @@ pub(crate) fn dns_rule_string(rule: &option::DnsRule) -> String {
             }
             description
         }
-        option::DnsRule::Logical {
+        common::DnsRule::Logical {
             mode,
             rules,
             invert,
@@ -218,7 +218,7 @@ pub(crate) fn dns_rule_string(rule: &option::DnsRule) -> String {
 }
 
 /// rule_action.go RuleActionRouteOptions.Descriptions.
-pub(crate) fn route_options_descriptions(options: &option::RouteOptionsFields) -> Vec<String> {
+pub(crate) fn route_options_descriptions(options: &common::RouteOptionsFields) -> Vec<String> {
     let mut descriptions = Vec::new();
     if let Some(address) = &options.override_address {
         descriptions.push(format!("override-address={address}"));
@@ -266,18 +266,18 @@ pub(crate) fn route_options_descriptions(options: &option::RouteOptionsFields) -
     descriptions
 }
 
-pub(crate) fn route_action_string(action: &option::RuleAction) -> String {
+pub(crate) fn route_action_string(action: &common::RuleAction) -> String {
     match action {
-        option::RuleAction::Route { outbound, options } => {
+        common::RuleAction::Route { outbound, options } => {
             let mut descriptions = vec![outbound.clone()];
             descriptions.extend(route_options_descriptions(options));
             format!("route({})", descriptions.join(","))
         }
-        option::RuleAction::RouteOptions { options } => format!(
+        common::RuleAction::RouteOptions { options } => format!(
             "route-options({})",
             route_options_descriptions(options).join(",")
         ),
-        option::RuleAction::Bypass { outbound, options } => match outbound {
+        common::RuleAction::Bypass { outbound, options } => match outbound {
             None => "bypass()".into(),
             Some(outbound) => {
                 let mut descriptions = vec![outbound.clone()];
@@ -285,10 +285,10 @@ pub(crate) fn route_action_string(action: &option::RuleAction) -> String {
                 format!("bypass({})", descriptions.join(","))
             }
         },
-        option::RuleAction::Sniff { sniffers, timeout } => {
+        common::RuleAction::Sniff { sniffers, timeout } => {
             let timeout = timeout
                 .as_deref()
-                .and_then(option::parse_duration)
+                .and_then(common::parse_duration)
                 .filter(|d| !d.is_zero());
             match (sniffers.is_empty(), timeout) {
                 (true, None) => "sniff".into(),
@@ -301,13 +301,13 @@ pub(crate) fn route_action_string(action: &option::RuleAction) -> String {
                 ),
             }
         }
-        option::RuleAction::SniffOverrideDestination => "sniff-override-destination".into(),
-        option::RuleAction::Reject { method, .. } => match method {
-            option::RejectMethod::Default => "reject".into(),
+        common::RuleAction::SniffOverrideDestination => "sniff-override-destination".into(),
+        common::RuleAction::Reject { method, .. } => match method {
+            common::RejectMethod::Default => "reject".into(),
             method => format!("reject({})", method.as_str()),
         },
-        option::RuleAction::HijackDns => "hijack-dns".into(),
-        option::RuleAction::Resolve {
+        common::RuleAction::HijackDns => "hijack-dns".into(),
+        common::RuleAction::Resolve {
             server,
             timeout,
             strategy,
@@ -336,7 +336,7 @@ pub(crate) fn route_action_string(action: &option::RuleAction) -> String {
             }
             if let Some(timeout) = timeout
                 .as_deref()
-                .and_then(option::parse_duration)
+                .and_then(common::parse_duration)
                 .filter(|d| !d.is_zero())
             {
                 options.push(format!("timeout={}", go_duration_string(timeout)));
@@ -355,7 +355,7 @@ pub(crate) fn route_action_string(action: &option::RuleAction) -> String {
     }
 }
 
-pub(crate) fn dns_options_descriptions(options: &option::DnsActionOptions) -> Vec<String> {
+pub(crate) fn dns_options_descriptions(options: &common::DnsActionOptions) -> Vec<String> {
     let mut descriptions = Vec::new();
     if options.disable_cache {
         descriptions.push("disable-cache".into());
@@ -369,7 +369,7 @@ pub(crate) fn dns_options_descriptions(options: &option::DnsActionOptions) -> Ve
     if let Some(timeout) = options
         .timeout
         .as_deref()
-        .and_then(option::parse_duration)
+        .and_then(common::parse_duration)
         .filter(|d| !d.is_zero())
     {
         descriptions.push(format!("timeout={}", go_duration_string(timeout)));
@@ -383,9 +383,9 @@ pub(crate) fn dns_options_descriptions(options: &option::DnsActionOptions) -> Ve
     descriptions
 }
 
-pub(crate) fn dns_action_string(action: &option::DnsAction) -> String {
+pub(crate) fn dns_action_string(action: &common::DnsAction) -> String {
     match action {
-        option::DnsAction::Route {
+        common::DnsAction::Route {
             server,
             speculative,
             options,
@@ -397,7 +397,7 @@ pub(crate) fn dns_action_string(action: &option::DnsAction) -> String {
             descriptions.extend(dns_options_descriptions(options));
             format!("route({})", descriptions.join(","))
         }
-        option::DnsAction::Evaluate {
+        common::DnsAction::Evaluate {
             server,
             speculative,
             options,
@@ -410,16 +410,16 @@ pub(crate) fn dns_action_string(action: &option::DnsAction) -> String {
             descriptions.extend(dns_options_descriptions(options));
             format!("evaluate({})", descriptions.join(","))
         }
-        option::DnsAction::Respond => "respond".into(),
-        option::DnsAction::RouteOptions { options } => format!(
+        common::DnsAction::Respond => "respond".into(),
+        common::DnsAction::RouteOptions { options } => format!(
             "route-options({})",
             dns_options_descriptions(options).join(",")
         ),
-        option::DnsAction::Reject { method, .. } => match method {
-            option::RejectMethod::Default => "reject".into(),
+        common::DnsAction::Reject { method, .. } => match method {
+            common::RejectMethod::Default => "reject".into(),
             method => format!("reject({})", method.as_str()),
         },
-        option::DnsAction::Predefined {
+        common::DnsAction::Predefined {
             rcode,
             answer,
             ns,

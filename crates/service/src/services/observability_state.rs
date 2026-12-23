@@ -63,7 +63,7 @@ pub(crate) fn inbound_name(info: &ConnectionInfo) -> String {
 }
 
 impl ObservabilityState {
-    pub(crate) fn new(options: &option::ObservabilityOptions) -> ObservabilityState {
+    pub(crate) fn new(options: &common::ObservabilityOptions) -> ObservabilityState {
         // observability.New defaults (validation of the
         // maxima happens in unimplemented_services).
         ObservabilityState {
@@ -75,7 +75,7 @@ impl ObservabilityState {
             recent_ttl: options
                 .recent_ttl
                 .as_deref()
-                .and_then(option::parse_duration)
+                .and_then(common::parse_duration)
                 .filter(|d| !d.is_zero())
                 .unwrap_or(Duration::from_secs(30 * 60)),
             top_k: if options.top_k_size <= 0 {

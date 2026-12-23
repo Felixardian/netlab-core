@@ -1373,13 +1373,13 @@ impl WarpTask {
         let Some(peer) = registered.peers.first() else {
             return Err("WARP registration response: missing WireGuard peer".to_string());
         };
-        let public_key = option::base64_decode_strict(&peer.public_key)
+        let public_key = common::base64_decode_strict(&peer.public_key)
             .filter(|bytes| bytes.len() == 32 && bytes.iter().any(|b| *b != 0))
             .filter(|_| !peer.public_key.contains(['\0', '\r', '\n']))
             .ok_or_else(|| {
                 "WARP registration response: invalid WireGuard peer public key".to_string()
             })?;
-        let reserved = option::base64_decode_strict(&registered.client_id)
+        let reserved = common::base64_decode_strict(&registered.client_id)
             .filter(|bytes| bytes.len() == 3)
             .filter(|_| !registered.client_id.contains(['\0', '\r', '\n']))
             .ok_or_else(|| "WARP registration response: invalid WireGuard client_id".to_string())?;
@@ -1588,9 +1588,9 @@ fn warp_peer_key_hash(text: &str) -> Result<String, String> {
         if text.trim().lines().last() != Some("-----END PUBLIC KEY-----") {
             return Err(invalid());
         }
-        option::base64_decode_strict(&body.join("")).ok_or_else(invalid)?
+        common::base64_decode_strict(&body.join("")).ok_or_else(invalid)?
     } else {
-        option::base64_decode_strict(text.trim()).ok_or_else(invalid)?
+        common::base64_decode_strict(text.trim()).ok_or_else(invalid)?
     };
     // SPKI for id-ecPublicKey/P-256 has a fixed 26-byte prefix and
     // a 65-byte uncompressed point; anything else is another key

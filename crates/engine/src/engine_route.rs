@@ -282,6 +282,10 @@ impl adapter::RouteContext for Engine {
 }
 
 impl route::RouteHost for Engine {
+    fn parse_plain_rule_set(&self, content: &[u8]) -> Result<Vec<common::HeadlessRule>, String> {
+        option::parse_plain_rule_set(content).map_err(|e| e.to_string())
+    }
+
     fn kind_clone(&self, tag: &str) -> Option<OutboundKind> {
         Engine::kind_clone(self, tag)
     }
