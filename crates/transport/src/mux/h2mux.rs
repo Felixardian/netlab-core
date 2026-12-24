@@ -13,7 +13,8 @@ pub(super) struct H2Session {
 
 impl H2Session {
     pub(super) async fn new(stream: BoxStream) -> Result<Arc<Self>, CoreError> {
-        let (send_request, connection) = h2::client::handshake(stream)
+        let (send_request, connection) = crate::h2_client_builder()
+            .handshake(stream)
             .await
             .map_err(|e| msg(format!("h2mux handshake: {e}")))?;
         let session = Arc::new(Self {
@@ -55,9 +56,14 @@ impl H2Session {
                 match app_rd.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if send_stream
-                            .send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false)
-                            .is_err()
+                        // Wait for flow-control capacity:
+                        // send_data alone queues unbounded
+                        // inside the h2 crate.
+                        if !crate::h2_send_data(
+                            &mut send_stream,
+                            bytes::Bytes::copy_from_slice(&buf[..n]),
+                        )
+                        .await
                         {
                             break;
                         }

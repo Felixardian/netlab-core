@@ -36,7 +36,10 @@ pub(crate) fn h2_bridge_trailers(
                     } else {
                         bytes::Bytes::copy_from_slice(&buf[..n])
                     };
-                    if send_stream.send_data(data, false).is_err() {
+                    // Wait for flow-control capacity:
+                    // send_data alone queues unbounded
+                    // inside the h2 crate.
+                    if !crate::h2_send_data(&mut send_stream, data).await {
                         break;
                     }
                 }
@@ -92,7 +95,10 @@ pub(crate) fn h2_bridge_grpc(
             match app_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if send_stream.send_data(grpc_frame(&buf[..n]), false).is_err() {
+                    // Wait for flow-control capacity:
+                    // send_data alone queues unbounded
+                    // inside the h2 crate.
+                    if !crate::h2_send_data(&mut send_stream, grpc_frame(&buf[..n])).await {
                         break;
                     }
                 }
@@ -260,11 +266,13 @@ pub(crate) async fn h2_client_with_timeout(
     // the official TCPTimeout; a peer that stalls after
     // TLS otherwise hangs the dial forever (grpc-go
     // MinConnectTimeout bounds the same phase upstream).
-    let (send_request, connection) =
-        tokio::time::timeout(handshake_timeout, h2::client::handshake(stream))
-            .await
-            .map_err(|_| msg("http2 handshake timeout"))?
-            .map_err(|e| msg(format!("http2 handshake: {e}")))?;
+    let (send_request, connection) = tokio::time::timeout(
+        handshake_timeout,
+        crate::h2_client_builder().handshake(stream),
+    )
+    .await
+    .map_err(|_| msg("http2 handshake timeout"))?
+    .map_err(|e| msg(format!("http2 handshake: {e}")))?;
     let mut connection = connection;
     let mut ping_pong = connection.ping_pong();
     if idle_timeout.is_empty() {
@@ -664,7 +672,8 @@ pub async fn grpc_serve(
 ) -> Result<(), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     let expected = grpc_path(service_name);
-    let mut connection = h2::server::handshake(stream)
+    let mut connection = crate::h2_server_builder()
+        .handshake(stream)
         .await
         .map_err(|e| msg(format!("grpc transport server handshake: {e}")))?;
     let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -752,7 +761,8 @@ pub async fn http_serve(
     // path is a prefix match, host compares the full Host
     // header (including port).
     let expected_method = method;
-    let mut connection = h2::server::handshake(stream)
+    let mut connection = crate::h2_server_builder()
+        .handshake(stream)
         .await
         .map_err(|e| msg(format!("http transport server handshake: {e}")))?;
     let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
