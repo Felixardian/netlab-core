@@ -85,6 +85,22 @@ impl Engine {
         self.service.log_tagged(level, tag, message);
     }
 
+    /// Filter check for lazy log call sites: formatting a
+    /// filtered-out debug line must cost nothing.
+    pub fn log_enabled(&self, level: common::LogLevel) -> bool {
+        self.logger.would_log(level)
+    }
+
+    /// Filter first, format only when emitted.
+    pub fn log_tagged_lazy(
+        &self,
+        level: common::LogLevel,
+        tag: &str,
+        message: impl FnOnce() -> String,
+    ) {
+        self.logger.log_tagged_lazy(level, tag, message);
+    }
+
     pub fn inbound_log_tag(&self, tag: &str) -> String {
         self.service.inbound_log_tag(tag)
     }

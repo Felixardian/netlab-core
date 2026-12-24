@@ -58,6 +58,16 @@
 //! so a silently dead session is closed instead of being
 //! reused from the idle pool.
 //!
+//! Deviation (explicit): the idle pool is capped
+//! (`MAX_IDLE_SESSIONS`, or `min_idle_session` when larger).
+//! Official sing-anytls pools without a cap and only expires
+//! sessions past the idle timeout, so repeated concurrency
+//! waves inside one timeout window accumulate idle TLS
+//! sessions (each heartbeat-kept) without bound. Excess
+//! idle sessions are closed oldest-first on release; a
+//! session still carrying streams is never closed by the
+//! cap, it is simply not pooled until a later release.
+//!
 //! Deviation (explicit): fresh-session establishment is
 //! single-flighted through `common::SessionDialGate` with
 //! bounded failure backoff — concurrent dials on an empty
@@ -126,6 +136,10 @@ const STREAM_STALL_GRACE_MS: u64 = 30_000;
 /// ack-wait; official sing-anytls returns the stream without
 /// waiting at all and surfaces refusal as stream EOF).
 const ACK_WAIT_MS: u64 = 300;
+/// Idle-pool cap (see module docs). One session multiplexes
+/// every stream, so a handful of spares covers concurrency
+/// waves; more only pin sockets and heartbeat traffic.
+const MAX_IDLE_SESSIONS: usize = 8;
 
 const DEFAULT_SCHEME: &str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
 
@@ -329,10 +343,43 @@ impl AnyTlsClient {
             session.close();
             return;
         }
+        let cap = MAX_IDLE_SESSIONS.max(self.params.min_idle_session.max(0) as usize);
         let mut idle = self.idle.lock().unwrap();
-        if !idle.iter().any(|(_, s)| Arc::ptr_eq(s, &session)) {
-            idle.push((Instant::now(), session));
+        if idle.iter().any(|(_, s)| Arc::ptr_eq(s, &session)) {
+            // Already pooled (release runs per stream end):
+            // refresh its idle timestamp instead of keeping
+            // the first release time, which made a busy
+            // session look idle-expired.
+            for entry in idle.iter_mut() {
+                if Arc::ptr_eq(&entry.1, &session) {
+                    entry.0 = Instant::now();
+                }
+            }
+            return;
         }
+        if idle.len() >= cap {
+            // Evict the oldest session that carries no
+            // streams; never close a busy session for the
+            // cap. If every pooled session is busy, this
+            // session is not pooled (a later stream-end
+            // release retries) unless it is itself idle, in
+            // which case it is closed rather than growing
+            // the pool past the cap.
+            match idle.iter().position(|(_, s)| !s.has_streams()) {
+                Some(index) => {
+                    let (_, evicted) = idle.remove(index);
+                    evicted.close();
+                }
+                None => {
+                    drop(idle);
+                    if !session.has_streams() {
+                        session.close();
+                    }
+                    return;
+                }
+            }
+        }
+        idle.push((Instant::now(), session));
     }
 
     pub fn new_session(self: &Arc<Self>, stream: BoxStream) -> Arc<Session> {
@@ -1667,6 +1714,30 @@ mod tests {
         let (reused, _idle_for) = client.take_idle().expect("live idle session reused");
         assert!(Arc::ptr_eq(&reused, &session));
         session.close();
+    }
+
+    #[tokio::test]
+    async fn idle_pool_is_capped_oldest_evicted() {
+        let client = client();
+        let mut peers = Vec::new();
+        let mut sessions = Vec::new();
+        for _ in 0..(MAX_IDLE_SESSIONS + 4) {
+            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+            peers.push(server_side);
+            let session = client.new_session(Box::pin(client_side));
+            session.ever_received.store(true, Ordering::SeqCst);
+            client.release(session.clone());
+            sessions.push(session);
+        }
+        assert_eq!(client.idle.lock().unwrap().len(), MAX_IDLE_SESSIONS);
+        for evicted in &sessions[..4] {
+            assert!(evicted.is_closed(), "oldest idle sessions evicted+closed");
+        }
+        for kept in &sessions[4..] {
+            assert!(!kept.is_closed());
+            kept.close();
+        }
+        drop(peers);
     }
 
     #[tokio::test]

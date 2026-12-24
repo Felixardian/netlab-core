@@ -16,10 +16,21 @@
 //! 256KiB default, see docs/perf-yamux-window-audit.md).
 //!
 //! Pooling: max_connections / min_streams / max_streams follow
-//! sing-mux client.go offer() semantics in simplified form
-//! (least-loaded session reuse; new session when every session is
-//! at max_streams or below min_streams and max_connections allows;
-//! default min_streams=8 when both limits are zero).
+//! sing-mux client.go offer() semantics (least-loaded session
+//! reuse; default min_streams=8 when all three are zero).
+//! Each limit alone means what its name says:
+//! max_connections alone spreads streams over that many
+//! sessions before reusing; min_streams alone opens a new
+//! session once the least-loaded session carries that many
+//! streams; max_streams alone caps streams per session with
+//! unbounded session count. Combined, the pool never exceeds
+//! max_connections: at the cap the least-loaded session is
+//! reused past max_streams (soft overflow) instead of
+//! dialing past the cap or blocking the dial. Negative
+//! values are treated as unset. Session load counts open
+//! streams plus reserved waiter opens, so a concurrent burst
+//! selecting before any stream opens still spreads by the
+//! rules instead of piling onto one session.
 //! Deviation (explicit): new-session establishment is
 //! single-flighted through `common::SessionDialGate` with
 //! bounded failure backoff, so a concurrent burst on an empty
@@ -28,6 +39,12 @@
 //! above, so max_connections/min_streams growth still happens,
 //! just serialized. Stream-open failures are not establishment
 //! failures and never trip the backoff.
+//! Deviation (explicit): a session idle (no open or reserved
+//! streams) for `MUX_SESSION_IDLE_TIMEOUT` is closed and
+//! removed from the pool by a per-session reaper; official
+//! sing-mux keeps pooled sessions until they die. The next
+//! dial after an idle period redials instead of reusing a
+//! connection NAT may have silently dropped.
 //!
 //! UDP-over-mux: stream request flags udp|packet-addr, packets
 //! [socksaddr][len u16][payload] both ways after the status byte
@@ -104,21 +121,67 @@ fn encode_stream_request(target: &Target) -> Vec<u8> {
     out
 }
 
+/// Idle pooled sessions are closed after this long with no
+/// open/reserved streams (see module docs). 90s matches the
+/// Go http Transport idle-connection default.
+pub(super) const MUX_SESSION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 pub struct MuxClient {
     options: MultiplexOptions,
-    sessions: tokio::sync::Mutex<Vec<Arc<Session>>>,
+    sessions: Arc<tokio::sync::Mutex<Vec<Arc<Session>>>>,
     /// Single-flight + failure backoff for new-session
     /// establishment (see module docs).
     dial_gate: common::SessionDialGate<Arc<Session>>,
+    idle_timeout: std::time::Duration,
 }
 
 impl MuxClient {
     pub fn new(options: MultiplexOptions) -> Self {
         Self {
             options,
-            sessions: tokio::sync::Mutex::new(Vec::new()),
+            sessions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             dial_gate: common::SessionDialGate::new(),
+            idle_timeout: MUX_SESSION_IDLE_TIMEOUT,
         }
+    }
+
+    /// Per-session idle reaper: while the session carries
+    /// streams it stays; once idle past the timeout it is
+    /// removed from the pool and closed. Holds only a Weak
+    /// session reference so a dropped client/session is
+    /// never kept alive by its reaper.
+    fn spawn_idle_reaper(&self, session: &Arc<Session>) {
+        if self.idle_timeout.is_zero() {
+            return;
+        }
+        let weak = Arc::downgrade(session);
+        let sessions = self.sessions.clone();
+        let idle_timeout = self.idle_timeout;
+        let tick = (idle_timeout / 4).clamp(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(15),
+        );
+        runtime::spawn_scoped(async move {
+            loop {
+                tokio::time::sleep(tick).await;
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                if session.closed() {
+                    sessions.lock().await.retain(|s| !Arc::ptr_eq(s, &session));
+                    return;
+                }
+                if session.load() > 0 {
+                    session.touch();
+                    continue;
+                }
+                if session.last_active().elapsed() >= idle_timeout {
+                    sessions.lock().await.retain(|s| !Arc::ptr_eq(s, &session));
+                    session.close();
+                    return;
+                }
+            }
+        });
     }
 
     /// Dial `target` through a mux stream. `dial_underlying`
@@ -233,9 +296,11 @@ impl MuxClient {
         Fut: Future<Output = Result<BoxStream, CoreError>>,
     {
         let protocol = protocol_id(&self.options.protocol);
-        let max_connections = self.options.max_connections;
-        let max_streams = self.options.max_streams;
-        let mut min_streams = self.options.min_streams;
+        // Negative limits are unset, never "always new" or
+        // "never reusable".
+        let max_connections = self.options.max_connections.max(0);
+        let max_streams = self.options.max_streams.max(0);
+        let mut min_streams = self.options.min_streams.max(0);
         if max_streams == 0 && max_connections == 0 && min_streams == 0 {
             min_streams = 8;
         }
@@ -244,74 +309,99 @@ impl MuxClient {
         // re-evaluations below do not consume that retry.
         let mut open_failures = 0;
         loop {
-            let (reusable, need_new) = {
+            // Selection reserves a waiter slot on the chosen
+            // session under the pool lock: concurrent dialers
+            // count toward its load before any of them has
+            // opened a stream.
+            let reusable = {
                 let mut sessions = self.sessions.lock().await;
                 sessions.retain(|s| !s.closed());
-                let reusable = sessions
-                    .iter()
-                    .filter(|s| max_streams == 0 || (s.active() as i64) < max_streams)
-                    .min_by_key(|s| s.active())
-                    .cloned();
-                // sing-mux selectSession: brutal always reuses
-                // the single existing session.
-                let need_new = match &reusable {
-                    None => true,
-                    Some(_) if self.options.brutal_enabled => false,
-                    Some(s) => {
-                        (min_streams > 0 && (s.active() as i64) >= min_streams)
-                            && (max_connections == 0 || (sessions.len() as i64) < max_connections)
-                    }
-                };
-                (reusable, need_new)
-            };
-            let session = if need_new {
-                // Single-flight establishment: concurrent
-                // callers that all decided need_new share one
-                // underlying dial. The leader pools its session
-                // before publishing, so followers re-evaluate
-                // the pooling rules against the updated pool
-                // (reuse it, or grow another session when
-                // min_streams/max_connections still demand one)
-                // instead of blindly sharing past max_streams.
-                let options = self.options.clone();
-                let sessions = &self.sessions;
-                let dial_ref = &mut dial_underlying;
-                let (session, leader) = self
-                    .dial_gate
-                    .run(move || async move {
-                        let mut underlying = dial_ref().await?;
-                        let underlying_fd = common::box_stream_raw_fd(&underlying);
-                        underlying
-                            .write_all(&encode_request(protocol, options.padding))
-                            .await?;
-                        let underlying = if options.padding {
-                            padding_wrap(underlying)
+                let least = sessions.iter().min_by_key(|s| s.load()).cloned();
+                match least {
+                    None => None,
+                    Some(session) => {
+                        let load = session.load() as i64;
+                        let pool_full =
+                            max_connections > 0 && sessions.len() as i64 >= max_connections;
+                        // sing-mux selectSession: brutal always
+                        // reuses the single existing session.
+                        let reuse = self.options.brutal_enabled
+                            || pool_full
+                            || (min_streams > 0 && load < min_streams)
+                            || (min_streams == 0 && max_streams > 0 && load < max_streams);
+                        // Remaining cases open a new session:
+                        // least-loaded at/above min_streams, at
+                        // max_streams with no min_streams, or
+                        // max_connections alone below the cap
+                        // (spread first, reuse at the cap).
+                        if reuse {
+                            session.reserve();
+                            Some(session)
                         } else {
-                            underlying
-                        };
-                        let session = if protocol == PROTO_H2MUX {
-                            Session::H2(H2Session::new(underlying).await?)
-                        } else {
-                            Session::Frame(FrameSession::new(underlying, protocol))
-                        };
-                        let session = Arc::new(session);
-                        if options.brutal_enabled {
-                            brutal_exchange(&session, &options, underlying_fd)
-                                .await
-                                .map_err(|e| msg(format!("brutal exchange: {e}")))?;
+                            None
                         }
-                        sessions.lock().await.push(session.clone());
-                        Ok(session)
-                    })
-                    .await?;
-                if !leader {
-                    continue;
+                    }
                 }
-                session
-            } else {
-                reusable.unwrap()
             };
-            match session.open().await {
+            let session = match reusable {
+                Some(session) => session,
+                None => {
+                    // Single-flight establishment: concurrent
+                    // callers that all decided to grow share
+                    // one underlying dial. The leader reserves
+                    // its waiter slot and pools its session
+                    // before publishing, so followers
+                    // re-evaluate the pooling rules against
+                    // the updated pool (reuse it counting the
+                    // leader's reservation, or grow another
+                    // session when the rules still demand
+                    // one) instead of blindly sharing past
+                    // max_streams.
+                    let options = self.options.clone();
+                    let sessions = self.sessions.clone();
+                    let dial_ref = &mut dial_underlying;
+                    let (session, leader) = self
+                        .dial_gate
+                        .run(move || async move {
+                            let mut underlying = dial_ref().await?;
+                            let underlying_fd = common::box_stream_raw_fd(&underlying);
+                            underlying
+                                .write_all(&encode_request(protocol, options.padding))
+                                .await?;
+                            let underlying = if options.padding {
+                                padding_wrap(underlying)
+                            } else {
+                                underlying
+                            };
+                            let session = if protocol == PROTO_H2MUX {
+                                Session::H2(H2Session::new(underlying).await?)
+                            } else {
+                                Session::Frame(FrameSession::new(underlying, protocol))
+                            };
+                            let session = Arc::new(session);
+                            if options.brutal_enabled {
+                                if let Err(error) =
+                                    brutal_exchange(&session, &options, underlying_fd).await
+                                {
+                                    session.close();
+                                    return Err(msg(format!("brutal exchange: {error}")));
+                                }
+                            }
+                            session.reserve();
+                            sessions.lock().await.push(session.clone());
+                            Ok(session)
+                        })
+                        .await?;
+                    if !leader {
+                        continue;
+                    }
+                    self.spawn_idle_reaper(&session);
+                    session
+                }
+            };
+            let opened = session.open().await;
+            session.release_reservation();
+            match opened {
                 Ok(stream) => {
                     // Session proved live: clear any
                     // establishment backoff.
@@ -328,7 +418,6 @@ impl MuxClient {
         }
     }
 }
-
 async fn read_socksaddr_stream(
     rd: &mut tokio::io::ReadHalf<BoxStream>,
 ) -> Result<(String, u16), CoreError> {
@@ -1116,5 +1205,282 @@ mod session_gate_tests {
             .unwrap();
         assert!(start.elapsed() < Duration::from_millis(200));
         assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    fn target() -> Target {
+        Target {
+            host: "127.0.0.1".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        }
+    }
+
+    fn echo_handler() -> MuxHandler {
+        Arc::new(|_request, stream| {
+            Box::pin(async move {
+                let (mut rd, mut wr) = tokio::io::split(stream);
+                if wr.write_all(&[0]).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy(&mut rd, &mut wr).await;
+            }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        })
+    }
+
+    async fn dial_held(client: &Arc<MuxClient>, attempts: &Arc<AtomicUsize>) -> BoxStream {
+        let attempts = attempts.clone();
+        client
+            .dial(&target(), move || {
+                let attempts = attempts.clone();
+                let handler = echo_handler();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                    runtime::spawn_scoped(serve_mux_session(
+                        Box::pin(server_side),
+                        false,
+                        None,
+                        handler,
+                    ));
+                    Ok(Box::pin(client_side) as BoxStream)
+                }
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn loads(client: &Arc<MuxClient>) -> Vec<usize> {
+        let mut loads: Vec<usize> = client
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .map(|s| s.load())
+            .collect();
+        loads.sort_unstable();
+        loads
+    }
+
+    fn client_with(options: MultiplexOptions) -> Arc<MuxClient> {
+        Arc::new(MuxClient::new(MultiplexOptions {
+            enabled: true,
+            protocol: "smux".into(),
+            ..options
+        }))
+    }
+
+    /// max_connections alone: spread over that many
+    /// sessions first, then reuse least-loaded. The old
+    /// pool kept a single session forever.
+    #[tokio::test]
+    async fn max_connections_alone_spreads_then_reuses() {
+        let client = client_with(MultiplexOptions {
+            max_connections: 2,
+            ..Default::default()
+        });
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(dial_held(&client, &attempts).await);
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(loads(&client).await, vec![2, 2]);
+        drop(held);
+    }
+
+    /// max_streams + max_connections: the pool cap is hard;
+    /// at the cap the least-loaded session is reused past
+    /// max_streams instead of dialing a third session.
+    #[tokio::test]
+    async fn pool_never_exceeds_max_connections() {
+        let client = client_with(MultiplexOptions {
+            max_connections: 2,
+            max_streams: 1,
+            ..Default::default()
+        });
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(dial_held(&client, &attempts).await);
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(loads(&client).await, vec![2, 2]);
+        drop(held);
+    }
+
+    /// Waiters count toward load: a concurrent burst with
+    /// min_streams=2 spreads over 3 sessions for 6 dials
+    /// instead of piling onto the first session selected
+    /// before any stream opened.
+    #[tokio::test]
+    async fn concurrent_waiters_count_toward_load() {
+        let client = client_with(MultiplexOptions {
+            min_streams: 2,
+            ..Default::default()
+        });
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let client = client.clone();
+            let attempts = attempts.clone();
+            tasks.push(tokio::spawn(async move {
+                let attempts2 = attempts.clone();
+                client
+                    .dial(&target(), move || {
+                        let attempts = attempts2.clone();
+                        let handler = echo_handler();
+                        async move {
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                            runtime::spawn_scoped(serve_mux_session(
+                                Box::pin(server_side),
+                                false,
+                                None,
+                                handler,
+                            ));
+                            Ok(Box::pin(client_side) as BoxStream)
+                        }
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut held = Vec::new();
+        for task in tasks {
+            held.push(task.await.unwrap());
+        }
+        assert_eq!(loads(&client).await, vec![2, 2, 2]);
+        drop(held);
+    }
+
+    /// Idle pooled session is closed and removed; the next
+    /// dial redials instead of reusing it.
+    #[tokio::test]
+    async fn idle_session_closed_and_redialed() {
+        let mut client = MuxClient::new(MultiplexOptions {
+            enabled: true,
+            protocol: "smux".into(),
+            ..Default::default()
+        });
+        client.idle_timeout = Duration::from_millis(150);
+        let client = Arc::new(client);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let stream = dial_held(&client, &attempts).await;
+        assert_eq!(client.sessions.lock().await.len(), 1);
+        drop(stream);
+        let mut reaped = false;
+        for _ in 0..100 {
+            if client.sessions.lock().await.is_empty() {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(reaped, "idle session must be closed and removed");
+        let _stream = dial_held(&client, &attempts).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    /// Yamux client keepalive: pings carry a value, pongs
+    /// keep the session alive, silence for one interval
+    /// closes it.
+    #[tokio::test]
+    async fn yamux_keepalive_closes_silent_peer() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let session = FrameSession::new_with_timers(
+            Box::pin(local),
+            PROTO_YAMUX,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+        );
+        for _ in 0..3 {
+            let mut header = [0u8; 12];
+            tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut header))
+                .await
+                .expect("keepalive ping must arrive")
+                .unwrap();
+            assert_eq!(header[1], 2, "ping frame type");
+            assert_eq!(u16::from_be_bytes([header[2], header[3]]), 1, "ping SYN");
+            let value = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+            peer.write_all(&yamux_ping_frame(false, value))
+                .await
+                .unwrap();
+        }
+        assert!(!session.closed.load(Ordering::Relaxed));
+        // Stop answering: the session must close itself.
+        let mut closed = false;
+        for _ in 0..100 {
+            if session.closed.load(Ordering::Relaxed) {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(closed, "silent yamux peer must be closed by keepalive");
+        drop(peer);
+    }
+
+    /// Yamux server keepalive: same contract inbound; the
+    /// serve task ends when pongs stop.
+    #[tokio::test]
+    async fn yamux_server_keepalive_closes_silent_peer() {
+        let (mut peer, local) = tokio::io::duplex(64 * 1024);
+        let handler = echo_handler();
+        let serve = runtime::spawn_scoped(serve_frame_session_with_keepalive(
+            Box::pin(local),
+            PROTO_YAMUX,
+            handler,
+            Duration::from_millis(50),
+        ));
+        for _ in 0..2 {
+            let mut header = [0u8; 12];
+            tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut header))
+                .await
+                .expect("server keepalive ping must arrive")
+                .unwrap();
+            assert_eq!(header[1], 2, "ping frame type");
+            let value = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+            peer.write_all(&yamux_ping_frame(false, value))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), serve)
+            .await
+            .expect("serve task must end when pongs stop")
+            .unwrap()
+            .unwrap();
+        drop(peer);
+    }
+
+    /// Frame write timeout: a peer that never reads cannot
+    /// block the shared writer forever; the session closes.
+    #[tokio::test]
+    async fn frame_write_timeout_closes_session() {
+        let (_peer, local) = tokio::io::duplex(1024);
+        let session = FrameSession::new_with_timers(
+            Box::pin(local),
+            PROTO_YAMUX,
+            Duration::ZERO,
+            Duration::from_millis(100),
+        );
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            session.write_raw(&vec![0u8; 64 * 1024]),
+        )
+        .await
+        .expect("write must time out, not block forever")
+        .expect_err("write to a stalled peer must fail");
+        assert!(error.to_string().contains("timeout"), "{error}");
+        assert!(session.closed.load(Ordering::Relaxed));
     }
 }

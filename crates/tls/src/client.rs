@@ -5,8 +5,8 @@
 use crate::ech_query::{ech_config_list, resolve_ech_query};
 use crate::fragment::{maybe_fragment, maybe_spoof};
 use crate::verify::{
-    effective_roots, normalize_private_key_der, pem_blocks, read_pem_source, TlsVerifier,
-    VerifierMode,
+    bounded_cache_get, bounded_cache_put, effective_roots, normalize_private_key_der, pem_blocks,
+    pem_source_key, read_pem_source, TlsVerifier, VerifierMode,
 };
 use common::msg;
 use common::BoxStream;
@@ -16,6 +16,48 @@ use std::sync::Arc;
 /// Client certificate chain + PKCS#8 key DER, if configured.
 #[allow(clippy::type_complexity)]
 pub fn client_cert(tls: &TlsOptions) -> Result<Option<(Vec<Vec<u8>>, Vec<u8>)>, CoreError> {
+    // Parsed client certificate/key are cached like custom
+    // roots: path sources re-read only on stamp change.
+    // The key holds the inline material verbatim (already
+    // present in the options); it is never logged.
+    type CertCache =
+        std::sync::Mutex<std::collections::HashMap<Vec<u8>, Option<(Vec<Vec<u8>>, Vec<u8>)>>>;
+    static CACHE: std::sync::OnceLock<CertCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = match (
+        pem_source_key(&tls.client_certificate, &tls.client_certificate_path),
+        pem_source_key(&tls.client_key, &tls.client_key_path),
+    ) {
+        (Some(cert), Some(key)) => {
+            let mut combined = cert;
+            combined.push(0xff);
+            combined.extend_from_slice(&key);
+            Some(combined)
+        }
+        (None, None)
+            if tls.client_certificate.is_empty()
+                && tls.client_certificate_path.is_empty()
+                && tls.client_key.is_empty()
+                && tls.client_key_path.is_empty() =>
+        {
+            Some(vec![b'N'])
+        }
+        _ => None,
+    };
+    if let Some(key) = &key {
+        if let Some(cached) = bounded_cache_get(cache, key) {
+            return Ok(cached);
+        }
+    }
+    let parsed = client_cert_uncached(tls)?;
+    if let Some(key) = key {
+        bounded_cache_put(cache, key, parsed.clone(), 16);
+    }
+    Ok(parsed)
+}
+
+#[allow(clippy::type_complexity)]
+fn client_cert_uncached(tls: &TlsOptions) -> Result<Option<(Vec<Vec<u8>>, Vec<u8>)>, CoreError> {
     let cert_pem = read_pem_source(
         &tls.client_certificate,
         &tls.client_certificate_path,
@@ -414,7 +456,190 @@ pub(crate) fn rustls_cipher_suites(
     Ok(suites)
 }
 
+/// Cache key for one rustls ClientConfig: every TlsOptions
+/// field verbatim (length-prefixed, so no hash collision
+/// can substitute a different config), the server, entry
+/// kind, forced versions, the dialing engine's scope id
+/// (certificate store + NTP clock captured in the
+/// verifier), file stamps for path-based PEM material, and
+/// the identity of the installed root pool when the
+/// verifier will use it (a hot-reloaded store replaces the
+/// Arc, which changes the key). `None` = do not cache
+/// (a path source cannot be stat'ed, or the root pool
+/// cannot be loaded; the uncached build then surfaces the
+/// real error). The key contains inline key material
+/// already present in the options and is never logged.
+fn client_config_cache_key(
+    tls: &TlsOptions,
+    server: &str,
+    force_versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
+    entry: crate::tls_dispatch::EntryKind,
+) -> Option<Vec<u8>> {
+    fn field(key: &mut Vec<u8>, bytes: &[u8]) {
+        key.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        key.extend_from_slice(bytes);
+    }
+    fn text(key: &mut Vec<u8>, value: &str) {
+        field(key, value.as_bytes());
+    }
+    fn flag(key: &mut Vec<u8>, value: bool) {
+        key.push(u8::from(value));
+    }
+    fn list(key: &mut Vec<u8>, values: &[String]) {
+        key.extend_from_slice(&(values.len() as u64).to_be_bytes());
+        for value in values {
+            text(key, value);
+        }
+    }
+    let mut key = Vec::new();
+    key.push(match entry {
+        crate::tls_dispatch::EntryKind::Tcp => 1,
+        crate::tls_dispatch::EntryKind::RustlsConfig => 2,
+    });
+    match force_versions {
+        None => key.push(0),
+        Some(versions) => {
+            key.push(1);
+            key.extend_from_slice(&(versions.len() as u64).to_be_bytes());
+            for version in versions {
+                key.extend_from_slice(&u16::from(version.version).to_be_bytes());
+            }
+        }
+    }
+    text(&mut key, server);
+    let scope_id = runtime::current_engine_scope()
+        .map(|scope| scope.id())
+        .unwrap_or(0);
+    key.extend_from_slice(&scope_id.to_be_bytes());
+    flag(&mut key, tls.enabled);
+    text(&mut key, &tls.engine);
+    flag(&mut key, tls.disable_sni);
+    match &tls.server_name {
+        None => key.push(0),
+        Some(name) => {
+            key.push(1);
+            text(&mut key, name);
+        }
+    }
+    text(&mut key, &tls.certificate_server_name);
+    text(&mut key, &tls.certificate_pin_sha256);
+    flag(&mut key, tls.insecure);
+    list(&mut key, &tls.alpn);
+    text(&mut key, &tls.min_version);
+    text(&mut key, &tls.max_version);
+    list(&mut key, &tls.cipher_suites);
+    list(&mut key, &tls.curve_preferences);
+    list(&mut key, &tls.certificate);
+    text(&mut key, &tls.certificate_path);
+    list(&mut key, &tls.certificate_sha256);
+    list(&mut key, &tls.certificate_public_key_sha256);
+    list(&mut key, &tls.client_certificate);
+    text(&mut key, &tls.client_certificate_path);
+    list(&mut key, &tls.client_key);
+    text(&mut key, &tls.client_key_path);
+    flag(&mut key, tls.fragment);
+    text(&mut key, &tls.fragment_fallback_delay);
+    flag(&mut key, tls.record_fragment);
+    flag(&mut key, tls.disorder_fragment);
+    text(&mut key, &tls.spoof);
+    text(&mut key, &tls.spoof_method);
+    flag(&mut key, tls.kernel_tx);
+    flag(&mut key, tls.kernel_rx);
+    text(&mut key, &tls.handshake_timeout);
+    match &tls.ech {
+        None => key.push(0),
+        Some(ech) => {
+            key.push(1);
+            flag(&mut key, ech.enabled);
+            list(&mut key, &ech.config);
+            text(&mut key, &ech.config_path);
+            text(&mut key, &ech.query_server_name);
+            flag(&mut key, ech.pq_signature_schemes_enabled);
+            flag(&mut key, ech.dynamic_record_sizing_disabled);
+        }
+    }
+    match &tls.utls {
+        None => key.push(0),
+        Some(utls) => {
+            key.push(1);
+            flag(&mut key, utls.enabled);
+            text(&mut key, &utls.fingerprint);
+        }
+    }
+    match &tls.reality {
+        None => key.push(0),
+        Some(reality) => {
+            key.push(1);
+            flag(&mut key, reality.enabled);
+            text(&mut key, &reality.public_key);
+            text(&mut key, &reality.short_id);
+        }
+    }
+    // Path-based PEM material: stamp each source that will
+    // actually be read (inline wins over path).
+    for (inline, path) in [
+        (&tls.certificate, &tls.certificate_path),
+        (&tls.client_certificate, &tls.client_certificate_path),
+        (&tls.client_key, &tls.client_key_path),
+    ] {
+        if inline.is_empty() && !path.is_empty() {
+            field(&mut key, &pem_source_key(inline, path)?);
+        }
+    }
+    if let Some(ech) = tls.ech.as_ref().filter(|ech| ech.enabled) {
+        if ech.config.is_empty() && !ech.config_path.is_empty() {
+            field(&mut key, &pem_source_key(&ech.config, &ech.config_path)?);
+        }
+    }
+    // Root-pool identity when the verifier will consult it:
+    // no pinning, not insecure, no per-outbound custom
+    // roots. Otherwise the pool is irrelevant to the config
+    // and must not be loaded (it may legitimately error).
+    let uses_store_roots = tls.certificate_pin_sha256.is_empty()
+        && tls.certificate_sha256.is_empty()
+        && tls.certificate_public_key_sha256.is_empty()
+        && !tls.insecure
+        && tls.certificate.is_empty()
+        && tls.certificate_path.is_empty();
+    if uses_store_roots {
+        let roots = crate::cert_store::default_roots().ok()?;
+        key.extend_from_slice(&(Arc::as_ptr(&roots) as usize).to_be_bytes());
+        key.extend_from_slice(&(roots.len() as u64).to_be_bytes());
+    }
+    Some(key)
+}
+
+/// `tls_client_config_entry` with a bounded cache: the
+/// config (crypto provider, verifier with its root pool,
+/// client certificate, ECH config) is built once per
+/// distinct options/server/scope instead of on every dial,
+/// and clones share the session-resumption store like a
+/// shared Go `tls.Config`. Callers may mutate their clone
+/// (ALPN, early data) without affecting the cached config.
 fn tls_client_config_entry(
+    tls: &TlsOptions,
+    server: &str,
+    force_versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
+    entry: crate::tls_dispatch::EntryKind,
+) -> Result<rustls::ClientConfig, CoreError> {
+    type ConfigCache =
+        std::sync::Mutex<std::collections::HashMap<Vec<u8>, Arc<rustls::ClientConfig>>>;
+    static CACHE: std::sync::OnceLock<ConfigCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = client_config_cache_key(tls, server, force_versions, entry);
+    if let Some(key) = &key {
+        if let Some(config) = bounded_cache_get(cache, key) {
+            return Ok((*config).clone());
+        }
+    }
+    let config = tls_client_config_build(tls, server, force_versions, entry)?;
+    if let Some(key) = key {
+        bounded_cache_put(cache, key, Arc::new(config.clone()), 64);
+    }
+    Ok(config)
+}
+
+fn tls_client_config_build(
     tls: &TlsOptions,
     server: &str,
     force_versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
@@ -799,4 +1024,90 @@ where
     })?;
     let (raw, _session) = tls_stream.into_inner();
     Ok(raw)
+}
+
+#[cfg(test)]
+mod config_cache_tests {
+    use super::*;
+
+    /// Custom roots from `certificate_path` are read once:
+    /// replacing the file with garbage of the same length
+    /// and restored mtime (same stamp) still serves the
+    /// cached config, while a stamp change rebuilds and
+    /// surfaces the parse error.
+    #[cfg(unix)]
+    #[test]
+    fn client_config_cached_and_custom_roots_not_reread() {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["example.com".to_string()]).unwrap();
+        let pem = certified.cert.pem();
+        let path = std::env::temp_dir().join(format!(
+            "sing-box-tls-config-cache-test-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, &pem).unwrap();
+        let stamp = crate::verify::pem_file_stamp(path.to_str().unwrap()).unwrap();
+        let tls = TlsOptions {
+            enabled: true,
+            certificate_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let first = tls_client_config(&tls, "example.com", None).unwrap();
+        assert!(first.enable_sni);
+        // Same length, same mtime, garbage content: a
+        // re-read would fail to parse, the cache must not.
+        std::fs::write(&path, "x".repeat(pem.len())).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: (stamp.1 / 1_000_000_000) as libc::time_t,
+                tv_nsec: (stamp.1 % 1_000_000_000) as libc::c_long,
+            },
+            libc::timespec {
+                tv_sec: (stamp.1 / 1_000_000_000) as libc::time_t,
+                tv_nsec: (stamp.1 % 1_000_000_000) as libc::c_long,
+            },
+        ];
+        let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            crate::verify::pem_file_stamp(path.to_str().unwrap()).unwrap(),
+            stamp
+        );
+        tls_client_config(&tls, "example.com", None)
+            .expect("cached config served without re-reading custom roots");
+        // Stamp change (different length): rebuild re-reads
+        // and the garbage surfaces as an error.
+        std::fs::write(&path, "garbage").unwrap();
+        assert!(tls_client_config(&tls, "example.com", None).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Different options never share a cached config:
+    /// disable_sni flips enable_sni per config.
+    #[test]
+    fn client_config_cache_key_distinguishes_options() {
+        let mut tls = TlsOptions {
+            enabled: true,
+            insecure: true,
+            ..Default::default()
+        };
+        assert!(
+            tls_client_config(&tls, "example.com", None)
+                .unwrap()
+                .enable_sni
+        );
+        tls.disable_sni = true;
+        assert!(
+            !tls_client_config(&tls, "example.com", None)
+                .unwrap()
+                .enable_sni
+        );
+        tls.disable_sni = false;
+        assert!(
+            tls_client_config(&tls, "example.com", None)
+                .unwrap()
+                .enable_sni
+        );
+    }
 }

@@ -1540,14 +1540,16 @@ impl GroupManager {
             .as_ref()
             .map(|splice| splice.diag_summary())
             .unwrap_or_default();
-        self.log_tagged(
+        self.log_tagged_lazy(
             common::LogLevel::Debug,
             &self.host().outbound_log_tag(member),
-            format!(
-                "urltest probe diag {} attempt={attempt} phase=done class=ok {} {vision}",
-                member_descriptor(self, member),
-                marks.lock().unwrap().summary()
-            ),
+            || {
+                format!(
+                    "urltest probe diag {} attempt={attempt} phase=done class=ok {} {vision}",
+                    member_descriptor(self, member),
+                    marks.lock().unwrap().summary()
+                )
+            },
         );
         if total_ms >= 500 {
             self.log_tagged(

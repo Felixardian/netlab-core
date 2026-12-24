@@ -86,9 +86,111 @@ pub(super) async fn serve_frame_session(
     protocol: u8,
     handler: MuxHandler,
 ) -> Result<(), CoreError> {
-    let (mut rd, wr) = tokio::io::split(stream);
+    serve_frame_session_with_keepalive(stream, protocol, handler, YAMUX_KEEPALIVE_INTERVAL).await
+}
+
+/// Server yamux keepalive (hashicorp/yamux DefaultConfig):
+/// ping every interval, close the session when no pong
+/// arrives within one interval, so a silently dead inbound
+/// connection (and its handler streams) does not linger
+/// forever. Smux has no ping/pong contract here and is
+/// left to write timeouts and the peer closing.
+pub(super) async fn serve_frame_session_with_keepalive(
+    stream: BoxStream,
+    protocol: u8,
+    handler: MuxHandler,
+    keepalive_interval: std::time::Duration,
+) -> Result<(), CoreError> {
+    let (rd, wr) = tokio::io::split(stream);
     let writer: FrameWriter = Arc::new(tokio::sync::Mutex::new(wr));
+    let pong_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let streams: Arc<Mutex<FrameStreams>> = Arc::new(Mutex::new(HashMap::new()));
+    if protocol != PROTO_YAMUX || keepalive_interval.is_zero() {
+        return serve_frame_session_inner(rd, writer, protocol, handler, pong_seq, streams).await;
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let (dead_tx, mut dead_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let writer = writer.clone();
+        let pong_seq = pong_seq.clone();
+        let done = done.clone();
+        runtime::spawn_scoped(async move {
+            let mut value = 0u32;
+            let mut awaiting_pong: Option<u64> = None;
+            loop {
+                tokio::time::sleep(keepalive_interval).await;
+                if done.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(pongs_before) = awaiting_pong {
+                    if pong_seq.load(Ordering::Relaxed) == pongs_before {
+                        let _ = dead_tx.send(());
+                        return;
+                    }
+                }
+                value = value.wrapping_add(1);
+                awaiting_pong = Some(pong_seq.load(Ordering::Relaxed));
+                if write_frame_writer(&writer, &yamux_ping_frame(true, value), FRAME_WRITE_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    let _ = dead_tx.send(());
+                    return;
+                }
+            }
+        });
+    }
+    let mut inner = runtime::spawn_scoped(serve_frame_session_inner(
+        rd,
+        writer.clone(),
+        protocol,
+        handler,
+        pong_seq,
+        streams.clone(),
+    ));
+    let result = tokio::select! {
+        joined = &mut inner => match joined {
+            Ok(result) => result,
+            Err(_) => Ok(()),
+        },
+        _ = &mut dead_rx => {
+            // Peer silently dead: abort the reader (blocked
+            // on a silent underlay), wake window-blocked
+            // writers and drop queue senders (the inner
+            // teardown cannot run once aborted), and shut
+            // the writer so handler streams see the end.
+            inner.abort();
+            let entries: Vec<_> = streams
+                .lock()
+                .unwrap()
+                .drain()
+                .map(|(_, handles)| handles)
+                .collect();
+            for handles in entries {
+                handles.send_window.close();
+            }
+            if let Ok(mut guard) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), writer.lock()).await
+            {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), guard.shutdown())
+                        .await;
+            }
+            Ok(())
+        }
+    };
+    done.store(true, Ordering::Relaxed);
+    result
+}
+
+async fn serve_frame_session_inner(
+    mut rd: tokio::io::ReadHalf<BoxStream>,
+    writer: FrameWriter,
+    protocol: u8,
+    handler: MuxHandler,
+    pong_seq: Arc<std::sync::atomic::AtomicU64>,
+    streams: Arc<Mutex<FrameStreams>>,
+) -> Result<(), CoreError> {
     let session_budget = Arc::new(tokio::sync::Semaphore::new(MUX_SESSION_QUEUE_BYTES));
     'session: loop {
         let frame = if protocol == PROTO_SMUX {
@@ -169,14 +271,20 @@ pub(super) async fn serve_frame_session(
                 };
                 handles.send_window.grant(length as i64);
             }
-            FrameKind::Ping => {
+            FrameKind::Ping { syn, value } => {
                 if protocol == PROTO_YAMUX {
-                    let mut header = vec![0u8, 2];
-                    header.extend_from_slice(&2u16.to_be_bytes());
-                    header.extend_from_slice(&0u32.to_be_bytes());
-                    header.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                    let mut guard = writer.lock().await;
-                    let _ = guard.write_all(&header).await;
+                    if syn {
+                        // Echo the ping value verbatim; the
+                        // old reply always carried 0.
+                        let _ = write_frame_writer(
+                            &writer,
+                            &yamux_ping_frame(false, value),
+                            FRAME_WRITE_TIMEOUT,
+                        )
+                        .await;
+                    } else {
+                        pong_seq.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             FrameKind::Other => {
@@ -275,8 +383,10 @@ pub(super) async fn spawn_mux_server_stream(
                             frame.extend_from_slice(payload);
                             frame
                         };
-                        let mut guard = write_writer.lock().await;
-                        if guard.write_all(&frame).await.is_err() {
+                        if write_frame_writer(&write_writer, &frame, FRAME_WRITE_TIMEOUT)
+                            .await
+                            .is_err()
+                        {
                             failed = true;
                             break;
                         }
@@ -300,8 +410,7 @@ pub(super) async fn spawn_mux_server_stream(
             frame.extend_from_slice(&0u32.to_be_bytes());
             frame
         };
-        let mut guard = write_writer.lock().await;
-        let _ = guard.write_all(&fin).await;
+        let _ = write_frame_writer(&write_writer, &fin, FRAME_WRITE_TIMEOUT).await;
     });
     spawn_frame_consumer(
         rx,
@@ -322,8 +431,7 @@ pub(super) async fn spawn_mux_server_stream(
         header.extend_from_slice(&2u16.to_be_bytes());
         header.extend_from_slice(&stream_id.to_be_bytes());
         header.extend_from_slice(&YAMUX_WINDOW_DELTA.to_be_bytes());
-        let mut guard = writer.lock().await;
-        let _ = guard.write_all(&header).await;
+        let _ = write_frame_writer(writer, &header, FRAME_WRITE_TIMEOUT).await;
     }
     handles
 }
@@ -332,11 +440,44 @@ pub(super) async fn serve_h2_session(
     stream: BoxStream,
     handler: MuxHandler,
 ) -> Result<(), CoreError> {
+    serve_h2_session_with_idle(stream, handler, common::H2_SERVER_IDLE_TIMEOUT).await
+}
+
+async fn serve_h2_session_with_idle(
+    stream: BoxStream,
+    handler: MuxHandler,
+    idle_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
     let mut connection = crate::h2_server_builder()
         .handshake(stream)
         .await
         .map_err(|e| msg(format!("h2mux server handshake: {e}")))?;
-    while let Some(request) = connection.accept().await {
+    // Idle close: no active streams and no new stream for
+    // the timeout ends the session (common::
+    // H2_SERVER_IDLE_TIMEOUT). The accept future is
+    // cancel-safe to poll with a tick timeout, as the
+    // grpc/http serve loops already rely on.
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut idle_since = std::time::Instant::now();
+    let tick = (idle_timeout / 4).clamp(
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_secs(30),
+    );
+    loop {
+        let accepted = tokio::time::timeout(tick, connection.accept()).await;
+        let request = match accepted {
+            Err(_) => {
+                if active.load(Ordering::Relaxed) > 0 {
+                    idle_since = std::time::Instant::now();
+                } else if idle_since.elapsed() >= idle_timeout {
+                    return Ok(());
+                }
+                continue;
+            }
+            Ok(None) => break,
+            Ok(Some(request)) => request,
+        };
+        idle_since = std::time::Instant::now();
         let Ok((_request, mut respond)) = request else {
             break;
         };
@@ -385,7 +526,12 @@ pub(super) async fn serve_h2_session(
             let _ = app_wr.shutdown().await;
         });
         let handler = handler.clone();
-        runtime::spawn_scoped(dispatch_mux_stream(Box::pin(app), handler));
+        active.fetch_add(1, Ordering::Relaxed);
+        let active = active.clone();
+        runtime::spawn_scoped(async move {
+            dispatch_mux_stream(Box::pin(app), handler).await;
+            active.fetch_sub(1, Ordering::Relaxed);
+        });
     }
     Ok(())
 }

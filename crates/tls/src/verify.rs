@@ -93,22 +93,106 @@ pub(crate) fn read_pem_source(
     Ok(None)
 }
 
+/// File stamp for cache keys: (length, mtime nanos). A
+/// path-based PEM source is re-read only when its stamp
+/// changes — the same mtime/size trade-off the top-level
+/// certificate store watcher makes. `None` when the file
+/// cannot be stat'ed (callers then bypass caches so the
+/// real read error surfaces unchanged).
+pub(crate) fn pem_file_stamp(path: &str) -> Option<(u64, u128)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((metadata.len(), modified))
+}
+
+/// Cache key for one PEM source: inline content verbatim,
+/// or path + file stamp. `None` = do not cache (unset, or
+/// path cannot be stat'ed).
+pub(crate) fn pem_source_key(inline: &[String], path: &str) -> Option<Vec<u8>> {
+    if !inline.is_empty() {
+        let mut key = vec![b'I'];
+        for part in inline {
+            key.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            key.extend_from_slice(part.as_bytes());
+        }
+        return Some(key);
+    }
+    if path.is_empty() {
+        return None;
+    }
+    let (len, modified) = pem_file_stamp(path)?;
+    let mut key = vec![b'P'];
+    key.extend_from_slice(path.as_bytes());
+    key.extend_from_slice(&len.to_be_bytes());
+    key.extend_from_slice(&modified.to_be_bytes());
+    Some(key)
+}
+
+/// Bounded cache shared by custom-roots / client-cert
+/// parsing: clear-all when full (entries are few per
+/// process; correctness never depends on retention).
+pub(crate) fn bounded_cache_get<V: Clone>(
+    cache: &std::sync::Mutex<std::collections::HashMap<Vec<u8>, V>>,
+    key: &[u8],
+) -> Option<V> {
+    cache.lock().unwrap().get(key).cloned()
+}
+
+pub(crate) fn bounded_cache_put<V>(
+    cache: &std::sync::Mutex<std::collections::HashMap<Vec<u8>, V>>,
+    key: Vec<u8>,
+    value: V,
+    capacity: usize,
+) {
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= capacity && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
+
 /// Per-outbound custom roots DER (certificate/
 /// certificate_path); `None` when unset. Official
 /// `common/tls/std_client.go`: a per-outbound certificate
 /// replaces the root pool entirely, otherwise the top-level
 /// `certificate` store pool applies (RootPoolFromContext).
+/// Parsed roots are cached: a `certificate_path` file is
+/// not re-read and re-parsed on every dial, only when its
+/// stamp changes.
 pub fn custom_roots(tls: &TlsOptions) -> Result<Option<Vec<Vec<u8>>>, CoreError> {
-    match read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")? {
-        Some(pem) => {
-            let blocks = pem_blocks(&pem, "CERTIFICATE");
-            if blocks.is_empty() {
-                return Err(msg(format!("tls: failed to parse certificate:\n\n{pem}")));
-            }
-            Ok(Some(blocks))
-        }
-        None => Ok(None),
+    Ok(custom_roots_arc(tls)?.map(|roots| (*roots).clone()))
+}
+
+/// `custom_roots` returning the shared cached pool.
+pub(crate) fn custom_roots_arc(tls: &TlsOptions) -> Result<Option<Arc<Vec<Vec<u8>>>>, CoreError> {
+    if tls.certificate.is_empty() && tls.certificate_path.is_empty() {
+        return Ok(None);
     }
+    type RootsCache = std::sync::Mutex<std::collections::HashMap<Vec<u8>, Arc<Vec<Vec<u8>>>>>;
+    static CACHE: std::sync::OnceLock<RootsCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = pem_source_key(&tls.certificate, &tls.certificate_path);
+    if let Some(key) = &key {
+        if let Some(roots) = bounded_cache_get(cache, key) {
+            return Ok(Some(roots));
+        }
+    }
+    let pem = read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")?
+        .expect("custom roots source checked above");
+    let blocks = pem_blocks(&pem, "CERTIFICATE");
+    if blocks.is_empty() {
+        return Err(msg(format!("tls: failed to parse certificate:\n\n{pem}")));
+    }
+    let roots = Arc::new(blocks);
+    if let Some(key) = key {
+        bounded_cache_put(cache, key, roots.clone(), 16);
+    }
+    Ok(Some(roots))
 }
 
 /// Effective root DER list for one TLS client: per-outbound
@@ -118,8 +202,8 @@ pub fn custom_roots(tls: &TlsOptions) -> Result<Option<Vec<Vec<u8>>>, CoreError>
 /// empty list is a real empty pool (`store: none` with no
 /// custom roots), never a fallback to Mozilla roots.
 pub fn effective_roots(tls: &TlsOptions) -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
-    match custom_roots(tls)? {
-        Some(roots) => Ok(Arc::new(roots)),
+    match custom_roots_arc(tls)? {
+        Some(roots) => Ok(roots),
         None => crate::cert_store::default_roots(),
     }
 }

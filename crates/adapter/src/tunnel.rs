@@ -214,6 +214,18 @@ pub trait TunnelContext: Send + Sync {
     fn logger(&self) -> Arc<common::Logger>;
     /// Tagged log point (logFactory.NewLogger(tag)).
     fn log_tagged(&self, level: LogLevel, tag: &str, message: String);
+    /// True when an entry at `level` would be emitted
+    /// somewhere; lazy call sites check before formatting.
+    fn log_enabled(&self, level: LogLevel) -> bool {
+        let _ = level;
+        true
+    }
+    /// Filter first, format only when emitted.
+    fn log_tagged_lazy(&self, level: LogLevel, tag: &str, message: &dyn Fn() -> String) {
+        if self.log_enabled(level) {
+            self.log_tagged(level, tag, message());
+        }
+    }
     /// Outbound logger tag (`outbound/<type>[<tag>]` form,
     /// provider-dynamic nodes included).
     fn outbound_log_tag(&self, tag: &str) -> String;

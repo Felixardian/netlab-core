@@ -556,7 +556,7 @@ pub(super) async fn serve_rpc_stream<R, W>(
             Ok(Some(frame)) => frame,
             Ok(None) => return,
             Err(error) => {
-                shared.log(LogLevel::Debug, format!("rpc stream closed: {error}"));
+                shared.log_lazy(LogLevel::Debug, || format!("rpc stream closed: {error}"));
                 return;
             }
         };
@@ -682,7 +682,7 @@ pub(super) async fn drain_control_stream<R: AsyncRead + Unpin>(shared: Arc<Share
                 return;
             }
             Err(error) => {
-                shared.log(LogLevel::Debug, format!("control stream error: {error}"));
+                shared.log_lazy(LogLevel::Debug, || format!("control stream error: {error}"));
                 return;
             }
         }

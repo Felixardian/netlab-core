@@ -415,11 +415,9 @@ impl DnsRouter {
                                     RESPONSE_REJECTED | RESPONSE_REJECTED_CACHED
                                 ) =>
                         {
-                            self.log_tagged(
-                                common::LogLevel::Debug,
-                                "dns",
-                                format!("response rejected for {} via rule[{idx}]", question.name),
-                            );
+                            self.log_tagged_lazy(common::LogLevel::Debug, "dns", || {
+                                format!("response rejected for {} via rule[{idx}]", question.name)
+                            });
                             idx += 1;
                             continue;
                         }
@@ -511,17 +509,15 @@ impl DnsRouter {
                     }
                 }
             }
-            engine.log_tagged(
-                common::LogLevel::Debug,
-                "dns",
+            engine.log_tagged_lazy(common::LogLevel::Debug, "dns", || {
                 format!(
                     "exchange success for {} via server[{}] rcode={} answers={}",
                     query.questions.first().map_or("", |q| q.name.as_str()),
                     server.as_deref().unwrap_or("local"),
                     response.rcode(),
                     response.answers.len()
-                ),
-            );
+                )
+            });
             if server.is_none() && qtype == TYPE_HTTPS {
                 // No-servers local fallback bypasses
                 // exchange_via (and its cache), so apply the

@@ -933,10 +933,10 @@ async fn system_accept_loop(
             session.map(|tuple| (tuple, pending))
         };
         let Some(((src, dst), pending)) = session else {
-            engine.log_tagged(
+            engine.log_tagged_lazy(
                 common::LogLevel::Debug,
                 &common::instance_log_tag("inbound", "tun", &tag),
-                format!("tun[{tag}] system stack: unknown session with port {nat_port}"),
+                &|| format!("tun[{tag}] system stack: unknown session with port {nat_port}"),
             );
             continue;
         };

@@ -639,11 +639,38 @@ pub(super) async fn serve_tcp_connection(
         let mut builder = h2::server::Builder::new();
         builder.enable_connect_protocol();
         apply_h2_tuning_server(&mut builder, &options.quic);
+        if options.quic.max_concurrent_streams <= 0 {
+            // Explicit QUIC-option tuning wins above; unset
+            // gets the inbound cap instead of the h2 crate's
+            // unlimited default.
+            builder.max_concurrent_streams(common::H2_SERVER_MAX_CONCURRENT_STREAMS);
+        }
         let mut connection = builder
             .handshake(tls_stream)
             .await
             .map_err(|e| msg(format!("masque-server h2: {e}")))?;
-        while let Some(request) = connection.accept().await {
+        // Idle close: no active connect-ip sessions and no
+        // new stream for the timeout ends the connection
+        // (common::H2_SERVER_IDLE_TIMEOUT).
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut idle_since = std::time::Instant::now();
+        loop {
+            let request =
+                match tokio::time::timeout(std::time::Duration::from_secs(30), connection.accept())
+                    .await
+                {
+                    Err(_) => {
+                        if active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                            idle_since = std::time::Instant::now();
+                        } else if idle_since.elapsed() >= common::H2_SERVER_IDLE_TIMEOUT {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(request)) => request,
+                };
+            idle_since = std::time::Instant::now();
             let (request, mut respond) =
                 request.map_err(|e| msg(format!("masque-server h2 accept: {e}")))?;
             let protocol_ok = request
@@ -712,6 +739,8 @@ pub(super) async fn serve_tcp_connection(
             let inner_tx = inner_tx.clone();
             let sessions = sessions.clone();
             let assigned = assigned.clone();
+            active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let active = active.clone();
             runtime::spawn_scoped(async move {
                 serve_tcp_session(
                     &options,
@@ -724,6 +753,7 @@ pub(super) async fn serve_tcp_connection(
                     inbound_rx,
                 )
                 .await;
+                active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             });
         }
         return Ok(());

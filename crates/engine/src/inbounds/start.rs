@@ -927,10 +927,10 @@ impl Engine {
                         )
                         .await
                         {
-                            engine.log_tagged(
+                            engine.log_tagged_lazy(
                                 common::LogLevel::Debug,
                                 &engine.inbound_log_tag(&tag),
-                                format!("auto_redirect[{tag}] tcp {target} ended: {error}"),
+                                || format!("auto_redirect[{tag}] tcp {target} ended: {error}"),
                             );
                         }
                     });

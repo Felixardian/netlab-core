@@ -168,6 +168,10 @@ impl adapter::HttpClientContext for Engine {
         Engine::log_tagged(self, level, tag, message);
     }
 
+    fn log_enabled(&self, level: common::LogLevel) -> bool {
+        Engine::log_enabled(self, level)
+    }
+
     fn resolve_domain<'a>(
         &'a self,
         host: &'a str,

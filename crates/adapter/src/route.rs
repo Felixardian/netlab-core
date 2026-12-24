@@ -366,6 +366,18 @@ pub trait RouteContext: Send + Sync {
     fn scope(&self) -> runtime::EngineScope;
     /// Tagged log point (logFactory.NewLogger(tag)).
     fn log_tagged(&self, level: common::LogLevel, tag: &str, message: String);
+    /// True when an entry at `level` would be emitted
+    /// somewhere; lazy call sites check before formatting.
+    fn log_enabled(&self, level: common::LogLevel) -> bool {
+        let _ = level;
+        true
+    }
+    /// Filter first, format only when emitted.
+    fn log_tagged_lazy(&self, level: common::LogLevel, tag: &str, message: &dyn Fn() -> String) {
+        if self.log_enabled(level) {
+            self.log_tagged(level, tag, message());
+        }
+    }
     /// FakeIP reverse mapping (route/route.go metadata
     /// rewrite): the domain a fake address was allocated
     /// for, if any.

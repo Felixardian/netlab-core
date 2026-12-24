@@ -366,9 +366,9 @@ impl TunnelManager {
         let destination = match self.flow_destination(request, &target, &leaf).await {
             Ok(destination) => destination,
             Err(error) => {
-                self.log_tagged(
+                self.log_tagged_lazy(
                     common::LogLevel::Debug, &self.host().outbound_log_tag(&leaf),
-                    format!(
+                    || format!(
                         "pre-match flow destination {}:{} via {leaf} unresolved ({error}), accepting to L4",
                         target.host, target.port
                     ),

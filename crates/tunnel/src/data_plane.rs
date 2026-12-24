@@ -82,10 +82,14 @@ impl TunnelManager {
         if host.is_plain_direct(&leaf) {
             crate::ping::icmp_echo(src, dst, identifier, sequence, payload).await
         } else {
-            self.log_tagged(
+            self.log_tagged_lazy(
                 common::LogLevel::Debug,
                 &host.outbound_log_tag(&leaf),
-                format!("icmp echo {dst} via outbound {leaf}: not carried (direct only), dropped"),
+                || {
+                    format!(
+                        "icmp echo {dst} via outbound {leaf}: not carried (direct only), dropped"
+                    )
+                },
             );
             Ok(None)
         }

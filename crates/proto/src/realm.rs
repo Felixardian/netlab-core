@@ -711,10 +711,10 @@ async fn event_stream_loop(
     loop {
         let session_id = state.session_id.lock().unwrap().clone();
         if session_id.is_empty() {
-            engine.log_tagged(
+            engine.log_tagged_lazy(
                 LogLevel::Debug,
                 &common::instance_log_tag("inbound", "hysteria2", &tag),
-                format!("hysteria2 inbound[{tag}] no session ID, deferring event stream"),
+                &|| format!("hysteria2 inbound[{tag}] no session ID, deferring event stream"),
             );
         } else {
             match control.events(&realm.realm_id, &session_id).await {
