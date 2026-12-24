@@ -167,6 +167,8 @@ impl CacheFile {
             state: Mutex::new(CacheState {
                 root,
                 txid,
+                root_gen: 0,
+                committed_gen: 0,
                 pending: PendingWrites::default(),
                 writing: None,
                 fakeip_range4: None,
@@ -176,6 +178,7 @@ impl CacheFile {
                 last_written,
             }),
             flush_lock: Mutex::new(()),
+            commit_lock: Mutex::new(()),
             flush_notify: Arc::new(tokio::sync::Notify::new()),
             logger,
             lock_file: Mutex::new(lock_file),
@@ -241,7 +244,41 @@ impl CacheFile {
         }
     }
 
+    /// Synchronous save for the infrequent cache mutations
+    /// (mode/selection/subscription/...): caller holds the
+    /// state lock and has already mutated the root. The
+    /// fakeip/dns/rdrc hot path never comes here; it queues
+    /// pending entries and flush() commits outside the
+    /// state lock.
     pub(crate) fn save_locked(&self, state: &mut CacheState) -> Result<(), CoreError> {
+        state.root_gen += 1;
+        let gen = state.root_gen;
+        let _commit_guard = self.commit_lock.lock().unwrap();
+        let outcome = self.commit_snapshot(&state.root, state.last_written)?;
+        if outcome.corrupted {
+            // resetDB dropped the tree; mirror it in memory
+            // (the triggering write is lost, like upstream's
+            // failed batch).
+            state.root = crate::bbolt::Bucket::default();
+            state.pending = PendingWrites::default();
+            state.writing = None;
+        }
+        state.txid = outcome.txid;
+        state.last_written = Some(outcome.fingerprint);
+        state.committed_gen = state.committed_gen.max(gen);
+        Ok(())
+    }
+
+    /// Whole-DB commit of a root snapshot: damage check,
+    /// plan_commit formatting, apply + fsync. Caller must
+    /// hold commit_lock; must NOT need the state lock
+    /// (flush() calls this after dropping it, so the
+    /// formatting/commit/fsync never blocks enqueue).
+    pub(crate) fn commit_snapshot(
+        &self,
+        root: &crate::bbolt::Bucket,
+        last_written: Option<(u64, u64)>,
+    ) -> Result<CommitOutcome, CoreError> {
         if let Some(parent) = std::path::Path::new(&self.path).parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -261,14 +298,16 @@ impl CacheFile {
         // write is lost, like upstream's failed batch). A
         // changed-but-valid image (or a deleted/replaced
         // file) only reopens the path and keeps the tree.
-        if let Some(expected) = state.last_written {
+        let mut corrupted = false;
+        if let Some(expected) = last_written {
             match self.detect_runtime_damage(&guard, expected) {
                 RuntimeDamage::None => {}
                 RuntimeDamage::Corrupted(error) => {
-                    self.reset_db(state, &mut guard, Some(&error))?;
+                    self.reset_file(&mut guard, Some(&error))?;
+                    corrupted = true;
                 }
                 RuntimeDamage::Replaced => {
-                    self.reset_db(state, &mut guard, None)?;
+                    self.reset_file(&mut guard, None)?;
                 }
             }
         }
@@ -282,24 +321,25 @@ impl CacheFile {
         // elsewhere. Renaming a tmp file over the path
         // would replace the locked inode and silently drop
         // the lifetime lock, so writes stay on this handle.
+        let empty = crate::bbolt::Bucket::default();
+        let root = if corrupted { &empty } else { root };
         let previous = std::fs::read(&self.path).ok().filter(|b| !b.is_empty());
-        let plan = crate::bbolt::plan_commit(previous.as_deref(), &state.root);
-        let result = match guard.as_mut() {
-            Some(file) => {
-                apply_commit(file, &plan).map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
-            }
+        let plan = crate::bbolt::plan_commit(previous.as_deref(), root);
+        match guard.as_mut() {
+            Some(file) => apply_commit(file, &plan)
+                .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?,
             None => {
                 let tmp = format!("{}.tmp", self.path);
                 std::fs::write(&tmp, &plan.image)
                     .and_then(|_| std::fs::rename(&tmp, &self.path))
-                    .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
+                    .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?
             }
-        };
-        if result.is_ok() {
-            state.txid = plan.txid;
-            state.last_written = Some(cache_fingerprint(&plan.image));
         }
-        result
+        Ok(CommitOutcome {
+            txid: plan.txid,
+            fingerprint: cache_fingerprint(&plan.image),
+            corrupted,
+        })
     }
 
     fn detect_runtime_damage(
@@ -344,15 +384,14 @@ impl CacheFile {
         }
     }
 
-    /// cache.go resetDB: close, remove the file and reopen
-    /// it under the lifetime flock. With `corruption` the
-    /// in-memory tree and pending writes are dropped (the
-    /// database resets empty); without it (deleted/replaced
-    /// path) the tree is kept and the caller's save rewrites
-    /// it into the fresh file.
-    fn reset_db(
+    /// cache.go resetDB file half: close, remove the file
+    /// and reopen it under the lifetime flock. The caller
+    /// drops the in-memory tree itself when `corruption`
+    /// is set (CommitOutcome::corrupted); without it
+    /// (deleted/replaced path) the tree is kept and the
+    /// caller's commit rewrites it into the fresh file.
+    fn reset_file(
         &self,
-        state: &mut CacheState,
         guard: &mut Option<std::fs::File>,
         corruption: Option<&str>,
     ) -> Result<(), CoreError> {
@@ -362,10 +401,6 @@ impl CacheFile {
                 "cache-file",
                 format!("database corrupted: {error}: resetting"),
             );
-            state.root = crate::bbolt::Bucket::default();
-            state.pending = PendingWrites::default();
-            state.writing = None;
-            state.txid = 0;
         }
         // Close first so the flock is released and removal
         // also works on non-unix.
@@ -389,7 +424,6 @@ impl CacheFile {
             )));
         }
         *guard = Some(file);
-        state.last_written = None;
         Ok(())
     }
 
@@ -410,6 +444,14 @@ impl CacheFile {
         let state = self.state.lock().unwrap();
         f(self, &state.root)
     }
+}
+
+pub(crate) struct CommitOutcome {
+    pub(crate) txid: u64,
+    pub(crate) fingerprint: (u64, u64),
+    /// On-disk image was corrupted and reset empty; the
+    /// caller must drop its in-memory tree to match.
+    pub(crate) corrupted: bool,
 }
 
 enum RuntimeDamage {

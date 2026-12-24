@@ -20,7 +20,7 @@ use crate::context::BoxFuture;
 use crate::endpoint::Endpoint;
 use crate::outbound::PacketConn;
 use common::{BoxStream, CoreError, LogLevel, RejectMethod, Target, UdpAddr};
-use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -171,10 +171,13 @@ pub trait DnsContext: Send + Sync {
         _raw_message: &dyn Fn() -> Vec<u8>,
     ) {
     }
-    /// Persistent cache file: store the fakeip mapping
-    /// snapshot (store_fakeip bucket), produced lazily only
-    /// when store_fakeip is configured.
-    fn cache_store_fakeip(&self, _snapshot: &dyn Fn() -> (HashMap<String, String>, u32, u128)) {}
+    /// Persistent cache file: queue one newly allocated
+    /// fakeip mapping (store_fakeip bucket) for the batched
+    /// incremental flush. Called only on a new allocation,
+    /// never on a hit; `next4`/`next6` are the allocation
+    /// counters after this allocation (metadata current
+    /// addresses). Default: no cache file configured.
+    fn cache_store_fakeip_entry(&self, _domain: &str, _ip: IpAddr, _next4: u32, _next6: u128) {}
 }
 
 tokio::task_local! {

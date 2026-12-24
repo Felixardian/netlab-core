@@ -320,24 +320,6 @@ impl DnsState {
         restored
     }
 
-    pub fn fakeip_snapshot(&self) -> (HashMap<String, String>, u32, u128) {
-        let state = self.fakeip.lock().unwrap();
-        (
-            state
-                .by_domain
-                .iter()
-                .map(|((d, qtype), ip)| {
-                    (
-                        format!("{d}#{}", if *qtype == TYPE_AAAA { 6 } else { 4 }),
-                        ip.to_string(),
-                    )
-                })
-                .collect(),
-            state.next4,
-            state.next6,
-        )
-    }
-
     /// Restore one persisted DNS cache entry (cache_file
     /// store_dns, experimental/cachefile/dns_cache.go).
     /// `expiry` may lie in the past: an entry expired

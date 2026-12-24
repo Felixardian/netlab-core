@@ -200,9 +200,24 @@ impl FakeIpState {
         prefix: u32,
         bits: u32,
     ) -> IpAddr {
+        self.allocate_tracked(domain, qtype, base, prefix, bits).0
+    }
+
+    /// `allocate` plus whether this call created the mapping.
+    /// Persistence (store_fakeip) keys off this: a hit must
+    /// not write anything, only a new allocation is queued
+    /// for the incremental batched store.
+    pub fn allocate_tracked(
+        &mut self,
+        domain: &str,
+        qtype: u16,
+        base: u128,
+        prefix: u32,
+        bits: u32,
+    ) -> (IpAddr, bool) {
         let key = (domain.trim_end_matches('.').to_string(), qtype);
         if let Some(ip) = self.by_domain.get(&key) {
-            return *ip;
+            return (*ip, false);
         }
         let host_bits = bits.saturating_sub(prefix);
         let range_size: u128 = if host_bits >= 128 {
@@ -245,7 +260,7 @@ impl FakeIpState {
         }
         self.by_domain.insert(key.clone(), ip);
         self.by_ip.insert(ip, key.0.clone());
-        ip
+        (ip, true)
     }
 }
 

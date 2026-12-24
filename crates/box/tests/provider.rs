@@ -983,11 +983,13 @@ async fn remote_provider_hung_fetch_times_out_and_releases_updating() {
     std::env::remove_var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS");
 }
 
-/// reF1nd remote.go StartContext: initial fetch with no cache is
-/// synchronous and fatal; with cache, cached nodes serve and
-/// startup succeeds while the endpoint stalls.
+/// Provider module-note deviation from reF1nd remote.go
+/// StartContext: initial fetch failure is non-fatal. With no
+/// cache and a stalled endpoint, startup succeeds with empty
+/// nodes once the first attempt settles (background retry
+/// takes over); with cache, cached nodes serve.
 #[tokio::test]
-async fn remote_provider_initial_stall_fatal_without_cache() {
+async fn remote_provider_initial_stall_nonfatal_without_cache() {
     let upstream = upstream_socks().await;
     let subscription = format!(
         r#"{{"outbounds":[{{"type":"socks","tag":"node","server":"127.0.0.1","server_port":{}}}]}}"#,
@@ -1016,13 +1018,23 @@ async fn remote_provider_initial_stall_fatal_without_cache() {
         serde_json::to_string(&cache_path.to_string_lossy()).unwrap()
     );
     std::env::set_var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS", "300");
-    // No cache + stalled endpoint: startup fails (fatal).
+    // No cache + stalled endpoint: startup succeeds with
+    // empty nodes after the first attempt times out, not
+    // after the 60s fetch bound and not fatally.
     let engine = Engine::new(option::parse(&json).unwrap());
-    let err = engine.start_providers().await.unwrap_err();
+    let started = std::time::Instant::now();
+    engine.start_providers().await.unwrap();
     assert!(
-        err.to_string().contains("initial outbound provider"),
-        "{err}"
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "startup waited {:?} behind a dead subscription",
+        started.elapsed()
     );
+    assert!(engine.provider_nodes("p").is_empty());
+    // Endpoint recovers: manual refresh loads nodes while
+    // the background retry is still in its backoff sleep.
+    state.lock().unwrap().status = 200;
+    engine.refresh_provider("p").await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/node"]);
     drop(engine);
     // Endpoint recovers: fresh start fetches + writes cache.
     state.lock().unwrap().status = 200;
