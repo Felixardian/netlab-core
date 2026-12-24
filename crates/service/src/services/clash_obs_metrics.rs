@@ -36,7 +36,7 @@ impl ServiceManager {
                 }
             },
         };
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<ObsEvent>();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<ObsEvent>(256);
         state.subscribers.lock().unwrap().push(sender);
         state.sse_subscribers.fetch_add(1, Ordering::Relaxed);
         let head = format!(

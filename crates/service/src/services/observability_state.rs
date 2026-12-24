@@ -20,7 +20,7 @@ pub struct ObservabilityState {
     pub(crate) api_metrics: Mutex<ApiMetricsMap>,
     pub(crate) sse_subscribers: std::sync::atomic::AtomicI64,
     pub(crate) sse_events: AtomicU64,
-    pub(crate) subscribers: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<ObsEvent>>>,
+    pub(crate) subscribers: Mutex<Vec<tokio::sync::mpsc::Sender<ObsEvent>>>,
 }
 
 pub(crate) struct OutboundStats {
@@ -163,7 +163,15 @@ impl ObservabilityState {
 
     pub(crate) fn publish(&self, event: ObsEvent) {
         let mut subscribers = self.subscribers.lock().unwrap();
-        subscribers.retain(|sender| sender.send(event.clone()).is_ok());
+        // Bounded subscriber queues: a slow SSE consumer
+        // drops events instead of queueing unboundedly;
+        // only closed subscribers are removed.
+        subscribers.retain(|sender| {
+            !matches!(
+                sender.try_send(event.clone()),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+            )
+        });
     }
 
     pub(crate) fn observe_api(
