@@ -3,6 +3,66 @@ use super::*;
 #[allow(unused_imports)]
 use crate::*;
 
+/// Default-network facts carried by one `get_interfaces`
+/// entry marked `"default": true`. The host marks exactly
+/// the interface its default-network monitor selected;
+/// without the mark the kernel cannot tell which of
+/// several interfaces (Wi-Fi + cellular both up) is the
+/// default, so `network_type` stayed unset on cold start
+/// (the monitor's first publication is dropped before the
+/// native handle exists) and every `network_type` rule
+/// missed until the network changed while running.
+pub(crate) struct DefaultNetwork {
+    pub(crate) name: String,
+    pub(crate) index: i32,
+    pub(crate) network_type: String,
+    pub(crate) metered: Option<bool>,
+}
+
+/// `None`: no entry carries a `default` marker (older
+/// host) — leave the pushed environment alone.
+/// `Some(None)`: markers present, none is the default —
+/// the default network is gone, clear the type.
+/// `Some(Some(..))`: the marked default interface.
+pub(crate) fn default_network_from_interfaces(
+    interfaces: &[Value],
+) -> Option<Option<DefaultNetwork>> {
+    let mut marked = false;
+    for interface in interfaces {
+        match interface.get("default") {
+            Some(Value::Bool(true)) => {
+                let network_type = match &interface["type"] {
+                    Value::String(text) => match text.to_ascii_lowercase().as_str() {
+                        "wifi" | "wi-fi" => "wifi",
+                        "cellular" => "cellular",
+                        "ethernet" | "wired" => "ethernet",
+                        _ => "other",
+                    },
+                    Value::Number(n) => match n.as_i64() {
+                        Some(0) => "wifi",
+                        Some(1) => "cellular",
+                        Some(2) => "ethernet",
+                        _ => "other",
+                    },
+                    _ => "other",
+                };
+                return Some(Some(DefaultNetwork {
+                    name: interface["name"].as_str().unwrap_or_default().to_string(),
+                    index: interface["index"]
+                        .as_i64()
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(-1),
+                    network_type: network_type.to_string(),
+                    metered: interface["metered"].as_bool(),
+                }));
+            }
+            Some(Value::Bool(false)) => marked = true,
+            _ => {}
+        }
+    }
+    marked.then_some(None)
+}
+
 impl ServiceInner {
     pub(crate) fn install_hooks(&self, engine: &Arc<Engine>, gate: &Arc<HostGate>) {
         let callbacks = self.callbacks;
@@ -348,16 +408,85 @@ impl ServiceInner {
                     if !host_interfaces.is_empty() {
                         ::platform::set_host_interfaces(host_interfaces);
                     }
+                    // Cold start: the monitor's first
+                    // default-interface publication happens
+                    // before the native handle exists and is
+                    // dropped host-side, so derive
+                    // network_type from the marked default
+                    // interface here — refresh runs before
+                    // engine start, so the first dial already
+                    // matches network_type rules.
+                    match default_network_from_interfaces(&interfaces) {
+                        Some(Some(default)) => {
+                            env.network_type = Some(default.network_type);
+                            if let Some(metered) = default.metered {
+                                env.network_is_expensive = Some(metered);
+                            }
+                            if !default.name.is_empty() {
+                                ::platform::set_default_interface(::platform::DefaultInterface {
+                                    name: default.name,
+                                    index: default.index,
+                                });
+                            }
+                        }
+                        Some(None) => {
+                            env.network_type = None;
+                            env.network_is_expensive = None;
+                        }
+                        None => {}
+                    }
                 }
             }
         }
-        let wifi_changed = self.host_environment.wifi_ssid != env.wifi_ssid
-            || self.host_environment.wifi_bssid != env.wifi_bssid;
+        let network_changed = self.host_environment.wifi_ssid != env.wifi_ssid
+            || self.host_environment.wifi_bssid != env.wifi_bssid
+            || self.host_environment.network_type != env.network_type;
         self.host_environment = env.clone();
         engine.set_host_environment(env);
-        if wifi_changed {
-            // Network change: route ResetNetwork.
+        // ResetNetwork only while running: the pre-start
+        // refresh (cold start) has no connections to close,
+        // and its urltest force-recheck would read as a
+        // startup speed test, which the user turned off.
+        if network_changed && self.started_at.is_some() {
             engine.reset_network();
         }
+    }
+}
+
+#[cfg(test)]
+mod default_network_tests {
+    use super::*;
+
+    #[test]
+    fn marked_default_interface_yields_network_type() {
+        let interfaces = vec![
+            json!({"name": "rmnet0", "index": 9, "type": 1, "default": false, "metered": true}),
+            json!({"name": "wlan0", "index": 3, "type": 0, "default": true, "metered": false}),
+        ];
+        let default = default_network_from_interfaces(&interfaces)
+            .expect("markers present")
+            .expect("one default");
+        assert_eq!(default.name, "wlan0");
+        assert_eq!(default.index, 3);
+        assert_eq!(default.network_type, "wifi");
+        assert_eq!(default.metered, Some(false));
+    }
+
+    #[test]
+    fn string_types_normalize_and_unmarked_hosts_are_left_alone() {
+        let cellular = vec![json!({"name": "rmnet0", "type": "cellular", "default": true})];
+        assert_eq!(
+            default_network_from_interfaces(&cellular)
+                .unwrap()
+                .unwrap()
+                .network_type,
+            "cellular"
+        );
+        // No markers at all: older host, do not touch env.
+        let unmarked = vec![json!({"name": "wlan0", "type": 0})];
+        assert!(default_network_from_interfaces(&unmarked).is_none());
+        // Markers but no default: network gone, clear type.
+        let gone = vec![json!({"name": "wlan0", "type": 0, "default": false})];
+        assert!(matches!(default_network_from_interfaces(&gone), Some(None)));
     }
 }
