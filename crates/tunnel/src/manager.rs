@@ -55,7 +55,7 @@ pub struct TunnelManager {
     /// endpoints and route udp_timeout rules are scanned
     /// from it, provider-dynamic nodes cross the host
     /// contract instead.
-    pub(crate) options: common::Options,
+    pub(crate) options: Arc<common::Options>,
     host: Mutex<Option<Weak<dyn TunnelHost>>>,
     /// Self weak reference for the
     /// `adapter::TunnelDataPlane` trait entry points
@@ -68,7 +68,7 @@ pub struct TunnelManager {
 impl TunnelManager {
     /// Assemble the tunnel domain from the configuration
     /// snapshot.
-    pub fn new(options: common::Options) -> Arc<Self> {
+    pub fn new(options: Arc<common::Options>) -> Arc<Self> {
         let manager = Arc::new(Self {
             udp_sessions: Arc::new(UdpSessions::new()),
             connections: Mutex::new(HashMap::new()),

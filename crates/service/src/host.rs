@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 /// Narrow host contract for the service domain.
 pub trait ServiceHost: Send + Sync {
@@ -135,14 +135,6 @@ pub trait ServiceHost: Send + Sync {
     fn dns_clear_cache_state(&self);
     fn dns_flush_fakeip(&self);
     fn dns_restore_fakeip(&self, map: HashMap<String, String>, next4: u32, next6: u128) -> usize;
-    fn dns_restore_dns_cache(
-        &self,
-        key: common::CacheKey,
-        expiry: Instant,
-        message: common::Message,
-        capacity: usize,
-    );
-    fn dns_optimistic_window(&self) -> Option<Duration>;
     // -- resolved SetLink* commands: the link table
     //    stays in the dns domain (official
     //    updateCallback/deleteCallback), service only

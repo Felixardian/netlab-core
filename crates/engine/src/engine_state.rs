@@ -26,7 +26,12 @@ pub struct Engine {
     pub(crate) service: Arc<service::ServiceManager>,
     pub(crate) platform: PlatformState,
     pub(crate) weak: Mutex<std::sync::Weak<Engine>>,
-    pub(crate) options: Options,
+    /// The one shared configuration snapshot: engine and
+    /// the route/tunnel/service/dns domain managers all
+    /// hold this same Arc (options are immutable after
+    /// construct; formerly each manager deep-cloned the
+    /// whole Options, four resident copies).
+    pub(crate) options: Arc<Options>,
     /// Per-box context scope (box.go service registrations):
     /// this engine's certificate store + NTP TimeService.
     /// Installed as the task-local current scope around

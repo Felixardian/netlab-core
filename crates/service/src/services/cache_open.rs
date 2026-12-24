@@ -138,17 +138,16 @@ impl CacheFile {
         // wipes every namespaced bucket, so it is not
         // replicated — unknown sub-buckets are deleted
         // individually instead (stated deviation).
-        let top_keys: Vec<Vec<u8>> = root.entries.keys().cloned().collect();
+        let top_keys: Vec<std::sync::Arc<[u8]>> = root.entries.keys().cloned().collect();
         for name in top_keys {
             if name.first() == Some(&0) {
-                if let Some(crate::bbolt::Entry::Bucket(namespace)) = root.entries.get_mut(&name) {
-                    namespace
+                if let Some(crate::bbolt::Entry::Bucket(namespace)) = root.entries.get_mut(&*name) {
+                    std::sync::Arc::make_mut(namespace)
                         .entries
-                        .retain(|key, _| BUCKET_NAME_LIST.contains(&key.as_slice()));
+                        .retain(|key, _| BUCKET_NAME_LIST.contains(&&**key));
                 }
-            } else if !BUCKET_NAME_LIST.contains(&name.as_slice()) && !name.starts_with(b"fakeip_")
-            {
-                root.entries.remove(&name);
+            } else if !BUCKET_NAME_LIST.contains(&&*name) && !name.starts_with(b"fakeip_") {
+                root.entries.remove(&*name);
             }
         }
         let cache = CacheFile {
@@ -236,9 +235,10 @@ impl CacheFile {
         match self.namespace_key() {
             None => root.delete_bucket(key),
             Some(namespace) => {
-                if let Some(crate::bbolt::Entry::Bucket(bucket)) = root.entries.get_mut(&namespace)
+                if let Some(crate::bbolt::Entry::Bucket(bucket)) =
+                    root.entries.get_mut(&namespace[..])
                 {
-                    bucket.delete_bucket(key);
+                    std::sync::Arc::make_mut(bucket).delete_bucket(key);
                 }
             }
         }
@@ -269,11 +269,11 @@ impl CacheFile {
         Ok(())
     }
 
-    /// Whole-DB commit of a root snapshot: damage check,
-    /// plan_commit formatting, apply + fsync. Caller must
-    /// hold commit_lock; must NOT need the state lock
-    /// (flush() calls this after dropping it, so the
-    /// formatting/commit/fsync never blocks enqueue).
+    /// Commit of a root snapshot: damage check,
+    /// plan_commit dirty-page planning, apply + fsync.
+    /// Caller must hold commit_lock; must NOT need the
+    /// state lock (flush() calls this after dropping it,
+    /// so the planning/commit/fsync never blocks enqueue).
     pub(crate) fn commit_snapshot(
         &self,
         root: &crate::bbolt::Bucket,
@@ -286,6 +286,14 @@ impl CacheFile {
             }
         }
         let mut guard = self.lock_file.lock().unwrap();
+        // One read of the previous image serves both the
+        // runtime corruption check and dirty-page planning
+        // (formerly the file was read twice and the whole
+        // tree re-parsed per commit).
+        let (mut previous, read_not_found) = match std::fs::read(&self.path) {
+            Ok(bytes) => (Some(bytes), false),
+            Err(e) => (None, e.kind() == std::io::ErrorKind::NotFound),
+        };
         // Runtime corruption detection (cache.go batch ->
         // resetDB): bbolt surfaces ErrInvalid/ErrChecksum/
         // ErrVersionMismatch from a transaction when the
@@ -300,44 +308,58 @@ impl CacheFile {
         // file) only reopens the path and keeps the tree.
         let mut corrupted = false;
         if let Some(expected) = last_written {
-            match self.detect_runtime_damage(&guard, expected) {
+            match self.detect_runtime_damage(&guard, expected, previous.as_deref(), read_not_found)
+            {
                 RuntimeDamage::None => {}
                 RuntimeDamage::Corrupted(error) => {
                     self.reset_file(&mut guard, Some(&error))?;
                     corrupted = true;
+                    previous = None;
                 }
                 RuntimeDamage::Replaced => {
                     self.reset_file(&mut guard, None)?;
+                    previous = None;
                 }
             }
         }
         // Copy-on-write transaction (crate::bbolt
-        // plan_commit): new tree pages land only in pages
-        // the previous transaction freed or past its
-        // high-water mark, then the alternate meta page
-        // flips last. Applied through an mmap on unix
-        // (msync between data and meta, bbolt's ordering);
-        // positioned writes with the same ordering
-        // elsewhere. Renaming a tmp file over the path
-        // would replace the locked inode and silently drop
-        // the lifetime lock, so writes stay on this handle.
+        // plan_commit): unchanged tree pages are reused in
+        // place, dirty pages land only in pages the
+        // previous transaction freed or past its high-water
+        // mark, then the alternate meta page flips last.
+        // Applied through an mmap on unix (msync between
+        // data and meta, bbolt's ordering); positioned
+        // writes with the same ordering elsewhere. Renaming
+        // a tmp file over the path would replace the locked
+        // inode and silently drop the lifetime lock, so
+        // writes stay on this handle.
         let empty = crate::bbolt::Bucket::default();
         let root = if corrupted { &empty } else { root };
-        let previous = std::fs::read(&self.path).ok().filter(|b| !b.is_empty());
+        let previous = previous.filter(|bytes| !bytes.is_empty());
         let plan = crate::bbolt::plan_commit(previous.as_deref(), root);
         match guard.as_mut() {
             Some(file) => apply_commit(file, &plan)
                 .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?,
             None => {
+                // No locked handle (never opened / reset
+                // failed to reopen): materialize the image
+                // from the previous bytes + dirty writes.
+                let mut image = previous.clone().unwrap_or_default();
+                image.resize(plan.image_len as usize, 0);
+                for (offset, chunk) in &plan.writes {
+                    image[*offset as usize..*offset as usize + chunk.len()].copy_from_slice(chunk);
+                }
+                let (offset, meta) = &plan.meta_write;
+                image[*offset as usize..*offset as usize + meta.len()].copy_from_slice(meta);
                 let tmp = format!("{}.tmp", self.path);
-                std::fs::write(&tmp, &plan.image)
+                std::fs::write(&tmp, &image)
                     .and_then(|_| std::fs::rename(&tmp, &self.path))
-                    .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?
+                    .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
             }
         }
         Ok(CommitOutcome {
             txid: plan.txid,
-            fingerprint: cache_fingerprint(&plan.image),
+            fingerprint: plan.fingerprint,
             corrupted,
         })
     }
@@ -346,6 +368,8 @@ impl CacheFile {
         &self,
         guard: &Option<std::fs::File>,
         expected: (u64, u64),
+        previous: Option<&[u8]>,
+        read_not_found: bool,
     ) -> RuntimeDamage {
         // Deleted or replaced path: writes through the held
         // handle would land in an unlinked inode.
@@ -362,23 +386,21 @@ impl CacheFile {
                 _ => {}
             }
         }
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return RuntimeDamage::Replaced;
-            }
+        let bytes = match previous {
+            Some(bytes) => bytes,
+            None if read_not_found => return RuntimeDamage::Replaced,
             // Unreadable for another reason: let the write
             // path surface the real error.
-            Err(_) => return RuntimeDamage::None,
+            None => return RuntimeDamage::None,
         };
-        if cache_fingerprint(&bytes) == expected {
+        if cache_fingerprint(bytes) == expected {
             return RuntimeDamage::None;
         }
         if bytes.is_empty() {
             // Truncated under us: the image we wrote is gone.
             return RuntimeDamage::Corrupted("unexpected end of file".to_string());
         }
-        match crate::bbolt::parse(&bytes) {
+        match crate::bbolt::parse(bytes) {
             Ok(_) => RuntimeDamage::None,
             Err(error) => RuntimeDamage::Corrupted(error),
         }
@@ -478,7 +500,7 @@ pub(crate) fn cache_fingerprint(bytes: &[u8]) -> (u64, u64) {
 /// sync, write the meta page, sync, then set the exact
 /// length (shrink only after the meta flip).
 fn apply_commit(file: &mut std::fs::File, plan: &crate::bbolt::CommitPlan) -> std::io::Result<()> {
-    let len = plan.image.len() as u64;
+    let len = plan.image_len;
     if file.metadata()?.len() < len {
         file.set_len(len)?;
     }
@@ -523,7 +545,7 @@ fn apply_commit_mmap(
     const MS_SYNC: i32 = 0x10;
     #[cfg(not(target_os = "macos"))]
     const MS_SYNC: i32 = 4;
-    let len = plan.image.len();
+    let len = plan.image_len as usize;
     // SAFETY: fd is owned by `file`; the mapping is
     // unmapped before returning and never aliased by a
     // Rust reference that outlives it. Writes stay inside

@@ -13,6 +13,7 @@ impl DnsRouter {
         // default above).
         match self
             .options
+            .dns
             .timeout
             .as_deref()
             .and_then(parse_signed_timeout)
@@ -37,12 +38,13 @@ impl DnsRouter {
     /// only serves stale while the timeout is > 0). None when
     /// optimistic is off entirely.
     pub fn optimistic_window(&self) -> Option<Duration> {
-        if !self.options.optimistic {
+        if !self.options.dns.optimistic {
             return None;
         }
         Some(
             match self
                 .options
+                .dns
                 .optimistic_timeout
                 .as_deref()
                 .and_then(parse_signed_timeout)
@@ -65,7 +67,7 @@ impl DnsRouter {
         match ctx
             .client_subnet
             .as_deref()
-            .or(self.options.client_subnet.as_deref())
+            .or(self.options.dns.client_subnet.as_deref())
         {
             Some(subnet) => normalize_client_subnet(subnet),
             None => client_subnet_from_message(query),

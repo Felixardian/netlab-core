@@ -6,12 +6,14 @@
 //! a bucket whose single leaf fits pageSize/4 and holds no
 //! sub-bucket is stored inline, bbolt `inlineable()`).
 //! Commits are copy-on-write transactions like bbolt's:
-//! `plan_commit` allocates the new tree only from pages the
-//! previous transaction already freed (its freelist) or by
-//! extending the file, writes a new freelist naming the old
-//! tree's pages, and flips the alternate meta page last, so
-//! a crash before the meta write leaves the previous
-//! transaction fully readable. The caller applies the plan
+//! `plan_commit` reuses byte-identical previous tree pages
+//! in place (dirty-page commit by content dedup), allocates
+//! dirty pages only from pages the previous transaction
+//! already freed (its freelist) or by extending the file,
+//! writes a new freelist naming the pages the new tree no
+//! longer references, and flips the alternate meta page
+//! last, so a crash before the meta write leaves the
+//! previous transaction fully readable. The caller applies the plan
 //! through an mmap on unix (data pages, msync, meta page,
 //! msync) and through positioned writes with the same
 //! ordering elsewhere. A cache.db written here is readable
@@ -32,10 +34,12 @@
 //!
 //! Deviations: the bucket tree is held in memory (no mmap
 //! read path / zero-copy values, no concurrent read
-//! transactions); each commit rewrites the whole tree into
-//! CoW pages instead of only the dirty path, so write
-//! amplification is higher than bbolt's though crash
-//! atomicity and the on-disk format match. Files whose
+//! transactions), Arc-shared so snapshots/mutations copy
+//! only the touched path; each commit still walks and
+//! hashes the whole tree in memory to find the dirty
+//! pages (CPU proportional to tree size), but only dirty
+//! pages are written, and no whole-file image is built.
+//! Crash atomicity and the on-disk format match bbolt's. Files whose
 //! page size is not 4096 (official uses the OS page size,
 //! e.g. 16KiB on some Android devices) are migrated by one
 //! whole-file rewrite at 4096 on first save, which the
@@ -44,7 +48,8 @@
 //! it by scanning; a synced freelist is readable either
 //! way).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 pub const PAGE_SIZE: usize = 4096;
 const MAGIC: u32 = 0xED0C_DAED;
@@ -57,20 +62,25 @@ const BUCKET_LEAF_FLAG: u32 = 0x01;
 const HEADER: usize = 16;
 const ELEM: usize = 16;
 
-type LeafItem = (Vec<u8>, u32, Vec<u8>);
+type LeafItem = (Arc<[u8]>, u32, Arc<[u8]>);
 
 /// One bucket: sorted entries, each either a value or a
 /// sub-bucket. Keys must be non-empty (bbolt invariant).
+/// Keys, values and sub-buckets are Arc-shared: cloning a
+/// root (the flush snapshot) is O(top-level entries), and
+/// `bucket_mut` copy-on-writes only the mutated path
+/// (Arc::make_mut), instead of the former deep clone of
+/// the whole tree on every flush.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bucket {
-    pub entries: BTreeMap<Vec<u8>, Entry>,
+    pub entries: BTreeMap<Arc<[u8]>, Entry>,
     pub sequence: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
-    Value(Vec<u8>),
-    Bucket(Bucket),
+    Value(Arc<[u8]>),
+    Bucket(Arc<Bucket>),
 }
 
 impl Bucket {
@@ -82,6 +92,12 @@ impl Bucket {
     }
 
     pub fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.put_arc(Arc::from(key), Arc::from(value));
+    }
+
+    /// Insert an already-shared value (pending dns_cache
+    /// entries move into the tree without a second copy).
+    pub fn put_arc(&mut self, key: Arc<[u8]>, value: Arc<[u8]>) {
         self.entries.insert(key, Entry::Value(value));
     }
 
@@ -99,13 +115,16 @@ impl Bucket {
     pub fn bucket_mut(&mut self, key: &[u8]) -> &mut Bucket {
         let entry = self
             .entries
-            .entry(key.to_vec())
-            .or_insert_with(|| Entry::Bucket(Bucket::default()));
+            .entry(Arc::from(key))
+            .or_insert_with(|| Entry::Bucket(Arc::default()));
         if !matches!(entry, Entry::Bucket(_)) {
-            *entry = Entry::Bucket(Bucket::default());
+            *entry = Entry::Bucket(Arc::default());
         }
         match entry {
-            Entry::Bucket(bucket) => bucket,
+            // Copy-on-write: a sub-bucket shared with a
+            // flush snapshot is cloned (shallowly) before
+            // mutation, so the snapshot never observes it.
+            Entry::Bucket(bucket) => Arc::make_mut(bucket),
             Entry::Value(_) => unreachable!(),
         }
     }
@@ -158,6 +177,10 @@ pub struct DbInfo {
     pub free_pages: Vec<u64>,
     /// Pages reachable from the previous root/freelist/metas.
     pub used_pages: BTreeSet<u64>,
+    /// Tree node page runs (first pgid, run length in
+    /// pages) reachable from the previous root: the
+    /// dirty-page reuse candidates for `plan_commit`.
+    pub node_pages: Vec<(u64, u64)>,
 }
 
 fn parse_meta(data: &[u8], page: usize, page_size: usize) -> Option<Meta> {
@@ -201,17 +224,52 @@ pub fn parse(data: &[u8]) -> Result<Bucket, String> {
 /// `parse` plus the previous-transaction metadata
 /// `plan_commit` allocates against.
 pub fn parse_with_info(data: &[u8]) -> Result<(Bucket, DbInfo), String> {
+    let meta = meta_of(data)?;
+    let mut reader = Reader {
+        data,
+        page_size: meta.page_size,
+        depth: 0,
+        used: BTreeSet::from([0, 1]),
+        node_pages: Vec::new(),
+    };
+    let mut root = reader.read_bucket_pages(meta.root)?;
+    root.sequence = meta.root_sequence;
+    let info = finish_info(data, &meta, reader.used, reader.node_pages);
+    Ok((root, info))
+}
+
+/// Previous-transaction metadata without materializing the
+/// bucket tree: walk page headers only (branch children,
+/// leaf bucket-entry root pgids), copying no keys/values.
+/// `plan_commit` runs this per commit instead of the
+/// former full `parse_with_info` tree rebuild.
+pub fn scan_info(data: &[u8]) -> Result<DbInfo, String> {
+    let meta = meta_of(data)?;
+    let mut used = BTreeSet::from([0, 1]);
+    let mut node_pages = Vec::new();
+    let mut seen = BTreeSet::new();
+    scan_page_tree(
+        data,
+        meta.page_size,
+        meta.root,
+        0,
+        &mut used,
+        &mut node_pages,
+        &mut seen,
+    )?;
+    Ok(finish_info(data, &meta, used, node_pages))
+}
+
+/// The newest valid meta (highest txid), with the
+/// truncated-file check both readers share.
+fn meta_of(data: &[u8]) -> Result<Meta, String> {
     if data.len() < 2 * 1024 {
         return Err("invalid database".into());
     }
     // The page size lives in the meta; probe with the first
     // meta at offset 0 (its own page size field), then verify
     // both metas with that size. Meta 0 always starts at 0.
-    let probe = parse_meta(data, 0, PAGE_SIZE).or({
-        // pageSize may exceed our probe stride only for the
-        // checksum window, which is inside page 0 either way.
-        None
-    });
+    let probe = parse_meta(data, 0, PAGE_SIZE);
     let mut metas: Vec<Meta> = Vec::new();
     if let Some(meta) = probe {
         let page_size = meta.page_size;
@@ -240,14 +298,18 @@ pub fn parse_with_info(data: &[u8]) -> Result<(Bucket, DbInfo), String> {
     if !data.len().is_multiple_of(meta.page_size) {
         return Err("invalid database: truncated".into());
     }
-    let mut reader = Reader {
-        data,
-        page_size: meta.page_size,
-        depth: 0,
-        used: BTreeSet::from([0, 1]),
-    };
-    let mut root = reader.read_bucket_pages(meta.root)?;
-    root.sequence = meta.root_sequence;
+    Ok(meta)
+}
+
+/// Freelist + DbInfo assembly shared by the tree reader
+/// and the header scanner. `used`/`node_pages` come from
+/// the root walk; the freelist page run joins `used`.
+fn finish_info(
+    data: &[u8],
+    meta: &Meta,
+    mut used: BTreeSet<u64>,
+    node_pages: Vec<(u64, u64)>,
+) -> DbInfo {
     // Freelist (bbolt freelist.read): count ids follow the
     // header; count == 0xFFFF means the first id is the real
     // count. pgidNoFreelist (u64::MAX, NoFreelistSync files
@@ -255,17 +317,20 @@ pub fn parse_with_info(data: &[u8]) -> Result<(Bucket, DbInfo), String> {
     // complement of the used set below high-water.
     let mut free_pages: Vec<u64> = Vec::new();
     if meta.freelist != u64::MAX && meta.freelist >= 2 {
-        if let Ok(page) = reader.page(meta.freelist) {
-            let page = page.to_vec();
-            if u16_at(&page, 8) == Some(FREELIST_FLAG) {
-                let count = u16_at(&page, 10).unwrap_or(0) as usize;
+        if let Some(page) = page_slice(data, meta.page_size, meta.freelist) {
+            let run = (page.len() / meta.page_size) as u64;
+            for id in meta.freelist..meta.freelist + run {
+                used.insert(id);
+            }
+            if u16_at(page, 8) == Some(FREELIST_FLAG) {
+                let count = u16_at(page, 10).unwrap_or(0) as usize;
                 let (count, first) = if count == 0xFFFF {
-                    (u64_at(&page, HEADER).unwrap_or(0) as usize, 1)
+                    (u64_at(page, HEADER).unwrap_or(0) as usize, 1)
                 } else {
                     (count, 0)
                 };
                 for i in 0..count {
-                    if let Some(id) = u64_at(&page, HEADER + (first + i) * 8) {
+                    if let Some(id) = u64_at(page, HEADER + (first + i) * 8) {
                         free_pages.push(id);
                     }
                 }
@@ -274,19 +339,138 @@ pub fn parse_with_info(data: &[u8]) -> Result<(Bucket, DbInfo), String> {
     }
     if meta.freelist == u64::MAX {
         free_pages = (2..meta.high_water)
-            .filter(|id| !reader.used.contains(id))
+            .filter(|id| !used.contains(id))
             .collect();
     }
-    let info = DbInfo {
+    DbInfo {
         page_size: meta.page_size,
         txid: meta.txid,
         root: meta.root,
         freelist: meta.freelist,
         high_water: meta.high_water,
         free_pages,
-        used_pages: reader.used,
-    };
-    Ok((root, info))
+        used_pages: used,
+        node_pages,
+    }
+}
+
+/// One page run (header + overflow pages) as a slice, with
+/// the page-id check; None when out of bounds/mismatched.
+fn page_slice(data: &[u8], page_size: usize, id: u64) -> Option<&[u8]> {
+    let base = (id as usize).checked_mul(page_size)?;
+    let header = data.get(base..base + HEADER)?;
+    if u64_at(header, 0) != Some(id) {
+        return None;
+    }
+    let overflow = u32_at(header, 12).unwrap_or(0) as usize;
+    let end = base.checked_add((overflow + 1).checked_mul(page_size)?)?;
+    data.get(base..end)
+}
+
+/// Header-only tree walk for `scan_info`: records used
+/// pages and node runs, follows branch children and
+/// sub-bucket root pgids, validates element bounds the
+/// same way the tree reader does, copies nothing.
+fn scan_page_tree(
+    data: &[u8],
+    page_size: usize,
+    id: u64,
+    depth: usize,
+    used: &mut BTreeSet<u64>,
+    node_pages: &mut Vec<(u64, u64)>,
+    seen: &mut BTreeSet<u64>,
+) -> Result<(), String> {
+    if depth > 256 {
+        return Err("bucket nesting too deep".into());
+    }
+    if !seen.insert(id) {
+        return Err("page cycle".into());
+    }
+    let page = page_slice(data, page_size, id).ok_or("page out of bounds")?;
+    let run = (page.len() / page_size) as u64;
+    for used_id in id..id + run {
+        used.insert(used_id);
+    }
+    node_pages.push((id, run));
+    let flags = u16_at(page, 8).unwrap_or(0);
+    let count = u16_at(page, 10).unwrap_or(0) as usize;
+    match flags {
+        LEAF_FLAG => {
+            scan_leaf_elements(data, page_size, page, count, depth, used, node_pages, seen)
+        }
+        BRANCH_FLAG => {
+            if count == 0 {
+                return Err("empty branch page".into());
+            }
+            for i in 0..count {
+                let elem = HEADER + i * ELEM;
+                let child = u64_at(page, elem + 8).ok_or("branch element truncated")?;
+                scan_page_tree(data, page_size, child, depth + 1, used, node_pages, seen)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("unexpected page flags {flags:#x}")),
+    }
+}
+
+/// Leaf element bounds + sub-bucket roots, for a real leaf
+/// page run or an inline bucket's leaf slice (same layout;
+/// `pos` is relative to the element start).
+#[allow(clippy::too_many_arguments)]
+fn scan_leaf_elements(
+    data: &[u8],
+    page_size: usize,
+    page: &[u8],
+    count: usize,
+    depth: usize,
+    used: &mut BTreeSet<u64>,
+    node_pages: &mut Vec<(u64, u64)>,
+    seen: &mut BTreeSet<u64>,
+) -> Result<(), String> {
+    for i in 0..count {
+        let elem = HEADER + i * ELEM;
+        let elem_flags = u32_at(page, elem).ok_or("leaf element truncated")?;
+        let pos = u32_at(page, elem + 4).ok_or("leaf element truncated")? as usize;
+        let ksize = u32_at(page, elem + 8).ok_or("leaf element truncated")? as usize;
+        let vsize = u32_at(page, elem + 12).ok_or("leaf element truncated")? as usize;
+        let start = elem + pos;
+        let key = page
+            .get(start..start + ksize)
+            .ok_or("leaf key out of bounds")?;
+        if key.is_empty() {
+            return Err("zero-length key".into());
+        }
+        let value = page
+            .get(start + ksize..start + ksize + vsize)
+            .ok_or("leaf value out of bounds")?;
+        if elem_flags & BUCKET_LEAF_FLAG != 0 {
+            if value.len() < HEADER {
+                return Err("bucket header truncated".into());
+            }
+            let root = u64_at(value, 0).unwrap_or(0);
+            if root == 0 {
+                // Inline bucket: leaf page follows the header.
+                let inline = &value[HEADER..];
+                if inline.len() < HEADER || u16_at(inline, 8) != Some(LEAF_FLAG) {
+                    return Err("inline bucket is not a leaf page".into());
+                }
+                let inline_count = u16_at(inline, 10).unwrap_or(0) as usize;
+                scan_leaf_elements(
+                    data,
+                    page_size,
+                    inline,
+                    inline_count,
+                    depth + 1,
+                    used,
+                    node_pages,
+                    seen,
+                )?;
+            } else {
+                scan_page_tree(data, page_size, root, depth + 1, used, node_pages, seen)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Reader<'a> {
@@ -294,6 +478,7 @@ struct Reader<'a> {
     page_size: usize,
     depth: usize,
     used: BTreeSet<u64>,
+    node_pages: Vec<(u64, u64)>,
 }
 
 impl Reader<'_> {
@@ -330,6 +515,8 @@ impl Reader<'_> {
 
     fn read_page_tree(&mut self, id: u64) -> Result<Bucket, String> {
         let page = self.page(id)?.to_vec();
+        self.node_pages
+            .push((id, (page.len() / self.page_size) as u64));
         let flags = u16_at(&page, 8).unwrap_or(0);
         let count = u16_at(&page, 10).unwrap_or(0) as usize;
         let mut bucket = Bucket::default();
@@ -354,11 +541,14 @@ impl Reader<'_> {
                         .ok_or("leaf value out of bounds")?
                         .to_vec();
                     if elem_flags & BUCKET_LEAF_FLAG != 0 {
+                        bucket.entries.insert(
+                            Arc::from(key),
+                            Entry::Bucket(Arc::new(self.read_bucket_value(&value)?)),
+                        );
+                    } else {
                         bucket
                             .entries
-                            .insert(key, Entry::Bucket(self.read_bucket_value(&value)?));
-                    } else {
-                        bucket.entries.insert(key, Entry::Value(value));
+                            .insert(Arc::from(key), Entry::Value(Arc::from(value)));
                     }
                 }
                 Ok(bucket)
@@ -427,11 +617,14 @@ impl Reader<'_> {
                 .ok_or("leaf value out of bounds")?
                 .to_vec();
             if elem_flags & BUCKET_LEAF_FLAG != 0 {
+                bucket.entries.insert(
+                    Arc::from(key),
+                    Entry::Bucket(Arc::new(self.read_bucket_value(&value)?)),
+                );
+            } else {
                 bucket
                     .entries
-                    .insert(key, Entry::Bucket(self.read_bucket_value(&value)?));
-            } else {
-                bucket.entries.insert(key, Entry::Value(value));
+                    .insert(Arc::from(key), Entry::Value(Arc::from(value)));
             }
         }
         Ok(bucket)
@@ -470,22 +663,34 @@ pub fn serialize(root: &Bucket, txid: u64) -> Vec<u8> {
 
 /// One copy-on-write transaction against the previous file
 /// image (`None`/invalid/foreign page size = fresh file).
-/// `writes` are the data/freelist pages; `meta_write` must
-/// be applied (and synced) only after them — until then the
-/// previous meta still describes a fully readable database,
-/// which is bbolt's crash-atomicity contract. `image` is
-/// the complete resulting file (for fingerprinting and the
-/// non-mmap apply path).
+/// `writes` are the dirty data/freelist pages only: a tree
+/// page whose content is byte-identical to a page the
+/// previous transaction referenced is reused in place
+/// (not rewritten, not freed), so a one-entry change
+/// writes its leaf, the branch path above it, the
+/// freelist and the meta — bbolt's dirty-path shape,
+/// reached by content dedup instead of node identity.
+/// `meta_write` must be applied (and synced) only after
+/// `writes` — until then the previous meta still describes
+/// a fully readable database, which is bbolt's
+/// crash-atomicity contract (dirty pages are allocated
+/// only from the previous freelist or by extension, never
+/// over a page the previous transaction references).
+/// `image_len`/`fingerprint` describe the resulting file
+/// without materializing it: fingerprint is
+/// (len, FNV-1a) over the final bytes, streamed page by
+/// page, for the caller's external-modification check.
 pub struct CommitPlan {
     pub txid: u64,
     pub writes: Vec<(u64, Vec<u8>)>,
     pub meta_write: (u64, Vec<u8>),
-    pub image: Vec<u8>,
+    pub image_len: u64,
+    pub fingerprint: (u64, u64),
 }
 
 pub fn plan_commit(previous: Option<&[u8]>, root: &Bucket) -> CommitPlan {
     let previous = previous.filter(|bytes| !bytes.is_empty());
-    let info = previous.and_then(|bytes| parse_with_info(bytes).ok().map(|(_, info)| info));
+    let info = previous.and_then(|bytes| scan_info(bytes).ok());
     let (Some(previous), Some(info)) = (previous, info) else {
         return fresh_plan(root, 1);
     };
@@ -505,25 +710,47 @@ pub fn plan_commit(previous: Option<&[u8]>, root: &Bucket) -> CommitPlan {
         .copied()
         .filter(|id| *id >= 2 && *id < info.high_water && !info.used_pages.contains(id))
         .collect();
+    // Dirty-page reuse index: previous tree node runs by
+    // content hash (page-id bytes excluded; exact byte
+    // comparison on a hash hit, each run reusable once).
+    let mut dedup: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    for &(id, run) in &info.node_pages {
+        let start = id as usize * PAGE_SIZE;
+        let end = start + run as usize * PAGE_SIZE;
+        if let Some(bytes) = previous.get(start..end) {
+            dedup
+                .entry(page_run_hash(bytes))
+                .or_default()
+                .push((id, run));
+        }
+    }
     let mut sink = PageSink {
         pages: BTreeMap::new(),
         free,
         high_water: info.high_water,
+        reused: BTreeSet::new(),
+        dedup,
+        previous,
     };
     let root_page = sink.write_bucket(root, true);
-    // Reserve the freelist run first (sized for the worst
-    // case, every page below high-water free), then name
-    // every page the new transaction does not reference:
-    // the old tree, the old freelist page, and unused free
-    // pages. The next commit allocates from exactly these.
-    let freelist_pages = (HEADER + 8 * (sink.high_water as usize + 1)).div_ceil(PAGE_SIZE);
+    // Reserve the freelist run first, sized by the free
+    // count bound (pages below high-water that are neither
+    // dirty nor reused; the old freelist run and unused
+    // free pages are inside that bound), then name every
+    // page the new transaction does not reference. The
+    // next commit allocates from exactly these.
+    let free_bound =
+        (sink.high_water as usize).saturating_sub(2 + sink.pages.len() + sink.reused.len()) + 1;
+    let freelist_pages = (HEADER + 8 * (free_bound + 1)).div_ceil(PAGE_SIZE);
     let freelist_page = sink.alloc_run(freelist_pages);
     let new_free: Vec<u64> = (2..sink.high_water)
         .filter(|id| {
             !sink.pages.contains_key(id)
+                && !sink.reused.contains(id)
                 && !(*id >= freelist_page && *id < freelist_page + freelist_pages as u64)
         })
         .collect();
+    debug_assert!(new_free.len() <= free_bound);
     sink.set_page(
         freelist_page,
         freelist_bytes(freelist_page, &new_free, freelist_pages),
@@ -538,19 +765,22 @@ pub fn plan_commit(previous: Option<&[u8]>, root: &Bucket) -> CommitPlan {
         sink.high_water,
         txid,
     );
+    let meta_offset = meta_id * PAGE_SIZE as u64;
+    // Fingerprint the resulting file page by page (dirty
+    // page, else the previous page, else zeros past the
+    // old high-water) instead of building the whole image.
+    let fingerprint = sink.fingerprint(&meta, meta_id, info.high_water);
     let writes: Vec<(u64, Vec<u8>)> = sink
         .pages
-        .iter()
-        .map(|(id, chunk)| (id * PAGE_SIZE as u64, chunk.clone()))
+        .into_iter()
+        .map(|(id, chunk)| (id * PAGE_SIZE as u64, chunk))
         .collect();
-    let mut image = sink.image(&previous[..info.high_water as usize * PAGE_SIZE]);
-    let meta_offset = meta_id * PAGE_SIZE as u64;
-    image[meta_offset as usize..meta_offset as usize + PAGE_SIZE].copy_from_slice(&meta);
     CommitPlan {
         txid,
         writes,
         meta_write: (meta_offset, meta),
-        image,
+        image_len: sink.high_water * PAGE_SIZE as u64,
+        fingerprint,
     }
 }
 
@@ -569,8 +799,29 @@ fn fresh_plan(root: &Bucket, txid: u64) -> CommitPlan {
         txid,
         writes,
         meta_write: (meta_offset, meta),
-        image,
+        image_len: image.len() as u64,
+        fingerprint: (image.len() as u64, fnv64a(&image)),
     }
+}
+
+/// Content hash of one page run for dirty-page reuse:
+/// FNV-1a over 8-byte chunks, page-id bytes excluded (a
+/// reused page keeps its id; a new page's id is not yet
+/// assigned when hashed). Hash hits are verified by exact
+/// comparison, so collisions only cost a missed reuse.
+fn page_run_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let body = &bytes[8.min(bytes.len())..];
+    let (chunks, remainder) = body.as_chunks::<8>();
+    for chunk in chunks {
+        hash ^= u64::from_le_bytes(*chunk);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for byte in remainder {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn freelist_bytes(id: u64, free: &[u64], pages: usize) -> Vec<u8> {
@@ -632,25 +883,96 @@ fn meta_page(
 /// contiguous) from the previous freelist first, then
 /// extends the high-water mark — never a page the previous
 /// transaction still references.
-struct PageSink {
+struct PageSink<'a> {
     pages: BTreeMap<u64, Vec<u8>>,
     free: BTreeSet<u64>,
     high_water: u64,
+    /// Previous-transaction pages reused in place by
+    /// content dedup (never written, never freed).
+    reused: BTreeSet<u64>,
+    /// Reuse candidates by content hash; empty on the
+    /// fresh-file path.
+    dedup: HashMap<u64, Vec<(u64, u64)>>,
+    /// Previous file image the candidates index into.
+    previous: &'a [u8],
 }
 
 enum BucketRef {
     Page(u64),
     /// Inline bucket value: header {0, sequence} + leaf page.
-    Inline(Vec<u8>),
+    Inline(Arc<[u8]>),
 }
 
-impl PageSink {
+impl PageSink<'_> {
     fn fresh() -> Self {
         Self {
             pages: BTreeMap::new(),
             free: BTreeSet::new(),
             high_water: 3,
+            reused: BTreeSet::new(),
+            dedup: HashMap::new(),
+            previous: &[],
         }
+    }
+
+    /// Place one tree page run: reuse a byte-identical
+    /// previous-transaction page in place when one exists
+    /// (dirty-page commit), else allocate from the
+    /// previous freelist / by extension and queue the
+    /// write. `bytes` carries a placeholder page id.
+    fn intern_page(&mut self, mut bytes: Vec<u8>) -> u64 {
+        let run = (bytes.len() / PAGE_SIZE) as u64;
+        if !self.dedup.is_empty() {
+            let hash = page_run_hash(&bytes);
+            if let Some(candidates) = self.dedup.get_mut(&hash) {
+                let previous = self.previous;
+                let found = candidates.iter().position(|&(id, candidate_run)| {
+                    candidate_run == run && {
+                        let start = id as usize * PAGE_SIZE;
+                        previous
+                            .get(start..start + bytes.len())
+                            .is_some_and(|prev| prev[8..] == bytes[8..])
+                    }
+                });
+                if let Some(pos) = found {
+                    let (id, _) = candidates.swap_remove(pos);
+                    for used in id..id + run {
+                        self.reused.insert(used);
+                    }
+                    return id;
+                }
+            }
+        }
+        let id = self.alloc_run(run as usize);
+        bytes[0..8].copy_from_slice(&id.to_le_bytes());
+        self.set_page(id, bytes);
+        id
+    }
+
+    /// (len, FNV-1a) of the resulting file, streamed page
+    /// by page: meta page, dirty pages, retained previous
+    /// pages (reused tree pages, the other meta), zeros
+    /// past the old high-water.
+    fn fingerprint(&self, meta: &[u8], meta_id: u64, previous_high_water: u64) -> (u64, u64) {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let zeros = [0u8; PAGE_SIZE];
+        for id in 0..self.high_water {
+            let page: &[u8] = if id == meta_id {
+                meta
+            } else if let Some(page) = self.pages.get(&id) {
+                page
+            } else if id < previous_high_water {
+                let start = id as usize * PAGE_SIZE;
+                &self.previous[start..start + PAGE_SIZE]
+            } else {
+                &zeros
+            };
+            for byte in page {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        (self.high_water * PAGE_SIZE as u64, hash)
     }
 
     fn alloc_run(&mut self, count: usize) -> u64 {
@@ -735,7 +1057,7 @@ impl PageSink {
                             let mut header = Vec::with_capacity(HEADER);
                             header.extend_from_slice(&sub_root.to_le_bytes());
                             header.extend_from_slice(&sub.sequence.to_le_bytes());
-                            header
+                            Arc::from(header)
                         }
                         BucketRef::Inline(value) => value,
                     };
@@ -756,7 +1078,7 @@ impl PageSink {
             value.extend_from_slice(&0u64.to_le_bytes());
             value.extend_from_slice(&bucket.sequence.to_le_bytes());
             value.extend_from_slice(&leaf[..leaf_size]);
-            return BucketRef::Inline(value);
+            return BucketRef::Inline(Arc::from(value));
         }
         // Pack leaves: a leaf holds items while they fit one
         // page (a single oversized item gets overflow pages).
@@ -775,20 +1097,19 @@ impl PageSink {
         if !current.is_empty() || leaves.is_empty() {
             leaves.push(current);
         }
-        let mut level: Vec<(Vec<u8>, u64)> = Vec::with_capacity(leaves.len());
+        let mut level: Vec<(Arc<[u8]>, u64)> = Vec::with_capacity(leaves.len());
         for leaf in leaves {
-            let first_key = leaf.first().map(|item| item.0.clone()).unwrap_or_default();
-            let bytes = leaf_page(0, &leaf);
-            let id = self.alloc_run(bytes.len() / PAGE_SIZE);
-            let mut bytes = bytes;
-            bytes[0..8].copy_from_slice(&id.to_le_bytes());
-            self.set_page(id, bytes);
+            let first_key = leaf
+                .first()
+                .map(|item| item.0.clone())
+                .unwrap_or_else(|| Arc::from(&[][..]));
+            let id = self.intern_page(leaf_page(0, &leaf));
             level.push((first_key, id));
         }
         // Branch levels until one root page remains.
         while level.len() > 1 {
-            let mut branches: Vec<Vec<(Vec<u8>, u64)>> = Vec::new();
-            let mut current: Vec<(Vec<u8>, u64)> = Vec::new();
+            let mut branches: Vec<Vec<(Arc<[u8]>, u64)>> = Vec::new();
+            let mut current: Vec<(Arc<[u8]>, u64)> = Vec::new();
             let mut current_size = HEADER;
             for item in level {
                 let item_size = ELEM + item.0.len();
@@ -827,12 +1148,8 @@ impl PageSink {
                     let first_key = branch
                         .first()
                         .map(|item| item.0.clone())
-                        .unwrap_or_default();
-                    let bytes = branch_page(0, &branch);
-                    let id = self.alloc_run(bytes.len() / PAGE_SIZE);
-                    let mut bytes = bytes;
-                    bytes[0..8].copy_from_slice(&id.to_le_bytes());
-                    self.set_page(id, bytes);
+                        .unwrap_or_else(|| Arc::from(&[][..]));
+                    let id = self.intern_page(branch_page(0, &branch));
                     (first_key, id)
                 })
                 .collect();
@@ -841,7 +1158,7 @@ impl PageSink {
     }
 }
 
-fn leaf_page(id: u64, items: &[(Vec<u8>, u32, Vec<u8>)]) -> Vec<u8> {
+fn leaf_page(id: u64, items: &[LeafItem]) -> Vec<u8> {
     let mut body = vec![0u8; items.len() * ELEM];
     let mut data: Vec<u8> = Vec::new();
     for (i, (key, flags, value)) in items.iter().enumerate() {
@@ -861,7 +1178,7 @@ fn leaf_page(id: u64, items: &[(Vec<u8>, u32, Vec<u8>)]) -> Vec<u8> {
     page_bytes(id, LEAF_FLAG, items.len() as u16, &body)
 }
 
-fn branch_page(id: u64, items: &[(Vec<u8>, u64)]) -> Vec<u8> {
+fn branch_page(id: u64, items: &[(Arc<[u8]>, u64)]) -> Vec<u8> {
     let mut body = vec![0u8; items.len() * ELEM];
     let mut data: Vec<u8> = Vec::new();
     for (i, (key, child)) in items.iter().enumerate() {
@@ -880,6 +1197,25 @@ fn branch_page(id: u64, items: &[(Vec<u8>, u64)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Apply a commit plan to the previous image the way
+    /// the caller applies it to the file (data writes,
+    /// then the meta page, sized to the plan).
+    fn apply_plan(previous: &[u8], plan: &CommitPlan) -> Vec<u8> {
+        let mut image = previous.to_vec();
+        image.resize(plan.image_len as usize, 0);
+        for (offset, chunk) in &plan.writes {
+            image[*offset as usize..*offset as usize + chunk.len()].copy_from_slice(chunk);
+        }
+        let (offset, meta) = &plan.meta_write;
+        image[*offset as usize..*offset as usize + meta.len()].copy_from_slice(meta);
+        assert_eq!(
+            plan.fingerprint,
+            (image.len() as u64, fnv64a(&image)),
+            "streamed fingerprint matches the applied image"
+        );
+        image
+    }
 
     fn sample() -> Bucket {
         let mut root = Bucket::default();
@@ -943,7 +1279,7 @@ mod tests {
         // Hand-build a file whose "selected" bucket is inline,
         // the shape the official kernel writes for small
         // buckets: value = header{0, seq} + leaf page.
-        let mut inline_leaf_items = vec![(b"sel".to_vec(), 0u32, b"node-a".to_vec())];
+        let mut inline_leaf_items = vec![(Arc::from(&b"sel"[..]), 0u32, Arc::from(&b"node-a"[..]))];
         let leaf = leaf_page(0, &inline_leaf_items);
         inline_leaf_items.clear();
         let mut value = Vec::new();
@@ -951,12 +1287,21 @@ mod tests {
         value.extend_from_slice(&5u64.to_le_bytes());
         value.extend_from_slice(&leaf[..HEADER + ELEM + 3 + 6]);
         let mut root = Bucket::default();
-        root.entries
-            .insert(b"selected".to_vec(), Entry::Value(value.clone()));
+        root.entries.insert(
+            Arc::from(&b"selected"[..]),
+            Entry::Value(Arc::from(value.clone())),
+        );
         // Serialize with the value marked as a bucket by
         // patching the leaf element flags of the root page:
         // simpler to construct the root leaf manually.
-        let root_leaf = leaf_page(3, &[(b"selected".to_vec(), BUCKET_LEAF_FLAG, value)]);
+        let root_leaf = leaf_page(
+            3,
+            &[(
+                Arc::from(&b"selected"[..]),
+                BUCKET_LEAF_FLAG,
+                Arc::from(value),
+            )],
+        );
         let mut pages = vec![
             meta_page(0, 3, 0, 2, 4, 0),
             meta_page(1, 3, 0, 2, 4, 1),
@@ -1018,7 +1363,7 @@ mod tests {
         root.bucket_mut(b"rule_set")
             .put(b"big".to_vec(), vec![7u8; 50_000]);
         let plan = plan_commit(None, &root);
-        let mut image = plan.image.clone();
+        let mut image = apply_plan(&[], &plan);
         assert_eq!(parse(&image).unwrap(), root);
 
         // Second transaction: change values, shrink the big
@@ -1031,7 +1376,7 @@ mod tests {
             .put(b"big".to_vec(), vec![9u8; 10]);
         let plan = plan_commit(Some(&image), &root);
         let mut crashed = image.clone();
-        crashed.resize(plan.image.len(), 0);
+        crashed.resize(plan.image_len as usize, 0);
         for (offset, chunk) in &plan.writes {
             crashed[*offset as usize..*offset as usize + chunk.len()].copy_from_slice(chunk);
         }
@@ -1040,7 +1385,7 @@ mod tests {
             old_root,
             "pre-meta crash keeps old tx"
         );
-        image = plan.image.clone();
+        image = apply_plan(&image, &plan);
         assert_eq!(parse(&image).unwrap(), root);
         let (_, info) = parse_with_info(&image).unwrap();
         assert_eq!(info.txid, plan.txid);
@@ -1055,7 +1400,7 @@ mod tests {
             root.bucket_mut(b"rule_set")
                 .put(b"big".to_vec(), vec![i as u8; 50_000]);
             let plan = plan_commit(Some(&image), &root);
-            image = plan.image;
+            image = apply_plan(&image, &plan);
             max_len = max_len.max(image.len());
             assert_eq!(parse(&image).unwrap(), root);
         }
@@ -1074,6 +1419,66 @@ mod tests {
         let mut root = Bucket::default();
         root.put(b"k".to_vec(), b"v".to_vec());
         let plan = plan_commit(Some(b"garbage previous image"), &root);
-        assert_eq!(parse(&plan.image).unwrap(), root);
+        assert_eq!(parse(&apply_plan(&[], &plan)).unwrap(), root);
+    }
+
+    #[test]
+    fn commit_reuses_unchanged_pages() {
+        // A one-entry change in a many-page bucket writes
+        // only the dirty leaf + branch path + freelist +
+        // meta, not the whole tree; an unchanged commit
+        // writes only the freelist (+ meta).
+        let mut root = Bucket::default();
+        let many = root.bucket_mut(b"many");
+        for i in 0..2000u32 {
+            many.put(
+                format!("key-{i:05}").into_bytes(),
+                format!("value-{i:05}-{}", "x".repeat(90)).into_bytes(),
+            );
+        }
+        let plan = plan_commit(None, &root);
+        let image = apply_plan(&[], &plan);
+        assert_eq!(parse(&image).unwrap(), root);
+        let total_pages = image.len() / PAGE_SIZE;
+        assert!(total_pages > 40, "fixture spans {total_pages} pages");
+
+        root.bucket_mut(b"many").put(
+            b"key-01000".to_vec(),
+            format!("changed-{}", "y".repeat(90)).into_bytes(),
+        );
+        let plan = plan_commit(Some(&image), &root);
+        assert!(
+            plan.writes.len() <= 6,
+            "one-entry change wrote {} pages of {total_pages}",
+            plan.writes.len()
+        );
+        let image = apply_plan(&image, &plan);
+        assert_eq!(parse(&image).unwrap(), root);
+
+        let plan = plan_commit(Some(&image), &root);
+        assert!(
+            plan.writes.len() <= 2,
+            "unchanged commit wrote {} pages",
+            plan.writes.len()
+        );
+        let image = apply_plan(&image, &plan);
+        assert_eq!(parse(&image).unwrap(), root);
+    }
+
+    #[test]
+    fn scan_info_matches_parse_info() {
+        let root = sample();
+        let image = apply_plan(&[], &plan_commit(None, &root));
+        let (_, parsed) = parse_with_info(&image).unwrap();
+        let scanned = scan_info(&image).unwrap();
+        assert_eq!(scanned.txid, parsed.txid);
+        assert_eq!(scanned.root, parsed.root);
+        assert_eq!(scanned.high_water, parsed.high_water);
+        assert_eq!(scanned.free_pages, parsed.free_pages);
+        assert_eq!(scanned.used_pages, parsed.used_pages);
+        assert_eq!(
+            scanned.node_pages.iter().collect::<BTreeSet<_>>(),
+            parsed.node_pages.iter().collect::<BTreeSet<_>>()
+        );
     }
 }

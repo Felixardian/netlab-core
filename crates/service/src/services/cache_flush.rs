@@ -7,8 +7,10 @@ use super::*;
 impl CacheFile {
     /// pending.go Flush: apply pending dns/rdrc/fakeip
     /// entries to the root, then commit. The root is
-    /// cloned under the state lock and the whole-DB
-    /// formatting + commit + fsync runs outside it (under
+    /// shallow-cloned under the state lock (Arc-shared
+    /// tree; later mutations copy-on-write their path) and
+    /// the dirty-page planning + commit + fsync runs
+    /// outside it (under
     /// commit_lock), so query-path enqueues never wait on
     /// disk. On failure entries return to pending.
     pub fn flush(&self) {
@@ -23,7 +25,10 @@ impl CacheFile {
                 let (transport, qname, qtype) = key;
                 self.create_bucket(&mut state.root, BUCKET_DNS_CACHE)
                     .bucket_mut(transport.as_bytes())
-                    .put(dns_cache_key_bytes(qname, *qtype), value.clone());
+                    .put_arc(
+                        std::sync::Arc::from(dns_cache_key_bytes(qname, *qtype)),
+                        value.clone(),
+                    );
             }
             for (key, expire) in &writing.rdrc {
                 let (transport, qname, qtype) = key;

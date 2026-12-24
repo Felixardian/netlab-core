@@ -67,7 +67,7 @@ pub struct ServiceManager {
     /// (transitional option dependency, registered in
     /// Cargo.toml; same shape as the other domain
     /// managers' snapshots).
-    pub(crate) options: common::Options,
+    pub(crate) options: Arc<common::Options>,
     pub(crate) logger: Arc<common::Logger>,
     /// Per-box context scope (certificate store + NTP
     /// TimeService), shared handle injected at
@@ -86,7 +86,7 @@ impl ServiceManager {
     /// (experimental/clashmode), `started_at` the
     /// engine construction timestamp.
     pub fn new(
-        options: common::Options,
+        options: Arc<common::Options>,
         logger: Arc<common::Logger>,
         scope: runtime::EngineScope,
         clash_mode: String,

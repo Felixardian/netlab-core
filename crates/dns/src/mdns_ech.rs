@@ -213,7 +213,7 @@ impl DnsRouter {
                 .as_ref()
                 .filter(|r| r.server_tag().is_some())
         });
-        if effective.is_none() && self.options.servers.len() >= 2 {
+        if effective.is_none() && self.options.dns.servers.len() >= 2 {
             return Err(msg(format!(
                 "fetch ECH config list for {name}: ECH config query requires `domain_resolver` or `route.default_domain_resolver`"
             )));

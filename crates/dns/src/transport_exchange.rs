@@ -182,6 +182,7 @@ impl DnsRouter {
                 for member in servers {
                     let kind = self
                         .options
+                        .dns
                         .servers
                         .iter()
                         .find(|server| &server.tag == member)

@@ -184,17 +184,13 @@ impl CacheFile {
                         if address.len() != if v6 { 16 } else { 4 } || domain.is_empty() {
                             continue;
                         }
-                        if address_bucket.get(address) == Some(domain.as_slice()) {
+                        if address_bucket.get(address) == Some(&**domain) {
                             let ip: std::net::IpAddr = if v6 {
-                                std::net::Ipv6Addr::from(
-                                    <[u8; 16]>::try_from(address.as_slice()).unwrap(),
-                                )
-                                .into()
+                                std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&**address).unwrap())
+                                    .into()
                             } else {
-                                std::net::Ipv4Addr::from(
-                                    <[u8; 4]>::try_from(address.as_slice()).unwrap(),
-                                )
-                                .into()
+                                std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&**address).unwrap())
+                                    .into()
                             };
                             map.insert(
                                 format!("{}#{suffix}", String::from_utf8_lossy(domain)),
