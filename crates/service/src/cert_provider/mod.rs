@@ -837,6 +837,134 @@ impl ServiceManager {
     }
 }
 
+// Phase 2b: inline provider key computation moved here from
+// tls::cert_provider (engine resolves provider definitions
+// to registry keys and injects them into common TLS fields).
+/// Synthetic registry key for an inline provider definition:
+/// SHA-256 over the complete normalized non-secret
+/// configuration. Secrets are deliberately excluded
+/// (explicit design: credential rotation reuses the
+/// runtime/storage identity); every non-secret field —
+/// including dns01 override_domain and http_client —
+/// participates, so changing one cannot collide with a
+/// differently-configured runtime.
+pub fn inline_key(provider: &CertificateProvider) -> String {
+    use sha2::Digest as _;
+    let mut canonical = String::new();
+    let mut field = |name: &str, value: &str| {
+        canonical.push_str(name);
+        canonical.push('=');
+        canonical.push_str(&value.len().to_string());
+        canonical.push(':');
+        canonical.push_str(value);
+        canonical.push('\n');
+    };
+    field("provider_type", &provider.provider_type);
+    field("domain", &provider.domain.join(","));
+    field("data_directory", &provider.data_directory);
+    field("default_server_name", &provider.default_server_name);
+    field("email", &provider.email);
+    field("acme_provider", &provider.acme_provider);
+    field(
+        "disable_http_challenge",
+        &provider.disable_http_challenge.to_string(),
+    );
+    field(
+        "disable_tls_alpn_challenge",
+        &provider.disable_tls_alpn_challenge.to_string(),
+    );
+    field(
+        "alternative_http_port",
+        &provider.alternative_http_port.to_string(),
+    );
+    field(
+        "alternative_tls_port",
+        &provider.alternative_tls_port.to_string(),
+    );
+    field("external_account_key_id", &provider.external_account_key_id);
+    field("key_type", &provider.key_type);
+    field("profile", &provider.profile);
+    field("request_type", &provider.request_type);
+    field(
+        "requested_validity",
+        &provider.requested_validity.to_string(),
+    );
+    field("endpoint", &provider.endpoint);
+    match &provider.dns01 {
+        None => field("dns01", ""),
+        Some(dns) => {
+            field("dns01.provider", &dns.provider);
+            field("dns01.ttl", dns.ttl.as_deref().unwrap_or_default());
+            field(
+                "dns01.propagation_delay",
+                dns.propagation_delay.as_deref().unwrap_or_default(),
+            );
+            field(
+                "dns01.propagation_timeout",
+                dns.propagation_timeout.as_deref().unwrap_or_default(),
+            );
+            field("dns01.resolvers", &dns.resolvers.join(","));
+            field("dns01.override_domain", &dns.override_domain);
+            field("dns01.access_key_id", &dns.access_key_id);
+            field("dns01.region_id", &dns.region_id);
+            field("dns01.username", &dns.username);
+            field("dns01.subdomain", &dns.subdomain);
+            field("dns01.server_url", &dns.server_url);
+        }
+    }
+    match &provider.http_client {
+        None => field("http_client", ""),
+        Some(common::HttpClientRef::Tag(tag)) => field("http_client.tag", tag),
+        Some(common::HttpClientRef::Inline(client)) => {
+            field("http_client.inline", &format!("{client:?}"))
+        }
+    }
+    let digest = sha2::Sha256::digest(canonical.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("\u{1}inline:{hex}")
+}
+
+#[cfg(test)]
+mod inline_key_tests {
+    use super::*;
+
+    fn provider() -> common::CertificateProvider {
+        let options = option::parse(
+            r#"{"inbounds":[{"type":"trojan","tag":"in","listen_port":443,
+                "tls":{"enabled":true,"certificate_provider":{
+                    "type":"acme","domain":["example.com"],
+                    "dns01_challenge":{"provider":"cloudflare",
+                        "api_token":"token-a"}}}}]}"#,
+        )
+        .unwrap();
+        match &options.all_inbound_tls()[0].certificate_provider {
+            Some(common::CertificateProviderRef::Inline(provider)) => (**provider).clone(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inline_key_changes_with_credential_override_and_http_client() {
+        let base = provider();
+        let base_key = inline_key(&base);
+        assert_eq!(base_key, inline_key(&base.clone()));
+        assert!(!base_key.contains("token-a"), "secret leaked into key");
+        let mut changed = base.clone();
+        changed.dns01.as_mut().unwrap().api_token.0 = "token-b".to_string();
+        assert_eq!(base_key, inline_key(&changed), "secret excluded by design");
+        let mut changed = base.clone();
+        changed.dns01.as_mut().unwrap().override_domain =
+            "_acme-challenge.other.example".to_string();
+        assert_ne!(base_key, inline_key(&changed), "override_domain");
+        let mut changed = base.clone();
+        changed.http_client = Some(common::HttpClientRef::Tag("download".to_string()));
+        assert_ne!(base_key, inline_key(&changed), "http_client tag");
+        let mut changed = base;
+        changed.http_client = Some(common::HttpClientRef::Inline(Box::default()));
+        assert_ne!(base_key, inline_key(&changed), "http_client inline");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,134 +1202,6 @@ mod tests {
 
     /// Origin CA wire: CSR + Bearer auth + envelope parsing +
     /// issued-certificate matching (service/origin_ca).
-    fn provider() -> common::CertificateProvider {
-        let options = option::parse(
-            r#"{"inbounds":[{"type":"trojan","tag":"in","listen_port":443,
-                "tls":{"enabled":true,"certificate_provider":{
-                    "type":"acme","domain":["example.com"],
-                    "dns01_challenge":{"provider":"cloudflare",
-                        "api_token":"token-a"}}}}]}"#,
-        )
-        .unwrap();
-        match &options.all_inbound_tls()[0].certificate_provider {
-            Some(common::CertificateProviderRef::Inline(provider)) => (**provider).clone(),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn inline_key_changes_with_credential_override_and_http_client() {
-        let base = provider();
-        let base_key = inline_key(&base);
-        assert_eq!(base_key, inline_key(&base.clone()));
-        assert!(!base_key.contains("token-a"), "secret leaked into key");
-        let mut changed = base.clone();
-        changed.dns01.as_mut().unwrap().api_token.0 = "token-b".to_string();
-        assert_eq!(base_key, inline_key(&changed), "secret excluded by design");
-        let mut changed = base.clone();
-        changed.dns01.as_mut().unwrap().override_domain =
-            "_acme-challenge.other.example".to_string();
-        assert_ne!(base_key, inline_key(&changed), "override_domain");
-        let mut changed = base.clone();
-        changed.http_client = Some(common::HttpClientRef::Tag("download".to_string()));
-        assert_ne!(base_key, inline_key(&changed), "http_client tag");
-        let mut changed = base;
-        changed.http_client = Some(common::HttpClientRef::Inline(Box::default()));
-        assert_ne!(base_key, inline_key(&changed), "http_client inline");
-    }
-}
-
-// Phase 2b: inline provider key computation moved here from
-// tls::cert_provider (engine resolves provider definitions
-// to registry keys and injects them into common TLS fields).
-/// Synthetic registry key for an inline provider definition:
-/// SHA-256 over the complete normalized non-secret
-/// configuration. Secrets are deliberately excluded
-/// (explicit design: credential rotation reuses the
-/// runtime/storage identity); every non-secret field —
-/// including dns01 override_domain and http_client —
-/// participates, so changing one cannot collide with a
-/// differently-configured runtime.
-pub fn inline_key(provider: &CertificateProvider) -> String {
-    use sha2::Digest as _;
-    let mut canonical = String::new();
-    let mut field = |name: &str, value: &str| {
-        canonical.push_str(name);
-        canonical.push('=');
-        canonical.push_str(&value.len().to_string());
-        canonical.push(':');
-        canonical.push_str(value);
-        canonical.push('\n');
-    };
-    field("provider_type", &provider.provider_type);
-    field("domain", &provider.domain.join(","));
-    field("data_directory", &provider.data_directory);
-    field("default_server_name", &provider.default_server_name);
-    field("email", &provider.email);
-    field("acme_provider", &provider.acme_provider);
-    field(
-        "disable_http_challenge",
-        &provider.disable_http_challenge.to_string(),
-    );
-    field(
-        "disable_tls_alpn_challenge",
-        &provider.disable_tls_alpn_challenge.to_string(),
-    );
-    field(
-        "alternative_http_port",
-        &provider.alternative_http_port.to_string(),
-    );
-    field(
-        "alternative_tls_port",
-        &provider.alternative_tls_port.to_string(),
-    );
-    field("external_account_key_id", &provider.external_account_key_id);
-    field("key_type", &provider.key_type);
-    field("profile", &provider.profile);
-    field("request_type", &provider.request_type);
-    field(
-        "requested_validity",
-        &provider.requested_validity.to_string(),
-    );
-    field("endpoint", &provider.endpoint);
-    match &provider.dns01 {
-        None => field("dns01", ""),
-        Some(dns) => {
-            field("dns01.provider", &dns.provider);
-            field("dns01.ttl", dns.ttl.as_deref().unwrap_or_default());
-            field(
-                "dns01.propagation_delay",
-                dns.propagation_delay.as_deref().unwrap_or_default(),
-            );
-            field(
-                "dns01.propagation_timeout",
-                dns.propagation_timeout.as_deref().unwrap_or_default(),
-            );
-            field("dns01.resolvers", &dns.resolvers.join(","));
-            field("dns01.override_domain", &dns.override_domain);
-            field("dns01.access_key_id", &dns.access_key_id);
-            field("dns01.region_id", &dns.region_id);
-            field("dns01.username", &dns.username);
-            field("dns01.subdomain", &dns.subdomain);
-            field("dns01.server_url", &dns.server_url);
-        }
-    }
-    match &provider.http_client {
-        None => field("http_client", ""),
-        Some(common::HttpClientRef::Tag(tag)) => field("http_client.tag", tag),
-        Some(common::HttpClientRef::Inline(client)) => {
-            field("http_client.inline", &format!("{client:?}"))
-        }
-    }
-    let digest = sha2::Sha256::digest(canonical.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("\u{1}inline:{hex}")
-}
-
-#[cfg(test)]
-mod inline_key_tests {
-    use super::*;
-
     fn provider() -> common::CertificateProvider {
         let options = option::parse(
             r#"{"inbounds":[{"type":"trojan","tag":"in","listen_port":443,

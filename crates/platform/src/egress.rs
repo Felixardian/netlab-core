@@ -231,72 +231,6 @@ fn enumerate() -> Vec<EgressPrefix> {
     Vec::new()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn prefix(network: &str, bits: u32, index: u32) -> EgressPrefix {
-        EgressPrefix {
-            network: network.parse().unwrap(),
-            bits,
-            interface_index: index,
-        }
-    }
-
-    #[test]
-    fn classify_longest_prefix_and_family() {
-        let table = vec![
-            prefix("192.168.0.0", 16, 2),
-            prefix("192.168.1.0", 24, 3),
-            prefix("2001:db8::", 32, 4),
-        ];
-        assert_eq!(classify_in(&table, "192.168.1.9".parse().unwrap()), 3);
-        assert_eq!(classify_in(&table, "192.168.2.9".parse().unwrap()), 2);
-        assert_eq!(classify_in(&table, "8.8.8.8".parse().unwrap()), 0);
-        assert_eq!(classify_in(&table, "2001:db8::1".parse().unwrap()), 4);
-        assert_eq!(classify_in(&table, "2001:db9::1".parse().unwrap()), 0);
-        assert!(is_global_unicast("192.168.1.2".parse().unwrap()));
-        assert!(is_global_unicast("fd00::1".parse().unwrap()));
-        assert!(!is_global_unicast("127.0.0.1".parse().unwrap()));
-        assert!(!is_global_unicast("224.0.0.1".parse().unwrap()));
-        assert!(!is_global_unicast("169.254.1.1".parse().unwrap()));
-        assert!(!is_global_unicast("fe80::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn select_source_address_prefix_lookup() {
-        let addr = |name: &str, ip: &str, preferred: bool| InterfaceAddress {
-            interface_name: name.into(),
-            addr: ip.parse().unwrap(),
-            preferred,
-        };
-        let table = vec![
-            addr("eth0", "192.168.1.10", false),
-            addr("eth0", "192.168.1.11", true),
-            addr("wlan0", "192.168.1.12", true),
-            addr("eth0", "10.0.0.5", true),
-            addr("eth0", "224.0.0.1", true),
-        ];
-        // Preferred wins inside the prefix.
-        let picked =
-            select_source_address(&table, "192.168.1.0".parse().unwrap(), 24, None).unwrap();
-        assert_eq!(picked.addr.to_string(), "192.168.1.11");
-        // bind_interface restricts the candidates.
-        let picked =
-            select_source_address(&table, "192.168.1.0".parse().unwrap(), 24, Some("wlan0"))
-                .unwrap();
-        assert_eq!(picked.addr.to_string(), "192.168.1.12");
-        // No candidate in prefix / on interface.
-        assert!(select_source_address(&table, "172.16.0.0".parse().unwrap(), 12, None).is_none());
-        assert!(
-            select_source_address(&table, "192.168.1.0".parse().unwrap(), 24, Some("eth1"))
-                .is_none()
-        );
-        // Multicast is not an eligible source.
-        assert!(select_source_address(&table, "224.0.0.0".parse().unwrap(), 4, None).is_none());
-    }
-}
-
 /// One interface address for bind-prefix source selection
 /// (common/sourceaddr address): interface name, address, and
 /// the preferred flag (non-secondary / non-temporary where
@@ -419,4 +353,70 @@ pub fn interface_addresses() -> Vec<InterfaceAddress> {
 #[cfg(not(unix))]
 pub fn interface_addresses() -> Vec<InterfaceAddress> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefix(network: &str, bits: u32, index: u32) -> EgressPrefix {
+        EgressPrefix {
+            network: network.parse().unwrap(),
+            bits,
+            interface_index: index,
+        }
+    }
+
+    #[test]
+    fn classify_longest_prefix_and_family() {
+        let table = vec![
+            prefix("192.168.0.0", 16, 2),
+            prefix("192.168.1.0", 24, 3),
+            prefix("2001:db8::", 32, 4),
+        ];
+        assert_eq!(classify_in(&table, "192.168.1.9".parse().unwrap()), 3);
+        assert_eq!(classify_in(&table, "192.168.2.9".parse().unwrap()), 2);
+        assert_eq!(classify_in(&table, "8.8.8.8".parse().unwrap()), 0);
+        assert_eq!(classify_in(&table, "2001:db8::1".parse().unwrap()), 4);
+        assert_eq!(classify_in(&table, "2001:db9::1".parse().unwrap()), 0);
+        assert!(is_global_unicast("192.168.1.2".parse().unwrap()));
+        assert!(is_global_unicast("fd00::1".parse().unwrap()));
+        assert!(!is_global_unicast("127.0.0.1".parse().unwrap()));
+        assert!(!is_global_unicast("224.0.0.1".parse().unwrap()));
+        assert!(!is_global_unicast("169.254.1.1".parse().unwrap()));
+        assert!(!is_global_unicast("fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn select_source_address_prefix_lookup() {
+        let addr = |name: &str, ip: &str, preferred: bool| InterfaceAddress {
+            interface_name: name.into(),
+            addr: ip.parse().unwrap(),
+            preferred,
+        };
+        let table = vec![
+            addr("eth0", "192.168.1.10", false),
+            addr("eth0", "192.168.1.11", true),
+            addr("wlan0", "192.168.1.12", true),
+            addr("eth0", "10.0.0.5", true),
+            addr("eth0", "224.0.0.1", true),
+        ];
+        // Preferred wins inside the prefix.
+        let picked =
+            select_source_address(&table, "192.168.1.0".parse().unwrap(), 24, None).unwrap();
+        assert_eq!(picked.addr.to_string(), "192.168.1.11");
+        // bind_interface restricts the candidates.
+        let picked =
+            select_source_address(&table, "192.168.1.0".parse().unwrap(), 24, Some("wlan0"))
+                .unwrap();
+        assert_eq!(picked.addr.to_string(), "192.168.1.12");
+        // No candidate in prefix / on interface.
+        assert!(select_source_address(&table, "172.16.0.0".parse().unwrap(), 12, None).is_none());
+        assert!(
+            select_source_address(&table, "192.168.1.0".parse().unwrap(), 24, Some("eth1"))
+                .is_none()
+        );
+        // Multicast is not an eligible source.
+        assert!(select_source_address(&table, "224.0.0.0".parse().unwrap(), 4, None).is_none());
+    }
 }
