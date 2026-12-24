@@ -617,6 +617,7 @@ impl RecvQueue {
             }
             let discarded = state.queued_bytes;
             state.chunks.clear();
+            state.chunks.shrink_to_fit();
             state.front_offset = 0;
             state.queued_bytes = 0;
             state.terminal = Some(RecvTerminal::Error(message));
@@ -669,6 +670,11 @@ impl AsyncRead for AppStream {
             if state.front_offset == front_len {
                 state.chunks.pop_front();
                 state.front_offset = 0;
+                // Memory governance: a burst-grown queue
+                // must not pin its peak capacity.
+                if state.chunks.is_empty() && state.chunks.capacity() > 64 {
+                    state.chunks.shrink_to_fit();
+                }
             }
             // Uncharge under the state lock: admission reads
             // the session counter while holding the streams

@@ -86,6 +86,13 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+/// Memory governance: mimalloc on Android returns freed
+/// pages to the OS promptly (scudo quarantine/fragmentation
+/// made the native heap only grow over long runs).
+#[cfg(target_os = "android")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(any(target_os = "android", sbffi_jni_check))]
 mod jni;
 

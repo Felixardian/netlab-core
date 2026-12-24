@@ -8,6 +8,9 @@
 pub enum BufferProfile {
     Compact,
     Full,
+    /// Android: Full profile with a small slab pool
+    /// (memory governance, see platform_default).
+    Android,
     /// gVisor local stack (`stack_gvisor.go` isLocalStack:
     /// receive/send default 32KiB, max 128KiB). Used when
     /// stack=gvisor runs on the own engine (literal netstack
@@ -21,6 +24,14 @@ impl BufferProfile {
     pub fn platform_default() -> Self {
         if cfg!(target_os = "ios") {
             BufferProfile::Compact
+        } else if cfg!(target_os = "android") {
+            // Memory governance deviation from sing-tun
+            // (Android = Full upstream): Full windows/flow
+            // capacity keep throughput, but the slab pool
+            // low-water drops 128 -> 16 (64KiB buffers:
+            // ~8MiB resident -> ~1MiB, peak cap 32MiB ->
+            // 4MiB) and idle trim arms sooner.
+            BufferProfile::Android
         } else {
             BufferProfile::Full
         }
@@ -42,6 +53,11 @@ impl BufferProfile {
                 reassembly_entries: 4,
                 slab_pool_low_water: 8,
                 udp_nat_max: 4096,
+            },
+            BufferProfile::Android => ProfileParams {
+                slab_pool_low_water: 16,
+                read_buffer_idle_ms: 250,
+                ..BufferProfile::Full.params()
             },
             BufferProfile::GVisor => ProfileParams {
                 receive_base: 32 << 10,

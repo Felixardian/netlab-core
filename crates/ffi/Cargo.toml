@@ -57,6 +57,12 @@ serde_json = { workspace = true }
 [target.'cfg(any(target_os = "android", sbffi_jni_check))'.dependencies]
 jni = "0.21"
 
+# Memory governance: mimalloc returns freed pages to the OS
+# promptly; Android scudo quarantine/fragmentation made the
+# native heap only grow after long runs. Android .so only.
+[target.'cfg(target_os = "android")'.dependencies]
+mimalloc = "0.1"
+
 [dev-dependencies]
 serde_json = { workspace = true }
 
