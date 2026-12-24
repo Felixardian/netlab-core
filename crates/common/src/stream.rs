@@ -212,6 +212,233 @@ pub fn set_tcp_brutal(fd: i32, send_bps: u64) -> Result<(), String> {
     }
 }
 
+/// Fd of a stream that *is* a bare tokio TcpStream (no
+/// wrapping layer). Deliberately stricter than
+/// [`box_stream_raw_fd`]: a wrapped stream reports a dup
+/// of its underlay socket for setsockopt, but splicing
+/// that fd would bypass the protocol layer that owns the
+/// bytes (TLS, counting, prefixed replay, ...), so only
+/// an exact TcpStream downcast qualifies for zero-copy.
+fn box_stream_bare_tcp_fd(stream: &BoxStream) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        stream
+            .as_ref()
+            .get_ref()
+            .as_any()
+            .downcast_ref::<tokio::net::TcpStream>()
+            .map(|tcp| tcp.as_raw_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
+/// Relay two streams until both directions EOF, with the
+/// same half-close semantics as
+/// `tokio::io::copy_bidirectional` (EOF shuts down the
+/// peer's write side, the reverse direction keeps
+/// flowing; an error aborts the relay). Returns
+/// (a->b, b->a) byte counts.
+///
+/// Copy-chain reduction, in order:
+/// - Linux/Android with a bare TCP socket on both ends
+///   (direct outbound to a socks/http/tun-bridge client,
+///   fallback relays): `splice(2)` through a pipe, no
+///   userspace copy at all.
+/// - Everything else (any protocol/counting/prefixed
+///   wrapper on either end, other platforms):
+///   `copy_bidirectional_with_sizes` at 64KiB per
+///   direction instead of tokio's 8KiB default, so a
+///   bulk flow does an eighth of the read/write syscalls
+///   and wakeups.
+pub async fn relay_bidirectional(
+    a: &mut BoxStream,
+    b: &mut BoxStream,
+) -> std::io::Result<(u64, u64)> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let (Some(fd_a), Some(fd_b)) = (box_stream_bare_tcp_fd(a), box_stream_bare_tcp_fd(b)) {
+            if let Some(result) = splice_relay(fd_a, fd_b).await {
+                return result;
+            }
+            // Splice setup failed before any byte moved
+            // (pipe/dup exhaustion): fall through to copy.
+        }
+    }
+    tokio::io::copy_bidirectional_with_sizes(a, b, 64 * 1024, 64 * 1024).await
+}
+
+/// Zero-copy relay between two bare socket fds. The fds
+/// are dup()ed so each direction task owns its ends; the
+/// original streams stay borrowed (and untouched) for the
+/// whole relay. Returns None only when setup fails
+/// before any byte moved, so the caller can fall back to
+/// copying without losing data.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn splice_relay(fd_a: i32, fd_b: i32) -> Option<std::io::Result<(u64, u64)>> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let dup = |fd: i32| -> Option<OwnedFd> {
+        // SAFETY: fcntl dup of a live socket fd; the new
+        // fd is owned exactly once by the returned OwnedFd.
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        (dup >= 0).then(|| unsafe { OwnedFd::from_raw_fd(dup) })
+    };
+    let (a_read, b_write, b_read, a_write) = (dup(fd_a)?, dup(fd_b)?, dup(fd_b)?, dup(fd_a)?);
+    let mut a_to_b = tokio::spawn(splice_direction(a_read, b_write));
+    let mut b_to_a = tokio::spawn(splice_direction(b_read, a_write));
+    // First error aborts the relay (copy_bidirectional
+    // semantics); both tasks are always joined/aborted so
+    // no direction outlives the relay.
+    let flatten = |joined: Result<std::io::Result<u64>, tokio::task::JoinError>| match joined {
+        Ok(result) => result,
+        Err(join_error) => Err(std::io::Error::other(join_error)),
+    };
+    let result: std::io::Result<(u64, u64)> = tokio::select! {
+        joined = &mut a_to_b => match flatten(joined) {
+            Ok(bytes) => flatten(b_to_a.await).map(|other| (bytes, other)),
+            Err(error) => { b_to_a.abort(); let _ = b_to_a.await; Err(error) }
+        },
+        joined = &mut b_to_a => match flatten(joined) {
+            Ok(bytes) => flatten(a_to_b.await).map(|other| (other, bytes)),
+            Err(error) => { a_to_b.abort(); let _ = a_to_b.await; Err(error) }
+        },
+    };
+    Some(result)
+}
+
+/// One splice direction: socket -> pipe -> socket. The
+/// pipe is filled until it is full or the source would
+/// block, then drained to the destination before refilling,
+/// which keeps every EAGAIN unambiguous (source-empty vs
+/// pipe-full) without extra readiness registrations.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn splice_direction(
+    src: std::os::fd::OwnedFd,
+    dst: std::os::fd::OwnedFd,
+) -> std::io::Result<u64> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use tokio::io::unix::AsyncFd;
+
+    let mut pipe_fds = [0i32; 2];
+    // SAFETY: pipe2 into a stack array; both ends are
+    // taken over by OwnedFd on success.
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: pipe2 just created these fds; owned once.
+    let pipe_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+    let pipe_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+    // Best effort: a larger pipe means fewer splice calls
+    // per bulk transfer. F_GETPIPE_SZ reports the real
+    // capacity either way.
+    // SAFETY: fcntl on our own pipe fd.
+    unsafe { libc::fcntl(pipe_write.as_raw_fd(), libc::F_SETPIPE_SZ, 256 * 1024) };
+    // SAFETY: fcntl on our own pipe fd.
+    let capacity = unsafe { libc::fcntl(pipe_write.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    let capacity = if capacity > 0 {
+        capacity as usize
+    } else {
+        64 * 1024
+    };
+
+    // SAFETY: both are owned dup()s of live sockets,
+    // moved into the AsyncFd which deregisters before
+    // the OwnedFd closes them; nothing else closes or
+    // reuses these fd numbers while registered.
+    let src = unsafe { AsyncFd::register(src) }?;
+    let dst = unsafe { AsyncFd::register(dst) }?;
+    let pipe_read_fd = pipe_read.as_raw_fd();
+    let pipe_write_fd = pipe_write.as_raw_fd();
+    // Keep the pipe ends alive for the whole direction;
+    // splice works on the raw fds, readiness comes from
+    // the sockets (a non-empty pipe is always readable,
+    // a non-full pipe always writable).
+    let _pipe = (pipe_read, pipe_write);
+
+    fn splice_once(from: i32, to: i32, len: usize) -> std::io::Result<usize> {
+        loop {
+            // SAFETY: both fds are live (owned by the
+            // caller), offsets are null as required when
+            // either end is a socket/pipe.
+            let n = unsafe {
+                libc::splice(
+                    from,
+                    std::ptr::null_mut(),
+                    to,
+                    std::ptr::null_mut(),
+                    len,
+                    libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE,
+                )
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    let mut total = 0u64;
+    let mut in_pipe = 0usize;
+    let mut src_eof = false;
+    loop {
+        // Fill the pipe.
+        while !src_eof && in_pipe < capacity {
+            let mut guard = src.readable().await?;
+            match guard.try_io(|inner| {
+                splice_once(
+                    inner.get_ref().as_raw_fd(),
+                    pipe_write_fd,
+                    capacity - in_pipe,
+                )
+            }) {
+                Ok(Ok(0)) => src_eof = true,
+                Ok(Ok(n)) => in_pipe += n,
+                Ok(Err(error)) => return Err(error),
+                Err(_would_block) => break,
+            }
+        }
+        // Drain the pipe to the destination.
+        while in_pipe > 0 {
+            let mut guard = dst.writable().await?;
+            match guard
+                .try_io(|inner| splice_once(pipe_read_fd, inner.get_ref().as_raw_fd(), in_pipe))
+            {
+                Ok(Ok(0)) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "splice to socket wrote zero bytes",
+                    ));
+                }
+                Ok(Ok(n)) => {
+                    in_pipe -= n;
+                    total += n as u64;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_would_block) => continue,
+            }
+        }
+        if src_eof {
+            // Half-close: peer sees EOF, reverse direction
+            // is unaffected (its own dup of this socket).
+            // SAFETY: shutdown on our dup of the socket.
+            if unsafe { libc::shutdown(dst.get_ref().as_raw_fd(), libc::SHUT_WR) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::NotConnected {
+                    return Err(error);
+                }
+            }
+            return Ok(total);
+        }
+    }
+}
+
 #[cfg(test)]
 mod splice_scope_tests {
     use super::*;
@@ -261,6 +488,50 @@ mod splice_scope_tests {
         let plain: BoxStream = Box::pin(app);
         assert_eq!(box_stream_raw_fd(&plain), None);
         let _ = _server.as_raw_fd();
+    }
+
+    #[tokio::test]
+    async fn relay_bidirectional_moves_data_and_half_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Two socket pairs; the relay joins the accepted
+        // ends (bare TcpStreams, so Linux takes the splice
+        // path), the test drives the client ends.
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer_a = tokio::net::TcpStream::connect(listener_a.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut peer_b = tokio::net::TcpStream::connect(listener_b.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (relay_a, _) = listener_a.accept().await.unwrap();
+        let (relay_b, _) = listener_b.accept().await.unwrap();
+        let mut relay_a: BoxStream = Box::pin(relay_a);
+        let mut relay_b: BoxStream = Box::pin(relay_b);
+        let relay =
+            tokio::spawn(async move { relay_bidirectional(&mut relay_a, &mut relay_b).await });
+        // Larger than the splice pipe and the copy buffer.
+        let payload = vec![0x5au8; 300_000];
+        peer_a.write_all(&payload).await.unwrap();
+        let mut received = vec![0u8; payload.len()];
+        peer_b.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+        peer_b.write_all(b"reply").await.unwrap();
+        let mut reply = [0u8; 5];
+        peer_a.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply");
+        // Half-close A: B sees EOF, B->A still open.
+        peer_a.shutdown().await.unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(peer_b.read(&mut eof).await.unwrap(), 0);
+        peer_b.write_all(b"tail").await.unwrap();
+        let mut tail = [0u8; 4];
+        peer_a.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"tail");
+        peer_b.shutdown().await.unwrap();
+        let (a_to_b, b_to_a) = relay.await.unwrap().unwrap();
+        assert_eq!(a_to_b, payload.len() as u64);
+        assert_eq!(b_to_a, 9);
     }
 
     #[tokio::test]

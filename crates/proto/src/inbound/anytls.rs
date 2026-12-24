@@ -83,7 +83,8 @@ pub async fn handle_anytls(
             )
             .await?;
             upstream.write_all(&auth).await?;
-            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+            let mut upstream: BoxStream = Box::pin(upstream);
+            common::relay_bidirectional(&mut stream, &mut upstream).await?;
             return Ok(());
         }
         // Official sends an Alert frame then closes.

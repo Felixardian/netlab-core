@@ -20,7 +20,21 @@ pub(crate) struct Segment {
     pub(crate) ts: Option<(u32, u32)>,
     pub(crate) sack_blocks: Vec<(u32, u32)>,
     pub(crate) ecn: u8, // IP ECN bits
-    pub(crate) payload: Vec<u8>,
+    /// Payload range inside the parsed packet. Parsing used
+    /// to copy the payload into an owned Vec and
+    /// `receive_data` then copied it again into the receive
+    /// queue; carrying the range keeps ingress at the one
+    /// unavoidable copy into `rx_ready`/`rx_ooo`.
+    pub(crate) payload_range: std::ops::Range<usize>,
+}
+
+impl Segment {
+    pub(crate) fn payload_len(&self) -> usize {
+        self.payload_range.len()
+    }
+    pub(crate) fn payload<'a>(&self, packet: &'a [u8]) -> &'a [u8] {
+        &packet[self.payload_range.clone()]
+    }
 }
 
 pub(crate) fn parse_segment(packet: &[u8]) -> Option<Segment> {
@@ -53,7 +67,7 @@ pub(crate) fn parse_segment(packet: &[u8]) -> Option<Segment> {
         ts: None,
         sack_blocks: Vec::new(),
         ecn,
-        payload: seg[data_offset..].to_vec(),
+        payload_range: parsed.payload_offset + data_offset..packet.len(),
     };
     let mut pos = 20usize;
     while pos < data_offset {
@@ -97,12 +111,45 @@ pub(crate) fn parse_segment(packet: &[u8]) -> Option<Segment> {
 }
 
 pub(crate) fn checksum(data: &[u8]) -> u16 {
+    checksum_parts(&[data])
+}
+
+/// One's-complement checksum over concatenated parts
+/// without materialising the concatenation. `build_packet`
+/// previously allocated a pseudo-header Vec and copied the
+/// whole segment into it just to checksum, then copied the
+/// segment again into the IP packet: three payload copies
+/// and two allocations per emitted segment. An odd trailing
+/// byte of one part pairs with the first byte of the next,
+/// exactly as if the parts were contiguous.
+pub(crate) fn checksum_parts(parts: &[&[u8]]) -> u16 {
     let mut sum: u32 = 0;
-    let (chunks, remainder) = data.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u16::from_be_bytes(*chunk) as u32;
+    let mut pending: Option<u8> = None;
+    for part in parts {
+        let mut data = *part;
+        if let Some(high) = pending.take() {
+            match data.split_first() {
+                Some((&low, rest)) => {
+                    sum += u16::from_be_bytes([high, low]) as u32;
+                    data = rest;
+                }
+                None => pending = Some(high),
+            }
+        }
+        let (chunks, remainder) = data.as_chunks::<2>();
+        for chunk in chunks {
+            sum += u16::from_be_bytes(*chunk) as u32;
+            // Fold periodically so a jumbo segment cannot
+            // overflow the accumulator.
+            if sum >> 24 != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+        }
+        if let Some(&last) = remainder.first() {
+            pending = Some(last);
+        }
     }
-    if let Some(&last) = remainder.first() {
+    if let Some(last) = pending {
         sum += (last as u32) << 8;
     }
     while sum >> 16 != 0 {
