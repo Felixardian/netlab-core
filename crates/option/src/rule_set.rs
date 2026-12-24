@@ -409,7 +409,7 @@ pub fn parse_plain_rule_set(bytes: &[u8]) -> Result<Vec<HeadlessRule>, ConfigErr
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) => {
             for item in items {
-                rules.push(parse_headless_rule_depth(item, depth + 1)?);
+                rules.push(parse_headless_rule(item)?);
             }
         }
         Some(_) => return Err(invalid("rule-set: rules must be an array")),
@@ -441,7 +441,7 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(items)) => {
                     for item in items {
-                        rules.push(parse_headless_rule_depth(item, depth + 1)?);
+                        rules.push(parse_headless_rule(item)?);
                     }
                 }
                 Some(_) => return Err(invalid("inline rule_set: rules must be an array")),
