@@ -724,11 +724,9 @@ impl RouteManager {
         for (tag, node) in running {
             let keep = referenced.outbounds.contains(&tag);
             if !keep {
-                self.log_tagged(
-                    common::LogLevel::Debug,
-                    "reference-manager",
-                    format!("endpoint [{tag}] is unreferenced, suspending"),
-                );
+                self.log_tagged_lazy(common::LogLevel::Debug, "reference-manager", || {
+                    format!("endpoint [{tag}] is unreferenced, suspending")
+                });
             }
             node.set_keep_idle_connections(keep);
         }

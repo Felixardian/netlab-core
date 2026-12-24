@@ -121,7 +121,8 @@ pub use rule_options::{
 pub use tls_options::{
     h2_receive_windows, normalize_tls_handshake_timeout, rand_bytes, resolve_tls_handshake_timeout,
     CertificateOptions, DomainResolver, EchOptions, InboundRealityOptions, InboundTlsOptions,
-    QuicOptions, RealityOptions, TlsOptions, UtlsOptions, TLS_HANDSHAKE_TIMEOUT_DEFAULT,
+    QuicOptions, RealityOptions, TlsOptions, UtlsOptions, H2_SERVER_IDLE_TIMEOUT,
+    H2_SERVER_MAX_CONCURRENT_STREAMS, TLS_HANDSHAKE_TIMEOUT_DEFAULT,
 };
 pub use transport_options::{
     InboundMultiplexOptions, MultiplexOptions, Transport, XHttpDownloadOptions, XHttpOptions,

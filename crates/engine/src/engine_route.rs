@@ -172,6 +172,10 @@ impl adapter::RouteContext for Engine {
         Engine::log_tagged(self, level, tag, message);
     }
 
+    fn log_enabled(&self, level: common::LogLevel) -> bool {
+        Engine::log_enabled(self, level)
+    }
+
     fn fakeip_reverse(&self, ip: IpAddr) -> Option<String> {
         self.dns.dns_state.fakeip_reverse(ip)
     }

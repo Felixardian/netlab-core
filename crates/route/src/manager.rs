@@ -280,6 +280,22 @@ impl RouteManager {
         self.host().log_tagged(level, tag, message.into());
     }
 
+    pub fn log_enabled(&self, level: common::LogLevel) -> bool {
+        self.host().log_enabled(level)
+    }
+
+    /// Filter first, format only when emitted.
+    pub fn log_tagged_lazy(
+        &self,
+        level: common::LogLevel,
+        tag: &str,
+        message: impl FnOnce() -> String,
+    ) {
+        if self.log_enabled(level) {
+            self.log_tagged(level, tag, message());
+        }
+    }
+
     /// Inject host environment values (clash mode,
     /// network type, wifi, process/package/user) used by
     /// route/DNS conditions when a connection does not

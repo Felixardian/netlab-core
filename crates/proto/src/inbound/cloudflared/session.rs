@@ -30,6 +30,13 @@ impl Shared {
             message,
         );
     }
+
+    /// Filter first, format only when emitted.
+    pub(super) fn log_lazy(&self, level: LogLevel, message: impl FnOnce() -> String) {
+        if self.ctx.log_enabled(level) {
+            self.log(level, message());
+        }
+    }
     pub(super) fn datagram_version(&self) -> &str {
         if self.options.datagram_version.is_empty() {
             "v3"

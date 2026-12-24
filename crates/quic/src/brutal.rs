@@ -53,9 +53,7 @@ impl Brutal {
         }
         self.last_debug = Some(now);
         if let Some(logger) = &self.logger {
-            logger.log_tagged(
-                common::LogLevel::Debug,
-                &self.log_tag,
+            logger.log_tagged_lazy(common::LogLevel::Debug, &self.log_tag, || {
                 format!(
                     "[brutal] ACK rate: {:.2} (total={}, ack={}, loss={}, rtt={})",
                     self.ack_rate,
@@ -63,8 +61,8 @@ impl Brutal {
                     self.acked_total,
                     self.lost_total,
                     self.rtt.as_millis()
-                ),
-            );
+                )
+            });
         }
     }
 }

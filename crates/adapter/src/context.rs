@@ -84,6 +84,26 @@ pub trait DialContext: Send + Sync {
             None => self.log(level, format!("{tag}: {message}")),
         }
     }
+    /// True when an entry at `level` would be emitted
+    /// somewhere; lazy call sites check before formatting.
+    fn log_enabled(&self, level: LogLevel) -> bool {
+        match self.logger() {
+            Some(logger) => logger.would_log(level),
+            None => true,
+        }
+    }
+    /// Filter first, format only when emitted.
+    fn log_tagged_lazy(&self, level: LogLevel, tag: &str, message: &dyn Fn() -> String) {
+        if self.log_enabled(level) {
+            self.log_tagged(level, tag, message());
+        }
+    }
+    /// Untagged `log_tagged_lazy`.
+    fn log_lazy(&self, level: LogLevel, message: &dyn Fn() -> String) {
+        if self.log_enabled(level) {
+            self.log(level, message());
+        }
+    }
     /// Shared logger for long-lived data-plane components
     /// (brutal_debug sender stats).
     fn logger(&self) -> Option<std::sync::Arc<common::Logger>> {
@@ -390,6 +410,18 @@ pub trait HttpClientContext: Send + Sync {
     fn default_domain_resolver(&self) -> Option<common::DomainResolver>;
     /// Tagged log point (logFactory.NewLogger(tag)).
     fn log_tagged(&self, level: LogLevel, tag: &str, message: String);
+    /// True when an entry at `level` would be emitted
+    /// somewhere; lazy call sites check before formatting.
+    fn log_enabled(&self, level: LogLevel) -> bool {
+        let _ = level;
+        true
+    }
+    /// Filter first, format only when emitted.
+    fn log_tagged_lazy(&self, level: LogLevel, tag: &str, message: &dyn Fn() -> String) {
+        if self.log_enabled(level) {
+            self.log_tagged(level, tag, message());
+        }
+    }
     /// Resolve a host through the DNS router (empty
     /// inbound, TCP strategy semantics as passed).
     fn resolve_domain<'a>(

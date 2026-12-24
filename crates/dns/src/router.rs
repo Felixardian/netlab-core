@@ -107,6 +107,22 @@ impl DnsRouter {
         self.ctx().log_tagged(level, tag, message.into());
     }
 
+    pub fn log_enabled(&self, level: common::LogLevel) -> bool {
+        self.ctx().log_enabled(level)
+    }
+
+    /// Filter first, format only when emitted.
+    pub fn log_tagged_lazy(
+        &self,
+        level: common::LogLevel,
+        tag: &str,
+        message: impl FnOnce() -> String,
+    ) {
+        if self.log_enabled(level) {
+            self.log_tagged(level, tag, message());
+        }
+    }
+
     /// Route conditions matching via the injected matcher.
     pub fn conditions_match(
         &self,

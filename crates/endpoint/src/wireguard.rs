@@ -834,11 +834,10 @@ impl Shared {
                 return (Vec::new(), vec![(wg_bytes(cookie_reply), src)], true);
             }
             Err(TunnResult::Err(e)) => {
-                self.engine.log_tagged(
-                    common::LogLevel::Debug,
-                    &self.log_tag,
-                    format!("wireguard verify error from {src:?}: {e:?}"),
-                );
+                self.engine
+                    .log_tagged_lazy(common::LogLevel::Debug, &self.log_tag, &|| {
+                        format!("wireguard verify error from {src:?}: {e:?}")
+                    });
                 return (Vec::new(), Vec::new(), false);
             }
             Err(_) => return (Vec::new(), Vec::new(), false),
@@ -848,11 +847,10 @@ impl Shared {
             TunnResult::WriteToNetwork(out) => {
                 let out = wg_bytes(out);
                 if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                    self.engine.log_tagged(
-                        common::LogLevel::Debug,
-                        &self.log_tag,
-                        format!("wg write-to-network {} bytes", out.len()),
-                    );
+                    self.engine
+                        .log_tagged_lazy(common::LogLevel::Debug, &self.log_tag, &|| {
+                            format!("wg write-to-network {} bytes", out.len())
+                        });
                 }
                 peer.roam(src);
                 // Step 3: a session may now exist; flush the queue.
@@ -886,20 +884,19 @@ impl Shared {
                 });
                 let Some((src_ip, inner)) = validated else {
                     if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                        self.engine.log_tagged(
+                        self.engine.log_tagged_lazy(
                             common::LogLevel::Debug,
                             &self.log_tag,
-                            format!("wg dropping invalid inner packet from {src:?}"),
+                            &|| format!("wg dropping invalid inner packet from {src:?}"),
                         );
                     }
                     return (Vec::new(), Vec::new(), true);
                 };
                 if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                    self.engine.log_tagged(
-                        common::LogLevel::Debug,
-                        &self.log_tag,
-                        format!("wg inner {} bytes from {src_ip}", inner.len()),
-                    );
+                    self.engine
+                        .log_tagged_lazy(common::LogLevel::Debug, &self.log_tag, &|| {
+                            format!("wg inner {} bytes from {src_ip}", inner.len())
+                        });
                 }
                 if !peer.allowed_ips.iter().any(|p| prefix_match(p, src_ip)) {
                     return (Vec::new(), Vec::new(), true);
@@ -916,11 +913,10 @@ impl Shared {
             // Cookie reply consumed; no endpoint change.
             TunnResult::Done => (Vec::new(), Vec::new(), true),
             TunnResult::Err(e) => {
-                self.engine.log_tagged(
-                    common::LogLevel::Debug,
-                    &self.log_tag,
-                    format!("wireguard decapsulate error from {src:?}: {e:?}"),
-                );
+                self.engine
+                    .log_tagged_lazy(common::LogLevel::Debug, &self.log_tag, &|| {
+                        format!("wireguard decapsulate error from {src:?}: {e:?}")
+                    });
                 (Vec::new(), Vec::new(), false)
             }
         }
@@ -1136,7 +1132,7 @@ async fn run_transport(
                 if let Ok((n, src)) = recv {
                     on_demand.touch_packet(is_suspended());
                     if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                        shared.engine.log_tagged(common::LogLevel::Debug, &shared.log_tag, format!("wg recv {n} bytes type={} from {src}", recv_buf.first().copied().unwrap_or(0)));
+                        shared.engine.log_tagged_lazy(common::LogLevel::Debug, &shared.log_tag, &|| format!("wg recv {n} bytes type={} from {src}", recv_buf.first().copied().unwrap_or(0)));
                     }
                     let data = recv_buf[..n].to_vec();
                     // Demux: configured/roamed endpoint match first;

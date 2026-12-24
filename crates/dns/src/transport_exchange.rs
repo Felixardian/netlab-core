@@ -234,10 +234,10 @@ impl DnsRouter {
                                 // like it never ran.
                                 if !logged_failures.contains(&index) {
                                     logged_failures.push(index);
-                                    self.log_tagged(
+                                    self.log_tagged_lazy(
                                         common::LogLevel::Debug,
                                         ctx.server_log_tag(),
-                                        format!("group member {tag} failed: {error}"),
+                                        || format!("group member {tag} failed: {error}"),
                                     );
                                 }
                                 let key = exchange.completion_key();

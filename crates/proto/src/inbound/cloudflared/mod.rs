@@ -180,9 +180,7 @@ async fn serve_inner(
         );
     }
     if shared.options.grace_period.is_some() {
-        shared.log(
-            LogLevel::Debug,
-            format!(
+        shared.log_lazy(LogLevel::Debug, || format!(
                 "grace_period {:?} noted; no inbound shutdown hook exists, drain happens on process exit",
                 shared.grace_period()
             ),

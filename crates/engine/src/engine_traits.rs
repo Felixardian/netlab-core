@@ -107,6 +107,9 @@ impl DialContext for Engine {
     fn log_tagged(&self, level: common::LogLevel, tag: &str, message: String) {
         Engine::log_tagged(self, level, tag, message);
     }
+    fn log_enabled(&self, level: common::LogLevel) -> bool {
+        Engine::log_enabled(self, level)
+    }
     fn logger(&self) -> Option<std::sync::Arc<common::Logger>> {
         Some(self.logger.clone())
     }

@@ -28,12 +28,16 @@ pub(crate) fn h2_client_builder() -> h2::client::Builder {
 
 /// Server counterpart of [`h2_client_builder`]: same
 /// receive windows for h2mux / v2ray http/grpc inbound
-/// streams, instead of the 64 KiB handshake default.
+/// streams, instead of the 64 KiB handshake default, plus
+/// the inbound concurrent-stream cap (the h2 crate
+/// default is unlimited; see
+/// `common::H2_SERVER_MAX_CONCURRENT_STREAMS`).
 pub(crate) fn h2_server_builder() -> h2::server::Builder {
     let (stream_window, connection_window) = common::h2_receive_windows(None, None);
     let mut builder = h2::server::Builder::new();
     builder.initial_window_size(stream_window);
     builder.initial_connection_window_size(connection_window);
+    builder.max_concurrent_streams(common::H2_SERVER_MAX_CONCURRENT_STREAMS);
     builder
 }
 

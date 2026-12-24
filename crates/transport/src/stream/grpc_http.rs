@@ -684,16 +684,48 @@ pub async fn grpc_serve(
         permit_without_stream,
         active.clone(),
     )?;
+    // Idle close (common::H2_SERVER_IDLE_TIMEOUT), unless
+    // keepalive was configured to ping without streams,
+    // which is an explicit keep-idle-alive request.
+    let hard_idle = if permit_without_stream && !idle_timeout.is_empty() {
+        None
+    } else {
+        Some(common::H2_SERVER_IDLE_TIMEOUT)
+    };
+    let mut idle_since = std::time::Instant::now();
     loop {
         let accepted = match &mut dead {
             Some(dead) => {
                 tokio::select! {
                     accepted = connection.accept() => accepted,
                     _ = dead => return Ok(()),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                        if active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                            idle_since = std::time::Instant::now();
+                        } else if hard_idle.is_some_and(|idle| idle_since.elapsed() >= idle) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                 }
             }
-            None => connection.accept().await,
+            None => {
+                match tokio::time::timeout(std::time::Duration::from_secs(30), connection.accept())
+                    .await
+                {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        if active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                            idle_since = std::time::Instant::now();
+                        } else if hard_idle.is_some_and(|idle| idle_since.elapsed() >= idle) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+            }
         };
+        idle_since = std::time::Instant::now();
         let Some(accepted) = accepted else { break };
         let (request, mut respond) =
             accepted.map_err(|e| msg(format!("grpc transport server accept: {e}")))?;
@@ -774,16 +806,48 @@ pub async fn http_serve(
         true,
         active.clone(),
     )?;
+    // Idle close (common::H2_SERVER_IDLE_TIMEOUT), unless
+    // an idle_timeout keepalive was configured, which
+    // pings without streams to keep the connection alive.
+    let hard_idle = if idle_timeout.is_empty() {
+        Some(common::H2_SERVER_IDLE_TIMEOUT)
+    } else {
+        None
+    };
+    let mut idle_since = std::time::Instant::now();
     loop {
         let accepted = match &mut dead {
             Some(dead) => {
                 tokio::select! {
                     accepted = connection.accept() => accepted,
                     _ = dead => return Ok(()),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                        if active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                            idle_since = std::time::Instant::now();
+                        } else if hard_idle.is_some_and(|idle| idle_since.elapsed() >= idle) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                 }
             }
-            None => connection.accept().await,
+            None => {
+                match tokio::time::timeout(std::time::Duration::from_secs(30), connection.accept())
+                    .await
+                {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        if active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                            idle_since = std::time::Instant::now();
+                        } else if hard_idle.is_some_and(|idle| idle_since.elapsed() >= idle) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+            }
         };
+        idle_since = std::time::Instant::now();
         let Some(accepted) = accepted else { break };
         let (request, mut respond) =
             accepted.map_err(|e| msg(format!("http transport server accept: {e}")))?;

@@ -148,6 +148,26 @@ pub struct QuicOptions {
 pub const DEFAULT_H2_STREAM_RECEIVE_WINDOW: u32 = 4 << 20;
 pub const DEFAULT_H2_CONNECTION_RECEIVE_WINDOW: u32 = 16 << 20;
 
+/// Inbound HTTP/2 concurrent-stream cap. The h2 crate
+/// defaults to unlimited, so one inbound connection could
+/// spawn unbounded handler tasks/bridges; Go's
+/// x/net/http2 server defaults to 250 concurrent streams
+/// (`http2.Server.MaxConcurrentStreams` zero value), which
+/// this matches. Explicit protocol configuration (QUIC
+/// options on the masque h2 path) still wins where it
+/// exists.
+pub const H2_SERVER_MAX_CONCURRENT_STREAMS: u32 = 250;
+
+/// Inbound HTTP/2 idle close: a connection with no active
+/// streams and no new stream for this long is closed by
+/// the accept loop (explicit resource-policy deviation;
+/// official http2/grpc servers keep idle connections
+/// unless keepalive options say otherwise). Five minutes
+/// bounds idle sockets/tasks without churning pooled
+/// transport connections between bursts; a configured
+/// keepalive that pings without streams disables it.
+pub const H2_SERVER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Resolve (stream, connection) h2 receive windows from optional
 /// config values, applying the defaults above and clamping to
 /// 2^31-1, the largest legal HTTP/2 flow-control window.

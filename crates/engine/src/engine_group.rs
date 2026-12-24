@@ -373,6 +373,10 @@ impl adapter::GroupContext for Engine {
         Engine::log_tagged(self, level, tag, message);
     }
 
+    fn log_enabled(&self, level: common::LogLevel) -> bool {
+        Engine::log_enabled(self, level)
+    }
+
     fn outbound_log_tag(&self, tag: &str) -> String {
         Engine::outbound_log_tag(self, tag)
     }

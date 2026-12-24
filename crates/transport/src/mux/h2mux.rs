@@ -6,9 +6,14 @@ use super::*;
 // ---- h2mux session ----
 
 pub(super) struct H2Session {
-    pub(super) send_request: tokio::sync::Mutex<h2::client::SendRequest<bytes::Bytes>>,
+    pub(super) send_request: tokio::sync::Mutex<Option<h2::client::SendRequest<bytes::Bytes>>>,
     pub(super) active: AtomicUsize,
+    /// Reserved-but-not-yet-open stream opens (pool waiters
+    /// count toward load, as in FrameSession).
+    pub(super) pending: AtomicUsize,
     pub(super) closed: AtomicBool,
+    pub(super) last_active: Mutex<std::time::Instant>,
+    pub(super) connection_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl H2Session {
@@ -18,15 +23,19 @@ impl H2Session {
             .await
             .map_err(|e| msg(format!("h2mux handshake: {e}")))?;
         let session = Arc::new(Self {
-            send_request: tokio::sync::Mutex::new(send_request),
+            send_request: tokio::sync::Mutex::new(Some(send_request)),
             active: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
+            last_active: Mutex::new(std::time::Instant::now()),
+            connection_task: Mutex::new(None),
         });
         let closed_flag = session.clone();
-        runtime::spawn_scoped(async move {
+        let connection_task = runtime::spawn_scoped(async move {
             let _ = connection.await;
             closed_flag.closed.store(true, Ordering::Relaxed);
         });
+        *session.connection_task.lock().unwrap() = Some(connection_task);
         Ok(session)
     }
 
@@ -39,9 +48,12 @@ impl H2Session {
             .uri("https://localhost")
             .body(())
             .map_err(|e| msg(format!("h2mux: {e}")))?;
+        *self.last_active.lock().unwrap() = std::time::Instant::now();
         let (response, send_stream) = {
             let mut guard = self.send_request.lock().await;
             guard
+                .as_mut()
+                .ok_or_else(|| msg("mux session closed"))?
                 .send_request(request, false)
                 .map_err(|e| msg(format!("h2mux: {e}")))?
         };
@@ -100,11 +112,73 @@ pub(super) enum Session {
     H2(Arc<H2Session>),
 }
 
+impl H2Session {
+    pub(super) fn load(&self) -> usize {
+        self.active.load(Ordering::Relaxed) + self.pending.load(Ordering::Relaxed)
+    }
+
+    /// Idle close: drop the SendRequest (h2 sends GOAWAY)
+    /// and abort the connection driver so the underlay
+    /// actually closes instead of lingering in the pool.
+    pub(super) fn close(self: &Arc<Self>) {
+        if self.closed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let session = self.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            runtime::spawn_scoped(async move {
+                session.send_request.lock().await.take();
+                if let Some(task) = session.connection_task.lock().unwrap().take() {
+                    task.abort();
+                }
+            });
+        }
+    }
+}
+
 impl Session {
-    pub(super) fn active(&self) -> usize {
+    /// Open streams plus reserved waiter opens.
+    pub(super) fn load(&self) -> usize {
         match self {
-            Session::Frame(s) => s.active.load(Ordering::Relaxed),
-            Session::H2(s) => s.active.load(Ordering::Relaxed),
+            Session::Frame(s) => s.load(),
+            Session::H2(s) => s.load(),
+        }
+    }
+    pub(super) fn reserve(&self) {
+        match self {
+            Session::Frame(s) => {
+                s.pending.fetch_add(1, Ordering::Relaxed);
+            }
+            Session::H2(s) => {
+                s.pending.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    pub(super) fn release_reservation(&self) {
+        let pending = match self {
+            Session::Frame(s) => &s.pending,
+            Session::H2(s) => &s.pending,
+        };
+        let _ = pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(1))
+        });
+    }
+    pub(super) fn last_active(&self) -> std::time::Instant {
+        match self {
+            Session::Frame(s) => *s.last_active.lock().unwrap(),
+            Session::H2(s) => *s.last_active.lock().unwrap(),
+        }
+    }
+    pub(super) fn touch(&self) {
+        match self {
+            Session::Frame(s) => *s.last_active.lock().unwrap() = std::time::Instant::now(),
+            Session::H2(s) => *s.last_active.lock().unwrap() = std::time::Instant::now(),
+        }
+    }
+    pub(super) fn close(&self) {
+        match self {
+            Session::Frame(s) => s.close(),
+            Session::H2(s) => s.close(),
         }
     }
     pub(super) fn closed(&self) -> bool {

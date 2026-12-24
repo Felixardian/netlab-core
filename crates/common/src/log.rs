@@ -23,7 +23,7 @@
 //! logs. Full timestamps use local time on unix; other
 //! platforms fall back to UTC.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -186,6 +186,87 @@ pub struct Logger {
     /// subscribers lag and drop, matching the non-blocking
     /// upstream send.
     subscribers: tokio::sync::broadcast::Sender<LogEntry>,
+    /// Repeated-warning limiter (explicit resource-policy
+    /// deviation from official, which emits every warning:
+    /// a failing DNS server or dead node otherwise floods
+    /// the ring/console/host sink with the identical line
+    /// per connection attempt, evicting every other entry).
+    warn_limiter: Mutex<WarnLimiter>,
+}
+
+/// Identical (tag, message) warnings allowed per window
+/// before repeats are suppressed and counted; the next
+/// warning after the window carries the suppressed count.
+/// Other levels are never limited.
+const WARN_BURST: u32 = 5;
+const WARN_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// Bound on tracked warning keys; expired keys are pruned
+/// first, then the oldest window, so a flood of distinct
+/// messages cannot grow the map without limit.
+const WARN_KEYS_MAX: usize = 256;
+
+#[derive(Default)]
+struct WarnLimiter {
+    windows: HashMap<(String, String), WarnWindow>,
+}
+
+struct WarnWindow {
+    started: Instant,
+    emitted: u32,
+    suppressed: u64,
+}
+
+impl WarnLimiter {
+    /// `None` = suppress this repeat. `Some(suffix)` = emit,
+    /// appending the suffix (empty unless repeats were
+    /// suppressed in the previous window).
+    fn admit(&mut self, tag: &str, message: &str, now: Instant) -> Option<String> {
+        let key = (tag.to_string(), message.to_string());
+        if let Some(window) = self.windows.get_mut(&key) {
+            if now.duration_since(window.started) < WARN_WINDOW {
+                if window.emitted < WARN_BURST {
+                    window.emitted += 1;
+                    return Some(String::new());
+                }
+                window.suppressed += 1;
+                return None;
+            }
+            let suppressed = window.suppressed;
+            *window = WarnWindow {
+                started: now,
+                emitted: 1,
+                suppressed: 0,
+            };
+            return Some(if suppressed > 0 {
+                format!(" (suppressed {suppressed} identical warnings in the last 60s)")
+            } else {
+                String::new()
+            });
+        }
+        if self.windows.len() >= WARN_KEYS_MAX {
+            self.windows
+                .retain(|_, w| now.duration_since(w.started) < WARN_WINDOW);
+            if self.windows.len() >= WARN_KEYS_MAX {
+                if let Some(oldest) = self
+                    .windows
+                    .iter()
+                    .min_by_key(|(_, w)| w.started)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.windows.remove(&oldest);
+                }
+            }
+        }
+        self.windows.insert(
+            key,
+            WarnWindow {
+                started: now,
+                emitted: 1,
+                suppressed: 0,
+            },
+        );
+        Some(String::new())
+    }
 }
 
 const RING_CAPACITY: usize = 1024;
@@ -219,6 +300,7 @@ impl Logger {
                 started: Mutex::new(true),
                 pending: Mutex::new(VecDeque::new()),
                 subscribers: tokio::sync::broadcast::channel(128).0,
+                warn_limiter: Mutex::new(WarnLimiter::default()),
             });
         }
         let level = match level {
@@ -245,6 +327,7 @@ impl Logger {
             started: Mutex::new(false),
             pending: Mutex::new(VecDeque::new()),
             subscribers: tokio::sync::broadcast::channel(128).0,
+            warn_limiter: Mutex::new(WarnLimiter::default()),
         })
     }
 
@@ -307,6 +390,7 @@ impl Logger {
             started: Mutex::new(true),
             pending: Mutex::new(VecDeque::new()),
             subscribers: tokio::sync::broadcast::channel(128).0,
+            warn_limiter: Mutex::new(WarnLimiter::default()),
         }
     }
 
@@ -327,6 +411,33 @@ impl Logger {
 
     pub fn enabled(&self, level: Level) -> bool {
         !self.disabled && level <= self.level
+    }
+
+    /// True when an entry at `level` would go anywhere:
+    /// console/file (level-filtered), the observable ring,
+    /// or the host sink (both unfiltered upstream). Lazy
+    /// log call sites check this BEFORE formatting, so a
+    /// filtered-out debug line costs no `format!` at all.
+    pub fn would_log(&self, level: Level) -> bool {
+        !self.disabled
+            && (level <= self.level
+                || self.observable.load(Ordering::SeqCst)
+                || self.host_sink.lock().unwrap().is_some())
+    }
+
+    /// Filter first, format only when the entry will be
+    /// emitted somewhere (see `would_log`).
+    pub fn log_lazy(&self, level: Level, message: impl FnOnce() -> String) {
+        if self.would_log(level) {
+            self.log_entry(level, "", None, message());
+        }
+    }
+
+    /// Tagged `log_lazy`.
+    pub fn log_tagged_lazy(&self, level: Level, tag: &str, message: impl FnOnce() -> String) {
+        if self.would_log(level) {
+            self.log_entry(level, tag, None, message());
+        }
     }
 
     pub fn log(&self, level: Level, message: impl Into<String>) {
@@ -350,16 +461,23 @@ impl Logger {
         self.log_entry(level, tag, Some((id, created)), message.into());
     }
 
-    fn log_entry(&self, level: Level, tag: &str, id: Option<(u32, Instant)>, message: String) {
-        if self.disabled {
-            return;
-        }
+    fn log_entry(&self, level: Level, tag: &str, id: Option<(u32, Instant)>, mut message: String) {
         // observableLogger.Log: entries above the configured level
         // still reach platform writers and observable subscribers;
         // only the console/file writer is level-filtered (output).
-        let host = self.host_sink.lock().unwrap().clone();
-        if level > self.level && host.is_none() && !self.observable.load(Ordering::SeqCst) {
+        if !self.would_log(level) {
             return;
+        }
+        if level == Level::Warn {
+            match self
+                .warn_limiter
+                .lock()
+                .unwrap()
+                .admit(tag, &message, Instant::now())
+            {
+                Some(suffix) => message.push_str(&suffix),
+                None => return,
+            }
         }
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -388,8 +506,12 @@ impl Logger {
     /// observable ring, then platform (host) writer.
     fn output(&self, entry: &LogEntry) {
         let level = entry.level;
+        // Formatted at most once, shared by console/file and
+        // the host sink below.
+        let mut formatted: Option<String> = None;
         if level <= self.level {
             let line = self.format(entry);
+            formatted = Some(line.clone());
             let mut sink = self.sink.lock().unwrap();
             match &mut *sink {
                 Sink::DefaultStderr => {
@@ -432,7 +554,8 @@ impl Logger {
             // Platform formatter: same prefix, no line break; the
             // host callback receives the formatted line upstream
             // (libbox WriteMessage), level passed separately here.
-            sink(level, &self.format(entry));
+            let line = formatted.unwrap_or_else(|| self.format(entry));
+            sink(level, &line);
         }
     }
 
@@ -510,6 +633,7 @@ impl Logger {
     pub fn clear(&self) {
         self.ring.lock().unwrap().clear();
         self.pending.lock().unwrap().clear();
+        self.warn_limiter.lock().unwrap().windows.clear();
     }
 
     pub fn entries(&self) -> Vec<LogEntry> {
@@ -590,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_warns_are_not_rate_limited() {
+    fn identical_warns_within_burst_are_not_rate_limited() {
         let logger = Logger::capture(Level::Trace);
         for _ in 0..5 {
             logger.log(Level::Warn, "dns hijack exchange timeout");
@@ -616,6 +740,68 @@ mod tests {
         );
         assert_eq!(entries.iter().filter(|e| e.level == Level::Info).count(), 2);
         assert_eq!(entries.len(), 5 + 1 + 3 + 2);
+    }
+
+    #[test]
+    fn identical_warn_flood_is_rate_limited() {
+        let logger = Logger::capture(Level::Trace);
+        for _ in 0..50 {
+            logger.log(Level::Warn, "dns exchange timeout");
+        }
+        logger.log_tagged(Level::Warn, "dns", "dns exchange timeout");
+        for _ in 0..20 {
+            logger.log(Level::Error, "boom");
+        }
+        let entries = logger.entries();
+        // Burst of identical untagged warns, the tagged one
+        // is a distinct key, errors are never limited.
+        assert_eq!(
+            entries.iter().filter(|e| e.level == Level::Warn).count(),
+            WARN_BURST as usize + 1
+        );
+        assert_eq!(
+            entries.iter().filter(|e| e.level == Level::Error).count(),
+            20
+        );
+        // After the window the next identical warning is
+        // emitted with the suppressed count appended.
+        let mut limiter = WarnLimiter::default();
+        let start = Instant::now();
+        for _ in 0..WARN_BURST {
+            assert_eq!(limiter.admit("", "x", start).as_deref(), Some(""));
+        }
+        assert!(limiter.admit("", "x", start).is_none());
+        assert!(limiter.admit("", "x", start).is_none());
+        let suffix = limiter
+            .admit("", "x", start + WARN_WINDOW)
+            .expect("warning after window emitted");
+        assert!(suffix.contains("suppressed 2"), "{suffix}");
+    }
+
+    #[test]
+    fn lazy_log_formats_only_when_emitted() {
+        // Level warn, no observable, no host sink: a debug
+        // entry goes nowhere, so the closure must not run.
+        let logger = Logger::new(false, Some("warn"), Some("stderr"), false, false).unwrap();
+        logger.start().unwrap();
+        let formatted = std::cell::Cell::new(false);
+        logger.log_tagged_lazy(Level::Debug, "dns", || {
+            formatted.set(true);
+            "expensive".to_string()
+        });
+        assert!(!formatted.get(), "filtered debug must not format");
+        assert!(!logger.would_log(Level::Debug));
+        assert!(logger.would_log(Level::Warn));
+        // Observable ring receives above-level entries
+        // upstream, so formatting is required there.
+        logger.set_observable(true);
+        assert!(logger.would_log(Level::Debug));
+        logger.log_tagged_lazy(Level::Debug, "dns", || {
+            formatted.set(true);
+            "expensive".to_string()
+        });
+        assert!(formatted.get());
+        assert_eq!(logger.entries().len(), 1);
     }
 
     #[test]

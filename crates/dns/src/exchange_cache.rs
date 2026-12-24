@@ -161,13 +161,15 @@ impl DnsRouter {
                         ),
                     ));
                     if let Err(error) = result {
-                        router.ctx().log_tagged(
+                        router.ctx().log_tagged_lazy(
                             common::LogLevel::Debug,
                             &router.ctx().dns_server_log_tag(&tag),
-                            format!(
-                                "optimistic refresh failed for {}: {error}",
-                                refresh_key.name
-                            ),
+                            &|| {
+                                format!(
+                                    "optimistic refresh failed for {}: {error}",
+                                    refresh_key.name
+                                )
+                            },
                         );
                     }
                 }

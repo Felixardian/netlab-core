@@ -178,6 +178,10 @@ impl adapter::DnsContext for Engine {
         Engine::log_tagged(self, level, tag, message);
     }
 
+    fn log_enabled(&self, level: common::LogLevel) -> bool {
+        Engine::log_enabled(self, level)
+    }
+
     fn dns_server_log_tag(&self, tag: &str) -> String {
         Engine::dns_server_log_tag(self, tag)
     }
