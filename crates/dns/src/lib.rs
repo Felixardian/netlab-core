@@ -84,9 +84,12 @@
 //! whose leader failed or returned a
 //! non-cacheable rcode retries upstream itself — failures
 //! and SERVFAIL are not cached, the next query dials again);
-//! DNS server detour likewise dials per exchange with only
-//! the dialer/DNS timeouts, like official
-//! (`dns/transport/*.go`, `common/dialer`); DNS server
+//! udp/tcp/tls servers share one multiplexing connection per
+//! server identity with remapped query IDs and single-flight
+//! establishment (`dns/transport/multiplexer.go`), detour
+//! included; DoH h2 sessions are shared likewise while h1
+//! keeps exclusive checkout (`dns/transport/https.go`
+//! http.Transport pooling); DNS server
 //! given as domain requires a domain_resolver or detour; EDNS
 //! subset is OPT + ECS only. dhcp/mdns interface enumeration
 //! reads /sys/class/net + /proc/net/if_inet6 (Linux/Android);
@@ -113,6 +116,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 // Split into submodules below (move-only refactor); the
 // glob re-exports keep every internal path unchanged.
 mod cache;
+mod conn_pool;
 mod dhcp;
 mod dhcp_mdns_helpers;
 mod dhcp_mdns_types;
@@ -142,6 +146,8 @@ mod validate;
 
 #[allow(unused_imports)]
 pub use cache::*;
+#[allow(unused_imports)]
+pub use conn_pool::*;
 #[allow(unused_imports)]
 pub use dhcp::*;
 #[allow(unused_imports)]

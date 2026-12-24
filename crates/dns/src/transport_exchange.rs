@@ -11,56 +11,39 @@ impl DnsRouter {
         kind: &DnsServerKind,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        let timeout = self.ctx_remaining(ctx);
         match kind {
             DnsServerKind::Udp(remote) => {
                 let addr = self.remote_addr(remote, 53, ctx).await?;
-                // Detour rides the detour outbound's packet
-                // connection (previously ignored: the query went
-                // direct regardless of the configured detour).
-                let resp = match &remote.detour {
-                    Some(detour) => self
-                        .udp_exchange_detour(detour, addr, query, timeout, ctx.inbound)
-                        .await
-                        .map_err(|e| {
-                            msg(format!(
-                                "detour {detour} -> {}:{}: {e}",
-                                remote.server,
-                                remote.server_port.filter(|port| *port != 0).unwrap_or(53)
-                            ))
-                        })?,
-                    None => {
-                        net::with_dialer_options(
-                            remote.dialer.clone(),
-                            udp_exchange(addr, query, timeout),
-                        )
-                        .await?
-                    }
-                };
+                // Shared multiplexing socket / detour packet
+                // connection (conn_pool.rs): concurrent queries
+                // ride one connection with remapped IDs instead
+                // of a fresh socket (or detour session) each.
+                let resp = self
+                    .pooled_udp_exchange(remote, addr, query, self.ctx_remaining(ctx), ctx)
+                    .await?;
                 if resp.flags & 0x0200 != 0 {
                     // TC bit: retry over TCP (dns/transport/udp.go
-                    // truncation handling).
-                    let mut stream = self.dial_remote(remote, 53, ctx).await?;
-                    return tcp_exchange(&mut stream, query, timeout).await;
+                    // truncation handling), pooled likewise.
+                    return self
+                        .pooled_stream_exchange(
+                            remote,
+                            53,
+                            false,
+                            query,
+                            self.ctx_remaining(ctx),
+                            ctx,
+                        )
+                        .await;
                 }
                 Ok(resp)
             }
             DnsServerKind::Tcp(remote) => {
-                let mut stream = self.dial_remote(remote, 53, ctx).await?;
-                tcp_exchange(&mut stream, query, timeout).await
+                self.pooled_stream_exchange(remote, 53, false, query, self.ctx_remaining(ctx), ctx)
+                    .await
             }
             DnsServerKind::Tls(remote) => {
-                let stream = self.dial_remote(remote, 853, ctx).await?;
-                // dns/transport/tls.go: no default ALPN; a
-                // user-configured tls.alpn is sent as-is (D5).
-                let (mut tls, _alpn) = tokio::time::timeout(
-                    self.ctx_remaining(ctx)
-                        .saturating_sub(Duration::from_millis(50)),
-                    self.dns_tls_connect(stream, remote, &[]),
-                )
-                .await
-                .map_err(|_| msg("dns: tls handshake timeout"))??;
-                tcp_exchange(&mut tls, query, timeout).await
+                self.pooled_stream_exchange(remote, 853, true, query, self.ctx_remaining(ctx), ctx)
+                    .await
             }
             DnsServerKind::Https {
                 remote,
@@ -268,6 +251,206 @@ impl DnsRouter {
                     .unwrap_or_else(|| "all DNS servers failed".to_string())))
             }
         }
+    }
+
+    /// Pool identity for a remote DNS server: server, port,
+    /// detour + resolved leaf (selector switch = new key),
+    /// and hashes of the dialer / domain-resolver / ambient
+    /// dialer identity (plus full TLS identity for DoT) so
+    /// connections never cross configurations differing only
+    /// in sub-fields.
+    fn dns_pool_key(&self, remote: &RemoteDns, default_port: u16, kind: &str) -> String {
+        let port = remote
+            .server_port
+            .filter(|port| *port != 0)
+            .unwrap_or(default_port);
+        let leaf = remote
+            .detour
+            .as_deref()
+            .map(|detour| {
+                let resolved = if kind == "udp" {
+                    self.ctx().resolve_group_network(detour, "udp")
+                } else {
+                    self.ctx().resolve_group(detour)
+                };
+                resolved.unwrap_or_else(|_| detour.to_string())
+            })
+            .unwrap_or_default();
+        let tls_identity = if kind == "tls" {
+            pool_key_hash(&remote.effective_tls(&[], false))
+        } else {
+            0
+        };
+        format!(
+            "{kind}:{}:{port}:{}:{leaf}:{:x}:{:x}:{:x}:{tls_identity:x}",
+            remote.server,
+            remote.detour.as_deref().unwrap_or(""),
+            pool_key_hash(&remote.dialer),
+            pool_key_hash(&remote.domain_resolver),
+            pool_key_hash(&net::current_dialer_options()),
+        )
+    }
+
+    /// UDP exchange over the shared multiplexing connection
+    /// for this server (direct socket or detour packet conn).
+    /// A dead reused connection is evicted and the query
+    /// retries once on a fresh connection; timeouts do not
+    /// retry (the deadline is spent).
+    pub async fn pooled_udp_exchange(
+        self: &Arc<Self>,
+        remote: &RemoteDns,
+        addr: SocketAddr,
+        query: &Message,
+        timeout: Duration,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
+        let key = format!("{}:{addr}", self.dns_pool_key(remote, 53, "udp"));
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_err = msg("dns: udp exchange failed");
+        for attempt in 0..2 {
+            let router = self.clone();
+            let remote_owned = remote.clone();
+            let inbound = ctx.inbound.to_string();
+            let dial = move || async move {
+                match &remote_owned.detour {
+                    Some(detour) => {
+                        let leaf = router.ctx().resolve_group_network(detour, "udp")?;
+                        let dst = common::UdpAddr::new(addr.ip().to_string(), addr.port());
+                        let conn = Box::pin(router.ctx().listen_packet_leaf(&leaf, &dst, &inbound))
+                            .await?;
+                        Ok(UdpMux::new(UdpMuxTransport::Detour { conn, dst }))
+                    }
+                    None => {
+                        let bind: SocketAddr = if addr.is_ipv6() {
+                            "[::]:0".parse().unwrap()
+                        } else {
+                            "0.0.0.0:0".parse().unwrap()
+                        };
+                        let socket = net::with_dialer_options(
+                            remote_owned.dialer.clone(),
+                            net::bind_udp(bind),
+                        )
+                        .await?;
+                        socket.connect(addr).await?;
+                        Ok(UdpMux::new(UdpMuxTransport::Direct(Arc::new(socket))))
+                    }
+                }
+            };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let (mux, reused) = tokio::time::timeout(
+                remaining,
+                self.dns_state.conn_pools.get_or_dial_udp(&key, dial),
+            )
+            .await
+            .map_err(|_| msg("dns: udp timeout"))?
+            .map_err(|e| match &remote.detour {
+                Some(detour) => msg(format!(
+                    "detour {detour} -> {}:{}: {e}",
+                    remote.server,
+                    remote.server_port.filter(|port| *port != 0).unwrap_or(53)
+                )),
+                None => e,
+            })?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match mux.exchange(query, remaining).await {
+                Ok(resp) => return Ok(resp),
+                Err(MuxError::Dead(message)) => {
+                    self.dns_state.conn_pools.evict_udp(&key, mux.id);
+                    last_err = match &remote.detour {
+                        Some(detour) => msg(format!(
+                            "detour {detour} -> {}:{}: {message}",
+                            remote.server,
+                            remote.server_port.filter(|port| *port != 0).unwrap_or(53)
+                        )),
+                        None => msg(message),
+                    };
+                    if reused && attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(error) => {
+                    let error = error.into_core("dns: udp timeout");
+                    return Err(match &remote.detour {
+                        Some(detour) => msg(format!(
+                            "detour {detour} -> {}:{}: {error}",
+                            remote.server,
+                            remote.server_port.filter(|port| *port != 0).unwrap_or(53)
+                        )),
+                        None => error,
+                    });
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// TCP / DoT exchange over the shared multiplexing stream
+    /// connection for this server. Establishment (dial + TLS
+    /// handshake) is single-flighted per pool key; a dead
+    /// reused connection is evicted and the query retries
+    /// once on a fresh connection.
+    pub async fn pooled_stream_exchange(
+        self: &Arc<Self>,
+        remote: &RemoteDns,
+        default_port: u16,
+        tls: bool,
+        query: &Message,
+        timeout: Duration,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
+        let kind = if tls { "tls" } else { "tcp" };
+        let key = self.dns_pool_key(remote, default_port, kind);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_err = msg("dns: tcp exchange failed");
+        for attempt in 0..2 {
+            let router = self.clone();
+            let remote_owned = remote.clone();
+            let owned_ctx = OwnedQueryCtx::from_ctx(ctx);
+            let dial = move || async move {
+                let dial_ctx = owned_ctx.query_ctx();
+                let stream = router
+                    .dial_remote(&remote_owned, default_port, &dial_ctx)
+                    .await?;
+                let stream = if tls {
+                    // dns/transport/tls.go: no default ALPN; a
+                    // user-configured tls.alpn is sent as-is (D5).
+                    let (tls_stream, _alpn) = tokio::time::timeout(
+                        router
+                            .ctx_remaining(&dial_ctx)
+                            .saturating_sub(Duration::from_millis(50)),
+                        router.dns_tls_connect(stream, &remote_owned, &[]),
+                    )
+                    .await
+                    .map_err(|_| msg("dns: tls handshake timeout"))??;
+                    tls_stream
+                } else {
+                    stream
+                };
+                Ok(StreamMux::new(stream))
+            };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let (mux, reused) = tokio::time::timeout(
+                remaining,
+                self.dns_state.conn_pools.get_or_dial_stream(&key, dial),
+            )
+            .await
+            .map_err(|_| msg("dns: tcp timeout"))??;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match mux.exchange(query, remaining).await {
+                Ok(resp) => return Ok(resp),
+                Err(MuxError::Dead(message)) => {
+                    self.dns_state.conn_pools.evict_stream(&key, mux.id);
+                    last_err = msg(message);
+                    if reused && attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(error) => return Err(error.into_core("dns: tcp timeout")),
+            }
+        }
+        Err(last_err)
     }
 
     /// Resolve a remote DNS server address. Domain servers need a

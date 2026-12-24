@@ -104,7 +104,21 @@ pub struct DnsState {
     /// extra handshakes (A and AAAA), serially before the node
     /// dial itself, and flooded the detour with 20 concurrent
     /// handshakes at probe concurrency 10.
-    pub doh_pool: Mutex<HashMap<String, Vec<(Instant, DohConn)>>>,
+    pub doh_pool: Mutex<HashMap<String, DohH1Idle>>,
+    /// Shared multiplexing connections for the udp/tcp/tls
+    /// transports (dns/transport/multiplexer.go), keyed by
+    /// server identity; see conn_pool.rs.
+    pub conn_pools: DnsConnPools,
+    /// Shared HTTP/2 DoH sessions per server identity: unlike
+    /// HTTP/1.1 (exclusive checkout from `doh_pool`), an h2
+    /// session multiplexes concurrent queries, so it stays in
+    /// the pool while in use and each query clones the
+    /// `SendRequest` (Go http.Transport does the same).
+    pub doh_h2_pool: Mutex<HashMap<String, Arc<DohH2Session>>>,
+    /// Per-key DoH establishment gates: concurrent cold
+    /// queries single-flight the TCP+TLS(+h2) dial instead of
+    /// stampeding parallel handshakes to the same server.
+    pub doh_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// route/network_environment.go hash, recomputed at most
     /// once a second (official updates on interface events
     /// with a 1s debounce timer).
@@ -127,21 +141,72 @@ pub use common::error_class;
 /// rustls/uTLS/REALITY/ECH paths all land on BoxStream).
 pub type DohStream = common::BoxStream;
 
-/// Pooled DoH connection: HTTP/2 session (ALPN h2, the
-/// https.go default) or HTTP/1.1 keep-alive stream.
-pub enum DohConn {
-    H1(Box<DohStream>),
-    H2 {
-        send: h2::client::SendRequest<bytes::Bytes>,
-        task: tokio::task::AbortHandle,
-    },
+/// Idle HTTP/1.1 DoH streams per server identity
+/// (exclusive checkout; h2 sessions are shared instead).
+pub type DohH1Idle = Vec<(Instant, Box<DohStream>)>;
+
+/// One shared HTTP/2 DoH session. `in_flight` counts queries
+/// currently riding it: a stalled pooled attempt only evicts
+/// the session when it is the sole user, so one slow query
+/// cannot tear down a session serving others.
+pub struct DohH2Session {
+    pub id: u64,
+    pub send: h2::client::SendRequest<bytes::Bytes>,
+    pub task: tokio::task::AbortHandle,
+    pub last_used: Mutex<Instant>,
+    pub in_flight: std::sync::atomic::AtomicUsize,
 }
 
-impl Drop for DohConn {
+impl DohH2Session {
+    pub fn new(
+        send: h2::client::SendRequest<bytes::Bytes>,
+        task: tokio::task::AbortHandle,
+    ) -> Arc<Self> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Arc::new(Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            send,
+            task,
+            last_used: Mutex::new(Instant::now()),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    pub fn idle_expired(&self) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && self.last_used.lock().unwrap().elapsed() >= Duration::from_secs(60)
+    }
+
+    pub fn touch(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+    }
+}
+
+impl Drop for DohH2Session {
     fn drop(&mut self) {
-        if let DohConn::H2 { task, .. } = self {
-            task.abort();
-        }
+        self.task.abort();
+    }
+}
+
+/// RAII in-flight counter for a shared DoH h2 session.
+pub struct DohInFlight(pub Arc<DohH2Session>);
+
+impl DohInFlight {
+    pub fn new(session: Arc<DohH2Session>) -> Self {
+        session
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        session.touch();
+        Self(session)
+    }
+}
+
+impl Drop for DohInFlight {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

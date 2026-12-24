@@ -306,13 +306,17 @@ impl DnsRouter {
                 let result = if config.use_tcp {
                     self.local_tcp_exchange(server, detour, query, ctx).await
                 } else {
-                    let udp_result = match detour {
-                        Some(detour) => {
-                            self.udp_exchange_detour(detour, server, query, timeout, ctx.inbound)
-                                .await
-                        }
-                        None => udp_exchange(server, query, timeout).await,
+                    let remote = RemoteDns {
+                        server: server.ip().to_string(),
+                        server_port: Some(server.port()),
+                        detour: detour.map(str::to_string),
+                        domain_resolver: None,
+                        tls: None,
+                        dialer: common::DialerOptions::default(),
                     };
+                    let udp_result = self
+                        .pooled_udp_exchange(&remote, server, query, timeout, ctx)
+                        .await;
                     match udp_result {
                         // TC bit: retry over TCP
                         // (dns/transport/udp.go truncation).
@@ -346,8 +350,8 @@ impl DnsRouter {
             tls: None,
             dialer: common::DialerOptions::default(),
         };
-        let mut stream = self.dial_remote(&remote, 53, ctx).await?;
-        tcp_exchange(&mut stream, query, self.ctx_remaining(ctx)).await
+        self.pooled_stream_exchange(&remote, 53, false, query, self.ctx_remaining(ctx), ctx)
+            .await
     }
 
     /// Hosts transport (dns/transport/hosts hosts.go

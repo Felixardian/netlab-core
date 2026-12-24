@@ -389,7 +389,23 @@ pub(crate) async fn grpc_wrap_inner(
     authority: &str,
 ) -> Result<BoxStream, CoreError> {
     let _ = permit_without_stream; // keepalive without stream: ping loop runs regardless
-    let mut send_request = h2_client(stream, idle_timeout, ping_timeout).await?;
+    let send_request = h2_client(stream, idle_timeout, ping_timeout).await?;
+    open_grpc_stream(send_request, service_name, authority)
+        .await
+        .map_err(|e| e.error)
+}
+
+/// Open one Tun stream on a (possibly pooled) h2 session.
+/// `ready()` first: on a shared session it applies the
+/// server's max-concurrent-streams backpressure and surfaces
+/// a dead pooled connection before any request bytes, so the
+/// caller can invalidate + redial (grpc-go does the same when
+/// a pooled ClientConn is in TRANSIENT_FAILURE).
+pub async fn open_grpc_stream(
+    send_request: h2::client::SendRequest<bytes::Bytes>,
+    service_name: &str,
+    authority: &str,
+) -> Result<BoxStream, super::pool::OpenError> {
     let uri = format!("https://{authority}{}", grpc_path(service_name));
     let request = http::Request::builder()
         .method(http::Method::POST)
@@ -397,10 +413,14 @@ pub(crate) async fn grpc_wrap_inner(
         .header(http::header::CONTENT_TYPE, "application/grpc")
         .header("te", "trailers")
         .body(())
-        .map_err(|e| msg(format!("grpc transport: {e}")))?;
-    let (response, send_stream) = send_request
+        .map_err(|e| super::pool::OpenError::alive(msg(format!("grpc transport: {e}"))))?;
+    let mut ready = send_request
+        .ready()
+        .await
+        .map_err(|e| super::pool::OpenError::dead(msg(format!("grpc transport: {e}"))))?;
+    let (response, send_stream) = ready
         .send_request(request, false)
-        .map_err(|e| msg(format!("grpc transport: {e}")))?;
+        .map_err(|e| super::pool::OpenError::dead(msg(format!("grpc transport: {e}"))))?;
     // Do not await response headers before uploading: the
     // official grpc server sends headers only after the first
     // request message (verified vs 1.15.0-beta.1), so awaiting
@@ -470,23 +490,8 @@ pub(crate) async fn http_wrap_inner(
     // (request head + raw body, 200 response head stripped);
     // TLS = HTTP/2. Default host with TLS is www.example.com,
     // without TLS the server address (authority here).
-    let host = if hosts.is_empty() {
-        if tls_enabled {
-            "www.example.com".to_string()
-        } else {
-            authority.to_string()
-        }
-    } else {
-        hosts[(random_bytes(1)[0] as usize) % hosts.len()].clone()
-    };
-    let path = if path.is_empty() {
-        "/".to_string()
-    } else if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    };
-    let method = if method.is_empty() { "PUT" } else { method };
+    let (host, path, method) = http_target(hosts, path, method, authority, tls_enabled);
+    let method = method.as_str();
     if !tls_enabled {
         // HTTP1Conn: request head is written with the first
         // payload write and the 200 response head is stripped
@@ -566,7 +571,53 @@ pub(crate) async fn http_wrap_inner(
         });
         return Ok(Box::pin(app));
     }
-    let mut send_request = h2_client(stream, idle_timeout, ping_timeout).await?;
+    let send_request = h2_client(stream, idle_timeout, ping_timeout).await?;
+    open_http_h2_stream(send_request, &host, &path, method, headers)
+        .await
+        .map_err(|e| e.error)
+}
+
+/// v2rayhttp request target normalization (host pick, path
+/// slash, method default), shared by the pooled-session open
+/// path in the engine and `http_wrap_inner`.
+pub fn http_target(
+    hosts: &[String],
+    path: &str,
+    method: &str,
+    authority: &str,
+    tls_enabled: bool,
+) -> (String, String, String) {
+    let host = if hosts.is_empty() {
+        if tls_enabled {
+            "www.example.com".to_string()
+        } else {
+            authority.to_string()
+        }
+    } else {
+        hosts[(random_bytes(1)[0] as usize) % hosts.len()].clone()
+    };
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let method = if method.is_empty() { "PUT" } else { method };
+    (host, path, method.to_string())
+}
+
+/// Open one request stream on a (possibly pooled) h2 session
+/// (v2rayhttp with TLS). Transport errors before a response
+/// mark the session dead for invalidate + redial; an HTTP
+/// status rejection does not (the session is healthy).
+pub async fn open_http_h2_stream(
+    send_request: h2::client::SendRequest<bytes::Bytes>,
+    host: &str,
+    path: &str,
+    method: &str,
+    headers: &[(String, String)],
+) -> Result<BoxStream, super::pool::OpenError> {
     let mut builder = http::Request::builder()
         .method(method)
         .uri(format!("https://{host}{path}"));
@@ -575,18 +626,22 @@ pub(crate) async fn http_wrap_inner(
     }
     let request = builder
         .body(())
-        .map_err(|e| msg(format!("http transport: {e}")))?;
-    let (response, send_stream) = send_request
+        .map_err(|e| super::pool::OpenError::alive(msg(format!("http transport: {e}"))))?;
+    let mut ready = send_request
+        .ready()
+        .await
+        .map_err(|e| super::pool::OpenError::dead(msg(format!("http transport: {e}"))))?;
+    let (response, send_stream) = ready
         .send_request(request, false)
-        .map_err(|e| msg(format!("http transport: {e}")))?;
+        .map_err(|e| super::pool::OpenError::dead(msg(format!("http transport: {e}"))))?;
     let response = response
         .await
-        .map_err(|e| msg(format!("http transport: {e}")))?;
+        .map_err(|e| super::pool::OpenError::dead(msg(format!("http transport: {e}"))))?;
     if !response.status().is_success() {
-        return Err(msg(format!(
+        return Err(super::pool::OpenError::alive(msg(format!(
             "http transport: unexpected status {}",
             response.status()
-        )));
+        ))));
     }
     Ok(h2_bridge(send_stream, response.into_body(), false))
 }

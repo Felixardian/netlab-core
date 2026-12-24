@@ -22,42 +22,105 @@ impl Engine {
     ) -> Result<BoxStream, CoreError> {
         match transport {
             Some(option::Transport::Quic) => {
-                let resolver =
-                    domain_resolver.or(self.options.route.default_domain_resolver.as_ref());
-                let ips = self
-                    .resolve_domain(
-                        server,
-                        resolver.and_then(|r| r.server_tag()),
-                        resolver.and_then(|r| r.strategy.as_deref()),
-                        &target.inbound,
-                        true,
-                    )
-                    .await?;
-                let ip = ips
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| msg("quic transport: server did not resolve"))?;
-                let addr = std::net::SocketAddr::new(ip, server_port);
-                let packet = match detour {
-                    Some(detour) => {
-                        let dst = common::UdpAddr::new(ip.to_string(), server_port);
-                        // Erased future breaks the async recursion
-                        // (listen_packet_leaf -> dial_transport_stream).
-                        let ctx: Arc<dyn DialContext> = self.clone();
-                        Some(
-                            adapter::DialContext::listen_packet_leaf(
-                                &*ctx,
-                                detour,
-                                &dst,
-                                &target.inbound,
-                                depth,
+                // Pooled QUIC session + single-flight
+                // establishment (official v2rayquic pools one
+                // connection per outbound): concurrent dials
+                // share the leader's handshake, each opens its
+                // own bidirectional stream. A dead pooled
+                // session is invalidated and redialed once.
+                let pool = self.v2ray_pool(self.v2ray_pool_key(
+                    server,
+                    server_port,
+                    detour,
+                    domain_resolver,
+                    tls,
+                    transport,
+                ));
+                let mut last_err = msg("quic transport: dial failed");
+                for attempt in 0..2 {
+                    let engine = self.clone();
+                    let server_owned = server.to_string();
+                    let detour_owned = detour.map(str::to_string);
+                    let resolver_owned = domain_resolver.cloned();
+                    let tls_owned = tls.cloned();
+                    let target_owned = target.clone();
+                    let (id, session, _reused) = pool
+                        .get_or_dial(move || async move {
+                            let resolver = resolver_owned.as_ref().or(engine
+                                .options
+                                .route
+                                .default_domain_resolver
+                                .as_ref());
+                            let ips = engine
+                                .resolve_domain(
+                                    &server_owned,
+                                    resolver.and_then(|r| r.server_tag()),
+                                    resolver.and_then(|r| r.strategy.as_deref()),
+                                    &target_owned.inbound,
+                                    true,
+                                )
+                                .await?;
+                            let ip = ips
+                                .into_iter()
+                                .next()
+                                .ok_or_else(|| msg("quic transport: server did not resolve"))?;
+                            let addr = std::net::SocketAddr::new(ip, server_port);
+                            let packet = match detour_owned.as_deref() {
+                                Some(detour) => {
+                                    let dst = common::UdpAddr::new(ip.to_string(), server_port);
+                                    // Erased future breaks the async recursion
+                                    // (listen_packet_leaf -> dial_transport_stream).
+                                    let ctx: Arc<dyn DialContext> = engine.clone();
+                                    Some(
+                                        adapter::DialContext::listen_packet_leaf(
+                                            &*ctx,
+                                            detour,
+                                            &dst,
+                                            &target_owned.inbound,
+                                            depth,
+                                        )
+                                        .await?,
+                                    )
+                                }
+                                None => None,
+                            };
+                            let (endpoint, connection) = transport::stream::quic_dial_connection(
+                                addr,
+                                tls_owned.as_ref(),
+                                &server_owned,
+                                packet,
                             )
-                            .await?,
-                        )
+                            .await?;
+                            Ok(transport::stream::V2raySession::Quic {
+                                endpoint,
+                                connection,
+                            })
+                        })
+                        .await?;
+                    let connection = match &session {
+                        transport::stream::V2raySession::Quic { connection, .. } => {
+                            connection.clone()
+                        }
+                        transport::stream::V2raySession::H2(_) => {
+                            pool.invalidate(id).await;
+                            return Err(msg("quic transport: pooled session kind mismatch"));
+                        }
+                    };
+                    match transport::stream::open_quic_stream(&connection).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(open) => {
+                            last_err = open.error;
+                            if open.conn_dead {
+                                pool.invalidate(id).await;
+                                if attempt == 0 {
+                                    continue;
+                                }
+                            }
+                            return Err(last_err);
+                        }
                     }
-                    None => None,
-                };
-                transport::stream::quic_transport_dial(addr, tls, server, packet).await
+                }
+                Err(last_err)
             }
             Some(option::Transport::XHttp(options)) => {
                 // client.go decideHTTPVersion per leg (upload
@@ -271,6 +334,103 @@ impl Engine {
                 ))
                 .await
             }
+            _ if transport::stream::poolable_h2(transport, tls) => {
+                // Pooled h2 session + single-flight
+                // establishment (official v2raygrpc/v2rayhttp
+                // pool one connection per outbound): concurrent
+                // dials share the leader's TCP+TLS+h2 handshake,
+                // each opens its own stream. A dead pooled
+                // session is invalidated and redialed once; an
+                // HTTP status rejection keeps the session.
+                // The pooled stream has no single underlay fd
+                // to pass through (multiplex brutal setsockopt
+                // cannot apply to a shared session).
+                let transport = transport.expect("poolable_h2 implies transport");
+                let pool = self.v2ray_pool(self.v2ray_pool_key(
+                    server,
+                    server_port,
+                    detour,
+                    domain_resolver,
+                    tls,
+                    Some(transport),
+                ));
+                let authority = transport::stream::transport_authority(tls, server);
+                let mut last_err = msg("transport: dial failed");
+                for attempt in 0..2 {
+                    let engine = self.clone();
+                    let server_owned = server.to_string();
+                    let detour_owned = detour.map(str::to_string);
+                    let resolver_owned = domain_resolver.cloned();
+                    let tls_owned = tls.cloned();
+                    let transport_owned = transport.clone();
+                    let target_owned = target.clone();
+                    let (id, session, _reused) = pool
+                        .get_or_dial(move || async move {
+                            let stream = engine
+                                .connect_server(
+                                    &server_owned,
+                                    server_port,
+                                    detour_owned.as_deref(),
+                                    resolver_owned.as_ref(),
+                                    &target_owned,
+                                    depth,
+                                )
+                                .await?;
+                            let send = transport::stream::dial_h2_session(
+                                stream,
+                                tls_owned.as_ref(),
+                                &transport_owned,
+                                &server_owned,
+                            )
+                            .await?;
+                            Ok(transport::stream::V2raySession::H2(send))
+                        })
+                        .await?;
+                    let send = match &session {
+                        transport::stream::V2raySession::H2(send) => send.clone(),
+                        transport::stream::V2raySession::Quic { .. } => {
+                            pool.invalidate(id).await;
+                            return Err(msg("transport: pooled session kind mismatch"));
+                        }
+                    };
+                    let opened = match transport {
+                        option::Transport::Grpc { service_name, .. } => {
+                            transport::stream::open_grpc_stream(send, service_name, &authority)
+                                .await
+                        }
+                        option::Transport::Http {
+                            host: hosts,
+                            path,
+                            method,
+                            headers,
+                            ..
+                        } => {
+                            let (host, path, method) = transport::stream::http_target(
+                                hosts, path, method, &authority, true,
+                            );
+                            transport::stream::open_http_h2_stream(
+                                send, &host, &path, &method, headers,
+                            )
+                            .await
+                        }
+                        _ => unreachable!("poolable_h2 only grpc/http"),
+                    };
+                    match opened {
+                        Ok(stream) => return Ok(stream),
+                        Err(open) => {
+                            last_err = open.error;
+                            if open.conn_dead {
+                                pool.invalidate(id).await;
+                                if attempt == 0 {
+                                    continue;
+                                }
+                            }
+                            return Err(last_err);
+                        }
+                    }
+                }
+                Err(last_err)
+            }
             _ => {
                 let stream = self
                     .connect_server(server, server_port, detour, domain_resolver, target, depth)
@@ -278,6 +438,52 @@ impl Engine {
                 transport::stream::wrap_tls_transport(stream, tls, transport, server).await
             }
         }
+    }
+
+    /// Pool identity for a v2ray grpc/http/quic dial: server,
+    /// resolved detour leaf (selector switch = new key), and a
+    /// hash of the full tls/transport/domain-resolver/dialer
+    /// identity so sessions never cross configurations that
+    /// differ only in sub-fields. Hashed so key material from
+    /// the Debug form is not retained verbatim.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn v2ray_pool_key(
+        &self,
+        server: &str,
+        server_port: u16,
+        detour: Option<&str>,
+        domain_resolver: Option<&option::DomainResolver>,
+        tls: Option<&option::TlsOptions>,
+        transport: Option<&option::Transport>,
+    ) -> String {
+        use std::hash::{Hash, Hasher};
+        let leaf = detour
+            .map(|detour| {
+                self.resolve_group(detour, 0)
+                    .unwrap_or_else(|_| detour.to_string())
+            })
+            .unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!(
+            "{tls:?}|{transport:?}|{domain_resolver:?}|{:?}",
+            net::current_dialer_options()
+        )
+        .hash(&mut hasher);
+        format!(
+            "{server}:{server_port}:{}:{leaf}:{:x}",
+            detour.unwrap_or(""),
+            hasher.finish()
+        )
+    }
+
+    pub(crate) fn v2ray_pool(&self, key: String) -> Arc<transport::stream::V2rayPool> {
+        self.proto_cache
+            .v2ray_pools
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Arc::new(transport::stream::V2rayPool::new()))
+            .clone()
     }
 
     /// Connect to a proxy server: via detour leaf, else resolve the server

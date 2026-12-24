@@ -65,6 +65,16 @@ pub struct Engine {
 pub(crate) struct ProtoCacheState {
     pub(crate) anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
     pub(crate) mux_clients: Mutex<HashMap<String, Arc<transport::mux::MuxClient>>>,
+    /// Pooled v2ray grpc/http/quic sessions by pool key
+    /// (server + detour leaf + tls/transport/dialer identity),
+    /// single-flight establishment; see
+    /// transport::stream::pool. Keyed by identity rather than
+    /// outbound tag because dial_transport_stream is shared by
+    /// every protocol outbound (and sip003 v2ray-plugin): two
+    /// outbounds with identical server/tls/transport/detour
+    /// safely share one session, a selector switch changes
+    /// the leaf and therefore the key.
+    pub(crate) v2ray_pools: Mutex<HashMap<String, Arc<transport::stream::V2rayPool>>>,
     pub(crate) vless_encryption:
         Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessEncryption>>>>,
     /// Per-inbound-tag VLESS decryption server instances; the

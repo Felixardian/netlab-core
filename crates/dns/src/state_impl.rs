@@ -114,6 +114,9 @@ impl DnsState {
             dhcp: Mutex::new(HashMap::new()),
             ech: Mutex::new(HashMap::new()),
             doh_pool: Mutex::new(HashMap::new()),
+            conn_pools: DnsConnPools::default(),
+            doh_h2_pool: Mutex::new(HashMap::new()),
+            doh_gates: Mutex::new(HashMap::new()),
             network_env: Mutex::new(None),
             legacy_mode: Mutex::new(None),
             resolved_client: Mutex::new(ResolvedClientState::default()),
@@ -270,6 +273,8 @@ impl DnsState {
         // Pooled DoH connections may ride a detour selection
         // that the mode switch just invalidated.
         self.doh_pool.lock().unwrap().clear();
+        self.doh_h2_pool.lock().unwrap().clear();
+        self.conn_pools.clear();
     }
 
     /// dns/router.go ResetNetwork: transport Reset() drops
@@ -277,6 +282,8 @@ impl DnsState {
     /// network environment is recomputed.
     pub fn reset_network(&self) {
         self.doh_pool.lock().unwrap().clear();
+        self.doh_h2_pool.lock().unwrap().clear();
+        self.conn_pools.clear();
         *self.network_env.lock().unwrap() = None;
     }
 

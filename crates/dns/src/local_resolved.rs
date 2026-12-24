@@ -1078,20 +1078,25 @@ impl DnsRouter {
                 }),
                 dialer,
             };
-            let stream = tokio::time::timeout(timeout, self.dial_remote(&remote, 853, ctx))
-                .await
-                .map_err(|_| msg("dns: tls dial timeout"))??;
-            let (mut tls, _alpn) =
-                tokio::time::timeout(timeout, self.dns_tls_connect(stream, &remote, &[]))
-                    .await
-                    .map_err(|_| msg("dns: tls handshake timeout"))??;
-            return tcp_exchange(&mut tls, query, timeout).await;
+            return self
+                .pooled_stream_exchange(&remote, 853, true, query, timeout, ctx)
+                .await;
         }
         let addr = SocketAddr::new(server.address, port);
         // Link-local IPv6 servers dial with the interface
         // zone; the bind_interface dialer option carries
         // the same scope for the socket.
-        let result = net::with_dialer_options(dialer, udp_exchange(addr, query, timeout)).await;
+        let remote = RemoteDns {
+            server: server.address.to_string(),
+            server_port: Some(port),
+            detour: None,
+            domain_resolver: None,
+            tls: None,
+            dialer: dialer.clone(),
+        };
+        let result = self
+            .pooled_udp_exchange(&remote, addr, query, timeout, ctx)
+            .await;
         match result {
             // UDPRaw truncation retry over TCP
             // (dns/transport/udp.go).
@@ -1108,10 +1113,8 @@ impl DnsRouter {
                         ..Default::default()
                     },
                 };
-                let mut stream = tokio::time::timeout(timeout, self.dial_remote(&remote, 53, ctx))
+                self.pooled_stream_exchange(&remote, 53, false, query, timeout, ctx)
                     .await
-                    .map_err(|_| msg("dns: tcp dial timeout"))??;
-                tcp_exchange(&mut stream, query, timeout).await
             }
             other => other,
         }

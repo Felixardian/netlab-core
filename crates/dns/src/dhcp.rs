@@ -46,19 +46,17 @@ impl DnsRouter {
             'attempts: for _ in 0..2 {
                 for server in &state.servers {
                     let addr = SocketAddr::new(IpAddr::V4(*server), 53);
-                    let result = match detour {
-                        Some(detour) => {
-                            self.udp_exchange_detour(detour, addr, &fanout, timeout, ctx.inbound)
-                                .await
-                        }
-                        None => {
-                            net::with_dialer_options(
-                                common::DialerOptions::default(),
-                                udp_exchange(addr, &fanout, timeout),
-                            )
-                            .await
-                        }
+                    let remote = RemoteDns {
+                        server: server.to_string(),
+                        server_port: Some(53),
+                        detour: detour.map(str::to_string),
+                        domain_resolver: None,
+                        tls: None,
+                        dialer: common::DialerOptions::default(),
                     };
+                    let result = self
+                        .pooled_udp_exchange(&remote, addr, &fanout, timeout, ctx)
+                        .await;
                     match result {
                         Ok(resp) => {
                             attempt_result = Ok(resp);

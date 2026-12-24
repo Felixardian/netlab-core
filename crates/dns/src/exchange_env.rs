@@ -351,40 +351,28 @@ impl DnsRouter {
                 if timeout.is_zero() {
                     break;
                 }
+                let remote = common::RemoteDns {
+                    server: ip.to_string(),
+                    server_port: Some(*port),
+                    detour: None,
+                    domain_resolver: None,
+                    tls: link.dns_over_tls.then(|| common::TlsOptions {
+                        enabled: true,
+                        server_name: Some(server_name.clone()),
+                        ..Default::default()
+                    }),
+                    dialer: dialer.clone(),
+                };
                 let result = if link.dns_over_tls {
-                    let remote = common::RemoteDns {
-                        server: ip.to_string(),
-                        server_port: Some(*port),
-                        detour: None,
-                        domain_resolver: None,
-                        tls: Some(common::TlsOptions {
-                            enabled: true,
-                            server_name: Some(server_name.clone()),
-                            ..Default::default()
-                        }),
-                        dialer: dialer.clone(),
-                    };
-                    match self.dial_remote(&remote, 853, ctx).await {
-                        Ok(stream) => {
-                            match tokio::time::timeout(
-                                timeout.saturating_sub(Duration::from_millis(50)),
-                                self.dns_tls_connect(stream, &remote, &[]),
-                            )
-                            .await
-                            {
-                                Ok(Ok((mut tls, _alpn))) => {
-                                    tcp_exchange(&mut tls, query, timeout).await
-                                }
-                                Ok(Err(e)) => Err(e),
-                                Err(_) => Err(msg("dns: tls handshake timeout")),
-                            }
-                        }
-                        Err(e) => Err(e),
-                    }
+                    self.pooled_stream_exchange(&remote, 853, true, query, timeout, ctx)
+                        .await
                 } else {
-                    net::with_dialer_options(
-                        dialer.clone(),
-                        udp_exchange(SocketAddr::new(*ip, *port), query, timeout),
+                    self.pooled_udp_exchange(
+                        &remote,
+                        SocketAddr::new(*ip, *port),
+                        query,
+                        timeout,
+                        ctx,
                     )
                     .await
                 };
