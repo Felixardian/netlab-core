@@ -151,17 +151,6 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         .map_err(|e| msg(format!("tun: clone host fd: {e}")))?;
     let nonblocking = set_nonblocking(read_half.as_raw_fd());
     let (wake_read, wake_write) = wake_pipe()?;
-    // SAFETY: wake_read is a valid fd; dup gives the writer
-    // its own handle to poll.
-    let wake_read_writer = unsafe { libc::dup(wake_read.as_raw_fd()) };
-    if wake_read_writer < 0 {
-        return Err(msg(format!(
-            "tun: dup wake pipe: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: wake_read_writer is owned by us.
-    let wake_read_writer = unsafe { std::os::fd::OwnedFd::from_raw_fd(wake_read_writer) };
     let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     host.close_guard = Some(Box::new(WakeGuard {
         write: wake_write,
@@ -311,11 +300,15 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
     // (recv_timeout wakes instantly on a packet, so egress
     // latency is unchanged; the timeout only bounds how
     // long stop waits for the dup to close).
-    let (egress_tx, egress_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (egress_tx, egress_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
     std::thread::spawn(move || {
         while let Some(packet) = rx.blocking_recv() {
-            if egress_tx.send(packet).is_err() {
-                break;
+            // Official sing-tun frame-drop: full egress
+            // queue drops the frame (errGoFrameDropped).
+            match egress_tx.try_send(packet) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => continue,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
         }
     });
@@ -336,63 +329,26 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         // it must not kill the writer thread and with it the
         // whole egress path silently. Other errors (fd gone)
         // still end the pump.
-        // WouldBlock/Interrupted is NOT success: the packet was
-        // not written. Keep it and wait for writability
-        // (poll POLLOUT, woken by the close pipe), retrying
-        // until written, the fd dies, or the host channel
-        // closes. Only EMSGSIZE drops the single oversized
-        // packet.
+        // Synchronous write, official sing-tun semantics:
+        // one write per frame; WouldBlock (backlog full)
+        // drops the frame and keeps the batch going
+        // (errGoFrameDropped), never waits for POLLOUT.
+        // EMSGSIZE drops the oversized packet; Interrupted
+        // retries once; other errors end the pump.
         let write_packet = |write_half: &mut std::fs::File, packet: &[u8]| -> bool {
-            loop {
-                if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
-                    return false;
-                }
-                match write_half.write_all(packet) {
-                    Ok(()) => return true,
+            if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            for _ in 0..2 {
+                match write_half.write(packet) {
+                    Ok(_) => return true,
                     Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => return true,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
-                            return false;
-                        }
-                        let mut pfds = [
-                            libc::pollfd {
-                                fd: write_half.as_raw_fd(),
-                                events: libc::POLLOUT,
-                                revents: 0,
-                            },
-                            libc::pollfd {
-                                fd: wake_read_writer.as_raw_fd(),
-                                events: libc::POLLIN,
-                                revents: 0,
-                            },
-                        ];
-                        // SAFETY: pfds valid for owned fds.
-                        // Indefinite wait: writability or
-                        // channel close (wake pipe) ends it.
-                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-                        if rc < 0
-                            && std::io::Error::last_os_error().kind()
-                                != std::io::ErrorKind::Interrupted
-                        {
-                            return false;
-                        }
-                        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                            return false;
-                        }
-                        if pfds[1].revents & libc::POLLIN != 0
-                            && writer_closed.load(std::sync::atomic::Ordering::SeqCst)
-                        {
-                            return false;
-                        }
-                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return true,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return false,
                 }
             }
+            true
         };
         'outer: loop {
             if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
