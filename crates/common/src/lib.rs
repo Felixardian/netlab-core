@@ -84,7 +84,8 @@ pub use netns_options::{
 };
 pub use session_gate::SessionDialGate;
 pub use stream::{
-    box_stream_raw_fd, preserve_raw_fd, set_tcp_brutal, tag_stream, BoxStream, FdTaggedStream, Io,
+    box_stream_raw_fd, preserve_raw_fd, relay_bidirectional, set_tcp_brutal, tag_stream, BoxStream,
+    FdTaggedStream, Io,
 };
 pub use vision::{
     current_vision_splice, vision_splice_capture, with_vision_splice, with_vision_splice_capture,

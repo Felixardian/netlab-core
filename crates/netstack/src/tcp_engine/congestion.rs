@@ -31,6 +31,19 @@ pub(crate) struct Congestion {
 
 pub(crate) const BBR_GAIN_CYCLE: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
+/// Reno/CUBIC pacing headroom over `cwnd / srtt`. Pacing
+/// at exactly cwnd/srtt makes the token bucket the
+/// bottleneck whenever the srtt estimate is stale or ACKs
+/// arrive compressed: tokens refill slower than the ACK
+/// clock opens cwnd room, so flight sits below cwnd and
+/// throughput caps under the window the peer already
+/// granted. 1.2x (the low end of the usual 1.2-2x range,
+/// cf. BBR's 1.25 probe gain) keeps pacing a burst
+/// smoother while cwnd remains the flight bound; the
+/// burst cap is held at cwnd/2 so the headroom does not
+/// turn into a larger initial burst.
+pub(crate) const PACING_GAIN: f64 = 1.2;
+
 impl Congestion {
     pub(crate) fn new(kind: CongestionControl, mss: usize) -> Self {
         Congestion {
@@ -47,6 +60,16 @@ impl Congestion {
         let max = MAX_CONGESTION_BYTES as f64;
         self.cwnd = self.cwnd.clamp(mss as f64, max);
     }
+    /// ACK-clock update. `app_limited` is cwnd validation
+    /// (RFC 7661): the sender did not have a full cwnd in
+    /// flight and had nothing more to send (or was
+    /// receiver-window limited), so this ACK proves
+    /// nothing about bottleneck capacity. Growing cwnd on
+    /// such ACKs (the previous behaviour) inflates the
+    /// window of every trickle flow until its next burst
+    /// dumps an unvalidated cwnd into the path; BBR
+    /// likewise must not take a bandwidth sample from a
+    /// flight the application, not the network, sized.
     pub(crate) fn on_ack(
         &mut self,
         acked: usize,
@@ -54,8 +77,11 @@ impl Congestion {
         now_ms: u64,
         delivered_rate: Option<f64>,
         rtt_ms: Option<f64>,
+        app_limited: bool,
     ) {
-        let acked = acked as f64;
+        // App-limited ACKs still refresh RTT/BBR state
+        // below, but contribute no cwnd growth.
+        let acked = if app_limited { 0.0 } else { acked as f64 };
         let mss_f = mss as f64;
         match self.kind {
             CongestionControl::Reno => {
@@ -95,7 +121,7 @@ impl Congestion {
                 }
             }
             CongestionControl::Bbr => {
-                if let Some(rate) = delivered_rate {
+                if let Some(rate) = delivered_rate.filter(|_| !app_limited) {
                     if rate > 0.0 {
                         self.bbr_bw_samples.push_back((now_ms, rate));
                     }
@@ -131,6 +157,10 @@ impl Congestion {
                             if self.bbr_bw >= self.bbr_full_bw * 1.25 {
                                 self.bbr_full_bw = self.bbr_bw;
                                 self.bbr_full_rounds = 0;
+                            } else if app_limited {
+                                // No new sample: a plateau
+                                // verdict needs ACK-clocked
+                                // rounds, not idle ones.
                             } else {
                                 self.bbr_full_rounds += 1;
                                 if self.bbr_full_rounds >= 3 {
@@ -181,6 +211,22 @@ impl Congestion {
             (CongestionControl::Bbr, 2) => BBR_GAIN_CYCLE[self.bbr_cycle_idx],
             _ => 1.0,
         }
+    }
+    /// Idle restart (RFC 5681 section 4.1, Linux
+    /// tcp_cwnd_restart): after an idle period longer than
+    /// the RTO with nothing in flight, the path may have
+    /// changed, so cwnd is cut to max(IW, cwnd/2) and the
+    /// pacing bucket to one initial window instead of
+    /// letting the first write burst a stale cwnd (the
+    /// bucket refilled to its burst cap while idle).
+    /// ssthresh is kept, so slow start can re-probe up to
+    /// the previously validated window.
+    pub(crate) fn on_idle_restart(&mut self, mss: usize, now_ms: u64) {
+        let iw = (INITIAL_WINDOW_SEGMENTS * mss as u64) as f64;
+        self.cwnd = self.cwnd.min(iw.max(self.cwnd / 2.0));
+        self.pacing_tokens = self.pacing_tokens.min(iw);
+        self.pacing_last_ms = now_ms;
+        self.clamp(mss);
     }
     /// Loss / ECN response. `timeout` collapses cwnd to 1 MSS.
     pub(crate) fn on_loss(&mut self, mss: usize, timeout: bool) {

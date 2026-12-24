@@ -68,12 +68,12 @@ mod congestion;
 #[allow(unused_imports)]
 use congestion::*;
 #[allow(unused_imports)]
-pub(crate) use congestion::{Congestion, BBR_GAIN_CYCLE};
+pub(crate) use congestion::{Congestion, BBR_GAIN_CYCLE, PACING_GAIN};
 mod segment;
 #[allow(unused_imports)]
 use segment::*;
 #[allow(unused_imports)]
-pub(crate) use segment::{checksum, parse_segment, seq_diff, Segment};
+pub(crate) use segment::{checksum, checksum_parts, parse_segment, seq_diff, Segment};
 mod loss;
 #[allow(unused_imports)]
 use loss::*;
@@ -412,55 +412,35 @@ impl TcpEngine {
         ecn_bits: u8,
         now_ms: u64,
     ) -> Vec<u8> {
+        // Single allocation, payload copied exactly once.
+        // The previous shape built a segment Vec (payload
+        // copy 1), a pseudo-header Vec holding another copy
+        // of the whole segment for the checksum (copy 2),
+        // then copied the segment into the IP packet
+        // (copy 3), plus an options Vec. Here the IP header
+        // is written first, options/TS/payload go straight
+        // into the packet, and the TCP checksum runs over
+        // a stack pseudo-header plus the in-place segment.
         let (peer, local) = conn.key;
+        let ip_len = match (local.0, peer.0) {
+            (IpAddr::V4(_), IpAddr::V4(_)) => 20,
+            (IpAddr::V6(_), IpAddr::V6(_)) => 40,
+            _ => return Vec::new(),
+        };
         let window_raw = if conn.ws_enabled && flags & FLAG_SYN == 0 {
             (conn.advertised_window() >> LOCAL_WINDOW_SHIFT).min(0xffff)
         } else {
             conn.advertised_window().min(0xffff)
         } as u16;
-        let mut opts = options.to_vec();
-        if conn.ts_enabled && flags & FLAG_RST == 0 {
-            opts.extend_from_slice(&[1, 1, 8, 10]);
-            opts.extend_from_slice(&((now_ms - self.started_ms) as u32).to_be_bytes());
-            opts.extend_from_slice(&conn.ts_recent.to_be_bytes());
-        }
-        while !opts.len().is_multiple_of(4) {
-            opts.push(1);
-        }
-        let tcp_len = 20 + opts.len() + payload.len();
-        let mut segment = Vec::with_capacity(tcp_len);
-        segment.extend_from_slice(&local.1.to_be_bytes());
-        segment.extend_from_slice(&peer.1.to_be_bytes());
-        segment.extend_from_slice(&seq.to_be_bytes());
-        segment.extend_from_slice(&ack.to_be_bytes());
-        segment.push(((20 + opts.len()) / 4) as u8 * 16);
-        segment.push(flags);
-        segment.extend_from_slice(&window_raw.to_be_bytes());
-        segment.extend_from_slice(&[0, 0, 0, 0]);
-        segment.extend_from_slice(&opts);
-        segment.extend_from_slice(payload);
-        // TCP checksum over pseudo-header.
-        let mut pseudo = Vec::with_capacity(40 + tcp_len);
-        match (local.0, peer.0) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                pseudo.extend_from_slice(&a.octets());
-                pseudo.extend_from_slice(&b.octets());
-                pseudo.extend_from_slice(&[0, PROTO_TCP]);
-                pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                pseudo.extend_from_slice(&a.octets());
-                pseudo.extend_from_slice(&b.octets());
-                pseudo.extend_from_slice(&(tcp_len as u32).to_be_bytes());
-                pseudo.extend_from_slice(&[0, 0, 0, PROTO_TCP]);
-            }
-            _ => return Vec::new(),
-        }
-        pseudo.extend_from_slice(&segment);
-        let sum = checksum(&pseudo);
-        segment[16..18].copy_from_slice(&sum.to_be_bytes());
+        let ts_len = if conn.ts_enabled && flags & FLAG_RST == 0 {
+            12
+        } else {
+            0
+        };
+        let opts_len = (options.len() + ts_len).next_multiple_of(4);
+        let tcp_len = 20 + opts_len + payload.len();
         self.ip_id.set(self.ip_id.get().wrapping_add(1));
-        let mut packet = Vec::with_capacity(40 + tcp_len);
+        let mut packet = Vec::with_capacity(ip_len + tcp_len);
         match (local.0, peer.0) {
             (IpAddr::V4(a), IpAddr::V4(b)) => {
                 packet.push(0x45);
@@ -485,9 +465,49 @@ impl TcpEngine {
                 packet.extend_from_slice(&a.octets());
                 packet.extend_from_slice(&b.octets());
             }
-            _ => return Vec::new(),
+            _ => unreachable!("address families checked above"),
         }
-        packet.extend_from_slice(&segment);
+        let seg_start = packet.len();
+        packet.extend_from_slice(&local.1.to_be_bytes());
+        packet.extend_from_slice(&peer.1.to_be_bytes());
+        packet.extend_from_slice(&seq.to_be_bytes());
+        packet.extend_from_slice(&ack.to_be_bytes());
+        packet.push(((20 + opts_len) / 4) as u8 * 16);
+        packet.push(flags);
+        packet.extend_from_slice(&window_raw.to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 0]); // checksum + urgent
+        packet.extend_from_slice(options);
+        if ts_len > 0 {
+            packet.extend_from_slice(&[1, 1, 8, 10]);
+            packet.extend_from_slice(&((now_ms - self.started_ms) as u32).to_be_bytes());
+            packet.extend_from_slice(&conn.ts_recent.to_be_bytes());
+        }
+        while packet.len() - seg_start < 20 + opts_len {
+            packet.push(1); // NOP padding to a 4-byte boundary
+        }
+        packet.extend_from_slice(payload);
+        // TCP checksum over the pseudo-header (stack array,
+        // no allocation) and the segment in place.
+        let mut pseudo = [0u8; 40];
+        let pseudo_len = match (local.0, peer.0) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                pseudo[..4].copy_from_slice(&a.octets());
+                pseudo[4..8].copy_from_slice(&b.octets());
+                pseudo[9] = PROTO_TCP;
+                pseudo[10..12].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+                12
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                pseudo[..16].copy_from_slice(&a.octets());
+                pseudo[16..32].copy_from_slice(&b.octets());
+                pseudo[32..36].copy_from_slice(&(tcp_len as u32).to_be_bytes());
+                pseudo[39] = PROTO_TCP;
+                40
+            }
+            _ => unreachable!("address families checked above"),
+        };
+        let sum = checksum_parts(&[&pseudo[..pseudo_len], &packet[seg_start..]]);
+        packet[seg_start + 16..seg_start + 18].copy_from_slice(&sum.to_be_bytes());
         packet
     }
 
@@ -563,6 +583,27 @@ impl TcpEngine {
         }
     }
 
+    /// Delayed-ACK decision after an emit attempt: a data
+    /// (or FIN) segment just sent already carries the ACK
+    /// and cleared the pending state, so a pure ACK is
+    /// emitted only when nothing piggybacked it. Sending
+    /// the pure ACK first and the data segment right
+    /// behind it (the previous order in `input_segment`,
+    /// handshake completion, `poll` and `read_chunks`)
+    /// put two ACK-bearing packets on the wire for one
+    /// receive event.
+    fn ack_decision(&mut self, id: ConnId, now_ms: u64) {
+        let Some(conn) = self.conns.get(&id) else {
+            return;
+        };
+        if conn.force_ack || conn.ack_pending >= ack_threshold(conn) {
+            self.send_ack(id, now_ms);
+        } else if conn.ack_pending > 0 && conn.ack_deadline_ms.is_none() {
+            let conn = self.conns.get_mut(&id).unwrap();
+            conn.ack_deadline_ms = Some(now_ms + DELAYED_ACK_MS);
+        }
+    }
+
     fn send_rst_for(&mut self, seg: &Segment, now_ms: u64) {
         if now_ms.saturating_sub(self.reset_burst_window_ms) >= 100 {
             self.reset_burst = 0;
@@ -583,7 +624,7 @@ impl TcpEngine {
             (
                 0,
                 seg.seq
-                    .wrapping_add(seg.payload.len() as u32)
+                    .wrapping_add(seg.payload_len() as u32)
                     .wrapping_add(u32::from(seg.flags & FLAG_SYN != 0))
                     .wrapping_add(u32::from(seg.flags & FLAG_FIN != 0)),
                 FLAG_RST | FLAG_ACK,
@@ -663,10 +704,10 @@ impl TcpEngine {
         let id = self.new_conn((seg.src, seg.dst), TcpState::SynReceived, now_ms);
         self.negotiate_server(id, &seg, now_ms);
         self.emit_syn_ack(id, now_ms);
-        if !seg.payload.is_empty() {
+        if seg.payload_len() > 0 {
             // Data on SYN: queue as out-of-order until the
             // handshake completes (no TFO cookie semantics).
-            self.receive_data(id, 0, &seg.payload, now_ms);
+            self.receive_data(id, 0, seg.payload(packet), now_ms);
         }
         Some(id)
     }
@@ -747,7 +788,7 @@ impl TcpEngine {
             self.send_rst_for(&seg, now_ms);
             return;
         };
-        self.input_segment(id, seg, now_ms);
+        self.input_segment(id, seg, packet, now_ms);
     }
 
     /// ICMP error input: Packet Too Big clamps the flow MSS
@@ -793,7 +834,7 @@ impl TcpEngine {
         }
     }
 
-    fn input_segment(&mut self, id: ConnId, seg: Segment, now_ms: u64) {
+    fn input_segment(&mut self, id: ConnId, seg: Segment, packet: &[u8], now_ms: u64) {
         let state = self.conns.get(&id).map(|c| c.state);
         let Some(state) = state else { return };
         if state == TcpState::Closed {
@@ -932,8 +973,10 @@ impl TcpEngine {
                 conn.syn_deadline_ms = None;
                 conn.force_ack = true;
                 self.events.push(TcpEvent::Established(id));
-                self.send_ack(id, now_ms);
+                // Queued data ACKs the SYN-ACK itself; only
+                // fall back to a pure ACK when idle.
                 self.emit(id, now_ms);
+                self.ack_decision(id, now_ms);
                 return;
             }
             TcpState::SynReceived => {
@@ -981,7 +1024,7 @@ impl TcpEngine {
         // Data + FIN.
         let conn = self.conns.get(&id).unwrap();
         let data_off = seq_diff(seg.seq, conn.peer_isn.wrapping_add(1)) as i64;
-        if !seg.payload.is_empty() || seg.flags & FLAG_FIN != 0 {
+        if seg.payload_len() > 0 || seg.flags & FLAG_FIN != 0 {
             match conn.state {
                 TcpState::Established
                 | TcpState::FinWait1
@@ -992,11 +1035,11 @@ impl TcpEngine {
                 | TcpState::TimeWait => {}
                 _ => return,
             }
-            if !seg.payload.is_empty() {
-                self.receive_data(id, data_off, &seg.payload, now_ms);
+            if seg.payload_len() > 0 {
+                self.receive_data(id, data_off, seg.payload(packet), now_ms);
             }
             if seg.flags & FLAG_FIN != 0 {
-                let fin_off = data_off + seg.payload.len() as i64;
+                let fin_off = data_off + seg.payload_len() as i64;
                 let conn = self.conns.get_mut(&id).unwrap();
                 if conn.peer_fin.is_none() {
                     conn.peer_fin = Some(fin_off);
@@ -1026,15 +1069,11 @@ impl TcpEngine {
                 }
             }
         }
-        // Delayed ACK decision.
-        let conn = self.conns.get(&id).unwrap();
-        if conn.force_ack || conn.ack_pending >= ack_threshold(conn) {
-            self.send_ack(id, now_ms);
-        } else if conn.ack_pending > 0 && conn.ack_deadline_ms.is_none() {
-            let conn = self.conns.get_mut(&id).unwrap();
-            conn.ack_deadline_ms = Some(now_ms + DELAYED_ACK_MS);
-        }
+        // Emit first so queued data piggybacks the ACK;
+        // the delayed-ACK decision then only fires a pure
+        // ACK when nothing was sent.
         self.emit(id, now_ms);
+        self.ack_decision(id, now_ms);
     }
 
     fn reset_conn(&mut self, id: ConnId) {
@@ -1195,7 +1234,19 @@ impl TcpEngine {
                 conn.delivered_bytes += acked as u64;
                 conn.delivered_stamp_ms = now_ms;
                 let mss = conn.mss;
-                conn.cong.on_ack(acked, mss, now_ms, Some(rate), rtt_sample);
+                // Cwnd validation (RFC 7661): flight before
+                // this ACK did not fill cwnd and the sender
+                // had nothing queued behind it (or the
+                // receiver window was the binding limit), so
+                // the ACK must not grow cwnd / feed BBR.
+                let flight_before = conn.flight() + acked;
+                let unsent = conn.tx.len() - conn.tx_sent;
+                let wnd_room =
+                    (conn.tx_una as u64 + conn.peer_wnd).saturating_sub(conn.tx_sent as u64);
+                let app_limited = (flight_before as f64) < conn.cong.cwnd - mss as f64
+                    && (unsent == 0 || wnd_room < mss as u64);
+                conn.cong
+                    .on_ack(acked, mss, now_ms, Some(rate), rtt_sample, app_limited);
                 if let Some(recover) = conn.recover_off {
                     if ack_off >= recover as i64 {
                         conn.recover_off = None;
@@ -1245,7 +1296,7 @@ impl TcpEngine {
                 } else {
                     conn.rto_deadline_ms = Some(now_ms + conn.rto_ms);
                 }
-            } else if ack_off == una && conn.flight() > 0 && seg.payload.is_empty() {
+            } else if ack_off == una && conn.flight() > 0 && seg.payload_len() == 0 {
                 // Duplicate ACK. RFC 5681 counts only unchanged
                 // windows, but a downloading peer's advertised
                 // window changes on nearly every ACK as the app
@@ -1492,7 +1543,6 @@ impl TcpEngine {
         let Some(conn) = self.conns.get(&id) else {
             return;
         };
-        let payload = conn.tx[start..start + len].to_vec();
         let mut flags = FLAG_ACK | FLAG_PSH;
         if conn.cwr_pending {
             flags |= FLAG_CWR;
@@ -1505,7 +1555,19 @@ impl TcpEngine {
             conn.ack_seq() + u32::from(conn.peer_fin.map(|f| f <= conn.rcv_nxt).unwrap_or(false));
         let opts = self.sack_options(conn);
         let ecn_bits = if conn.ecn_negotiated { 0x02 } else { 0 }; // ECT(0)
-        let packet = self.build_packet(conn, seq, ack, flags, &opts, &payload, ecn_bits, now_ms);
+                                                                   // Borrow the payload straight out of the transmit
+                                                                   // buffer; build_packet copies it once into the
+                                                                   // packet. (This used to clone the slice first.)
+        let packet = self.build_packet(
+            conn,
+            seq,
+            ack,
+            flags,
+            &opts,
+            &conn.tx[start..start + len],
+            ecn_bits,
+            now_ms,
+        );
         if packet.is_empty() {
             return;
         }
@@ -1590,10 +1652,13 @@ impl TcpEngine {
                     Some(conn.cong.bbr_bw * conn.cong.pacing_gain())
                 }
                 CongestionControl::Bbr => None,
+                // 1.2x headroom over cwnd/srtt (see
+                // PACING_GAIN): pacing smooths bursts, cwnd
+                // bounds flight.
                 _ => conn
                     .srtt_ms
                     .filter(|srtt| *srtt > 0.0)
-                    .map(|srtt| conn.cong.cwnd / srtt),
+                    .map(|srtt| PACING_GAIN * conn.cong.cwnd / srtt),
             };
             if let Some(rate) = pacing_rate {
                 let conn = self.conns.get_mut(&id).unwrap();
@@ -1603,7 +1668,13 @@ impl TcpEngine {
                     .srtt_ms
                     .unwrap_or(conn.cong.bbr_min_rtt_ms)
                     .clamp(1.0, 1000.0);
-                let burst_cap = (rate * window_ms / 2.0).max(conn.mss as f64 * 10.0);
+                // Burst cap: half a window of rate, but
+                // never more than half of cwnd, so pacing
+                // headroom / BBR startup gain cannot turn
+                // into a larger unpaced burst after a pause.
+                let burst_cap = (rate * window_ms / 2.0)
+                    .min(conn.cong.cwnd / 2.0)
+                    .max(conn.mss as f64 * 10.0);
                 conn.cong.pacing_tokens = (conn.cong.pacing_tokens + rate * elapsed).min(burst_cap);
                 room = room.min(conn.cong.pacing_tokens.max(0.0) as usize);
                 if room < conn.mss.min(unsent) && cwnd_room > 0 && wnd_room > 0 {
@@ -1660,6 +1731,9 @@ impl TcpEngine {
             }
             let conn = self.conns.get_mut(&id).unwrap();
             conn.fin_sent = true;
+            conn.ack_pending = 0;
+            conn.ack_deadline_ms = None;
+            conn.force_ack = false;
             conn.last_send_ms = now_ms;
             conn.rto_deadline_ms = Some(now_ms + conn.rto_ms);
             conn.state = match conn.state {
@@ -1681,6 +1755,17 @@ impl TcpEngine {
             return 0;
         }
         if let Some(conn) = self.conns.get_mut(&id) {
+            // Idle restart: nothing in flight and no send
+            // for longer than the RTO (srtt known proves a
+            // previous flight was ACKed, so a fresh
+            // connection's first write is exempt).
+            if conn.flight() == 0
+                && conn.srtt_ms.is_some()
+                && now_ms.saturating_sub(conn.last_send_ms) > conn.rto_ms
+            {
+                let mss = conn.mss;
+                conn.cong.on_idle_restart(mss, now_ms);
+            }
             conn.tx.extend_from_slice(&data[..accepted]);
         }
         self.emit(id, now_ms);
@@ -1755,9 +1840,22 @@ impl TcpEngine {
         if window_update {
             self.stats.window_update_acks += 1;
         }
-        let conn = self.conns.get(&id).unwrap();
-        if conn.force_ack && conn.state != TcpState::Closed {
-            self.send_ack(id, now_ms);
+        // A queued data segment advertises the reopened
+        // window itself; pure window-update ACK only when
+        // nothing piggybacked it.
+        if self
+            .conns
+            .get(&id)
+            .is_some_and(|c| c.force_ack && c.state != TcpState::Closed)
+        {
+            self.emit(id, now_ms);
+            if self
+                .conns
+                .get(&id)
+                .is_some_and(|c| c.force_ack && c.state != TcpState::Closed)
+            {
+                self.send_ack(id, now_ms);
+            }
         }
         out
     }
@@ -1925,9 +2023,16 @@ impl TcpEngine {
                     continue;
                 }
             }
-            // Delayed ACK.
+            // Delayed ACK. When data is queued, defer to
+            // the emit at the end of this poll pass so the
+            // segment piggybacks the ACK instead of a pure
+            // ACK preceding it; the deadline stays armed
+            // and the post-emit flush below fires it if
+            // emit was blocked (cwnd/pacing/Nagle).
             if let Some(deadline) = conn.ack_deadline_ms {
-                if now_ms >= deadline {
+                let piggyback_possible =
+                    conn.tx.len() > conn.tx_sent || (conn.fin_queued && !conn.fin_sent);
+                if now_ms >= deadline && !piggyback_possible {
                     self.send_ack(id, now_ms);
                 }
             }
@@ -2048,6 +2153,16 @@ impl TcpEngine {
             }
             // Pacing / window may have opened room.
             self.emit(id, now_ms);
+            // Deferred delayed ACK: emit piggybacked it
+            // (state cleared) or was blocked, in which
+            // case the expired deadline fires a pure ACK.
+            if self
+                .conns
+                .get(&id)
+                .is_some_and(|c| c.ack_deadline_ms.is_some_and(|d| now_ms >= d))
+            {
+                self.send_ack(id, now_ms);
+            }
         }
     }
 }
@@ -2260,17 +2375,115 @@ mod tests {
         assert_eq!(ack.ack, 1006);
         // Advertised window is scaled by our shift 7.
         assert!(ack.window > 0);
-        // Server -> client data, ACK advances, cwnd grows.
+        // Server -> client data filling cwnd, ACK
+        // advances, cwnd grows (slow start). The write
+        // must exceed the initial window: a flight that
+        // never fills cwnd is app-limited and, per cwnd
+        // validation, must not grow the window (see
+        // app_limited_ack_does_not_grow_cwnd).
         let before = e.cwnd_bytes(id);
-        assert_eq!(e.write(id, &[7u8; 2920], 60), 2920);
+        assert_eq!(e.write(id, &[7u8; 29200], 60), 29200);
         let out = e.take_output();
-        assert_eq!(out.len(), 2, "two MSS segments (1460-12 TS)");
+        assert_eq!(out.len(), 10, "initial window of MSS segments (1460-12 TS)");
         let seg = parse_segment(&out[0]).unwrap();
-        assert_eq!(seg.payload.len(), 1448);
+        assert_eq!(seg.payload_len(), 1448);
         assert_eq!(seg.ecn, 0x02, "ECT(0) set when ECN negotiated");
         let ack = client_packet(1006, isn + 1 + 2896, FLAG_ACK, 65535, &[], &[], 0);
         e.input(&ack, 70);
         assert!(e.cwnd_bytes(id) > before, "slow start growth");
+    }
+
+    #[test]
+    fn app_limited_ack_does_not_grow_cwnd() {
+        let (mut e, id, isn) = established();
+        let before = e.cwnd_bytes(id);
+        // Two segments: flight never fills the initial
+        // window and nothing is queued behind it.
+        assert_eq!(e.write(id, &[7u8; 2896], 20), 2896);
+        assert_eq!(e.take_output().len(), 2);
+        let ack = client_packet(1001, isn + 1 + 2896, FLAG_ACK, 65535, &[], &[], 0);
+        e.input(&ack, 30);
+        assert_eq!(
+            e.cwnd_bytes(id),
+            before,
+            "app-limited ACK must not inflate cwnd"
+        );
+    }
+
+    #[test]
+    fn idle_restart_cuts_cwnd_and_pacing_bucket() {
+        let (mut e, id, isn) = established();
+        // Grow cwnd well past the initial window, then
+        // drain the flight completely.
+        assert_eq!(e.write(id, &[7u8; 29200], 20), 29200);
+        e.take_output();
+        let ack = client_packet(1001, isn + 1 + 14480, FLAG_ACK, 65535, &[], &[], 0);
+        e.input(&ack, 30);
+        e.take_output();
+        let ack = client_packet(1001, isn + 1 + 28960, FLAG_ACK, 65535, &[], &[], 0);
+        e.input(&ack, 40);
+        e.take_output();
+        let ack = client_packet(1001, isn + 1 + 29200, FLAG_ACK, 65535, &[], &[], 0);
+        e.input(&ack, 50);
+        e.take_output();
+        let grown = e.cwnd_bytes(id);
+        let iw = 10 * 1448;
+        assert!(grown > iw, "cwnd grew: {grown}");
+        // Idle far past the RTO, then write again: cwnd
+        // restarts at max(IW, cwnd/2), not the stale value.
+        assert_eq!(e.write(id, &[7u8; 1448], 5000), 1448);
+        let restarted = e.cwnd_bytes(id);
+        assert!(
+            restarted <= iw.max(grown / 2),
+            "idle restart: {restarted} vs grown {grown}"
+        );
+    }
+
+    #[test]
+    fn ack_piggybacks_on_data_segment() {
+        let (mut e, id, isn) = established();
+        // Fill cwnd so data stays queued behind it.
+        assert_eq!(e.write(id, &[7u8; 29200], 20), 29200);
+        assert_eq!(e.take_output().len(), 10);
+        // One segment that both ACKs the flight (opening
+        // cwnd for the queued data) and carries 2 MSS of
+        // data (crossing the delayed-ACK threshold): the
+        // emitted data segments must carry the ACK, with
+        // no pure ACK packet in front of them.
+        let data = client_packet(
+            1001,
+            isn + 1 + 14480,
+            FLAG_ACK | FLAG_PSH,
+            65535,
+            &[],
+            &[9u8; 2896],
+            0,
+        );
+        e.input(&data, 30);
+        let out = e.take_output();
+        assert!(!out.is_empty(), "queued data emitted");
+        for packet in &out {
+            let seg = parse_segment(packet).unwrap();
+            assert!(seg.payload_len() > 0, "no pure ACK before data");
+            assert_eq!(seg.ack, 1001 + 2896, "ACK piggybacked");
+        }
+    }
+
+    #[test]
+    fn checksum_parts_matches_concatenation() {
+        let data: Vec<u8> = (0..5001u32).map(|i| (i * 37 % 251) as u8).collect();
+        let whole = checksum(&data);
+        for split in [0usize, 1, 2, 3, 12, 40, 1447, 5000, 5001] {
+            assert_eq!(
+                checksum_parts(&[&data[..split], &data[split..]]),
+                whole,
+                "split at {split}"
+            );
+        }
+        assert_eq!(
+            checksum_parts(&[&data[..1], &[], &data[1..3], &data[3..]]),
+            whole
+        );
     }
 
     #[test]
@@ -2292,7 +2505,7 @@ mod tests {
             for packet in &out {
                 let seg = parse_segment(packet).unwrap();
                 assert_eq!(seg.seq, base.wrapping_add(acked), "seq continuity");
-                acked += seg.payload.len() as u32;
+                acked += seg.payload_len() as u32;
             }
             now += 10;
             let ack = client_packet(1001, base.wrapping_add(acked), FLAG_ACK, 65535, &[], &[], 0);
@@ -2307,7 +2520,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         let seg = parse_segment(&out[0]).unwrap();
         assert_eq!(seg.seq, base.wrapping_add(acked));
-        assert_eq!(seg.payload, b"tail");
+        assert_eq!(seg.payload(&out[0]), b"tail");
     }
 
     #[test]
@@ -2444,7 +2657,7 @@ mod tests {
                     continue; // dropped in egress burst
                 }
                 let off = seq_diff(seg.seq, base) as usize;
-                received.insert(off as u32, seg.payload.len());
+                received.insert(off as u32, seg.payload_len());
             }
             while let Some(&len) = received.get(&(acked as u32)) {
                 received.remove(&(acked as u32));
@@ -2579,7 +2792,7 @@ mod tests {
         e.poll(2000);
         let out = e.take_output();
         assert_eq!(out.len(), 1, "persist probe");
-        assert_eq!(parse_segment(&out[0]).unwrap().payload.len(), 1);
+        assert_eq!(parse_segment(&out[0]).unwrap().payload_len(), 1);
         // Window opens: rest flows.
         let open = client_packet(1001, isn + 2, FLAG_ACK, 65535, &[], &[], 0);
         e.input(&open, 2100);
@@ -2587,7 +2800,7 @@ mod tests {
         assert!(!out.is_empty());
         let total: usize = out
             .iter()
-            .map(|p| parse_segment(p).unwrap().payload.len())
+            .map(|p| parse_segment(p).unwrap().payload_len())
             .sum();
         assert_eq!(total, 4);
     }

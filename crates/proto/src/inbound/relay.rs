@@ -341,7 +341,7 @@ where
         None => stream,
     };
     let mut stream = prefixed(prefix, stream);
-    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    common::relay_bidirectional(&mut stream, &mut upstream).await?;
     Ok(())
 }
 

@@ -339,7 +339,14 @@ struct Flow {
     dst: (IpAddr, u16),
     to_bridge: mpsc::Sender<Vec<u8>>,
     from_bridge: mpsc::Receiver<FlowMsg>,
-    inbound: VecDeque<u8>,
+    /// Bridge -> engine chunks, moved as-is: the previous
+    /// byte queue copied every chunk in (`extend`) and
+    /// back out into a slab buffer before the engine
+    /// copied it into its transmit buffer.
+    inbound: VecDeque<Vec<u8>>,
+    inbound_len: usize,
+    /// Consumed prefix of the front inbound chunk.
+    inbound_off: usize,
     bridge_eof: bool,
     notified_eof: bool,
     /// Own-engine connection id.
@@ -824,12 +831,22 @@ async fn bridge_pump(
                     wake.notify_one();
                 }
                 match chunk {
-                    Some(mut data) if !data.is_empty() => {
+                    Some(data) if !data.is_empty() => {
                         // Coalesce already-queued chunks into
-                        // one upstream write (up to 256 KiB).
-                        while data.len() < 256 * 1024 {
+                        // one vectored upstream write (up to
+                        // 256 KiB) instead of copying them
+                        // into a merged buffer. Wrappers that
+                        // do not forward write_vectored fall
+                        // back to per-chunk writes via the
+                        // advance loop, still copy-free.
+                        let mut batch = vec![data];
+                        let mut batch_len = batch[0].len();
+                        while batch_len < 256 * 1024 {
                             match from_stack.try_recv() {
-                                Ok(more) if !more.is_empty() => data.extend_from_slice(&more),
+                                Ok(more) if !more.is_empty() => {
+                                    batch_len += more.len();
+                                    batch.push(more);
+                                }
                                 Ok(_) => {
                                     stack_eof = true;
                                     break;
@@ -837,7 +854,26 @@ async fn bridge_pump(
                                 Err(_) => break,
                             }
                         }
-                        if upstream_write.write_all(&data).await.is_err() {
+                        let mut slice_storage: Vec<std::io::IoSlice<'_>> = batch
+                            .iter()
+                            .map(|chunk| std::io::IoSlice::new(chunk))
+                            .collect();
+                        let mut slices: &mut [std::io::IoSlice<'_>] = &mut slice_storage;
+                        let mut write_failed = false;
+                        while !slices.is_empty() {
+                            match upstream_write.write_vectored(slices).await {
+                                Ok(0) => {
+                                    write_failed = true;
+                                    break;
+                                }
+                                Ok(n) => std::io::IoSlice::advance_slices(&mut slices, n),
+                                Err(_) => {
+                                    write_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if write_failed {
                             let _ = to_stack.send(FlowMsg::Abort).await;
                             wake.notify_one();
                             return;
@@ -939,10 +975,10 @@ async fn system_accept_loop(
         let engine = engine.clone();
         let tag = tag.clone();
         runtime::spawn_scoped(async move {
-            let mut stream = stream;
+            let mut stream: common::BoxStream = Box::pin(stream);
             match dial_upstream(&engine, &tag, src, dst, hijack_dns, verdict).await {
                 Some(mut upstream) => {
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                    let _ = common::relay_bidirectional(&mut stream, &mut upstream).await;
                 }
                 None => {
                     let _ = stream.shutdown().await;
@@ -1218,13 +1254,14 @@ async fn run_stack(
                 // into an unbounded inbound queue while the
                 // engine transmit buffer / peer window is full.
                 for _ in 0..16 {
-                    if flow.inbound.len() >= 256 * 1024 {
+                    if flow.inbound_len >= 256 * 1024 {
                         break;
                     }
                     match flow.from_bridge.try_recv() {
                         Ok(FlowMsg::Data(data)) => {
                             budget.charge(data.len());
-                            flow.inbound.extend(data);
+                            flow.inbound_len += data.len();
+                            flow.inbound.push_back(data);
                         }
                         Ok(FlowMsg::Eof) => flow.bridge_eof = true,
                         Ok(FlowMsg::Abort) => {
@@ -1246,30 +1283,41 @@ async fn run_stack(
                     flow.established = true;
                 }
                 // Bridge -> engine (bounded by transmit
-                // profile; chunk buffer from the slab pool,
-                // discarded instead of pooled under pressure).
-                while !flow.inbound.is_empty() {
+                // profile): write straight out of the front
+                // chunk; the engine copies once into its
+                // transmit buffer.
+                while flow.inbound_len > 0 {
                     let space = engine_tcp.write_space(conn);
                     if space == 0 {
                         break;
                     }
-                    let take = flow.inbound.len().min(space).min(256 * 1024);
-                    budget.charge(take);
-                    let mut chunk = slab.acquire(take);
-                    chunk.extend(flow.inbound.drain(..take));
-                    let accepted = engine_tcp.write(conn, &chunk, now_ms);
-                    let short = accepted < chunk.len();
-                    if short {
-                        for b in chunk[accepted..].iter().rev() {
-                            flow.inbound.push_front(*b);
-                        }
+                    let (accepted, short) = {
+                        let front = flow.inbound.front().expect("inbound_len > 0");
+                        let available = front.len() - flow.inbound_off;
+                        let take = available.min(space).min(256 * 1024);
+                        budget.charge(take);
+                        let accepted = engine_tcp.write(
+                            conn,
+                            &front[flow.inbound_off..flow.inbound_off + take],
+                            now_ms,
+                        );
+                        (accepted, accepted < take)
+                    };
+                    flow.inbound_off += accepted;
+                    flow.inbound_len -= accepted;
+                    if flow
+                        .inbound
+                        .front()
+                        .is_some_and(|front| flow.inbound_off >= front.len())
+                    {
+                        flow.inbound.pop_front();
+                        flow.inbound_off = 0;
                     }
-                    slab.release(chunk, current_pressure != MemoryPressure::None);
                     if short {
                         break;
                     }
                 }
-                if flow.bridge_eof && flow.inbound.is_empty() && !flow.close_write_sent {
+                if flow.bridge_eof && flow.inbound_len == 0 && !flow.close_write_sent {
                     engine_tcp.close_write(conn, now_ms);
                     flow.close_write_sent = true;
                 }
@@ -1279,22 +1327,13 @@ async fn run_stack(
                 // read cap froze the advertised window near
                 // 1 MiB and capped throughput at window/RTT on
                 // high-latency Wi-Fi (device iperf3: 19.7 vs
-                // 50.5 Mbps bare). Segment-sized chunks are
-                // coalesced to 64 KiB so the bridge does one
-                // upstream write per chunk instead of per MSS.
+                // 50.5 Mbps bare). Chunks move to the bridge
+                // as-is (no merged copy); the bridge coalesces
+                // queued chunks with one vectored write.
                 if flow.pending_read.is_empty() && engine_tcp.read_ready_len(conn) > 0 {
                     let chunks = engine_tcp.read_chunks(conn, 1024 * 1024, now_ms);
                     budget.charge(chunks.iter().map(|chunk| chunk.len()).sum());
-                    let mut merged: Vec<u8> = Vec::new();
-                    for chunk in chunks {
-                        if !merged.is_empty() && merged.len() + chunk.len() > 64 * 1024 {
-                            flow.pending_read.push_back(std::mem::take(&mut merged));
-                        }
-                        merged.extend_from_slice(&chunk);
-                    }
-                    if !merged.is_empty() {
-                        flow.pending_read.push_back(merged);
-                    }
+                    flow.pending_read.extend(chunks);
                 }
                 while let Some(chunk) = flow.pending_read.pop_front() {
                     match flow.to_bridge.try_send(chunk) {
@@ -1469,7 +1508,7 @@ async fn run_stack(
         let pending = service_deferred
             || !judged_pending.is_empty()
             || own_flows.values().any(|flow| {
-                (!flow.inbound.is_empty()
+                (flow.inbound_len > 0
                     && flow
                         .conn
                         .map(|conn| {
@@ -1958,6 +1997,8 @@ fn execute_outputs(
                                 to_bridge,
                                 from_bridge,
                                 inbound: VecDeque::new(),
+                                inbound_len: 0,
+                                inbound_off: 0,
                                 bridge_eof: false,
                                 notified_eof: false,
                                 conn: Some(conn),

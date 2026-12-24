@@ -100,7 +100,7 @@ pub async fn handle_shadowsocks_destinations(
     )
     .await?;
     let mut stream = stream;
-    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    common::relay_bidirectional(&mut stream, &mut upstream).await?;
     Ok(())
 }
 

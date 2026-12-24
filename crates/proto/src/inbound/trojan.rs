@@ -51,7 +51,8 @@ pub async fn handle_trojan(
             .await?;
             upstream.write_all(&head).await?;
             let mut stream = stream;
-            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+            let mut upstream: BoxStream = Box::pin(upstream);
+            common::relay_bidirectional(&mut stream, &mut upstream).await?;
             return Ok(());
         }
         return Err(msg("trojan: authentication failed"));
