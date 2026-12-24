@@ -6,6 +6,7 @@
 //! them and re-exports the old paths. Headless-rule
 //! parsing returns message text; callers wrap it.
 
+use crate::domain_set::{AdguardLines, DomainSet, IpRanges};
 use crate::{DomainResolver, HttpClientRef, RejectMethod, RouteOptionsFields, TlsOptions};
 use std::collections::BTreeMap;
 
@@ -579,6 +580,17 @@ pub struct Conditions {
     pub geoip: Vec<String>,
     pub geosite: Vec<String>,
     pub source_geoip: Vec<String>,
+    /// Compact domain matcher (official succinct set) from
+    /// SRS binary / compacted headless rules; matched in
+    /// addition to `domain`/`domain_suffix` lists. Not a
+    /// JSON field.
+    pub domain_set: Option<DomainSet>,
+    /// Compact AdGuard lines (single blob). Not a JSON field.
+    pub adguard_set: Option<AdguardLines>,
+    /// Compact destination IP ranges (official IPSet).
+    pub ip_ranges: IpRanges,
+    /// Compact source IP ranges (official IPSet).
+    pub source_ip_ranges: IpRanges,
 }
 
 impl Conditions {
@@ -588,6 +600,7 @@ impl Conditions {
     pub fn has_non_ip_cidr_fields(&self) -> bool {
         let mut probe = self.clone();
         probe.ip_cidr.clear();
+        probe.ip_ranges = IpRanges::default();
         probe.ip_set_present = false;
         probe.invert = false;
         // DNS-rule-only flag, never set on headless rules.
@@ -598,6 +611,98 @@ impl Conditions {
         let mut empty = self.clone();
         empty.invert = false;
         format!("{empty:?}") == format!("{:?}", Conditions::default())
+    }
+
+    /// Fold list forms into compact storage (official:
+    /// domain Matcher succinct set, IPSet ranges). Headless
+    /// rules only; route/DNS rules keep list semantics.
+    pub fn compact(&mut self) {
+        if !self.domain.is_empty() || !self.domain_suffix.is_empty() {
+            let mut keys = self
+                .domain_set
+                .as_ref()
+                .map(|set| set.dump_keys())
+                .unwrap_or_default();
+            for suffix in &self.domain_suffix {
+                if suffix.starts_with('.') {
+                    keys.push(crate::domain_set::reverse_bytes(
+                        format!("\r{suffix}").as_bytes(),
+                    ));
+                } else {
+                    keys.push(crate::domain_set::reverse_bytes(
+                        format!("\n{suffix}").as_bytes(),
+                    ));
+                }
+            }
+            for domain in &self.domain {
+                keys.push(crate::domain_set::reverse_bytes(domain.as_bytes()));
+            }
+            self.domain_set = Some(DomainSet::from_keys(keys));
+            self.domain.clear();
+            self.domain_suffix.clear();
+        }
+        if !self.adguard_domain.is_empty() {
+            let mut lines = self
+                .adguard_set
+                .as_ref()
+                .map(|set| set.to_vec())
+                .unwrap_or_default();
+            lines.append(&mut self.adguard_domain);
+            self.adguard_set = Some(AdguardLines::from_lines(&lines));
+        }
+        if !self.ip_cidr.is_empty() {
+            let ranges = IpRanges::from_cidrs(&self.ip_cidr);
+            self.ip_ranges = self.ip_ranges.merged_with(&ranges);
+            self.ip_cidr.clear();
+        }
+        if !self.source_ip_cidr.is_empty() {
+            let ranges = IpRanges::from_cidrs(&self.source_ip_cidr);
+            self.source_ip_ranges = self.source_ip_ranges.merged_with(&ranges);
+            self.source_ip_cidr.clear();
+        }
+    }
+
+    /// (domain, domain_suffix) including compact set
+    /// (decompile/export only).
+    pub fn domain_lists(&self) -> (Vec<String>, Vec<String>) {
+        let (mut domains, mut suffixes) = self
+            .domain_set
+            .as_ref()
+            .map(|set| set.dump_domains())
+            .unwrap_or_default();
+        domains.extend(self.domain.iter().cloned());
+        suffixes.extend(self.domain_suffix.iter().cloned());
+        domains.sort();
+        domains.dedup();
+        suffixes.sort();
+        suffixes.dedup();
+        (domains, suffixes)
+    }
+
+    pub fn ip_cidr_list(&self) -> Vec<String> {
+        let mut out = self.ip_ranges.to_cidrs();
+        out.extend(self.ip_cidr.iter().cloned());
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn source_ip_cidr_list(&self) -> Vec<String> {
+        let mut out = self.source_ip_ranges.to_cidrs();
+        out.extend(self.source_ip_cidr.iter().cloned());
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn adguard_lines(&self) -> Vec<String> {
+        let mut out = self
+            .adguard_set
+            .as_ref()
+            .map(|set| set.to_vec())
+            .unwrap_or_default();
+        out.extend(self.adguard_domain.iter().cloned());
+        out
     }
 }
 

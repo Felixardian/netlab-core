@@ -34,7 +34,10 @@ fn headless_to_json(rule: &option::HeadlessRule) -> Result<Value, String> {
             Ok(Value::Object(obj))
         }
         option::HeadlessRule::Default(c) => {
-            if !c.adguard_domain.is_empty() || !c.interface_address.is_empty() {
+            if !c.adguard_domain.is_empty()
+                || c.adguard_set.is_some()
+                || !c.interface_address.is_empty()
+            {
                 return Err(
                     "decompile: adguard_domain/interface_address conditions have no JSON form here"
                         .into(),
@@ -49,12 +52,13 @@ fn headless_to_json(rule: &option::HeadlessRule) -> Result<Value, String> {
                     );
                 }
             };
-            list("domain", &c.domain);
-            list("domain_suffix", &c.domain_suffix);
+            let (domains, suffixes) = c.domain_lists();
+            list("domain", &domains);
+            list("domain_suffix", &suffixes);
             list("domain_keyword", &c.domain_keyword);
             list("domain_regex", &c.domain_regex);
-            list("source_ip_cidr", &c.source_ip_cidr);
-            list("ip_cidr", &c.ip_cidr);
+            list("source_ip_cidr", &c.source_ip_cidr_list());
+            list("ip_cidr", &c.ip_cidr_list());
             list("source_port_range", &c.source_port_range);
             list("port_range", &c.port_range);
             list("process_name", &c.process_name);

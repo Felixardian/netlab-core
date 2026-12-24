@@ -69,7 +69,10 @@ pub fn rule_set_metadata_of_rules(rules: &[HeadlessRule]) -> RuleSetMetadata {
                 HeadlessRule::Default(conditions) => {
                     // IPSet != nil counts even when the
                     // SRS set expands to zero ranges.
-                    if !conditions.ip_cidr.is_empty() || conditions.ip_set_present {
+                    if !conditions.ip_cidr.is_empty()
+                        || !conditions.ip_ranges.is_empty()
+                        || conditions.ip_set_present
+                    {
                         metadata.contains_ip_cidr = true;
                     }
                     if !conditions.query_type.is_empty() {

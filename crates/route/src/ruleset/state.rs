@@ -39,7 +39,7 @@ impl RouteManager {
             for rule in rules {
                 match rule {
                     HeadlessRule::Default(conditions) => {
-                        out.extend(conditions.ip_cidr.iter().cloned());
+                        out.extend(conditions.ip_cidr_list());
                     }
                     HeadlessRule::Logical { rules, .. } => collect(rules, out),
                 }
@@ -107,7 +107,18 @@ impl RouteManager {
     /// (dns/router.go ValidateRuleSetMetadataUpdate via
     /// route/rule/rule_set.go updateRules). On error the
     /// previous rules stay installed.
-    pub fn install_rule_set(&self, tag: &str, state: RuleSetState) -> Result<(), CoreError> {
+    pub fn install_rule_set(&self, tag: &str, mut state: RuleSetState) -> Result<(), CoreError> {
+        // Compact headless storage (official matcher/IPSet):
+        // inline JSON lists fold into succinct set + ranges.
+        fn compact(rules: &mut [HeadlessRule]) {
+            for rule in rules {
+                match rule {
+                    HeadlessRule::Default(conditions) => conditions.compact(),
+                    HeadlessRule::Logical { rules, .. } => compact(rules),
+                }
+            }
+        }
+        compact(&mut state.rules);
         self.host()
             .validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&state.rules))?;
         self.rule_sets_state

@@ -185,13 +185,21 @@ fn srs_roundtrip_and_errors() {
     let option::HeadlessRule::Default(c) = &parsed[0] else {
         panic!("expected default rule");
     };
-    assert!(c.domain.contains(&"exact.example.com".to_string()), "{c:?}");
-    assert!(
-        c.domain_suffix.contains(&"example.com".to_string()),
-        "{c:?}"
-    );
-    assert!(c.ip_cidr.contains(&"10.0.0.0/8".to_string()), "{c:?}");
-    assert!(c.ip_cidr.contains(&"2001:db8::/32".to_string()), "{c:?}");
+    // Compact storage: no expanded string lists resident.
+    assert!(c.domain.is_empty() && c.domain_suffix.is_empty(), "{c:?}");
+    assert!(c.ip_cidr.is_empty(), "{c:?}");
+    let set = c.domain_set.as_ref().expect("domain set");
+    assert!(set.matches("exact.example.com"));
+    assert!(set.matches("www.example.com"));
+    assert!(set.matches("a.cdn.example.net"));
+    assert!(!set.matches("cdn.example.net"));
+    assert!(c.ip_ranges.contains("10.1.2.3".parse().unwrap()));
+    assert!(c.ip_ranges.contains("2001:db8::1".parse().unwrap()));
+    let (domains, suffixes) = c.domain_lists();
+    assert!(domains.contains(&"exact.example.com".to_string()));
+    assert!(suffixes.contains(&"example.com".to_string()));
+    assert!(c.ip_cidr_list().contains(&"10.0.0.0/8".to_string()));
+    assert!(c.ip_cidr_list().contains(&"2001:db8::/32".to_string()));
     assert_eq!(c.port, vec![443]);
     assert_eq!(c.process_name, vec!["curl".to_string()]);
     assert_eq!(c.network_type, vec!["wifi".to_string()]);
@@ -241,10 +249,15 @@ fn srs_large_domain_set_roundtrip() {
     let option::HeadlessRule::Default(c) = &parsed[0] else {
         panic!("expected default rule");
     };
-    assert_eq!(c.domain_suffix.len(), 60_000);
-    assert!(c
-        .domain_suffix
-        .contains(&"host59999.example179.com".to_string()));
+    assert!(c.domain_suffix.is_empty());
+    let set = c.domain_set.as_ref().expect("domain set");
+    assert!(set.matches("host59999.example179.com"));
+    assert!(set.matches("www.host59999.example179.com"));
+    assert!(
+        set.memory_bytes() < 1_000_000,
+        "compact set too large: {}",
+        set.memory_bytes()
+    );
 }
 
 #[tokio::test]

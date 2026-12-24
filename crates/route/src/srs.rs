@@ -14,13 +14,12 @@
 //! item version gates: adguard>=2, network_type/expensive/
 //! constrained>=3, interface address>=4, package_name_regex>=5.
 //!
-//! Deviation: domain/adguard matchers are decoded back to domain /
-//! domain_suffix / adguard line lists (official `Dump()` recovery)
-//! and matched with list semantics instead of walking the succinct
-//! trie; match results are equivalent for recovered lists.
+//! Domain matchers stay compact succinct sets matched by
+//! walking the trie (official matcher.go Match); IP sets stay
+//! merged ranges. Expansion happens only on decompile/export.
 
 use common::{msg, CoreError};
-use common::{Conditions, HeadlessRule};
+use common::{AdguardLines, Conditions, DomainSet, HeadlessRule, IpRanges};
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -98,21 +97,29 @@ impl<'a> Reader<'a> {
         };
         Ok(format!("{ip}/{bits}"))
     }
-    fn ip_set(&mut self) -> Result<Vec<String>, CoreError> {
-        // common/srs/ip_set.go readIPSet: ranges, expanded back to
-        // CIDR prefixes for list matching.
+    fn ip_set(&mut self) -> Result<IpRanges, CoreError> {
+        // common/srs/ip_set.go readIPSet: keep merged ranges.
         let version = self.byte()?;
         if version != 1 {
             return Err(msg("srs: invalid ip set version"));
         }
         let count = u64::from_be_bytes(self.bytes(8)?.try_into().unwrap());
-        let mut out = Vec::new();
+        let mut ranges = Vec::new();
         for _ in 0..count {
             let from = self.ip_set_addr()?;
             let to = self.ip_set_addr()?;
-            out.extend(range_to_cidrs(&from, &to)?);
+            if from.len() != to.len() {
+                return Err(msg("srs: ip set range family mismatch"));
+            }
+            let is_v6 = from.len() == 16;
+            let value = |bytes: &[u8]| bytes.iter().fold(0u128, |a, b| (a << 8) | *b as u128);
+            let (from, to) = (value(&from), value(&to));
+            if from > to {
+                return Err(msg("srs: ip set range inverted"));
+            }
+            ranges.push((is_v6, from, to));
         }
-        Ok(out)
+        Ok(IpRanges::from_ranges(ranges))
     }
     fn ip_set_addr(&mut self) -> Result<Vec<u8>, CoreError> {
         let len = self.uvarint()? as usize;
@@ -123,46 +130,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn range_to_cidrs(from: &[u8], to: &[u8]) -> Result<Vec<String>, CoreError> {
-    if from.len() != to.len() {
-        return Err(msg("srs: ip set range family mismatch"));
-    }
-    let bits = (from.len() * 8) as u32;
-    let mut start = from.iter().fold(0u128, |acc, b| (acc << 8) | *b as u128);
-    let end = to.iter().fold(0u128, |acc, b| (acc << 8) | *b as u128);
-    if start > end {
-        return Err(msg("srs: ip set range inverted"));
-    }
-    let mut out = Vec::new();
-    while start <= end {
-        let remaining = end - start + 1;
-        let max_size = if start == 0 {
-            1u128 << bits.min(127)
-        } else {
-            start.isolate_lowest_one()
-        };
-        let mut size = max_size;
-        while size > remaining {
-            size >>= 1;
-        }
-        let prefix = bits - size.trailing_zeros();
-        let ip: std::net::IpAddr = if from.len() == 4 {
-            std::net::Ipv4Addr::from(start as u32).into()
-        } else {
-            std::net::Ipv6Addr::from(start).into()
-        };
-        out.push(format!("{ip}/{prefix}"));
-        start += size;
-        if start == 0 {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-/// Decode a succinct set (sagernet/sing common/domain/set.go
-/// readSuccinctSet) back to its keys (set.go keys()).
-fn read_succinct_keys(r: &mut Reader) -> Result<Vec<Vec<u8>>, CoreError> {
+/// Read a succinct set (sagernet/sing common/domain/set.go
+/// readSuccinctSet) keeping it compact.
+fn read_domain_set(r: &mut Reader) -> Result<DomainSet, CoreError> {
     let _version = r.byte()?;
     let read_u64s = |r: &mut Reader| -> Result<Vec<u64>, CoreError> {
         let len = r.uvarint()? as usize;
@@ -176,125 +146,13 @@ fn read_succinct_keys(r: &mut Reader) -> Result<Vec<Vec<u8>>, CoreError> {
     let label_bitmap = read_u64s(r)?;
     let label_len = r.uvarint()? as usize;
     let labels = r.bytes(label_len)?.to_vec();
-    // Validate like newSuccinctSetFromMmap/readSuccinctSet.
-    let ones: usize = label_bitmap.iter().map(|w| w.count_ones() as usize).sum();
-    let last_one = label_bitmap
-        .iter()
-        .rposition(|w| *w != 0)
-        .map(|i| i * 64 + (63 - label_bitmap[i].leading_zeros() as usize));
-    let zeros = last_one.map(|i| i + 1 - ones).unwrap_or(0);
-    if ones != zeros + 1 || labels.len() != zeros {
-        return Err(msg("domain: malformed succinct set"));
-    }
-    let get_bit = |bm: &[u64], i: usize| -> bool {
-        bm.get(i >> 6).is_some_and(|w| w & (1u64 << (i & 63)) != 0)
-    };
-    // Rank/select index over label_bitmap: prefix_ones[i] is the
-    // popcount of words[..i]. The traversal below queries
-    // count_zeros/select_one once per trie node; scanning the
-    // bitmap from word 0 for each query made decoding a large
-    // domain set (cn-domain scale, ~10^5 keys) quadratic and
-    // dominated startup (~4.3s on device for cached sets).
-    // Official set.go keeps the succinct set and walks it with
-    // rank/select; this index gives the same queries in
-    // O(1)/O(log words).
-    let mut prefix_ones: Vec<usize> = Vec::with_capacity(label_bitmap.len() + 1);
-    prefix_ones.push(0);
-    for word in &label_bitmap {
-        prefix_ones.push(prefix_ones.last().unwrap() + word.count_ones() as usize);
-    }
-    let count_zeros = |i: usize| -> usize {
-        // zeros in label_bitmap[0..i]
-        let full = (i >> 6).min(label_bitmap.len());
-        let mut ones_before = prefix_ones[full];
-        if full < label_bitmap.len() && i & 63 != 0 {
-            ones_before += (label_bitmap[full] & ((1u64 << (i & 63)) - 1)).count_ones() as usize;
-        }
-        i - ones_before
-    };
-    let select_one = |nth: usize| -> usize {
-        // position of nth (0-based) set bit
-        if nth >= *prefix_ones.last().unwrap() {
-            return label_bitmap.len() * 64;
-        }
-        // First word whose cumulative popcount exceeds nth.
-        let wi = prefix_ones.partition_point(|&cum| cum <= nth) - 1;
-        let mut w = label_bitmap[wi];
-        for _ in 0..(nth - prefix_ones[wi]) {
-            w &= w - 1;
-        }
-        wi * 64 + w.trailing_zeros() as usize
-    };
-    let mut result = Vec::new();
-    let mut current: Vec<u8> = Vec::new();
-    if get_bit(&leaves, 0) {
-        result.push(Vec::new());
-    }
-    // frame: (node_id, bm_idx)
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    while let Some(&(node_id, bm_idx)) = stack.last() {
-        if get_bit(&label_bitmap, bm_idx) {
-            stack.pop();
-            if !stack.is_empty() {
-                current.pop();
-                stack.last_mut().unwrap().1 += 1;
-            }
-            continue;
-        }
-        let label = *labels
-            .get(bm_idx - node_id)
-            .ok_or_else(|| msg("domain: malformed succinct set labels"))?;
-        current.push(label);
-        let next_node = count_zeros(bm_idx + 1);
-        let next_bm = select_one(next_node - 1) + 1;
-        if get_bit(&leaves, next_node) {
-            result.push(current.clone());
-        }
-        stack.push((next_node, next_bm));
-    }
-    Ok(result)
+    DomainSet::from_parts(leaves, label_bitmap, labels).map_err(msg)
 }
 
 fn reverse_domain(domain: &[u8]) -> Vec<u8> {
     // matcher.go reverseDomain reverses runes; domains are ASCII in
     // practice (punycode), byte reversal is equivalent there.
     domain.iter().rev().copied().collect()
-}
-
-/// matcher.go Dump(): recover (domain, domain_suffix) lists.
-fn dump_domain_matcher(keys: Vec<Vec<u8>>) -> (Vec<String>, Vec<String>) {
-    let mut domains: Vec<String> = Vec::new();
-    let mut suffixes: Vec<String> = Vec::new();
-    let mut prefix_raw: Vec<String> = Vec::new();
-    for key in keys {
-        let key = reverse_domain(&key);
-        if key.is_empty() {
-            continue;
-        }
-        match key[0] {
-            b'\r' => prefix_raw.push(String::from_utf8_lossy(&key[1..]).into_owned()),
-            b'\n' => suffixes.push(String::from_utf8_lossy(&key[1..]).into_owned()),
-            _ => domains.push(String::from_utf8_lossy(&key).into_owned()),
-        }
-    }
-    if !prefix_raw.is_empty() {
-        // Set lookup instead of position+remove per prefix
-        // entry (quadratic on large domain sets).
-        let mut domain_set: std::collections::HashSet<String> = domains.into_iter().collect();
-        for raw in prefix_raw {
-            if let Some(root) = raw.strip_prefix('.') {
-                if domain_set.remove(root) {
-                    suffixes.push(root.to_string());
-                    continue;
-                }
-            }
-            suffixes.push(raw);
-        }
-        domains = domain_set.into_iter().collect();
-    }
-    domains.sort();
-    suffixes.sort();
-    (domains, suffixes)
 }
 
 /// adguard_matcher.go Dump(): recover AdGuard rule lines.
@@ -391,17 +249,14 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
             ITEM_QUERY_TYPE => c.query_type = r.u16_list()?,
             ITEM_NETWORK => c.network = r.string_list()?,
             ITEM_DOMAIN => {
-                let keys = read_succinct_keys(r)?;
-                let (domain, suffix) = dump_domain_matcher(keys);
-                c.domain = domain;
-                c.domain_suffix = suffix;
+                c.domain_set = Some(read_domain_set(r)?);
             }
             ITEM_DOMAIN_KEYWORD => c.domain_keyword = r.string_list()?,
             ITEM_DOMAIN_REGEX => c.domain_regex = r.string_list()?,
-            ITEM_SOURCE_IP_CIDR => c.source_ip_cidr = r.ip_set()?,
+            ITEM_SOURCE_IP_CIDR => c.source_ip_ranges = r.ip_set()?,
             ITEM_IP_CIDR => {
                 c.ip_set_present = true;
-                c.ip_cidr = r.ip_set()?;
+                c.ip_ranges = r.ip_set()?;
             }
             ITEM_SOURCE_PORT => c.source_port = r.u16_list()?,
             ITEM_SOURCE_PORT_RANGE => c.source_port_range = r.string_list()?,
@@ -415,8 +270,8 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
             ITEM_WIFI_SSID => c.wifi_ssid = r.string_list()?,
             ITEM_WIFI_BSSID => c.wifi_bssid = r.string_list()?,
             ITEM_ADGUARD => {
-                let keys = read_succinct_keys(r)?;
-                c.adguard_domain = dump_adguard(keys);
+                let set = read_domain_set(r)?;
+                c.adguard_set = Some(AdguardLines::from_lines(&dump_adguard(set.dump_keys())));
             }
             ITEM_NETWORK_TYPE => {
                 let len = r.uvarint()? as usize;
@@ -632,47 +487,36 @@ fn write_adguard_matcher(out: &mut Vec<u8>, lines: &[String]) {
     write_succinct_set(out, &keys);
 }
 
-fn write_ip_set(out: &mut Vec<u8>, cidrs: &[String]) -> Result<(), CoreError> {
-    // ip_set.go writeIPSet: ranges from CIDRs (unmerged is fine for
-    // readers; official merges via netipx).
+fn write_ip_set(out: &mut Vec<u8>, ranges: &IpRanges) {
+    // ip_set.go writeIPSet: merged ranges.
     out.push(1);
-    out.extend_from_slice(&(cidrs.len() as u64).to_be_bytes());
-    for cidr in cidrs {
-        let (addr, prefix) = cidr
-            .split_once('/')
-            .ok_or_else(|| msg(format!("srs: bad cidr {cidr}")))?;
-        let ip: std::net::IpAddr = addr
-            .parse()
-            .map_err(|_| msg(format!("srs: bad cidr {cidr}")))?;
-        let prefix: u32 = prefix
-            .parse()
-            .map_err(|_| msg(format!("srs: bad cidr {cidr}")))?;
-        let (bytes, bits): (Vec<u8>, u32) = match ip {
-            std::net::IpAddr::V4(v4) => (v4.octets().to_vec(), 32),
-            std::net::IpAddr::V6(v6) => (v6.octets().to_vec(), 128),
-        };
-        let value = bytes.iter().fold(0u128, |a, b| (a << 8) | *b as u128);
-        let host_bits = bits - prefix;
-        let from = if host_bits >= 128 {
-            0
-        } else {
-            (value >> host_bits) << host_bits
-        };
-        let to = if host_bits >= 128 {
-            u128::MAX
-        } else {
-            from + ((1u128 << host_bits) - 1)
-        };
+    out.extend_from_slice(&(ranges.ranges().len() as u64).to_be_bytes());
+    for &(is_v6, from, to) in ranges.ranges() {
         for v in [from, to] {
-            write_uvarint(out, bytes.len() as u64);
-            if bytes.len() == 4 {
-                out.extend_from_slice(&(v as u32).to_be_bytes());
-            } else {
+            if is_v6 {
+                write_uvarint(out, 16);
                 out.extend_from_slice(&v.to_be_bytes());
+            } else {
+                write_uvarint(out, 4);
+                out.extend_from_slice(&(v as u32).to_be_bytes());
             }
         }
     }
-    Ok(())
+}
+
+fn write_domain_set(out: &mut Vec<u8>, set: &DomainSet) {
+    let (leaves, label_bitmap, labels) = set.parts();
+    out.push(0);
+    write_uvarint(out, leaves.len() as u64);
+    for w in leaves {
+        out.extend_from_slice(&w.to_be_bytes());
+    }
+    write_uvarint(out, label_bitmap.len() as u64);
+    for w in label_bitmap {
+        out.extend_from_slice(&w.to_be_bytes());
+    }
+    write_uvarint(out, labels.len() as u64);
+    out.extend_from_slice(labels);
 }
 
 fn write_rule(out: &mut Vec<u8>, rule: &HeadlessRule) -> Result<(), CoreError> {
@@ -699,9 +543,14 @@ fn write_rule(out: &mut Vec<u8>, rule: &HeadlessRule) -> Result<(), CoreError> {
             if !c.network.is_empty() {
                 write_string_list(out, ITEM_NETWORK, &c.network);
             }
-            if !c.domain.is_empty() || !c.domain_suffix.is_empty() {
+            if !c.domain.is_empty() || !c.domain_suffix.is_empty() || c.domain_set.is_some() {
                 out.push(ITEM_DOMAIN);
-                write_domain_matcher(out, &c.domain, &c.domain_suffix);
+                if c.domain.is_empty() && c.domain_suffix.is_empty() {
+                    write_domain_set(out, c.domain_set.as_ref().unwrap());
+                } else {
+                    let (domains, suffixes) = c.domain_lists();
+                    write_domain_matcher(out, &domains, &suffixes);
+                }
             }
             if !c.domain_keyword.is_empty() {
                 write_string_list(out, ITEM_DOMAIN_KEYWORD, &c.domain_keyword);
@@ -709,13 +558,20 @@ fn write_rule(out: &mut Vec<u8>, rule: &HeadlessRule) -> Result<(), CoreError> {
             if !c.domain_regex.is_empty() {
                 write_string_list(out, ITEM_DOMAIN_REGEX, &c.domain_regex);
             }
-            if !c.source_ip_cidr.is_empty() {
+            if !c.source_ip_cidr.is_empty() || !c.source_ip_ranges.is_empty() {
                 out.push(ITEM_SOURCE_IP_CIDR);
-                write_ip_set(out, &c.source_ip_cidr)?;
+                write_ip_set(
+                    out,
+                    &c.source_ip_ranges
+                        .merged_with(&IpRanges::from_cidrs(&c.source_ip_cidr)),
+                );
             }
-            if !c.ip_cidr.is_empty() {
+            if !c.ip_cidr.is_empty() || !c.ip_ranges.is_empty() || c.ip_set_present {
                 out.push(ITEM_IP_CIDR);
-                write_ip_set(out, &c.ip_cidr)?;
+                write_ip_set(
+                    out,
+                    &c.ip_ranges.merged_with(&IpRanges::from_cidrs(&c.ip_cidr)),
+                );
             }
             if !c.source_port.is_empty() {
                 write_u16_list(out, ITEM_SOURCE_PORT, &c.source_port);
@@ -744,9 +600,9 @@ fn write_rule(out: &mut Vec<u8>, rule: &HeadlessRule) -> Result<(), CoreError> {
             if !c.package_name_regex.is_empty() {
                 write_string_list(out, ITEM_PACKAGE_NAME_REGEX, &c.package_name_regex);
             }
-            if !c.adguard_domain.is_empty() {
+            if !c.adguard_domain.is_empty() || c.adguard_set.is_some() {
                 out.push(ITEM_ADGUARD);
-                write_adguard_matcher(out, &c.adguard_domain);
+                write_adguard_matcher(out, &c.adguard_lines());
             }
             if !c.network_type.is_empty() {
                 out.push(ITEM_NETWORK_TYPE);

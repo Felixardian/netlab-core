@@ -10,6 +10,7 @@ pub mod dialer;
 pub mod dns_cache_key;
 pub mod dns_message;
 pub mod dns_query_ctx;
+pub mod domain_set;
 pub mod egress_schedule;
 pub mod endpoint_options;
 pub mod error;
@@ -102,6 +103,7 @@ pub use dns_message::{
 pub use dns_query_ctx::{
     OwnedQueryCtx, QueryCtx, ResponseChecker, RESPONSE_REJECTED, RESPONSE_REJECTED_CACHED,
 };
+pub use domain_set::{reverse_bytes, AdguardLines, DomainSet, IpRanges};
 pub use packet::{
     channel_pair, BoxFuture, ConnectedPacket, DatagramTransport, PacketConn, PacketConnection,
 };

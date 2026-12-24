@@ -265,12 +265,19 @@ impl RouteManager {
                     })
             }),
             c.domain_is_ech.then_some(meta.domain_is_ech),
-            (!c.adguard_domain.is_empty()).then(|| {
+            (!c.adguard_domain.is_empty() || c.adguard_set.is_some()).then(|| {
                 !domain_host.is_empty()
-                    && c.adguard_domain
+                    && (c
+                        .adguard_domain
                         .iter()
                         .any(|line| adguard_match(line, domain_host))
+                        || c.adguard_set.as_ref().is_some_and(|set| {
+                            set.lines().any(|line| adguard_match(line, domain_host))
+                        }))
             }),
+            c.domain_set
+                .as_ref()
+                .map(|set| !domain_host.is_empty() && set.matches(domain_host)),
         ];
         let domain_ok = domain_group
             .iter()
@@ -283,11 +290,10 @@ impl RouteManager {
         // rule_item_ip_is_private.go: an absent source
         // address is the zero Addr, which is not public.
         let mut source_group: Vec<bool> = Vec::new();
-        if !c.source_ip_cidr.is_empty() {
-            source_group.push(
-                meta.source_ip
-                    .is_some_and(|ip| cidr_match(&c.source_ip_cidr, ip)),
-            );
+        if !c.source_ip_cidr.is_empty() || !c.source_ip_ranges.is_empty() {
+            source_group.push(meta.source_ip.is_some_and(|ip| {
+                cidr_match(&c.source_ip_cidr, ip) || c.source_ip_ranges.contains(ip)
+            }));
         }
         if c.source_ip_is_private {
             source_group.push(meta.source_ip.is_none_or(is_private_ip));
@@ -301,7 +307,7 @@ impl RouteManager {
         let defer_ip = meta.ignore_destination_ip_cidr && !match_source;
         let mut cidr_ok: Option<bool> = None;
         let mut private_ok: Option<bool> = None;
-        if !defer_ip && (!c.ip_cidr.is_empty() || c.ip_set_present) {
+        if !defer_ip && (!c.ip_cidr.is_empty() || !c.ip_ranges.is_empty() || c.ip_set_present) {
             // rule_item_rule_set.go: rule_set_ip_cidr_match_source
             // matches ip_cidr against the source address.
             let ip = if match_source {
@@ -320,11 +326,11 @@ impl RouteManager {
                 && meta.response_ips.is_empty();
             cidr_ok = Some(
                 accept_empty
-                    || ip.is_some_and(|ip| cidr_match(&c.ip_cidr, ip))
+                    || ip.is_some_and(|ip| cidr_match(&c.ip_cidr, ip) || c.ip_ranges.contains(ip))
                     || meta
                         .response_ips
                         .iter()
-                        .any(|ip| cidr_match(&c.ip_cidr, *ip)),
+                        .any(|ip| cidr_match(&c.ip_cidr, *ip) || c.ip_ranges.contains(*ip)),
             );
         }
         if !defer_ip && c.ip_is_private {

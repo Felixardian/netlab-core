@@ -307,6 +307,10 @@ pub(crate) fn parse_conditions(
         geoip: get_str_list(obj, "geoip"),
         geosite: get_str_list(obj, "geosite"),
         source_geoip: get_str_list(obj, "source_geoip"),
+        domain_set: None,
+        adguard_set: None,
+        ip_ranges: Default::default(),
+        source_ip_ranges: Default::default(),
     })
 }
 
