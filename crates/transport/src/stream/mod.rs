@@ -8,10 +8,13 @@
 //! empty: grpc/http "h2", httpupgrade "http/1.1", quic "h3"
 //! (transport NewClient SetNextProtos calls).
 //!
-//! Deviations (explicit): each dial opens a fresh HTTP/2 or QUIC
-//! connection (official grpc/http/quic transports pool one
-//! connection per outbound and multiplex streams over it);
-//! grpc keepalive ping is approximated with h2 PING frames.
+//! grpc/http (TLS) and quic dials pool one multiplexing
+//! session per pool key with single-flight establishment
+//! (`pool::SessionPool`, driven by the engine dial path like
+//! official per-outbound pooling); http without TLS is
+//! HTTP/1.1 and stays one connection per dial, as upstream.
+//! Deviations (explicit): grpc keepalive ping is approximated
+//! with h2 PING frames.
 //! WebSocket ping frames are answered with pong (RFC 6455
 //! §5.5.2, as gorilla/websocket does for official/meow-rs/
 //! clash-rs clients) and inbound frame length is capped.
@@ -178,8 +181,8 @@ mod grpc_http;
 #[allow(unused_imports)]
 use grpc_http::*;
 pub use grpc_http::{
-    grpc_frame, grpc_serve, grpc_unframe, grpc_wrap, http_serve, http_wrap, sanitize_h2_headers,
-    H2StreamHandler,
+    grpc_frame, grpc_serve, grpc_unframe, grpc_wrap, http_serve, http_target, http_wrap,
+    open_grpc_stream, open_http_h2_stream, sanitize_h2_headers, H2StreamHandler,
 };
 #[allow(unused_imports)]
 pub(crate) use grpc_http::{
@@ -187,7 +190,9 @@ pub(crate) use grpc_http::{
     h2_client_with_timeout, http_wrap_inner, spawn_h2_server_keepalive, MAX_GRPC_MESSAGE,
 };
 mod quic;
-pub use quic::quic_transport_dial;
+pub use quic::{open_quic_stream, quic_dial_connection, quic_transport_dial};
+pub mod pool;
+pub use pool::{OpenError, SessionPool, V2rayPool, V2raySession};
 
 use std::sync::Arc;
 
@@ -253,27 +258,7 @@ async fn wrap_tls_transport_inner(
             "xhttp h3 transport: requires UDP dial (engine path), not TCP layering",
         ));
     }
-    // Default ALPN per transport (official NewClient calls).
-    let mut tls_owned: Option<TlsOptions> = None;
-    if let (Some(t), Some(tr)) = (tls, transport) {
-        if t.enabled && t.alpn.is_empty() {
-            let default_alpn: &[&str] = match tr {
-                Transport::Grpc { .. } | Transport::Http { .. } => &["h2"],
-                Transport::HttpUpgrade { .. } | Transport::WebSocket { .. } => &["http/1.1"],
-                Transport::Quic => &["h3"],
-                // xhttp decided h2 with empty ALPN offers
-                // ["h2", "http/1.1"] (client.go); decided h1
-                // here means no TLS or ALPN ["http/1.1"], the
-                // latter never reaches the empty-ALPN branch.
-                Transport::XHttp(_) => &["h2", "http/1.1"],
-            };
-            if !default_alpn.is_empty() {
-                let mut cloned = t.clone();
-                cloned.alpn = default_alpn.iter().map(|s| s.to_string()).collect();
-                tls_owned = Some(cloned);
-            }
-        }
-    }
+    let tls_owned = prepare_transport_tls(tls, transport);
     let tls = tls_owned.as_ref().or(tls);
     let mut negotiated_alpn: Option<String> = None;
     if let Some(tls) = tls.filter(|t| t.enabled) {
@@ -291,9 +276,7 @@ async fn wrap_tls_transport_inner(
         check_transport_alpn(transport, negotiated_alpn.as_deref())?;
     }
     if let Some(transport) = transport {
-        let host = tls
-            .and_then(|t| t.server_name.clone())
-            .unwrap_or_else(|| server.to_string());
+        let host = transport_authority(tls, server);
         stream = match transport {
             Transport::WebSocket {
                 path,
@@ -368,6 +351,92 @@ async fn wrap_tls_transport_inner(
         };
     }
     Ok(stream)
+}
+
+/// TLS options with the transport's default ALPN filled in
+/// when the user configured none (official NewClient
+/// SetNextProtos calls). Returns an owned clone only when a
+/// default was applied.
+pub fn prepare_transport_tls(
+    tls: Option<&TlsOptions>,
+    transport: Option<&Transport>,
+) -> Option<TlsOptions> {
+    if let (Some(t), Some(tr)) = (tls, transport) {
+        if t.enabled && t.alpn.is_empty() {
+            let default_alpn: &[&str] = match tr {
+                Transport::Grpc { .. } | Transport::Http { .. } => &["h2"],
+                Transport::HttpUpgrade { .. } | Transport::WebSocket { .. } => &["http/1.1"],
+                Transport::Quic => &["h3"],
+                // xhttp decided h2 with empty ALPN offers
+                // ["h2", "http/1.1"] (client.go); decided h1
+                // here means no TLS or ALPN ["http/1.1"], the
+                // latter never reaches the empty-ALPN branch.
+                Transport::XHttp(_) => &["h2", "http/1.1"],
+            };
+            if !default_alpn.is_empty() {
+                let mut cloned = t.clone();
+                cloned.alpn = default_alpn.iter().map(|s| s.to_string()).collect();
+                return Some(cloned);
+            }
+        }
+    }
+    None
+}
+
+/// :authority / Host for a transport dial: TLS server name
+/// when configured, else the server address.
+pub fn transport_authority(tls: Option<&TlsOptions>, server: &str) -> String {
+    tls.and_then(|t| t.server_name.clone())
+        .unwrap_or_else(|| server.to_string())
+}
+
+/// Whether this transport dial multiplexes over a pooled h2
+/// session: grpc always (h2c included, grpc-go pools the
+/// ClientConn either way), http only with TLS (plaintext is
+/// HTTP/1.1, one connection per dial upstream too).
+pub fn poolable_h2(transport: Option<&Transport>, tls: Option<&TlsOptions>) -> bool {
+    match transport {
+        Some(Transport::Grpc { .. }) => true,
+        Some(Transport::Http { .. }) => tls.is_some_and(|t| t.enabled),
+        _ => false,
+    }
+}
+
+/// Establish one pooled h2 session over an already-dialed
+/// underlay stream: TLS wrap (default ALPN + negotiated-ALPN
+/// check, C-TR-1) then the h2 client handshake with the
+/// transport's keepalive parameters. The engine pools the
+/// returned `SendRequest` and opens one stream per dial via
+/// `open_grpc_stream` / `open_http_h2_stream`.
+pub async fn dial_h2_session(
+    mut stream: BoxStream,
+    tls: Option<&TlsOptions>,
+    transport: &Transport,
+    server: &str,
+) -> Result<h2::client::SendRequest<bytes::Bytes>, CoreError> {
+    let tls_owned = prepare_transport_tls(tls, Some(transport));
+    let tls = tls_owned.as_ref().or(tls);
+    let mut negotiated_alpn: Option<String> = None;
+    if let Some(tls) = tls.filter(|t| t.enabled) {
+        let (wrapped, alpn) = tls_wrap_alpn(stream, tls, server).await?;
+        stream = wrapped;
+        negotiated_alpn = alpn;
+    }
+    check_transport_alpn(transport, negotiated_alpn.as_deref())?;
+    let (idle_timeout, ping_timeout) = match transport {
+        Transport::Grpc {
+            idle_timeout,
+            ping_timeout,
+            ..
+        }
+        | Transport::Http {
+            idle_timeout,
+            ping_timeout,
+            ..
+        } => (idle_timeout.as_str(), ping_timeout.as_str()),
+        _ => return Err(msg("dial_h2_session: not an h2 transport")),
+    };
+    h2_client(stream, idle_timeout, ping_timeout).await
 }
 
 #[cfg(test)]

@@ -174,6 +174,7 @@ impl Engine {
             proto_cache: ProtoCacheState {
                 anytls_clients: Mutex::new(HashMap::new()),
                 mux_clients: Mutex::new(HashMap::new()),
+                v2ray_pools: Mutex::new(HashMap::new()),
                 vless_encryption: Mutex::new(HashMap::new()),
                 vless_decryption: Mutex::new(HashMap::new()),
                 ssh_clients: Mutex::new(HashMap::new()),

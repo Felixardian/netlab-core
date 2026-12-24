@@ -9,13 +9,35 @@ use tokio::io::AsyncWriteExt;
 /// transport/v2rayquic client: QUIC connection (ALPN h3 default),
 /// one bidirectional stream per dial. Called by the engine with a
 /// resolved server address since QUIC needs UDP, not the TCP
-/// stream. Pooling deviation: fresh connection per dial.
+/// stream. The engine pools the connection (single-flight
+/// establishment, one stream per dial) like official
+/// v2rayquic; this wrapper dials + opens in one step.
 pub async fn quic_transport_dial(
     addr: std::net::SocketAddr,
     tls: Option<&TlsOptions>,
     server: &str,
     packet: Option<adapter::PacketConn>,
 ) -> Result<BoxStream, CoreError> {
+    let (endpoint, connection) = quic_dial_connection(addr, tls, server, packet).await?;
+    let stream = open_quic_stream(&connection).await.map_err(|e| e.error)?;
+    // Keep the endpoint alive for the connection's lifetime
+    // (the pooled path keeps it in the pool instead).
+    let closed = connection.clone();
+    runtime::spawn_scoped(async move {
+        closed.closed().await;
+        drop(endpoint);
+    });
+    Ok(stream)
+}
+
+/// Establish the pooled QUIC connection (endpoint + connection
+/// handles are cheap clones kept by the pool).
+pub async fn quic_dial_connection(
+    addr: std::net::SocketAddr,
+    tls: Option<&TlsOptions>,
+    server: &str,
+    packet: Option<adapter::PacketConn>,
+) -> Result<(quinn::Endpoint, quinn::Connection), CoreError> {
     let mut tls = tls.cloned().unwrap_or_default();
     tls.enabled = true;
     if tls.alpn.is_empty() {
@@ -88,10 +110,19 @@ pub async fn quic_transport_dial(
     .await
     .map_err(|_| msg("quic transport: handshake timeout"))?
     .map_err(|e| msg(format!("quic transport connect: {e}")))?;
-    let (send, recv) = connection
-        .open_bi()
-        .await
-        .map_err(|e| msg(format!("quic transport open stream: {e}")))?;
+    Ok((endpoint, connection))
+}
+
+/// Open one bidirectional stream on a (possibly pooled) QUIC
+/// connection. Failure marks the session dead so the caller
+/// invalidates it and redials once.
+pub async fn open_quic_stream(
+    connection: &quinn::Connection,
+) -> Result<BoxStream, super::pool::OpenError> {
+    let (send, recv) = connection.open_bi().await.map_err(|e| {
+        super::pool::OpenError::dead(msg(format!("quic transport open stream: {e}")))
+    })?;
+    let connection = connection.clone();
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let mut send = send;
@@ -99,9 +130,9 @@ pub async fn quic_transport_dial(
     runtime::spawn_scoped(async move {
         let _ = tokio::io::copy(&mut app_rd, &mut send).await;
         let _ = send.finish();
-        // Keep endpoint/connection alive until upload ends.
+        // Keep the connection alive until upload ends (the
+        // pool owns the endpoint).
         drop(connection);
-        drop(endpoint);
     });
     runtime::spawn_scoped(async move {
         let _ = tokio::io::copy(&mut recv, &mut app_wr).await;

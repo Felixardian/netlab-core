@@ -4,6 +4,26 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// One acquired DoH connection for an exchange attempt.
+enum DohAcquired {
+    H1 {
+        stream: Box<DohStream>,
+        from_pool: bool,
+    },
+    H2 {
+        session: DohInFlight,
+        from_pool: bool,
+    },
+}
+
+impl DohAcquired {
+    fn is_from_pool(&self) -> bool {
+        match self {
+            DohAcquired::H1 { from_pool, .. } | DohAcquired::H2 { from_pool, .. } => *from_pool,
+        }
+    }
+}
+
 impl DnsRouter {
     pub async fn https_exchange(
         self: &Arc<Self>,
@@ -101,59 +121,18 @@ impl DnsRouter {
         // One retry on a fresh connection when a pooled
         // connection turns out stale (server closed it while
         // idle): the failure must not surface as a DNS error.
+        // HTTP/2 sessions are shared, not checked out: they
+        // stay in the pool while in use and concurrent queries
+        // multiplex streams over one session (Go
+        // http.Transport); only HTTP/1.1 keeps exclusive
+        // checkout. Establishment is single-flighted per pool
+        // key so a cold burst dials once.
+        let mut exclude_h2: Option<u64> = None;
         for attempt in 0..2 {
-            let pooled = if attempt == 0 {
-                let mut pool = self.dns_state.doh_pool.lock().unwrap();
-                pool.get_mut(&pool_key).and_then(|idle| {
-                    while let Some((since, stream)) = idle.pop() {
-                        if since.elapsed() < Duration::from_secs(60) {
-                            return Some(stream);
-                        }
-                    }
-                    None
-                })
-            } else {
-                None
-            };
-            let from_pool = pooled.is_some();
-            let mut conn = match pooled {
-                Some(conn) => conn,
-                None => {
-                    let stream = self.dial_remote(remote, 443, ctx).await?;
-                    // https.go NewHTTPS: ALPN h2 + http/1.1
-                    // only when the user configured none (D5).
-                    let (tls, alpn) = tokio::time::timeout(
-                        self.ctx_remaining(ctx)
-                            .saturating_sub(Duration::from_millis(50)),
-                        self.dns_tls_connect(stream, remote, &["h2", "http/1.1"]),
-                    )
-                    .await
-                    .map_err(|_| msg("dns: tls handshake timeout"))??;
-                    if alpn.as_deref() == Some("h2") {
-                        let (send, connection) = tokio::time::timeout(
-                            self.ctx_remaining(ctx),
-                            h2::client::handshake(tls),
-                        )
-                        .await
-                        .map_err(|_| msg("dns: https h2 handshake timeout"))?
-                        .map_err(|e| msg(format!("dns: https h2 handshake: {e}")))?;
-                        // Registered with the engine
-                        // TaskTracker (102 pattern): the pooled
-                        // driver outlives this exchange, so stop
-                        // must abort it instead of relying on
-                        // runtime shutdown. DohConn::drop still
-                        // aborts it when the pooled connection
-                        // is discarded or expires.
-                        let task = runtime::spawn_scoped(async move {
-                            let _ = connection.await;
-                        })
-                        .abort_handle();
-                        DohConn::H2 { send, task }
-                    } else {
-                        DohConn::H1(Box::new(tls))
-                    }
-                }
-            };
+            let acquired = self
+                .acquire_doh(&pool_key, remote, ctx, attempt > 0, exclude_h2)
+                .await?;
+            let from_pool = acquired.is_from_pool();
             // A pooled connection may be silently dead (detour
             // session rotated / NAT rebinding / network switch
             // while idle): the write is buffered and the read
@@ -180,11 +159,22 @@ impl DnsRouter {
                 }
                 None => ctx,
             };
+            let mut acquired = acquired;
             let round_trip = async {
-                match &mut conn {
-                    DohConn::H1(tls) => self.https_round_trip(tls, &request, attempt_ctx).await,
-                    DohConn::H2 { send, .. } => self
-                        .https_h2_round_trip(send, method, path, &host, headers, &body, attempt_ctx)
+                match &mut acquired {
+                    DohAcquired::H1 { stream, .. } => {
+                        self.https_round_trip(stream, &request, attempt_ctx).await
+                    }
+                    DohAcquired::H2 { session, .. } => self
+                        .https_h2_round_trip(
+                            session.0.send.clone(),
+                            method,
+                            path,
+                            &host,
+                            headers,
+                            &body,
+                            attempt_ctx,
+                        )
                         .await
                         .map(|message| (message, true)),
                 }
@@ -211,27 +201,58 @@ impl DnsRouter {
                     });
                     if !question_matches {
                         if from_pool && attempt == 0 {
+                            if let DohAcquired::H2 { session, .. } = &acquired {
+                                exclude_h2 = Some(session.0.id);
+                                self.evict_doh_h2(&pool_key, session.0.id);
+                            }
                             continue;
                         }
                         return Err(msg("dns: https response question does not match query"));
                     }
                     if reusable {
-                        let mut pool = self.dns_state.doh_pool.lock().unwrap();
-                        let idle = pool.entry(pool_key).or_default();
-                        if idle.len() < 4 {
-                            idle.push((Instant::now(), conn));
+                        if let DohAcquired::H1 { stream, .. } = acquired {
+                            let mut pool = self.dns_state.doh_pool.lock().unwrap();
+                            let idle = pool.entry(pool_key).or_default();
+                            if idle.len() < 4 {
+                                idle.push((Instant::now(), stream));
+                            }
                         }
+                        // H2: already pooled at establishment.
                     }
                     return Ok(message);
                 }
                 Err(error) => {
-                    if from_pool && attempt == 0 {
-                        // A pooled connection that stalls (not a
-                        // clean idle close) means the detour
-                        // path died: drain the rest of the pool
-                        // so each query does not burn one; the
-                        // fresh retry dials again.
-                        if error_class(&error.to_string()) == "timeout" {
+                    let is_timeout = error_class(&error.to_string()) == "timeout";
+                    // Decide whether the shared h2 session is
+                    // evicted: a fresh session that failed, or a
+                    // clean transport error (GOAWAY/reset), is
+                    // dead for everyone; a mere stall only
+                    // evicts when this query is the sole user,
+                    // so one slow query cannot tear down a
+                    // session serving others.
+                    let mut evicted = false;
+                    if let DohAcquired::H2 { session, .. } = &acquired {
+                        let sole_user = session
+                            .0
+                            .in_flight
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            <= 1;
+                        if !from_pool || !is_timeout || sole_user {
+                            exclude_h2 = Some(session.0.id);
+                            self.evict_doh_h2(&pool_key, session.0.id);
+                            evicted = true;
+                        }
+                    }
+                    if from_pool
+                        && attempt == 0
+                        && (evicted || matches!(acquired, DohAcquired::H1 { .. }))
+                    {
+                        // A pooled h1 connection that stalls
+                        // (not a clean idle close) means the
+                        // detour path died: drain the rest of
+                        // the pool so each query does not burn
+                        // one; the fresh retry dials again.
+                        if is_timeout && matches!(acquired, DohAcquired::H1 { .. }) {
                             self.dns_state.doh_pool.lock().unwrap().remove(&pool_key);
                         }
                         continue;
@@ -243,12 +264,150 @@ impl DnsRouter {
         Err(msg("dns: https exchange failed"))
     }
 
+    /// Check out a DoH connection: shared h2 session clone
+    /// first, then an idle h1 stream (unless `skip_h1`, the
+    /// fresh-retry path), else single-flight establishment
+    /// under the per-key gate (followers re-check the pools
+    /// after the leader dials and reuse its h2 session).
+    /// `exclude_h2` keeps a retry off the session it just
+    /// evicted if a concurrent query reinserted it.
+    async fn acquire_doh(
+        self: &Arc<Self>,
+        pool_key: &str,
+        remote: &RemoteDns,
+        ctx: &QueryCtx<'_>,
+        skip_h1: bool,
+        exclude_h2: Option<u64>,
+    ) -> Result<DohAcquired, CoreError> {
+        if let Some(session) = self.doh_h2_checkout(pool_key, exclude_h2) {
+            return Ok(DohAcquired::H2 {
+                session: DohInFlight::new(session),
+                from_pool: true,
+            });
+        }
+        if !skip_h1 {
+            if let Some(stream) = self.doh_h1_checkout(pool_key) {
+                return Ok(DohAcquired::H1 {
+                    stream,
+                    from_pool: true,
+                });
+            }
+        }
+        let gate = self
+            .dns_state
+            .doh_gates
+            .lock()
+            .unwrap()
+            .entry(pool_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = tokio::time::timeout(self.ctx_remaining(ctx), gate.lock())
+            .await
+            .map_err(|_| msg("dns: https timeout"))?;
+        // Leader may have established a shared h2 session (or
+        // returned an h1 stream) while we waited.
+        if let Some(session) = self.doh_h2_checkout(pool_key, exclude_h2) {
+            return Ok(DohAcquired::H2 {
+                session: DohInFlight::new(session),
+                from_pool: true,
+            });
+        }
+        if !skip_h1 {
+            if let Some(stream) = self.doh_h1_checkout(pool_key) {
+                return Ok(DohAcquired::H1 {
+                    stream,
+                    from_pool: true,
+                });
+            }
+        }
+        let stream = self.dial_remote(remote, 443, ctx).await?;
+        // https.go NewHTTPS: ALPN h2 + http/1.1 only when the
+        // user configured none (D5).
+        let (tls, alpn) = tokio::time::timeout(
+            self.ctx_remaining(ctx)
+                .saturating_sub(Duration::from_millis(50)),
+            self.dns_tls_connect(stream, remote, &["h2", "http/1.1"]),
+        )
+        .await
+        .map_err(|_| msg("dns: tls handshake timeout"))??;
+        if alpn.as_deref() == Some("h2") {
+            let (send, connection) =
+                tokio::time::timeout(self.ctx_remaining(ctx), h2::client::handshake(tls))
+                    .await
+                    .map_err(|_| msg("dns: https h2 handshake timeout"))?
+                    .map_err(|e| msg(format!("dns: https h2 handshake: {e}")))?;
+            // Registered with the engine TaskTracker (102
+            // pattern): the pooled driver outlives this
+            // exchange, so stop must abort it instead of
+            // relying on runtime shutdown. DohH2Session::drop
+            // still aborts it when evicted/expired.
+            let task = runtime::spawn_scoped(async move {
+                let _ = connection.await;
+            })
+            .abort_handle();
+            let session = DohH2Session::new(send, task);
+            // Insert before releasing the gate so followers
+            // multiplex over this session.
+            self.dns_state
+                .doh_h2_pool
+                .lock()
+                .unwrap()
+                .insert(pool_key.to_string(), session.clone());
+            Ok(DohAcquired::H2 {
+                session: DohInFlight::new(session),
+                from_pool: false,
+            })
+        } else {
+            Ok(DohAcquired::H1 {
+                stream: Box::new(tls),
+                from_pool: false,
+            })
+        }
+    }
+
+    fn doh_h2_checkout(
+        &self,
+        pool_key: &str,
+        exclude_h2: Option<u64>,
+    ) -> Option<Arc<DohH2Session>> {
+        let mut pool = self.dns_state.doh_h2_pool.lock().unwrap();
+        match pool.get(pool_key) {
+            Some(session) if Some(session.id) != exclude_h2 && !session.idle_expired() => {
+                Some(session.clone())
+            }
+            Some(session) if session.idle_expired() => {
+                pool.remove(pool_key);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn doh_h1_checkout(&self, pool_key: &str) -> Option<Box<DohStream>> {
+        let mut pool = self.dns_state.doh_pool.lock().unwrap();
+        pool.get_mut(pool_key).and_then(|idle| {
+            while let Some((since, stream)) = idle.pop() {
+                if since.elapsed() < Duration::from_secs(60) {
+                    return Some(stream);
+                }
+            }
+            None
+        })
+    }
+
+    fn evict_doh_h2(&self, pool_key: &str, id: u64) {
+        let mut pool = self.dns_state.doh_h2_pool.lock().unwrap();
+        if pool.get(pool_key).is_some_and(|session| session.id == id) {
+            pool.remove(pool_key);
+        }
+    }
+
     /// One HTTP/2 request/response on a DoH session
     /// (https.go over the Go transport's h2 path).
     #[allow(clippy::too_many_arguments)]
     pub async fn https_h2_round_trip(
         self: &Arc<Self>,
-        send: &mut h2::client::SendRequest<bytes::Bytes>,
+        send: h2::client::SendRequest<bytes::Bytes>,
         method: &str,
         path: &str,
         host: &str,
@@ -278,7 +437,6 @@ impl DnsRouter {
             .map_err(|e| msg(format!("dns: https request: {e}")))?;
         let exchange = async {
             let mut ready = send
-                .clone()
                 .ready()
                 .await
                 .map_err(|e| msg(format!("dns: https h2 ready: {e}")))?;
