@@ -49,10 +49,22 @@ pub(crate) fn cache_registry_key(path: &str) -> String {
     normalized.to_string_lossy().into_owned()
 }
 
+/// FakeIP pending batch: flush immediately once this many
+/// new allocations are queued; below it the flush loop
+/// waits one batch window (flush_interval when configured,
+/// else FAKEIP_BATCH_WINDOW) so a burst of allocations
+/// lands in one commit instead of one whole-DB commit +
+/// fsync per query.
+pub(crate) const FAKEIP_BATCH_ENTRIES: usize = 128;
+pub(crate) const FAKEIP_BATCH_WINDOW: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub(crate) struct PendingWrites {
     pub(crate) dns_cache: HashMap<DnsCacheKey3, Vec<u8>>,
     pub(crate) rdrc: HashMap<DnsCacheKey3, u64>,
+    /// Newly allocated fakeip mappings only, keyed by
+    /// (domain, is_v6); hits never enter this queue.
+    pub(crate) fakeip: HashMap<(String, bool), std::net::IpAddr>,
     pub(crate) count: usize,
     pub(crate) size: i64,
 }
@@ -60,6 +72,16 @@ pub(crate) struct PendingWrites {
 pub(crate) struct CacheState {
     pub(crate) root: crate::bbolt::Bucket,
     pub(crate) txid: u64,
+    /// Root generation: bumped by every save attempt
+    /// (save_locked / flush apply) under the state lock.
+    /// The batched flush clones the root, drops the state
+    /// lock and commits outside it; the generation tells
+    /// it whether a newer root already committed (its
+    /// snapshot is then redundant) or superseded it
+    /// (re-snapshot instead of overwriting newer state).
+    pub(crate) root_gen: u64,
+    /// Highest root generation known persisted.
+    pub(crate) committed_gen: u64,
     pub(crate) pending: PendingWrites,
     pub(crate) writing: Option<PendingWrites>,
     /// FakeIP ranges from config (base, prefix, is_v6) for
@@ -101,6 +123,13 @@ pub struct CacheFile {
     pub(crate) state: Mutex<CacheState>,
     /// Serializes flush() like official flushAccess.
     pub(crate) flush_lock: Mutex<()>,
+    /// Serializes whole-DB commits (plan + apply + fsync).
+    /// Lock order: state -> commit for the synchronous
+    /// save_locked paths; flush() never holds the state
+    /// lock while waiting on this (it snapshots, drops
+    /// state, then commits), so a query-path enqueue only
+    /// ever waits on the brief state lock, never on fsync.
+    pub(crate) commit_lock: Mutex<()>,
     /// Wakeup for the pending flush loop (buffer full or
     /// flush_interval timer armed by the first pending entry).
     pub(crate) flush_notify: Arc<tokio::sync::Notify>,

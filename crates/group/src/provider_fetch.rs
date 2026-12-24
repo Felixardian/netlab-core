@@ -32,9 +32,12 @@ use crate::provider::{ProviderCancel, ProviderState, SubscriptionInfo};
 use http_client::parse_subscription_info;
 
 impl GroupManager {
-    /// Start providers: inline already loaded at construction; local
-    /// initial load and remote initial fetch fail start on error
-    /// (unless a cache file loaded), then background loops run.
+    /// Start providers: inline already loaded at construction;
+    /// local initial load fails start on error, remote initial
+    /// loads run concurrently and are non-fatal (startup waits
+    /// at most 5s, then cached/empty nodes serve while the
+    /// fetch retries in the background; see provider.rs module
+    /// note), then background loops run.
     pub async fn start_providers(self: &Arc<Self>) -> Result<(), CoreError> {
         self.scoped(Box::pin(self.start_providers_entry())).await
     }
@@ -67,11 +70,40 @@ impl GroupManager {
         if let Some(error) = self.provider_load_error.lock().unwrap().clone() {
             return Err(msg(error));
         }
-        // Providers start sequentially (manager.go Start
-        // iterates in order); an uncached remote provider's
-        // initial fetch is synchronous and fatal (remote.go
-        // StartContext).
-        for provider in self.host().providers() {
+        let providers = self.host().providers();
+        // Config errors stay fatal and are checked before
+        // spawning anything, so a bad entry cannot leave
+        // earlier providers' loops running behind a failed
+        // start. A dead subscription is not a config error:
+        // see the remote initial load below.
+        for provider in &providers {
+            if let ProviderKind::Remote {
+                path, initial_path, ..
+            } = &provider.kind
+            {
+                if path.is_some() && initial_path.is_some() {
+                    return Err(msg("provider path and initial_path are mutually exclusive"));
+                }
+                if initial_path.is_some() && !self.host().cache_file_exists() {
+                    return Err(msg("provider initial_path requires cache_file"));
+                }
+            }
+        }
+        // All providers initial-load concurrently: sequential
+        // starts stacked one subscription stall (up to the
+        // 60s fetch bound) per remote provider before
+        // inbounds bound. Startup waits at most
+        // initial_wait (5s, provider.rs module note) for
+        // remote first attempts to settle; a slower fetch
+        // keeps running in the background and a failed one
+        // retries with backoff, starting with cached/empty
+        // nodes instead of killing startup. Local initial
+        // load errors stay fatal (lcoal.go) and are awaited
+        // in full.
+        let deadline = tokio::time::Instant::now() + provider_initial_wait();
+        let mut local_joins = Vec::new();
+        let mut remote_settled = Vec::new();
+        for provider in providers {
             match &provider.kind {
                 ProviderKind::Inline { health_check, .. } => {
                     self.spawn_health_loop(provider.tag.clone(), health_check.clone());
@@ -81,158 +113,298 @@ impl GroupManager {
                     health_check,
                     overrides,
                 } => {
-                    self.load_local_provider(&provider.tag, path, overrides, false)?;
-                    self.spawn_local_watcher(provider.tag.clone(), path.clone(), overrides.clone());
-                    self.spawn_health_loop(provider.tag.clone(), health_check.clone());
+                    let manager = self.clone();
+                    // Hold the host strong for the load, as the
+                    // former sequential start did.
+                    let host = self.host();
+                    let tag = provider.tag.clone();
+                    let path = path.clone();
+                    let health_check = health_check.clone();
+                    let overrides = overrides.clone();
+                    local_joins.push(runtime::spawn_scoped(async move {
+                        let _host = host;
+                        manager.load_local_provider(&tag, &path, &overrides, false)?;
+                        manager.spawn_local_watcher(tag.clone(), path, overrides);
+                        manager.spawn_health_loop(tag, health_check);
+                        Ok::<(), CoreError>(())
+                    }));
                 }
-                ProviderKind::Remote {
-                    url,
-                    path,
-                    initial_path,
-                    update_interval,
-                    health_check,
-                    ..
-                } => {
-                    if path.is_some() && initial_path.is_some() {
-                        return Err(msg("provider path and initial_path are mutually exclusive"));
-                    }
-                    if initial_path.is_some() && !self.host().cache_file_exists() {
-                        return Err(msg("provider initial_path requires cache_file"));
-                    }
-                    // remote.go loadCacheFile: a URL-hash mismatch
-                    // returns not-loaded immediately — neither the
-                    // cache_file record nor the path cache file may
-                    // be loaded, the subscription is refetched.
-                    // (Loading the path file anyway kept the old
-                    // subscription's nodes after a URL change.)
-                    let url_hash = common::sha256_hash(url.as_bytes());
-                    let saved_raw = self.host().cache_load_subscription(&provider.tag);
-                    let url_mismatch = saved_raw.as_ref().is_some_and(|saved| {
-                        !saved.url_hash.is_empty() && saved.url_hash != url_hash
-                    });
-                    if url_mismatch {
-                        self.log_tagged(
-                            common::LogLevel::Info, &self.host().provider_log_tag(&provider.tag),
-                            "cached outbound provider was downloaded from another URL, will refetch",
-                        );
-                    }
-                    let saved = if url_mismatch { None } else { saved_raw };
-                    // remote.go loadCacheFile trusts the cache
-                    // record / path file as-is (only a URL-hash
-                    // mismatch refetches).
-                    let mut loaded_from_cache = false;
-                    let mut cache_is_raw = false;
-                    if url_mismatch {
-                        // Refetch below; do not touch any cache.
-                    } else if let Some(cache_path) = path {
-                        if let Ok(content) = std::fs::read_to_string(cache_path) {
-                            let valid = match &saved {
-                                Some(saved) => common::md5_hash(content.as_bytes()) == saved.hash,
-                                None => true,
-                            };
-                            if !valid {
-                                self.log_tagged(
-                                    common::LogLevel::Warn,
-                                    &self.host().provider_log_tag(&provider.tag),
-                                    "load outbound provider cache file failed: validation failed",
-                                );
-                            } else {
-                                match self.load_cached_remote(&provider.tag, &content) {
-                                    Ok(is_raw) => {
-                                        loaded_from_cache = true;
-                                        cache_is_raw = is_raw;
-                                    }
-                                    Err(error) => self.log_tagged(
-                                        common::LogLevel::Warn, &self.host().provider_log_tag(&provider.tag),
-                                        format!("restore cached outbound provider, will refetch: {error}"),
-                                    ),
-                                }
-                            }
-                        }
-                    } else if let Some(saved) = &saved {
-                        if !saved.content.is_empty() {
-                            let content = String::from_utf8_lossy(&saved.content).into_owned();
-                            match self.load_cached_remote(&provider.tag, &content) {
-                                Ok(is_raw) => {
-                                    loaded_from_cache = true;
-                                    cache_is_raw = is_raw;
-                                }
-                                Err(error) => self.log_tagged(
-                                    common::LogLevel::Warn,
-                                    &self.host().provider_log_tag(&provider.tag),
-                                    format!(
-                                        "restore cached outbound provider, will refetch: {error}"
-                                    ),
-                                ),
-                            }
-                        }
-                    }
-                    if loaded_from_cache {
-                        // remote.go: raw cache restores
-                        // lastUpdated/lastEtag; legacy processed
-                        // cache zeroes both (unconditional refresh).
-                        let mut states = self.providers_state.lock().unwrap();
-                        let state = states.entry(provider.tag.clone()).or_default();
-                        if cache_is_raw {
-                            if let Some(saved) = &saved {
-                                state.etag = saved.last_etag.clone();
-                                if saved.last_updated_unix > 0 {
-                                    state.updated_at = Some(
-                                        SystemTime::UNIX_EPOCH
-                                            + Duration::from_secs(saved.last_updated_unix as u64),
-                                    );
-                                }
-                            }
-                            if state.updated_at.is_none() {
-                                if let Some(cache_path) = path {
-                                    state.updated_at = std::fs::metadata(cache_path)
-                                        .and_then(|m| m.modified())
-                                        .ok();
-                                }
-                            }
-                        } else {
-                            state.etag = String::new();
-                            state.updated_at = None;
-                        }
-                    } else if let Some(seed) = initial_path {
-                        match std::fs::read_to_string(seed)
-                            .map_err(|e| e.to_string())
-                            .and_then(|content| {
-                                self.load_cached_remote(&provider.tag, &content)
-                                    .map_err(|e| e.to_string())
-                            }) {
-                            Ok(_) => {
-                                loaded_from_cache = true;
-                                // loadInitialPath leaves lastUpdated
-                                // zero: loopUpdate refreshes
-                                // immediately.
-                                let mut states = self.providers_state.lock().unwrap();
-                                states.entry(provider.tag.clone()).or_default().updated_at = None;
-                            }
-                            Err(error) => {
-                                self.log_tagged(
-                                    common::LogLevel::Warn,
-                                    &self.host().provider_log_tag(&provider.tag),
-                                    format!("load outbound provider initial path failed: {error}"),
-                                );
-                            }
-                        }
-                    }
-                    if !loaded_from_cache {
-                        // remote.go StartContext: initial fetch
-                        // error is fatal.
-                        self.fetch_remote(&provider.tag, true).await.map_err(|e| {
-                            msg(format!("initial outbound provider: {}: {e}", provider.tag))
-                        })?;
-                    }
-                    if let Some(interval) = normalize_update_interval(update_interval.as_deref()) {
-                        self.spawn_remote_update_loop(provider.tag.clone(), interval);
-                    }
-                    self.spawn_health_loop(provider.tag.clone(), health_check.clone());
+                ProviderKind::Remote { .. } => {
+                    let manager = self.clone();
+                    let host = self.host();
+                    let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
+                    remote_settled.push(settled_rx);
+                    // Registered so close_providers_joined
+                    // cancels/joins a fetch still running past
+                    // the startup wait (and the retry loop).
+                    self.register_provider_task(runtime::spawn_scoped(async move {
+                        manager
+                            .start_remote_provider_initial(provider, host, settled_tx)
+                            .await;
+                    }));
                 }
             }
         }
+        let mut first_error: Option<CoreError> = None;
+        for join in local_joins {
+            match join.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(msg(format!("initial local provider task: {error}")));
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        for settled in remote_settled {
+            // Err = task ended without signalling (panic /
+            // cancel): settled either way, do not hang.
+            if tokio::time::timeout_at(deadline, settled).await.is_err() {
+                self.log_tagged(
+                    common::LogLevel::Warn,
+                    "outbound/provider",
+                    "initial outbound provider fetch still running after startup wait; continuing in background",
+                );
+                break;
+            }
+        }
         Ok(())
+    }
+
+    /// One remote provider's initial load, running
+    /// concurrently with the others. `settled` fires when
+    /// the first attempt resolves (cache/initial_path
+    /// loaded, fetch succeeded, or fetch failed and the
+    /// background retry takes over) so startup can stop
+    /// waiting; the task itself continues past that point
+    /// when startup already returned.
+    pub(crate) async fn start_remote_provider_initial(
+        self: &Arc<Self>,
+        provider: common::Provider,
+        host: Arc<dyn crate::host::GroupHost>,
+        settled: tokio::sync::oneshot::Sender<()>,
+    ) {
+        let mut settled = Some(settled);
+        let settle = |settled: &mut Option<tokio::sync::oneshot::Sender<()>>| {
+            if let Some(tx) = settled.take() {
+                let _ = tx.send(());
+            }
+        };
+        let ProviderKind::Remote {
+            url,
+            path,
+            initial_path,
+            update_interval,
+            health_check,
+            ..
+        } = &provider.kind
+        else {
+            settle(&mut settled);
+            return;
+        };
+        let tag = &provider.tag;
+        // remote.go loadCacheFile: a URL-hash mismatch
+        // returns not-loaded immediately — neither the
+        // cache_file record nor the path cache file may
+        // be loaded, the subscription is refetched.
+        // (Loading the path file anyway kept the old
+        // subscription's nodes after a URL change.)
+        let url_hash = common::sha256_hash(url.as_bytes());
+        let saved_raw = self.host().cache_load_subscription(tag);
+        let url_mismatch = saved_raw
+            .as_ref()
+            .is_some_and(|saved| !saved.url_hash.is_empty() && saved.url_hash != url_hash);
+        if url_mismatch {
+            self.log_tagged(
+                common::LogLevel::Info,
+                &self.host().provider_log_tag(tag),
+                "cached outbound provider was downloaded from another URL, will refetch",
+            );
+        }
+        let saved = if url_mismatch { None } else { saved_raw };
+        // remote.go loadCacheFile trusts the cache
+        // record / path file as-is (only a URL-hash
+        // mismatch refetches).
+        let mut loaded_from_cache = false;
+        let mut cache_is_raw = false;
+        if url_mismatch {
+            // Refetch below; do not touch any cache.
+        } else if let Some(cache_path) = path {
+            if let Ok(content) = std::fs::read_to_string(cache_path) {
+                let valid = match &saved {
+                    Some(saved) => common::md5_hash(content.as_bytes()) == saved.hash,
+                    None => true,
+                };
+                if !valid {
+                    self.log_tagged(
+                        common::LogLevel::Warn,
+                        &self.host().provider_log_tag(tag),
+                        "load outbound provider cache file failed: validation failed",
+                    );
+                } else {
+                    match self.load_cached_remote(tag, &content) {
+                        Ok(is_raw) => {
+                            loaded_from_cache = true;
+                            cache_is_raw = is_raw;
+                        }
+                        Err(error) => self.log_tagged(
+                            common::LogLevel::Warn,
+                            &self.host().provider_log_tag(tag),
+                            format!("restore cached outbound provider, will refetch: {error}"),
+                        ),
+                    }
+                }
+            }
+        } else if let Some(saved) = &saved {
+            if !saved.content.is_empty() {
+                let content = String::from_utf8_lossy(&saved.content).into_owned();
+                match self.load_cached_remote(tag, &content) {
+                    Ok(is_raw) => {
+                        loaded_from_cache = true;
+                        cache_is_raw = is_raw;
+                    }
+                    Err(error) => self.log_tagged(
+                        common::LogLevel::Warn,
+                        &self.host().provider_log_tag(tag),
+                        format!("restore cached outbound provider, will refetch: {error}"),
+                    ),
+                }
+            }
+        }
+        if loaded_from_cache {
+            // remote.go: raw cache restores
+            // lastUpdated/lastEtag; legacy processed
+            // cache zeroes both (unconditional refresh).
+            let mut states = self.providers_state.lock().unwrap();
+            let state = states.entry(tag.clone()).or_default();
+            if cache_is_raw {
+                if let Some(saved) = &saved {
+                    state.etag = saved.last_etag.clone();
+                    if saved.last_updated_unix > 0 {
+                        state.updated_at = Some(
+                            SystemTime::UNIX_EPOCH
+                                + Duration::from_secs(saved.last_updated_unix as u64),
+                        );
+                    }
+                }
+                if state.updated_at.is_none() {
+                    if let Some(cache_path) = path {
+                        state.updated_at = std::fs::metadata(cache_path)
+                            .and_then(|m| m.modified())
+                            .ok();
+                    }
+                }
+            } else {
+                state.etag = String::new();
+                state.updated_at = None;
+            }
+        } else if let Some(seed) = initial_path {
+            match std::fs::read_to_string(seed)
+                .map_err(|e| e.to_string())
+                .and_then(|content| {
+                    self.load_cached_remote(tag, &content)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(_) => {
+                    loaded_from_cache = true;
+                    // loadInitialPath leaves lastUpdated
+                    // zero: loopUpdate refreshes
+                    // immediately.
+                    let mut states = self.providers_state.lock().unwrap();
+                    states.entry(tag.clone()).or_default().updated_at = None;
+                }
+                Err(error) => {
+                    self.log_tagged(
+                        common::LogLevel::Warn,
+                        &self.host().provider_log_tag(tag),
+                        format!("load outbound provider initial path failed: {error}"),
+                    );
+                }
+            }
+        }
+        if !loaded_from_cache {
+            // Deviation from remote.go StartContext (module
+            // note): the initial fetch is non-fatal. A
+            // dead/old subscription link must not kill the
+            // whole startup; retry in the background with
+            // backoff until the first success, then the
+            // normal update loop takes over.
+            if let Err(error) = self.fetch_remote(tag, true).await {
+                if self.providers_cancel_token().is_cancelled() {
+                    settle(&mut settled);
+                    return;
+                }
+                self.log_tagged(
+                    common::LogLevel::Error,
+                    &self.host().provider_log_tag(tag),
+                    format!(
+                        "initial outbound provider: {tag}: {error}; starting with empty nodes, retrying in background"
+                    ),
+                );
+                settle(&mut settled);
+                // Release the strong host before the
+                // unbounded retry: holding it would keep a
+                // dropped engine alive behind a dead
+                // subscription. Each attempt re-acquires it
+                // weak and exits when the engine is gone.
+                drop(host);
+                let cancel = self.providers_cancel_token();
+                let mut backoff = Duration::from_secs(10);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    let Some(_host) = self.host_opt() else {
+                        return;
+                    };
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    match self.fetch_remote(tag, true).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            self.log_tagged(
+                                common::LogLevel::Error,
+                                &self.host().provider_log_tag(tag),
+                                format!(
+                                    "initial outbound provider retry: {tag}: {error}; next retry in {backoff:?}"
+                                ),
+                            );
+                            backoff = (backoff * 2).min(Duration::from_secs(300));
+                        }
+                    }
+                }
+                // Host strong reference was dropped above;
+                // loops below only need the manager (they
+                // hold it weak and check host_opt).
+                if let Some(interval) = normalize_update_interval(update_interval.as_deref()) {
+                    self.spawn_remote_update_loop(tag.clone(), interval);
+                }
+                self.spawn_health_loop(tag.clone(), health_check.clone());
+                return;
+            }
+        }
+        settle(&mut settled);
+        if self.providers_cancel_token().is_cancelled() {
+            return;
+        }
+        if let Some(interval) = normalize_update_interval(update_interval.as_deref()) {
+            self.spawn_remote_update_loop(tag.clone(), interval);
+        }
+        self.spawn_health_loop(tag.clone(), health_check.clone());
     }
 
     pub(crate) fn load_cached_remote(&self, tag: &str, content: &str) -> Result<bool, CoreError> {
@@ -520,7 +692,9 @@ impl GroupManager {
         // exchange has no overall deadline. The bound matches
         // reF1nd-testing remote.go defaultProviderFetchTimeout
         // (60s); prism.11's 10s bound made slow-but-alive
-        // subscriptions fail initial fetch and kill startup.
+        // subscriptions fail initial fetch. Initial failure
+        // is non-fatal now, but the bound still caps how long
+        // one attempt holds the updating mark.
         struct UpdatingGuard<'a> {
             manager: &'a GroupManager,
             tag: &'a str,
@@ -803,4 +977,17 @@ pub(crate) fn health_interval(health_check: &HealthCheck) -> Duration {
         .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(600));
     interval.max(Duration::from_secs(60))
+}
+
+/// Startup wait for remote providers' first attempt
+/// (provider.rs module note: at most 5s, then startup
+/// proceeds and the fetch/retry continues in background).
+/// Test hook only: shorten the wait in regression tests,
+/// like SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS.
+pub(crate) fn provider_initial_wait() -> Duration {
+    std::env::var("SING_BOX_PROVIDER_INITIAL_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(5))
 }

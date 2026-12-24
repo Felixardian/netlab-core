@@ -5,52 +5,141 @@
 use super::*;
 
 impl CacheFile {
-    /// pending.go Flush: write pending dns/rdrc entries;
-    /// on failure they return to pending.
+    /// pending.go Flush: apply pending dns/rdrc/fakeip
+    /// entries to the root, then commit. The root is
+    /// cloned under the state lock and the whole-DB
+    /// formatting + commit + fsync runs outside it (under
+    /// commit_lock), so query-path enqueues never wait on
+    /// disk. On failure entries return to pending.
     pub fn flush(&self) {
         let _flush_guard = self.flush_lock.lock().unwrap();
+        let (writing, mut snapshot_root, mut gen, mut last_written) = {
+            let mut state = self.state.lock().unwrap();
+            if state.pending.count == 0 {
+                return;
+            }
+            let writing = std::mem::take(&mut state.pending);
+            for (key, value) in &writing.dns_cache {
+                let (transport, qname, qtype) = key;
+                self.create_bucket(&mut state.root, BUCKET_DNS_CACHE)
+                    .bucket_mut(transport.as_bytes())
+                    .put(dns_cache_key_bytes(qname, *qtype), value.clone());
+            }
+            for (key, expire) in &writing.rdrc {
+                let (transport, qname, qtype) = key;
+                self.create_bucket(&mut state.root, BUCKET_RDRC)
+                    .bucket_mut(transport.as_bytes())
+                    .put(
+                        dns_cache_key_bytes(qname, *qtype),
+                        expire.to_be_bytes().to_vec(),
+                    );
+            }
+            if !writing.fakeip.is_empty() {
+                for ((domain, _is_v6), ip) in &writing.fakeip {
+                    put_fakeip(&mut state.root, *ip, domain);
+                }
+                let metadata = Self::fakeip_metadata_bytes(&state);
+                state
+                    .root
+                    .bucket_mut(BUCKET_FAKEIP)
+                    .put(KEY_FAKEIP_METADATA.to_vec(), metadata);
+            }
+            state.root_gen += 1;
+            let gen = state.root_gen;
+            let last_written = state.last_written;
+            (writing, state.root.clone(), gen, last_written)
+        };
+        // Commit outside the state lock, reconciling with
+        // synchronous saves that raced us: commit_lock
+        // serializes commits, root_gen/committed_gen say
+        // whether our snapshot is current, already
+        // persisted by a newer save, or superseded by a
+        // newer root whose save failed (commit that one
+        // instead of overwriting it with our snapshot).
+        let outcome = loop {
+            let _commit_guard = self.commit_lock.lock().unwrap();
+            // Never block on the state lock while holding
+            // commit_lock: a synchronous save holds state
+            // and waits for commit_lock, so blocking here
+            // deadlocks. Release and retry instead; that
+            // save then commits and the generation check
+            // below settles who persists what.
+            let state = match self.state.try_lock() {
+                Ok(state) => state,
+                Err(_) => {
+                    drop(_commit_guard);
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+            };
+            if state.committed_gen >= gen {
+                // A newer (or equal) root already persisted,
+                // including these entries unless a clear
+                // intentionally removed them.
+                return;
+            }
+            if state.root_gen != gen {
+                snapshot_root = state.root.clone();
+                gen = state.root_gen;
+                last_written = state.last_written;
+            }
+            drop(state);
+            match self.commit_snapshot(&snapshot_root, last_written) {
+                Ok(outcome) => break outcome,
+                Err(e) => {
+                    self.logger.log_tagged(
+                        LogLevel::Warn,
+                        "cache-file",
+                        format!("save cache: {e}"),
+                    );
+                    drop(_commit_guard);
+                    self.requeue_pending(writing);
+                    return;
+                }
+            }
+        };
         let mut state = self.state.lock().unwrap();
-        if state.pending.count == 0 {
-            return;
+        if outcome.corrupted && state.root_gen == gen {
+            state.root = crate::bbolt::Bucket::default();
+            state.pending = PendingWrites::default();
+            state.writing = None;
         }
-        let writing = std::mem::take(&mut state.pending);
-        for (key, value) in &writing.dns_cache {
-            let (transport, qname, qtype) = key;
-            self.create_bucket(&mut state.root, BUCKET_DNS_CACHE)
-                .bucket_mut(transport.as_bytes())
-                .put(dns_cache_key_bytes(qname, *qtype), value.clone());
+        if state.committed_gen < gen {
+            state.txid = outcome.txid;
+            state.last_written = Some(outcome.fingerprint);
+            state.committed_gen = gen;
         }
-        for (key, expire) in &writing.rdrc {
-            let (transport, qname, qtype) = key;
-            self.create_bucket(&mut state.root, BUCKET_RDRC)
-                .bucket_mut(transport.as_bytes())
-                .put(
-                    dns_cache_key_bytes(qname, *qtype),
-                    expire.to_be_bytes().to_vec(),
-                );
+    }
+
+    /// Entries go back to pending after a failed flush
+    /// (pending.go Flush), skipping any a newer enqueue
+    /// already replaced.
+    fn requeue_pending(&self, writing: PendingWrites) {
+        let mut state = self.state.lock().unwrap();
+        let was_empty = state.pending.count == 0;
+        for (key, entry) in writing.dns_cache {
+            if !state.pending.dns_cache.contains_key(&key) {
+                state.pending.size += (key.1.len() + entry.len()) as i64;
+                state.pending.count += 1;
+                state.pending.dns_cache.insert(key, entry);
+            }
         }
-        if let Err(e) = self.save_locked(&mut state) {
-            self.logger
-                .log_tagged(LogLevel::Warn, "cache-file", format!("save cache: {e}"));
-            // Entries go back to pending (pending.go Flush).
-            let was_empty = state.pending.count == 0;
-            for (key, entry) in writing.dns_cache {
-                if !state.pending.dns_cache.contains_key(&key) {
-                    state.pending.size += (key.1.len() + entry.len()) as i64;
-                    state.pending.count += 1;
-                    state.pending.dns_cache.insert(key, entry);
-                }
+        for (key, expire) in writing.rdrc {
+            if !state.pending.rdrc.contains_key(&key) {
+                state.pending.size += key.1.len() as i64;
+                state.pending.count += 1;
+                state.pending.rdrc.insert(key, expire);
             }
-            for (key, expire) in writing.rdrc {
-                if !state.pending.rdrc.contains_key(&key) {
-                    state.pending.size += key.1.len() as i64;
-                    state.pending.count += 1;
-                    state.pending.rdrc.insert(key, expire);
-                }
+        }
+        for (key, ip) in writing.fakeip {
+            if !state.pending.fakeip.contains_key(&key) {
+                state.pending.size += (key.0.len() + 16) as i64;
+                state.pending.count += 1;
+                state.pending.fakeip.insert(key, ip);
             }
-            if was_empty && state.pending.count > 0 && !self.flush_interval.is_zero() {
-                self.flush_notify.notify_one();
-            }
+        }
+        if was_empty && state.pending.count > 0 && !self.flush_interval.is_zero() {
+            self.flush_notify.notify_one();
         }
     }
 
@@ -88,12 +177,29 @@ impl CacheFile {
                     let Some(cache) = weak.upgrade() else {
                         return;
                     };
-                    let (count, size) = {
+                    let (count, size, fakeip_len) = {
                         let state = cache.state.lock().unwrap();
-                        (state.pending.count, state.pending.size)
+                        (
+                            state.pending.count,
+                            state.pending.size,
+                            state.pending.fakeip.len(),
+                        )
                     };
-                    if count > 0 && size < cache.buffer_size && !cache.flush_interval.is_zero() {
-                        cache.flush_interval
+                    // Batch window: a full fakeip batch or a
+                    // full buffer flushes now; otherwise wait
+                    // flush_interval when configured, else the
+                    // short fakeip window so allocations land
+                    // promptly without a commit per query.
+                    // dns/rdrc-only pending with no interval
+                    // keeps the former buffer-only behavior.
+                    if count > 0 && size < cache.buffer_size && fakeip_len < FAKEIP_BATCH_ENTRIES {
+                        if !cache.flush_interval.is_zero() {
+                            cache.flush_interval
+                        } else if fakeip_len > 0 {
+                            FAKEIP_BATCH_WINDOW
+                        } else {
+                            Duration::ZERO
+                        }
                     } else {
                         Duration::ZERO
                     }

@@ -62,18 +62,26 @@ impl DnsRouter {
             return Err(msg("domain name too long for fakeip"));
         }
         let mut resp = query.response_to(0);
-        {
+        let newly_allocated = {
             let mut state = self.dns_state.fakeip.lock().unwrap();
-            let ip = state.allocate(domain, question.qtype, base, prefix, bits);
+            let (ip, newly_allocated) =
+                state.allocate_tracked(domain, question.qtype, base, prefix, bits);
             match ip {
                 IpAddr::V4(ip) => resp.answers.push(Record::a(&question.name, 600, ip)),
                 IpAddr::V6(ip) => resp.answers.push(Record::aaaa(&question.name, 600, ip)),
             }
-        }
+            newly_allocated.then_some((ip, state.next4, state.next6))
+        };
         // cache_file store_fakeip persistence
-        // (experimental/cachefile/fakeip.go).
-        self.ctx()
-            .cache_store_fakeip(&|| self.dns_state.fakeip_snapshot());
+        // (experimental/cachefile/fakeip.go): a hit writes
+        // nothing; a new allocation queues exactly one
+        // incremental entry for the batched flush. The former
+        // code snapshotted and re-stored the whole mapping
+        // table (whole-DB commit + fsync) on every query.
+        if let Some((ip, next4, next6)) = newly_allocated {
+            self.ctx()
+                .cache_store_fakeip_entry(domain, ip, next4, next6);
+        }
         Ok(resp)
     }
 

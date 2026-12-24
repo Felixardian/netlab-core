@@ -1285,11 +1285,11 @@ async fn clash_group_delay_returns_member_map() {
 
 #[tokio::test]
 async fn fakeip_mappings_survive_concurrent_queries_and_restart() {
-    // Regression: exchange_fakeip snapshots+stores on every
-    // query from concurrent tasks; a stale snapshot landing
-    // after a newer one replaced the whole persisted map and
-    // dropped the newest mappings, so after restart those
-    // fake addresses had no domain mapping.
+    // Regression: concurrent fakeip allocations queue
+    // incremental entries for the batched flush; every
+    // mapping must survive restart (drop flushes the
+    // batch), with no whole-table snapshot store racing
+    // newer mappings away.
     let dir = temp_dir("fakeip-concurrent");
     let cache_path = dir.join("cache.db");
     let config = format!(

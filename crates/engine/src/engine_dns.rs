@@ -333,11 +333,10 @@ impl adapter::DnsContext for Engine {
         }
     }
 
-    fn cache_store_fakeip(&self, snapshot: &dyn Fn() -> (HashMap<String, String>, u32, u128)) {
+    fn cache_store_fakeip_entry(&self, domain: &str, ip: IpAddr, next4: u32, next6: u128) {
         if let Some(cache_file) = self.cache_file() {
             if cache_file.store_fakeip {
-                let (map, next4, next6) = snapshot();
-                cache_file.store_fakeip(&map, next4, next6);
+                cache_file.store_fakeip_entry(domain, ip, next4, next6);
             }
         }
     }
