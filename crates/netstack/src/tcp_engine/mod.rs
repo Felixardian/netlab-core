@@ -91,6 +91,7 @@ pub struct TcpEngine {
     isn_counter: u64,
     ip_id: std::cell::Cell<u16>,
     out: Vec<Vec<u8>>,
+    out_bytes: usize,
     events: Vec<TcpEvent>,
     stats: TcpEngineStats,
     pressure: MemoryPressure,
@@ -111,6 +112,7 @@ impl TcpEngine {
             isn_counter: 0x9e3779b97f4a7c15,
             ip_id: std::cell::Cell::new(1),
             out: Vec::new(),
+            out_bytes: 0,
             events: Vec::new(),
             stats: TcpEngineStats::default(),
             pressure: MemoryPressure::None,
@@ -143,7 +145,34 @@ impl TcpEngine {
     pub fn memory_pressure(&self) -> MemoryPressure {
         self.pressure
     }
+    /// Byte cap of the engine output queue: the profile
+    /// transmit maximum (full 2MiB, compact 512KiB). The
+    /// queue previously grew without bound while the
+    /// egress channel was full: poll/input kept emitting
+    /// ACKs, retransmits and data for every flow into a
+    /// Vec nobody drained. Packets over the cap drop and
+    /// count; loss recovery re-emits (data/FIN/SYN-ACK
+    /// via their timers, ACKs on peer retransmit).
+    pub fn output_capacity_bytes(&self) -> usize {
+        self.params.transmit_max as usize
+    }
+    pub fn output_bytes(&self) -> usize {
+        self.out_bytes
+    }
+    fn push_out(&mut self, packet: Vec<u8>) -> bool {
+        if packet.is_empty() {
+            return false;
+        }
+        if !self.out.is_empty() && self.out_bytes + packet.len() > self.output_capacity_bytes() {
+            self.stats.out_dropped += 1;
+            return false;
+        }
+        self.out_bytes += packet.len();
+        self.push_out(packet);
+        true
+    }
     pub fn take_output(&mut self) -> Vec<Vec<u8>> {
+        self.out_bytes = 0;
         std::mem::take(&mut self.out)
     }
     /// Packets waiting for the egress channel. The stack loop
@@ -161,7 +190,9 @@ impl TcpEngine {
     /// the channel-capacity budget. `take_output` stays a
     /// plain FIFO drain of everything (test/inspection).
     pub fn take_output_up_to(&mut self, max: usize) -> Vec<Vec<u8>> {
-        crate::egress::schedule(&mut self.out, max)
+        let drained = crate::egress::schedule(&mut self.out, max);
+        self.out_bytes -= drained.iter().map(|packet| packet.len()).sum::<usize>();
+        drained
     }
     pub fn take_events(&mut self) -> Vec<TcpEvent> {
         std::mem::take(&mut self.events)
@@ -519,8 +550,7 @@ impl TcpEngine {
         let opts = self.sack_options(conn);
         let zero_window = conn.advertised_window() == 0;
         let packet = self.build_packet(conn, seq, ack, flags, &opts, &[], 0, now_ms);
-        if !packet.is_empty() {
-            self.out.push(packet);
+        if self.push_out(packet) {
             self.stats.acks_sent += 1;
             if zero_window {
                 self.stats.zero_window_acks += 1;
@@ -566,8 +596,7 @@ impl TcpEngine {
             self.index.insert(key, existing);
         }
         self.stats.flows_created -= 1;
-        if !packet.is_empty() {
-            self.out.push(packet);
+        if self.push_out(packet) {
             self.stats.rst_sent += 1;
         }
     }
@@ -612,7 +641,7 @@ impl TcpEngine {
             now_ms,
         );
         if !packet.is_empty() {
-            self.out.push(packet);
+            self.push_out(packet);
         }
     }
 
@@ -692,7 +721,7 @@ impl TcpEngine {
             now_ms,
         );
         if !packet.is_empty() {
-            self.out.push(packet);
+            self.push_out(packet);
         }
     }
 
@@ -1480,10 +1509,11 @@ impl TcpEngine {
         if packet.is_empty() {
             return;
         }
-        self.out.push(packet);
-        self.stats.bytes_sent += len as u64;
-        if retransmit {
-            self.stats.retransmits += 1;
+        if self.push_out(packet) {
+            self.stats.bytes_sent += len as u64;
+            if retransmit {
+                self.stats.retransmits += 1;
+            }
         }
         let conn = self.conns.get_mut(&id).unwrap();
         conn.cwr_pending = false;
@@ -1516,6 +1546,13 @@ impl TcpEngine {
     /// FIN when queued and drained.
     fn emit(&mut self, id: ConnId, now_ms: u64) {
         loop {
+            // Output queue full (egress stalled): keep the
+            // data unsent instead of advancing tx_sent
+            // into packets that would drop at the queue;
+            // poll re-runs emit once the queue drains.
+            if self.out_bytes >= self.output_capacity_bytes() {
+                return;
+            }
             let Some(conn) = self.conns.get(&id) else {
                 return;
             };
@@ -1619,7 +1656,7 @@ impl TcpEngine {
             let opts = self.sack_options(conn);
             let packet = self.build_packet(conn, seq, ack, flags, &opts, &[], 0, now_ms);
             if !packet.is_empty() {
-                self.out.push(packet);
+                self.push_out(packet);
             }
             let conn = self.conns.get_mut(&id).unwrap();
             conn.fin_sent = true;
@@ -1744,8 +1781,7 @@ impl TcpEngine {
         };
         let seq = conn.seq_of(conn.tx_sent) + u32::from(conn.fin_sent);
         let packet = self.build_packet(conn, seq, 0, FLAG_RST, &[], &[], 0, now_ms);
-        if !packet.is_empty() {
-            self.out.push(packet);
+        if self.push_out(packet) {
             self.stats.rst_sent += 1;
         }
         self.remove_conn(id);
@@ -2002,7 +2038,7 @@ impl TcpEngine {
                         let packet =
                             self.build_packet(conn, seq, ack, FLAG_ACK, &[], &[], 0, now_ms);
                         if !packet.is_empty() {
-                            self.out.push(packet);
+                            self.push_out(packet);
                         }
                         let conn = self.conns.get_mut(&id).unwrap();
                         conn.keepalive_probes += 1;
@@ -2154,6 +2190,29 @@ mod tests {
         e.input(&ack, 10);
         assert_eq!(e.state(id), Some(TcpState::Established));
         (e, id, isn)
+    }
+
+    #[test]
+    fn output_queue_is_byte_bounded() {
+        let mut e = engine();
+        let cap = e.output_capacity_bytes();
+        assert!(cap > 0);
+        // Fill past the cap without draining (stalled
+        // egress): the queue stops at the cap and the
+        // excess drops counted instead of growing.
+        for _ in 0..(cap / 1024 + 16) {
+            e.push_out(vec![0u8; 1024]);
+        }
+        assert!(e.output_bytes() <= cap, "{} > {cap}", e.output_bytes());
+        assert!(e.stats().out_dropped > 0);
+        // Partial drain keeps the byte accounting exact.
+        let drained = e.take_output_up_to(4);
+        assert_eq!(drained.len(), 4);
+        assert_eq!(e.output_bytes(), cap - cap % 1024 - 4 * 1024);
+        let rest = e.take_output();
+        assert!(!rest.is_empty());
+        assert_eq!(e.output_bytes(), 0);
+        assert_eq!(e.output_len(), 0);
     }
 
     #[test]

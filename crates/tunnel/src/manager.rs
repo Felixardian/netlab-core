@@ -102,6 +102,11 @@ impl TunnelManager {
     /// before inline providers load, so no tunnel work
     /// can observe a manager without a host.
     pub fn set_host(&self, host: Weak<dyn TunnelHost>) {
+        // UDP ingress budget follows the same oom-killer
+        // memory-pressure source as the TUN stacks.
+        if let Some(host) = host.upgrade() {
+            self.udp_sessions.set_pressure_source(host.oom_pressure());
+        }
         *self.host.lock().unwrap() = Some(host);
     }
 

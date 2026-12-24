@@ -1169,7 +1169,7 @@ async fn run_stack(
     let mut own_flows: HashMap<FlowKey, Flow> = HashMap::new();
     let mut last_engine_stats = vec![netstack::tcp_engine::TcpEngineStats::default(); queue_count];
     let mut flow_index: HashMap<FlowKey, usize> = HashMap::new();
-    let mut fragments = FragmentCache::default();
+    let mut fragments = FragmentCache::with_max_sets(profile_params.reassembly_entries);
     let mut last_sweep = Instant::now();
     let wake = Arc::new(tokio::sync::Notify::new());
     // Set by the stack loop when a flow's pending_read (or
@@ -1543,10 +1543,31 @@ async fn run_stack(
                 // before servicing engines again, instead of
                 // one select wakeup per packet.
                 batch_buffers.clear();
+                // Byte-bounded ingress batch, not just a
+                // packet count: read_batch jumbo packets
+                // would pin ~4MiB per turn. The profile
+                // engine burst budget (full 1MiB, compact
+                // 256KiB) caps the drain; memory pressure
+                // halves it at warning and reduces it to
+                // the first packet at critical. Packets
+                // stay queued in the channel (backpressure
+                // to the device reader), never dropped
+                // here.
+                let burst_bytes = match current_pressure {
+                    MemoryPressure::None => profile_params.engine_burst_bytes,
+                    MemoryPressure::Warning => profile_params.engine_burst_bytes / 2,
+                    MemoryPressure::Critical => 0,
+                };
+                let mut batch_bytes = first.len();
                 batch_buffers.push(first);
-                while batch_buffers.len() < profile_params.read_batch {
+                while batch_buffers.len() < profile_params.read_batch
+                    && batch_bytes < burst_bytes
+                {
                     match ingress_rx.try_recv() {
-                        Ok(packet) => batch_buffers.push(packet),
+                        Ok(packet) => {
+                            batch_bytes += packet.len();
+                            batch_buffers.push(packet);
+                        }
                         Err(_) => break,
                     }
                 }
@@ -2328,6 +2349,29 @@ mod dns_hijack_tests {
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
         packet.extend_from_slice(payload);
         packet
+    }
+
+    #[test]
+    fn fragment_cache_entry_cap_and_timeout() {
+        // Official sing-tun sizing: 8 entries, 3s expiry.
+        assert_eq!(super::FRAG_TIMEOUT, std::time::Duration::from_secs(3));
+        let mut cache = FragmentCache::default();
+        let piece = [0u8; 16];
+        for id in 0..12u16 {
+            assert!(cache.push(&ipv4_fragment(id, 0, true, &piece)).is_none());
+        }
+        assert_eq!(cache.sets.len(), 8, "entries beyond the cap drop");
+        // A set past the timeout does not merge with a new
+        // datagram reusing the identification: the tail
+        // alone cannot complete it.
+        for set in cache.sets.values_mut() {
+            set.created =
+                std::time::Instant::now() - super::FRAG_TIMEOUT - std::time::Duration::from_secs(1);
+        }
+        assert!(cache
+            .push(&ipv4_fragment(0, 16, false, &piece[..8]))
+            .is_none());
+        assert_eq!(cache.sets.len(), 8);
     }
 
     #[test]

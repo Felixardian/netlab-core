@@ -426,12 +426,21 @@ pub(crate) fn validate_ingress_packet(
 /// Fragment header anywhere in the extension chain (the
 /// unfragmentable part is preserved, RFC 8200 section 4.5).
 /// Overlap discards the whole set (RFC 8200 section
-/// 4.5); incomplete sets expire after 30s (Linux
-/// ipfrag_time). Caps bound memory under fragment floods:
-/// 256 sets, 64KiB reassembled payload each.
-#[derive(Default)]
+/// 4.5); incomplete sets expire after 3s. Caps bound
+/// memory under fragment floods and follow the official
+/// sing-tun sizing: 8 reassembly entries (the buffer
+/// profile's `reassembly_entries`: full 8, compact 4),
+/// 64KiB reassembled payload each. The previous
+/// 256 sets / 30s held up to ~16MiB of fragments.
 pub(crate) struct FragmentCache {
     pub(crate) sets: HashMap<FragKey, FragSet>,
+    max_sets: usize,
+}
+
+impl Default for FragmentCache {
+    fn default() -> Self {
+        Self::with_max_sets(FRAG_MAX_SETS)
+    }
 }
 
 pub(crate) type FragKey = (IpAddr, IpAddr, u32, u8);
@@ -452,10 +461,17 @@ pub(crate) struct FragSet {
     pub(crate) bytes: usize,
 }
 
-pub(crate) const FRAG_MAX_SETS: usize = 256;
-pub(crate) const FRAG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const FRAG_MAX_SETS: usize = 8;
+pub(crate) const FRAG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl FragmentCache {
+    pub(crate) fn with_max_sets(max_sets: usize) -> Self {
+        Self {
+            sets: HashMap::new(),
+            max_sets: max_sets.max(1),
+        }
+    }
+
     /// Expire incomplete sets; returns the held first
     /// fragments of expired sets so the caller can answer
     /// ICMP time-exceeded (fragment reassembly, RFC 8200
@@ -488,9 +504,18 @@ impl FragmentCache {
         if more && data.len() % 8 != 0 {
             return None;
         }
-        if !self.sets.contains_key(&key) && self.sets.len() >= FRAG_MAX_SETS {
+        // An expired set under this key must not merge
+        // with a new datagram reusing the identification.
+        if self
+            .sets
+            .get(&key)
+            .is_some_and(|set| set.created.elapsed() >= FRAG_TIMEOUT)
+        {
+            self.sets.remove(&key);
+        }
+        if !self.sets.contains_key(&key) && self.sets.len() >= self.max_sets {
             self.sweep();
-            if self.sets.len() >= FRAG_MAX_SETS {
+            if self.sets.len() >= self.max_sets {
                 return None;
             }
         }
