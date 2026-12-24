@@ -40,7 +40,7 @@ impl DnsRouter {
             .ok_or_else(|| msg("dns: no question"))?;
         // SBR dns/router.go: resolver discovery (_dns. SVCB)
         // rejected with empty success unless allowed.
-        if !self.options.allow_resolver_discovery
+        if !self.options.dns.allow_resolver_discovery
             && question.qtype == 64
             && question.name.len() > 5
             && question
@@ -83,7 +83,7 @@ impl DnsRouter {
         let mut state = DnsWalkState::default();
         let mut pending = OwnedQueryCtx::from_ctx(ctx);
         pending.strategy = strategy_override;
-        let rules = &self.options.rules;
+        let rules = &self.options.dns.rules;
         let mut idx = 0;
         loop {
             if idx >= rules.len() {
@@ -333,7 +333,7 @@ impl DnsRouter {
     ) -> Result<Message, CoreError> {
         let question = &query.questions[0];
         let is_address_query = matches!(question.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS);
-        let rules = &self.options.rules;
+        let rules = &self.options.dns.rules;
         let mut idx = 0;
         loop {
             if idx >= rules.len() {
@@ -476,7 +476,7 @@ impl DnsRouter {
         let strategy = owned
             .strategy
             .clone()
-            .or_else(|| self.options.strategy.clone());
+            .or_else(|| self.options.dns.strategy.clone());
         if let Some(slot) = &owned.used_strategy {
             *slot.lock().unwrap() = strategy.clone();
         }
@@ -558,11 +558,16 @@ impl DnsRouter {
     }
 
     pub fn dns_server_exists(&self, tag: &str) -> bool {
-        self.options.servers.iter().any(|server| server.tag == tag)
+        self.options
+            .dns
+            .servers
+            .iter()
+            .any(|server| server.tag == tag)
     }
 
     pub fn is_fakeip_server(&self, tag: &str) -> bool {
         self.options
+            .dns
             .servers
             .iter()
             .any(|server| server.tag == tag && matches!(server.kind, DnsServerKind::FakeIp { .. }))
@@ -592,7 +597,7 @@ impl DnsRouter {
                 continue;
             }
             let armed = state.armed.remove(index);
-            let rule = &self.options.rules[armed.index];
+            let rule = &self.options.dns.rules[armed.index];
             if !self.dns_rule_matches(
                 rule,
                 question,
@@ -763,7 +768,7 @@ impl DnsRouter {
         // EDNS in the query an extended rcode (> 0xF)
         // downgrades to REFUSED, with EDNS it rides the OPT
         // extended-rcode byte (response_to).
-        let mut rcode = rcode.or(self.options.default_reject_rcode).unwrap_or(5);
+        let mut rcode = rcode.or(self.options.dns.default_reject_rcode).unwrap_or(5);
         if query.edns.is_none() && rcode > 0x0f {
             rcode = 5;
         }

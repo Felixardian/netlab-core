@@ -365,47 +365,14 @@ impl ServiceManager {
                 format!("fakeip: restored {restored} mappings from cache_file"),
             );
         }
-        if cache.store_dns {
-            let now = unix_now();
-            // dns/client.go loadPersistentResponseWithOptions:
-            // expired entries still serve after a restart
-            // when disable_expire is set, or as stale
-            // (TTL 1 + background refresh) inside the
-            // optimistic window; only entries past both
-            // are dropped.
-            let optimistic_secs = self
-                .host()
-                .dns_optimistic_window()
-                .map(|window| window.as_secs())
-                .unwrap_or(0);
-            for (bucket, qname, qtype, expire, raw) in cache.load_dns() {
-                if expire <= now
-                    && !self.options.dns.disable_expire
-                    && now >= expire.saturating_add(optimistic_secs)
-                {
-                    continue;
-                }
-                let Ok(message) = common::Message::decode(&raw) else {
-                    continue;
-                };
-                let Some(key) = common::parse_persistent_cache_key(&bucket, &qname, qtype) else {
-                    continue;
-                };
-                let expiry = if expire > now {
-                    Instant::now() + Duration::from_secs(expire - now)
-                } else {
-                    Instant::now()
-                        .checked_sub(Duration::from_secs(now - expire))
-                        .unwrap_or_else(Instant::now)
-                };
-                self.host().dns_restore_dns_cache(
-                    key,
-                    expiry,
-                    message,
-                    common::cache_capacity(self.options.dns.cache_capacity),
-                );
-            }
-        }
+        // store_dns entries are NOT restored wholesale
+        // here: dns/client.go loadPersistentResponse is
+        // per-key lazy, and the dns router fetches one
+        // entry from the bucket on an in-memory miss
+        // (load_persistent_dns_cache). The former restore
+        // decoded the whole bucket into the LRU at startup
+        // while the cache_file tree held the same entries
+        // (double residency).
         if fresh_cache {
             cache.spawn_flush_loop();
             cache.start_cache_cleanup();

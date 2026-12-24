@@ -91,6 +91,7 @@ impl DnsRouter {
     /// mapping; dialing it literally always times out.
     pub fn is_fakeip_ip(&self, ip: IpAddr) -> bool {
         self.options
+            .dns
             .servers
             .iter()
             .any(|server| match &server.kind {
@@ -177,7 +178,9 @@ impl DnsRouter {
             )));
         }
         cname_chain.push(domain.to_ascii_lowercase());
-        let strategy = strategy.or(self.options.strategy.as_deref()).unwrap_or("");
+        let strategy = strategy
+            .or(self.options.dns.strategy.as_deref())
+            .unwrap_or("");
         let (want4, want6) = match strategy {
             "ipv4_only" => (true, false),
             "ipv6_only" => (false, true),

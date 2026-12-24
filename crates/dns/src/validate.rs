@@ -44,7 +44,7 @@ impl DnsRouter {
     /// start, so a remote/local set that loads later still
     /// decides the mode before inbounds serve.
     pub fn validate_dns_startup(&self) -> Result<(), CoreError> {
-        let servers = &self.options.servers;
+        let servers = &self.options.dns.servers;
         if servers
             .iter()
             .filter(|s| matches!(s.kind, DnsServerKind::FakeIp { .. }))
@@ -53,7 +53,7 @@ impl DnsRouter {
         {
             return Err(msg("multiple fakeip server are not supported"));
         }
-        let default_server = match &self.options.final_server {
+        let default_server = match &self.options.dns.final_server {
             Some(final_tag) => servers.iter().find(|s| &s.tag == final_tag),
             None => servers.first(),
         };
@@ -110,7 +110,7 @@ impl DnsRouter {
         overrides: MetadataOverride<'_>,
     ) -> Result<(bool, DnsRuleModeFlags), CoreError> {
         let mut flags = DnsRuleModeFlags::default();
-        for (i, rule) in self.options.rules.iter().enumerate() {
+        for (i, rule) in self.options.dns.rules.iter().enumerate() {
             let rule_flags = self
                 .dns_rule_mode_flags(rule, overrides)
                 .map_err(|e| msg(format!("dns rule[{i}]: {e}")))?;
@@ -247,7 +247,7 @@ impl DnsRouter {
         let mut referenced_tags: Vec<String> = Vec::new();
         let mut last_anonymous_evaluate: Option<usize> = None;
         let mut anonymous_read_since_last = false;
-        for (i, rule) in self.options.rules.iter().enumerate() {
+        for (i, rule) in self.options.dns.rules.iter().enumerate() {
             let use_ = self
                 .validate_legacy_disabled_rule_tree(rule, overrides)
                 .map_err(|e| msg(format!("validate dns rule[{i}]: {e}")))?;
@@ -393,14 +393,14 @@ impl DnsRouter {
     /// dns/router.go validateRuleActionServers (top-level
     /// rules only; nested rules carry no action).
     fn validate_dns_action_servers(&self) -> Result<(), CoreError> {
-        for (i, rule) in self.options.rules.iter().enumerate() {
+        for (i, rule) in self.options.dns.rules.iter().enumerate() {
             let (server, evaluate) = match rule.action() {
                 DnsAction::Route { server, .. } => (server, false),
                 DnsAction::Evaluate { server, .. } => (server, true),
                 _ => continue,
             };
             let Some(server) = server else { continue };
-            let Some(found) = self.options.servers.iter().find(|s| &s.tag == server) else {
+            let Some(found) = self.options.dns.servers.iter().find(|s| &s.tag == server) else {
                 return Err(msg(format!("dns rule[{i}]: server not found: {server}")));
             };
             if evaluate && matches!(found.kind, DnsServerKind::FakeIp { .. }) {
@@ -425,7 +425,7 @@ impl DnsRouter {
         tag: &str,
         metadata: RuleSetMetadata,
     ) -> Result<(), CoreError> {
-        if self.options.rules.is_empty() {
+        if self.options.dns.rules.is_empty() {
             return Ok(());
         }
         let frozen = *self.dns_state.legacy_mode.lock().unwrap();

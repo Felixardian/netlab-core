@@ -90,6 +90,7 @@ impl DnsRouter {
         let is_fake = |tag: &str| {
             matches!(
                 self.options
+                    .dns
                     .servers
                     .iter()
                     .find(|s| s.tag == tag)
@@ -97,12 +98,13 @@ impl DnsRouter {
                 Some(DnsServerKind::FakeIp { .. })
             )
         };
-        if let Some(final_tag) = &self.options.final_server {
+        if let Some(final_tag) = &self.options.dns.final_server {
             if !(skip_fakeip && is_fake(final_tag)) {
                 return Some(final_tag.clone());
             }
         }
         self.options
+            .dns
             .servers
             .iter()
             .find(|s| !(skip_fakeip && matches!(s.kind, DnsServerKind::FakeIp { .. })))
@@ -126,6 +128,7 @@ impl DnsRouter {
             }
             let transport_is_fakeip = self
                 .options
+                .dns
                 .servers
                 .iter()
                 .find(|server| server.tag == tag)
@@ -143,6 +146,7 @@ impl DnsRouter {
     ) -> Result<Message, CoreError> {
         let server = self
             .options
+            .dns
             .servers
             .iter()
             .find(|s| s.tag == tag)
@@ -173,7 +177,7 @@ impl DnsRouter {
         // out. The key always carries the transport tag
         // (independent_cache is a deprecated no-op upstream),
         // so other servers' answers cannot leak across either.
-        let cacheable = !self.options.disable_cache
+        let cacheable = !self.options.dns.disable_cache
             && !ctx.disable_cache
             && is_simple_request(query)
             && !matches!(server.kind, DnsServerKind::FakeIp { .. });
@@ -188,33 +192,62 @@ impl DnsRouter {
                     .dns_state
                     .cache_answers_any(&key, |ip| self.is_fakeip_ip(ip));
             if !fake_cached {
-                if let Some((mut resp, stale)) = self.dns_state.cache_load(
-                    &key,
-                    Instant::now(),
-                    self.options.disable_expire,
-                    self.optimistic_window(),
-                    !ctx.disable_optimistic_cache,
-                    self.options.round_robin_cache,
-                ) {
-                    resp.id = query.id;
-                    // dns/client.go beginExchange: a cached
-                    // response failing the address-limit
-                    // checker is rejected (cached), and the
-                    // legacy walk continues.
-                    if let Some(checker) = &ctx.response_checker {
-                        if !checker(&resp) {
-                            return Err(msg(RESPONSE_REJECTED_CACHED));
+                let load = |router: &Self| {
+                    router.dns_state.cache_load(
+                        &key,
+                        Instant::now(),
+                        router.options.dns.disable_expire,
+                        router.optimistic_window(),
+                        !ctx.disable_optimistic_cache,
+                        router.options.dns.round_robin_cache,
+                    )
+                };
+                // In-memory miss: one lazy persistent-cache
+                // fetch (store_dns bucket), then load again
+                // so TTL rewriting / stale handling is the
+                // same path as a memory hit. Entries never
+                // queried again are never decoded or held in
+                // the LRU.
+                let loaded = load(self).or_else(|| {
+                    if self.load_persistent_dns_cache(&key) {
+                        load(self)
+                    } else {
+                        None
+                    }
+                });
+                if let Some((mut resp, stale)) = loaded {
+                    // A persistent entry holding a fake
+                    // address (group wrapping a fakeip
+                    // member in an older cache file) must not
+                    // satisfy real resolution either; it
+                    // stays in the LRU for non-skip queries.
+                    let fake_loaded = ctx.skip_fakeip
+                        && resp
+                            .answers
+                            .iter()
+                            .filter_map(|record| record.ip())
+                            .any(|ip| self.is_fakeip_ip(ip));
+                    if !fake_loaded {
+                        resp.id = query.id;
+                        // dns/client.go beginExchange: a cached
+                        // response failing the address-limit
+                        // checker is rejected (cached), and the
+                        // legacy walk continues.
+                        if let Some(checker) = &ctx.response_checker {
+                            if !checker(&resp) {
+                                return Err(msg(RESPONSE_REJECTED_CACHED));
+                            }
                         }
+                        if stale {
+                            self.spawn_optimistic_refresh(
+                                key.clone(),
+                                tag.to_string(),
+                                query.clone(),
+                                ctx,
+                            );
+                        }
+                        return Ok(resp);
                     }
-                    if stale {
-                        self.spawn_optimistic_refresh(
-                            key.clone(),
-                            tag.to_string(),
-                            query.clone(),
-                            ctx,
-                        );
-                    }
-                    return Ok(resp);
                 }
             }
         }
@@ -355,10 +388,10 @@ impl DnsRouter {
                 edns.options.retain(|(code, _)| *code != 8);
             }
             &wire_query
-        } else if let Some(subnet) = ctx
-            .client_subnet
-            .as_deref()
-            .or(self.options.client_subnet.as_deref())
+        } else if let Some(subnet) =
+            ctx.client_subnet
+                .as_deref()
+                .or(self.options.dns.client_subnet.as_deref())
         {
             wire_query = query.clone();
             let edns = wire_query.edns.get_or_insert_with(|| Edns {
@@ -413,7 +446,7 @@ impl DnsRouter {
             let strategy = ctx
                 .strategy
                 .clone()
-                .or_else(|| self.options.strategy.clone());
+                .or_else(|| self.options.dns.strategy.clone());
             strip_https_hints(&mut resp, strategy.as_deref());
         }
         // TTLs are normalized across all sections on every
@@ -422,8 +455,8 @@ impl DnsRouter {
         // rcodes are not stored. TTL 0 stores nothing.
         let time_to_live = effective_cache_ttl(
             &resp,
-            self.options.min_cache_ttl,
-            self.options.max_cache_ttl,
+            self.options.dns.min_cache_ttl,
+            self.options.dns.max_cache_ttl,
             ctx.rewrite_ttl,
         );
         normalize_ttl(&mut resp, time_to_live);
@@ -434,7 +467,7 @@ impl DnsRouter {
                     &store_key,
                     resp.clone(),
                     time_to_live,
-                    cache_capacity(self.options.cache_capacity),
+                    cache_capacity(self.options.dns.cache_capacity),
                     Instant::now(),
                 );
                 // cache_file store_dns persistence

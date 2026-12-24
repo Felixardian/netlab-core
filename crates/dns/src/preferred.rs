@@ -13,7 +13,7 @@ impl DnsRouter {
     pub fn dns_preferred_by(&self, domain: &str) -> Vec<String> {
         let canonical = domain.trim_end_matches('.').to_ascii_lowercase();
         let mut tags = Vec::new();
-        for server in &self.options.servers {
+        for server in &self.options.dns.servers {
             let preferred = match &server.kind {
                 DnsServerKind::Mdns { .. } => mdns_is_local_domain(&canonical),
                 // local PreferredDomain (local_preferred.go):

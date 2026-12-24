@@ -28,9 +28,10 @@ pub type ConditionsMatcher = Arc<dyn Fn(&common::Conditions, &Target, bool) -> b
 /// state for one engine instance (official dns.Router +
 /// dns.Client state, plus the SBR/reF1nd group server).
 pub struct DnsRouter {
-    /// dns options (common::DnsOptions), cloned at engine
-    /// construction; options are immutable after construct.
-    pub options: common::DnsOptions,
+    /// The shared configuration snapshot (same Arc the
+    /// engine and the other domain managers hold); the dns
+    /// subtree is `options.dns`. Immutable after construct.
+    pub options: Arc<common::Options>,
     /// TUN inbound interface names from the config
     /// (my-interface exclusion for mdns/local-resolved).
     pub tun_interface_names: Vec<String>,
@@ -57,7 +58,7 @@ pub struct DnsRouter {
 
 impl DnsRouter {
     pub fn new(
-        options: common::DnsOptions,
+        options: Arc<common::Options>,
         tun_interface_names: Vec<String>,
         dns_rule_uuids: Vec<String>,
         dns_rule_disabled: Vec<AtomicBool>,

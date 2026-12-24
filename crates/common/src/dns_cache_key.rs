@@ -51,7 +51,8 @@ impl CacheKey {
 }
 
 /// Inverse of `CacheKey::persistent_name` plus the entry
-/// qname/qtype, for startup restore of the dns_cache bucket.
+/// qname/qtype (bucket-name round-trip; the lazy
+/// persistent load keys off the live CacheKey directly).
 pub fn parse_persistent_cache_key(bucket: &str, qname: &str, qtype: u16) -> Option<CacheKey> {
     let (transport, rest) = match bucket.split_once('\x00') {
         Some((transport, rest)) => (transport, Some(rest)),

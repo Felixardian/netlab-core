@@ -46,7 +46,10 @@ impl CacheFile {
             } else {
                 0
             };
-        state.pending.dns_cache.insert(key, value);
+        state
+            .pending
+            .dns_cache
+            .insert(key, std::sync::Arc::from(value));
         self.enqueue_locked(&mut state, old_len.is_none(), size_delta);
     }
 
@@ -70,53 +73,19 @@ impl CacheFile {
                     .and_then(|writing| writing.dns_cache.get(&key))
             })
             .cloned();
-        let value = match pending_value {
-            Some(value) => Some(value),
+        let value: std::sync::Arc<[u8]> = match pending_value {
+            Some(value) => value,
             None => self
                 .bucket(&state.root, BUCKET_DNS_CACHE)
                 .and_then(|bucket| bucket.bucket(transport.as_bytes()))
                 .and_then(|bucket| bucket.get(&dns_cache_key_bytes(qname, qtype)))
-                .map(|value| value.to_vec()),
-        }?;
+                .map(std::sync::Arc::from)?,
+        };
         if value.len() < 8 {
             return None;
         }
         let expire = u64::from_be_bytes(value[..8].try_into().ok()?);
         Some((value[8..].to_vec(), expire))
-    }
-
-    /// All persisted dns_cache entries for startup restore:
-    /// (transport bucket name, qname, qtype, expire, raw).
-    pub fn load_dns(&self) -> Vec<(String, String, u16, u64, Vec<u8>)> {
-        self.read(|cache, root| {
-            let mut out = Vec::new();
-            if let Some(bucket) = cache.bucket(root, BUCKET_DNS_CACHE) {
-                for (transport, entry) in &bucket.entries {
-                    let crate::bbolt::Entry::Bucket(transport_bucket) = entry else {
-                        continue;
-                    };
-                    for (key, entry) in &transport_bucket.entries {
-                        let crate::bbolt::Entry::Value(value) = entry else {
-                            continue;
-                        };
-                        if key.len() < 2 || value.len() < 8 {
-                            continue;
-                        }
-                        let qtype = u16::from_be_bytes([key[0], key[1]]);
-                        let qname = String::from_utf8_lossy(&key[2..]).into_owned();
-                        let expire = u64::from_be_bytes(value[..8].try_into().unwrap());
-                        out.push((
-                            String::from_utf8_lossy(transport).into_owned(),
-                            qname,
-                            qtype,
-                            expire,
-                            value[8..].to_vec(),
-                        ));
-                    }
-                }
-            }
-            out
-        })
     }
 
     /// ClearDNSCache (clash_api /cache/dns/flush reaches this
@@ -200,24 +169,29 @@ impl CacheFile {
         self.mutate(|cache, root| {
             let Some(bucket) = (match cache.namespace_key() {
                 None => root.entries.get_mut(bucket_name),
-                Some(namespace) => root
-                    .entries
-                    .get_mut(&namespace)
-                    .and_then(|entry| match entry {
-                        crate::bbolt::Entry::Bucket(ns) => ns.entries.get_mut(bucket_name),
-                        _ => None,
-                    }),
+                Some(namespace) => {
+                    root.entries
+                        .get_mut(&namespace[..])
+                        .and_then(|entry| match entry {
+                            crate::bbolt::Entry::Bucket(ns) => {
+                                std::sync::Arc::make_mut(ns).entries.get_mut(bucket_name)
+                            }
+                            _ => None,
+                        })
+                }
             }) else {
                 return;
             };
             let crate::bbolt::Entry::Bucket(bucket) = bucket else {
                 return;
             };
+            let bucket = std::sync::Arc::make_mut(bucket);
             let mut empty_transports = Vec::new();
             for (transport, entry) in bucket.entries.iter_mut() {
                 let crate::bbolt::Entry::Bucket(transport_bucket) = entry else {
                     continue;
                 };
+                let transport_bucket = std::sync::Arc::make_mut(transport_bucket);
                 transport_bucket.entries.retain(|_, entry| match entry {
                     crate::bbolt::Entry::Value(value) => {
                         if value.len() < 8 {
@@ -233,7 +207,7 @@ impl CacheFile {
                 }
             }
             for transport in empty_transports {
-                bucket.entries.remove(&transport);
+                bucket.entries.remove(&*transport);
             }
         });
     }

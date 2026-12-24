@@ -171,6 +171,20 @@ pub trait DnsContext: Send + Sync {
         _raw_message: &dyn Fn() -> Vec<u8>,
     ) {
     }
+    /// Persistent cache file: load one DNS cache entry on
+    /// an in-memory miss (dns/client.go
+    /// loadPersistentResponseWithOptions is per-key lazy
+    /// upstream; entries are not restored wholesale at
+    /// startup). Returns (raw wire message, expire unix).
+    /// Default: no cache file / store_dns off.
+    fn cache_load_dns_entry(
+        &self,
+        _transport: &str,
+        _qname: &str,
+        _qtype: u16,
+    ) -> Option<(Vec<u8>, u64)> {
+        None
+    }
     /// Persistent cache file: queue one newly allocated
     /// fakeip mapping (store_fakeip bucket) for the batched
     /// incremental flush. Called only on a new allocation,

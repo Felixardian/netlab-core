@@ -26,7 +26,7 @@ use super::*;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 impl Engine {
     /// The assembled service manager (Phase 3g-1
@@ -781,22 +781,6 @@ impl service::ServiceHost for Engine {
 
     fn dns_restore_fakeip(&self, map: HashMap<String, String>, next4: u32, next6: u128) -> usize {
         self.dns.dns_state.restore_fakeip(map, next4, next6)
-    }
-
-    fn dns_restore_dns_cache(
-        &self,
-        key: dns::CacheKey,
-        expiry: Instant,
-        message: dns::Message,
-        capacity: usize,
-    ) {
-        self.dns
-            .dns_state
-            .restore_dns_cache(key, expiry, message, capacity);
-    }
-
-    fn dns_optimistic_window(&self) -> Option<Duration> {
-        self.dns.optimistic_window()
     }
 
     fn resolved_link_interface_name(&self, if_index: i32) -> Option<String> {

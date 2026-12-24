@@ -60,7 +60,10 @@ pub(crate) const FAKEIP_BATCH_WINDOW: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub(crate) struct PendingWrites {
-    pub(crate) dns_cache: HashMap<DnsCacheKey3, Vec<u8>>,
+    /// Arc-shared with the bucket tree after flush
+    /// (put_arc), so a queued entry is never copied into
+    /// the tree.
+    pub(crate) dns_cache: HashMap<DnsCacheKey3, std::sync::Arc<[u8]>>,
     pub(crate) rdrc: HashMap<DnsCacheKey3, u64>,
     /// Newly allocated fakeip mappings only, keyed by
     /// (domain, is_v6); hits never enter this queue.

@@ -333,6 +333,20 @@ impl adapter::DnsContext for Engine {
         }
     }
 
+    fn cache_load_dns_entry(
+        &self,
+        transport: &str,
+        qname: &str,
+        qtype: u16,
+    ) -> Option<(Vec<u8>, u64)> {
+        match self.cache_file() {
+            Some(cache_file) if cache_file.store_dns => {
+                cache_file.load_dns_entry(transport, qname, qtype)
+            }
+            _ => None,
+        }
+    }
+
     fn cache_store_fakeip_entry(&self, domain: &str, ip: IpAddr, next4: u32, next6: u128) {
         if let Some(cache_file) = self.cache_file() {
             if cache_file.store_fakeip {

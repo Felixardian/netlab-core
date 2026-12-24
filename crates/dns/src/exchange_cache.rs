@@ -27,6 +27,59 @@ impl DnsRouter {
         }
     }
 
+    /// Lazy persistent-cache load on an in-memory miss
+    /// (dns/client.go loadPersistentResponseWithOptions):
+    /// one entry is fetched from the cache_file bucket,
+    /// decoded and inserted into the LRU, instead of the
+    /// former startup restore that decoded every persisted
+    /// entry into the LRU while the cache_file tree also
+    /// held them all (double residency, and startup cost
+    /// proportional to the whole bucket even for entries
+    /// never queried again). Expiry rules match the old
+    /// restore: expired entries still serve under
+    /// disable_expire, or as stale inside the optimistic
+    /// window; past both they are dropped here and the
+    /// caller exchanges upstream. Returns true when an
+    /// entry was inserted (the caller re-runs cache_load
+    /// for TTL rewriting / stale handling).
+    pub fn load_persistent_dns_cache(&self, key: &CacheKey) -> bool {
+        let Some((raw, expire)) = self.ctx().cache_load_dns_entry(
+            &key.persistent_name(),
+            &key.persistent_qname(),
+            key.qtype,
+        ) else {
+            return false;
+        };
+        let now = common::unix_now();
+        let optimistic_secs = self
+            .optimistic_window()
+            .map(|window| window.as_secs())
+            .unwrap_or(0);
+        if expire <= now
+            && !self.options.dns.disable_expire
+            && now >= expire.saturating_add(optimistic_secs)
+        {
+            return false;
+        }
+        let Ok(message) = Message::decode(&raw) else {
+            return false;
+        };
+        let expiry = if expire > now {
+            Instant::now() + Duration::from_secs(expire - now)
+        } else {
+            Instant::now()
+                .checked_sub(Duration::from_secs(now - expire))
+                .unwrap_or_else(Instant::now)
+        };
+        self.dns_state.restore_dns_cache(
+            key.clone(),
+            expiry,
+            message,
+            cache_capacity(self.options.dns.cache_capacity),
+        );
+        true
+    }
+
     /// dns/router.go recordReverseMapping: successful
     /// responses only, never from the fakeip transport (and
     /// never a fake-range address, which a group wrapping a
@@ -40,7 +93,7 @@ impl DnsRouter {
         response: &Message,
         transport_is_fakeip: bool,
     ) {
-        if !self.options.reverse_mapping
+        if !self.options.dns.reverse_mapping
             || transport_is_fakeip
             || response.rcode() != 0
             || query.questions.is_empty()
@@ -114,6 +167,7 @@ impl DnsRouter {
                 };
                 let Some(server) = router
                     .options
+                    .dns
                     .servers
                     .iter()
                     .find(|server| server.tag == tag)
@@ -214,7 +268,7 @@ impl DnsRouter {
         }
         let mut base = self.dns_timeout();
         let mut evaluates = 0;
-        for rule in &self.options.rules {
+        for rule in &self.options.dns.rules {
             scan(rule, &mut base, &mut evaluates);
         }
         base * (evaluates + 1) + Duration::from_secs(2)

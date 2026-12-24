@@ -128,10 +128,17 @@ impl Engine {
                 Err(error) => Some(error.to_string()),
             }
         };
+        // One shared configuration snapshot for the engine
+        // and every domain manager (route/tunnel/service/
+        // dns): formerly each manager deep-cloned the whole
+        // Options (four resident copies, plus a fifth dns
+        // subtree copy). All mutation (cert-provider key
+        // injection above) happens before this wrap.
+        let options = Arc::new(options);
         // Phase 3c: dns domain assembled here, injected
         // below once the engine Arc exists.
         let dns_router = dns::DnsRouter::new(
-            options.dns.clone(),
+            options.clone(),
             options
                 .inbounds
                 .iter()

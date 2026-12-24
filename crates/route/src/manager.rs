@@ -132,7 +132,7 @@ pub fn dns_rule_needs_gateway_mac(rule: &common::DnsRule) -> bool {
 /// exactly as the former `impl Engine` code scanned
 /// `Engine::options`.
 pub struct RouteManager {
-    pub(crate) options: Options,
+    pub(crate) options: Arc<Options>,
     /// Behind an Arc so matching clones the handle and
     /// drops the lock before walking the databases.
     pub(crate) geo_db: Mutex<Arc<GeoDb>>,
@@ -184,7 +184,7 @@ impl RouteManager {
     /// (route/router.go NewRouter). The geo databases
     /// load eagerly from the configured paths, as before.
     pub fn new(
-        options: Options,
+        options: Arc<Options>,
         rule_uuids: Vec<String>,
         rule_disabled: Vec<AtomicBool>,
         static_find_process_level: u8,
@@ -229,7 +229,13 @@ impl RouteManager {
     /// (preferred_by DNS transports, bridge kind) degrade
     /// to empty/none, matching a default engine's answers.
     pub(crate) fn new_hostless() -> Arc<Self> {
-        Self::new(Options::default(), Vec::new(), Vec::new(), 0, false)
+        Self::new(
+            Arc::new(Options::default()),
+            Vec::new(),
+            Vec::new(),
+            0,
+            false,
+        )
     }
 
     /// Install the host contract. Called by the engine
