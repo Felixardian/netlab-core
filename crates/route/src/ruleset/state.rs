@@ -164,6 +164,37 @@ impl RouteManager {
     /// Match a target against a loaded rule-set
     /// (route/rule/rule_item_rule_set.go).
     pub fn rule_set_matches(&self, tag: &str, target: &Target, match_source: bool) -> bool {
+        // P0 recursion guard: a headless rule may reference
+        // another rule-set, and a cycle (A -> B -> A, or a
+        // self-reference) recursed until stack overflow
+        // crashed the process. Track the visiting chain
+        // per thread; a cycle or excessive nesting depth
+        // simply does not match.
+        thread_local! {
+            static VISITING: std::cell::RefCell<Vec<String>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                VISITING.with(|v| {
+                    v.borrow_mut().pop();
+                });
+            }
+        }
+        let entered = VISITING.with(|v| {
+            let mut chain = v.borrow_mut();
+            if chain.len() >= 16 || chain.iter().any(|t| t == tag) {
+                false
+            } else {
+                chain.push(tag.to_string());
+                true
+            }
+        });
+        if !entered {
+            return false;
+        }
+        let _guard = Guard;
         // Clone the rules handle and drop the global lock
         // before matching: a match can walk a large set
         // (and reference other sets) without serializing

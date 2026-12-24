@@ -336,6 +336,17 @@ pub(crate) fn parse_conditions(
 /// Headless rule (option/rule_set.go HeadlessRule): match-only, no
 /// action, no inbound/rule_set nesting.
 pub fn parse_headless_rule(v: &Value) -> Result<HeadlessRule, ConfigError> {
+    parse_headless_rule_depth(v, 0)
+}
+
+fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, ConfigError> {
+    // P0 recursion guard: unbounded logical nesting in
+    // JSON recursed in parse/match/compact until stack
+    // overflow. Official SRS reader caps at 100; JSON
+    // gets the same cap, explicit error.
+    if depth > 100 {
+        return Err(invalid("logical rule nested too deep"));
+    }
     let obj = obj_of(v, "headless rule")?;
     let ty = get_str(obj, "type").unwrap_or_else(|| "default".into());
     match ty.as_str() {
@@ -354,7 +365,7 @@ pub fn parse_headless_rule(v: &Value) -> Result<HeadlessRule, ConfigError> {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(items)) => {
                     for item in items {
-                        rules.push(parse_headless_rule(item)?);
+                        rules.push(parse_headless_rule_depth(item, depth + 1)?);
                     }
                 }
                 // 125: wrong-typed `rules` is a decode error,
@@ -398,7 +409,7 @@ pub fn parse_plain_rule_set(bytes: &[u8]) -> Result<Vec<HeadlessRule>, ConfigErr
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) => {
             for item in items {
-                rules.push(parse_headless_rule(item)?);
+                rules.push(parse_headless_rule_depth(item, depth + 1)?);
             }
         }
         Some(_) => return Err(invalid("rule-set: rules must be an array")),
@@ -430,7 +441,7 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(items)) => {
                     for item in items {
-                        rules.push(parse_headless_rule(item)?);
+                        rules.push(parse_headless_rule_depth(item, depth + 1)?);
                     }
                 }
                 Some(_) => return Err(invalid("inline rule_set: rules must be an array")),
