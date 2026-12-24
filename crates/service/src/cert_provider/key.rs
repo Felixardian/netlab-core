@@ -312,9 +312,9 @@ impl SigningKey {
             }
             KeyKind::Rsa2048 | KeyKind::Rsa4096 => {
                 // aws-lc from_der wants PKCS#1; unwrap PKCS#8.
-                let (_, content, _) = der_read(&self.pkcs8_der).ok_or_else(&err)?;
+                let (_, content, _) = der_read(&self.pkcs8_der).ok_or_else(err)?;
                 let parts = der_children(content);
-                let pkcs1 = parts.get(2).map(|p| p.1).ok_or_else(&err)?;
+                let pkcs1 = parts.get(2).map(|p| p.1).ok_or_else(err)?;
                 let key = aws_lc_rs::rsa::KeyPair::from_der(pkcs1).map_err(|_| err())?;
                 let mut signature = vec![0u8; key.public_modulus_len()];
                 key.sign(

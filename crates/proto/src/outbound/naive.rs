@@ -394,7 +394,7 @@ trait NowOrNever: std::future::Future {
     where
         Self: Sized,
     {
-        let mut future = Box::pin(self);
+        let mut future = std::pin::pin!(self);
         match future
             .as_mut()
             .poll(&mut std::task::Context::from_waker(futures_waker()))
