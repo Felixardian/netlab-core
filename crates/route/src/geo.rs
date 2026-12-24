@@ -7,10 +7,51 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+/// One geosite entry, precompiled at load: values are
+/// lowercased once and regex entries compiled once
+/// (invalid regex = `Other`, never matches — the old
+/// per-match `Regex::new(..).is_ok_and(..)` outcome).
+/// The pattern is lowercased before compiling, exactly
+/// as the old per-match path did.
+pub enum GeositeEntry {
+    Plain(String),
+    Regex(regex::Regex),
+    Domain(String),
+    Full(String),
+    Other,
+}
+
 #[derive(Default)]
 pub struct GeoDb {
     pub geoip: Option<Mmdb>,
-    pub geosite: HashMap<String, Vec<(u32, String)>>,
+    pub geosite: HashMap<String, Vec<GeositeEntry>>,
+}
+
+/// Lowercase + regex-compile parsed geosite entries once.
+fn compile_geosite(
+    parsed: HashMap<String, Vec<(u32, String)>>,
+) -> HashMap<String, Vec<GeositeEntry>> {
+    parsed
+        .into_iter()
+        .map(|(code, domains)| {
+            let entries = domains
+                .into_iter()
+                .map(|(kind, value)| {
+                    let value = value.to_ascii_lowercase();
+                    match kind {
+                        0 => GeositeEntry::Plain(value),
+                        1 => regex::Regex::new(&value)
+                            .map(GeositeEntry::Regex)
+                            .unwrap_or(GeositeEntry::Other),
+                        2 => GeositeEntry::Domain(value),
+                        3 => GeositeEntry::Full(value),
+                        _ => GeositeEntry::Other,
+                    }
+                })
+                .collect();
+            (code, entries)
+        })
+        .collect()
 }
 
 impl GeoDb {
@@ -20,7 +61,7 @@ impl GeoDb {
             .and_then(|data| Mmdb::parse(data).ok());
         let geosite = geosite_path
             .and_then(|path| std::fs::read(path).ok())
-            .map(|data| parse_geosite(&data))
+            .map(|data| compile_geosite(parse_geosite(&data)))
             .unwrap_or_default();
         GeoDb { geoip, geosite }
     }
@@ -33,17 +74,22 @@ impl GeoDb {
         let Some(domains) = self.geosite.get(&code.to_ascii_uppercase()) else {
             return false;
         };
-        let host = host.to_ascii_lowercase();
-        domains.iter().any(|(kind, value)| {
-            let value = value.to_ascii_lowercase();
-            match kind {
-                0 => host.contains(&value), // Plain
-                1 => regex::Regex::new(&value) // Regex
-                    .is_ok_and(|re| re.is_match(&host)),
-                2 => host == value || host.ends_with(&format!(".{value}")), // Domain
-                3 => host == value,                                         // Full
-                _ => false,
+        let host: std::borrow::Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            host.to_ascii_lowercase().into()
+        } else {
+            host.into()
+        };
+        domains.iter().any(|entry| match entry {
+            GeositeEntry::Plain(value) => host.contains(value.as_str()),
+            GeositeEntry::Regex(re) => re.is_match(&host),
+            GeositeEntry::Domain(value) => {
+                host == value.as_str()
+                    || (host.len() > value.len()
+                        && host.ends_with(value.as_str())
+                        && host.as_bytes()[host.len() - value.len() - 1] == b'.')
             }
+            GeositeEntry::Full(value) => host == value.as_str(),
+            GeositeEntry::Other => false,
         })
     }
 }
@@ -381,7 +427,7 @@ mod tests {
         let data = field_bytes(1, &entry);
         let db = GeoDb {
             geoip: None,
-            geosite: parse_geosite(&data),
+            geosite: compile_geosite(parse_geosite(&data)),
         };
         assert!(db.geosite_match("cn", "www.example.com"));
         assert!(db.geosite_match("CN", "example.com"));

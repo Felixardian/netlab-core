@@ -87,7 +87,7 @@ impl RouteManager {
                         self.install_rule_set(
                             tag,
                             RuleSetState {
-                                rules: rules.clone(),
+                                rules: rules.clone().into(),
                                 loaded: true,
                                 last_updated: Some(std::time::SystemTime::now()),
                                 ..Default::default()
@@ -172,7 +172,7 @@ impl RouteManager {
         self.install_rule_set(
             tag,
             RuleSetState {
-                rules,
+                rules: rules.into(),
                 loaded: true,
                 last_updated: mtime,
                 ..Default::default()
@@ -311,7 +311,7 @@ impl RouteManager {
                     self.install_rule_set(
                         tag,
                         RuleSetState {
-                            rules,
+                            rules: rules.into(),
                             etag,
                             loaded: true,
                             last_updated,
@@ -326,7 +326,7 @@ impl RouteManager {
                     self.install_rule_set(
                         tag,
                         RuleSetState {
-                            rules,
+                            rules: rules.into(),
                             etag: saved.last_etag.clone(),
                             loaded: true,
                             last_updated: (saved.last_updated_unix > 0).then(|| {
@@ -351,7 +351,7 @@ impl RouteManager {
                         self.install_rule_set(
                             tag,
                             RuleSetState {
-                                rules,
+                                rules: rules.into(),
                                 etag: String::new(),
                                 loaded: true,
                                 // rule_set_remote.go: an
@@ -638,7 +638,7 @@ impl RouteManager {
         self.install_rule_set(
             tag,
             RuleSetState {
-                rules,
+                rules: rules.into(),
                 etag: response.etag,
                 loaded: true,
                 last_updated: Some(std::time::SystemTime::now()),
