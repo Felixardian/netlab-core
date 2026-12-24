@@ -354,3 +354,196 @@ impl DnsState {
         );
     }
 }
+
+// -- Memory statistics / cache clearing
+// (service.memoryStats / service.clearMemoryCaches) --
+//
+// Estimates follow the shared methodology documented in
+// common::rule_options: heap payload capacities plus
+// inline struct/vec-slot sizes, excluding allocator and
+// hash-node overhead (lower-bound estimates, not RSS).
+
+/// Live DNS table sizes for `service.memoryStats`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DnsMemoryStats {
+    pub cache_entries: usize,
+    pub cache_capacity: usize,
+    /// Response cache + reverse-mapping table estimate.
+    pub cache_bytes_estimate: usize,
+    pub fakeip_v4_used: usize,
+    pub fakeip_bytes_estimate: usize,
+}
+
+/// What `DnsState::clear_memory_caches` dropped.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DnsCacheClearReport {
+    pub cache_entries: usize,
+    pub reverse_entries: usize,
+    pub doh_idle_connections: usize,
+    pub doh_h2_idle_sessions: usize,
+    pub mux_idle_connections: usize,
+    pub ech_entries: usize,
+    /// Estimate of the cache/reverse/ECH heap dropped;
+    /// idle pooled connections are counted above but their
+    /// stream buffers are not measurable here, so this is
+    /// a lower bound on what was released.
+    pub released_bytes_estimate: usize,
+}
+
+fn cache_key_heap(key: &CacheKey) -> usize {
+    key.transport.capacity()
+        + key.name.capacity()
+        + key
+            .client_subnet
+            .as_ref()
+            .map_or(0, |subnet| subnet.capacity())
+}
+
+fn message_estimate(message: &Message) -> usize {
+    let mut total = std::mem::size_of::<Message>()
+        + message.questions.capacity() * std::mem::size_of::<Question>()
+        + message
+            .questions
+            .iter()
+            .map(|question| question.name.capacity())
+            .sum::<usize>();
+    for records in [&message.answers, &message.authority, &message.additional] {
+        total += records.capacity() * std::mem::size_of::<Record>()
+            + records
+                .iter()
+                .map(|record| record.name.capacity() + record.rdata.capacity())
+                .sum::<usize>();
+    }
+    if let Some(edns) = &message.edns {
+        total += std::mem::size_of::<Edns>()
+            + edns.options.capacity() * std::mem::size_of::<(u16, Vec<u8>)>()
+            + edns
+                .options
+                .iter()
+                .map(|(_, value)| value.capacity())
+                .sum::<usize>();
+    }
+    total
+}
+
+fn dns_cache_estimate(cache: &LruCache<CacheKey, CachedEntry>) -> usize {
+    // Hash bucket array (entry + control byte per bucket).
+    let mut total = cache.map.capacity()
+        * (std::mem::size_of::<(CacheKey, (CachedEntry, u64))>() + 1)
+        + cache
+            .map
+            .iter()
+            .map(|(key, (entry, _))| cache_key_heap(key) + message_estimate(&entry.message))
+            .sum::<usize>();
+    // LRU order queue holds a cloned key per touch.
+    total += cache.order.capacity() * std::mem::size_of::<(CacheKey, u64)>()
+        + cache
+            .order
+            .iter()
+            .map(|(key, _)| cache_key_heap(key))
+            .sum::<usize>();
+    total
+}
+
+fn reverse_estimate(reverse: &LruCache<IpAddr, ReverseEntry>) -> usize {
+    reverse.map.capacity() * (std::mem::size_of::<(IpAddr, (ReverseEntry, u64))>() + 1)
+        + reverse
+            .map
+            .values()
+            .map(|(entry, _)| entry.domain.capacity())
+            .sum::<usize>()
+        + reverse.order.capacity() * std::mem::size_of::<(IpAddr, u64)>()
+}
+
+impl DnsState {
+    pub fn memory_stats(&self) -> DnsMemoryStats {
+        let (cache_entries, cache_capacity, cache_bytes) = {
+            let cache = self.cache.lock().unwrap();
+            (cache.map.len(), cache.capacity, dns_cache_estimate(&cache))
+        };
+        let reverse_bytes = reverse_estimate(&self.reverse.lock().unwrap());
+        let (fakeip_v4_used, fakeip_bytes_estimate) = {
+            let fakeip = self.fakeip.lock().unwrap();
+            let used = fakeip.by_domain.values().filter(|ip| ip.is_ipv4()).count();
+            let bytes = fakeip.by_domain.capacity()
+                * (std::mem::size_of::<((String, u16), IpAddr)>() + 1)
+                + fakeip
+                    .by_domain
+                    .keys()
+                    .map(|(domain, _)| domain.capacity())
+                    .sum::<usize>()
+                + fakeip.by_ip.capacity() * (std::mem::size_of::<(IpAddr, String)>() + 1)
+                + fakeip
+                    .by_ip
+                    .values()
+                    .map(|domain| domain.capacity())
+                    .sum::<usize>();
+            (used, bytes)
+        };
+        DnsMemoryStats {
+            cache_entries,
+            cache_capacity,
+            cache_bytes_estimate: cache_bytes + reverse_bytes,
+            fakeip_v4_used,
+            fakeip_bytes_estimate,
+        }
+    }
+
+    /// Drop releasable DNS caches and idle pooled
+    /// connections without touching in-flight work:
+    /// response cache, reverse mapping, ECH config cache,
+    /// idle DoH HTTP/1.1 streams, idle DoH h2 sessions
+    /// (in-flight sessions stay), idle shared mux
+    /// connections (pending queries stay). FakeIP
+    /// mappings, singleflight leaders, hosts/DHCP/resolv
+    /// state and configuration are not caches to drop
+    /// here and are left alone.
+    pub fn clear_memory_caches(&self) -> DnsCacheClearReport {
+        let mut report = DnsCacheClearReport::default();
+        {
+            let mut cache = self.cache.lock().unwrap();
+            report.cache_entries = cache.map.len();
+            report.released_bytes_estimate += dns_cache_estimate(&cache);
+            cache.clear();
+            cache.map.shrink_to_fit();
+            cache.order.shrink_to_fit();
+        }
+        {
+            let mut reverse = self.reverse.lock().unwrap();
+            report.reverse_entries = reverse.map.len();
+            report.released_bytes_estimate += reverse_estimate(&reverse);
+            reverse.clear();
+            reverse.map.shrink_to_fit();
+            reverse.order.shrink_to_fit();
+        }
+        {
+            let mut ech = self.ech.lock().unwrap();
+            report.ech_entries = ech.len();
+            report.released_bytes_estimate += ech.capacity()
+                * (std::mem::size_of::<(String, (Instant, Vec<u8>))>() + 1)
+                + ech
+                    .iter()
+                    .map(|(name, (_, value))| name.capacity() + value.capacity())
+                    .sum::<usize>();
+            ech.clear();
+            ech.shrink_to_fit();
+        }
+        {
+            let mut pool = self.doh_pool.lock().unwrap();
+            report.doh_idle_connections = pool.values().map(Vec::len).sum();
+            pool.clear();
+            pool.shrink_to_fit();
+        }
+        {
+            let mut pool = self.doh_h2_pool.lock().unwrap();
+            let before = pool.len();
+            pool.retain(|_, session| {
+                session.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+            });
+            report.doh_h2_idle_sessions = before - pool.len();
+            pool.shrink_to_fit();
+        }
+        report.mux_idle_connections = self.conn_pools.clear_idle();
+        report
+    }
+}

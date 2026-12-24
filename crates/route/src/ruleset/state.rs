@@ -152,6 +152,30 @@ impl RouteManager {
         Ok(())
     }
 
+    /// Loaded rule-set memory estimates
+    /// (`service.memoryStats`): (sets with installed
+    /// state, compact matcher bytes, non-compact program
+    /// bytes). Compact and program are disjoint (see
+    /// `Conditions::compact_memory_bytes_estimate`).
+    /// Defined-but-unloaded sets contribute nothing here;
+    /// inline definitions retained in the options snapshot
+    /// are counted by the caller.
+    pub fn rule_sets_memory_estimate(&self) -> (usize, usize, usize) {
+        let state = self.rule_sets_state.lock().unwrap();
+        let mut compact = 0usize;
+        let mut program = state.capacity() * (std::mem::size_of::<(String, RuleSetState)>() + 1);
+        for (tag, set) in state.iter() {
+            program += tag.capacity()
+                + set.etag.capacity()
+                + set.rules.len() * std::mem::size_of::<HeadlessRule>();
+            for rule in set.rules.iter() {
+                compact += rule.compact_memory_bytes_estimate();
+                program += rule.program_memory_bytes_estimate();
+            }
+        }
+        (state.len(), compact, program)
+    }
+
     pub fn rule_set_rule_count(&self, tag: &str) -> usize {
         self.rule_sets_state
             .lock()

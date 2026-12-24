@@ -849,6 +849,325 @@ impl Conditions {
     }
 }
 
+// -- Resident-memory estimates (service.memoryStats) --
+//
+// Methodology, shared by every `*Estimate` figure the
+// kernel reports: heap payload capacities (string/vec
+// capacities, compact-set bitmaps/ranges) plus inline
+// struct and vec-slot sizes. Allocator rounding, hash/BTree
+// node overhead and compiled-regex program size (only the
+// pattern text is counted) are excluded, so the figures
+// are lower-bound estimates of the named structures, not
+// process RSS. They are computed from the live structures
+// on each call; no counters are maintained.
+
+fn string_heap(value: &String) -> usize {
+    value.capacity()
+}
+
+fn opt_string_heap(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, string_heap)
+}
+
+fn string_vec_estimate(values: &Vec<String>) -> usize {
+    values.capacity() * std::mem::size_of::<String>()
+        + values.iter().map(string_heap).sum::<usize>()
+}
+
+fn vec_estimate<T>(values: &Vec<T>) -> usize {
+    values.capacity() * std::mem::size_of::<T>()
+}
+
+fn string_map_estimate(map: &BTreeMap<String, Vec<String>>) -> usize {
+    map.iter()
+        .map(|(key, values)| {
+            std::mem::size_of::<(String, Vec<String>)>()
+                + string_heap(key)
+                + string_vec_estimate(values)
+        })
+        .sum()
+}
+
+fn arc_string_slice_estimate(values: &Arc<[String]>) -> usize {
+    values.len() * std::mem::size_of::<String>() + values.iter().map(string_heap).sum::<usize>()
+}
+
+fn arc_regex_slice_estimate(values: &Arc<[Option<regex::Regex>]>) -> usize {
+    values.len() * std::mem::size_of::<Option<regex::Regex>>()
+        + values
+            .iter()
+            .flatten()
+            .map(|regex| regex.as_str().len())
+            .sum::<usize>()
+}
+
+fn arc_ranges_map_estimate(values: &Arc<[(String, IpRanges)]>) -> usize {
+    values.len() * std::mem::size_of::<(String, IpRanges)>()
+        + values
+            .iter()
+            .map(|(key, ranges)| string_heap(key) + ranges.memory_bytes())
+            .sum::<usize>()
+}
+
+impl Conditions {
+    /// Compact matcher storage only (official succinct
+    /// domain set + AdGuard blob + IP range sets, including
+    /// the precompiled interface/DNS-server range maps):
+    /// the `ruleSetBytesEstimate` component for headless
+    /// rules. List forms folded into these by `compact()`
+    /// are empty and counted in the program estimate.
+    pub fn compact_memory_bytes_estimate(&self) -> usize {
+        self.domain_set.as_ref().map_or(0, |set| set.memory_bytes())
+            + self
+                .adguard_set
+                .as_ref()
+                .map_or(0, |set| set.memory_bytes())
+            + self.ip_ranges.memory_bytes()
+            + self.source_ip_ranges.memory_bytes()
+            + arc_ranges_map_estimate(&self.interface_address_ranges)
+            + arc_ranges_map_estimate(&self.network_interface_address_ranges)
+            + self.default_interface_address_ranges.memory_bytes()
+            + arc_ranges_map_estimate(&self.dns_server_address_ranges)
+    }
+
+    /// Everything except the compact storage above: the
+    /// struct itself, condition list heap and the derived
+    /// precompiled forms (lowercased lists, port ranges,
+    /// canonical search domains, regex patterns). With
+    /// `include_compact`, the compact storage is added
+    /// (route/DNS rules, whose compact forms are not
+    /// reported separately).
+    pub fn program_memory_bytes_estimate(&self, include_compact: bool) -> usize {
+        let mut total = std::mem::size_of::<Conditions>();
+        for values in [
+            &self.inbound,
+            &self.network,
+            &self.auth_user,
+            &self.protocol,
+            &self.client,
+            &self.domain,
+            &self.domain_suffix,
+            &self.domain_keyword,
+            &self.domain_regex,
+            &self.source_ip_cidr,
+            &self.ip_cidr,
+            &self.source_port_range,
+            &self.port_range,
+            &self.process_name,
+            &self.process_path,
+            &self.process_path_regex,
+            &self.package_name,
+            &self.package_name_regex,
+            &self.user,
+            &self.clash_mode,
+            &self.network_type,
+            &self.wifi_ssid,
+            &self.wifi_bssid,
+            &self.gateway_mac_address,
+            &self.source_mac_address,
+            &self.source_hostname,
+            &self.rule_set,
+            &self.adguard_domain,
+            &self.default_interface_address,
+            &self.preferred_by,
+            &self.geoip,
+            &self.geosite,
+            &self.source_geoip,
+        ] {
+            total += string_vec_estimate(values);
+        }
+        total += vec_estimate(&self.source_port)
+            + vec_estimate(&self.port)
+            + vec_estimate(&self.user_id)
+            + vec_estimate(&self.query_type)
+            + opt_string_heap(&self.domain_match_strategy)
+            + string_map_estimate(&self.interface_address)
+            + string_map_estimate(&self.network_interface_address)
+            + string_map_estimate(&self.dns_server_address)
+            + string_map_estimate(&self.dns_search_domain)
+            + arc_regex_slice_estimate(&self.domain_regex_compiled)
+            + arc_regex_slice_estimate(&self.process_path_regex_compiled)
+            + arc_regex_slice_estimate(&self.package_name_regex_compiled)
+            + arc_string_slice_estimate(&self.domain_suffix_lower)
+            + arc_string_slice_estimate(&self.domain_keyword_lower)
+            + arc_string_slice_estimate(&self.gateway_mac_normalized)
+            + self.source_port_ranges.len() * std::mem::size_of::<(u16, u16)>()
+            + self.port_ranges.len() * std::mem::size_of::<(u16, u16)>()
+            + self.dns_search_domain_canonical.len() * std::mem::size_of::<(String, Vec<String>)>()
+            + self
+                .dns_search_domain_canonical
+                .iter()
+                .map(|(key, values)| string_heap(key) + string_vec_estimate(values))
+                .sum::<usize>();
+        if include_compact {
+            total += self.compact_memory_bytes_estimate();
+        }
+        total
+    }
+}
+
+fn route_options_heap(options: &RouteOptionsFields) -> usize {
+    opt_string_heap(&options.override_address)
+        + opt_string_heap(&options.network_strategy)
+        + opt_string_heap(&options.tls_spoof)
+        + opt_string_heap(&options.tls_spoof_method)
+}
+
+fn rule_action_estimate(action: &RuleAction) -> usize {
+    let heap = match action {
+        RuleAction::Route { outbound, options } => {
+            string_heap(outbound) + route_options_heap(options)
+        }
+        RuleAction::RouteOptions { options } => route_options_heap(options),
+        RuleAction::Bypass { outbound, options } => {
+            opt_string_heap(outbound) + route_options_heap(options)
+        }
+        RuleAction::Sniff { sniffers, timeout } => {
+            string_vec_estimate(sniffers) + opt_string_heap(timeout)
+        }
+        RuleAction::Resolve {
+            server,
+            timeout,
+            strategy,
+            client_subnet,
+            ..
+        } => {
+            opt_string_heap(server)
+                + opt_string_heap(timeout)
+                + opt_string_heap(strategy)
+                + opt_string_heap(client_subnet)
+        }
+        RuleAction::SniffOverrideDestination
+        | RuleAction::Reject { .. }
+        | RuleAction::HijackDns => 0,
+    };
+    std::mem::size_of::<RuleAction>() + heap
+}
+
+impl Rule {
+    /// Program estimate including compact forms (route
+    /// rules have no separate compact figure).
+    pub fn program_memory_bytes_estimate(&self) -> usize {
+        match self {
+            Rule::Default { conditions, action } => {
+                conditions.program_memory_bytes_estimate(true) + rule_action_estimate(action)
+            }
+            Rule::Logical {
+                mode,
+                rules,
+                action,
+                ..
+            } => {
+                string_heap(mode)
+                    + rules.capacity() * std::mem::size_of::<Rule>()
+                    + rules
+                        .iter()
+                        .map(Rule::program_memory_bytes_estimate)
+                        .sum::<usize>()
+                    + rule_action_estimate(action)
+            }
+        }
+    }
+}
+
+fn dns_action_options_heap(options: &DnsActionOptions) -> usize {
+    opt_string_heap(&options.strategy)
+        + opt_string_heap(&options.timeout)
+        + opt_string_heap(&options.client_subnet)
+}
+
+fn dns_action_estimate(action: &DnsAction) -> usize {
+    let heap = match action {
+        DnsAction::Route {
+            server, options, ..
+        } => opt_string_heap(server) + dns_action_options_heap(options),
+        DnsAction::Evaluate {
+            server,
+            tag,
+            options,
+            ..
+        } => opt_string_heap(server) + opt_string_heap(tag) + dns_action_options_heap(options),
+        DnsAction::RouteOptions { options } => dns_action_options_heap(options),
+        DnsAction::Predefined {
+            answer, ns, extra, ..
+        } => string_vec_estimate(answer) + string_vec_estimate(ns) + string_vec_estimate(extra),
+        DnsAction::Respond | DnsAction::Reject { .. } => 0,
+    };
+    std::mem::size_of::<DnsAction>() + heap
+}
+
+impl DnsRule {
+    /// Program estimate including compact forms (DNS rules
+    /// have no separate compact figure).
+    pub fn program_memory_bytes_estimate(&self) -> usize {
+        match self {
+            DnsRule::Default {
+                conditions,
+                response,
+                action,
+                ..
+            } => {
+                conditions.program_memory_bytes_estimate(true)
+                    + std::mem::size_of::<DnsResponseMatch>()
+                    + response
+                        .match_response
+                        .as_ref()
+                        .and_then(|tag| tag.as_ref())
+                        .map_or(0, string_heap)
+                    + string_vec_estimate(&response.response_answer)
+                    + string_vec_estimate(&response.response_ns)
+                    + string_vec_estimate(&response.response_extra)
+                    + dns_action_estimate(action)
+            }
+            DnsRule::Logical {
+                mode,
+                rules,
+                action,
+                ..
+            } => {
+                string_heap(mode)
+                    + rules.capacity() * std::mem::size_of::<DnsRule>()
+                    + rules
+                        .iter()
+                        .map(DnsRule::program_memory_bytes_estimate)
+                        .sum::<usize>()
+                    + dns_action_estimate(action)
+            }
+        }
+    }
+}
+
+impl HeadlessRule {
+    /// Compact matcher storage of this headless rule tree
+    /// (the `ruleSetBytesEstimate` component).
+    pub fn compact_memory_bytes_estimate(&self) -> usize {
+        match self {
+            HeadlessRule::Default(conditions) => conditions.compact_memory_bytes_estimate(),
+            HeadlessRule::Logical { rules, .. } => rules
+                .iter()
+                .map(HeadlessRule::compact_memory_bytes_estimate)
+                .sum(),
+        }
+    }
+
+    /// Non-compact program estimate of this headless rule
+    /// tree (struct/list/derived heap; compact storage is
+    /// reported separately and not double-counted).
+    pub fn program_memory_bytes_estimate(&self) -> usize {
+        match self {
+            HeadlessRule::Default(conditions) => conditions.program_memory_bytes_estimate(false),
+            HeadlessRule::Logical { mode, rules, .. } => {
+                string_heap(mode)
+                    + rules.capacity() * std::mem::size_of::<HeadlessRule>()
+                    + rules
+                        .iter()
+                        .map(HeadlessRule::program_memory_bytes_estimate)
+                        .sum::<usize>()
+            }
+        }
+    }
+}
+
 /// Condition keys accepted in route rules (option/rule.go).
 pub const ROUTE_CONDITION_KEYS: &[&str] = &[
     "inbound",

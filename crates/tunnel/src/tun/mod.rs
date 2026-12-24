@@ -226,6 +226,12 @@ pub struct TunStats {
     pub memory_pressure: u64,
     /// Live system/mixed TCP NAT sessions (stack_system_nat).
     pub system_nat_sessions: u64,
+    /// Live dispatcher accepted-UDP sessions (gauge, not a
+    /// counter; `service.memoryStats` udpFlows component).
+    pub dispatcher_udp_sessions: u64,
+    /// Dispatcher accepted-UDP session-table estimate
+    /// (`service.memoryStats` udpStateEstimate component).
+    pub dispatcher_udp_state_estimate: u64,
 }
 
 #[derive(Default)]
@@ -256,13 +262,19 @@ pub(crate) struct StatsInner {
 
 impl StatsInner {
     fn snapshot(&self) -> TunStats {
-        let dispatcher = self
+        let (dispatcher, dispatcher_udp_sessions, dispatcher_udp_state_estimate) = self
             .dispatcher
             .lock()
             .unwrap()
             .as_ref()
             .and_then(|weak| weak.upgrade())
-            .map(|dispatcher| dispatcher.stats())
+            .map(|dispatcher| {
+                (
+                    dispatcher.stats(),
+                    dispatcher.udp_session_count() as u64,
+                    dispatcher.udp_state_estimate() as u64,
+                )
+            })
             .unwrap_or_default();
         TunStats {
             packets_in: self.packets_in.load(Ordering::Relaxed),
@@ -299,6 +311,8 @@ impl StatsInner {
             ingress_batch_packets: self.ingress_batch_packets.load(Ordering::Relaxed),
             memory_pressure: self.memory_pressure.load(Ordering::Relaxed),
             system_nat_sessions: self.system_nat_sessions.load(Ordering::Relaxed),
+            dispatcher_udp_sessions,
+            dispatcher_udp_state_estimate,
         }
     }
 }

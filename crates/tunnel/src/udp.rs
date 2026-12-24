@@ -415,6 +415,41 @@ impl UdpSessions {
         self.map.lock().unwrap().len()
     }
 
+    /// Resident estimate of the NAT session table
+    /// (`service.memoryStats` udpStateEstimate component):
+    /// bucket array, session structs, key inbound strings
+    /// and per-session sent-peer sets. Packet-conn
+    /// internals behind each session are not measurable
+    /// here and are excluded.
+    pub fn state_estimate(&self) -> usize {
+        let map = self.map.lock().unwrap();
+        let mut total = map.capacity() * (std::mem::size_of::<(SessionKey, Arc<UdpSession>)>() + 1)
+            + map
+                .iter()
+                .map(|(key, session)| {
+                    key.inbound.capacity() + std::mem::size_of::<UdpSession>() + {
+                        let sent = session.sent.lock().unwrap();
+                        sent.addrs.capacity() * (std::mem::size_of::<(String, u16)>() + 1)
+                            + sent
+                                .addrs
+                                .iter()
+                                .map(|(host, _)| host.capacity())
+                                .sum::<usize>()
+                            + sent.ips.capacity() * (std::mem::size_of::<IpAddr>() + 1)
+                    }
+                })
+                .sum::<usize>();
+        drop(map);
+        let create_locks = self.create_locks.lock().unwrap();
+        total += create_locks.capacity()
+            * (std::mem::size_of::<(SessionKey, Arc<tokio::sync::Mutex<()>>)>() + 1)
+            + create_locks
+                .keys()
+                .map(|key| key.inbound.capacity())
+                .sum::<usize>();
+        total
+    }
+
     pub fn stats(&self) -> UdpNatStats {
         use std::sync::atomic::Ordering::Relaxed;
         UdpNatStats {

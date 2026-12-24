@@ -445,6 +445,30 @@ impl DnsConnPools {
         self.gates.lock().unwrap().clear();
     }
 
+    /// Drop pooled connections with no pending query
+    /// (`service.clearMemoryCaches`); connections serving
+    /// in-flight queries stay pooled. Returns how many
+    /// were dropped. Establishment gates stay: clearing
+    /// one mid-dial would split single-flight.
+    pub fn clear_idle(&self) -> usize {
+        let mut dropped = 0;
+        {
+            let mut pool = self.udp.lock().unwrap();
+            let before = pool.len();
+            pool.retain(|_, mux| !mux.inner.pending.lock().unwrap().is_empty());
+            dropped += before - pool.len();
+            pool.shrink_to_fit();
+        }
+        {
+            let mut pool = self.stream.lock().unwrap();
+            let before = pool.len();
+            pool.retain(|_, mux| !mux.inner.pending.lock().unwrap().is_empty());
+            dropped += before - pool.len();
+            pool.shrink_to_fit();
+        }
+        dropped
+    }
+
     fn gate(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.gates
             .lock()

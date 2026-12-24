@@ -1,0 +1,184 @@
+// Memory statistics + releasable-cache clearing for the
+// host memory page (`service.memoryStats` /
+// `service.clearMemoryCaches`, hub-native; no official
+// libbox counterpart). Every figure is read from the live
+// domain state at call time — connection table, UDP NAT
+// table, DNS cache/fakeip tables, route rule program and
+// loaded rule-set storage — with the estimate methodology
+// documented in common::rule_options. TUN dispatcher UDP
+// flows live behind the ffi TUN handles, so the ffi layer
+// adds those two components; slab buffer pools are
+// pump-task-local with no shared handle and are neither
+// reported nor clearable from here.
+
+#[allow(unused_imports)]
+use super::*;
+
+/// Kernel memory snapshot. `fakeip_v4_capacity` is `None`
+/// when no fakeip server configures an inet4 range (the
+/// ffi layer then omits both fakeIpV4 fields).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemoryStats {
+    pub connections: usize,
+    pub nat_slots: usize,
+    pub dns_cache_entries: usize,
+    pub dns_cache_capacity: usize,
+    pub route_rules: usize,
+    pub rule_sets: usize,
+    pub rule_set_bytes_estimate: usize,
+    pub fakeip_v4_used: usize,
+    pub fakeip_v4_capacity: Option<u64>,
+    pub fakeip_bytes_estimate: usize,
+    pub connection_records_estimate: usize,
+    /// UDP NAT table only; ffi adds the TUN dispatcher
+    /// component when TUN inbounds are running.
+    pub udp_state_estimate: usize,
+    pub dns_cache_bytes_estimate: usize,
+    pub rule_program_bytes_estimate: usize,
+}
+
+/// What `Engine::clear_memory_caches` dropped. Idle
+/// pooled connections are counted; their stream buffers
+/// are not measurable, so `released_bytes_estimate`
+/// covers only the measured caches/records (lower bound).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClearMemoryCachesReport {
+    pub dns_cache_entries: usize,
+    pub dns_reverse_entries: usize,
+    pub doh_idle_connections: usize,
+    pub doh_h2_idle_sessions: usize,
+    pub dns_mux_idle_connections: usize,
+    pub ech_cache_entries: usize,
+    pub http_transports: usize,
+    pub http_idle_connections: usize,
+    pub http_retired_sessions: usize,
+    pub recent_connection_records: usize,
+    pub owner_cache_entries: usize,
+    pub released_bytes_estimate: usize,
+}
+
+impl Engine {
+    pub fn memory_stats(&self) -> MemoryStats {
+        let dns = self.dns.dns_state.memory_stats();
+        let (_loaded_sets, rule_set_bytes, rule_set_program) =
+            self.route.rule_sets_memory_estimate();
+        // Rule program: main route rules + DNS rules (both
+        // live in the options snapshot) + loaded headless
+        // rules' non-compact part + inline rule-set
+        // definitions retained in the snapshot (their
+        // compact forms may share Arcs with the installed
+        // copy, so only the program part is counted).
+        let mut rule_program = rule_set_program
+            + self
+                .options
+                .route
+                .rules
+                .iter()
+                .map(|rule| rule.program_memory_bytes_estimate())
+                .sum::<usize>()
+            + self
+                .options
+                .dns
+                .rules
+                .iter()
+                .map(|rule| rule.program_memory_bytes_estimate())
+                .sum::<usize>();
+        for set in &self.options.route.rule_sets {
+            if let common::RuleSetKind::Inline { rules } = &set.kind {
+                rule_program += rules
+                    .iter()
+                    .map(|rule| rule.program_memory_bytes_estimate())
+                    .sum::<usize>();
+            }
+        }
+        MemoryStats {
+            connections: self.tunnel.connection_count(),
+            nat_slots: self.tunnel.udp_session_count(),
+            dns_cache_entries: dns.cache_entries,
+            dns_cache_capacity: dns.cache_capacity,
+            route_rules: self.options.route.rules.len(),
+            rule_sets: self
+                .options
+                .route
+                .rule_sets
+                .iter()
+                .map(|set| set.tags.len())
+                .sum(),
+            rule_set_bytes_estimate: rule_set_bytes,
+            fakeip_v4_used: dns.fakeip_v4_used,
+            fakeip_v4_capacity: self.fakeip_v4_capacity(),
+            fakeip_bytes_estimate: dns.fakeip_bytes_estimate,
+            connection_records_estimate: self.tunnel.connection_records_estimate(),
+            udp_state_estimate: self.tunnel.udp_state_estimate(),
+            dns_cache_bytes_estimate: dns.cache_bytes_estimate,
+            rule_program_bytes_estimate: rule_program,
+        }
+    }
+
+    /// Usable fakeip IPv4 addresses across the configured
+    /// inet4 ranges (dns/transport/fakeip store.go: network
+    /// and base+1 reserved, broadcast never allocated, so
+    /// usable offsets are 2..=range_size-2). `None` when
+    /// no fakeip server has an inet4 range. Multiple
+    /// ranges share one allocation table; the capacity is
+    /// the sum of the ranges' usable counts.
+    fn fakeip_v4_capacity(&self) -> Option<u64> {
+        let mut total: Option<u64> = None;
+        for server in &self.options.dns.servers {
+            if let common::DnsServerKind::FakeIp {
+                inet4_range: Some(range),
+                ..
+            } = &server.kind
+            {
+                if let Some((_, prefix)) = range.split_once('/') {
+                    if let Ok(prefix) = prefix.parse::<u32>() {
+                        if prefix <= 32 {
+                            let range_size = 1u64 << (32 - prefix);
+                            let usable = range_size.saturating_sub(3);
+                            total = Some(total.unwrap_or(0) + usable);
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Drop releasable caches and idle pooled connections
+    /// without affecting running connections or
+    /// configuration: DNS response/reverse/ECH caches,
+    /// idle DoH + DNS mux pooled connections, idle HTTP
+    /// client pooled connections (busy sessions retire and
+    /// drain), retained closed-connection records and the
+    /// process-owner cache. FakeIP mappings, rule-sets,
+    /// logs, urltest history and protocol session clients
+    /// (anytls/mux/v2ray/ssh/quic/wireguard — stateful,
+    /// may carry running connections) are not touched.
+    pub fn clear_memory_caches(&self) -> ClearMemoryCachesReport {
+        let dns = self.dns.dns_state.clear_memory_caches();
+        let (http_transports, http_idle, http_retired) =
+            http_client::close_idle_transports(&self.http_client);
+        let (recent_records, recent_bytes) = self.tunnel.clear_recent_connections();
+        let owner_entries = {
+            let mut cache = self.platform.owner_cache.lock().unwrap();
+            let entries = cache.len();
+            cache.clear();
+            cache.shrink_to_fit();
+            entries
+        };
+        ClearMemoryCachesReport {
+            dns_cache_entries: dns.cache_entries,
+            dns_reverse_entries: dns.reverse_entries,
+            doh_idle_connections: dns.doh_idle_connections,
+            doh_h2_idle_sessions: dns.doh_h2_idle_sessions,
+            dns_mux_idle_connections: dns.mux_idle_connections,
+            ech_cache_entries: dns.ech_entries,
+            http_transports,
+            http_idle_connections: http_idle,
+            http_retired_sessions: http_retired,
+            recent_connection_records: recent_records,
+            owner_cache_entries: owner_entries,
+            released_bytes_estimate: dns.released_bytes_estimate + recent_bytes,
+        }
+    }
+}

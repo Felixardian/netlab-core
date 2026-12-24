@@ -185,6 +185,13 @@ impl ServiceManager {
                 start_unix: info.start_unix,
                 upload: info.upload.load(Ordering::Relaxed),
                 download: info.download.load(Ordering::Relaxed),
+                destination_ip: info.destination_ip.map(|ip| ip.to_string()),
+                source_ip: info.source_ip.map(|ip| ip.to_string()),
+                source_port: info.source_port,
+                process_path: info.process_path.clone(),
+                package_name: info.package_name.clone(),
+                user: info.user.clone(),
+                user_id: info.user_id,
             })
             .collect()
     }

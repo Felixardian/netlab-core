@@ -302,4 +302,84 @@ impl TunnelManager {
     pub fn udp_session_count(&self) -> usize {
         self.udp_sessions.count()
     }
+
+    /// UDP NAT session-table estimate (see
+    /// `UdpSessions::state_estimate`).
+    pub fn udp_state_estimate(&self) -> usize {
+        self.udp_sessions.state_estimate()
+    }
+
+    /// One tracked connection record's estimate; the
+    /// relay streams behind an active record are not part
+    /// of the record and are excluded.
+    fn record_estimate(info: &ConnectionInfo) -> usize {
+        std::mem::size_of::<ConnectionInfo>()
+                + info.id.capacity()
+                + info.inbound.capacity()
+                + info.network.capacity()
+                + info.host.capacity()
+                + info.source.as_ref().map_or(0, |s| s.capacity())
+                + info.outbound.capacity()
+                + info.inbound_type.capacity()
+                + info.domain.capacity()
+                + info.sniff_host.capacity()
+                + info.process_path.capacity()
+                + info.package_name.capacity()
+                + info.user.capacity()
+                + info.source_mac.capacity()
+                + info.source_hostname.capacity()
+                + info.outbound_type.capacity()
+                + info.chain.capacity() * std::mem::size_of::<String>()
+                + info
+                    .chain
+                    .iter()
+                    .map(|tag| tag.capacity())
+                    .sum::<usize>()
+                + info.rule.as_ref().map_or(0, |rule| rule.capacity())
+                // Arc allocations for the shared counters /
+                // close flag (Notify internals excluded).
+                + std::mem::size_of::<std::sync::atomic::AtomicU64>() * 2
+                + std::mem::size_of::<std::sync::atomic::AtomicBool>()
+    }
+
+    /// Tracked connection-record estimate
+    /// (`service.memoryStats` connectionRecordsEstimate):
+    /// active table + retained recent (closed) records.
+    pub fn connection_records_estimate(&self) -> usize {
+        let connections = self.connections.lock().unwrap();
+        let mut total = connections.capacity()
+            * (std::mem::size_of::<(String, Arc<ConnectionInfo>)>() + 1)
+            + connections
+                .iter()
+                .map(|(id, info)| id.capacity() + Self::record_estimate(info))
+                .sum::<usize>();
+        drop(connections);
+        let recent = self.recent_connections.lock().unwrap();
+        total += recent.capacity() * std::mem::size_of::<Arc<ConnectionInfo>>()
+            + recent
+                .iter()
+                .map(|info| Self::record_estimate(info))
+                .sum::<usize>();
+        total
+    }
+
+    /// Drop retained closed-connection records
+    /// (`service.clearMemoryCaches`); active connections
+    /// are untouched. Returns (records dropped, their
+    /// estimate before dropping, excluding the active
+    /// table). Records still referenced elsewhere (an
+    /// in-flight observability snapshot) live until that
+    /// reference drops.
+    pub fn clear_recent_connections(&self) -> (usize, usize) {
+        let mut recent = self.recent_connections.lock().unwrap();
+        let count = recent.len();
+        let bytes = recent.capacity() * std::mem::size_of::<Arc<ConnectionInfo>>()
+            + recent
+                .iter()
+                .map(|info| Self::record_estimate(info))
+                .sum::<usize>();
+        recent.clear();
+        recent.shrink_to_fit();
+        (count, bytes)
+    }
 }

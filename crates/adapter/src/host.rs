@@ -135,4 +135,18 @@ pub struct ConnectionSnapshot {
     pub start_unix: u64,
     pub upload: u64,
     pub download: u64,
+    /// Resolved destination IP when known (the host
+    /// resolves the owning app from the
+    /// source/destination four-tuple, e.g. Android
+    /// `getConnectionOwnerUid`).
+    pub destination_ip: Option<String>,
+    pub source_ip: Option<String>,
+    pub source_port: Option<u16>,
+    /// Process/package attribution as recorded at route
+    /// time; empty when the kernel could not attribute
+    /// (the host then resolves it from the four-tuple).
+    pub process_path: String,
+    pub package_name: String,
+    pub user: String,
+    pub user_id: Option<i32>,
 }

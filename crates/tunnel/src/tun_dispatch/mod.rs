@@ -1306,6 +1306,26 @@ impl FlowDispatcher {
         self.inner.lock().unwrap().udp_by_id.len()
     }
 
+    /// Accepted-UDP session-table estimate
+    /// (`service.memoryStats` udpStateEstimate component):
+    /// both index maps, session structs, target-host
+    /// strings and contacted-peer sets.
+    pub fn udp_state_estimate(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        let mut total = inner.udp_sessions.capacity()
+            * (std::mem::size_of::<(UdpSessionKey, u64)>() + 1)
+            + inner.udp_by_id.capacity()
+                * (std::mem::size_of::<(u64, (UdpSessionKey, Arc<Mutex<UdpAcceptSession>>))>() + 1);
+        for (_, session) in inner.udp_by_id.values() {
+            let session = session.lock().unwrap();
+            total += std::mem::size_of::<UdpAcceptSession>()
+                + session.target_host.capacity()
+                + session.contacted_addrs.capacity() * (std::mem::size_of::<IpAddr>() + 1)
+                + session.contacted.capacity() * (std::mem::size_of::<SocketAddr>() + 1);
+        }
+        total
+    }
+
     /// Ingress ICMP error (host-generated): translate and
     /// forward through the matching flow port, or apply its
     /// effect to an accepted UDP session. `None` = not ours,

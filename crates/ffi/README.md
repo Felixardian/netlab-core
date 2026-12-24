@@ -226,6 +226,7 @@ Byte payloads travel base64 (`data_base64`,
 | `ruleSetUpdateTask.run` | `task` | {} | `sbffi_ui_rule_set_update_task_run` |
 | `service.clashMode` | `service` | string (JSON text) | `sbffi_clash_mode` |
 | `service.clearLogs` | `service` | {} | `sbffi_clear_logs` |
+| `service.clearMemoryCaches` | `service` | string (JSON text) | (hub-native) |
 | `service.closeConnection` | `service, id` | {} | `sbffi_close_connection` |
 | `service.closeConnections` | `service` | {} | `sbffi_close_connections` |
 | `service.connections` | `service` | string (JSON text) | `sbffi_connections` |
@@ -233,6 +234,7 @@ Byte payloads travel base64 (`data_base64`,
 | `service.destroy` | `service` | {} | `sbffi_service_destroy` |
 | `service.groups` | `service` | string (JSON text) | `sbffi_groups` |
 | `service.logs` | `service` | string (JSON text) | (hub-native) |
+| `service.memoryStats` | `service` | string (JSON text) | (hub-native) |
 | `service.mitmGenerateCa` | `—` | string (JSON text) | `sbffi_mitm_generate_ca` |
 | `service.notifyScriptEvent` | `service, event` | {} | `sbffi_notify_script_event` |
 | `service.outbounds` | `service` | string (JSON text) | `sbffi_outbounds` |
@@ -300,6 +302,37 @@ Byte payloads travel base64 (`data_base64`,
 | `events.unwatch` | `topics` | `{topics}` | (hub-native) |
 | `tun.adoptFd` | `service, tag, fd_handle` | `{tag, replaced}` | (hub-native; with `sbffi_hub_adopt_fd`) |
 | `tun.releaseFd` | `fd_handle` | `{released}` | (hub-native) |
+
+`service.memoryStats` returns a JSON object read from live
+engine state: `connections` (tracked active), `natSlots`
+(UDP NAT sessions), `dnsCacheEntries`/`dnsCacheCapacity`
+(current LRU bound), `routeRules` (top-level main rules),
+`ruleSets` (defined tags), `ruleSetBytesEstimate` (loaded
+rule-sets' compact matcher storage), `fakeIpBytesEstimate`,
+`connectionRecordsEstimate` (active + retained closed
+records), `udpStateEstimate` (UDP NAT table + TUN
+dispatcher UDP table), `dnsCacheBytesEstimate` (response
+cache + reverse mapping), `ruleProgramBytesEstimate`
+(route + DNS rules + headless non-compact program).
+`udpFlows` (TUN dispatcher accepted-UDP sessions) is
+present only while TUN inbounds run;
+`fakeIpV4Used`/`fakeIpV4Capacity` only with a configured
+fakeip inet4 range. No GeoSite figure (rule-sets replace
+it) and no shared idle-buffer figure (slab pools are
+pump-task-local). `*Estimate` values are lower-bound
+resident estimates (heap payload capacities + inline
+sizes; allocator/hash-node/regex-program overhead
+excluded), not RSS. `service.clearMemoryCaches` drops
+DNS response/reverse/ECH caches, idle DoH/DNS-mux/HTTP
+pooled connections, retained closed-connection records
+and the process-owner cache — never running connections,
+fakeip mappings, rule-sets or config — and returns the
+dropped counts plus `releasedBytesEstimate` (measured
+caches/records only; idle stream buffers unmeasurable).
+`service.connections` entries also carry
+`destination_ip`/`source_ip`/`source_port`/
+`process_path`/`package_name`/`user`/`user_id` (null/empty
+when unknown) for host owner resolution.
 
 Migration status: all 89 former functions mapped (above),
 SBR client on the hub, JNI reduced to hub entries, shim

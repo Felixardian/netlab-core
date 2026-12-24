@@ -119,36 +119,46 @@ impl SharedHttpTransport {
     /// mid-request (retireEpoch). The next epoch is built
     /// from scratch (rebuild(nil)), so version-fallback and
     /// h3-broken memory do not carry over.
-    pub(crate) fn close_idle(&self) {
+    /// Returns (idle connections dropped now, busy
+    /// sessions retired to drain): h1 idle streams plus
+    /// h2/h3 sessions with no in-flight exchange.
+    pub(crate) fn close_idle(&self) -> (usize, usize) {
         let mut state = self.state.lock().unwrap();
+        let retired_before = state.retired_h2.len() + state.retired_h3.len();
         state
             .retired_h2
             .retain(|s| s.active.load(Ordering::SeqCst) > 0);
         state
             .retired_h3
             .retain(|s| s.active.load(Ordering::SeqCst) > 0);
+        let mut dropped = retired_before - (state.retired_h2.len() + state.retired_h3.len());
         let mut busy_h2 = Vec::new();
         let mut busy_h3 = Vec::new();
         for pool in &mut state.pools {
+            dropped += pool.h1.values().map(Vec::len).sum::<usize>();
             pool.h1.clear();
-            busy_h2.extend(
-                pool.h2
-                    .drain()
-                    .map(|(_, s)| s)
-                    .filter(|s| s.active.load(Ordering::SeqCst) > 0),
-            );
-            busy_h3.extend(
-                pool.h3
-                    .drain()
-                    .map(|(_, s)| s)
-                    .filter(|s| s.active.load(Ordering::SeqCst) > 0),
-            );
+            for (_, session) in pool.h2.drain() {
+                if session.active.load(Ordering::SeqCst) > 0 {
+                    busy_h2.push(session);
+                } else {
+                    dropped += 1;
+                }
+            }
+            for (_, session) in pool.h3.drain() {
+                if session.active.load(Ordering::SeqCst) > 0 {
+                    busy_h3.push(session);
+                } else {
+                    dropped += 1;
+                }
+            }
         }
+        let retired = busy_h2.len() + busy_h3.len();
         state.retired_h2.extend(busy_h2);
         state.retired_h3.extend(busy_h3);
         state.h2_fallback.clear();
         state.h3_broken.clear();
         state.epoch_deadline = None;
+        (dropped, retired)
     }
 
     /// managed_transport.go acquireEpoch rotation: the

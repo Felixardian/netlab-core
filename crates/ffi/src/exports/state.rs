@@ -176,6 +176,13 @@ pub(crate) unsafe fn impl_connections(
                         "start": conn.start_unix,
                         "upload": conn.upload,
                         "download": conn.download,
+                        "destination_ip": conn.destination_ip,
+                        "source_ip": conn.source_ip,
+                        "source_port": conn.source_port,
+                        "process_path": conn.process_path,
+                        "package_name": conn.package_name,
+                        "user": conn.user,
+                        "user_id": conn.user_id,
                     })
                 })
                 .collect();
@@ -268,6 +275,108 @@ pub(crate) unsafe fn impl_status(
                         "offset_ms": ntp.offset_ms,
                         "last_error": ntp.last_error,
                     },
+                })
+                .to_string(),
+            ))
+        },
+        out_json,
+    )
+}
+
+/// Kernel memory snapshot JSON for the host memory page
+/// (hub-native `service.memoryStats`; no libbox
+/// counterpart). Fields with no live source are omitted
+/// rather than fabricated: `udpFlows` only when TUN
+/// inbounds are running (dispatcher accepted-UDP
+/// sessions), `fakeIpV4Used`/`fakeIpV4Capacity` only when
+/// a fakeip inet4 range is configured. There is no
+/// GeoSite figure (official removed geoip/geosite in
+/// favour of rule-sets) and no shared idle-buffer figure
+/// (slab pools are pump-task-local). `*Estimate` fields
+/// are lower-bound resident estimates of the named
+/// structures (heap payload capacities + inline sizes;
+/// allocator/hash-node/regex-program overhead excluded),
+/// not process RSS.
+pub(crate) unsafe fn impl_memory_stats(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let stats = engine.memory_stats();
+            let mut out = json!({
+                "connections": stats.connections,
+                "natSlots": stats.nat_slots,
+                "dnsCacheEntries": stats.dns_cache_entries,
+                "dnsCacheCapacity": stats.dns_cache_capacity,
+                "routeRules": stats.route_rules,
+                "ruleSets": stats.rule_sets,
+                "ruleSetBytesEstimate": stats.rule_set_bytes_estimate,
+                "fakeIpBytesEstimate": stats.fakeip_bytes_estimate,
+                "connectionRecordsEstimate": stats.connection_records_estimate,
+                "dnsCacheBytesEstimate": stats.dns_cache_bytes_estimate,
+                "ruleProgramBytesEstimate": stats.rule_program_bytes_estimate,
+            });
+            let mut udp_state_estimate = stats.udp_state_estimate as u64;
+            if !inner.tun_handles.is_empty() {
+                let mut udp_flows = 0u64;
+                for handle in inner.tun_handles.values() {
+                    let tun = handle.stats();
+                    udp_flows += tun.dispatcher_udp_sessions;
+                    udp_state_estimate += tun.dispatcher_udp_state_estimate;
+                }
+                out["udpFlows"] = json!(udp_flows);
+            }
+            out["udpStateEstimate"] = json!(udp_state_estimate);
+            if let Some(capacity) = stats.fakeip_v4_capacity {
+                out["fakeIpV4Used"] = json!(stats.fakeip_v4_used);
+                out["fakeIpV4Capacity"] = json!(capacity);
+            }
+            Ok(Some(out.to_string()))
+        },
+        out_json,
+    )
+}
+
+/// Drop releasable kernel caches / idle pooled
+/// connections (hub-native `service.clearMemoryCaches`):
+/// DNS response/reverse/ECH caches, idle DoH/DNS-mux/HTTP
+/// pooled connections, retained closed-connection
+/// records, process-owner cache. Running connections,
+/// fakeip mappings, rule-sets and configuration are
+/// untouched. Returns what was dropped;
+/// `releasedBytesEstimate` covers only the measured
+/// caches/records (idle connection stream buffers are
+/// not measurable), so it is a lower bound.
+pub(crate) unsafe fn impl_clear_memory_caches(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let report = engine.clear_memory_caches();
+            Ok(Some(
+                json!({
+                    "dnsCacheEntries": report.dns_cache_entries,
+                    "dnsReverseEntries": report.dns_reverse_entries,
+                    "dohIdleConnections": report.doh_idle_connections,
+                    "dohH2IdleSessions": report.doh_h2_idle_sessions,
+                    "dnsMuxIdleConnections": report.dns_mux_idle_connections,
+                    "echCacheEntries": report.ech_cache_entries,
+                    "httpTransports": report.http_transports,
+                    "httpIdleConnections": report.http_idle_connections,
+                    "httpRetiredSessions": report.http_retired_sessions,
+                    "recentConnectionRecords": report.recent_connection_records,
+                    "ownerCacheEntries": report.owner_cache_entries,
+                    "releasedBytesEstimate": report.released_bytes_estimate,
                 })
                 .to_string(),
             ))

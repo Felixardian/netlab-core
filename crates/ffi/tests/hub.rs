@@ -144,14 +144,17 @@ fn hub_hello_and_protocol_errors() {
         .iter()
         .map(|m| m.as_str().unwrap())
         .collect();
-    // 89 former sbffi_* functions + 8 hub-native methods
+    // 89 former sbffi_* functions + 10 hub-native methods
     // (core.hello, events.watch/unwatch, tun.adoptFd,
     // tun.releaseFd, service.logs, service.fetchViaOutbound,
-    // service.fetchRouted).
-    assert_eq!(methods.len(), 97, "{methods:?}");
+    // service.fetchRouted, service.memoryStats,
+    // service.clearMemoryCaches).
+    assert_eq!(methods.len(), 99, "{methods:?}");
     for expected in [
         "service.create",
         "service.fetchRouted",
+        "service.memoryStats",
+        "service.clearMemoryCaches",
         "service.fetchViaOutbound",
         "service.urlTest",
         "ui.addConfigNodes",
@@ -325,7 +328,51 @@ fn hub_service_lifecycle_and_events() {
     client.call_ok("service.outbounds", json!({"service": service}));
     client.call_ok("service.providers", json!({"service": service}));
     client.call_ok("service.ruleSets", json!({"service": service}));
-    client.call_ok("service.connections", json!({"service": service}));
+    let connections: Value = serde_json::from_str(
+        client
+            .call_ok("service.connections", json!({"service": service}))
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(connections.is_array());
+    // Memory page snapshot: live counts from engine state;
+    // no TUN/fakeip in this config, so those fields are
+    // omitted rather than fabricated.
+    let memory: Value = serde_json::from_str(
+        client
+            .call_ok("service.memoryStats", json!({"service": service}))
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(memory["routeRules"], 1, "{memory}");
+    assert_eq!(memory["ruleSets"], 0, "{memory}");
+    assert!(memory["connections"].is_number(), "{memory}");
+    assert!(memory["natSlots"].is_number(), "{memory}");
+    assert!(
+        memory["dnsCacheCapacity"].as_u64().unwrap() >= 1024,
+        "{memory}"
+    );
+    assert!(memory.get("udpFlows").is_none(), "{memory}");
+    assert!(memory.get("fakeIpV4Used").is_none(), "{memory}");
+    assert!(memory.get("sharedIdleBufferBytes").is_none(), "{memory}");
+    let cleared: Value = serde_json::from_str(
+        client
+            .call_ok("service.clearMemoryCaches", json!({"service": service}))
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(cleared["releasedBytesEstimate"].is_number(), "{cleared}");
+    let memory: Value = serde_json::from_str(
+        client
+            .call_ok("service.memoryStats", json!({"service": service}))
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(memory["dnsCacheEntries"], 0, "{memory}");
     client.call_ok("service.closeConnections", json!({"service": service}));
     client.call_ok("ui.listProviders", json!({"service": service}));
     client.call_ok("ui.listDnsTransports", json!({"service": service}));

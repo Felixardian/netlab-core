@@ -72,6 +72,7 @@ mod engine_dns;
 mod engine_group;
 mod engine_http_dial;
 mod engine_http_manager;
+mod engine_memory;
 mod engine_misc;
 mod engine_packet;
 mod engine_packet_leaf_inner;
@@ -97,6 +98,8 @@ pub use engine_group::*;
 pub use engine_http_dial::*;
 #[allow(unused_imports)]
 pub use engine_http_manager::*;
+#[allow(unused_imports)]
+pub use engine_memory::*;
 #[allow(unused_imports)]
 pub use engine_misc::*;
 #[allow(unused_imports)]

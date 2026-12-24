@@ -11,7 +11,11 @@ use super::*;
 /// idle pooled connections in every http client transport.
 /// The engine wrapper also resets DNS transports and is
 /// driven by host interface-update callbacks.
-pub fn close_idle_transports<C>(state: &HttpClientState<C>) {
+/// Returns (transports reset, idle connections dropped,
+/// busy sessions retired to drain) for
+/// `service.clearMemoryCaches` reporting; ResetNetwork
+/// ignores the counts.
+pub fn close_idle_transports<C>(state: &HttpClientState<C>) -> (usize, usize, usize) {
     // manager.go ResetNetwork resets every managed
     // transport, inline ones included (B-H4: they were
     // never tracked, so their pools/fallback memory
@@ -34,9 +38,14 @@ pub fn close_idle_transports<C>(state: &HttpClientState<C>) {
             }
         }
     }
-    for transport in transports {
-        transport.close_idle();
+    let mut dropped = 0;
+    let mut retired = 0;
+    for transport in &transports {
+        let (d, r) = transport.close_idle();
+        dropped += d;
+        retired += r;
     }
+    (transports.len(), dropped, retired)
 }
 
 /// manager.go trackTransport: remember a fresh (inline /
