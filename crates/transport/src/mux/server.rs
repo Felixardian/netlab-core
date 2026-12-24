@@ -332,7 +332,8 @@ pub(super) async fn serve_h2_session(
     stream: BoxStream,
     handler: MuxHandler,
 ) -> Result<(), CoreError> {
-    let mut connection = h2::server::handshake(stream)
+    let mut connection = crate::h2_server_builder()
+        .handshake(stream)
         .await
         .map_err(|e| msg(format!("h2mux server handshake: {e}")))?;
     while let Some(request) = connection.accept().await {
@@ -356,9 +357,14 @@ pub(super) async fn serve_h2_session(
                 match app_rd.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if send_stream
-                            .send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false)
-                            .is_err()
+                        // Wait for flow-control capacity:
+                        // send_data alone queues unbounded
+                        // inside the h2 crate.
+                        if !crate::h2_send_data(
+                            &mut send_stream,
+                            bytes::Bytes::copy_from_slice(&buf[..n]),
+                        )
+                        .await
                         {
                             break;
                         }

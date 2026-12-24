@@ -84,12 +84,21 @@ impl quinn::AsyncUdpSocket for UdpSocketWrapper {
     }
 }
 
+/// Bounded detour send queue, in datagrams (matches the
+/// 1024-deep receive queue below; ~1.5 MiB at MTU size).
+/// Quinn pacing/congestion bounds in-flight datagrams in
+/// the steady state, but a stalled detour relay (slow
+/// proxy UDP path) must backpressure quinn through
+/// `poll_writable` instead of accumulating an unbounded
+/// local queue.
+const DETOUR_SEND_QUEUE: usize = 1024;
+
 /// QUIC over a detour packet connection (official dialer detour
 /// for QUIC outbounds: datagrams ride the detour outbound's UDP
 /// relay). Sends are serialized through a task to keep order;
 /// receives are queued from a recv task.
 pub struct PacketConnSocket {
-    send_tx: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
+    send_tx: tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>,
     recv_rx: std::sync::Mutex<tokio::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
     local: SocketAddr,
 }
@@ -127,11 +136,12 @@ impl PacketConnSocket {
         local: SocketAddr,
         fixed: Option<(common::UdpAddr, SocketAddr)>,
     ) -> Self {
-        // Unbounded: bounded queue + always-writable poller makes
-        // quinn spin on WouldBlock and starve the runtime; quinn
-        // pacing/congestion bounds in-flight datagrams.
+        // Bounded queue: `try_send` reports WouldBlock when
+        // full and the io poller below stays Pending until a
+        // slot frees (reserve_owned), so quinn waits instead
+        // of spinning on WouldBlock.
         let (send_tx, mut send_rx) =
-            tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
+            tokio::sync::mpsc::channel::<(Vec<u8>, SocketAddr)>(DETOUR_SEND_QUEUE);
         let (recv_tx, recv_rx) = tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
         let send_packet = packet.clone();
         let fixed_send = fixed.clone();
@@ -197,19 +207,93 @@ impl PacketConnSocket {
 
 impl quinn::AsyncUdpSocket for PacketConnSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
-        #[derive(Debug)]
-        struct Poller;
-        impl quinn::UdpPoller for Poller {
-            fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
+        // Writable exactly when the bounded send queue has a
+        // free slot: hold a reserve_owned future so the
+        // waker is registered while the queue is full and
+        // quinn sleeps instead of spinning on WouldBlock.
+        // The granted permit is dropped on Ready; quinn's
+        // next try_send claims the slot (a lost race just
+        // returns WouldBlock and re-polls here).
+        type ReserveFuture = Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            tokio::sync::mpsc::OwnedPermit<(Vec<u8>, SocketAddr)>,
+                            tokio::sync::mpsc::error::SendError<()>,
+                        >,
+                    > + Send
+                    + Sync,
+            >,
+        >;
+        struct Poller {
+            send_tx: tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>,
+            reserve: Option<ReserveFuture>,
+        }
+        impl std::fmt::Debug for Poller {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("PacketConnPoller").finish_non_exhaustive()
             }
         }
-        Box::pin(Poller)
+        impl quinn::UdpPoller for Poller {
+            fn poll_writable(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context,
+            ) -> Poll<std::io::Result<()>> {
+                // Fast path: a free slot is visible, no need
+                // to allocate a reserve future. A lost race
+                // against another sender surfaces as
+                // WouldBlock in try_send and re-polls here.
+                if self.send_tx.is_closed() {
+                    self.reserve = None;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "detour packet connection closed",
+                    )));
+                }
+                if self.reserve.is_none() && self.send_tx.capacity() > 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                if self.reserve.is_none() {
+                    self.reserve = Some(Box::pin(self.send_tx.clone().reserve_owned()));
+                }
+                let reserve = self.reserve.as_mut().expect("reserve just set");
+                match std::future::Future::poll(reserve.as_mut(), cx) {
+                    Poll::Ready(Ok(_permit)) => {
+                        self.reserve = None;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.reserve = None;
+                        Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "detour packet connection closed",
+                        )))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+        Box::pin(Poller {
+            send_tx: self.send_tx.clone(),
+            reserve: None,
+        })
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
-        self.send_tx
-            .send((transmit.contents.to_vec(), transmit.destination))
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string()))
+        use tokio::sync::mpsc::error::TrySendError;
+        match self
+            .send_tx
+            .try_send((transmit.contents.to_vec(), transmit.destination))
+        {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "detour send queue full",
+            )),
+            Err(TrySendError::Closed(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "detour packet connection closed",
+            )),
+        }
     }
     fn poll_recv(
         &self,
@@ -1116,5 +1200,114 @@ mod batch_tests {
                 vec![9u8; 40]
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod detour_queue_tests {
+    use super::{PacketConnSocket, DETOUR_SEND_QUEUE};
+    use quinn::AsyncUdpSocket as _;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    /// Detour packet conn whose sends block until the gate
+    /// is notified, modelling a stalled proxy UDP relay.
+    struct GatedPacket {
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    impl common::PacketConnection for GatedPacket {
+        fn send_to<'a>(
+            &'a self,
+            _payload: &'a [u8],
+            _dst: &'a common::UdpAddr,
+        ) -> common::BoxFuture<'a, Result<(), common::CoreError>> {
+            Box::pin(async move {
+                self.gate.notified().await;
+                Ok(())
+            })
+        }
+        fn send_batch<'a>(
+            &'a self,
+            _packets: &'a [(common::UdpAddr, Vec<u8>)],
+        ) -> common::BoxFuture<'a, Result<(), common::CoreError>> {
+            Box::pin(async move {
+                self.gate.notified().await;
+                Ok(())
+            })
+        }
+        fn recv_from<'a>(
+            &'a self,
+        ) -> common::BoxFuture<'a, Result<(common::UdpAddr, Vec<u8>), common::CoreError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn detour_send_queue_is_bounded_and_poller_waits() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let packet: common::PacketConn = Arc::new(GatedPacket { gate: gate.clone() });
+        let socket = Arc::new(PacketConnSocket::new(
+            packet,
+            "127.0.0.1:0".parse().unwrap(),
+        ));
+        let destination: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let contents = [7u8; 1200];
+        let transmit = quinn::udp::Transmit {
+            destination,
+            ecn: None,
+            contents: &contents,
+            segment_size: None,
+            src_ip: None,
+        };
+        // Fill past capacity: the send task takes at most one
+        // 64-datagram batch into the blocked send_batch, so
+        // WouldBlock must surface within queue + batch tries
+        // instead of queueing without bound.
+        let mut accepted = 0usize;
+        let mut would_block = false;
+        for _ in 0..(DETOUR_SEND_QUEUE + 128) {
+            match socket.try_send(&transmit) {
+                Ok(()) => accepted += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    would_block = true;
+                    break;
+                }
+                Err(error) => panic!("try_send: {error}"),
+            }
+            if accepted.is_multiple_of(64) {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(would_block, "queue never reported WouldBlock");
+        assert!(
+            accepted <= DETOUR_SEND_QUEUE + 64,
+            "accepted {accepted} beyond bounded queue + one batch"
+        );
+        // Full queue: poller stays Pending (quinn sleeps,
+        // no WouldBlock spin).
+        let mut poller = socket.clone().create_io_poller();
+        let waker = std::task::Waker::noop().clone();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            poller.as_mut().poll_writable(&mut cx),
+            Poll::Pending
+        ));
+        // Release the blocked batch: slots free up and the
+        // poller reports writable again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            gate.notify_waiters();
+            if matches!(poller.as_mut().poll_writable(&mut cx), Poll::Ready(Ok(()))) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "poller never writable"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        socket.try_send(&transmit).unwrap();
     }
 }
