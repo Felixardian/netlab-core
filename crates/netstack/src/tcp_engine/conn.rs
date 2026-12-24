@@ -55,6 +55,11 @@ pub struct TcpEngineStats {
     pub zero_window_acks: u64,
     /// Window-update ACKs after application drain.
     pub window_update_acks: u64,
+    /// Packets dropped at the bounded engine output
+    /// queue (egress channel stalled); TCP loss recovery
+    /// (RTO/RACK/SYN-ACK and FIN retransmit timers)
+    /// re-emits them.
+    pub out_dropped: u64,
 }
 
 /// (prior cwnd, prior ssthresh, episode start off,

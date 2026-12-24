@@ -101,7 +101,7 @@ use common::{CoreError, UdpAddr};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -198,6 +198,9 @@ struct UdpSession {
     reply: Mutex<ReplySink>,
     closed: AtomicBool,
     close_notify: Notify,
+    /// Ingress payload bytes currently being forwarded for
+    /// this session (budget accounting, see UdpSessions).
+    inflight_bytes: AtomicUsize,
 }
 
 impl UdpSession {
@@ -248,7 +251,22 @@ pub struct UdpNatStats {
     pub evicted_expired: u64,
     pub evicted_lru: u64,
     pub evicted_per_inbound_quota: u64,
+    /// Ingress packets dropped by the byte budget below.
+    pub budget_dropped: u64,
 }
+
+/// UDP ingress byte budget: payload bytes concurrently
+/// being forwarded (session creation + send) are capped
+/// per session and globally, so per-packet task spawns at
+/// the inbounds cannot pin unbounded payload memory while
+/// a dial/send stalls. Excess packets drop (counted),
+/// never queue: UDP has no sender backpressure. Values
+/// follow the official sing-tun UDP queue sizing
+/// (~208KiB per session, 32MiB global); host memory
+/// pressure (oom-killer state, when wired) halves both
+/// at warning and zeroes them at critical.
+pub const UDP_SESSION_INGRESS_BUDGET: usize = 208 * 1024;
+pub const UDP_GLOBAL_INGRESS_BUDGET: usize = 32 * 1024 * 1024;
 
 pub struct UdpSessions {
     map: Mutex<HashMap<SessionKey, Arc<UdpSession>>>,
@@ -260,6 +278,67 @@ pub struct UdpSessions {
     /// unrelated keys never serialize behind a slow dial.
     create_locks: Mutex<HashMap<SessionKey, Arc<tokio::sync::Mutex<()>>>>,
     last_class_sweep: Mutex<Option<Instant>>,
+    inflight_global: AtomicUsize,
+    budget_dropped: AtomicU64,
+    pressure_source: Mutex<Option<Arc<AtomicU8>>>,
+}
+
+/// RAII ingress-budget reservation; dropping releases the
+/// per-session and global bytes.
+struct BudgetGuard {
+    sessions: Arc<UdpSessions>,
+    session: Arc<UdpSession>,
+    bytes: usize,
+}
+
+impl BudgetGuard {
+    /// Shrink the reservation (batch trimmed to whole
+    /// packets), releasing the difference immediately.
+    fn shrink_to(&mut self, bytes: usize) {
+        if bytes < self.bytes {
+            let release = self.bytes - bytes;
+            self.session
+                .inflight_bytes
+                .fetch_sub(release, Ordering::SeqCst);
+            self.sessions
+                .inflight_global
+                .fetch_sub(release, Ordering::SeqCst);
+            self.bytes = bytes;
+        }
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        self.session
+            .inflight_bytes
+            .fetch_sub(self.bytes, Ordering::SeqCst);
+        self.sessions
+            .inflight_global
+            .fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// Reserve up to `want` bytes against `limit`; returns the
+/// granted amount (0..=want) without ever letting the
+/// counter exceed the limit.
+fn reserve_bytes(counter: &AtomicUsize, want: usize, limit: usize) -> usize {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let grant = want.min(limit.saturating_sub(current));
+        if grant == 0 {
+            return 0;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + grant,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return grant,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 impl Default for UdpSessions {
@@ -326,6 +405,9 @@ impl UdpSessions {
             evicted_per_inbound_quota: std::sync::atomic::AtomicU64::new(0),
             create_locks: Mutex::new(HashMap::new()),
             last_class_sweep: Mutex::new(None),
+            inflight_global: AtomicUsize::new(0),
+            budget_dropped: AtomicU64::new(0),
+            pressure_source: Mutex::new(None),
         }
     }
 
@@ -339,7 +421,66 @@ impl UdpSessions {
             evicted_expired: self.evicted_expired.load(Relaxed),
             evicted_lru: self.evicted_lru.load(Relaxed),
             evicted_per_inbound_quota: self.evicted_per_inbound_quota.load(Relaxed),
+            budget_dropped: self.budget_dropped.load(Relaxed),
         }
+    }
+
+    /// Wire the host memory-pressure source (oom-killer
+    /// state: 0 none, 1 warning, 2 critical) shared with
+    /// the TUN stacks. Without it the budget stays at the
+    /// full values.
+    pub fn set_pressure_source(&self, source: Arc<AtomicU8>) {
+        *self.pressure_source.lock().unwrap() = Some(source);
+    }
+
+    /// (per-session, global) ingress limits at the current
+    /// memory pressure: warning halves, critical zeroes.
+    fn budget_limits(&self) -> (usize, usize) {
+        let pressure = self
+            .pressure_source
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|source| source.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        match pressure {
+            0 => (UDP_SESSION_INGRESS_BUDGET, UDP_GLOBAL_INGRESS_BUDGET),
+            1 => (
+                UDP_SESSION_INGRESS_BUDGET / 2,
+                UDP_GLOBAL_INGRESS_BUDGET / 2,
+            ),
+            _ => (0, 0),
+        }
+    }
+
+    /// Reserve up to `want` ingress bytes for `session`;
+    /// the guard's granted amount may be smaller (batch
+    /// callers trim to whole packets, single-packet
+    /// callers drop when short).
+    fn reserve_budget(
+        self: &Arc<Self>,
+        session: &Arc<UdpSession>,
+        want: usize,
+    ) -> Option<BudgetGuard> {
+        let (session_limit, global_limit) = self.budget_limits();
+        let granted = reserve_bytes(&session.inflight_bytes, want, session_limit);
+        if granted == 0 {
+            return None;
+        }
+        let global_granted = reserve_bytes(&self.inflight_global, granted, global_limit);
+        if global_granted < granted {
+            session
+                .inflight_bytes
+                .fetch_sub(granted - global_granted, Ordering::SeqCst);
+        }
+        if global_granted == 0 {
+            return None;
+        }
+        Some(BudgetGuard {
+            sessions: self.clone(),
+            session: session.clone(),
+            bytes: global_granted,
+        })
     }
 
     pub fn close_all(&self) {
@@ -419,6 +560,15 @@ impl UdpSessions {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<PacketConn, CoreError>>,
     {
+        // Critical memory pressure zeroes the budget: drop
+        // before session creation so a flood cannot mint
+        // sessions/dials either. A single packet larger
+        // than the (possibly halved) session budget can
+        // never be admitted.
+        if payload.len() > self.budget_limits().0 {
+            self.budget_dropped.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
         // One retry on a fresh session when the acquired
         // session was closed/expired in the acquire->send
         // window (expiry boundary race): the first packet of
@@ -442,6 +592,17 @@ impl UdpSessions {
                 self.evict(&key, &session);
                 continue;
             }
+            // Byte budget: concurrent forwards for this
+            // session (per-packet spawns at the inbounds)
+            // share the per-session/global caps; a packet
+            // that cannot reserve its full payload drops.
+            let Some(_budget) = self
+                .reserve_budget(&session, payload.len())
+                .filter(|guard| guard.bytes >= payload.len())
+            else {
+                self.budget_dropped.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            };
             session.sent.lock().unwrap().record(dst);
             match session.conn.send_to(payload, dst).await {
                 Ok(()) => {
@@ -486,6 +647,11 @@ impl UdpSessions {
         let Some((first_dst, _)) = packets.first() else {
             return Ok(());
         };
+        if self.budget_limits().0 == 0 {
+            self.budget_dropped
+                .fetch_add(packets.len() as u64, Ordering::SeqCst);
+            return Ok(());
+        }
         // Same expiry-boundary retry as `forward`, but only
         // when the session was already closed before the
         // batch send started: a failed batch may have sent
@@ -508,6 +674,35 @@ impl UdpSessions {
                 self.evict(&key, &session);
                 continue;
             }
+            // Byte budget: send only the whole-packet
+            // prefix that fits the granted reservation;
+            // the tail drops (counted), never queues.
+            let want: usize = packets.iter().map(|(_, payload)| payload.len()).sum();
+            let Some(mut budget) = self.reserve_budget(&session, want) else {
+                self.budget_dropped
+                    .fetch_add(packets.len() as u64, Ordering::SeqCst);
+                return Ok(());
+            };
+            let mut admitted = 0usize;
+            let mut admitted_bytes = 0usize;
+            for (_, payload) in packets {
+                if admitted_bytes + payload.len() > budget.bytes {
+                    break;
+                }
+                admitted_bytes += payload.len();
+                admitted += 1;
+            }
+            if admitted == 0 {
+                self.budget_dropped
+                    .fetch_add(packets.len() as u64, Ordering::SeqCst);
+                return Ok(());
+            }
+            if admitted < packets.len() {
+                self.budget_dropped
+                    .fetch_add((packets.len() - admitted) as u64, Ordering::SeqCst);
+            }
+            budget.shrink_to(admitted_bytes);
+            let packets = &packets[..admitted];
             {
                 let mut sent = session.sent.lock().unwrap();
                 for (dst, _) in packets {
@@ -702,6 +897,7 @@ impl UdpSessions {
                             reply: Mutex::new(reply_sink),
                             closed: AtomicBool::new(false),
                             close_notify: Notify::new(),
+                            inflight_bytes: AtomicUsize::new(0),
                         });
                         {
                             let mut map = self.map.lock().unwrap();
@@ -1525,5 +1721,86 @@ mod tests {
         // Unknown sniffed protocol: no protocol timeout
         // upstream (ProtocolTimeouts miss = 0), inbound cap.
         assert_eq!(packet_timeout(None, Some("tls"), 1234, inbound), inbound);
+    }
+
+    #[tokio::test]
+    async fn ingress_byte_budget_batch_trim_and_pressure() {
+        let sessions = Arc::new(UdpSessions::new());
+        let (conn, _inject, mut sent_rx) = channel_pair();
+        let conn = std::sync::Mutex::new(Some(conn));
+        let (reply_tx, _reply_rx) = mpsc::channel(16);
+        let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
+        let dst = UdpAddr::new("8.8.8.8", 53);
+        // 4 x 100KiB against the 208KiB session budget:
+        // only the first two packets are admitted.
+        let packets: Vec<(UdpAddr, Vec<u8>)> = (0..4)
+            .map(|_| (dst.clone(), vec![7u8; 100 * 1024]))
+            .collect();
+        sessions
+            .forward_batch(
+                "tun-in",
+                src,
+                &packets,
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(reply_tx.clone()),
+                || {
+                    let conn = conn.lock().unwrap().take().unwrap();
+                    async move { Ok(conn) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent_rx.recv().await.unwrap().1.len(), 100 * 1024);
+        assert_eq!(sent_rx.recv().await.unwrap().1.len(), 100 * 1024);
+        assert!(sent_rx.try_recv().is_err(), "tail over budget dropped");
+        assert_eq!(sessions.stats().budget_dropped, 2);
+
+        // Warning pressure halves the budget (104KiB):
+        // a 2 x 100KiB batch admits one packet.
+        let pressure = Arc::new(AtomicU8::new(1));
+        sessions.set_pressure_source(pressure.clone());
+        sessions
+            .forward_batch(
+                "tun-in",
+                src,
+                &packets[..2],
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(reply_tx.clone()),
+                || async { Err(msg("must reuse session")) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent_rx.recv().await.unwrap().1.len(), 100 * 1024);
+        assert!(sent_rx.try_recv().is_err());
+        assert_eq!(sessions.stats().budget_dropped, 3);
+
+        // Critical pressure zeroes the budget: even a
+        // small packet drops, without creating a session
+        // for a new source.
+        pressure.store(2, Ordering::SeqCst);
+        sessions
+            .forward(
+                "tun-in",
+                ("10.0.0.2".parse().unwrap(), 9999),
+                &dst,
+                b"x",
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(reply_tx.clone()),
+                || async { Err(msg("must not create under critical pressure")) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sessions.count(), 1, "no session minted at zero budget");
+        assert_eq!(sessions.stats().budget_dropped, 4);
+        sessions.close_all();
     }
 }

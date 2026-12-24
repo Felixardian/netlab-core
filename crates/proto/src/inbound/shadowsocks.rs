@@ -155,6 +155,9 @@ pub async fn serve_shadowsocks_udp_destinations(
             std::collections::HashMap<SocketAddr, (Arc<tokio::net::UdpSocket>, std::time::Instant)>,
         >,
     > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    // Per-packet task bound (unified UDP dispatch gate:
+    // per-inbound + engine-global caps, counted drops).
+    let gate = Arc::new(runtime::UdpGate::new(256));
     let mut buf = vec![0u8; 65_536];
     loop {
         let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -171,12 +174,17 @@ pub async fn serve_shadowsocks_udp_destinations(
         let Some((index, codec, session, dst, payload)) = decoded else {
             continue;
         };
+        let Some(permit) = runtime::udp_dispatch_permit(&gate) else {
+            adapter::record_ss_udp_concurrency_dropped();
+            continue;
+        };
         let destination = destinations[index].clone();
         let engine = engine.clone();
         let tag = tag.clone();
         let socket = socket.clone();
         let sessions = sessions.clone();
         runtime::spawn_scoped(async move {
+            let _permit = permit;
             let relay = {
                 let mut guard = sessions.lock().await;
                 guard.retain(|_, (_, seen)| seen.elapsed() < timeout);
@@ -282,6 +290,10 @@ pub async fn serve_shadowsocks_udp(
     // a pump that lives until the session sink is replaced or
     // expires, so without a cap a flood mints tasks unbounded.
     let pump_permits = Arc::new(tokio::sync::Semaphore::new(SS_UDP_MAX_PUMPS));
+    // The forward task spawned per packet is bounded by
+    // the unified UDP dispatch gate, as at the dynamic
+    // entrance; the pump cap alone did not bound it.
+    let gate = Arc::new(runtime::UdpGate::new(256));
     let mut buf = vec![0u8; 65_536];
     loop {
         let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -296,6 +308,10 @@ pub async fn serve_shadowsocks_udp(
             }
         }
         let Some((index, codec, session, dst, payload)) = decoded else {
+            continue;
+        };
+        let Some(dispatch_permit) = runtime::udp_dispatch_permit(&gate) else {
+            adapter::record_ss_udp_concurrency_dropped();
             continue;
         };
         let Ok(permit) = pump_permits.clone().try_acquire_owned() else {
@@ -324,6 +340,7 @@ pub async fn serve_shadowsocks_udp(
         let tag = tag.clone();
         let user = names.get(index).cloned().flatten();
         runtime::spawn_scoped(async move {
+            let _dispatch_permit = dispatch_permit;
             if let Err(error) = forward_udp(
                 &engine,
                 &tag,
