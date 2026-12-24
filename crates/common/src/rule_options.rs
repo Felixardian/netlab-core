@@ -9,6 +9,7 @@
 use crate::domain_set::{AdguardLines, DomainSet, IpRanges};
 use crate::{DomainResolver, HttpClientRef, RejectMethod, RouteOptionsFields, TlsOptions};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub struct DnsOptions {
@@ -591,12 +592,148 @@ pub struct Conditions {
     pub ip_ranges: IpRanges,
     /// Compact source IP ranges (official IPSet).
     pub source_ip_ranges: IpRanges,
+    /// Precompiled match forms, built once by
+    /// [`Conditions::precompile`] at rule construction
+    /// (official rule items compile regex/CIDR/port-range
+    /// at build time: rule_item_domain_regex.go,
+    /// rule_item_cidr.go, rule_item_port_range.go) instead
+    /// of re-parsing on every match. Derived from the list
+    /// fields above, which stay the source of truth for
+    /// export/metadata; `precompiled` tells the matcher
+    /// the derived forms cover the lists. Not JSON fields.
+    pub precompiled: bool,
+    /// Compiled `domain_regex`; `None` = invalid pattern,
+    /// never matches (JSON parse rejects it earlier; SRS /
+    /// hand-built conditions keep the old never-match).
+    pub domain_regex_compiled: Arc<[Option<regex::Regex>]>,
+    pub process_path_regex_compiled: Arc<[Option<regex::Regex>]>,
+    pub package_name_regex_compiled: Arc<[Option<regex::Regex>]>,
+    /// `domain_suffix` trimmed of leading dots and
+    /// lowercased (empty entries dropped: they never
+    /// matched). Cleared by `compact()` when the suffixes
+    /// fold into `domain_set`.
+    pub domain_suffix_lower: Arc<[String]>,
+    /// `domain_keyword` lowercased.
+    pub domain_keyword_lower: Arc<[String]>,
+    pub source_port_ranges: Arc<[(u16, u16)]>,
+    pub port_ranges: Arc<[(u16, u16)]>,
+    /// CIDR maps folded to ranges, key order preserved.
+    pub interface_address_ranges: Arc<[(String, IpRanges)]>,
+    pub network_interface_address_ranges: Arc<[(String, IpRanges)]>,
+    pub default_interface_address_ranges: IpRanges,
+    pub dns_server_address_ranges: Arc<[(String, IpRanges)]>,
+    /// `dns_search_domain` canonicalized (lowercase,
+    /// trailing dot).
+    pub dns_search_domain_canonical: Arc<[(String, Vec<String>)]>,
+    /// `gateway_mac_address` normalized; unparseable
+    /// entries dropped (they never matched).
+    pub gateway_mac_normalized: Arc<[String]>,
 }
 
 impl Conditions {
     /// route/rule/rule_set.go ContainsNonIPCIDRRule: a
     /// headless rule is IP-only when only ip_cidr / IPSet /
     /// invert are set; any other condition makes it non-IP.
+    /// Reset every derived precompiled form to default
+    /// (the Debug-format emptiness probes below must not
+    /// see derived state as a configured condition).
+    fn clear_precompiled(&mut self) {
+        self.precompiled = false;
+        self.domain_regex_compiled = Arc::from([]);
+        self.process_path_regex_compiled = Arc::from([]);
+        self.package_name_regex_compiled = Arc::from([]);
+        self.domain_suffix_lower = Arc::from([]);
+        self.domain_keyword_lower = Arc::from([]);
+        self.source_port_ranges = Arc::from([]);
+        self.port_ranges = Arc::from([]);
+        self.interface_address_ranges = Arc::from([]);
+        self.network_interface_address_ranges = Arc::from([]);
+        self.default_interface_address_ranges = IpRanges::default();
+        self.dns_server_address_ranges = Arc::from([]);
+        self.dns_search_domain_canonical = Arc::from([]);
+        self.gateway_mac_normalized = Arc::from([]);
+    }
+
+    /// Build the derived match forms from the list fields
+    /// once, at rule construction. Idempotent; the list
+    /// fields are kept (export/metadata read them), the
+    /// matcher uses the derived forms when `precompiled`.
+    /// `ip_cidr` / `source_ip_cidr` fold into the range
+    /// sets here too, so route/DNS rules get the same
+    /// no-parse-per-match path headless rules already had
+    /// via `compact()`.
+    pub fn precompile(&mut self) {
+        fn compile(patterns: &[String]) -> Arc<[Option<regex::Regex>]> {
+            patterns
+                .iter()
+                .map(|pattern| regex::Regex::new(pattern).ok())
+                .collect()
+        }
+        fn ranges_map(map: &BTreeMap<String, Vec<String>>) -> Arc<[(String, IpRanges)]> {
+            map.iter()
+                .map(|(key, cidrs)| (key.clone(), IpRanges::from_cidrs(cidrs)))
+                .collect()
+        }
+        self.domain_regex_compiled = compile(&self.domain_regex);
+        self.process_path_regex_compiled = compile(&self.process_path_regex);
+        self.package_name_regex_compiled = compile(&self.package_name_regex);
+        self.domain_suffix_lower = self
+            .domain_suffix
+            .iter()
+            .map(|suffix| suffix.trim_start_matches('.').to_ascii_lowercase())
+            .filter(|suffix| !suffix.is_empty())
+            .collect();
+        self.domain_keyword_lower = self
+            .domain_keyword
+            .iter()
+            .map(|keyword| keyword.to_ascii_lowercase())
+            .collect();
+        self.source_port_ranges = self
+            .source_port_range
+            .iter()
+            .filter_map(|range| parse_port_range(range))
+            .collect();
+        self.port_ranges = self
+            .port_range
+            .iter()
+            .filter_map(|range| parse_port_range(range))
+            .collect();
+        self.interface_address_ranges = ranges_map(&self.interface_address);
+        self.network_interface_address_ranges = ranges_map(&self.network_interface_address);
+        self.default_interface_address_ranges =
+            IpRanges::from_cidrs(&self.default_interface_address);
+        self.dns_server_address_ranges = ranges_map(&self.dns_server_address);
+        self.dns_search_domain_canonical = self
+            .dns_search_domain
+            .iter()
+            .map(|(tag, domains)| {
+                (
+                    tag.clone(),
+                    domains
+                        .iter()
+                        .map(|domain| {
+                            format!("{}.", domain.trim_end_matches('.').to_ascii_lowercase())
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        self.gateway_mac_normalized = self
+            .gateway_mac_address
+            .iter()
+            .filter_map(|mac| crate::normalize_mac_address(mac))
+            .collect();
+        if !self.ip_cidr.is_empty() {
+            let ranges = IpRanges::from_cidrs(&self.ip_cidr);
+            self.ip_ranges = self.ip_ranges.merged_with(&ranges);
+        }
+        if !self.source_ip_cidr.is_empty() {
+            let ranges = IpRanges::from_cidrs(&self.source_ip_cidr);
+            self.source_ip_ranges = self.source_ip_ranges.merged_with(&ranges);
+        }
+        self.precompiled = true;
+    }
+
     pub fn has_non_ip_cidr_fields(&self) -> bool {
         let mut probe = self.clone();
         probe.ip_cidr.clear();
@@ -605,11 +742,13 @@ impl Conditions {
         probe.invert = false;
         // DNS-rule-only flag, never set on headless rules.
         probe.rule_set_ip_cidr_accept_empty = false;
+        probe.clear_precompiled();
         format!("{probe:?}") != format!("{:?}", Conditions::default())
     }
     pub fn is_empty(&self) -> bool {
         let mut empty = self.clone();
         empty.invert = false;
+        empty.clear_precompiled();
         format!("{empty:?}") == format!("{:?}", Conditions::default())
     }
 
@@ -660,6 +799,10 @@ impl Conditions {
             self.source_ip_ranges = self.source_ip_ranges.merged_with(&ranges);
             self.source_ip_cidr.clear();
         }
+        // Rebuild derived forms from what remains (folded
+        // lists are empty now, so no stale suffix/regex
+        // form survives the fold).
+        self.precompile();
     }
 
     /// (domain, domain_suffix) including compact set
@@ -936,5 +1079,74 @@ pub fn default_format(path: &str) -> Option<&'static str> {
         Some("binary")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod precompile_tests {
+    use super::*;
+
+    #[test]
+    fn precompile_builds_match_forms_once() {
+        let mut c = Conditions {
+            domain_suffix: vec![".Example.COM".into(), ".".into()],
+            domain_keyword: vec!["Ads".into()],
+            domain_regex: vec![r"^www\..*".into(), "(".into()],
+            ip_cidr: vec!["10.0.0.0/8".into()],
+            source_ip_cidr: vec!["192.168.0.1".into()],
+            port_range: vec!["8000:9000".into()],
+            gateway_mac_address: vec!["AA:BB:CC:DD:EE:FF".into(), "junk".into()],
+            ..Default::default()
+        };
+        c.precompile();
+        assert!(c.precompiled);
+        assert_eq!(&*c.domain_suffix_lower, ["example.com"]);
+        assert_eq!(&*c.domain_keyword_lower, ["ads"]);
+        assert!(c.domain_regex_compiled[0]
+            .as_ref()
+            .is_some_and(|re| re.is_match("www.example.com")));
+        // Invalid pattern compiles to never-match.
+        assert!(c.domain_regex_compiled[1].is_none());
+        assert!(c.ip_ranges.contains("10.1.2.3".parse().unwrap()));
+        assert!(c.source_ip_ranges.contains("192.168.0.1".parse().unwrap()));
+        assert_eq!(&*c.port_ranges, [(8000, 9000)]);
+        assert_eq!(c.gateway_mac_normalized.len(), 1);
+        // List fields stay for export/metadata.
+        assert_eq!(c.ip_cidr_list(), ["10.0.0.0/8"]);
+        // Idempotent: ranges do not double-count.
+        c.precompile();
+        assert_eq!(c.ip_cidr_list(), ["10.0.0.0/8"]);
+    }
+
+    #[test]
+    fn precompiled_ip_only_is_not_non_ip() {
+        let mut c = Conditions {
+            ip_cidr: vec!["10.0.0.0/8".into()],
+            invert: true,
+            ..Default::default()
+        };
+        c.precompile();
+        assert!(!c.has_non_ip_cidr_fields());
+        assert!(!c.is_empty());
+        assert!(Conditions::default().is_empty());
+    }
+
+    #[test]
+    fn compact_clears_stale_suffix_form() {
+        let mut c = Conditions {
+            domain_suffix: vec![".example.com".into()],
+            ..Default::default()
+        };
+        c.precompile();
+        assert_eq!(c.domain_suffix_lower.len(), 1);
+        c.compact();
+        // Suffix folded into the domain set (subdomains
+        // only); the list-form lower cache must not keep
+        // matching the root.
+        assert!(c.domain_suffix.is_empty());
+        assert!(c.domain_suffix_lower.is_empty());
+        let set = c.domain_set.as_ref().unwrap();
+        assert!(set.matches("www.example.com"));
+        assert!(!set.matches("example.com"));
     }
 }

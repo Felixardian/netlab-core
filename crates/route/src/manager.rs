@@ -133,7 +133,9 @@ pub fn dns_rule_needs_gateway_mac(rule: &common::DnsRule) -> bool {
 /// `Engine::options`.
 pub struct RouteManager {
     pub(crate) options: Options,
-    pub(crate) geo_db: Mutex<GeoDb>,
+    /// Behind an Arc so matching clones the handle and
+    /// drops the lock before walking the databases.
+    pub(crate) geo_db: Mutex<Arc<GeoDb>>,
     pub(crate) rule_sets_state: RuleSetsState,
     pub(crate) rule_sets_started: Mutex<bool>,
     /// Rule-set background lifecycle: one updater/watcher
@@ -202,7 +204,7 @@ impl RouteManager {
         );
         Arc::new(Self {
             options,
-            geo_db: Mutex::new(geo_db),
+            geo_db: Mutex::new(Arc::new(geo_db)),
             rule_sets_state: Mutex::new(HashMap::new()),
             rule_sets_started: Mutex::new(false),
             rule_sets_generation: Mutex::new(0),
@@ -329,7 +331,7 @@ impl RouteManager {
                     if let Err(error) = self.install_rule_set(
                         tag,
                         RuleSetState {
-                            rules: rules.clone(),
+                            rules: rules.clone().into(),
                             loaded: true,
                             last_updated: Some(std::time::SystemTime::now()),
                             ..Default::default()
@@ -374,7 +376,7 @@ impl RouteManager {
     /// Reload the geo databases from the configured
     /// paths (after the download step at start_services).
     pub fn reload_geo_db(&self) {
-        *self.geo_db.lock().unwrap() = GeoDb::load(
+        *self.geo_db.lock().unwrap() = Arc::new(GeoDb::load(
             self.options
                 .route
                 .geoip
@@ -385,7 +387,7 @@ impl RouteManager {
                 .geosite
                 .as_ref()
                 .map(|g| g.path.as_deref().unwrap_or("geosite.db")),
-        );
+        ));
     }
 
     /// (geoip database loaded, geosite database

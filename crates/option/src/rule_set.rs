@@ -252,7 +252,7 @@ pub(crate) fn parse_conditions(
         }
         Some(single) => query_type.push(query_type_code(single)?),
     }
-    Ok(Conditions {
+    let mut conditions = Conditions {
         inbound: get_str_list(obj, "inbound"),
         ip_version,
         network,
@@ -311,7 +311,26 @@ pub(crate) fn parse_conditions(
         adguard_set: None,
         ip_ranges: Default::default(),
         source_ip_ranges: Default::default(),
-    })
+        precompiled: false,
+        domain_regex_compiled: Default::default(),
+        process_path_regex_compiled: Default::default(),
+        package_name_regex_compiled: Default::default(),
+        domain_suffix_lower: Default::default(),
+        domain_keyword_lower: Default::default(),
+        source_port_ranges: Default::default(),
+        port_ranges: Default::default(),
+        interface_address_ranges: Default::default(),
+        network_interface_address_ranges: Default::default(),
+        default_interface_address_ranges: Default::default(),
+        dns_server_address_ranges: Default::default(),
+        dns_search_domain_canonical: Default::default(),
+        gateway_mac_normalized: Default::default(),
+    };
+    // Compile regex/CIDR/port-range match forms once at
+    // construction (official rule items build their
+    // matchers in NewRule), never per match.
+    conditions.precompile();
+    Ok(conditions)
 }
 
 /// Headless rule (option/rule_set.go HeadlessRule): match-only, no

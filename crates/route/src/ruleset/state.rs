@@ -5,7 +5,11 @@ use super::*;
 
 #[derive(Default)]
 pub struct RuleSetState {
-    pub rules: Vec<HeadlessRule>,
+    /// Shared so matching clones the handle under the
+    /// state lock and walks the rules after dropping it
+    /// (no global lock held across a match; nested
+    /// rule-set references cannot deadlock on it either).
+    pub rules: Arc<[HeadlessRule]>,
     pub etag: String,
     pub loaded: bool,
     pub last_updated: Option<std::time::SystemTime>,
@@ -45,10 +49,15 @@ impl RouteManager {
                 }
             }
         }
-        let state = self.rule_sets_state.lock().unwrap();
+        let rules = self
+            .rule_sets_state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .map(|state| state.rules.clone());
         let mut out = Vec::new();
-        if let Some(state) = state.get(tag) {
-            collect(&state.rules, &mut out);
+        if let Some(rules) = rules {
+            collect(&rules, &mut out);
         }
         out
     }
@@ -93,11 +102,15 @@ impl RouteManager {
     /// before first load).
     pub fn rule_set_metadata(&self, tag: &str) -> Option<RuleSetMetadata> {
         self.rule_set_def(tag)?;
-        let state = self.rule_sets_state.lock().unwrap();
+        let rules = self
+            .rule_sets_state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .map(|state| state.rules.clone());
         Some(
-            state
-                .get(tag)
-                .map(|state| rule_set_metadata_of_rules(&state.rules))
+            rules
+                .map(|rules| rule_set_metadata_of_rules(&rules))
                 .unwrap_or_default(),
         )
     }
@@ -118,7 +131,17 @@ impl RouteManager {
                 }
             }
         }
-        compact(&mut state.rules);
+        // Fresh states own their rules uniquely; the
+        // clone fallback only fires if a caller shared
+        // the Arc before installing.
+        match Arc::get_mut(&mut state.rules) {
+            Some(rules) => compact(rules),
+            None => {
+                let mut rules: Vec<HeadlessRule> = state.rules.iter().cloned().collect();
+                compact(&mut rules);
+                state.rules = rules.into();
+            }
+        }
         self.host()
             .validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&state.rules))?;
         self.rule_sets_state
@@ -141,12 +164,20 @@ impl RouteManager {
     /// Match a target against a loaded rule-set
     /// (route/rule/rule_item_rule_set.go).
     pub fn rule_set_matches(&self, tag: &str, target: &Target, match_source: bool) -> bool {
-        let state = self.rule_sets_state.lock().unwrap();
-        let Some(state) = state.get(tag) else {
+        // Clone the rules handle and drop the global lock
+        // before matching: a match can walk a large set
+        // (and reference other sets) without serializing
+        // every connection behind it.
+        let rules = self
+            .rule_sets_state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .map(|state| state.rules.clone());
+        let Some(rules) = rules else {
             return false;
         };
-        state
-            .rules
+        rules
             .iter()
             .any(|rule| self.headless_matches(rule, target, match_source))
     }

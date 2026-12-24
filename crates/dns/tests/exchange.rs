@@ -1476,7 +1476,7 @@ fn legacy_mode_freeze_rejects_metadata_flip() {
         .install_rule_set(
             "s",
             route::ruleset::RuleSetState {
-                rules: vec![option::HeadlessRule::Default(Box::new(ip_conditions))],
+                rules: vec![option::HeadlessRule::Default(Box::new(ip_conditions))].into(),
                 loaded: true,
                 ..Default::default()
             },

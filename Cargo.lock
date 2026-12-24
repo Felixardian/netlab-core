@@ -5004,6 +5004,7 @@ dependencies = [
  "libc",
  "md-5",
  "ml-kem",
+ "regex",
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
