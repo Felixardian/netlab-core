@@ -177,7 +177,13 @@ impl ServiceManager {
             &format!("inbound/{}[{}]", info.inbound_type, info.inbound),
             info.seq,
             info.created,
-            format!("inbound connection to {}:{}", target.host, target.port),
+            format!(
+                "inbound connection to {}:{} via outbound[{}] rule[{}]",
+                target.host,
+                target.port,
+                leaf,
+                matched_rule.map_or_else(|| "final".to_string(), |i| i.to_string())
+            ),
         );
         let (extra_up, extra_down) = self.register_connection(&info, target, leaf);
         let weak = Arc::downgrade(self);
@@ -265,8 +271,11 @@ impl ServiceManager {
             info.seq,
             info.created,
             format!(
-                "inbound packet connection to {}:{}",
-                target.host, target.port
+                "inbound packet connection to {}:{} via outbound[{}] rule[{}]",
+                target.host,
+                target.port,
+                leaf,
+                matched_rule.map_or_else(|| "final".to_string(), |i| i.to_string())
             ),
         );
         let (extra_up, extra_down) = self.register_connection(&info, target, leaf);
