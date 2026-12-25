@@ -2945,3 +2945,133 @@ answer the recycled address for the old domain; the
 connection hold then fails explicitly and the client
 re-resolves. Multiple fakeip ranges still share one
 cursor/fingerprint as registered in batch 1.
+
+Addendum 2026-12-26 (FakeIP durable lease batch 3,
+startup recovery barrier / corruption; real-device
+UNVERIFIED):
+
+The barrier starts closed: no lease, hold, or queueing
+is served until load_fakeip recovery validates the
+persisted state in one transaction and proves
+cursor/index/lease consistency. A DNS query racing
+startup (cache_file not yet published, recovery in
+progress, or a reused in-process cache with
+store_fakeip off while config asks for it) SERVFAILs
+explicitly instead of allocating ephemerally or
+adopting an unverified mapping; start_cache_file
+closes the barrier before ranges change under a reused
+cache and publishes the cache before load_fakeip.
+Recovery and clear re-close the barrier and bump an
+in-process epoch: queued leases fail, a batch already
+committing is epoch-checked before its transaction
+(and its recycle pass), the ack path re-checks before
+the DNS layer may answer/insert, single-flight joins
+are epoch-scoped, and the DNS in-memory table carries
+its own flush epoch so a query in flight across a
+clear neither resurrects nor answers the cleared
+mapping (clash flush now clears durable storage before
+the in-memory table). Restore never overwrites a
+mapping leased after the barrier opened.
+
+Recovery proof (one transaction; a clean proof writes
+nothing, any repair rewrites lease meta + official
+metadata in the same transaction; counts and reset
+reason logged, no domain names): ranges must be proved
+by the official metadata and/or the lease fingerprint.
+A proved range change, or mappings whose ranges
+neither proves (metadata/lease-meta absent, corrupt,
+or fingerprint-mismatched), safely resets all fakeip
+buckets with generation bumped past every seen record;
+a fresh empty database stamps generation 1. When the
+official metadata proves the ranges but the lease
+bucket is absent/corrupt/fingerprint-mismatched (the
+batch 1 permanent fail-closed case), only the lease
+records drop, generation bumps, and mappings stay as
+legacy record-less, backfilling on first re-lease;
+symmetrically corrupt/absent official metadata with a
+proving lease fingerprint is rebuilt. Every kept
+mapping is bidirectionally consistent, valid-domain,
+and at a usable offset in the configured range;
+dangling index entries, duplicate-domain entries,
+orphan addresses, invalid owners, and out-of-range or
+reserved-offset pairs are deleted, never answered.
+Lease records must match generation/fingerprint/domain
+and not be future-dated past the 600s clock-skew
+allowance; stale/corrupt/orphan records are deleted
+and the mapping kept legacy (never recycled on
+untrusted expiry). Cursors end at max(lease meta,
+official metadata, in-memory, max kept offset) clamped
+to the pool end: never behind a kept mapping, and a
+corrupt beyond-pool cursor clamps instead of rewinding
+into freed addresses a client may still hold (pool
+pressure then recycles expired leases or SERVFAILs).
+Generation jumps are kept (old records stale-dropped);
+u64::MAX generation wraps to 1 only where the lease
+bucket drops atomically in the same transaction.
+Deep corruption (bucket read/write error, or the
+db_corrupt flag from an earlier structural read)
+follows the official resetDB timing: the whole
+database resets empty, in-memory fakeip counters
+restart with it, recovery re-runs and re-stamps; if
+that fails the barrier stays closed and leases refuse
+explicitly. Post-recovery corruption is fail-closed
+at lease time too: missing/corrupt lease meta refuses
+allocation instead of restarting generation at 1,
+adopt validates range/offset, deletes a dangling
+domain index without touching another owner's address
+index (put_fakeip likewise), and rewrites stale/
+corrupt/future-dated records. Legacy record-less
+mappings recover as in batch 1 (adopted, stamped,
+backfilled on re-lease).
+
+Evaluation (registered, not measured; batch 4
+measures): recovery is one O(fakeip buckets) scan in
+one transaction per start/load, materializing the
+bucket entries it validates (the restored map already
+did), plus at most one repair/stamp commit; a clean
+database writes nothing, so steady-state startup adds
+the scan but no fsync. Barrier/epoch checks are one
+mutex read per lease/hold/query, no per-packet cost.
+The trade is startup latency on a huge fakeip bucket
+for never answering an unverified mapping; batch 4
+measures the scan on a full /15 bucket and Android
+fsync. SERVFAIL during the startup window is the
+stated cost of the barrier (inbounds start after
+services, so the window is internal queries only).
+
+Evidence: cache_fakeip_lease tests — barrier closed
+until recovery (lease/hold/enqueue refuse, then work,
+recovery re-run keeps mapping); injected index
+inconsistencies (duplicate, dangling, orphan,
+out-of-range, reserved offset, invalid owner) deleted
+with kept owners never reused; lease-meta corrupt and
+fingerprint-mismatch with proved ranges keep mappings,
+drop records, bump generation, backfill; official
+metadata corrupt rebuilt from lease proof;
+unprovable ranges safely reset with generation bump;
+stale/corrupt/future-dated records dropped with
+mappings kept and backfilled, generation jump kept;
+cursor floor at max kept offset and beyond-pool clamp
+with pool-exhaustion SERVFAIL instead of reuse; clear
+supersedes queued and in-flight (delayed-commit)
+leases with nothing resurrecting, barrier-closed lease
+refuses; generation-overflow clear; deep-corruption
+flag resets and recovers fresh; meta missing after
+recovery fails closed then recovers. DNS unit test:
+flush epoch blocks insert resurrection, restore keeps
+the leased mapping. Batch 1+2 lease tests unchanged
+in behavior (22 lease tests), dns fakeip tests, local
+fmt + clippy clean; full suite on GitHub after merge.
+Real-device UNVERIFIED.
+
+Residuals: batch 4 latency/power/compatibility
+measurement (recovery scan on a full bucket, startup
+fsync when repairing, Android). A second engine
+sharing the in-process cache can still answer hits
+from its own in-memory table for mappings recovery
+deleted; its connection hold then fails explicitly
+and the client re-resolves. Deep corruption resets
+the whole cache database (official resetDB), so
+mode/selection/dns-cache state is lost with it, as
+upstream. Multiple fakeip ranges still share one
+cursor/fingerprint as registered in batch 1.

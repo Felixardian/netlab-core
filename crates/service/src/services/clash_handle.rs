@@ -372,12 +372,19 @@ impl ServiceManager {
                 self.handle_dns_query(&mut stream, api, &request).await;
             }
             ("POST", "/cache/fakeip/flush") => {
-                self.host().dns_flush_fakeip();
+                // Batch 3 clear race: durable clear first
+                // (barrier closes, in-flight leases are
+                // epoch-superseded), then the in-memory
+                // flush. The reverse order let a query
+                // starting between the two lease+insert a
+                // mapping the storage clear then dropped
+                // underneath it, resurrecting it in memory.
                 if let Some(cache_file) = self.cache_file() {
                     if cache_file.store_fakeip {
                         cache_file.clear_fakeip();
                     }
                 }
+                self.host().dns_flush_fakeip();
                 self.respond(&mut stream, api, 204, "text/plain", b"", "")
                     .await;
             }

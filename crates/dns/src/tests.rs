@@ -1100,3 +1100,52 @@ async fn mux_query_timeout_does_not_interrupt_concurrent_query() {
         Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
     );
 }
+
+#[test]
+fn fakeip_flush_epoch_blocks_resurrection_and_restore_keeps_leased() {
+    // Batch 3 clear race: a query that captured the
+    // epoch before a flush must not insert its mapping
+    // afterwards; restore must not overwrite a mapping
+    // leased after recovery opened the barrier.
+    let dns_state = DnsState::new();
+    let base = u32::from(Ipv4Addr::new(198, 18, 0, 0)) as u128;
+    let epoch = dns_state.fakeip.lock().unwrap().epoch;
+    dns_state.flush_fakeip();
+    {
+        let mut state = dns_state.fakeip.lock().unwrap();
+        assert_ne!(state.epoch, epoch);
+        assert!(!state.insert_leased_if_epoch(
+            "a.test",
+            TYPE_A,
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
+            base,
+            epoch,
+        ));
+        assert!(state.by_domain.is_empty());
+        // Current-epoch insert works.
+        let current = state.epoch;
+        assert!(state.insert_leased_if_epoch(
+            "a.test",
+            TYPE_A,
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)),
+            base,
+            current,
+        ));
+    }
+    // Restore snapshot naming a different address for
+    // a.test must not overwrite the leased mapping.
+    let mut map = HashMap::new();
+    map.insert("a.test#4".to_string(), "198.18.0.2".to_string());
+    map.insert("b.test#4".to_string(), "198.18.0.3".to_string());
+    let restored = dns_state.restore_fakeip(map, 3, 0);
+    assert_eq!(restored, 1);
+    let state = dns_state.fakeip.lock().unwrap();
+    assert_eq!(
+        state.by_domain.get(&("a.test".to_string(), TYPE_A)),
+        Some(&IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)))
+    );
+    assert_eq!(
+        state.by_domain.get(&("b.test".to_string(), TYPE_A)),
+        Some(&IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3)))
+    );
+}

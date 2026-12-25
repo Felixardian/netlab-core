@@ -99,6 +99,36 @@
 //   exhausted; one scan serves the whole batch).
 //   Registered in docs/parity; batch 4 measures.
 //
+// Batch 3 (startup recovery barrier / corruption)
+// builds on the batch 1+2 core below; the recovery
+// validation/repair itself lives in cache_fakeip.rs
+// (load_fakeip), this file carries the barrier:
+//
+// - The barrier starts closed: no lease or hold is
+//   served until load_fakeip recovery has validated
+//   (or repaired / safely reset) the persisted state
+//   and proved cursor/index/lease consistency. A query
+//   arriving before that SERVFAILs explicitly instead
+//   of allocating ephemerally or adopting an unverified
+//   mapping. Recovery and clear re-close the barrier
+//   and bump an in-process epoch; queued leases fail,
+//   a batch already committing checks the epoch inside
+//   its transaction (a lease that started before a
+//   clear can never land after it), and the ack path
+//   re-checks the epoch before the DNS layer may
+//   answer/insert the mapping.
+// - Inside a lease transaction, a missing or corrupt
+//   lease meta after recovery is corruption, not a
+//   fresh database: allocation fails closed instead of
+//   silently restarting the generation at 1 (which
+//   could resurrect stale-generation records as
+//   current). Adopt validates the mapping is in the
+//   requested range at a usable offset, deletes a
+//   dangling domain index without touching another
+//   owner's address index, and rewrites a stale /
+//   corrupt / future-dated lease record instead of
+//   leaving it unrenewable and unrecyclable forever.
+//
 // Cost accounting (batch 4 measures on device; nothing
 // here claims to be faster): group commit trades a
 // fixed 2ms collection window plus one fsync wait on
@@ -223,15 +253,33 @@ type LeaseWaiters = Arc<Mutex<Vec<tokio::sync::oneshot::Sender<LeaseAck>>>>;
 struct LeaseEntry {
     request: LeaseRequest,
     waiters: LeaseWaiters,
+    /// Barrier epoch at enqueue (batch 3): a clear or
+    /// recovery re-run bumps the epoch, and a batch from
+    /// an older epoch must never commit or ack.
+    epoch: u64,
+}
+
+/// Startup recovery barrier (batch 3): closed until
+/// load_fakeip recovery proves the persisted fakeip
+/// state consistent (or repairs / safely resets it).
+/// `epoch` bumps on every barrier close (recovery,
+/// clear) so in-flight leases from before the close
+/// are distinguishable from leases requested after it.
+struct BarrierState {
+    ready: bool,
+    epoch: u64,
+    reason: String,
 }
 
 #[derive(Default)]
 struct LeaseQueueState {
     pending: VecDeque<LeaseEntry>,
     pending_bytes: usize,
-    /// (domain, v6) -> waiters of the queued or
-    /// committing lease; the single-flight join point.
-    in_flight: HashMap<(String, bool), LeaseWaiters>,
+    /// (domain, v6) -> (epoch, waiters) of the queued
+    /// or committing lease; the single-flight join
+    /// point. The epoch keeps a post-clear request from
+    /// joining a pre-clear committing lease (batch 3).
+    in_flight: HashMap<(String, bool), (u64, LeaseWaiters)>,
     /// Total waiters (queued + committing): the 4096
     /// bound is on memory, so duplicates count too.
     waiters: usize,
@@ -250,6 +298,9 @@ pub(crate) struct LeaseQueue {
     /// candidate selection and commit, hold acquisition
     /// verifies the persisted mapping under it.
     ownership: OwnershipRegistry,
+    /// Recovery barrier (batch 3). Leaf lock: never held
+    /// while taking the queue/commit/state locks.
+    barrier: Mutex<BarrierState>,
     /// Test hooks: fail the next batch commit, or delay
     /// it. Inert in production (never set outside tests).
     fail_next_commit: AtomicBool,
@@ -263,6 +314,11 @@ impl LeaseQueue {
             full_notify: Arc::new(tokio::sync::Notify::new()),
             commits: AtomicU64::new(0),
             ownership: Arc::new(Mutex::new(HashMap::new())),
+            barrier: Mutex::new(BarrierState {
+                ready: false,
+                epoch: 0,
+                reason: "startup recovery has not completed".to_string(),
+            }),
             fail_next_commit: AtomicBool::new(false),
             commit_delay_ms: AtomicU64::new(0),
         }
@@ -279,7 +335,7 @@ pub(crate) struct LeaseMeta {
 }
 
 impl LeaseMeta {
-    fn encode(&self, updated_ms: u64) -> Vec<u8> {
+    pub(crate) fn encode(&self, updated_ms: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(60);
         out.extend_from_slice(LEASE_META_MAGIC);
         out.extend_from_slice(&self.generation.to_be_bytes());
@@ -364,7 +420,7 @@ pub(crate) fn decode_lease_record(data: &[u8]) -> Option<LeaseRecord> {
     })
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -372,6 +428,76 @@ fn now_ms() -> u64 {
 }
 
 impl CacheFile {
+    /// Close the recovery barrier (batch 3): bump the
+    /// epoch and fail every queued lease, so nothing
+    /// requested before a recovery/clear can commit or
+    /// ack after it. A batch already inside its commit
+    /// observes the epoch change inside its transaction
+    /// (or on the ack path) and fails instead of
+    /// resurrecting a cleared mapping. Returns the new
+    /// epoch for `finish_fakeip_barrier`.
+    pub(crate) fn begin_fakeip_barrier(&self, reason: &str) -> u64 {
+        let epoch = {
+            let mut barrier = self.fakeip_lease.barrier.lock().unwrap();
+            barrier.epoch = barrier.epoch.wrapping_add(1);
+            barrier.ready = false;
+            barrier.reason = reason.to_string();
+            barrier.epoch
+        };
+        self.fail_queued_leases(&format!(
+            "fakeip {reason} superseded the lease before commit"
+        ));
+        epoch
+    }
+
+    /// Open the barrier after recovery/clear proved the
+    /// persisted state consistent, or keep it closed
+    /// with the failure registered (leases/holds then
+    /// fail explicitly, never allocate unverified). A
+    /// stale epoch (a newer barrier close won) is a
+    /// no-op.
+    pub(crate) fn finish_fakeip_barrier(&self, epoch: u64, result: Result<(), String>) {
+        let mut barrier = self.fakeip_lease.barrier.lock().unwrap();
+        if barrier.epoch != epoch {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                barrier.ready = true;
+                barrier.reason.clear();
+            }
+            Err(error) => {
+                barrier.ready = false;
+                barrier.reason = error;
+            }
+        }
+    }
+
+    /// The current barrier epoch if recovery has
+    /// completed, else the explicit refusal every lease
+    /// and hold returns while the barrier is closed.
+    pub(crate) fn fakeip_barrier_check(&self) -> Result<u64, String> {
+        let barrier = self.fakeip_lease.barrier.lock().unwrap();
+        if barrier.ready {
+            Ok(barrier.epoch)
+        } else {
+            Err(format!(
+                "fakeip recovery barrier: {}; refusing allocation",
+                barrier.reason
+            ))
+        }
+    }
+
+    pub(crate) fn fakeip_barrier_epoch(&self) -> u64 {
+        self.fakeip_lease.barrier.lock().unwrap().epoch
+    }
+
+    /// Whether startup recovery has completed and the
+    /// barrier is open (evidence for tests/metrics).
+    pub fn fakeip_recovery_ready(&self) -> bool {
+        self.fakeip_lease.barrier.lock().unwrap().ready
+    }
+
     /// Acquire an active-connection hold on the lease
     /// for `ip`/`domain` (batch 2 ownership): while the
     /// returned hold lives, the address is never
@@ -394,6 +520,9 @@ impl CacheFile {
         if !self.store_fakeip {
             return Ok(None);
         }
+        // Batch 3 barrier: never hold (or trust) a
+        // mapping recovery has not validated yet.
+        self.fakeip_barrier_check()?;
         let address: Vec<u8> = match ip {
             std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
             std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
@@ -456,7 +585,7 @@ impl CacheFile {
         };
         match self.enqueue_lease(request) {
             Err(error) => Box::pin(async move { Err(msg(error)) }),
-            Ok((receiver, leader)) => {
+            Ok((receiver, leader, epoch)) => {
                 if leader {
                     let cache = self.clone();
                     if tokio::runtime::Handle::try_current().is_ok() {
@@ -471,11 +600,21 @@ impl CacheFile {
                         self.drive_lease_queue_blocking();
                     }
                 }
+                let cache = self.clone();
                 Box::pin(async move {
-                    receiver
+                    let ip = receiver
                         .await
                         .map_err(|_| msg("fakeip lease dropped before commit"))?
-                        .map_err(msg)
+                        .map_err(msg)?;
+                    // Batch 3: a clear/recovery that closed
+                    // the barrier after this lease committed
+                    // but before its ack was consumed must
+                    // not let the DNS layer answer/insert
+                    // the now-cleared mapping.
+                    if cache.fakeip_barrier_epoch() != epoch {
+                        return Err(msg("fakeip lease superseded by clear/recovery before ack"));
+                    }
+                    Ok(ip)
                 })
             }
         }
@@ -487,11 +626,26 @@ impl CacheFile {
     pub(crate) fn enqueue_lease(
         &self,
         request: LeaseRequest,
-    ) -> Result<(tokio::sync::oneshot::Receiver<LeaseAck>, bool), String> {
+    ) -> Result<(tokio::sync::oneshot::Receiver<LeaseAck>, bool, u64), String> {
+        // Batch 3 barrier: before recovery completes (or
+        // during a clear/recovery re-run) a lease is
+        // refused explicitly, never queued into state
+        // that is about to be validated/reset.
+        let epoch = self.fakeip_barrier_check()?;
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let queue = &self.fakeip_lease;
         let (leader, batch_full) = {
             let mut state = queue.state.lock().unwrap();
+            // Re-check under the queue lock: a barrier
+            // close between the check above and here
+            // fails queued leases, and this entry must
+            // not slip in behind it with a stale epoch.
+            if self.fakeip_barrier_check() != Ok(epoch) {
+                return Err(
+                    "fakeip recovery barrier closed while queueing; refusing allocation"
+                        .to_string(),
+                );
+            }
             if state.waiters >= LEASE_QUEUE_MAX {
                 return Err(format!(
                     "fakeip lease queue full ({LEASE_QUEUE_MAX}); refusing unpersisted allocation"
@@ -499,14 +653,38 @@ impl CacheFile {
             }
             state.waiters += 1;
             let key = (request.domain.clone(), request.v6);
-            if let Some(waiters) = state.in_flight.get(&key) {
-                waiters.lock().unwrap().push(sender);
-                (false, false)
+            if let Some((joined_epoch, waiters)) = state.in_flight.get(&key) {
+                if *joined_epoch == epoch {
+                    waiters.lock().unwrap().push(sender);
+                    (false, false)
+                } else {
+                    // Pre-clear committing lease: do not
+                    // join it; queue a fresh lease under
+                    // the new epoch (its deliver removes
+                    // only its own epoch's key).
+                    let waiters: LeaseWaiters = Arc::new(Mutex::new(vec![sender]));
+                    state.in_flight.insert(key, (epoch, waiters.clone()));
+                    state.pending_bytes += request.estimated_bytes();
+                    state.pending.push_back(LeaseEntry {
+                        request,
+                        waiters,
+                        epoch,
+                    });
+                    let batch_full = state.pending.len() >= LEASE_BATCH_MAX
+                        || state.pending_bytes >= LEASE_BATCH_BYTES;
+                    let leader = !state.leader_active;
+                    state.leader_active = true;
+                    (leader, batch_full)
+                }
             } else {
                 let waiters: LeaseWaiters = Arc::new(Mutex::new(vec![sender]));
-                state.in_flight.insert(key, waiters.clone());
+                state.in_flight.insert(key, (epoch, waiters.clone()));
                 state.pending_bytes += request.estimated_bytes();
-                state.pending.push_back(LeaseEntry { request, waiters });
+                state.pending.push_back(LeaseEntry {
+                    request,
+                    waiters,
+                    epoch,
+                });
                 let batch_full = state.pending.len() >= LEASE_BATCH_MAX
                     || state.pending_bytes >= LEASE_BATCH_BYTES;
                 let leader = !state.leader_active;
@@ -517,7 +695,7 @@ impl CacheFile {
         if batch_full {
             queue.full_notify.notify_waiters();
         }
-        Ok((receiver, leader))
+        Ok((receiver, leader, epoch))
     }
 
     async fn drive_lease_queue(self: Arc<Self>) {
@@ -540,17 +718,19 @@ impl CacheFile {
                 continue;
             }
             let cache = self.clone();
+            let epoch = batch[0].epoch;
             let requests: Vec<LeaseRequest> =
                 batch.iter().map(|entry| entry.request.clone()).collect();
             // Commit (apply+fsync) off the async worker.
-            let results = tokio::task::spawn_blocking(move || cache.commit_lease_batch(&requests))
-                .await
-                .unwrap_or_else(|_| {
-                    batch
-                        .iter()
-                        .map(|_| Err("fakeip lease commit task failed".to_string()))
-                        .collect()
-                });
+            let results =
+                tokio::task::spawn_blocking(move || cache.commit_lease_batch(&requests, epoch))
+                    .await
+                    .unwrap_or_else(|_| {
+                        batch
+                            .iter()
+                            .map(|_| Err("fakeip lease commit task failed".to_string()))
+                            .collect()
+                    });
             self.deliver_lease_batch(batch, results);
         }
     }
@@ -564,9 +744,10 @@ impl CacheFile {
                 }
                 continue;
             }
+            let epoch = batch[0].epoch;
             let requests: Vec<LeaseRequest> =
                 batch.iter().map(|entry| entry.request.clone()).collect();
-            let results = self.commit_lease_batch(&requests);
+            let results = self.commit_lease_batch(&requests, epoch);
             self.deliver_lease_batch(batch, results);
         }
     }
@@ -615,9 +796,14 @@ impl CacheFile {
         {
             let mut state = self.fakeip_lease.state.lock().unwrap();
             for entry in &batch {
-                state
+                let key = (entry.request.domain.clone(), entry.request.v6);
+                if state
                     .in_flight
-                    .remove(&(entry.request.domain.clone(), entry.request.v6));
+                    .get(&key)
+                    .is_some_and(|(epoch, _)| *epoch == entry.epoch)
+                {
+                    state.in_flight.remove(&key);
+                }
             }
         }
         for (entry, result) in batch.into_iter().zip(results) {
@@ -633,18 +819,23 @@ impl CacheFile {
     }
 
     /// Fail every queued (not yet committing) lease:
-    /// clear/reset paths. A batch already inside its
-    /// transaction is serialized by the commit lock
-    /// against the reset transaction instead.
+    /// clear/reset paths (batch 3 barrier close). A
+    /// batch already committing is caught by the epoch
+    /// check inside its transaction / on its ack path.
     pub(crate) fn fail_queued_leases(&self, reason: &str) {
         let entries: Vec<LeaseEntry> = {
             let mut state = self.fakeip_lease.state.lock().unwrap();
             let entries: Vec<LeaseEntry> = state.pending.drain(..).collect();
             state.pending_bytes = 0;
             for entry in &entries {
-                state
+                let key = (entry.request.domain.clone(), entry.request.v6);
+                if state
                     .in_flight
-                    .remove(&(entry.request.domain.clone(), entry.request.v6));
+                    .get(&key)
+                    .is_some_and(|(epoch, _)| *epoch == entry.epoch)
+                {
+                    state.in_flight.remove(&key);
+                }
             }
             entries
         };
@@ -667,7 +858,7 @@ impl CacheFile {
     /// recycle transaction under the ownership lock
     /// (batch 2); only expired, unreferenced leases are
     /// reassigned there, otherwise the request fails.
-    pub(crate) fn commit_lease_batch(&self, batch: &[LeaseRequest]) -> Vec<LeaseAck> {
+    pub(crate) fn commit_lease_batch(&self, batch: &[LeaseRequest], epoch: u64) -> Vec<LeaseAck> {
         let queue = &self.fakeip_lease;
         let delay = queue.commit_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
@@ -679,7 +870,20 @@ impl CacheFile {
                 .map(|_| Err("fakeip lease commit failed (injected)".to_string()))
                 .collect();
         }
-        let first = self.commit_lease_batch_pass(batch, None);
+        // Batch 3: a clear/recovery that closed the
+        // barrier while this batch was queued/delayed
+        // supersedes it; committing now would resurrect
+        // mappings after the reset. (A close racing the
+        // transaction itself is serialized by the commit
+        // lock against the reset, and the ack path
+        // re-checks the epoch.)
+        if self.fakeip_barrier_epoch() != epoch {
+            return batch
+                .iter()
+                .map(|_| Err("fakeip lease superseded by clear/recovery before commit".to_string()))
+                .collect();
+        }
+        let first = self.commit_lease_batch_pass(batch, None, epoch);
         let exhausted: Vec<usize> = first
             .iter()
             .enumerate()
@@ -710,7 +914,7 @@ impl CacheFile {
             ownership.retain(|_, entry| {
                 entry.refs > 0 || entry.last_release_ms.saturating_add(LEASE_RELEASE_GRACE_MS) > now
             });
-            self.commit_lease_batch_pass(&retry, Some(&ownership))
+            self.commit_lease_batch_pass(&retry, Some(&ownership), epoch)
         };
         for (&index, result) in exhausted.iter().zip(second) {
             results[index] = match result {
@@ -732,37 +936,75 @@ impl CacheFile {
         &self,
         batch: &[LeaseRequest],
         ownership: Option<&HashMap<std::net::IpAddr, OwnershipEntry>>,
+        epoch: u64,
     ) -> Vec<LeaseOne> {
         let queue = &self.fakeip_lease;
+        // Recycle pass re-check (batch 3): a barrier
+        // close between the first pass and here
+        // supersedes the retry as well.
+        if self.fakeip_barrier_epoch() != epoch {
+            return batch
+                .iter()
+                .map(|_| {
+                    LeaseOne::Ack(Err(
+                        "fakeip lease superseded by clear/recovery before commit".to_string(),
+                    ))
+                })
+                .collect();
+        }
         let batch: Vec<LeaseRequest> = batch.to_vec();
         let outcome = self.transact(|tx, state| {
             let fingerprint = lease_fingerprint(state.fakeip_range4, state.fakeip_range6);
-            let existing_meta = tx
-                .get_path(&[BUCKET_FAKEIP_LEASE], LEASE_META_KEY)?
-                .and_then(|data| LeaseMeta::decode(&data));
-            if let Some(meta) = existing_meta {
-                if meta.fingerprint != fingerprint {
-                    // Persisted leases were built for a
-                    // different range config and load_fakeip
-                    // has not reset them: fail closed.
+            // Batch 3: recovery stamps lease meta before
+            // the barrier opens, so a missing or corrupt
+            // meta here is post-recovery corruption.
+            // Fail closed instead of restarting the
+            // generation at 1, which could resurrect
+            // stale-generation records as current.
+            let existing_meta = match tx.get_path(&[BUCKET_FAKEIP_LEASE], LEASE_META_KEY)? {
+                None => {
                     return Ok(batch
                         .iter()
                         .map(|_| {
                             LeaseOne::Ack(Err(
-                                "fakeip lease config fingerprint mismatch; refusing allocation"
+                                "fakeip lease meta missing after recovery; refusing allocation"
                                     .to_string(),
                             ))
                         })
                         .collect::<Vec<LeaseOne>>());
                 }
+                Some(data) => match LeaseMeta::decode(&data) {
+                    Some(meta) => meta,
+                    None => {
+                        return Ok(batch
+                            .iter()
+                            .map(|_| {
+                                LeaseOne::Ack(Err(
+                                    "fakeip lease meta corrupt; refusing allocation".to_string()
+                                ))
+                            })
+                            .collect::<Vec<LeaseOne>>());
+                    }
+                },
+            };
+            if existing_meta.fingerprint != fingerprint {
+                // Persisted leases were built for a
+                // different range config and load_fakeip
+                // has not reset them: fail closed.
+                return Ok(batch
+                    .iter()
+                    .map(|_| {
+                        LeaseOne::Ack(Err(
+                            "fakeip lease config fingerprint mismatch; refusing allocation"
+                                .to_string(),
+                        ))
+                    })
+                    .collect::<Vec<LeaseOne>>());
             }
             // Cursor floor: lease meta, in-memory counters,
             // and the official metadata current addresses
             // (a pre-lease database carries only the last).
-            let (mut cursor4, mut cursor6) = match existing_meta {
-                Some(meta) => (meta.cursor4, meta.cursor6),
-                None => (0, 0),
-            };
+            let (mut cursor4, mut cursor6) = (existing_meta.cursor4, existing_meta.cursor6);
             cursor4 = cursor4.max(state.fakeip_next4 as u128);
             cursor6 = cursor6.max(state.fakeip_next6);
             if let Some((_, _, current4, current6)) = tx
@@ -776,7 +1018,7 @@ impl CacheFile {
                     cursor6 = cursor6.max(current.saturating_sub(base));
                 }
             }
-            let generation = existing_meta.map(|meta| meta.generation).unwrap_or(1);
+            let generation = existing_meta.generation;
             let allocated_ms = now_ms();
             // Recycle candidates are scanned once per
             // recycle transaction (oldest first), not per
@@ -860,31 +1102,72 @@ impl CacheFile {
         } else {
             BUCKET_FAKEIP_DOMAIN4
         };
+        let host_bits = request.bits.saturating_sub(request.prefix);
+        let range_size: u128 = if host_bits >= 128 {
+            u128::MAX
+        } else {
+            1u128 << host_bits
+        };
+        let network = if host_bits >= 128 {
+            0
+        } else {
+            request.base & !(range_size - 1)
+        };
+        // Usable offsets 2..=range_size-2 (network,
+        // network+1 and broadcast/last reserved, as
+        // official). The cursor never wraps: past the
+        // end, the recycle pass may reassign an expired,
+        // unreferenced lease (batch 2); otherwise the
+        // request fails instead of evicting an owner.
+        let max_offset = range_size.saturating_sub(2);
         // Adopt an existing consistent mapping (restart,
         // single-flight loser, pre-lease database),
         // backfilling its lease record in this commit.
         // Adopting renews the lease (batch 2): a record
         // older than the renewal threshold is rewritten
         // with allocated_ms = now, so an actively
-        // resolved domain never expires. A record from
-        // another generation/fingerprint is left alone
-        // (never recyclable; batch 3 recovery owns it).
+        // resolved domain never expires. Batch 3: the
+        // mapping must also sit at a usable offset in
+        // the requested range (an out-of-range pair is
+        // corruption, never answered), a dangling domain
+        // index is deleted without touching another
+        // owner's address index, and a stale / corrupt /
+        // future-dated record is rewritten fresh instead
+        // of staying unrenewable forever. Recovery
+        // (load_fakeip) normally cleans all of this
+        // before the barrier opens; this is the same
+        // rule applied at lease time for corruption that
+        // appears afterwards.
         if let Some(address) = tx.get_path(&[domain_bucket], request.domain.as_bytes())? {
             let want_len = if request.v6 { 16 } else { 4 };
+            let owner = if address.len() == want_len {
+                tx.get_path(&[BUCKET_FAKEIP], &address)?
+            } else {
+                None
+            };
+            let value: u128 = address
+                .iter()
+                .fold(0u128, |acc, byte| (acc << 8) | u128::from(*byte));
+            let offset = value.wrapping_sub(network);
             if address.len() == want_len
-                && tx.get_path(&[BUCKET_FAKEIP], &address)?.as_deref()
-                    == Some(request.domain.as_bytes())
+                && owner.as_deref() == Some(request.domain.as_bytes())
+                && (2..=max_offset).contains(&offset)
             {
-                let record = tx
-                    .get_path(&[BUCKET_FAKEIP_LEASE], &address)?
-                    .and_then(|data| decode_lease_record(&data));
+                let record_raw = tx.get_path(&[BUCKET_FAKEIP_LEASE], &address)?;
+                let record = record_raw.as_deref().and_then(decode_lease_record);
                 let renew = match &record {
+                    // Missing (legacy), corrupt, stale
+                    // generation/fingerprint/domain, or
+                    // future-dated past clock skew: write
+                    // a fresh record for the kept mapping.
                     None => true,
                     Some(record) => {
-                        record.generation == generation
-                            && record.fingerprint == fingerprint
-                            && record.domain == request.domain
-                            && record
+                        record.generation != generation
+                            || record.fingerprint != fingerprint
+                            || record.domain != request.domain
+                            || record.allocated_ms
+                                > allocated_ms.saturating_add(LEASE_RELEASE_GRACE_MS)
+                            || record
                                 .allocated_ms
                                 .saturating_add(adapter::FAKEIP_LEASE_RENEW_AFTER_MS)
                                 <= allocated_ms
@@ -908,25 +1191,17 @@ impl CacheFile {
                 };
                 return Ok(LeaseOne::Ack(Ok(ip)));
             }
+            // Dangling / out-of-range domain index: drop
+            // it, and the address index + lease record
+            // only when they name this domain (another
+            // owner's consistent pair stays untouched),
+            // then allocate fresh below.
+            tx.delete_path(&[domain_bucket], request.domain.as_bytes())?;
+            if owner.as_deref() == Some(request.domain.as_bytes()) {
+                tx.delete_path(&[BUCKET_FAKEIP], &address)?;
+                tx.delete_path(&[BUCKET_FAKEIP_LEASE], &address)?;
+            }
         }
-        let host_bits = request.bits.saturating_sub(request.prefix);
-        let range_size: u128 = if host_bits >= 128 {
-            u128::MAX
-        } else {
-            1u128 << host_bits
-        };
-        let network = if host_bits >= 128 {
-            0
-        } else {
-            request.base & !(range_size - 1)
-        };
-        // Usable offsets 2..=range_size-2 (network,
-        // network+1 and broadcast/last reserved, as
-        // official). The cursor never wraps: past the
-        // end, the recycle pass may reassign an expired,
-        // unreferenced lease (batch 2); otherwise the
-        // request fails instead of evicting an owner.
-        let max_offset = range_size.saturating_sub(2);
         let cursor = if request.v6 { cursor6 } else { cursor4 };
         let mut offset = (*cursor).max(1) + 1;
         let ip = loop {
@@ -1143,69 +1418,66 @@ impl CacheFile {
         Ok(None)
     }
 
-    /// Stamp lease meta for a pre-lease database whose
-    /// ranges match (load_fakeip): generation 1, current
-    /// fingerprint, cursors from the official metadata.
-    /// Existing mappings are adopted untouched. No-op
-    /// when lease meta already exists.
-    pub(crate) fn stamp_lease_meta_if_absent(&self, next4: u32, next6: u128) {
-        let _ = self.transact(|tx, state| {
-            if tx
-                .get_path(&[BUCKET_FAKEIP_LEASE], LEASE_META_KEY)?
-                .is_some()
-            {
-                return Ok(());
-            }
-            let meta = LeaseMeta {
-                generation: 1,
-                fingerprint: lease_fingerprint(state.fakeip_range4, state.fakeip_range6),
-                cursor4: (state.fakeip_next4.max(next4)) as u128,
-                cursor6: state.fakeip_next6.max(next6),
-            };
-            tx.put_path(
-                &[BUCKET_FAKEIP_LEASE],
-                LEASE_META_KEY,
-                &meta.encode(now_ms()),
-            )?;
-            Ok(())
-        });
-    }
-
     /// Reset all fakeip storage in one transaction
-    /// (clash flush / range-change reset): official
-    /// buckets and lease bucket drop together, and the
-    /// new lease meta carries generation+1 under the
-    /// current fingerprint so stale lease records from
-    /// before the reset are distinguishable.
-    pub(crate) fn reset_fakeip_storage(&self) {
-        self.fail_queued_leases("fakeip reset before lease commit");
-        let _ = self.transact(|tx, state| {
-            let generation = tx
-                .get_path(&[BUCKET_FAKEIP_LEASE], LEASE_META_KEY)?
-                .and_then(|data| LeaseMeta::decode(&data))
-                .map(|meta| meta.generation + 1)
-                .unwrap_or(1);
-            tx.delete_bucket_path(&[BUCKET_FAKEIP])?;
-            tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN4])?;
-            tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN6])?;
-            tx.delete_bucket_path(&[BUCKET_FAKEIP_LEASE])?;
-            state.fakeip_next4 = 0;
-            state.fakeip_next6 = 0;
-            if state.fakeip_range4.is_some() || state.fakeip_range6.is_some() {
-                let meta = LeaseMeta {
-                    generation,
-                    fingerprint: lease_fingerprint(state.fakeip_range4, state.fakeip_range6),
-                    cursor4: 0,
-                    cursor6: 0,
-                };
-                tx.put_path(
-                    &[BUCKET_FAKEIP_LEASE],
-                    LEASE_META_KEY,
-                    &meta.encode(now_ms()),
-                )?;
+    /// (clash flush): official buckets and lease bucket
+    /// drop together, and the new lease meta carries
+    /// generation+1 under the current fingerprint so
+    /// stale lease records from before the reset are
+    /// distinguishable. The caller owns the barrier
+    /// (batch 3): queued leases are already failed and
+    /// in-flight ones are epoch-checked, so nothing
+    /// lands after this reset. Err keeps the barrier
+    /// closed (explicit failure, registered by the
+    /// caller) instead of pretending the clear worked.
+    pub(crate) fn reset_fakeip_storage(&self) -> Result<(), String> {
+        for attempt in 0..2 {
+            let outcome = self.transact(|tx, state| {
+                // Generation jump/overflow: the lease
+                // bucket drops in this same transaction,
+                // so no stale record survives to collide
+                // with a wrapped generation; u64::MAX
+                // wraps to 1 rather than panicking.
+                let generation = tx
+                    .get_path(&[BUCKET_FAKEIP_LEASE], LEASE_META_KEY)?
+                    .and_then(|data| LeaseMeta::decode(&data))
+                    .map(|meta| meta.generation.checked_add(1).unwrap_or(1))
+                    .unwrap_or(1);
+                tx.delete_bucket_path(&[BUCKET_FAKEIP])?;
+                tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN4])?;
+                tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN6])?;
+                tx.delete_bucket_path(&[BUCKET_FAKEIP_LEASE])?;
+                state.fakeip_next4 = 0;
+                state.fakeip_next6 = 0;
+                if state.fakeip_range4.is_some() || state.fakeip_range6.is_some() {
+                    let meta = LeaseMeta {
+                        generation,
+                        fingerprint: lease_fingerprint(state.fakeip_range4, state.fakeip_range6),
+                        cursor4: 0,
+                        cursor6: 0,
+                    };
+                    tx.put_path(
+                        &[BUCKET_FAKEIP_LEASE],
+                        LEASE_META_KEY,
+                        &meta.encode(now_ms()),
+                    )?;
+                }
+                Ok(())
+            });
+            match outcome {
+                Ok(Some(())) => return Ok(()),
+                // Deep corruption: prepare reset the whole
+                // database empty before the closure ran
+                // (official resetDB timing). Retry once so
+                // the fresh database gets its lease meta
+                // stamped under the current ranges.
+                Ok(None) if attempt == 0 => continue,
+                Ok(None) => {
+                    return Err("cache_file corrupted and reset during fakeip clear".to_string());
+                }
+                Err(error) => return Err(error.to_string()),
             }
-            Ok(())
-        });
+        }
+        unreachable!()
     }
 
     #[cfg(test)]
@@ -1225,6 +1497,10 @@ mod tests {
     use super::*;
 
     fn test_cache(name: &str) -> (Arc<CacheFile>, std::path::PathBuf) {
+        test_cache_inner(name, true)
+    }
+
+    fn test_cache_inner(name: &str, recover: bool) -> (Arc<CacheFile>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "netlab-fakeip-lease-{name}-{}-{}",
             std::process::id(),
@@ -1252,6 +1528,12 @@ mod tests {
             Some((0xc612_0000, 15)),
             Some((0xfd00_0000_0000_0000_0000_0000_0000_0000, 64)),
         );
+        // Batch 3: startup recovery opens the barrier
+        // (fresh database stamps lease meta), like
+        // start_cache_file before any DNS query.
+        if recover {
+            cache.load_fakeip();
+        }
         (Arc::new(cache), dir)
     }
 
@@ -1274,7 +1556,7 @@ mod tests {
         // by the group-commit test below).
         let mut receivers = Vec::new();
         for _ in 0..32 {
-            let (receiver, _) = cache.enqueue_lease(request("same.example")).unwrap();
+            let (receiver, _, _) = cache.enqueue_lease(request("same.example")).unwrap();
             receivers.push(receiver);
         }
         {
@@ -1366,7 +1648,7 @@ mod tests {
         // queue fills deterministically.
         let mut receivers = Vec::new();
         for i in 0..LEASE_QUEUE_MAX {
-            let (receiver, _) = cache
+            let (receiver, _, _) = cache
                 .enqueue_lease(request(&format!("q{i}.example")))
                 .unwrap();
             receivers.push(receiver);
@@ -1390,6 +1672,7 @@ mod tests {
         let (cache, dir) = test_cache("pool-full");
         // /30: usable offsets {2} only.
         cache.set_fakeip_ranges(Some((0xc612_0000, 30)), None);
+        cache.load_fakeip();
         let first = cache
             .lease_fakeip("a.example", 1, 0xc612_0000, 30, 32)
             .await
@@ -1417,6 +1700,9 @@ mod tests {
         // only, cursor at offset 2, no lease bucket.
         cache
             .transact(|tx, state| {
+                // Undo the test_cache recovery stamp to
+                // get the true pre-lease shape.
+                tx.delete_bucket_path(&[BUCKET_FAKEIP_LEASE])?;
                 put_fakeip(tx, "198.18.0.2".parse().unwrap(), "old.example")?;
                 state.fakeip_next4 = 2;
                 let metadata = CacheFile::fakeip_metadata_bytes(state);
@@ -1569,6 +1855,7 @@ mod tests {
         let (cache, dir) = test_cache("hold-blocks");
         // /30: one usable address.
         cache.set_fakeip_ranges(Some((0xc612_0000, 30)), None);
+        cache.load_fakeip();
         let ip = cache
             .lease_fakeip("a.example", 1, 0xc612_0000, 30, 32)
             .await
@@ -1630,6 +1917,7 @@ mod tests {
     async fn unexpired_and_stale_generation_never_recycled() {
         let (cache, dir) = test_cache("no-reuse-unexpired");
         cache.set_fakeip_ranges(Some((0xc612_0000, 30)), None);
+        cache.load_fakeip();
         let ip = cache
             .lease_fakeip("a.example", 1, 0xc612_0000, 30, 32)
             .await
@@ -1662,6 +1950,7 @@ mod tests {
         let (cache, dir) = test_cache("recycle-oldest");
         // /29: usable offsets 2..=6 (five addresses).
         cache.set_fakeip_ranges(Some((0xc612_0000, 29)), None);
+        cache.load_fakeip();
         let mut ips = Vec::new();
         for i in 0..5 {
             ips.push(
@@ -1723,6 +2012,7 @@ mod tests {
         let (cache, dir) = test_cache("recycle-batch");
         // /29 pool filled, only two leases expired.
         cache.set_fakeip_ranges(Some((0xc612_0000, 29)), None);
+        cache.load_fakeip();
         let fill: Vec<LeaseRequest> = (0..5)
             .map(|i| LeaseRequest {
                 domain: format!("h{i}.example"),
@@ -1732,7 +2022,7 @@ mod tests {
                 bits: 32,
             })
             .collect();
-        let filled = cache.commit_lease_batch(&fill);
+        let filled = cache.commit_lease_batch(&fill, cache.fakeip_barrier_epoch());
         let ips: Vec<std::net::IpAddr> = filled.into_iter().map(|ack| ack.unwrap()).collect();
         age_lease(&cache, ips[0], adapter::FAKEIP_LEASE_TTL_MS + 2_000, 0);
         age_lease(&cache, ips[1], adapter::FAKEIP_LEASE_TTL_MS + 1_000, 0);
@@ -1748,7 +2038,7 @@ mod tests {
                 bits: 32,
             })
             .collect();
-        let results = cache.commit_lease_batch(&batch);
+        let results = cache.commit_lease_batch(&batch, cache.fakeip_barrier_epoch());
         assert_eq!(results[0].clone().unwrap(), ips[0]);
         assert_eq!(results[1].clone().unwrap(), ips[1]);
         assert!(results[2].is_err(), "{:?}", results[2]);
@@ -1766,18 +2056,580 @@ mod tests {
             .fakeip_lease
             .fail_next_commit
             .store(true, Ordering::SeqCst);
-        let results = cache.commit_lease_batch(&[LeaseRequest {
-            domain: "n3.example".to_string(),
-            v6: false,
-            base: 0xc612_0000,
-            prefix: 29,
-            bits: 32,
-        }]);
+        let results = cache.commit_lease_batch(
+            &[LeaseRequest {
+                domain: "n3.example".to_string(),
+                v6: false,
+                base: 0xc612_0000,
+                prefix: 29,
+                bits: 32,
+            }],
+            cache.fakeip_barrier_epoch(),
+        );
         assert!(results[0].is_err());
         let (map, _, _) = cache.load_fakeip();
         assert_eq!(map.len(), 5);
         assert!(map.contains_key("h2.example#4"));
         assert!(!map.contains_key("n3.example#4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Batch 3: recovery barrier / corruption ----
+
+    fn put_raw(cache: &CacheFile, bucket: &[u8], key: &[u8], value: &[u8]) {
+        let bucket = bucket.to_vec();
+        let key = key.to_vec();
+        let value = value.to_vec();
+        cache
+            .transact(|tx, _state| tx.put_path(&[&bucket], &key, &value))
+            .unwrap()
+            .unwrap();
+    }
+
+    fn delete_raw(cache: &CacheFile, bucket: &[u8], key: &[u8]) {
+        let bucket = bucket.to_vec();
+        let key = key.to_vec();
+        cache
+            .transact(|tx, _state| tx.delete_path(&[&bucket], &key).map(|_| ()))
+            .unwrap()
+            .unwrap();
+    }
+
+    fn get_raw(cache: &CacheFile, bucket: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        cache.with_db(|db| db.get_path(&[bucket], key)).flatten()
+    }
+
+    #[tokio::test]
+    async fn barrier_closed_until_recovery_completes() {
+        let (cache, dir) = test_cache_inner("barrier", false);
+        assert!(!cache.fakeip_recovery_ready());
+        // No allocation, hold, or queueing before
+        // recovery proves the persisted state.
+        let err = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("recovery barrier"), "{err}");
+        assert!(cache.enqueue_lease(request("a.example")).is_err());
+        assert!(cache
+            .hold_fakeip("198.18.0.2".parse().unwrap(), "a.example")
+            .is_err());
+        // Recovery opens the barrier; allocation works
+        // and a recovery re-run keeps the mapping.
+        let (map, _, _) = cache.load_fakeip();
+        assert!(map.is_empty());
+        assert!(cache.fakeip_recovery_ready());
+        let ip = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        assert_eq!(ip.to_string(), "198.18.0.2");
+        let (map, next4, _) = cache.load_fakeip();
+        assert_eq!(map["a.example#4"], "198.18.0.2");
+        assert_eq!(next4, 2);
+        assert_eq!(
+            cache
+                .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap(),
+            ip
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recovery_repairs_inconsistent_indices() {
+        let (cache, dir) = test_cache("repair-indices");
+        for domain in ["a.example", "b.example"] {
+            cache
+                .lease_fakeip(domain, 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap();
+        }
+        // Inject every index inconsistency shape:
+        // duplicate domain -> kept address, dangling
+        // domain -> unowned address, orphan address,
+        // consistent pair out of range, consistent pair
+        // at the reserved offset, invalid-UTF8 owner.
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_DOMAIN4,
+            b"c.example",
+            &[198, 18, 0, 2],
+        );
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_DOMAIN4,
+            b"d.example",
+            &[198, 18, 0, 9],
+        );
+        put_raw(&cache, BUCKET_FAKEIP, &[198, 18, 0, 10], b"e.example");
+        put_raw(&cache, BUCKET_FAKEIP_DOMAIN4, b"f.example", &[10, 0, 0, 2]);
+        put_raw(&cache, BUCKET_FAKEIP, &[10, 0, 0, 2], b"f.example");
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_DOMAIN4,
+            b"g.example",
+            &[198, 18, 0, 1],
+        );
+        put_raw(&cache, BUCKET_FAKEIP, &[198, 18, 0, 1], b"g.example");
+        put_raw(&cache, BUCKET_FAKEIP, &[198, 18, 0, 11], &[0xff, 0xfe]);
+        let (map, next4, _) = cache.load_fakeip();
+        // Only the two consistent in-range mappings are
+        // restored; everything else is deleted, not
+        // silently filtered-and-left.
+        assert_eq!(map.len(), 2, "{map:?}");
+        assert_eq!(map["a.example#4"], "198.18.0.2");
+        assert_eq!(map["b.example#4"], "198.18.0.3");
+        assert_eq!(next4, 3);
+        for domain in [
+            b"c.example".as_slice(),
+            b"d.example",
+            b"f.example",
+            b"g.example",
+        ] {
+            assert!(get_raw(&cache, BUCKET_FAKEIP_DOMAIN4, domain).is_none());
+        }
+        for address in [
+            [198, 18, 0, 1].as_slice(),
+            &[198, 18, 0, 9],
+            &[198, 18, 0, 10],
+            &[198, 18, 0, 11],
+            &[10, 0, 0, 2],
+        ] {
+            assert!(
+                get_raw(&cache, BUCKET_FAKEIP, address).is_none(),
+                "{address:?}"
+            );
+        }
+        // Kept owners are never reused; new leases
+        // continue past the proved cursor.
+        assert_eq!(
+            cache
+                .lease_fakeip("c.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.4"
+        );
+        assert_eq!(
+            cache
+                .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recovery_meta_corruption_keeps_proved_mappings() {
+        let (cache, dir) = test_cache("meta-corrupt");
+        for domain in ["a.example", "b.example"] {
+            cache
+                .lease_fakeip(domain, 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap();
+        }
+        // Lease meta corrupt, official metadata proves
+        // the ranges: mappings kept legacy record-less,
+        // records dropped, generation bumps past the
+        // seen records (1 -> 2) instead of restarting
+        // at 1 and resurrecting them as current.
+        put_raw(&cache, BUCKET_FAKEIP_LEASE, LEASE_META_KEY, b"garbage!");
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 2, "{map:?}");
+        assert_eq!(cache.lease_meta().unwrap().generation, 2);
+        assert!(get_raw(&cache, BUCKET_FAKEIP_LEASE, &[198, 18, 0, 2]).is_none());
+        // Re-lease adopts the same address and backfills
+        // a generation-2 record.
+        assert_eq!(
+            cache
+                .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.2"
+        );
+        assert_eq!(
+            lease_record_of(&cache, "198.18.0.2".parse().unwrap()).generation,
+            2
+        );
+        // Lease fingerprint mismatch while official
+        // metadata matches: formerly permanent
+        // fail-closed; recovery drops the untrusted
+        // lease bucket, bumps generation, keeps mappings.
+        let meta = cache.lease_meta().unwrap();
+        let bad = LeaseMeta {
+            fingerprint: meta.fingerprint ^ 1,
+            ..meta
+        };
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_LEASE,
+            LEASE_META_KEY,
+            &bad.encode(now_ms()),
+        );
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 2, "{map:?}");
+        assert_eq!(cache.lease_meta().unwrap().generation, 3);
+        assert_eq!(
+            cache
+                .lease_fakeip("c.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.4"
+        );
+        // Official metadata corrupt, lease fingerprint
+        // proves the ranges: metadata is rebuilt,
+        // mappings and records kept.
+        put_raw(&cache, BUCKET_FAKEIP, KEY_FAKEIP_METADATA, b"junk");
+        let (map, next4, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 3, "{map:?}");
+        assert_eq!(next4, 4);
+        let metadata = get_raw(&cache, BUCKET_FAKEIP, KEY_FAKEIP_METADATA).unwrap();
+        let (range4, _, _, _) = CacheFile::parse_fakeip_metadata(&metadata).unwrap();
+        assert_eq!(range4, Some((0xc612_0000, 15)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recovery_unprovable_ranges_safely_reset() {
+        let (cache, dir) = test_cache("unprovable");
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        // Neither official metadata nor lease meta can
+        // prove the ranges the mapping was built for:
+        // safe reset with generation bump, never reuse
+        // the unverifiable mapping.
+        delete_raw(&cache, BUCKET_FAKEIP, KEY_FAKEIP_METADATA);
+        put_raw(&cache, BUCKET_FAKEIP_LEASE, LEASE_META_KEY, b"garbage!");
+        let (map, next4, _) = cache.load_fakeip();
+        assert!(map.is_empty(), "{map:?}");
+        assert_eq!(next4, 0);
+        assert_eq!(cache.lease_meta().unwrap().generation, 2);
+        assert!(cache.fakeip_recovery_ready());
+        let ip = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        assert_eq!(ip.to_string(), "198.18.0.2");
+        assert_eq!(lease_record_of(&cache, ip).generation, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recovery_drops_stale_corrupt_future_records_keeps_mappings() {
+        let (cache, dir) = test_cache("stale-records");
+        let mut ips = Vec::new();
+        for domain in ["a.example", "b.example", "c.example"] {
+            ips.push(
+                cache
+                    .lease_fakeip(domain, 1, 0xc612_0000, 15, 32)
+                    .await
+                    .unwrap(),
+            );
+        }
+        // a: stale generation (jump ahead), b: corrupt
+        // record bytes, c: future-dated past clock skew.
+        age_lease(&cache, ips[0], 0, 5);
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_LEASE,
+            &[198, 18, 0, 3],
+            b"not-a-record",
+        );
+        let record = lease_record_of(&cache, ips[2]);
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_LEASE,
+            &[198, 18, 0, 4],
+            &lease_record(
+                record.generation,
+                record.fingerprint,
+                now_ms() + adapter::FAKEIP_LEASE_TTL_MS,
+                &record.domain,
+            ),
+        );
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 3, "{map:?}");
+        assert_eq!(cache.lease_meta().unwrap().generation, 1);
+        for ip in &ips {
+            let address = match ip {
+                std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+                std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+            };
+            assert!(get_raw(&cache, BUCKET_FAKEIP_LEASE, &address).is_none());
+        }
+        // Legacy record-less mappings adopt at the same
+        // address and backfill current-generation
+        // records (never recycled on untrusted expiry).
+        for (domain, ip) in ["a.example", "b.example", "c.example"].iter().zip(&ips) {
+            assert_eq!(
+                cache
+                    .lease_fakeip(domain, 1, 0xc612_0000, 15, 32)
+                    .await
+                    .unwrap(),
+                *ip
+            );
+            assert_eq!(lease_record_of(&cache, *ip).generation, 1);
+        }
+        // Generation jump in meta: records from the old
+        // generation are stale and dropped, the jumped
+        // generation is kept (not rewound).
+        let meta = cache.lease_meta().unwrap();
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_LEASE,
+            LEASE_META_KEY,
+            &LeaseMeta {
+                generation: 100,
+                ..meta
+            }
+            .encode(now_ms()),
+        );
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 3, "{map:?}");
+        assert_eq!(cache.lease_meta().unwrap().generation, 100);
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        assert_eq!(lease_record_of(&cache, ips[0]).generation, 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recovery_cursor_floor_and_clamp() {
+        let (cache, dir) = test_cache("cursor-proof");
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        // Cursor behind the kept mapping in every
+        // persisted source (restart shape: in-memory
+        // counters also zero): recovery floors it at
+        // the max kept offset, so .2 is never reused.
+        {
+            let mut state = cache.state.lock().unwrap();
+            state.fakeip_next4 = 0;
+            state.fakeip_next6 = 0;
+        }
+        let meta = cache.lease_meta().unwrap();
+        cache
+            .transact(|tx, state| {
+                tx.put_path(
+                    &[BUCKET_FAKEIP_LEASE],
+                    LEASE_META_KEY,
+                    &LeaseMeta {
+                        cursor4: 0,
+                        cursor6: 0,
+                        ..meta
+                    }
+                    .encode(now_ms()),
+                )?;
+                let metadata = CacheFile::fakeip_metadata_bytes(state);
+                tx.put_path(&[BUCKET_FAKEIP], KEY_FAKEIP_METADATA, &metadata)?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        let (map, next4, _) = cache.load_fakeip();
+        assert_eq!(map["a.example#4"], "198.18.0.2");
+        assert_eq!(next4, 2);
+        assert_eq!(
+            cache
+                .lease_fakeip("b.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.3"
+        );
+        // Corrupt beyond-pool cursor: clamps to the pool
+        // end instead of rewinding into freed addresses
+        // a client may still hold; pool pressure then
+        // fails (unexpired leases) rather than reusing.
+        let meta = cache.lease_meta().unwrap();
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_LEASE,
+            LEASE_META_KEY,
+            &LeaseMeta {
+                cursor4: 999_999,
+                ..meta
+            }
+            .encode(now_ms()),
+        );
+        let (map, next4, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 2, "{map:?}");
+        assert_eq!(next4, 131_070); // /15 max usable offset
+        let err = cache
+            .lease_fakeip("c.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pool exhausted"), "{err}");
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 2, "{map:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_supersedes_inflight_and_queued_leases() {
+        let (cache, dir) = test_cache("clear-race");
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        // In-flight lease: batch drained and inside its
+        // (delayed) commit when the clear lands.
+        cache
+            .fakeip_lease
+            .commit_delay_ms
+            .store(300, Ordering::SeqCst);
+        let inflight = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache
+                    .lease_fakeip("b.example", 1, 0xc612_0000, 15, 32)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Queued (not yet committing) lease fails on
+        // clear instead of landing after it.
+        let (queued, _, _) = cache.enqueue_lease(request("queued.example")).unwrap();
+        cache.clear_fakeip();
+        cache
+            .fakeip_lease
+            .commit_delay_ms
+            .store(0, Ordering::SeqCst);
+        let queued_err = queued.await.unwrap().unwrap_err();
+        assert!(queued_err.contains("superseded"), "{queued_err}");
+        let inflight_err = inflight.await.unwrap().unwrap_err().to_string();
+        assert!(inflight_err.contains("superseded"), "{inflight_err}");
+        // Nothing resurrects after the clear; generation
+        // bumped; a post-clear lease allocates fresh.
+        let (map, _, _) = cache.load_fakeip();
+        assert!(map.is_empty(), "{map:?}");
+        assert_eq!(cache.lease_meta().unwrap().generation, 2);
+        assert_eq!(
+            cache
+                .lease_fakeip("b.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.2"
+        );
+        // Lease attempted while the barrier is closed
+        // (clear/recovery in progress) refuses explicitly.
+        let epoch = cache.begin_fakeip_barrier("clear");
+        let err = cache
+            .lease_fakeip("c.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("recovery barrier"), "{err}");
+        cache.finish_fakeip_barrier(epoch, Ok(()));
+        assert!(cache
+            .lease_fakeip("c.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_generation_overflow_wraps_safely() {
+        let (cache, dir) = test_cache("gen-overflow");
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        let meta = cache.lease_meta().unwrap();
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_LEASE,
+            LEASE_META_KEY,
+            &LeaseMeta {
+                generation: u64::MAX,
+                ..meta
+            }
+            .encode(now_ms()),
+        );
+        // No panic/wrap collision: the lease bucket
+        // drops atomically with the reset.
+        cache.clear_fakeip();
+        assert_eq!(cache.lease_meta().unwrap().generation, 1);
+        let (map, _, _) = cache.load_fakeip();
+        assert!(map.is_empty());
+        assert!(cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deep_corruption_resets_and_recovers_fresh() {
+        let (cache, dir) = test_cache("deep-corrupt");
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        // The flag note_read_error sets on a structural
+        // read error (deep page corruption): recovery
+        // must reset (official resetDB) and re-stamp,
+        // not serve the unverifiable mapping.
+        cache.state.lock().unwrap().db_corrupt = Some("injected deep corruption".to_string());
+        let (map, _, _) = cache.load_fakeip();
+        assert!(map.is_empty(), "{map:?}");
+        assert!(cache.fakeip_recovery_ready());
+        assert_eq!(cache.lease_meta().unwrap().generation, 1);
+        assert_eq!(
+            cache
+                .lease_fakeip("b.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn meta_missing_after_recovery_fails_closed_then_recovers() {
+        let (cache, dir) = test_cache("meta-missing");
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        // Post-recovery corruption: allocation fails
+        // closed instead of restarting generation at 1.
+        delete_raw(&cache, BUCKET_FAKEIP_LEASE, LEASE_META_KEY);
+        let err = cache
+            .lease_fakeip("b.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("meta missing"), "{err}");
+        // Recovery repairs it (official metadata proves
+        // ranges; records dropped, generation bumps).
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map["a.example#4"], "198.18.0.2");
+        assert_eq!(cache.lease_meta().unwrap().generation, 2);
+        assert_eq!(
+            cache
+                .lease_fakeip("b.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.3"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

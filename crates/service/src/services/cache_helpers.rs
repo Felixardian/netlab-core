@@ -39,7 +39,13 @@ pub(crate) fn put_fakeip(
     }
     let old_address = tx.get_path(&[domain_bucket_name], domain.as_bytes())?;
     if let Some(old_address) = old_address {
-        if old_address != address_bytes {
+        // Only drop the old address index when it names
+        // this domain: a dangling domain index pointing
+        // at another owner's address (corruption) must
+        // not delete that owner's mapping (batch 3).
+        if old_address != address_bytes
+            && tx.get_path(&[BUCKET_FAKEIP], &old_address)?.as_deref() == Some(domain.as_bytes())
+        {
             tx.delete_path(&[BUCKET_FAKEIP], &old_address)?;
         }
     }

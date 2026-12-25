@@ -360,8 +360,21 @@ impl adapter::DnsContext for Engine {
         bits: u32,
     ) -> adapter::BoxFuture<'a, Option<Result<IpAddr, CoreError>>> {
         let cache_file = self.cache_file().filter(|cache| cache.store_fakeip);
+        // Batch 3 recovery barrier: store_fakeip is
+        // configured but the cache_file has not started /
+        // recovery has not completed (or the reused
+        // in-process cache has store_fakeip off). The
+        // query must SERVFAIL, never allocate an
+        // ephemeral address the durable store does not
+        // know about.
+        let barrier_closed = cache_file.is_none() && self.fakeip_store_configured();
         let domain = domain.to_string();
         Box::pin(async move {
+            if barrier_closed {
+                return Some(Err(msg(
+                    "fakeip recovery barrier: cache_file store_fakeip configured but startup recovery has not completed; refusing allocation",
+                )));
+            }
             let cache_file = cache_file?;
             Some(
                 cache_file
@@ -465,6 +478,17 @@ impl adapter::PacketConnection for FakeIpHoldPacket {
 }
 
 impl Engine {
+    /// Whether config asks for durable fakeip storage
+    /// (experimental.cache_file enabled + store_fakeip),
+    /// regardless of whether start_cache_file has run.
+    fn fakeip_store_configured(&self) -> bool {
+        self.options
+            .experimental
+            .cache_file
+            .as_ref()
+            .is_some_and(|options| options.enabled && options.store_fakeip)
+    }
+
     /// Acquire the durable-lease hold for a reverse-
     /// mapped fake address (batch 2 ownership). `Ok(None)`
     /// when no durable store is configured; `Err` when
@@ -475,6 +499,16 @@ impl Engine {
         domain: &str,
     ) -> Result<Option<adapter::FakeIpHold>, CoreError> {
         let Some(cache_file) = self.cache_file().filter(|cache| cache.store_fakeip) else {
+            // Batch 3 barrier (see cache_lease_fakeip):
+            // a configured durable store that is not
+            // ready must fail the connection explicitly
+            // instead of dialing an unverified mapping
+            // without a hold.
+            if self.fakeip_store_configured() {
+                return Err(msg(
+                    "fakeip recovery barrier: cache_file store_fakeip configured but startup recovery has not completed",
+                ));
+            }
             return Ok(None);
         };
         match cache_file.hold_fakeip(ip, domain) {

@@ -442,6 +442,13 @@ impl CacheFile {
                 format!("database corrupted: {error}: resetting"),
             );
         }
+        // The whole tree is gone; fakeip allocation
+        // counters restart with it (batch 3 recovery
+        // re-stamps lease meta on the fresh database,
+        // and a stale in-memory cursor must not floor
+        // the fresh pool into a phantom gap).
+        state.fakeip_next4 = 0;
+        state.fakeip_next6 = 0;
         state.db = Db::empty();
         let mut guard = self.lock_file.lock().unwrap();
         if guard.is_none() {

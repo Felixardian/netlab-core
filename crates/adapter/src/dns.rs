@@ -204,8 +204,11 @@ pub trait DnsContext: Send + Sync {
     /// cursor, generation/fingerprint) is committed and
     /// fsynced; only then may the DNS answer carry `ip`.
     /// `Some(Err(_))` = commit failed / queue full / pool
-    /// exhausted: the caller must SERVFAIL and must not
-    /// answer with an unpersisted address. Default: no
+    /// exhausted / startup recovery barrier still closed
+    /// (batch 3: store_fakeip configured but recovery
+    /// has not proved the persisted state consistent):
+    /// the caller must SERVFAIL and must not answer with
+    /// an unpersisted or unverified address. Default: no
     /// cache file configured.
     fn cache_lease_fakeip<'a>(
         &'a self,

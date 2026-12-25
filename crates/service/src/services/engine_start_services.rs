@@ -319,6 +319,19 @@ impl ServiceManager {
                 }
             }
         };
+        // Batch 3 recovery barrier: close it before the
+        // ranges change under a reused in-process cache
+        // (queued leases from the previous engine fail,
+        // in-flight ones are epoch-checked), and publish
+        // the cache before load_fakeip so a DNS query
+        // racing startup hits the closed barrier and
+        // SERVFAILs instead of allocating ephemerally.
+        // load_fakeip re-closes and then opens the
+        // barrier once recovery proves consistency.
+        if cache.store_fakeip {
+            cache.begin_fakeip_barrier("startup recovery");
+        }
+        *self.cache_file.lock().unwrap() = Some(cache.clone());
         cache.set_fakeip_ranges(fakeip_range4, fakeip_range6);
         cache.stamp_migrated_fakeip();
         // clashmode Manager.Start: restore mode if still
@@ -377,7 +390,6 @@ impl ServiceManager {
             cache.spawn_flush_loop();
             cache.start_cache_cleanup();
         }
-        *self.cache_file.lock().unwrap() = Some(cache);
         Ok(())
     }
 }

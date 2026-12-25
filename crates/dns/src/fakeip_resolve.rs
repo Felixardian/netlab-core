@@ -72,7 +72,12 @@ impl DnsRouter {
         // ephemeral allocation): answer immediately; a
         // hit writes nothing, except the batch 2 lease
         // renewal once per half-TTL threshold period.
-        let (hit, renewal_due) = {
+        // Batch 3 clear race: capture the flush epoch;
+        // if a flush lands while this query leases or
+        // renews, the mapping must neither resurrect in
+        // memory nor be answered (SERVFAIL, client
+        // re-resolves into the cleared state).
+        let (hit, renewal_due, epoch) = {
             let state = self.dns_state.fakeip.lock().unwrap();
             (
                 state
@@ -80,6 +85,7 @@ impl DnsRouter {
                     .get(&(domain.to_string(), question.qtype))
                     .copied(),
                 state.lease_renewal_due(domain, question.qtype),
+                state.epoch,
             )
         };
         let network = {
@@ -101,12 +107,15 @@ impl DnsRouter {
                     .await
                 {
                     Some(Ok(leased)) => {
-                        self.dns_state.fakeip.lock().unwrap().insert_leased(
-                            domain,
-                            question.qtype,
-                            leased,
-                            network,
-                        );
+                        if !self
+                            .dns_state
+                            .fakeip
+                            .lock()
+                            .unwrap()
+                            .insert_leased_if_epoch(domain, question.qtype, leased, network, epoch)
+                        {
+                            return Ok(query.response_to(2));
+                        }
                         leased
                     }
                     Some(Err(error)) => {
@@ -119,19 +128,17 @@ impl DnsRouter {
                             "dns",
                             format!("fakeip lease renewal for {domain} failed: {error}"),
                         );
-                        self.dns_state
-                            .fakeip
-                            .lock()
-                            .unwrap()
-                            .mark_lease_renewed(domain, question.qtype);
+                        let mut state = self.dns_state.fakeip.lock().unwrap();
+                        if state.epoch == epoch {
+                            state.mark_lease_renewed(domain, question.qtype);
+                        }
                         ip
                     }
                     None => {
-                        self.dns_state
-                            .fakeip
-                            .lock()
-                            .unwrap()
-                            .mark_lease_renewed(domain, question.qtype);
+                        let mut state = self.dns_state.fakeip.lock().unwrap();
+                        if state.epoch == epoch {
+                            state.mark_lease_renewed(domain, question.qtype);
+                        }
                         ip
                     }
                 }
@@ -150,12 +157,15 @@ impl DnsRouter {
                     .await
                 {
                     Some(Ok(ip)) => {
-                        self.dns_state.fakeip.lock().unwrap().insert_leased(
-                            domain,
-                            question.qtype,
-                            ip,
-                            network,
-                        );
+                        if !self
+                            .dns_state
+                            .fakeip
+                            .lock()
+                            .unwrap()
+                            .insert_leased_if_epoch(domain, question.qtype, ip, network, epoch)
+                        {
+                            return Ok(query.response_to(2));
+                        }
                         ip
                     }
                     Some(Err(error)) => {
@@ -170,11 +180,20 @@ impl DnsRouter {
                     // allocation, official wrap-reuse shape.
                     None => {
                         let mut state = self.dns_state.fakeip.lock().unwrap();
+                        if state.epoch != epoch {
+                            return Ok(query.response_to(2));
+                        }
                         state.allocate(domain, question.qtype, base, prefix, bits)
                     }
                 }
             }
         };
+        // A flush after the hit lookup / insert cleared
+        // the mapping this answer would carry: SERVFAIL
+        // instead of answering a cleared address.
+        if self.dns_state.fakeip.lock().unwrap().epoch != epoch {
+            return Ok(query.response_to(2));
+        }
         let mut resp = query.response_to(0);
         match ip {
             IpAddr::V4(ip) => resp.answers.push(Record::a(&question.name, 600, ip)),

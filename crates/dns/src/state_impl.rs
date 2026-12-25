@@ -298,6 +298,10 @@ impl DnsState {
         state.lease_renewed.clear();
         state.next4 = 0;
         state.next6 = 0;
+        // Batch 3: queries in flight across the flush
+        // observe the epoch change and must not insert
+        // or answer their pre-flush mapping.
+        state.epoch = state.epoch.wrapping_add(1);
     }
 
     /// Restore persisted fakeip mappings (cache_file store_fakeip,
@@ -317,9 +321,16 @@ impl DnsState {
                     _ => (key, if ip.is_ipv6() { TYPE_AAAA } else { TYPE_A }),
                 };
                 let key = (domain.trim_end_matches('.').to_string(), qtype);
-                if state.by_domain.insert(key.clone(), ip).is_none() {
-                    restored += 1;
+                // Batch 3: a lease that committed after
+                // recovery opened the barrier but before
+                // this restore ran already inserted the
+                // current mapping; never overwrite it
+                // with the recovered snapshot.
+                if state.by_domain.contains_key(&key) {
+                    continue;
                 }
+                state.by_domain.insert(key.clone(), ip);
+                restored += 1;
                 state.by_ip.insert(ip, key.0.clone());
                 // Renewal due on first hit after restore:
                 // the persisted lease may already be past

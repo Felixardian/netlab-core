@@ -237,6 +237,13 @@ pub struct FakeIpState {
     pub lease_renewed: HashMap<(String, u16), Option<Instant>>,
     pub next4: u32,
     pub next6: u128,
+    /// Flush epoch (batch 3 clear race): bumped by
+    /// flush_fakeip. A query that started before a
+    /// flush captures the epoch and must not insert or
+    /// answer its mapping after the flush, or the
+    /// cleared mapping would resurrect in memory while
+    /// the durable store no longer has it.
+    pub epoch: u64,
 }
 
 impl FakeIpState {
@@ -365,6 +372,25 @@ impl FakeIpState {
         self.by_domain.insert(key.clone(), ip);
         self.by_ip.insert(ip, key.0.clone());
         self.lease_renewed.insert(key, Some(Instant::now()));
+    }
+
+    /// insert_leased only if no flush happened since
+    /// `epoch` was captured (batch 3): false means the
+    /// caller must SERVFAIL instead of answering a
+    /// mapping a clear just removed.
+    pub fn insert_leased_if_epoch(
+        &mut self,
+        domain: &str,
+        qtype: u16,
+        ip: IpAddr,
+        network: u128,
+        epoch: u64,
+    ) -> bool {
+        if self.epoch != epoch {
+            return false;
+        }
+        self.insert_leased(domain, qtype, ip, network);
+        true
     }
 
     /// Whether a hit on this mapping should renew its
