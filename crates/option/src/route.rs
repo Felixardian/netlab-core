@@ -268,7 +268,6 @@ pub(crate) const ROUTE_ACTION_KEYS: &[&str] = &[
     "disable_optimistic_cache",
     "rewrite_ttl",
     "client_subnet",
-    "match_only",
     "route_only",
 ];
 
@@ -475,7 +474,6 @@ fn parse_action(
                 disable_optimistic_cache: get_bool(obj, "disable_optimistic_cache"),
                 rewrite_ttl: get_u32_opt(obj, "rewrite_ttl", "resolve action")?,
                 client_subnet: get_str(obj, "client_subnet").filter(|s| !s.is_empty()),
-                match_only: get_bool(obj, "match_only"),
             })
         }
         Some(other) => Err(invalid(format!("unknown rule action: {other}"))),
@@ -519,7 +517,6 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
                     "disable_optimistic_cache",
                     "rewrite_ttl",
                     "client_subnet",
-                    "match_only",
                     "route_only",
                 ],
                 "logical route rule",

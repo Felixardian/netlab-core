@@ -455,30 +455,36 @@ fn rule_set_config_errors_listed() {
     );
 }
 
-/// Route resolve action (SBR match_only): resolve fills CacheIPs
-/// so the following ip_cidr rule matches; without it the final
-/// block outbound would reject.
+/// Route resolve action route_only (reF1nd semantics):
+/// resolve fills CacheIPs so the following ip_cidr rule
+/// matches, but the resolved address (127.0.0.2, nothing
+/// listening) is NOT the dial destination — direct drops
+/// it and re-resolves via its own domain_resolver
+/// (127.0.0.1). Official route_only would dial 127.0.0.2.
 #[tokio::test]
-async fn route_resolve_match_only_enables_ip_rule() {
+async fn route_resolve_route_only_enables_ip_rule_direct_reresolves() {
     let echo = echo_server().await;
     let json = r#"{
           "dns": {
-            "servers": [{"type":"hosts","tag":"hosts","predefined":{"echo.test":["127.0.0.1"]}}],
-            "final": "hosts",
+            "servers": [
+              {"type":"hosts","tag":"resolve-hosts","predefined":{"echo.test":["127.0.0.2"]}},
+              {"type":"hosts","tag":"direct-hosts","predefined":{"echo.test":["127.0.0.1"]}}
+            ],
+            "final": "resolve-hosts",
             "strategy": "ipv4_only"
           },
           "inbounds": [{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
           "outbounds": [
-            {"type":"direct","tag":"direct"},
+            {"type":"direct","tag":"direct","domain_resolver":"direct-hosts"},
             {"type":"block","tag":"block"}
           ],
           "route": {
             "rules": [
-              {"action":"resolve","match_only":true,"strategy":"ipv4_only"},
+              {"action":"resolve","route_only":true,"strategy":"ipv4_only"},
               {"ip_cidr":"127.0.0.0/8","outbound":"direct"}
             ],
             "final": "block",
-            "default_domain_resolver": "hosts"
+            "default_domain_resolver": "resolve-hosts"
           }
         }"#
     .to_string();

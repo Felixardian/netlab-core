@@ -181,7 +181,6 @@ impl RouteManager {
                     server,
                     timeout,
                     strategy,
-                    match_only,
                     route_only,
                     disable_cache,
                     disable_optimistic_cache,
@@ -205,7 +204,6 @@ impl RouteManager {
                                 .filter(|d| !d.is_zero())
                                 .unwrap_or_else(|| self.host().dns_timeout()),
                             strategy: strategy.clone(),
-                            match_only: *match_only,
                             route_only: *route_only,
                             disable_cache: *disable_cache,
                             disable_optimistic_cache: *disable_optimistic_cache,
@@ -287,9 +285,10 @@ impl RouteManager {
     }
 
     /// Execute a pending resolve action on `target`
-    /// (RouteActionResolve.Apply): match_only fills CacheIPs
-    /// (response_ips) only; otherwise resolved addresses also
-    /// become DestinationAddresses (destination_ips).
+    /// (RouteActionResolve.Apply): route_only fills CacheIPs
+    /// (response_ips) plus route_only_destination_ips for
+    /// matching/IPOnly promotion; otherwise resolved
+    /// addresses also become DestinationAddresses.
     pub async fn apply_resolve(
         self: &std::sync::Arc<Self>,
         target: &mut Target,
@@ -303,33 +302,37 @@ impl RouteManager {
         .await
         .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
         target.meta.response_ips = ips.clone();
-        if req.route_only && !req.match_only {
-            // DestinationAddressesRouteOnly: addresses are
-            // kept for matching and promoted to the dial
-            // destination only for IP-requiring outbounds
-            // (resolveOutbound), decided at the terminal
-            // rule in route_async / judge_flow.
+        if req.route_only {
+            // reF1nd route_only: addresses are kept for
+            // matching and promoted to the dial destination
+            // only for IPOnly outbounds (resolveOutbound),
+            // decided at the terminal rule in route_async /
+            // judge_flow. Direct/bridge/flow outbounds drop
+            // them and re-resolve via their own resolver —
+            // intentional deviation from official route_only,
+            // which dials them from flow outbounds too.
             target.meta.route_only_destination_ips = ips;
-        } else if !req.match_only {
+        } else {
             target.meta.destination_ips = ips;
         }
         target.meta.resolved_rules.push(req.rule_index);
         Ok(())
     }
 
-    /// route/route.go resolveOutbound: route-only resolved
-    /// addresses become the dial destination only when the
-    /// selected leaf requires IPs (FlowOutbound: direct,
-    /// bridge and the VPN endpoints; IPOnlyOutbound:
-    /// socks version 4, vless/vmess packetaddr UDP without
-    /// multiplex, tailcat); otherwise they are dropped so
-    /// the domain is forwarded as-is.
+    /// reF1nd resolveOutbound: route-only resolved addresses
+    /// become the dial destination only for IPOnlyOutbound
+    /// leaves (socks version 4, vless/vmess packetaddr UDP
+    /// without multiplex); direct/bridge/flow outbounds and
+    /// domain proxies drop them — proxies forward the domain,
+    /// flow outbounds re-resolve via domain_resolver/inner
+    /// resolver. Official route_only also dials them from
+    /// flow outbounds; that is an intentional deviation.
     pub fn promote_route_only_addresses(&self, target: &mut Target, plan: &RoutePlan) {
         if target.meta.route_only_destination_ips.is_empty() {
             return;
         }
         let requires_ip = match &plan.decision {
-            Some(RouteDecision::Outbound(tag)) => self.outbound_requires_ip(tag, target),
+            Some(RouteDecision::Outbound(tag)) => self.outbound_is_ip_only(tag, target),
             _ => false,
         };
         if requires_ip && target.meta.destination_ips.is_empty() {
@@ -340,12 +343,8 @@ impl RouteManager {
         }
     }
 
-    fn outbound_requires_ip(&self, tag: &str, target: &Target) -> bool {
-        if self.options.endpoints.iter().any(|e| e.tag == tag) {
-            return true;
-        }
+    fn outbound_is_ip_only(&self, tag: &str, target: &Target) -> bool {
         match self.host().kind_clone(tag) {
-            Some(OutboundKind::Direct { .. } | OutboundKind::Bridge { .. }) => true,
             Some(OutboundKind::Socks {
                 version,
                 udp_over_tcp_enabled,

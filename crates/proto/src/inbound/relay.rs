@@ -268,7 +268,9 @@ where
             .await
             .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
             target.meta.response_ips = ips.clone();
-            if !req.match_only && !req.route_only {
+            if req.route_only {
+                target.meta.route_only_destination_ips = ips;
+            } else {
                 target.meta.destination_ips = ips;
             }
             target.meta.resolved_rules.push(req.rule_index);

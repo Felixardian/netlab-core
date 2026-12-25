@@ -65,18 +65,18 @@ pub struct SniffRequest {
 /// A matched resolve rule action (route/rule/rule_action.go
 /// RouteActionResolve): the inbound resolves the destination
 /// domain, fills response_ips (CacheIPs) for later ip matching,
-/// and re-walks rules after `rule_index`. `match_only` (SBR)
-/// and official `route_only` keep the domain as dial
-/// destination (route by resolved IPs, forward the domain to
-/// proxies that support it); otherwise resolved addresses
-/// become the dial destination (DestinationAddresses).
+/// and re-walks rules after `rule_index`. `route_only`
+/// (reF1nd semantics) keeps the domain as dial destination:
+/// resolved IPs only feed ip matching, direct/bridge/flow
+/// outbounds re-resolve via their own resolver, only IPOnly
+/// outbounds dial them; otherwise resolved addresses become
+/// the dial destination (DestinationAddresses).
 #[derive(Debug, Clone)]
 pub struct ResolveRequest {
     pub rule_index: usize,
     pub server: Option<String>,
     pub timeout: std::time::Duration,
     pub strategy: Option<String>,
-    pub match_only: bool,
     pub route_only: bool,
     pub disable_cache: bool,
     pub disable_optimistic_cache: bool,

@@ -63,7 +63,7 @@ pub struct TargetMeta {
     /// IPs from a DNS evaluate response, for response-based
     /// ip_cidr/ip_is_private matching (dns/router.go).
     pub response_ips: Vec<IpAddr>,
-    /// Resolve action (non-match_only) destination addresses:
+    /// Resolve action (non-route_only) destination addresses:
     /// direct dialing uses these instead of re-resolving `host`
     /// (adapter.InboundContext.DestinationAddresses).
     pub destination_ips: Vec<IpAddr>,
@@ -85,9 +85,9 @@ pub struct TargetMeta {
     /// Resolve action `route_only` addresses
     /// (adapter.InboundContext.DestinationAddresses with
     /// DestinationAddressesRouteOnly): kept for rule
-    /// matching, promoted to `destination_ips` only when
-    /// the selected outbound requires IPs
-    /// (route/route.go resolveOutbound).
+    /// matching, promoted to `destination_ips` only for
+    /// IPOnly outbounds (reF1nd resolveOutbound; direct/
+    /// bridge/flow outbounds drop them and re-resolve).
     pub route_only_destination_ips: Vec<IpAddr>,
     /// Route-options metadata (adapter.InboundContext
     /// NetworkStrategy/FallbackDelay/UDP*/TLSFragment*), set by

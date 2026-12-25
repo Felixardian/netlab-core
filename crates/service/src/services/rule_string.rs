@@ -315,7 +315,6 @@ pub(crate) fn route_action_string(action: &common::RuleAction) -> String {
             disable_optimistic_cache,
             rewrite_ttl,
             client_subnet,
-            match_only,
             route_only,
         } => {
             let mut options = Vec::new();
@@ -343,9 +342,6 @@ pub(crate) fn route_action_string(action: &common::RuleAction) -> String {
             }
             if let Some(subnet) = client_subnet {
                 options.push(format!("client_subnet={subnet}"));
-            }
-            if *match_only {
-                options.push("match_only".into());
             }
             if *route_only {
                 options.push("route_only".into());

@@ -819,10 +819,18 @@ decode semantics; none refuted.
   resolve, DNS action, domain_resolver); overflow/wrong
   type errors instead of truncating/silently dropping.
   Same-class: dns cache_capacity/min/max_cache_ttl.
-- 122 official resolve.route_only implemented distinct
-  from SBR match_only: both keep the domain as dial
-  destination while resolved IPs fill response_ips for
-  routing/matching; destination_ips only when neither.
+- 122 resolve.route_only: resolved IPs fill response_ips
+  for routing/matching. **2026-12-25 user decision:
+  route_only follows reF1nd semantics, intentional
+  deviation from official** — direct/bridge/flow outbounds
+  drop the resolved IPs and re-resolve via their own
+  domain_resolver/inner resolver, domain proxies forward
+  the domain, only IPOnly outbounds (socks4, vless/vmess
+  packetaddr UDP without multiplex) dial them. Official
+  route_only also dials them from flow outbounds. The
+  legacy match_only field is removed: any presence is a
+  strict unknown-field startup error (same as
+  reF1nd/official); configs must migrate to route_only.
 - 123 sniff wireguard (148/1348 initiation, 92/1196
   response with hybrid retry-bit mask, 64 cookie;
   transport only relay-wrapped, standalone type 4
@@ -1001,7 +1009,7 @@ are pending regeneration (SBR option/ checkout deleted).
 | VPNServerUser (vpn.go): users[].address prefix pools for ikev2/openvpn/masque/sstp servers, pool validation | ikev2/openvpn reject `address`; masque/sstp accept single IPs only, no pool validation; landed in beta.4 migration merge (04455d9/9f61a5a), CI/Interop pending, not device-accepted |
 | Naive fields (naive.go): +connection_receive_window, +connection_rotation_interval; quic_session_receive_window deprecated (schema-omit, **not deleted**) | connection_receive_window + rotation missing keys; quic_session still accepted (matches deprecated-accept); see N6 |
 | Sniff wireguard + tailscale-disco (rule.go/rule_dns.go protocol enum, rule_action.go sniffer enum) | Done (option review 123, `80248a2`) |
-| Resolve `route_only` (rule_action.go) | Done (option review 122, `80248a2`), distinct from SBR match_only |
+| Resolve `route_only` (rule_action.go) | Done (option review 122); 2026-12-25 reF1nd semantics (flow outbounds re-resolve, IPOnly only dials), intentional deviation from official; legacy match_only removed, strict error |
 | ccm/ocm services removed (ccm.go/ocm.go deleted; service.go explicit "removed in sing-box 1.14.10" error, schema union excludes them) | Ours still accepts and implements both (SBR extension); decision pending, see N7 |
 
 ### Option diff, file by file

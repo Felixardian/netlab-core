@@ -1645,23 +1645,30 @@ mod tests {
             let err = parse(config).unwrap_err().to_string();
             assert!(err.contains("rewrite_ttl"), "{config}: {err}");
         }
-        // 122 + 123: route_only parses distinctly; sniff and
-        // protocol condition accept wireguard/tailscale-disco.
+        // 122 + 123: route_only parses; sniff and protocol
+        // condition accept wireguard/tailscale-disco. The
+        // legacy match_only field is removed (reF1nd/official):
+        // any presence is a strict unknown-field error.
         let options = parse(
             r#"{"route":{"rules":[
                 {"action":"sniff","sniffer":["wireguard","tailscale-disco"]},
                 {"protocol":["wireguard","tailscale-disco"],"outbound":"direct"},
-                {"action":"resolve","route_only":true,"match_only":false}]},
+                {"action":"resolve","route_only":true}]},
                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
         )
         .unwrap();
         match options.route.rules[2].action() {
-            RuleAction::Resolve {
-                route_only,
-                match_only,
-                ..
-            } => assert!(*route_only && !*match_only),
+            RuleAction::Resolve { route_only, .. } => assert!(*route_only),
             other => panic!("unexpected action {other:?}"),
+        }
+        for config in [
+            r#"{"route":{"rules":[{"action":"resolve","match_only":true}]}}"#,
+            r#"{"route":{"rules":[{"action":"resolve","match_only":false}]}}"#,
+            r#"{"route":{"rules":[{"action":"resolve","route_only":true,"match_only":true}]}}"#,
+            r#"{"route":{"rules":[{"type":"logical","mode":"and","rules":[{"domain":"x.example"}],"action":"resolve","match_only":true}]}}"#,
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains("match_only"), "{config}: {err}");
         }
         // 124: wrong-typed int/bool fields error, never default.
         for (config, want) in [

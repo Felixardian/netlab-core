@@ -470,11 +470,14 @@ pub enum RuleAction {
     },
     HijackDns,
     /// Non-terminal: resolve destination domain, keep matching
-    /// (option/rule_action.go RouteActionResolve; official
-    /// route_only routes by the resolved IPs while forwarding
-    /// the destination domain to proxies that support it;
-    /// SBR match_only fills CacheIPs for ip matching without
-    /// replacing the dial destination).
+    /// (option/rule_action.go RouteActionResolve). route_only
+    /// follows reF1nd semantics (intentional deviation from
+    /// official): resolved IPs only feed later ip matching;
+    /// domain proxies forward the domain, direct/bridge/flow
+    /// outbounds drop the IPs and re-resolve via their own
+    /// domain_resolver/inner resolver, only IPOnly outbounds
+    /// dial the resolved IPs. The legacy match_only field is
+    /// removed and rejected as unknown.
     Resolve {
         route_only: bool,
         server: Option<String>,
@@ -484,7 +487,6 @@ pub enum RuleAction {
         disable_optimistic_cache: bool,
         rewrite_ttl: Option<u32>,
         client_subnet: Option<String>,
-        match_only: bool,
     },
 }
 

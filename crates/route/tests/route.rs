@@ -362,36 +362,43 @@ fn find_process_gating() {
     assert_eq!(engine.route_manager().find_process_level(), 2);
 }
 #[test]
-fn route_only_addresses_promoted_only_for_ip_outbounds() {
-    // resolveOutbound: direct (flow) keeps route-only
-    // addresses as the dial destination; a domain
-    // proxy (socks5) drops them.
+fn route_only_addresses_promoted_only_for_ip_only_outbounds() {
+    // reF1nd resolveOutbound: direct (flow) drops route-only
+    // addresses and re-resolves via its domain_resolver; a
+    // domain proxy (socks5) drops them and forwards the
+    // domain; only IPOnly leaves (socks4) dial them.
+    // Official route_only promotes for direct too — that is
+    // the intentional deviation.
     let engine = Engine::new(
         option::parse(
             r#"{"outbounds":[
                 {"type":"direct","tag":"direct"},
-                {"type":"socks","tag":"proxy","server":"192.0.2.1","server_port":1080}
+                {"type":"bridge","tag":"bridge"},
+                {"type":"socks","tag":"proxy","server":"192.0.2.1","server_port":1080},
+                {"type":"socks","tag":"socks4","version":"4","server":"192.0.2.1","server_port":1080}
             ]}"#,
         )
         .unwrap(),
     );
     let plan_for = |tag: &str| RoutePlan::terminal(RouteDecision::Outbound(tag.into()));
+    for tag in ["direct", "bridge", "proxy"] {
+        let mut flow = target("example.com");
+        flow.meta.route_only_destination_ips = vec!["203.0.113.7".parse().unwrap()];
+        engine
+            .route_manager()
+            .promote_route_only_addresses(&mut flow, &plan_for(tag));
+        assert!(flow.meta.destination_ips.is_empty(), "{tag}");
+        assert!(flow.meta.route_only_destination_ips.is_empty(), "{tag}");
+    }
     let mut flow = target("example.com");
     flow.meta.route_only_destination_ips = vec!["203.0.113.7".parse().unwrap()];
     engine
         .route_manager()
-        .promote_route_only_addresses(&mut flow, &plan_for("direct"));
+        .promote_route_only_addresses(&mut flow, &plan_for("socks4"));
     assert_eq!(
         flow.meta.destination_ips,
         vec!["203.0.113.7".parse::<IpAddr>().unwrap()]
     );
-    let mut flow = target("example.com");
-    flow.meta.route_only_destination_ips = vec!["203.0.113.7".parse().unwrap()];
-    engine
-        .route_manager()
-        .promote_route_only_addresses(&mut flow, &plan_for("proxy"));
-    assert!(flow.meta.destination_ips.is_empty());
-    assert!(flow.meta.route_only_destination_ips.is_empty());
 }
 
 #[test]
