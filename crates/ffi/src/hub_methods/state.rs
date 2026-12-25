@@ -102,6 +102,24 @@ pub(super) fn service_memory_stats(params: &Value, ctx: &CallCtx) -> HubResult {
     finish_string(code, out, err)
 }
 
+/// Host memory-pressure trim (detail batch 6): params
+/// `{service, level}` where level is the Android
+/// TRIM_MEMORY_* constant from onTrimMemory (onLowMemory
+/// hosts pass 80). Unknown levels error explicitly.
+pub(super) fn service_trim_memory(params: &Value, ctx: &CallCtx) -> HubResult {
+    let (service, _guard) = resolve_service(params, ctx)?;
+    let level = params.get("level").and_then(Value::as_i64).ok_or_else(|| {
+        HubError::invalid_params(
+            "service.trimMemory: level (Android TRIM_MEMORY_* integer) required",
+        )
+    })?;
+    let mut out: *mut c_char = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: args converted above; out/err are local slots.
+    let code = unsafe { impl_trim_memory(service, level, &mut out, &mut err) };
+    finish_string(code, out, err)
+}
+
 pub(super) fn service_clear_memory_caches(params: &Value, ctx: &CallCtx) -> HubResult {
     let (service, _guard) = resolve_service(params, ctx)?;
     let mut out: *mut c_char = std::ptr::null_mut();

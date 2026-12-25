@@ -4,6 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Enabled by the ffi crate on Android, where mimalloc is
+# the global allocator: links mi_collect for
+# memory_trim::allocator_collect. Off everywhere else so
+# no other binary gains an undefined mimalloc symbol.
+mimalloc-collect = []
+
 [lib]
 name = "common"
 path = "src/lib.rs"

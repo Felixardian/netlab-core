@@ -19,6 +19,10 @@ pub struct OomState {
     /// Host flag: running under an Apple network extension
     /// (policy.go policyModeNetworkExtension, iOS only).
     pub under_network_extension: AtomicBool,
+    /// Host critical-trim signal: arm the growth-rate
+    /// baseline at the next poll (timer_darwin.go
+    /// pendingPressureBaseline analogue).
+    pub arm_baseline: AtomicBool,
 }
 
 impl Default for OomState {
@@ -29,6 +33,7 @@ impl Default for OomState {
             triggers: AtomicU64::new(0),
             recorder: Mutex::new(None),
             under_network_extension: AtomicBool::new(false),
+            arm_baseline: AtomicBool::new(false),
         }
     }
 }
@@ -70,6 +75,7 @@ pub struct OomTimer {
     pub(crate) state: u8,
     pub(crate) current_interval: Duration,
     pub(crate) baseline: Option<(u64, Instant)>,
+    pub(crate) pending_baseline: bool,
     pub(crate) has_reset: bool,
     pub(crate) best_usage_since_reset: u64,
     pub(crate) best_available_since_reset: u64,
@@ -103,6 +109,7 @@ impl OomTimer {
             state: 0,
             current_interval: Duration::ZERO,
             baseline: None,
+            pending_baseline: false,
             has_reset: false,
             best_usage_since_reset: 0,
             best_available_since_reset: 0,
@@ -176,9 +183,25 @@ impl OomTimer {
         }
     }
 
+    /// Arm the growth-rate baseline at the next poll
+    /// (official timer_darwin.go pressure callback sets
+    /// forceMinInterval + pendingPressureBaseline; the
+    /// baseline then forces min-interval polling until it
+    /// ages past max_interval). Without an armed baseline
+    /// the timer backs off to max_interval (10s default)
+    /// exactly like official intervalForState — before
+    /// detail batch 6 this timer re-baselined itself on
+    /// every expiry and therefore polled at min_interval
+    /// (100ms) forever, 100x the official steady wakeup
+    /// rate.
+    pub fn arm_pressure_baseline(&mut self) {
+        self.pending_baseline = true;
+    }
+
     pub fn poll(&mut self, usage: u64, available: Option<u64>, now: Instant) -> OomDecision {
-        if self.baseline.is_none() {
+        if self.pending_baseline {
             self.baseline = Some((usage, now));
+            self.pending_baseline = false;
         }
         self.state = self.next_state(usage, available);
         if self.has_reset {
@@ -229,9 +252,10 @@ impl OomTimer {
             self.has_reset = true;
             self.best_usage_since_reset = usage;
             self.best_available_since_reset = available.unwrap_or(0);
-            // Next poll re-baselines (pendingPressureBaseline
-            // is set by the service on reset upstream).
-            self.baseline = None;
+            // Official releaseMemory does not re-arm the
+            // baseline; only the OS pressure callback does
+            // (timer_darwin.go). The triggered state itself
+            // forces min-interval polling meanwhile.
         }
         OomDecision {
             state: self.state,
@@ -448,6 +472,9 @@ pub(crate) fn start_oom_killer(
             } else {
                 None
             };
+            if state.arm_baseline.swap(false, Ordering::Relaxed) {
+                timer.arm_pressure_baseline();
+            }
             state.last_usage.store(usage, Ordering::Relaxed);
             let decision = timer.poll(usage, available, Instant::now());
             interval = decision.interval;
@@ -508,7 +535,7 @@ pub(crate) fn start_oom_killer(
                 engine.host().close_all_connections();
                 // releaseIdleMemory analogue: return free
                 // allocator pages to the OS after the reset.
-                crate::services::free_os_memory();
+                crate::services::free_os_memory_forced();
                 if let Some(recorder) = &recorder {
                     let after = process_rss_bytes().unwrap_or(0);
                     recorder.event(serde_json::json!({

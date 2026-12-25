@@ -298,7 +298,10 @@ fn oom_timer_available_thresholds_and_rate_trigger() {
         (128 * mib, 256 * mib, 512 * mib)
     );
     // Growth-rate trigger: baseline 50MiB, 100ms later
-    // 94MiB with limit 100MiB -> hits limit in ~14ms.
+    // 94MiB with limit 100MiB -> hits limit in ~14ms. The
+    // baseline is armed explicitly (detail batch 6,
+    // official timer_darwin.go pressure callback); without
+    // arming there is no baseline and no rate trigger.
     let mut timer = OomTimer::new(
         100 * mib,
         None,
@@ -306,10 +309,60 @@ fn oom_timer_available_thresholds_and_rate_trigger() {
         Duration::from_secs(10),
     );
     let now = Instant::now();
+    timer.arm_pressure_baseline();
     timer.poll(50 * mib, None, now);
     let decision = timer.poll(94 * mib, None, now + Duration::from_millis(100));
     assert!(decision.triggered);
     assert!(decision.rate_triggered);
+}
+
+#[test]
+fn oom_timer_backoff_aligns_official_10s_steady_state() {
+    // Detail batch 6: official intervalForState
+    // (service/oomkiller/timer.go) — normal state with no
+    // armed baseline backs off to max_interval (10s
+    // default) and stays there; armed/triggered or an
+    // armed baseline forces min_interval (100ms).
+    let mib = 1024 * 1024;
+    let mut timer = OomTimer::new(
+        100 * mib,
+        None,
+        Duration::from_millis(100),
+        Duration::from_secs(10),
+    );
+    let now = Instant::now();
+    // Steady normal: 10s from the first poll, no 100ms
+    // polling window (the pre-batch-6 self-re-baselining
+    // bug polled at 100ms forever).
+    for step in 0..5 {
+        let decision = timer.poll(50 * mib, None, now + Duration::from_secs(10 * step));
+        assert_eq!(decision.state, 0);
+        assert_eq!(decision.interval, Duration::from_secs(10));
+    }
+    // Armed state forces min interval.
+    let decision = timer.poll(92 * mib, None, now + Duration::from_secs(60));
+    assert_eq!(decision.state, 1);
+    assert_eq!(decision.interval, Duration::from_millis(100));
+    // Back to normal: interval doubles from min to the
+    // 10s cap (100ms -> 200 -> 400 -> ... -> 10s).
+    let mut at = now + Duration::from_secs(61);
+    let mut intervals = Vec::new();
+    for _ in 0..8 {
+        let decision = timer.poll(50 * mib, None, at);
+        intervals.push(decision.interval.as_millis());
+        at += decision.interval;
+    }
+    assert_eq!(
+        intervals,
+        vec![200, 400, 800, 1600, 3200, 6400, 10000, 10000]
+    );
+    // Armed baseline (host critical trim) forces min
+    // interval until it ages past max_interval.
+    timer.arm_pressure_baseline();
+    let decision = timer.poll(50 * mib, None, at);
+    assert_eq!(decision.interval, Duration::from_millis(100));
+    let decision = timer.poll(50 * mib, None, at + Duration::from_secs(11));
+    assert_eq!(decision.interval, Duration::from_millis(200));
 }
 
 #[test]

@@ -97,6 +97,9 @@ impl crate::flow::FlowHandle for InterruptHandle {
     fn is_closed(&self) -> bool {
         InterruptHandle::is_closed(self)
     }
+    fn close_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.notify.clone())
+    }
 }
 
 /// Stream wrapper carrying a group interrupt handle.

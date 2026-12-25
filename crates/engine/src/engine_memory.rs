@@ -55,6 +55,25 @@ pub struct ClearMemoryCachesReport {
     pub recent_connection_records: usize,
     pub owner_cache_entries: usize,
     pub released_bytes_estimate: usize,
+    /// Global buffer-pool buffers released (detail batch 6;
+    /// the broom now empties the pool too).
+    pub pool_buffers_released: usize,
+    /// Whether an allocator collect ran on this platform.
+    pub allocator_collect: bool,
+}
+
+/// What `Engine::trim_memory` did at one graded level
+/// (detail batch 6). `coalesced` means the gate suppressed
+/// this call as a same-or-lower repeat inside the window;
+/// nothing was touched.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrimMemoryReport {
+    pub level: Option<common::MemoryTrimLevel>,
+    pub coalesced: bool,
+    pub pool_buffers_released: usize,
+    pub caches_cleared: bool,
+    pub released_bytes_estimate: usize,
+    pub allocator_collect: bool,
 }
 
 impl Engine {
@@ -166,7 +185,18 @@ impl Engine {
             cache.shrink_to_fit();
             entries
         };
+        // Detail batch 6: the manual broom also empties
+        // the global buffer pool and returns free allocator
+        // pages (mi_collect on Android/mimalloc,
+        // malloc_trim on Linux/glibc); previously neither
+        // happened, so the broom's RSS effect stopped at
+        // the caches it dropped.
+        let pool_buffers_released =
+            common::trim_buffer_pool_level(common::MemoryTrimLevel::Critical);
+        let allocator_collect = common::allocator_collect(false);
         ClearMemoryCachesReport {
+            pool_buffers_released,
+            allocator_collect,
             dns_cache_entries: dns.cache_entries,
             dns_reverse_entries: dns.reverse_entries,
             doh_idle_connections: dns.doh_idle_connections,
@@ -180,5 +210,52 @@ impl Engine {
             owner_cache_entries: owner_entries,
             released_bytes_estimate: dns.released_bytes_estimate + recent_bytes,
         }
+    }
+
+    /// Graded host memory-pressure trim (detail batch 6;
+    /// Android onTrimMemory/onLowMemory via the FFI
+    /// `service.trimMemory` hub method). Official libbox
+    /// has no such entry — pressure there is oom-killer
+    /// only (`service/oomkiller/timer.go`) — so this is a
+    /// stated extension, graded to avoid thrash:
+    /// Moderate releases pooled buffers to low-water only
+    /// (no DNS flush, no collect); Low empties the pool,
+    /// drops releasable caches and collects non-forced;
+    /// Critical additionally forces the collect and arms
+    /// the oom-killer growth-rate baseline (the
+    /// timer_darwin.go pressure-callback analogue).
+    /// Same-or-lower repeats inside the coalesce window
+    /// are no-ops.
+    pub fn trim_memory(&self, level: common::MemoryTrimLevel) -> TrimMemoryReport {
+        if !common::trim_gate_decide(level) {
+            return TrimMemoryReport {
+                level: Some(level),
+                coalesced: true,
+                ..Default::default()
+            };
+        }
+        let pool_buffers_released = common::trim_buffer_pool_level(level);
+        let mut report = TrimMemoryReport {
+            level: Some(level),
+            coalesced: false,
+            pool_buffers_released,
+            caches_cleared: false,
+            released_bytes_estimate: 0,
+            allocator_collect: false,
+        };
+        if level >= common::MemoryTrimLevel::Low {
+            // clear_memory_caches empties the pool again
+            // (already empty: releases 0) and collects
+            // non-forced; Critical then forces a collect.
+            let caches = self.clear_memory_caches();
+            report.caches_cleared = true;
+            report.released_bytes_estimate = caches.released_bytes_estimate;
+            report.allocator_collect = caches.allocator_collect;
+        }
+        if level == common::MemoryTrimLevel::Critical {
+            report.allocator_collect = common::allocator_collect(true) || report.allocator_collect;
+            self.service.arm_oom_baseline();
+        }
+        report
     }
 }

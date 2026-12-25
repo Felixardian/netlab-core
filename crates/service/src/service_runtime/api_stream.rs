@@ -52,13 +52,12 @@ pub(crate) async fn api_stream_produce(
             pw::boolean(&mut out, 2, true);
             send!(out);
             loop {
+                // Detail batch 6: disconnect is an event
+                // (Sender::closed), not a 250ms poll.
                 let entry = tokio::select! {
                     entry = subscription.recv() => entry,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                        if tx.is_closed() {
-                            return (GRPC_OK, String::new());
-                        }
-                        continue;
+                    _ = tx.closed() => {
+                        return (GRPC_OK, String::new());
                     }
                 };
                 match entry {
@@ -105,12 +104,20 @@ pub(crate) async fn api_stream_produce(
             };
             let mut last = build(&engine);
             send!(last.clone());
+            // Detail batch 6: no group/outbound change
+            // notify exists, so this stays a diff poll, but
+            // idle rounds back off 250ms -> 2s cap instead
+            // of rebuilding the snapshot 4x/s for the whole
+            // subscription; a change resets to 250ms.
+            let mut backoff =
+                common::WakeBackoff::new(Duration::from_millis(250), Duration::from_secs(2));
             loop {
-                if !api_sleep_or_closed(&tx, Duration::from_millis(250)).await {
+                if !api_sleep_or_closed(&tx, backoff.next_idle()).await {
                     return (GRPC_OK, String::new());
                 }
                 let current = build(&engine);
                 if current != last {
+                    backoff.reset();
                     last = current.clone();
                     send!(current);
                 }

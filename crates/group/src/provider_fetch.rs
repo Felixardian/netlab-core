@@ -512,10 +512,19 @@ impl GroupManager {
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
         self.register_provider_task(runtime::spawn_scoped(async move {
+            // Detail batch 6: mtime poll backs off 1s ->
+            // 10s cap while the file is unchanged (no
+            // inotify dependency for one watcher; official
+            // sing-box has no provider at all, this is the
+            // reF1nd/SBR extension surface). Worst-case
+            // reload latency 10s; a change resets to 1s.
+            let mut backoff =
+                common::WakeBackoff::new(Duration::from_secs(1), Duration::from_secs(10));
+            let mut last_mtime: Option<std::time::SystemTime> = None;
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = tokio::time::sleep(backoff.next_idle()) => {}
                 }
                 let Some(manager) = weak.upgrade() else {
                     return;
@@ -525,6 +534,11 @@ impl GroupManager {
                 };
                 if cancel.is_cancelled() {
                     return;
+                }
+                let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if mtime != last_mtime {
+                    backoff.reset();
+                    last_mtime = mtime;
                 }
                 // ReloadFileIfChanged; errors keep old nodes.
                 let _ = manager.load_local_provider(&tag, &path, &overrides, true);
@@ -540,6 +554,12 @@ impl GroupManager {
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
         self.register_provider_task(runtime::spawn_scoped(async move {
+            // Deadline-anchored cadence (detail batch 6):
+            // the check runs immediately on spawn (existing
+            // behaviour), then every interval from the
+            // previous deadline; check duration no longer
+            // stretches the period.
+            let mut deadline = tokio::time::Instant::now();
             loop {
                 let Some(manager) = weak.upgrade() else {
                     return;
@@ -552,9 +572,14 @@ impl GroupManager {
                     _ = manager.provider_health_check(&tag) => {}
                 }
                 drop(manager);
+                deadline = tokio::time::Instant::from_std(common::next_deadline(
+                    deadline.into_std(),
+                    interval,
+                    std::time::Instant::now(),
+                ));
                 tokio::select! {
                     _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
                 }
             }
         }));

@@ -182,6 +182,7 @@ impl adapter::FlowTracker for EngineFlowTracker {
         // the dispatcher flow down (common/interrupt +
         // trafficcontrol close).
         let interrupt = self.interrupt.lock().unwrap().clone();
+        let interrupt_notify = interrupt.as_ref().and_then(|handle| handle.close_notify());
         let closed_flag = self.info.closed.clone();
         let close_notify = self.info.close_notify.clone();
         let tracker_closed = self.closed.clone();
@@ -195,17 +196,37 @@ impl adapter::FlowTracker for EngineFlowTracker {
                     handle.close_flow();
                     return;
                 }
-                // Wake immediately on force-close (B-T1); the
-                // interval still polls the group-interrupt flag.
+                // Wake immediately on force-close (B-T1) and
+                // on group interrupt (detail batch 6: the
+                // interrupt handle exposes its Notify, so a
+                // TUN flow no longer polls every 200ms for
+                // its whole lifetime). Handles without a
+                // notify surface keep the 200ms poll.
                 let notified = close_notify.clone().notified_owned();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if closed_flag.load(Ordering::SeqCst) {
                     continue;
                 }
-                tokio::select! {
-                    _ = &mut notified => {}
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                match &interrupt_notify {
+                    Some(notify) => {
+                        let interrupted = notify.clone().notified_owned();
+                        tokio::pin!(interrupted);
+                        interrupted.as_mut().enable();
+                        if interrupt.as_ref().is_some_and(|handle| handle.is_closed()) {
+                            continue;
+                        }
+                        tokio::select! {
+                            _ = &mut notified => {}
+                            _ = &mut interrupted => {}
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            _ = &mut notified => {}
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        }
+                    }
                 }
             }
         });

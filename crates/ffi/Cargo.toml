@@ -62,6 +62,10 @@ jni = "0.21"
 # native heap only grow after long runs. Android .so only.
 [target.'cfg(target_os = "android")'.dependencies]
 mimalloc = "0.1"
+# Links mi_collect into common::allocator_collect; only
+# this crate (the mimalloc global-allocator owner) enables
+# it, so no other Android binary sees the symbol.
+common = { path = "../common", package = "sing-box-common", features = ["mimalloc-collect"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

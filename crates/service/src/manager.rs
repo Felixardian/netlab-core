@@ -211,4 +211,16 @@ impl ServiceManager {
     pub fn oom_pressure_flag(&self) -> Arc<std::sync::atomic::AtomicU8> {
         self.oom_state.pressure.clone()
     }
+
+    /// Arm the oom-killer growth-rate baseline at the next
+    /// poll (detail batch 6; official timer_darwin.go arms
+    /// it from the OS pressure callback — here the host
+    /// critical-trim signal is that callback). No-op when
+    /// no oom-killer service is running: the flag is simply
+    /// consumed by the next loop that starts.
+    pub fn arm_oom_baseline(&self) {
+        self.oom_state
+            .arm_baseline
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }

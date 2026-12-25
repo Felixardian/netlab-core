@@ -377,6 +377,52 @@ pub(crate) unsafe fn impl_clear_memory_caches(
                     "recentConnectionRecords": report.recent_connection_records,
                     "ownerCacheEntries": report.owner_cache_entries,
                     "releasedBytesEstimate": report.released_bytes_estimate,
+                    "poolBuffersReleased": report.pool_buffers_released,
+                    "allocatorCollect": report.allocator_collect,
+                })
+                .to_string(),
+            ))
+        },
+        out_json,
+    )
+}
+
+/// Graded host memory-pressure trim (hub-native
+/// `service.trimMemory`, detail batch 6): the host forwards
+/// Android onTrimMemory's TRIM_MEMORY_* level (onLowMemory
+/// as 80); the kernel maps it to Moderate/Low/Critical and
+/// releases pool/caches/allocator pages accordingly, with
+/// coalescing against callback bursts. Unknown levels are
+/// an explicit error, never a guessed severity. Official
+/// libbox has no equivalent entry (oom-killer only).
+pub(crate) unsafe fn impl_trim_memory(
+    service: *mut SbService,
+    level: i64,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let level = i32::try_from(level)
+                .ok()
+                .and_then(common::MemoryTrimLevel::from_android_trim_level)
+                .ok_or_else(|| {
+                    format!(
+                        "service.trimMemory: unknown Android trim level {level} (expected 5, 10, 15, 20, 40, 60 or 80)"
+                    )
+                })?;
+            let engine = inner.ensure_engine()?;
+            let report = engine.trim_memory(level);
+            Ok(Some(
+                json!({
+                    "level": level.as_str(),
+                    "coalesced": report.coalesced,
+                    "poolBuffersReleased": report.pool_buffers_released,
+                    "cachesCleared": report.caches_cleared,
+                    "releasedBytesEstimate": report.released_bytes_estimate,
+                    "allocatorCollect": report.allocator_collect,
                 })
                 .to_string(),
             ))

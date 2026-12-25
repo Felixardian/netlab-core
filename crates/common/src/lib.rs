@@ -23,6 +23,7 @@ pub mod inbound;
 pub mod listen_options;
 pub mod local_dns;
 pub mod log;
+pub mod memory_trim;
 pub mod netns_options;
 pub mod packet;
 pub mod proto_options;
@@ -46,7 +47,9 @@ pub use addr::{
     split_host_port, HostEnvironment, Target, TargetMeta, UdpAddr,
 };
 
-pub use buffer_pool::{acquire_buffer, buffer_pool_stats, trim_buffer_pool, PooledBuffer};
+pub use buffer_pool::{
+    acquire_buffer, buffer_pool_stats, trim_buffer_pool, trim_buffer_pool_level, PooledBuffer,
+};
 pub use buffer_profile::{BufferProfile, ProfileParams};
 pub use cert_options::{
     AcmeDns01Options, CertificateProvider, CertificateProviderRef, SecretString,
@@ -82,6 +85,9 @@ pub use http_client_options::{HttpClient, HttpClientRef};
 pub use listen_options::{socket_addr_of, InboundTlsConfig, ListenOptions};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
 pub use log::{instance_log_tag, Level as LogLevel, LogEntry, LogSink, Logger};
+pub use memory_trim::{
+    allocator_collect, next_deadline, trim_gate_decide, MemoryTrimLevel, TrimGate, WakeBackoff,
+};
 pub use netns_options::{
     validate_network_namespaces, validate_network_namespaces_on, NetworkNamespace,
 };

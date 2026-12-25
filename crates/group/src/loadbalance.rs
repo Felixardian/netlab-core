@@ -55,8 +55,17 @@ impl GroupManager {
             // probe; see urltest_post_start deviation note);
             // stop when idle beyond idle_timeout. Weak like
             // urltest: no manager<->loop strong cycle.
+            // Deadline-anchored cadence (detail batch 6,
+            // same as urltest): probe duration does not
+            // drift the period, missed beats skip.
+            let mut deadline = tokio::time::Instant::now() + state.interval;
             loop {
-                tokio::time::sleep(state.interval).await;
+                tokio::time::sleep_until(deadline).await;
+                deadline = tokio::time::Instant::from_std(common::next_deadline(
+                    deadline.into_std(),
+                    state.interval,
+                    std::time::Instant::now(),
+                ));
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
                     return;
                 }

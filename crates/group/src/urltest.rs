@@ -373,9 +373,18 @@ impl GroupManager {
             // Ticker every interval, first check one interval
             // after Touch (no startup/first-dial probe; see
             // urltest_post_start deviation note); stop when
-            // idle beyond idle_timeout (loopCheck).
+            // idle beyond idle_timeout (loopCheck). Detail
+            // batch 6: deadline-anchored like the official
+            // time.Ticker — check duration no longer drifts
+            // the cadence, missed beats are skipped.
+            let mut deadline = tokio::time::Instant::now() + state.interval;
             loop {
-                tokio::time::sleep(state.interval).await;
+                tokio::time::sleep_until(deadline).await;
+                deadline = tokio::time::Instant::from_std(common::next_deadline(
+                    deadline.into_std(),
+                    state.interval,
+                    std::time::Instant::now(),
+                ));
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
                     return;
                 }

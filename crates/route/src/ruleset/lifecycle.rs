@@ -204,10 +204,21 @@ impl RouteManager {
         let weak = Arc::downgrade(self);
         runtime::spawn_scoped(async move {
             let mut last: Option<std::time::SystemTime> = None;
+            // Detail batch 6: mtime poll backs off 1s ->
+            // 10s cap while unchanged (official local
+            // rule-set, route/rule/rule_set_local.go, has
+            // no watcher at all — reload is callback-driven;
+            // this watcher is our extension, so its idle
+            // cost should at least decay). A change resets
+            // to 1s; worst-case reload latency 10s.
+            let mut backoff = common::WakeBackoff::new(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(10),
+            );
             loop {
                 tokio::select! {
                     _ = cancel.notified() => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    _ = tokio::time::sleep(backoff.next_idle()) => {}
                 }
                 let Some(manager) = weak.upgrade() else {
                     return;
@@ -224,6 +235,7 @@ impl RouteManager {
                 let path = path.replace("{tag}", &tag);
                 let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
                 if mtime.is_some() && mtime != last {
+                    backoff.reset();
                     if last.is_some() {
                         // Reload failure keeps previous rules
                         // (rule_set_local.go reloadFile error log).

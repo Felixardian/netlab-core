@@ -114,13 +114,20 @@ impl Pool {
         self.entries[class].push((buf, now));
     }
 
-    /// Shrink every class to its low-water mark now
-    /// (explicit peak release). Returns buffers released.
-    fn trim(&mut self) -> usize {
+    /// Graded trim (detail batch 6): Moderate keeps the
+    /// low-water marks so the next burst still reuses
+    /// buffers; Low/Critical empty the pool entirely —
+    /// under real pressure the retained ≤896KiB (Android
+    /// caps) matters more than one reallocation round.
+    fn trim_level(&mut self, level: crate::memory_trim::MemoryTrimLevel) -> usize {
+        use crate::memory_trim::MemoryTrimLevel;
         let mut released = 0;
         for class in 0..CLASSES.len() {
-            let low = self.low_water(class);
-            while self.entries[class].len() > low {
+            let keep = match level {
+                MemoryTrimLevel::Moderate => self.low_water(class),
+                MemoryTrimLevel::Low | MemoryTrimLevel::Critical => 0,
+            };
+            while self.entries[class].len() > keep {
                 self.entries[class].remove(0);
                 released += 1;
             }
@@ -208,10 +215,16 @@ pub fn buffer_pool_stats() -> (usize, usize, usize) {
 /// Release pooled buffers down to the low-water marks
 /// immediately; returns how many were released.
 pub fn trim_buffer_pool() -> usize {
+    trim_buffer_pool_level(crate::memory_trim::MemoryTrimLevel::Moderate)
+}
+
+/// Graded pool trim for host memory-pressure signals;
+/// returns how many buffers were released.
+pub fn trim_buffer_pool_level(level: crate::memory_trim::MemoryTrimLevel) -> usize {
     global()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .trim()
+        .trim_level(level)
 }
 
 #[cfg(test)]
@@ -273,8 +286,32 @@ mod tests {
             pool.release(buf, class, later);
         }
         assert!(pool.pooled().0 > 2);
-        pool.trim();
+        pool.trim_level(crate::memory_trim::MemoryTrimLevel::Moderate);
         assert_eq!(pool.pooled().0, 2);
+    }
+
+    #[test]
+    fn pool_trim_levels_are_graded() {
+        use crate::memory_trim::MemoryTrimLevel;
+        let mut pool = Pool::new([8, 8, 8]);
+        let now = Instant::now();
+        let held: Vec<_> = (0..8).map(|_| pool.acquire(4096, now)).collect();
+        for (buf, class) in held {
+            pool.release(buf, class, now);
+        }
+        assert_eq!(pool.pooled().0, 8);
+        // Moderate: down to low-water (8/4=2), reuse kept.
+        assert_eq!(pool.trim_level(MemoryTrimLevel::Moderate), 6);
+        assert_eq!(pool.pooled().0, 2);
+        // Low/Critical: pool emptied.
+        assert_eq!(pool.trim_level(MemoryTrimLevel::Low), 2);
+        assert_eq!(pool.pooled().0, 0);
+        let held: Vec<_> = (0..4).map(|_| pool.acquire(4096, now)).collect();
+        for (buf, class) in held {
+            pool.release(buf, class, now);
+        }
+        assert_eq!(pool.trim_level(MemoryTrimLevel::Critical), 4);
+        assert_eq!(pool.pooled().0, 0);
     }
 
     #[test]

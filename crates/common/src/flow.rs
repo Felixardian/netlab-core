@@ -62,6 +62,13 @@ pub trait FlowHandle: Send + Sync {
     fn is_closed(&self) -> bool {
         false
     }
+    /// Wakeup fired when the handle closes, for watchers
+    /// that would otherwise poll `is_closed` on a fixed
+    /// interval (detail batch 6). Handles with no notify
+    /// surface return `None` and watchers keep polling.
+    fn close_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
 }
 
 /// Per-flow accounting callbacks (sing-tun `FlowTracker`).

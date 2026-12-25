@@ -417,17 +417,13 @@ pub(crate) async fn api_sleep_or_closed(
     tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     duration: Duration,
 ) -> bool {
-    // Returns false when the client went away.
-    let deadline = Instant::now() + duration;
-    loop {
-        if tx.is_closed() {
-            return false;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return true;
-        }
-        tokio::time::sleep(remaining.min(Duration::from_millis(250))).await;
+    // Returns false when the client went away. Detail
+    // batch 6: deadline + disconnect event, replacing the
+    // former 250ms is_closed poll (which woke every API
+    // stream 4x/s, including the 3600s service-status one).
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => true,
+        _ = tx.closed() => false,
     }
 }
 

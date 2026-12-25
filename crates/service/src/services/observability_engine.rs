@@ -197,14 +197,24 @@ fn apply_debug_knobs(engine: &Arc<ServiceManager>, debug: &common::DebugOptions)
             let soft_limit = memory_limit * 2 / 3;
             let mut baseline = process_memory_bytes();
             let mut last_warn = Instant::now() - Duration::from_secs(60);
+            // Detail batch 6: idle backoff 1s -> 10s cap
+            // (same shape/cap as the official oom-killer
+            // timer) instead of a fixed 1s wakeup for the
+            // process lifetime; a threshold hit resets to
+            // 1s. Trade-off: worst-case detection latency
+            // for a slow RSS climb rises to 10s, matching
+            // the oom-killer's own steady cadence.
+            let mut backoff =
+                common::WakeBackoff::new(Duration::from_secs(1), Duration::from_secs(10));
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(backoff.next_idle()).await;
                 let rss = process_memory_bytes();
                 let over_limit = soft_limit > 0 && rss > soft_limit;
                 let over_growth = gc_percent.is_some_and(|percent| {
                     percent > 0 && baseline > 0 && rss > baseline + baseline * percent as u64 / 100
                 });
                 if over_limit || over_growth {
+                    backoff.reset();
                     // debug.FreeOSMemory analogue: the only
                     // lever a Rust allocator exposes.
                     spawn_free_os_memory();

@@ -160,17 +160,13 @@ impl CacheFile {
                 if weak.upgrade().is_none() {
                     return;
                 }
-                // Wait for a signal, but re-check periodically
-                // so a dropped cache ends the loop.
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                let signaled = tokio::select! {
-                    _ = &mut notified => true,
-                    _ = tokio::time::sleep(Duration::from_secs(60)) => false,
-                };
-                if !signaled {
-                    continue;
-                }
+                // Wait for a signal. Detail batch 6: no
+                // periodic re-check wakeup — CacheFile::drop
+                // notify_waiters()s this Notify, and the weak
+                // check at the loop top then ends the loop.
+                // (If drop happens while flushing, the next
+                // iteration's weak check returns instead.)
+                notify.notified().await;
                 // flush_interval timer: the first pending
                 // entry arms it; a buffer-full signal flushes
                 // without waiting. Distinguish by size.

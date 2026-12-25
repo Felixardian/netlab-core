@@ -151,6 +151,10 @@ impl Drop for CacheFile {
     /// (which exits when the last Arc drops).
     fn drop(&mut self) {
         self.flush();
+        // Wake the flush loop so it observes the dropped
+        // weak reference and exits (detail batch 6; it no
+        // longer polls on a 60s timer).
+        self.flush_notify.notify_waiters();
     }
 }
 

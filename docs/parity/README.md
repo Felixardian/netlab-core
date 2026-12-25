@@ -2268,3 +2268,136 @@ CI. Residuals: Android grant value and all real-device
 behaviour UNVERIFIED; Windows no-op deviation above;
 no throughput/drop improvement claimed without
 measurement.
+
+## Addendum 2026-12-25 (detail batch 6, Android active trim
++ fixed wakeups to deadline/backoff; real-device
+UNVERIFIED, no power claim without measurement):
+
+Audit before the change (76ec41d): Android trim entry did
+not exist — hub-native service.memoryStats /
+service.clearMemoryCaches only, no onTrimMemory path;
+mimalloc IS the Android global allocator (crates/ffi
+lib.rs, Android .so only) but mi_collect was never called:
+free_os_memory was Linux/glibc malloc_trim only, a silent
+no-op on Android, so the oom reset, debug watchdog,
+/debug/gc and the broom all "released" nothing there.
+Buffer pool had trim-to-low-water (batch 4) but no caller
+outside tests. Fixed wakeups inventoried tree-wide
+(tokio interval/sleep in production paths): the worst
+was the oom-killer itself — its timer re-baselined on
+every expiry, so intervalForState never left
+min_interval: 100ms polling forever (10 wakeups/s) when
+an oom-killer service is configured. Others: per-TUN-flow
+200ms group-interrupt poll, API-stream 250ms is_closed
+polls (incl. the 3600s status stream), cache-file flush
+loop 60s drop re-check, debug watchdog fixed 1s, local
+provider/rule-set mtime watchers fixed 1s, SubscribeGroups
+250ms snapshot rebuild, and urltest/loadbalance/provider
+health cadence drifting by check duration (sleep after
+work). Kept fixed, with reasons: resource sampler 60s
+(measurement line, documented cost), clash /traffic +
+/memory 1s only while subscribed (official
+experimental/clashapi/api_meta.go ticker), SSM save 60s
+(official service/ssmapi/server.go), DERP keepalive 60s
+(protocol), provider remote-update/health and urltest
+configured intervals (user config; health/urltest now
+deadline-anchored), events.status host-requested
+interval, cache cleanup hourly / rdrc half-timeout
+(official experimental/cachefile cleanup shape), cert
+provider hourly, and session-scoped protocol timers
+(WireGuard 200ms endpoint timer, tailcat 250ms, IKEv2,
+OpenVPN ping/retransmit, SSTP echo, TUIC heartbeat —
+only while that endpoint/session runs, deadlines live
+inside the protocol state machines; not converted).
+
+Reference comparison: official v1.15.0-beta.4 has NO
+Android low-memory entry (no onTrimMemory/onLowMemory in
+experimental/libbox); pressure handling is the oom-killer
+adaptive timer (service/oomkiller/timer.go:
+defaultMinInterval 100ms, defaultMaxInterval 10s,
+intervalForState doubling to the cap when normal with no
+armed baseline, releaseIdleMemory/releaseMemory ->
+debug.FreeOSMemory, baseline armed only by the darwin
+pressure callback in service/oomkiller/timer_darwin.go)
+plus debug.SetMemoryLimit (experimental/libbox/setup.go).
+Official fixed wakeups are the same shape as ours where
+kept: urltest ticker + pause manager
+(protocol/group/urltest.go loopCheck/RegisterTicker),
+clashapi 1s tickers, ssmapi 1min save ticker; official
+local rule-set (route/rule/rule_set_local.go) has no
+watcher at all (callback reload), so our mtime watcher
+is an extension whose idle cost now decays.
+
+Change: (1) Graded trim, common::memory_trim:
+MemoryTrimLevel from Android TRIM_MEMORY_* (5/20
+Moderate, 10/40 Low, 15/60/80 Critical; unknown = explicit
+error), 5s coalescing gate (same-or-lower repeat no-op,
+escalation always runs). Engine::trim_memory: Moderate =
+pool to low-water only (no DNS flush, no collect — cheap
+signal, no re-resolution churn); Low = pool emptied +
+clear_memory_caches + non-forced collect; Critical =
+forced collect + arms the oom growth-rate baseline
+(timer_darwin analogue). FFI hub method
+service.trimMemory {service, level} forwards the raw
+Android constant (onLowMemory hosts pass 80); the SBR
+client wiring (onTrimMemory/onLowMemory -> hub call) is
+outside this repo and remains to be done there.
+allocator_collect: Android mi_collect via the
+mimalloc-collect feature only the ffi crate enables (no
+undefined symbol in other Android binaries), Linux/glibc
+malloc_trim; free_os_memory routed through it, oom reset
+forces. clearMemoryCaches broom now also empties the
+pool + collects, reported in the JSON. (2) OomTimer
+aligned to official: no self-re-baselining, baseline
+armed only via arm_pressure_baseline (host critical
+trim), steady normal state = max_interval (10s default),
+doubling 100ms->10s after armed/triggered/baseline
+expiry. (3) Wakeups: TUN flow watcher event-driven via
+FlowHandle::close_notify (InterruptHandle Notify; poll
+fallback kept for notify-less handles); api_sleep_or_closed
+deadline + Sender::closed event; SubscribeLog disconnect
+event; SubscribeGroups diff poll backs off 250ms->2s;
+cache flush loop pure event (CacheFile::drop notifies);
+debug watchdog 1s->10s backoff, reset on threshold hit;
+local provider/rule-set watchers 1s->10s backoff, reset
+on mtime change (worst-case reload latency 10s, stated
+trade-off); urltest/loadbalance/provider-health
+deadline-anchored cadence, missed beats skipped
+(common::next_deadline).
+
+Rationality (evaluated, not measured): wakeup counts are
+arithmetic, not power measurements — oom steady state
+10/s -> 0.1/s when configured, per-flow 5/s -> 0, API
+streams 4/s -> 0 idle, watchers/watchdog 1/s -> 0.1/s
+steady; tokio timers ride CLOCK_MONOTONIC and do not
+fire during device suspend, so the saving is awake-idle
+CPU/scheduler churn, not claimed battery life. Trim
+reclaim is bounded and honest: pool <=896KiB on Android
+caps, caches are the measured clear_memory_caches set,
+mi_collect returns mimalloc's retained free pages (size
+depends on fragmentation history, unmeasured); Moderate
+deliberately reclaims least to avoid thrash, and the
+gate caps full clears at one per 5s per level. Costs:
+one hub method + gate state, worst-case local-file
+reload and debug-watchdog detection latency 10s
+(matching the oom-killer's own steady cadence), oom
+growth-rate trigger now only after a host critical-trim
+signal (official non-darwin behaviour; threshold trigger
+unchanged). Complexity stayed at existing chokepoints
+(common helpers, FlowHandle default method, one FFI
+method); no inotify/notify dependency added.
+
+Evidence: common::memory_trim tests (level mapping,
+gate coalesce/escalate, WakeBackoff sequence,
+next_deadline cadence/skip), buffer_pool graded trim
+test, service oom tests (thresholds/reset suppression,
+armed-baseline rate trigger, backoff sequence to the 10s
+steady state), box behaviour test
+crates/box/tests/memory_trim.rs (graded engine trim +
+coalesce + broom pool release via JSON config). Local
+fmt + clippy only; tests on GitHub. Residuals: SBR
+client onTrimMemory wiring not in this repo, Android
+mi_collect link + RSS effect and all real-device
+behaviour UNVERIFIED, ffi/README method table not
+updated in this batch (docs cleanup is a separate
+batch), no deviation-zero claim.

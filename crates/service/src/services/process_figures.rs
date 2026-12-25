@@ -223,10 +223,18 @@ pub(crate) fn spawn_free_os_memory() {
 }
 
 pub(crate) fn free_os_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    // Detail batch 6: routed through
+    // common::allocator_collect so Android/mimalloc
+    // actually collects (mi_collect); before, this was
+    // Linux/glibc malloc_trim only and a silent no-op on
+    // the Android target where the memory page matters.
+    common::allocator_collect(false);
+}
+
+/// Forced variant for the oom-killer reset path
+/// (official releaseMemory -> debug.FreeOSMemory).
+pub(crate) fn free_os_memory_forced() {
+    common::allocator_collect(true);
 }
 
 /// Go time.Duration.String().
