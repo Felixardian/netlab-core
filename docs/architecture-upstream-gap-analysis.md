@@ -525,8 +525,9 @@ Android 数据面 = host fd → `packet_channel_from_fd`
   - 真机未验：协议 A–E 同步与真机矩阵（§13 长期
     队列）未完成前，逐协议真实服务端/真机证据
     不齐；Interop matrix 绿是官方二进制互通层，
-    不等于真机层。tor-bootstrap dispatch 外部失败
-    反复出现，属外部依赖层，不冒充 matrix 结论。
+    不等于真机层。tor-bootstrap job 已于 2026-12-26 从 Interop
+    门禁摘除（Tor Reliability 拆分），真实 Tor 验收
+    本地复验未过前记 UNVERIFIED，不冒充 matrix 结论。
 - **性能证据**：Interop 41 协议 × 双向 + docker peers
   是功能互通证据；逐协议吞吐/延迟无对照测量，未测。
   splice 扩宽后 direct 路径零拷贝有行为测试
@@ -659,8 +660,7 @@ Android 数据面 = host fd → `packet_channel_from_fd`
   build-binary + 每日检查流程（上游/uTLS 目录检查
   手动跑脚本）。新增 workflow 未授权，不建。
   Interop 官方二进制 pin beta.4；tor-bootstrap
-  dispatch 外部失败反复，须 rerun 区分 matrix 本体
-  与外部依赖，不冒充四绿。
+  job 已摘除门禁，真实 Tor 验收走本地实测。
 - **证据缺口（登记）**：真机矩阵 M1–M8 未跑（G2
   gate 未闭）；real-servers CI job 已建、证据以
   run 记录为准；docs/PARITY.md 字段计数待按 beta.4
@@ -692,7 +692,7 @@ Android 数据面 = host fd → `packet_channel_from_fd`
 | TUN/网络栈 | 自研保留，不字面 1:1 | 无 | 真机 CPU 成本差 >20% / 可复现 stall |
 | TLS/uTLS/REALITY | 三后端适配保留 | boring（第一候选，未启动） | 360/android 实际需求 / 目录变更 |
 | h2/h3/QUIC | 原版+适配保留 | h2（第二候选，未启动） | 半关闭/窗口真故障 |
-| DNS/FakeIP | 自研保留，Lease 批1完成、批2–4进行中 | 无 | 批2–4 残余 / 映射丢失报告 |
+| DNS/FakeIP | 自研保留，Lease 批1–2完成、批3–4进行中 | 无 | 批3–4 残余 / 映射丢失报告 |
 | cache_file/bbolt | 自研保留 | 无 | 写放大实测 |
 | endpoint | 现状保留，DERP 字段显式报错 | Tailscale（不做） | 私有 DERP 需求 / tsnet 新 API |
 | 协议出入站 | 自研+原版库保留 | 无 | A–E 同步发现差 / 真机失败 |

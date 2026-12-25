@@ -156,7 +156,7 @@ route-options override are implemented.
 | ssh | done | russh, password/key, host-key pinning |
 | selector | done | persistence via cache_file, interrupt_exist_connections |
 | urltest | done | health checks, tolerance, all-fail first-member fallback, SBR fallback select |
-| tor | done | embedded Arti (arti-client 0.49), vanilla torrc bridges; pluggable-transport bridges (obfs4/snowflake/…), executable_path/extra_args/detour/domain_resolver explicit error (Arti embeds no PT client / external PT binary); dial-phase transient-error retry (circuit/timeout, max 3, layer diagnostics); tor-bootstrap is a dispatch-only external-network job — its failures are external-dependency evidence, distinct from the interop matrix result |
+| tor | done | embedded Arti (arti-client 0.49), vanilla torrc bridges; pluggable-transport bridges (obfs4/snowflake/…), executable_path/extra_args/detour/domain_resolver explicit error (Arti embeds no PT client / external PT binary); dial-phase transient-error retry (circuit/timeout, max 3, layer diagnostics); tor-bootstrap job removed from the Interop gate 2026-12-26 (Tor Reliability split; real Tor acceptance unverified pending local retest) |
 | bridge | done (Linux) | L3 backend: bridge TUN + nftables (iptables fallback) masquerade/MSS clamp + policy routing; stream/packet dials error "only L3 traffic is supported by bridge" (official semantics); no Android platform session, darwin pf / Windows WinDivert explicit start error |
 | shadowsocksr | error | rejected with official removal message |
 | dns | error | legacy type, unknown-type error |
@@ -241,10 +241,10 @@ outbound (deprecated implicit-default option).
   intentional deviation from official); the legacy
   `match_only` field is removed — any presence is a strict
   parse error, configs must rename it to `route_only`.
-  FakeIP durable lease: batch 1 done (group-commit
+  FakeIP durable lease: batches 1-2 done (group-commit
   consistency core, commit_ack before the DNS answer,
-  lease fingerprint/generation stable across restarts);
-  batches 2-4 (ownership/recycling, startup recovery,
+  ownership holds + safe recycling of expired
+  unreferenced leases); batches 3-4 (startup recovery,
   measurement) in progress; real-device fsync/TUN-burst
   behaviour unverified. dhcp:
   DISCOVER/OFFER discovery (DNS + search domains, 1h cache,

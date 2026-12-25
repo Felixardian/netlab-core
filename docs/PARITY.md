@@ -49,7 +49,7 @@ reF1nd semantics; legacy `match_only` is removed (strict
 parse error, rename configs). uTLS catalogue: 41 parrots,
 boring 16 / hand-written 14 / none 11 (official
 360/android explicit pre-handshake error). FakeIP
-durable lease batch 1 done, batches 2-4 in progress.
+durable lease batches 1-2 done, batches 3-4 in progress.
 ffi hub: 100 methods. Config precheck (parse + construction) is
 shared by CLI check, SIGHUP reload (bad config keeps the old
 instance) and ffi check/reload.
@@ -68,8 +68,8 @@ system_interface, ssh_server/taildrop receive explicit
 start errors; real tailnet unverified). Done since first inventory:
 redirect/tproxy, hysteria-v1 + snell servers, inbound
 REALITY server, tor via embedded Arti (dial-phase transient retry;
-tor-bootstrap is dispatch-only external-network evidence,
-distinct from the interop matrix), ss legacy stream ciphers + plugin,
+tor-bootstrap job removed from Interop gate 2026-12-26,
+real Tor acceptance unverified pending local retest), ss legacy stream ciphers + plugin,
 mux UDP-over-mux, hy2 realm client+server
 (STUN/control/punch/port-mapping), UoT magic-destination
 server for all inbounds, xhttp h1/h2/h3 client+server

@@ -64,13 +64,13 @@ nginx:stable, plus locally built openvpn/openconnect images.
   (pinned; beta.5/beta.6 alignment does not move this pin
   until the baseline is bumped). Official binary and peer
   images are actions/cache-cached (restore-hit verified).
-- tor-bootstrap (dispatch-only job): real Tor network is
-  an external dependency. Dial-phase transient circuit/
-  timeout errors now retry (max 3, layer diagnostics);
-  a dispatch failure after retries is external-dependency
-  evidence and must be reported separately from the
-  matrix result — matrix green neither proves nor is
-  disproved by tor-bootstrap.
+- tor-bootstrap: job REMOVED from this workflow
+  2026-12-26 (Tor Reliability split, user decision).
+  Real Tor network acceptance is external-dependency
+  evidence, verified locally, not in the Interop gate;
+  script retained at scripts/interop/tor_bootstrap.py.
+  Restore only after local bootstrap + fetch passes
+  reliably. Matrix green does not prove Tor works.
 
 - Real third-party servers (workflow job `real-servers`,
   schedule/dispatch only, ubuntu-24.04 pinned, scripts in
