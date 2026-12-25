@@ -118,11 +118,25 @@ impl CacheFile {
                 None
             }
         };
+        // Lease meta with a matching fingerprint also
+        // proves the range config, even before the first
+        // allocation writes official metadata: without
+        // this, every restart before the first lease
+        // would reset and bump the generation.
+        let lease_meta = match state.db.get_path(&[BUCKET_FAKEIP_LEASE], LEASE_META_KEY) {
+            Ok(value) => value.and_then(|value| LeaseMeta::decode(&value)),
+            Err(error) => {
+                self.note_read_error(&mut state, error);
+                None
+            }
+        };
         let ranges_match = match &metadata {
             Some((range4, range6, _, _)) => {
                 *range4 == state.fakeip_range4 && *range6 == state.fakeip_range6
             }
-            None => false,
+            None => lease_meta.is_some_and(|meta| {
+                meta.fingerprint == lease_fingerprint(state.fakeip_range4, state.fakeip_range6)
+            }),
         };
         if !ranges_match {
             // dns/transport/fakeip/store.go Start resetPools +
@@ -138,16 +152,27 @@ impl CacheFile {
             }
             return (HashMap::new(), 0, 0);
         }
-        let (_, _, current4, current6) = metadata.unwrap();
-        let next4 = match (state.fakeip_range4, current4) {
-            (Some((base, _)), Some(current)) => {
-                current.saturating_sub(base).min(u32::MAX as u128) as u32
+        let (next4, next6) = match metadata {
+            Some((_, _, current4, current6)) => {
+                let next4 = match (state.fakeip_range4, current4) {
+                    (Some((base, _)), Some(current)) => {
+                        current.saturating_sub(base).min(u32::MAX as u128) as u32
+                    }
+                    _ => 0,
+                };
+                let next6 = match (state.fakeip_range6, current6) {
+                    (Some((base, _)), Some(current)) => current.saturating_sub(base),
+                    _ => 0,
+                };
+                (next4, next6)
             }
-            _ => 0,
-        };
-        let next6 = match (state.fakeip_range6, current6) {
-            (Some((base, _)), Some(current)) => current.saturating_sub(base),
-            _ => 0,
+            // No official metadata yet: cursors come from
+            // lease meta (ranges_match proved it exists
+            // and matches).
+            None => {
+                let meta = lease_meta.unwrap();
+                (meta.cursor4.min(u32::MAX as u128) as u32, meta.cursor6)
+            }
         };
         state.fakeip_next4 = state.fakeip_next4.max(next4);
         state.fakeip_next6 = state.fakeip_next6.max(next6);

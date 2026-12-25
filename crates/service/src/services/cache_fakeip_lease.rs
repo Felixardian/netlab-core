@@ -76,7 +76,7 @@ pub(crate) const LEASE_BATCH_BYTES: usize = 256 * 1024;
 pub(crate) const LEASE_QUEUE_MAX: usize = 4096;
 pub(crate) const LEASE_WINDOW: Duration = Duration::from_millis(2);
 
-const LEASE_META_KEY: &[u8] = b"lease_meta";
+pub(crate) const LEASE_META_KEY: &[u8] = b"lease_meta";
 const LEASE_META_MAGIC: &[u8; 4] = b"FLS1";
 const LEASE_RECORD_MAGIC: &[u8; 4] = b"FLR1";
 
@@ -163,7 +163,7 @@ impl LeaseMeta {
         out
     }
 
-    fn decode(data: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(data: &[u8]) -> Option<Self> {
         if data.len() != 60 || &data[..4] != LEASE_META_MAGIC {
             return None;
         }
@@ -983,9 +983,9 @@ mod tests {
         assert_eq!(cache.lease_meta().unwrap().generation, 1);
         // Range config changes without load_fakeip reset:
         // allocation refuses rather than mixing ranges.
-        cache.set_fakeip_ranges(Some((0xc613_0000, 15)), None);
+        cache.set_fakeip_ranges(Some((0xc614_0000, 15)), None);
         let err = cache
-            .lease_fakeip("b.example", 1, 0xc613_0000, 15, 32)
+            .lease_fakeip("b.example", 1, 0xc614_0000, 15, 32)
             .await
             .unwrap_err()
             .to_string();
@@ -998,10 +998,10 @@ mod tests {
         assert_eq!(meta.generation, 2);
         assert_eq!(meta.cursor4, 0);
         let ip = cache
-            .lease_fakeip("b.example", 1, 0xc613_0000, 15, 32)
+            .lease_fakeip("b.example", 1, 0xc614_0000, 15, 32)
             .await
             .unwrap();
-        assert_eq!(ip.to_string(), "198.19.0.2");
+        assert_eq!(ip.to_string(), "198.20.0.2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
