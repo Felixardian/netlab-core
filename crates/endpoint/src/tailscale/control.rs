@@ -313,6 +313,105 @@ pub fn sidecar_config(
                 .to_string(),
         );
     }
+    // beta.5 DERP surface (official protocol/tailscale/
+    // endpoint.go NewEndpoint + tailcat_derp.go
+    // newDERPRegion, verified against v1.15.0-beta.6 and
+    // reF1nd 347b973): the official conflict rules run
+    // first with the official wording; every field that
+    // survives them is then rejected explicitly, because
+    // upstream tsnet (tailscale.com/tsnet Server) exposes
+    // no home-DERP selection, no custom DERP map, no
+    // control-DERP suppression and no DERP/WireGuard dialer
+    // hook -- SystemDial covers control-plane dials only
+    // and explicitly not DERP/WireGuard traffic. Nothing is
+    // silently ignored and no debug env knob is abused as
+    // a substitute (TS_DEBUG_USE_DERP_ADDR is a single
+    // process-global debug address, not DERP map
+    // semantics). An empty derp_dialer/wireguard_dialer
+    // object is a no-op upstream too (direct dialer with
+    // no socket options) and is accepted.
+    if options.derp_region != 0 {
+        if !options.derp_servers.is_empty() {
+            problems.push("`derp_region` conflicts with `derp_servers`".into());
+        }
+        if options.disable_control_derp_servers {
+            problems.push("`derp_region` conflicts with `disable_control_derp_servers`".into());
+        }
+    }
+    if let Some(derp_dialer) = &options.derp_dialer {
+        if options.derp_servers.is_empty() {
+            if options.disable_control_derp_servers {
+                problems.push(
+                    "`derp_dialer` requires `derp_servers` when \
+                     `disable_control_derp_servers` is enabled"
+                        .into(),
+                );
+            }
+            if derp_dialer.detour.is_some() && options.derp_region == 0 {
+                problems
+                    .push("`derp_dialer.detour` requires `derp_region` or `derp_servers`".into());
+            }
+        }
+    }
+    if let Some(wireguard_dialer) = &options.wireguard_dialer {
+        if wireguard_dialer.detour.is_some() {
+            if options.listen_port != 0 {
+                problems.push("`wireguard_dialer.detour` conflicts with `listen_port`".into());
+            }
+            if options.relay_server_port.is_some() {
+                problems
+                    .push("`wireguard_dialer.detour` conflicts with `relay_server_port`".into());
+            }
+        }
+    }
+    for server in &options.derp_servers {
+        if server.server.is_empty() {
+            problems.push("missing `server` in `derp_servers`".into());
+        }
+    }
+    if options.derp_region != 0 {
+        problems.push(
+            "derp_region is unimplemented (the tsnet sidecar cannot select a home DERP \
+             region; netcheck picks it)"
+                .into(),
+        );
+    }
+    if !options.derp_servers.is_empty() {
+        problems.push(
+            "derp_servers is unimplemented (the tsnet sidecar cannot install a custom \
+             DERP region; the control server DERP map is used)"
+                .into(),
+        );
+    }
+    if options.disable_control_derp_servers {
+        problems.push(
+            "disable_control_derp_servers is unimplemented (the tsnet sidecar cannot \
+             suppress the control server DERP map)"
+                .into(),
+        );
+    }
+    if options
+        .derp_dialer
+        .as_ref()
+        .is_some_and(|dialer| !dialer.is_empty())
+    {
+        problems.push(
+            "derp_dialer is unimplemented (the tsnet sidecar dials DERP traffic \
+             directly; SystemDial covers control-plane dials only)"
+                .into(),
+        );
+    }
+    if options
+        .wireguard_dialer
+        .as_ref()
+        .is_some_and(|dialer| !dialer.is_empty())
+    {
+        problems.push(
+            "wireguard_dialer is unimplemented (the tsnet sidecar dials WireGuard \
+             peer traffic directly; SystemDial covers control-plane dials only)"
+                .into(),
+        );
+    }
     for route in &options.advertise_routes {
         if route == "0.0.0.0/0" || route == "::/0" {
             problems.push(

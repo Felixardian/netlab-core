@@ -835,6 +835,8 @@ pub struct OpenConnectOptions {
     pub tncc_user_agent: String,
     pub tncc_machine_identification_enabled: bool,
     pub tncc_certificates: Vec<String>,
+    pub external_auth_disabled: bool,
+    pub password_authentication_disabled: bool,
     pub fortinet_hostcheck: String,
     pub fortinet_check_virtual_desktop: String,
     pub form_entries: Vec<OpenConnectFormEntry>,
@@ -1024,9 +1026,51 @@ pub struct SstpServerOptions {
     pub eap_tls: Option<SstpServerEapTlsOptions>,
 }
 
+/// `option/tailscale.go` DERPServerOptions (beta.5+, shared
+/// with `option/tailcat.go` TailcatDERPOptions.derp_servers):
+/// generic server options + `stun_port` + outbound TLS. A
+/// bare string entry is `{server: <string>}`; TLS is forced
+/// enabled upstream (`protocol/tailscale/tailcat_derp.go`
+/// newDERPRegion) with ALPN http/1.1 when unset, and
+/// `server_port` 0 means the DERP default (443).
+#[derive(Debug, Clone, Default)]
+pub struct DerpServerOptions {
+    pub server: String,
+    pub server_port: u16,
+    pub stun_port: u16,
+    pub tls: Option<TlsOptions>,
+}
+
+/// A nested `option/outbound.go` DialerOptions object
+/// (`derp_dialer` / `wireguard_dialer` on the tailscale
+/// endpoint, beta.5+): `detour` is an outbound reference
+/// (plain tag or Tag Options object, resolved by the
+/// parser), `domain_resolver` resolves DERP server domains
+/// for `derp_dialer`, the rest are socket fields.
+#[derive(Debug, Clone, Default)]
+pub struct NestedDialerOptions {
+    pub detour: Option<String>,
+    pub domain_resolver: Option<DomainResolver>,
+    pub dialer: DialerOptions,
+}
+
+impl NestedDialerOptions {
+    pub fn is_empty(&self) -> bool {
+        self.detour.is_none() && self.domain_resolver.is_none() && self.dialer.is_empty()
+    }
+}
+
 /// `option/tailscale.go` TailscaleEndpointOptions. Runtime:
 /// the Go tsnet sidecar loaded on demand by the endpoint crate
 /// (`crates/endpoint/src/tailscale.rs`, `crates/endpoint/tsnet-go/`).
+/// The beta.5 DERP fields (`derp_region`, `derp_servers`,
+/// `disable_control_derp_servers`, `derp_dialer`,
+/// `wireguard_dialer`) are parsed and validated with the
+/// official conflict rules, then rejected explicitly at
+/// start: upstream tsnet exposes no home-DERP, custom DERP
+/// map, or DERP/WireGuard dialer hook (SystemDial covers
+/// control-plane dials only), so honoring them is
+/// impossible without forking the Tailscale stack.
 #[derive(Debug, Clone, Default)]
 pub struct TailscaleOptions {
     pub detour: Option<String>,
@@ -1042,6 +1086,11 @@ pub struct TailscaleOptions {
     pub advertise_routes: Vec<String>,
     pub advertise_exit_node: bool,
     pub advertise_tags: Vec<String>,
+    pub derp_region: i64,
+    pub derp_servers: Vec<DerpServerOptions>,
+    pub disable_control_derp_servers: bool,
+    pub derp_dialer: Option<NestedDialerOptions>,
+    pub wireguard_dialer: Option<NestedDialerOptions>,
     pub listen_port: u16,
     /// Peer relay server UDP port (`relay_server_port`); None =
     /// relay server disabled, Some(0) = random port upstream.

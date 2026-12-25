@@ -728,7 +728,7 @@ pub(crate) fn go_duration_sign(s: &str) -> Option<bool> {
     Some(negative)
 }
 
-fn type_name(v: &Value) -> &'static str {
+pub(crate) fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
         Value::Bool(_) => "bool",
@@ -1190,15 +1190,29 @@ fn validate_obj(
                 if let Some(items) = value.as_array() {
                     for (i, item) in items.iter().enumerate() {
                         if let Some(item) = item.as_object() {
+                            // beta.5 generic DERPServerOptions
+                            // (option/tailscale.go, shared by
+                            // tailcat): server/server_port/
+                            // stun_port/tls. The old tailcat
+                            // entry fields (host/ipv4/ipv6/
+                            // derp_port/cert_name) are unknown
+                            // fields upstream and error here.
+                            for key in item.keys() {
+                                if !matches!(
+                                    key.as_str(),
+                                    "server" | "server_port" | "stun_port" | "tls"
+                                ) {
+                                    problems
+                                        .push(format!("{field_path}[{i}]: unknown field: {key}"));
+                                }
+                            }
                             validate_obj(
                                 item,
                                 &[
-                                    ("host", Str),
-                                    ("ipv4", Str),
-                                    ("ipv6", Str),
-                                    ("derp_port", U16),
+                                    ("server", Str),
+                                    ("server_port", U16),
                                     ("stun_port", U16),
-                                    ("cert_name", Str),
+                                    ("tls", Obj),
                                 ],
                                 &format!("{field_path}[{i}]"),
                                 inbound,
@@ -1211,7 +1225,26 @@ fn validate_obj(
                             ));
                         }
                     }
-                } else if !value.is_null() {
+                } else if let Some(item) = value.as_object() {
+                    // Listable: a single object entry.
+                    for key in item.keys() {
+                        if !matches!(key.as_str(), "server" | "server_port" | "stun_port" | "tls") {
+                            problems.push(format!("{field_path}: unknown field: {key}"));
+                        }
+                    }
+                    validate_obj(
+                        item,
+                        &[
+                            ("server", Str),
+                            ("server_port", U16),
+                            ("stun_port", U16),
+                            ("tls", Obj),
+                        ],
+                        &field_path,
+                        inbound,
+                        problems,
+                    );
+                } else if !value.is_string() && !value.is_null() {
                     problems.push(format!(
                         "{field_path}: wrong type {} (official decode error)",
                         type_name(value)

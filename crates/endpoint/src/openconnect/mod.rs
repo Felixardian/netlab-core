@@ -37,7 +37,11 @@
 //! compression unimplemented (TLS data plane used);
 //! mobile/CSD/HIP/TNCC fields, token_password /
 //! token_device_id, form_entries[].form_id,
-//! compression_mode, SAML/SSO, F5 JSON-form auth, legacy
+//! compression_mode, GP/Fortinet/NC SAML/SSO (F5 SAML is
+//! implemented; official sing-openconnect implements
+//! GP/Fortinet browser SAML but has no F5 SAML path, so
+//! the F5 flow follows the F5 APM webtop cookie model),
+//! F5 JSON-form auth, legacy
 //! HTML form auth (xml_post_disabled), rekey and reconnect
 //! are unimplemented and error at start.
 //! `compression_disabled` is accepted: no compression is
@@ -47,7 +51,7 @@
 use crate::stack::{start_stack, StackHandle, StackOptions};
 use adapter::vpn_auth::{
     AuthChallengeBroker, VpnAuthChallenge, VpnAuthForm, VpnAuthFormChoice, VpnAuthFormField,
-    FIELD_KIND_PASSWORD, FIELD_KIND_SELECT, FIELD_KIND_TEXT,
+    VpnBrowserRequest, FIELD_KIND_PASSWORD, FIELD_KIND_SELECT, FIELD_KIND_TEXT,
 };
 use adapter::DialContext;
 use common::OpenConnectOptions;
@@ -219,13 +223,14 @@ pub async fn start_client_with_auth(
     broker: Arc<AuthChallengeBroker>,
 ) -> Result<Arc<StackHandle>, CoreError> {
     validate_client(&tag, &options)?;
-    // gp/fortinet authenticate with plain credentials (no
-    // server form): missing credentials become a credentials
-    // challenge before the flavor login starts.
-    if matches!(
-        options.flavor.as_str(),
-        "gp" | "fortinet" | "f5" | "nc" | "pulse"
-    ) && options.cookie.is_empty()
+    // gp/fortinet/pulse authenticate with plain credentials
+    // (no server form): missing credentials become a
+    // credentials challenge before the flavor login starts.
+    // f5/nc probe the gateway first: an F5 SAML/SSO gateway
+    // needs no password at all, and a password form only
+    // challenges when it actually appears (html_authenticate).
+    if matches!(options.flavor.as_str(), "gp" | "fortinet" | "pulse")
+        && options.cookie.is_empty()
         && (options.username.is_empty() || options.password.is_empty())
     {
         let response = broker
@@ -259,8 +264,8 @@ pub async fn start_client_with_auth(
     match options.flavor.as_str() {
         "gp" => return start_gp(engine, tag, options, user_agent).await,
         "fortinet" => return start_fortinet(engine, tag, options, user_agent).await,
-        "f5" => return start_f5(engine, tag, options, user_agent).await,
-        "nc" => return start_nc(engine, tag, options, user_agent).await,
+        "f5" => return start_f5(engine, tag, options, user_agent, broker).await,
+        "nc" => return start_nc(engine, tag, options, user_agent, broker).await,
         "pulse" => return start_pulse(engine, tag, options, user_agent).await,
         _ => {}
     }

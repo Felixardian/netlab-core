@@ -69,7 +69,11 @@ TailscaleEndpointOptions: `state_directory`, `auth_key`,
 `exit_node`, `exit_node_allow_lan_access`,
 `advertise_routes`, `advertise_exit_node`,
 `advertise_tags`, `listen_port`, `relay_server_port`,
-`relay_server_static_endpoints`, plus the host callback
+`relay_server_static_endpoints`, the beta.5 DERP fields
+(`derp_region`, `derp_servers`,
+`disable_control_derp_servers`, `derp_dialer`,
+`wireguard_dialer`; carried so they error explicitly, see
+deviations), plus the host callback
 `system_dial_callback`/`system_dial_token` for the
 control-plane dialer (detour / domain_resolver).
 
@@ -112,6 +116,13 @@ DNS transport. DNS exchanges go to MagicDNS
   control-plane dials via `SystemDial`. DERP and WireGuard
   peer traffic dial directly; upstream tsnet has no hook
   for them (official's fork dials all three via detour).
+- **DERP fields**: `derp_region`, `derp_servers`,
+  `disable_control_derp_servers`, `derp_dialer` and
+  `wireguard_dialer` (official beta.5+) are start errors
+  after the official conflict rules: tsnet exposes no
+  home-DERP selection, custom DERP map, control-DERP
+  suppression or DERP/WireGuard dialer hook. Empty dialer
+  objects are accepted as no-ops, as upstream.
 - **Inbound UDP**: unsolicited inbound UDP is not forwarded
   (no upstream fallback hook); explicit UDP listeners work.
 - **Start does not block on authentication**; the auth URL

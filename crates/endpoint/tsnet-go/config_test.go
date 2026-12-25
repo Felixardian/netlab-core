@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -34,6 +35,12 @@ func TestConfigValidate(t *testing.T) {
 		{startConfig{RelayServerStaticEndpoints: []string{"203.0.113.7:1"}}, "requires `relay_server_port`"},
 		{startConfig{RelayServerPort: &port, RelayServerStaticEndpoints: []string{"bad"}}, "relay_server_static_endpoints"},
 		{startConfig{SystemDialCallback: "127.0.0.1:1"}, "system_dial_token"},
+		{startConfig{DERPRegion: 5, DERPServers: []derpServer{{Server: "derp.example.com"}}}, "`derp_region` conflicts with `derp_servers`"},
+		{startConfig{DERPRegion: 5}, "derp_region is unimplemented"},
+		{startConfig{DERPServers: []derpServer{{}}}, "missing `server` in `derp_servers`"},
+		{startConfig{DisableControlDERPServers: true}, "disable_control_derp_servers is unimplemented"},
+		{startConfig{DERPDialer: &nestedDialer{Detour: "proxy", Fields: map[string]any{"detour": "proxy"}}}, "`derp_dialer.detour` requires"},
+		{startConfig{ListenPort: 41641, WireGuardDialer: &nestedDialer{Detour: "proxy", Fields: map[string]any{"detour": "proxy"}}}, "`wireguard_dialer.detour` conflicts with `listen_port`"},
 	}
 	for _, tc := range cases {
 		err := tc.config.validate()
@@ -84,5 +91,22 @@ func TestListenValidate(t *testing.T) {
 		if err := req.validate(); err == nil {
 			t.Errorf("request %+v accepted", req)
 		}
+	}
+}
+
+func TestNestedDialerDecode(t *testing.T) {
+	var config startConfig
+	raw := []byte(`{"derp_dialer":{"detour":{"tag":"proxy","peer":"p1"}},"wireguard_dialer":{}}`)
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatal(err)
+	}
+	if !config.DERPDialer.nonEmpty() {
+		t.Fatal("derp_dialer object form lost")
+	}
+	if config.WireGuardDialer.nonEmpty() {
+		t.Fatal("empty wireguard_dialer must be a no-op")
+	}
+	if err := config.validate(); err == nil || !strings.Contains(err.Error(), "derp_dialer is unimplemented") {
+		t.Fatalf("want derp_dialer rejection, got %v", err)
 	}
 }

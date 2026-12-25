@@ -18,6 +18,11 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         "advertise_routes",
         "advertise_exit_node",
         "advertise_tags",
+        "derp_region",
+        "derp_servers",
+        "disable_control_derp_servers",
+        "derp_dialer",
+        "wireguard_dialer",
         "listen_port",
         "relay_server_port",
         "relay_server_static_endpoints",
@@ -45,6 +50,7 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         advertise_routes: get_str_list(obj, "advertise_routes"),
         advertise_exit_node: get_bool(obj, "advertise_exit_node"),
         advertise_tags: get_str_list(obj, "advertise_tags"),
+        disable_control_derp_servers: get_bool(obj, "disable_control_derp_servers"),
         listen_port: get_u16(obj, "listen_port").unwrap_or(0),
         relay_server_port: match obj.get("relay_server_port") {
             None | Some(Value::Null) => None,
@@ -102,6 +108,27 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
             None
         }
     };
+    // beta.5 DERP surface (option/tailscale.go): parsed and
+    // type/unknown-checked here; the official conflict rules
+    // and the explicit tsnet-capability rejection run at
+    // endpoint start (sidecar_config), listing every problem.
+    match get_i64_opt(obj, "derp_region", what) {
+        Ok(region) => out.derp_region = region.unwrap_or(0),
+        Err(e) => problems.push(e.to_string()),
+    }
+    match parse_derp_servers(obj, what) {
+        Ok(servers) => out.derp_servers = servers,
+        Err(e) => problems.push(e.to_string()),
+    }
+    for (key, slot) in [
+        ("derp_dialer", &mut out.derp_dialer),
+        ("wireguard_dialer", &mut out.wireguard_dialer),
+    ] {
+        match parse_nested_dialer(obj, key, what) {
+            Ok(dialer) => *slot = dialer,
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
     vpn_prefixes(
         &mut problems,
         what,
@@ -116,4 +143,86 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         }
     }
     finish(problems, out)
+}
+
+/// `derp_servers` (option/tailscale.go DERPServerOptions,
+/// Listable): a single entry or a list; each entry is a bare
+/// server string or `{server, server_port, stun_port, tls}`.
+/// The pre-beta.5 tailcat entry shape (`host`/`ipv4`/`ipv6`/
+/// `derp_port`/`cert_name`) is an unknown-field error, as
+/// upstream (DisallowUnknownFields).
+pub(crate) fn parse_derp_servers(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Vec<DerpServerOptions>, ConfigError> {
+    let entries: Vec<&Value> = match obj.get("derp_servers") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(single) => vec![single],
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        let entry_what = format!("{what} derp_servers[{index}]");
+        match entry {
+            Value::String(server) => out.push(DerpServerOptions {
+                server: server.clone(),
+                ..Default::default()
+            }),
+            Value::Object(entry) => {
+                check_keys(
+                    entry,
+                    &["server", "server_port", "stun_port", "tls"],
+                    &entry_what,
+                )?;
+                out.push(DerpServerOptions {
+                    server: get_str(entry, "server").unwrap_or_default(),
+                    server_port: match get_u16(entry, "server_port") {
+                        Some(port) => port,
+                        None if entry.get("server_port").is_some_and(|v| !v.is_null()) => {
+                            return Err(invalid(format!(
+                                "{entry_what}: server_port must be 0-65535"
+                            )))
+                        }
+                        None => 0,
+                    },
+                    stun_port: match get_u16(entry, "stun_port") {
+                        Some(port) => port,
+                        None if entry.get("stun_port").is_some_and(|v| !v.is_null()) => {
+                            return Err(invalid(format!("{entry_what}: stun_port must be 0-65535")))
+                        }
+                        None => 0,
+                    },
+                    tls: parse_tls(entry, &entry_what)?,
+                });
+            }
+            other => {
+                return Err(invalid(format!(
+                    "{entry_what}: must be a string or object, got {}",
+                    crate::inout_validate::type_name(other)
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One nested DialerOptions object (`derp_dialer` /
+/// `wireguard_dialer`): presence is preserved (an empty
+/// object still counts for the official conflict rules);
+/// `detour` accepts the Tag Options object form.
+fn parse_nested_dialer(
+    obj: &Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<NestedDialerOptions>, ConfigError> {
+    let Some(value) = obj.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let nested = obj_of(value, &format!("{what} {key}"))?;
+    check_keys(nested, DIALER_KEYS, &format!("{what} {key}"))?;
+    Ok(Some(NestedDialerOptions {
+        detour: get_ref(nested, "detour").filter(|d| !d.is_empty()),
+        domain_resolver: opt_resolver(nested)?,
+        dialer: parse_dialer_options(nested, &format!("{what} {key}"))?,
+    }))
 }

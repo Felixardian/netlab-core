@@ -54,8 +54,6 @@ pub(crate) fn parse_openconnect(
             "compression_mode",
             "http_keepalive_disabled",
             "xml_post_disabled",
-            "external_auth_disabled",
-            "password_authentication_disabled",
             "pfs",
             "reconnect_timeout",
             "trojan_interval",
@@ -78,6 +76,8 @@ pub(crate) fn parse_openconnect(
         no_udp: get_bool(obj, "no_udp"),
         dtls_local_port: get_u16(obj, "dtls_local_port").unwrap_or(0),
         compression_disabled: get_bool(obj, "compression_disabled"),
+        external_auth_disabled: get_bool(obj, "external_auth_disabled"),
+        password_authentication_disabled: get_bool(obj, "password_authentication_disabled"),
         ipv6_disabled: get_bool(obj, "ipv6_disabled"),
         tcp_keep_alive_enabled: get_bool(obj, "tcp_keep_alive_enabled"),
         ..Default::default()

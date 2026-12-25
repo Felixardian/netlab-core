@@ -1512,6 +1512,26 @@ fn parse_outbound_kind(
             ));
         }
         "tailcat" => {
+            // Field table first (option/tailcat.go
+            // TailcatOutboundOptions + TailcatDERPOptions +
+            // DialerOptions): unknown fields, including the
+            // pre-beta.5 derp_servers entry shape handled in
+            // inout_validate, error as decode errors before
+            // the explicit unimplemented error below.
+            let mut keys = vec![
+                "type",
+                "tag",
+                "private_key",
+                "server_public_key",
+                "server_disco_key",
+                "pre_shared_key",
+                "derp_map_url",
+                "derp_region",
+                "derp_servers",
+                "http_client",
+            ];
+            keys.extend(DIALER_KEYS);
+            check_keys(obj, &keys, "tailcat outbound")?;
             return Err(invalid(
                 "tailcat outbound is unimplemented: tailcat is a control-plane-free DERP/disco/WireGuard mesh node (protocol/tailscale/tailcat_*.go), which the tsnet sidecar cannot provide (tsnet requires a control server); use a tailscale endpoint instead",
             ));

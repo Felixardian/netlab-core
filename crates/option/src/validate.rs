@@ -106,6 +106,19 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         if let Some(detour) = endpoint.detour() {
             check_ref(detour, "detour", problems);
         }
+        // Tailscale derp_dialer/wireguard_dialer detours are
+        // outbound references too (protocol/tailscale/
+        // endpoint.go References + BindOutboundReference).
+        if let EndpointKind::Tailscale(tailscale) = &endpoint.kind {
+            for (what, dialer) in [
+                ("derp_dialer.detour", &tailscale.derp_dialer),
+                ("wireguard_dialer.detour", &tailscale.wireguard_dialer),
+            ] {
+                if let Some(detour) = dialer.as_ref().and_then(|d| d.detour.as_deref()) {
+                    check_ref(detour, what, problems);
+                }
+            }
+        }
     }
     let check_group =
         |group: &GroupProviders, outbounds: &[String], tag: &str, problems: &mut Vec<String>| {
@@ -369,6 +382,20 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     };
     if let Some(final_tag) = &options.dns.final_server {
         check_dns_ref(final_tag, "dns final", problems);
+    }
+    // Tailscale derp_dialer.domain_resolver is a DNS
+    // reference (protocol/tailscale/endpoint.go References).
+    for endpoint in &options.endpoints {
+        if let EndpointKind::Tailscale(tailscale) = &endpoint.kind {
+            if let Some(tag) = tailscale
+                .derp_dialer
+                .as_ref()
+                .and_then(|d| d.domain_resolver.as_ref())
+                .and_then(|r| r.server_tag())
+            {
+                check_dns_ref(tag, "derp_dialer.domain_resolver", problems);
+            }
+        }
     }
     // dns/transport_manager.go Create fakeip checks (default
     // server / multiple fakeip) run at engine startup, not

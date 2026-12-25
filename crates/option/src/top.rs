@@ -100,6 +100,7 @@ pub fn generate_schema() -> Value {
         "tor",
         "bridge",
         "cns",
+        "tailcat",
     ];
     let endpoint_types = [
         "wireguard",
@@ -2198,6 +2199,102 @@ mod tests {
         .to_string();
         assert!(err.contains("outside the server address pools"), "{err}");
     }
+    #[test]
+    fn beta5_tailscale_derp_and_tailcat_derp_servers() {
+        // Tailscale DERP fields parse (official beta.6
+        // option/tailscale.go): string and object derp_servers
+        // entries, Tag Options detour object in derp_dialer.
+        // Runtime rejection is at endpoint start (tsnet has
+        // no DERP hooks), not parse.
+        let options = parse(
+            r#"{"outbounds":[{"type":"direct","tag":"proxy"}],
+                "dns":{"servers":[{"type":"udp","tag":"dns","server":"1.1.1.1"}]},
+                "endpoints":[{"type":"tailscale","tag":"ts",
+                  "derp_servers":["derp1.example.com",
+                    {"server":"derp2.example.com","server_port":8443,
+                     "stun_port":3478,"tls":{"server_name":"derp2.example.com"}}],
+                  "disable_control_derp_servers":true,
+                  "derp_dialer":{"detour":"proxy","domain_resolver":"dns"},
+                  "wireguard_dialer":{"bind_interface":"eth0"}}]}"#,
+        )
+        .unwrap();
+        let EndpointKind::Tailscale(ts) = &options.endpoints[0].kind else {
+            panic!("tailscale endpoint");
+        };
+        assert_eq!(ts.derp_servers.len(), 2);
+        assert_eq!(ts.derp_servers[0].server, "derp1.example.com");
+        assert_eq!(ts.derp_servers[1].server_port, 8443);
+        assert_eq!(ts.derp_servers[1].stun_port, 3478);
+        assert!(ts.derp_servers[1].tls.is_some());
+        assert!(ts.disable_control_derp_servers);
+        assert_eq!(
+            ts.derp_dialer.as_ref().unwrap().detour.as_deref(),
+            Some("proxy")
+        );
+        assert!(ts.wireguard_dialer.is_some());
+
+        // derp_region alone parses; conflicts are start-time.
+        parse(
+            r#"{"endpoints":[{"type":"tailscale","tag":"ts","derp_region":5,
+                "derp_dialer":{"detour":{"tag":"ts","exit_node":"peer"}}}]}"#,
+        )
+        .unwrap();
+
+        // Unknown references in nested dialers error at parse
+        // validation (official References()).
+        let err = parse(
+            r#"{"endpoints":[{"type":"tailscale","tag":"ts","derp_region":5,
+                "wireguard_dialer":{"detour":"nope"}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("wireguard_dialer.detour"), "{err}");
+        assert!(err.contains("nope"), "{err}");
+
+        // Old derp_servers entry shape is an unknown-field
+        // error on tailscale and tailcat alike.
+        for config in [
+            r#"{"endpoints":[{"type":"tailscale","tag":"ts",
+                "derp_servers":[{"host":"derp.example.com","derp_port":443}]}]}"#,
+            r#"{"inbounds":[{"type":"tailcat","tag":"tc","private_key":"k",
+                "derp_servers":[{"host":"derp.example.com","ipv4":"1.2.3.4",
+                "cert_name":"derp.example.com"}]}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+            r#"{"outbounds":[{"type":"tailcat","tag":"tc",
+                "server_public_key":"a","server_disco_key":"b",
+                "derp_servers":[{"ipv6":"::1","derp_port":443}]}]}"#,
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains("unknown"), "{config}: {err}");
+        }
+
+        // New generic shape: tailcat inbound parses (explicit
+        // unimplemented at start), tailcat outbound errors
+        // explicitly as unimplemented, not unknown-field.
+        parse(
+            r#"{"inbounds":[{"type":"tailcat","tag":"tc","private_key":"k",
+                "derp_servers":[{"server":"derp.example.com","server_port":8443,
+                "stun_port":3478,"tls":{"enabled":true}}]}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        parse(
+            r#"{"inbounds":[{"type":"tailcat","tag":"tc","private_key":"k",
+                "derp_servers":"derp.example.com"}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let err = parse(
+            r#"{"outbounds":[{"type":"tailcat","tag":"tc",
+                "server_public_key":"a","server_disco_key":"b",
+                "derp_servers":[{"server":"derp.example.com"}]}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tailcat outbound is unimplemented"), "{err}");
+        assert!(!err.contains("unknown"), "{err}");
+    }
+
     #[test]
     fn beta5_masque_disable_capsule_context_id_and_allowed_routes() {
         // option/masque.go (beta.5+): capsule_include_context_id

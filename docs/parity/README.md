@@ -1509,3 +1509,127 @@ registered):
   payload/proposal/EAP relaxations were not reproduced
   item-by-item; real IKEv2 peer unverified. Registered
   as a residual, not claimed aligned.
+
+## Addendum 2026-12-25 (batch 4): Tailscale DERP/dialer + OpenConnect F5 SAML + Tailcat field table
+
+Scope note: the baseline stays v1.15.0-beta.4. Verified
+against official **v1.15.0-beta.6** (`option/tailscale.go`,
+`option/tailcat.go`, `option/openconnect.go`,
+`protocol/tailscale/{endpoint,tailcat_derp,environment}.go`,
+`adapter/vpn.go`, `protocol/openconnect/status.go`, and the
+pinned sing-openconnect library's `auth_form.go` /
+`gp_auth.go` / `fortinet_auth.go` / `f5_auth.go`) and reF1nd
+`347b973` (identical DERP/Tailcat option shapes; no extra
+fields). Compared for behaviour, not copied.
+
+Evaluation (benefit/cost): the five Tailscale DERP fields
+are the beta.5 way to pin a home DERP, run a private DERP
+region, drop the control DERP map, and route DERP /
+WireGuard peer traffic through a detour. Benefit of parsing
+them with the official conflict rules is config
+compatibility and precise errors; the cost is that none of
+them can be honored here (below), so a config using them
+now parses and then fails at endpoint start instead of
+failing as an unknown field — the same failure point as
+official NewEndpoint validation, with the reason named.
+F5 SAML closes the common APM deployment where password
+auth does not exist at all; cost is a browser round-trip
+through the daemon auth-challenge api (the client must
+implement cookie-mode browser auth). The Tailcat
+derp_servers rename is an upstream hard break: keeping the
+old entry shape would silently diverge from every beta.5+
+config.
+
+Tailscale DERP/dialer — implemented as parse + official
+validation + explicit start rejection (supersedes the
+batch-1 note that derp_dialer/wireguard_dialer error as
+unknown fields):
+
+- `derp_region` (int), `derp_servers` (Listable
+  DERPServerOptions: bare string or
+  `{server, server_port, stun_port, tls}`),
+  `disable_control_derp_servers` (bool), `derp_dialer` /
+  `wireguard_dialer` (nested DialerOptions; `detour`
+  accepts the Tag Options object form). Nested detours and
+  `derp_dialer.domain_resolver` are reference-checked like
+  official `References()`.
+- Official conflict rules run at endpoint start with the
+  official wording (derp_region vs derp_servers /
+  disable_control_derp_servers; derp_dialer requires
+  derp_servers under disable_control_derp_servers;
+  derp_dialer.detour requires derp_region or derp_servers;
+  wireguard_dialer.detour vs listen_port /
+  relay_server_port; missing `server` in derp_servers).
+- Every surviving field then errors explicitly, all listed
+  at once: upstream `tailscale.com/tsnet` Server has no
+  home-DERP selection (netcheck picks it), no custom DERP
+  map installation, no control-DERP suppression, and no
+  DERP/WireGuard dialer hook — `SystemDial` covers
+  control-plane dials only and explicitly not DERP or
+  WireGuard traffic. Empty dialer objects are accepted as
+  no-ops, as upstream. The sidecar start protocol carries
+  the five fields and rejects them the same way, so a
+  direct caller cannot silently ignore them either; the
+  `TS_DEBUG_USE_DERP_ADDR` debug knob was evaluated and
+  rejected as a substitute (single process-global debug
+  address, no DERP map/TLS/STUN semantics). Honoring these
+  fields requires forking the Tailscale stack (official
+  uses its sing-tailscale fork with Environment DERPDialer
+  / UDPDetour hooks); registered as a residual deviation.
+  Real tailnet unverified.
+
+OpenConnect F5 SAML — implemented:
+
+- Correction to the batch premise: GP/Fortinet SAML is
+  *not* implemented here (explicit error at prelogin /
+  login), and official sing-openconnect implements
+  GP/Fortinet browser SAML but has **no F5 SAML path** at
+  all (f5_auth.go is form/cookie only). The F5 flow
+  therefore follows the F5 APM webtop session model with
+  the official browser-challenge shape
+  (adapter.VPNBrowserRequest cookie mode), not an
+  upstream F5 implementation.
+- Detection: a redirect mentioning SAML or leaving the
+  gateway host, or an auto-submit form carrying
+  SAMLRequest/SAMLResponse / posting to a SAML or
+  cross-host action, becomes a cookie-mode browser
+  challenge (start URL = IdP redirect or the gateway page
+  itself, final URL = `/my.policy`, cookies MRHSession +
+  F5_ST). The browser result is validated (only requested
+  cookies, no duplicates, both present non-empty, final
+  URL on the gateway host) before the session cookies
+  feed the existing profile/connect/tunnel path.
+- `external_auth_disabled` rejects the SAML flow with an
+  explicit error; `password_authentication_disabled`
+  rejects a password form (SAML/cookie only). Both fields
+  were previously unimplemented-field parse errors.
+- F5/NC no longer pre-challenge for credentials before
+  probing the gateway: a password form challenges only
+  when it actually appears, so SAML-only gateways never
+  prompt for a password. GP/Fortinet/Pulse keep the
+  pre-challenge.
+- Evidence: mock TLS gateway tests in
+  `crates/endpoint/src/openconnect/flavors_form.rs`
+  (SAML redirect browser flow, external_auth_disabled,
+  password-form challenge-after-probe, result validation).
+  Mock ≠ real F5 APM/IdP; real F5 server unverified.
+  Residuals: GP/Fortinet/NC SAML still explicit errors;
+  F5 JSON-form auth still unimplemented.
+
+Tailcat field table — updated, runtime unchanged:
+
+- `derp_servers` entries are the beta.5 generic
+  DERPServerOptions (`server`/`server_port`/`stun_port`/
+  `tls`, bare-string and single-entry Listable forms
+  accepted). The old entry fields (`host`/`ipv4`/`ipv6`/
+  `derp_port`/`cert_name`) are unknown-field errors on
+  tailcat inbound, tailcat outbound and the tailscale
+  endpoint. Tailcat outbound now runs its field table
+  before the explicit unimplemented error; tailcat
+  inbound still parses and errors explicitly at start.
+  Schema outbound type list gains `tailcat`.
+- Evidence: parse tests in `crates/option/src/top.rs`
+  (`beta5_tailscale_derp_and_tailcat_derp_servers`),
+  start-validation tests in
+  `crates/endpoint/src/tailscale/mod.rs`, sidecar config
+  tests in `crates/endpoint/tsnet-go/config_test.go`.

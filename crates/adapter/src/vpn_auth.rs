@@ -52,11 +52,11 @@ pub struct VpnAuthForm {
 }
 
 /// Browser (SAML/SSO) challenge request
-/// (adapter.VPNBrowserRequest). This kernel's openconnect
-/// client does not originate browser challenges yet (SAML
-/// stays an explicit start error); the shape is carried so
-/// the api surface round-trips it and a browser response to
-/// a form challenge is rejected explicitly.
+/// (adapter.VPNBrowserRequest). The openconnect F5 flavor
+/// originates cookie-mode browser challenges for SAML/SSO
+/// gateways; GP/Fortinet/NC SAML stays an explicit error.
+/// A browser response to a form challenge (and vice versa)
+/// is rejected explicitly.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VpnBrowserRequest {
     pub url: String,

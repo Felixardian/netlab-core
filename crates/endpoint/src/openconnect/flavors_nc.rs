@@ -176,9 +176,11 @@ pub(super) async fn start_nc(
     tag: String,
     options: OpenConnectOptions,
     user_agent: String,
+    broker: Arc<AuthChallengeBroker>,
 ) -> Result<Arc<StackHandle>, CoreError> {
     let url = parse_server(&options.server)?;
-    let state = html_authenticate(&engine, &url, &tag, &options, &user_agent, "nc").await?;
+    let state =
+        html_authenticate(&engine, &url, &tag, &options, &user_agent, "nc", &broker).await?;
     let cookie_header = state.cookie_header();
     let mut http = connect_tls(&engine, &url, &tag, &options, false).await?;
     // oNCP start: HTTP-like request, then the oNCP stream

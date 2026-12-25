@@ -33,7 +33,13 @@
 //!   fork dials all three through the detour).
 //! - `system_interface`, `ssh_server` and `taildrop_directory`
 //!   are explicit start errors listing every unsupported
-//!   field at once; nothing is silently ignored.
+//!   field at once; nothing is silently ignored. The beta.5
+//!   DERP fields (`derp_region`, `derp_servers`,
+//!   `disable_control_derp_servers`, `derp_dialer`,
+//!   `wireguard_dialer`) parse with the official conflict
+//!   rules and then error the same way: tsnet has no
+//!   home-DERP/custom-DERP-map/DERP-or-WireGuard-dialer hook
+//!   (see `sidecar_config`).
 //! - Optional ABI v1 extensions (`SbTsnetPeers`,
 //!   `SbTsnetSSH`, `SbTsnetTaildropSend`, see
 //!   `crates/endpoint/tsnet-go/api.go`) back the daemon api
@@ -127,6 +133,79 @@ mod tests {
         ] {
             assert!(err.contains(want), "missing {want} in {err}");
         }
+    }
+
+    #[test]
+    fn derp_fields_conflicts_and_explicit_rejection() {
+        // Official conflict rules (protocol/tailscale/
+        // endpoint.go), then explicit unimplemented errors;
+        // every problem is listed at once.
+        let mut conflict = options();
+        conflict.derp_region = 5;
+        conflict.derp_servers = vec![common::DerpServerOptions {
+            server: "derp.example.com".into(),
+            ..Default::default()
+        }];
+        conflict.disable_control_derp_servers = true;
+        let err = sidecar_config(&conflict, None).unwrap_err().to_string();
+        for want in [
+            "`derp_region` conflicts with `derp_servers`",
+            "`derp_region` conflicts with `disable_control_derp_servers`",
+            "derp_region is unimplemented",
+            "derp_servers is unimplemented",
+            "disable_control_derp_servers is unimplemented",
+        ] {
+            assert!(err.contains(want), "missing {want} in {err}");
+        }
+
+        let mut dialers = options();
+        dialers.listen_port = 41641;
+        dialers.relay_server_port = Some(0);
+        dialers.disable_control_derp_servers = true;
+        dialers.derp_dialer = Some(common::NestedDialerOptions {
+            detour: Some("proxy".into()),
+            ..Default::default()
+        });
+        dialers.wireguard_dialer = Some(common::NestedDialerOptions {
+            detour: Some("proxy".into()),
+            ..Default::default()
+        });
+        dialers.derp_servers = vec![common::DerpServerOptions::default()];
+        let err = sidecar_config(&dialers, None).unwrap_err().to_string();
+        for want in [
+            "`wireguard_dialer.detour` conflicts with `listen_port`",
+            "`wireguard_dialer.detour` conflicts with `relay_server_port`",
+            "missing `server` in `derp_servers`",
+            "derp_dialer is unimplemented",
+            "wireguard_dialer is unimplemented",
+        ] {
+            assert!(err.contains(want), "missing {want} in {err}");
+        }
+
+        // derp_dialer without derp_servers/region rules.
+        let mut orphan = options();
+        orphan.disable_control_derp_servers = true;
+        orphan.derp_dialer = Some(common::NestedDialerOptions {
+            detour: Some("proxy".into()),
+            ..Default::default()
+        });
+        let err = sidecar_config(&orphan, None).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "`derp_dialer` requires `derp_servers` when `disable_control_derp_servers` is enabled"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains("`derp_dialer.detour` requires `derp_region` or `derp_servers`"),
+            "{err}"
+        );
+
+        // Empty dialer objects are a no-op upstream and pass.
+        let mut empty = options();
+        empty.derp_dialer = Some(common::NestedDialerOptions::default());
+        empty.wireguard_dialer = Some(common::NestedDialerOptions::default());
+        sidecar_config(&empty, None).unwrap();
     }
 
     #[test]

@@ -1,12 +1,12 @@
 use crate::*;
 pub use common::{
-    build_masque_allowed_routes, build_vpn_address_pools, Endpoint, EndpointKind,
-    IkeV2ClientEapTlsOptions, IkeV2ClientOptions, IkeV2ServerEapTlsOptions, IkeV2ServerOptions,
-    MasqueClientOptions, MasqueServerOptions, MasqueWarpOptions, OpenConnectFormEntry,
-    OpenConnectOptions, OpenVpnClientOptions, OpenVpnPushDnsServer, OpenVpnRemote,
-    OpenVpnServerOptions, OpenVpnTlsOptions, SstpClientEapTlsOptions, SstpClientOptions,
-    SstpServerEapTlsOptions, SstpServerOptions, TailscaleOptions, VpnCommon, VpnUser,
-    WireGuardOptions, WireGuardPeer,
+    build_masque_allowed_routes, build_vpn_address_pools, DerpServerOptions, Endpoint,
+    EndpointKind, IkeV2ClientEapTlsOptions, IkeV2ClientOptions, IkeV2ServerEapTlsOptions,
+    IkeV2ServerOptions, MasqueClientOptions, MasqueServerOptions, MasqueWarpOptions,
+    NestedDialerOptions, OpenConnectFormEntry, OpenConnectOptions, OpenVpnClientOptions,
+    OpenVpnPushDnsServer, OpenVpnRemote, OpenVpnServerOptions, OpenVpnTlsOptions,
+    SstpClientEapTlsOptions, SstpClientOptions, SstpServerEapTlsOptions, SstpServerOptions,
+    TailscaleOptions, VpnCommon, VpnUser, WireGuardOptions, WireGuardPeer,
 };
 use serde_json::{Map, Value};
 
