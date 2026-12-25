@@ -3075,3 +3075,122 @@ the whole cache database (official resetDB), so
 mode/selection/dns-cache state is lost with it, as
 upstream. Multiple fakeip ranges still share one
 cursor/fingerprint as registered in batch 1.
+
+Addendum 2026-12-26 (FakeIP durable lease batch 4,
+performance / compatibility acceptance; real-device
+UNVERIFIED):
+
+Compatibility acceptance (cache_fakeip_lease tests):
+an independent official-shape reader (only
+fakeip_address/fakeip_domain4/fakeip_domain6 plus
+hand-decoded fakeip_metadata, lease bucket ignored)
+agrees bidirectionally with exact metadata parts
+(prefix4/prefix6/current4/current6); dropping the
+lease bucket (older kernel) keeps mappings/cursors
+and backfills records on re-lease; an older kernel's
+official-only allocation (official buckets + metadata
+cursor) is adopted and allocation continues past its
+cursor; dropping official metadata rebuilds it from
+lease proof; legacy pre-bbolt JSON (fakeip map +
+counters, out-of-range pair dropped) migrates,
+stamps, recovers, adopts/backfills, and continues
+past the cursor; range change resets with generation
+bump, clear bumps generation and round-trips through
+recovery with exact metadata; ephemeral store takes
+no hold and commits nothing (dns wrap-reuse tests
+unchanged). Conclusion: official/old-kernel interop
+is compatible in both directions; an old kernel
+dropping fakeip_lease loses only generation/
+fingerprint/lease records, never mappings.
+
+Residual fixes in this batch: (1) Release grace is a
+monotonic deadline, so a forward wall-clock jump can
+no longer cancel the 600s post-release grace (active
+holds were already jump-proof). Lease expiry stays
+wall-clock because allocated_ms persists across
+restarts: a forward jump can expire an idle lease
+early, but only pool pressure recycles it and
+holds+grace protect connections; a backward jump
+delays expiry (safe side) and future-dated records
+are dropped/rewritten by recovery/adopt. (2) A
+mapping epoch bumps on recycle, clear, and recovery
+repair/reset (not on clean recovery); DNS hits
+recorded under an older epoch revalidate through the
+lease path and SERVFAIL if revalidation fails,
+closing the recycle-commit to in-memory-eviction
+window and the second-engine stale-table variant.
+Insert eviction no longer deletes a previous owner's
+current mapping after it remapped. (3) A lease for a
+non-primary range fails closed with a startup
+warning: the official three buckets plus one
+metadata carry exactly one range pair, and a second
+distinct range previously allocated at the shared
+cursor into space recovery then deleted as
+out-of-range. Per-range durable stores remain
+unimplemented; re-evaluate only if a real config
+needs distinct same-family ranges (ephemeral
+multi-range behavior is unchanged).
+
+Measurements (local only, NOT device numbers; debug
+profile, AMD EPYC VM, 4 vCPU, Linux 7.0; ignored
+bench fakeip_lease_bench_batch4, FAKEIP_BENCH_DIR
+selects the filesystem). tmpfs (/tmp, fsync nearly
+free): isolated lease p50 4.0ms/p95 4.4ms (200
+leases, 200 commits; 2ms window + commit), burst128
+p50 3.9ms/p95 4.5ms (10 rounds, exactly 1 commit per
+round), burst1024 p50 16.3ms/p99 27.6ms (8 commits
+per round), direct commit p50 1.3ms (1 lease) /
+1.1ms (16) / 2.4ms (128), hold acquire+release p50
+15us, full /19 pool (8189 mappings, 1.87MiB file)
+clean recovery scan p50 77ms, recycle under pool
+pressure p50 11.8ms (first pass + one O(bucket)
+scan transaction), hold during recycle p50 14us /
+p99 13.4ms (blocks only for the recycle
+transaction). btrfs on the VM disk (sync-dominated,
+~80ms per commit here): isolated p50 81ms, burst128
+p50 107ms still at 1 commit per round, burst1024
+p50 454ms/p99 982ms at 8 commits, recovery scan
+p50 82ms (CPU-bound, same as tmpfs), recycle p50
+188ms (two sync commits), hold during recycle p50
+12us/max 89ms. Deterministic page accounting (both
+filesystems): written_pages 10 (1 lease) / 10-12
+(16) / 17-19 (128) at 4096B pages, loaded_pages 9;
+apply_commit does 3 sync ops per commit on unix
+(msync dirty, msync meta, sync_all). So an isolated
+lease costs 3 syncs and ~40KiB written; a full
+128-burst costs the same 3 syncs and ~68-76KiB
+total (~0.55KiB and 3/128 syncs per lease). Recovery
+and recycle scans are O(fakeip bucket) CPU in debug
+(~9us/mapping recovery, ~1.4us/record recycle scan
+excluding commits); release-profile and Android
+numbers are UNVERIFIED.
+
+Evaluation: against the official/old batched flush
+(answer first, persist up to a flush interval
+later), the lease trades 2ms plus one sync wait on
+the allocation miss path only (hits unchanged except
+renewal/revalidation) for a zero durability window
+on answered addresses and no phantom mappings after
+a failed flush. Against hypothetical per-query sync
+commits, group commit is identical for an isolated
+query and ~128x fewer syncs (and ~73x fewer written
+bytes by the page counts above) in a full burst; the
+cost is the fixed window, bounded queue memory
+(batch 1), O(bucket) recovery/recycle scans, and
+pool-pressure SERVFAIL instead of official wrap
+reuse when no expired unreferenced lease exists.
+That trade is accepted for store_fakeip; ephemeral
+mode keeps official behavior exactly.
+
+Residuals still open: Android fsync latency/power,
+TUN DNS burst behavior, and real-device
+hold/recycle/recovery timing UNVERIFIED (device
+matrix decides whether the 2ms window or batch caps
+need tuning); per-range durable store and
+wall-clock expiry as registered above; deep
+corruption resets the whole cache database (official
+resetDB, by design); lease flags byte reserved and
+unused. Batch 1-3 residuals otherwise closed:
+ownership/recycling, startup barrier/corruption,
+eviction window, second-engine stale table,
+multi-range silent loss, grace wall-clock.

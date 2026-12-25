@@ -77,7 +77,19 @@ impl DnsRouter {
         // renews, the mapping must neither resurrect in
         // memory nor be answered (SERVFAIL, client
         // re-resolves into the cleared state).
-        let (hit, renewal_due, epoch) = {
+        // Batch 4 mapping epoch: a hit inserted under an
+        // older epoch may name an address a recycle,
+        // clear, or recovery repair has since reassigned
+        // or dropped (the in-memory eviction normally
+        // happens when the new owner inserts, but a
+        // cancelled ack or a second engine sharing the
+        // cache leaves this table stale). Such a hit
+        // revalidates through the lease path, exactly
+        // like a renewal-due hit, except that a failed
+        // revalidation SERVFAILs instead of answering a
+        // possibly-recycled address.
+        let mapping_epoch = self.ctx().cache_fakeip_mapping_epoch();
+        let (hit, renewal_due, epoch_stale, epoch) = {
             let state = self.dns_state.fakeip.lock().unwrap();
             (
                 state
@@ -85,6 +97,9 @@ impl DnsRouter {
                     .get(&(domain.to_string(), question.qtype))
                     .copied(),
                 state.lease_renewal_due(domain, question.qtype),
+                mapping_epoch.is_some_and(|current| {
+                    state.lease_epoch_stale(domain, question.qtype, current)
+                }),
                 state.epoch,
             )
         };
@@ -97,7 +112,7 @@ impl DnsRouter {
             }
         };
         let ip = match hit {
-            Some(ip) if renewal_due => {
+            Some(ip) if renewal_due || epoch_stale => {
                 // Renew the durable lease (adopt rewrites
                 // allocated_ms) so an actively resolved
                 // domain never expires / is never recycled.
@@ -107,18 +122,40 @@ impl DnsRouter {
                     .await
                 {
                     Some(Ok(leased)) => {
+                        let current_epoch = self.ctx().cache_fakeip_mapping_epoch().unwrap_or(0);
                         if !self
                             .dns_state
                             .fakeip
                             .lock()
                             .unwrap()
-                            .insert_leased_if_epoch(domain, question.qtype, leased, network, epoch)
+                            .insert_leased_if_epoch(
+                                domain,
+                                question.qtype,
+                                leased,
+                                network,
+                                epoch,
+                                current_epoch,
+                            )
                         {
                             return Ok(query.response_to(2));
                         }
                         leased
                     }
                     Some(Err(error)) => {
+                        if epoch_stale {
+                            // The address may have been
+                            // recycled to another domain;
+                            // answering the hit could strand
+                            // the client on a mapping whose
+                            // hold then fails. SERVFAIL and
+                            // let the client re-resolve.
+                            self.log_tagged(
+                                common::LogLevel::Warn,
+                                "dns",
+                                format!("fakeip lease revalidation for {domain} failed: {error}"),
+                            );
+                            return Ok(query.response_to(2));
+                        }
                         // The mapping is still persisted;
                         // answering the hit is not answering
                         // an unpersisted address. Log and
@@ -157,12 +194,20 @@ impl DnsRouter {
                     .await
                 {
                     Some(Ok(ip)) => {
+                        let current_epoch = self.ctx().cache_fakeip_mapping_epoch().unwrap_or(0);
                         if !self
                             .dns_state
                             .fakeip
                             .lock()
                             .unwrap()
-                            .insert_leased_if_epoch(domain, question.qtype, ip, network, epoch)
+                            .insert_leased_if_epoch(
+                                domain,
+                                question.qtype,
+                                ip,
+                                network,
+                                epoch,
+                                current_epoch,
+                            )
                         {
                             return Ok(query.response_to(2));
                         }

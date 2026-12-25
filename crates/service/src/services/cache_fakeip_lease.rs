@@ -129,8 +129,36 @@
 //   corrupt / future-dated lease record instead of
 //   leaving it unrenewable and unrecyclable forever.
 //
-// Cost accounting (batch 4 measures on device; nothing
-// here claims to be faster): group commit trades a
+// Batch 4 (performance / compatibility acceptance)
+// closes three registered residuals with small fixes
+// and measures the rest (docs/parity addendum):
+//
+// - Release grace is a monotonic deadline, not wall
+//   clock: a forward wall-clock jump can still expire
+//   a lease early (persisted allocated_ms must be wall
+//   time to survive restarts), but it can no longer
+//   also cancel the 600s post-release grace that
+//   protects a client reconnecting from a cached
+//   answer; active holds were already jump-proof.
+// - A mapping epoch bumps whenever persisted mappings
+//   are recycled, cleared, or dropped/reset by
+//   recovery repair. The DNS layer records the epoch
+//   at insert and revalidates a hit through the lease
+//   path once the epoch has moved, closing the
+//   recycle-commit -> in-memory-eviction window (and
+//   the second-engine stale-table variant) instead of
+//   answering a recycled address until renewal.
+// - A lease whose range is not the durable store's
+//   configured range for its family fails closed:
+//   the official three buckets + one metadata carry
+//   exactly one range pair, so a second distinct
+//   range previously allocated into shared-cursor
+//   space that recovery then deleted as out-of-range.
+//   Ephemeral mode is unchanged (official wrap).
+//
+// Cost accounting (batch 4 measures locally, Android
+// UNVERIFIED; nothing here claims to be faster):
+// group commit trades a
 // fixed 2ms collection window plus one fsync wait on
 // the query path for at most one transaction per 128
 // allocations instead of one per allocation (write
@@ -166,7 +194,10 @@ pub(crate) const LEASE_RELEASE_GRACE_MS: u64 = 600_000;
 #[derive(Default)]
 pub(crate) struct OwnershipEntry {
     pub(crate) refs: u32,
-    pub(crate) last_release_ms: u64,
+    /// Monotonic release-grace deadline (batch 4):
+    /// wall-clock jumps must not shorten the grace.
+    /// None while referenced (or never released).
+    pub(crate) grace_until: Option<Instant>,
 }
 
 pub(crate) type OwnershipRegistry = Arc<Mutex<HashMap<std::net::IpAddr, OwnershipEntry>>>;
@@ -194,7 +225,8 @@ impl Drop for FakeIpLeaseHold {
             if let Some(entry) = registry.get_mut(&self.ip) {
                 entry.refs = entry.refs.saturating_sub(1);
                 if entry.refs == 0 {
-                    entry.last_release_ms = now_ms();
+                    entry.grace_until =
+                        Some(Instant::now() + Duration::from_millis(LEASE_RELEASE_GRACE_MS));
                 }
             }
         }
@@ -292,6 +324,11 @@ pub(crate) struct LeaseQueue {
     full_notify: Arc<tokio::sync::Notify>,
     /// Committed batches (evidence for tests/metrics).
     commits: AtomicU64,
+    /// Mapping epoch (batch 4): bumps when persisted
+    /// mappings are recycled, cleared, or dropped by
+    /// recovery repair, so DNS in-memory tables can
+    /// revalidate hits recorded under an older epoch.
+    mapping_epoch: AtomicU64,
     /// Active-connection ownership (batch 2): refcount
     /// per fake address. Lock order: ownership ->
     /// commit -> state; the recycle pass holds it across
@@ -313,6 +350,7 @@ impl LeaseQueue {
             state: Mutex::new(LeaseQueueState::default()),
             full_notify: Arc::new(tokio::sync::Notify::new()),
             commits: AtomicU64::new(0),
+            mapping_epoch: AtomicU64::new(0),
             ownership: Arc::new(Mutex::new(HashMap::new())),
             barrier: Mutex::new(BarrierState {
                 ready: false,
@@ -496,6 +534,21 @@ impl CacheFile {
     /// barrier is open (evidence for tests/metrics).
     pub fn fakeip_recovery_ready(&self) -> bool {
         self.fakeip_lease.barrier.lock().unwrap().ready
+    }
+
+    /// Current mapping epoch (batch 4): the DNS layer
+    /// records it when a leased mapping is inserted and
+    /// revalidates the hit through the lease path when
+    /// it has moved (recycle/clear/recovery repair may
+    /// have reassigned or dropped the address).
+    pub fn fakeip_mapping_epoch(&self) -> u64 {
+        self.fakeip_lease.mapping_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump_fakeip_mapping_epoch(&self) {
+        self.fakeip_lease
+            .mapping_epoch
+            .fetch_add(1, Ordering::SeqCst);
     }
 
     /// Acquire an active-connection hold on the lease
@@ -910,12 +963,21 @@ impl CacheFile {
             .collect();
         let second = {
             let mut ownership = queue.ownership.lock().unwrap();
-            let now = now_ms();
+            let now = Instant::now();
             ownership.retain(|_, entry| {
-                entry.refs > 0 || entry.last_release_ms.saturating_add(LEASE_RELEASE_GRACE_MS) > now
+                entry.refs > 0 || entry.grace_until.is_none_or(|until| until > now)
             });
             self.commit_lease_batch_pass(&retry, Some(&ownership), epoch)
         };
+        if second
+            .iter()
+            .any(|result| matches!(result, LeaseOne::Ack(Ok(_))))
+        {
+            // Batch 4: a recycled address invalidates
+            // in-memory hits for its old owner; bump once
+            // per batch so those hits revalidate.
+            self.bump_fakeip_mapping_epoch();
+        }
         for (&index, result) in exhausted.iter().zip(second) {
             results[index] = match result {
                 LeaseOne::Ack(ack) => ack,
@@ -1032,6 +1094,38 @@ impl CacheFile {
             };
             let mut results: Vec<LeaseOne> = Vec::with_capacity(batch.len());
             for request in &batch {
+                // Batch 4: the durable store carries one
+                // range pair (official metadata shape). A
+                // lease for a different range of the same
+                // family (second fakeip server) previously
+                // allocated at the shared cursor in that
+                // range and recovery then deleted it as
+                // out-of-range; fail closed explicitly
+                // instead. Ephemeral mode never reaches
+                // here and keeps official wrap behavior.
+                let configured = if request.v6 {
+                    state.fakeip_range6
+                } else {
+                    state.fakeip_range4
+                };
+                let normalized = |base: u128, prefix: u32, bits: u32| {
+                    let host_bits = bits.saturating_sub(prefix);
+                    let network = if host_bits >= 128 {
+                        0
+                    } else {
+                        base & !((1u128 << host_bits) - 1)
+                    };
+                    (network, prefix)
+                };
+                if configured.map(|(base, prefix)| normalized(base, prefix, request.bits))
+                    != Some(normalized(request.base, request.prefix, request.bits))
+                {
+                    results.push(LeaseOne::Ack(Err(format!(
+                        "fakeip range /{} is not the durable store range for its family; multiple distinct fakeip ranges share one durable store, refusing allocation",
+                        request.prefix
+                    ))));
+                    continue;
+                }
                 results.push(Self::lease_one(
                     tx,
                     request,
@@ -1302,9 +1396,10 @@ impl CacheFile {
                 _ => continue,
             };
             if let Some(entry) = ownership.get(&ip) {
-                if entry.refs > 0
-                    || entry.last_release_ms.saturating_add(LEASE_RELEASE_GRACE_MS) > now_ms
-                {
+                // Grace is a monotonic deadline (batch 4):
+                // a forward wall-clock jump that expires
+                // the lease early must not also cancel it.
+                if entry.refs > 0 || entry.grace_until.is_none_or(|until| until > Instant::now()) {
                     continue;
                 }
             }
@@ -1846,7 +1941,7 @@ mod tests {
     fn pass_release_grace(cache: &CacheFile, ip: std::net::IpAddr) {
         let mut ownership = cache.fakeip_lease.ownership.lock().unwrap();
         if let Some(entry) = ownership.get_mut(&ip) {
-            entry.last_release_ms = now_ms().saturating_sub(LEASE_RELEASE_GRACE_MS + 1);
+            entry.grace_until = Some(Instant::now());
         }
     }
 
@@ -2629,6 +2724,785 @@ mod tests {
                 .unwrap()
                 .to_string(),
             "198.18.0.3"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Batch 4: compatibility acceptance ----
+
+    /// Independent official-shape reader: only the three
+    /// official buckets, metadata hand-decoded as four
+    /// length-prefixed parts (adapter/fakeip_metadata.go
+    /// shape), never touching fakeip_lease. This is what
+    /// an official/older kernel sees in our database.
+    fn official_reader(cache: &CacheFile) -> (HashMap<String, String>, Vec<Vec<u8>>) {
+        let mut map = HashMap::new();
+        for (bucket, suffix) in [(BUCKET_FAKEIP_DOMAIN4, "4"), (BUCKET_FAKEIP_DOMAIN6, "6")] {
+            let entries = cache
+                .with_db(|db| {
+                    let mut entries = Vec::new();
+                    db.for_each_path(&[bucket], &mut |key, is_bucket, value| {
+                        if !is_bucket {
+                            entries.push((key.to_vec(), value.to_vec()));
+                        }
+                        true
+                    })?;
+                    Ok(entries)
+                })
+                .unwrap_or_default();
+            for (domain, address) in entries {
+                // Reverse direction must agree.
+                let owner = get_raw(cache, BUCKET_FAKEIP, &address).expect("reverse index");
+                assert_eq!(owner, domain, "official index directions disagree");
+                let ip: std::net::IpAddr = if address.len() == 4 {
+                    std::net::Ipv4Addr::from(<[u8; 4]>::try_from(address.as_slice()).unwrap())
+                        .into()
+                } else {
+                    std::net::Ipv6Addr::from(<[u8; 16]>::try_from(address.as_slice()).unwrap())
+                        .into()
+                };
+                map.insert(
+                    format!("{}#{suffix}", String::from_utf8(domain).unwrap()),
+                    ip.to_string(),
+                );
+            }
+        }
+        let raw =
+            get_raw(cache, BUCKET_FAKEIP, KEY_FAKEIP_METADATA).expect("official metadata present");
+        let mut parts = Vec::new();
+        let mut pos = 0;
+        for _ in 0..4 {
+            let len = u16::from_be_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            parts.push(raw[pos..pos + len].to_vec());
+            pos += len;
+        }
+        assert_eq!(pos, raw.len(), "metadata has trailing bytes");
+        (map, parts)
+    }
+
+    #[tokio::test]
+    async fn compat_official_shape_lease_bucket_dropped_and_old_kernel_write() {
+        let (cache, dir) = test_cache("compat-official");
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        cache
+            .lease_fakeip("b.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        cache
+            .lease_fakeip(
+                "a.example",
+                28,
+                0xfd00_0000_0000_0000_0000_0000_0000_0000,
+                64,
+                128,
+            )
+            .await
+            .unwrap();
+        // Official reader (lease bucket ignored) sees
+        // both directions and exact metadata shape:
+        // prefix4, prefix6, current4, current6.
+        let (map, parts) = official_reader(&cache);
+        assert_eq!(map.len(), 3);
+        assert_eq!(map["a.example#4"], "198.18.0.2");
+        assert_eq!(map["b.example#4"], "198.18.0.3");
+        assert_eq!(map["a.example#6"], "fd00::2");
+        assert_eq!(parts[0], vec![198, 18, 0, 0, 15]);
+        assert_eq!(parts[1].len(), 17);
+        assert_eq!(parts[1][0], 0xfd);
+        assert_eq!(parts[1][16], 64);
+        assert_eq!(parts[2], vec![198, 18, 0, 3]);
+        assert_eq!(parts[3].len(), 16);
+        assert_eq!(parts[3][15], 2);
+
+        // An older kernel drops the unknown lease bucket:
+        // mappings/cursors survive, records backfill.
+        cache
+            .transact(|tx, _state| tx.delete_bucket_path(&[BUCKET_FAKEIP_LEASE]))
+            .unwrap()
+            .unwrap();
+        let (map, next4, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 3);
+        assert_eq!(next4, 3);
+        assert_eq!(cache.lease_meta().unwrap().generation, 1);
+        let adopted = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        assert_eq!(adopted.to_string(), "198.18.0.2");
+        assert!(get_raw(&cache, BUCKET_FAKEIP_LEASE, &[198, 18, 0, 2]).is_some());
+
+        // An older kernel then allocates writing only the
+        // official buckets + metadata cursor: the lease
+        // kernel adopts it and continues past its cursor,
+        // never reusing the address.
+        cache
+            .transact(|tx, state| {
+                put_fakeip(tx, "198.18.0.4".parse().unwrap(), "old.example")?;
+                state.fakeip_next4 = 4;
+                let metadata = CacheFile::fakeip_metadata_bytes(state);
+                tx.put_path(&[BUCKET_FAKEIP], KEY_FAKEIP_METADATA, &metadata)?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        let (map, next4, _) = cache.load_fakeip();
+        assert_eq!(map["old.example#4"], "198.18.0.4");
+        assert_eq!(next4, 4);
+        assert_eq!(
+            cache
+                .lease_fakeip("old.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.4"
+        );
+        assert_eq!(
+            cache
+                .lease_fakeip("new.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.5"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compat_metadata_dropped_rebuilt_from_lease_proof() {
+        let (cache, dir) = test_cache("compat-metadata-drop");
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        let generation = cache.lease_meta().unwrap().generation;
+        // Official metadata lost, lease bucket intact:
+        // recovery rebuilds the exact official shape.
+        delete_raw(&cache, BUCKET_FAKEIP, KEY_FAKEIP_METADATA);
+        let (map, next4, _) = cache.load_fakeip();
+        assert_eq!(map["a.example#4"], "198.18.0.2");
+        assert_eq!(next4, 2);
+        assert_eq!(cache.lease_meta().unwrap().generation, generation);
+        let (official_map, parts) = official_reader(&cache);
+        assert_eq!(official_map, map);
+        assert_eq!(parts[0], vec![198, 18, 0, 0, 15]);
+        assert_eq!(parts[2], vec![198, 18, 0, 2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compat_legacy_json_roundtrip() {
+        // Pre-bbolt JSON cache.db from the old kernel:
+        // fakeip map + counters migrate, stamp, recover,
+        // adopt/backfill, and continue past the cursor.
+        // An out-of-range legacy pair is dropped, never
+        // answered.
+        let dir = std::env::temp_dir().join(format!(
+            "netlab-fakeip-legacy-json-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        std::fs::write(
+            &path,
+            br#"{"version":1,"namespaces":{"":{"mode":"global","fakeip":{"old.example#4":"198.18.0.2","dual.example#6":"fd00::2","stray.example#4":"10.0.0.2"},"fakeip_next4":2,"fakeip_next6":"2"}}}"#,
+        )
+        .unwrap();
+        let logger = Arc::new(common::Logger::new(true, None, None, false, false).unwrap());
+        let cache = Arc::new(
+            CacheFile::open(
+                path.to_string_lossy().into_owned(),
+                String::new(),
+                true,
+                false,
+                false,
+                Duration::from_secs(60),
+                0,
+                Duration::ZERO,
+                logger,
+            )
+            .unwrap(),
+        );
+        cache.set_fakeip_ranges(
+            Some((0xc612_0000, 15)),
+            Some((0xfd00_0000_0000_0000_0000_0000_0000_0000, 64)),
+        );
+        cache.stamp_migrated_fakeip();
+        let (map, next4, next6) = cache.load_fakeip();
+        assert_eq!(map.len(), 2, "{map:?}");
+        assert_eq!(map["old.example#4"], "198.18.0.2");
+        assert_eq!(map["dual.example#6"], "fd00::2");
+        assert_eq!((next4, next6), (2, 2));
+        assert_eq!(
+            cache
+                .lease_fakeip("old.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.2"
+        );
+        assert!(get_raw(&cache, BUCKET_FAKEIP_LEASE, &[198, 18, 0, 2]).is_some());
+        assert_eq!(
+            cache
+                .lease_fakeip("new.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.3"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compat_range_change_and_clear_roundtrip() {
+        let (cache, dir) = test_cache("compat-range-clear");
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        // Range change: proved reset, generation bumps,
+        // allocation restarts in the new range.
+        cache.set_fakeip_ranges(Some((0xc614_0000, 15)), None);
+        let (map, _, _) = cache.load_fakeip();
+        assert!(map.is_empty());
+        assert_eq!(cache.lease_meta().unwrap().generation, 2);
+        assert_eq!(
+            cache
+                .lease_fakeip("a.example", 1, 0xc614_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.20.0.2"
+        );
+        // Clear: generation bumps, mapping epoch bumps,
+        // lease works immediately (reset stamps lease
+        // meta) and after a recovery round-trip the
+        // official metadata is rebuilt in exact shape.
+        let epoch = cache.fakeip_mapping_epoch();
+        cache.clear_fakeip();
+        assert!(cache.fakeip_mapping_epoch() > epoch);
+        assert_eq!(cache.lease_meta().unwrap().generation, 3);
+        assert_eq!(
+            cache
+                .lease_fakeip("a.example", 1, 0xc614_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.20.0.2"
+        );
+        let (map, next4, _) = cache.load_fakeip();
+        assert_eq!(map["a.example#4"], "198.20.0.2");
+        assert_eq!(next4, 2);
+        let (_, parts) = official_reader(&cache);
+        assert_eq!(parts[0], vec![198, 20, 0, 0, 15]);
+        assert!(parts[1].is_empty(), "no v6 range configured");
+        assert_eq!(parts[2], vec![198, 20, 0, 2]);
+        assert!(parts[3].is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compat_non_primary_range_fails_closed() {
+        // Batch 4 residual fix: a second distinct range
+        // cannot be represented in the durable store;
+        // its leases SERVFAIL explicitly instead of
+        // allocating space recovery deletes, and the
+        // primary range is undisturbed.
+        let (cache, dir) = test_cache("compat-non-primary");
+        let ip = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        let epoch = cache.fakeip_mapping_epoch();
+        let err = cache
+            .lease_fakeip("b.example", 1, 0xc614_0000, 15, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not the durable store range"), "{err}");
+        // Even adopting an existing domain through the
+        // non-primary range refuses (it must not delete
+        // or flip the primary mapping).
+        assert!(cache
+            .lease_fakeip("a.example", 1, 0xc614_0000, 15, 32)
+            .await
+            .is_err());
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["a.example#4"], ip.to_string());
+        assert_eq!(cache.fakeip_mapping_epoch(), epoch);
+        assert_eq!(
+            cache
+                .lease_fakeip("b.example", 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap()
+                .to_string(),
+            "198.18.0.3"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mapping_epoch_bumps_on_recycle_and_repair_not_clean() {
+        let (cache, dir) = test_cache("mapping-epoch");
+        cache.set_fakeip_ranges(Some((0xc612_0000, 30)), None);
+        cache.load_fakeip();
+        let ip = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .unwrap();
+        // Clean recovery: no bump (in-memory tables stay
+        // valid, no revalidation storm on restart).
+        let epoch = cache.fakeip_mapping_epoch();
+        cache.load_fakeip();
+        assert_eq!(cache.fakeip_mapping_epoch(), epoch);
+        // Repair recovery (dangling index dropped): bump.
+        put_raw(
+            &cache,
+            BUCKET_FAKEIP_DOMAIN4,
+            b"dangling.example",
+            &[198, 18, 0, 9],
+        );
+        cache.load_fakeip();
+        assert!(cache.fakeip_mapping_epoch() > epoch);
+        // Recycle: bump, so a stale in-memory hit for the
+        // old owner revalidates instead of answering the
+        // reassigned address.
+        let epoch = cache.fakeip_mapping_epoch();
+        age_lease(&cache, ip, adapter::FAKEIP_LEASE_TTL_MS + 1, 0);
+        assert_eq!(
+            cache
+                .lease_fakeip("b.example", 1, 0xc612_0000, 30, 32)
+                .await
+                .unwrap(),
+            ip
+        );
+        assert!(cache.fakeip_mapping_epoch() > epoch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_store_takes_no_hold_and_commits_nothing() {
+        // store_fakeip off: hold is None (ephemeral wrap
+        // allocation in the dns layer is unchanged, see
+        // dns fakeip_allocation_wraps_inside_range_and_evicts).
+        let dir = std::env::temp_dir().join(format!(
+            "netlab-fakeip-ephemeral-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = Arc::new(common::Logger::new(true, None, None, false, false).unwrap());
+        let cache = CacheFile::open(
+            dir.join("cache.db").to_string_lossy().into_owned(),
+            String::new(),
+            false,
+            false,
+            false,
+            Duration::from_secs(60),
+            0,
+            Duration::ZERO,
+            logger,
+        )
+        .unwrap();
+        assert!(cache
+            .hold_fakeip("198.18.0.2".parse().unwrap(), "a.example")
+            .unwrap()
+            .is_none());
+        assert_eq!(cache.lease_commits(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Batch 4: deterministic performance structure ----
+    // (measured numbers: ignored bench below + parity
+    // ledger; these assertions pin the structure the
+    // numbers rely on, without wall-clock thresholds.)
+
+    #[tokio::test]
+    async fn perf_group_commit_counts_and_hold_free() {
+        let (cache, dir) = test_cache("perf-structure");
+        // 128 distinct leases enqueued together: exactly
+        // one group commit (one apply+sync sequence).
+        let mut receivers = Vec::new();
+        for i in 0..LEASE_BATCH_MAX {
+            let (receiver, _, _) = cache
+                .enqueue_lease(request(&format!("burst{i}.example")))
+                .unwrap();
+            receivers.push(receiver);
+        }
+        let commits = cache.lease_commits();
+        cache.drive_lease_queue_blocking();
+        for receiver in receivers {
+            receiver.await.unwrap().unwrap();
+        }
+        assert_eq!(cache.lease_commits() - commits, 1);
+        let burst_stats = cache.last_commit_stats().expect("burst commit stats");
+        // Isolated leases: one commit each (the 2ms
+        // window buys nothing without a burst; stated
+        // cost, identical sync count to per-query sync).
+        let commits = cache.lease_commits();
+        for i in 0..3 {
+            cache
+                .lease_fakeip(&format!("iso{i}.example"), 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap();
+        }
+        assert_eq!(cache.lease_commits() - commits, 3);
+        let single_stats = cache.last_commit_stats().expect("single commit stats");
+        // Write amplification structure: a 128-lease
+        // commit writes far less than 128 single commits
+        // (generous bound; measured pages in the ledger).
+        assert!(
+            burst_stats.written_pages < single_stats.written_pages * 16,
+            "burst128 wrote {} pages, single wrote {}",
+            burst_stats.written_pages,
+            single_stats.written_pages
+        );
+        // Hold acquire/release: no commit, no fsync.
+        let commits = cache.lease_commits();
+        let ip = "198.18.0.2".parse().unwrap();
+        for _ in 0..16 {
+            let hold = cache.hold_fakeip(ip, "burst0.example").unwrap();
+            assert!(hold.is_some());
+            drop(hold);
+        }
+        assert_eq!(cache.lease_commits(), commits);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perf_recycle_scan_once_per_batch() {
+        // Exhausted batch: first pass + exactly one
+        // recycle transaction (one O(lease-bucket) scan
+        // serves the whole batch, not one per request).
+        let (cache, dir) = test_cache("perf-recycle-once");
+        cache.set_fakeip_ranges(Some((0xc612_0000, 29)), None);
+        cache.load_fakeip();
+        let fill: Vec<LeaseRequest> = (0..5)
+            .map(|i| LeaseRequest {
+                domain: format!("h{i}.example"),
+                v6: false,
+                base: 0xc612_0000,
+                prefix: 29,
+                bits: 32,
+            })
+            .collect();
+        let ips: Vec<std::net::IpAddr> = cache
+            .commit_lease_batch(&fill, cache.fakeip_barrier_epoch())
+            .into_iter()
+            .map(|ack| ack.unwrap())
+            .collect();
+        for ip in &ips[..2] {
+            age_lease(&cache, *ip, adapter::FAKEIP_LEASE_TTL_MS + 1, 0);
+        }
+        let commits = cache.lease_commits();
+        let batch: Vec<LeaseRequest> = (0..3)
+            .map(|i| LeaseRequest {
+                domain: format!("n{i}.example"),
+                v6: false,
+                base: 0xc612_0000,
+                prefix: 29,
+                bits: 32,
+            })
+            .collect();
+        let results = cache.commit_lease_batch(&batch, cache.fakeip_barrier_epoch());
+        assert!(results[0].is_ok() && results[1].is_ok() && results[2].is_err());
+        assert_eq!(cache.lease_commits() - commits, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Batch 4 measurement bench (ignored) ----
+    // Run: cargo test -p sing-box-service --lib
+    //   fakeip_lease_bench_batch4 -- --ignored --nocapture
+    // FAKEIP_BENCH_DIR places cache.db on a chosen
+    // filesystem (default: temp_dir, often tmpfs where
+    // fsync is nearly free; numbers must be reported
+    // with the environment, never as device numbers).
+
+    fn bench_percentiles(mut samples: Vec<Duration>) -> (Duration, Duration, Duration, Duration) {
+        samples.sort();
+        let at = |q: f64| samples[((samples.len() as f64 * q) as usize).min(samples.len() - 1)];
+        (at(0.50), at(0.95), at(0.99), *samples.last().unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "batch4 measurement; run explicitly with --ignored --nocapture"]
+    async fn fakeip_lease_bench_batch4() {
+        let base_dir = std::env::var("FAKEIP_BENCH_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let dir = base_dir.join(format!(
+            "netlab-fakeip-bench-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = Arc::new(common::Logger::new(true, None, None, false, false).unwrap());
+        let cache = Arc::new(
+            CacheFile::open(
+                dir.join("cache.db").to_string_lossy().into_owned(),
+                String::new(),
+                true,
+                false,
+                false,
+                Duration::from_secs(60),
+                0,
+                Duration::ZERO,
+                logger,
+            )
+            .unwrap(),
+        );
+        cache.set_fakeip_ranges(Some((0xc612_0000, 15)), None);
+        cache.load_fakeip();
+        println!("BENCH dir={}", dir.display());
+
+        // Isolated leases (2ms window + one commit each).
+        let mut samples = Vec::new();
+        let commits = cache.lease_commits();
+        for i in 0..200 {
+            let start = Instant::now();
+            cache
+                .lease_fakeip(&format!("iso{i}.example"), 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap();
+            samples.push(start.elapsed());
+        }
+        let (p50, p95, p99, max) = bench_percentiles(samples);
+        println!(
+            "BENCH isolated n=200 commits={} p50={p50:?} p95={p95:?} p99={p99:?} max={max:?}",
+            cache.lease_commits() - commits
+        );
+
+        // Bursts: concurrent lease_fakeip, per-waiter
+        // latency from spawn, commits per round.
+        for (burst, rounds) in [(128usize, 10usize), (1024, 3)] {
+            let mut samples = Vec::new();
+            let mut round_commits = Vec::new();
+            for round in 0..rounds {
+                let commits = cache.lease_commits();
+                let mut joins = Vec::new();
+                for i in 0..burst {
+                    let cache = cache.clone();
+                    joins.push(tokio::spawn(async move {
+                        let start = Instant::now();
+                        cache
+                            .lease_fakeip(
+                                &format!("burst{burst}-{round}-{i}.example"),
+                                1,
+                                0xc612_0000,
+                                15,
+                                32,
+                            )
+                            .await
+                            .unwrap();
+                        start.elapsed()
+                    }));
+                }
+                for join in joins {
+                    samples.push(join.await.unwrap());
+                }
+                round_commits.push(cache.lease_commits() - commits);
+            }
+            let (p50, p95, p99, max) = bench_percentiles(samples);
+            println!(
+                "BENCH burst{burst} rounds={rounds} commits_per_round={round_commits:?} p50={p50:?} p95={p95:?} p99={p99:?} max={max:?}"
+            );
+        }
+
+        // Direct commit (no window): batch size vs pages
+        // written / duration. Sync ops per commit are a
+        // code constant (apply_commit: msync dirty +
+        // msync meta + sync_all on unix).
+        for size in [1usize, 16, 128] {
+            let mut durations = Vec::new();
+            let mut written = Vec::new();
+            let mut loaded = Vec::new();
+            for round in 0..5 {
+                let batch: Vec<LeaseRequest> = (0..size)
+                    .map(|i| request(&format!("direct{size}-{round}-{i}.example")))
+                    .collect();
+                let start = Instant::now();
+                let results = cache.commit_lease_batch(&batch, cache.fakeip_barrier_epoch());
+                durations.push(start.elapsed());
+                assert!(results.iter().all(|r| r.is_ok()));
+                let stats = cache.last_commit_stats().unwrap();
+                written.push(stats.written_pages);
+                loaded.push(stats.loaded_pages);
+            }
+            let (p50, _, _, max) = bench_percentiles(durations);
+            println!(
+                "BENCH direct_commit size={size} p50={p50:?} max={max:?} written_pages={written:?} loaded_pages={loaded:?} file_bytes={}",
+                std::fs::metadata(dir.join("cache.db")).unwrap().len()
+            );
+        }
+
+        // Hold acquire/release, uncontended.
+        let ip = cache
+            .lease_fakeip("held.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..10_000 {
+            let start = Instant::now();
+            let hold = cache.hold_fakeip(ip, "held.example").unwrap();
+            drop(hold);
+            samples.push(start.elapsed());
+        }
+        let (p50, p95, p99, max) = bench_percentiles(samples);
+        println!("BENCH hold_uncontended n=10000 p50={p50:?} p95={p95:?} p99={p99:?} max={max:?}");
+
+        // Full-bucket costs on a fresh /19 pool (8189
+        // usable): fill, clean recovery scan, recycle
+        // scan, hold latency during recycle commits.
+        let dir2 = dir.join("full");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let logger = Arc::new(common::Logger::new(true, None, None, false, false).unwrap());
+        let full = Arc::new(
+            CacheFile::open(
+                dir2.join("cache.db").to_string_lossy().into_owned(),
+                String::new(),
+                true,
+                false,
+                false,
+                Duration::from_secs(60),
+                0,
+                Duration::ZERO,
+                logger,
+            )
+            .unwrap(),
+        );
+        full.set_fakeip_ranges(Some((0xc612_0000, 19)), None);
+        full.load_fakeip();
+        let fill_start = Instant::now();
+        let mut filled = 0usize;
+        while filled < 8189 {
+            let size = (8189 - filled).min(LEASE_BATCH_MAX);
+            let batch: Vec<LeaseRequest> = (0..size)
+                .map(|i| LeaseRequest {
+                    domain: format!("full{}.example", filled + i),
+                    v6: false,
+                    base: 0xc612_0000,
+                    prefix: 19,
+                    bits: 32,
+                })
+                .collect();
+            let results = full.commit_lease_batch(&batch, full.fakeip_barrier_epoch());
+            assert!(results.iter().all(|r| r.is_ok()));
+            filled += size;
+        }
+        println!(
+            "BENCH full_fill n=8189 elapsed={:?} file_bytes={}",
+            fill_start.elapsed(),
+            std::fs::metadata(dir2.join("cache.db")).unwrap().len()
+        );
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let (map, _, _) = full.load_fakeip();
+            assert_eq!(map.len(), 8189);
+            samples.push(start.elapsed());
+        }
+        let (p50, _, _, max) = bench_percentiles(samples);
+        println!("BENCH recovery_clean_scan n=8189 p50={p50:?} max={max:?}");
+        // Age every lease past expiry in one transaction,
+        // except keep full0 fresh for hold contention.
+        full.transact(|tx, _state| {
+            let mut entries = Vec::new();
+            tx.for_each_path(&[BUCKET_FAKEIP_LEASE], &mut |key, is_bucket, value| {
+                if !is_bucket && key != LEASE_META_KEY {
+                    entries.push((key.to_vec(), value.to_vec()));
+                }
+                true
+            })?;
+            for (address, data) in entries {
+                let record = decode_lease_record(&data).unwrap();
+                if record.domain == "full0.example" {
+                    continue;
+                }
+                tx.put_path(
+                    &[BUCKET_FAKEIP_LEASE],
+                    &address,
+                    &lease_record(
+                        record.generation,
+                        record.fingerprint,
+                        now_ms().saturating_sub(adapter::FAKEIP_LEASE_TTL_MS + 1),
+                        &record.domain,
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let mut samples = Vec::new();
+        for i in 0..20 {
+            let batch = vec![LeaseRequest {
+                domain: format!("recycle{i}.example"),
+                v6: false,
+                base: 0xc612_0000,
+                prefix: 19,
+                bits: 32,
+            }];
+            let start = Instant::now();
+            let results = full.commit_lease_batch(&batch, full.fakeip_barrier_epoch());
+            samples.push(start.elapsed());
+            assert!(results[0].is_ok(), "{:?}", results[0]);
+        }
+        let (p50, p95, _, max) = bench_percentiles(samples);
+        println!("BENCH recycle_full_scan n=8189 p50={p50:?} p95={p95:?} max={max:?}");
+        // Hold latency while another thread recycles:
+        // acquisition blocks only for the recycle
+        // transaction (ownership lock), never a commit
+        // of its own.
+        let held_ip: std::net::IpAddr = "198.18.0.2".parse().unwrap();
+        let recycle_done = Arc::new(AtomicBool::new(false));
+        let recycler = {
+            let full = full.clone();
+            let recycle_done = recycle_done.clone();
+            std::thread::spawn(move || {
+                for i in 0..20 {
+                    let batch = vec![LeaseRequest {
+                        domain: format!("recycle-bg{i}.example"),
+                        v6: false,
+                        base: 0xc612_0000,
+                        prefix: 19,
+                        bits: 32,
+                    }];
+                    let results = full.commit_lease_batch(&batch, full.fakeip_barrier_epoch());
+                    assert!(results[0].is_ok());
+                }
+                recycle_done.store(true, Ordering::SeqCst);
+            })
+        };
+        // Sample for the recycler's whole run: a fixed
+        // count finishes before contention starts on a
+        // slow-sync filesystem.
+        let mut samples = Vec::new();
+        while !recycle_done.load(Ordering::SeqCst) && samples.len() < 200_000 {
+            let start = Instant::now();
+            let hold = full.hold_fakeip(held_ip, "full0.example").unwrap();
+            assert!(hold.is_some());
+            drop(hold);
+            samples.push(start.elapsed());
+        }
+        recycler.join().unwrap();
+        let hold_samples = samples.len();
+        let (p50, p95, p99, max) = bench_percentiles(samples);
+        println!(
+            "BENCH hold_during_recycle n={hold_samples} p50={p50:?} p95={p95:?} p99={p99:?} max={max:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

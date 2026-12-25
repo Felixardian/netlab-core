@@ -218,6 +218,23 @@ pub struct DhcpState {
     pub error: Option<String>,
 }
 
+/// Per-mapping durable-lease clock: when this process
+/// last leased/renewed the mapping (a hit past the
+/// half-TTL threshold re-leases; adopt renews the
+/// persisted lease, so an actively resolved domain
+/// never expires and is never recycled; None = renewal
+/// due on next hit, a restored mapping whose persisted
+/// age is unknown to this process), plus the cache
+/// mapping epoch at insert (batch 4: a hit recorded
+/// under an older epoch revalidates through the lease
+/// path, because a recycle/clear/recovery repair may
+/// have reassigned or dropped the address since).
+#[derive(Clone, Copy)]
+pub struct FakeIpLeaseClock {
+    pub renewed: Option<Instant>,
+    pub mapping_epoch: u64,
+}
+
 #[derive(Default)]
 pub struct FakeIpState {
     /// Keyed by (domain, qtype): a domain's A and AAAA fake
@@ -225,16 +242,10 @@ pub struct FakeIpState {
     /// the other and churn allocations).
     pub by_domain: HashMap<(String, u16), IpAddr>,
     pub by_ip: HashMap<IpAddr, String>,
-    /// Durable-lease renewal clock per mapping (batch 2
-    /// ownership): when this process last leased/renewed
-    /// or restored the mapping. A hit past the half-TTL
-    /// threshold re-leases (adopt renews the persisted
-    /// lease) so an actively resolved domain never
-    /// expires and is never recycled. Only durable
+    /// Durable-lease clock per mapping (batch 2
+    /// ownership, batch 4 mapping epoch). Only durable
     /// (leased/restored) mappings are tracked.
-    /// None = renewal due on next hit (restored mapping
-    /// whose persisted age is unknown to this process).
-    pub lease_renewed: HashMap<(String, u16), Option<Instant>>,
+    pub lease_renewed: HashMap<(String, u16), FakeIpLeaseClock>,
     pub next4: u32,
     pub next6: u128,
     /// Flush epoch (batch 3 clear race): bumped by
@@ -252,6 +263,25 @@ impl FakeIpState {
         if let Some(ip) = self.by_domain.remove(key) {
             if self.by_ip.get(&ip).map(|d| d == &key.0).unwrap_or(false) {
                 self.by_ip.remove(&ip);
+            }
+        }
+    }
+
+    /// Evict the previous owner of `ip` when a new owner
+    /// inserts (wrap reuse / recycled lease). Batch 4:
+    /// if the previous owner has already remapped to a
+    /// different address (epoch-stale revalidation), its
+    /// current mapping must survive; only the stale
+    /// reverse entry for `ip` is dropped.
+    fn evict_previous_owner(&mut self, ip: IpAddr, qtype: u16, new_key: &(String, u16)) {
+        if let Some(previous) = self.by_ip.get(&ip).cloned() {
+            let previous_key = (previous, qtype);
+            if previous_key != *new_key {
+                if self.by_domain.get(&previous_key) == Some(&ip) {
+                    self.evict(&previous_key);
+                } else {
+                    self.by_ip.remove(&ip);
+                }
             }
         }
     }
@@ -335,12 +365,7 @@ impl FakeIpState {
             IpAddr::V6(Ipv6Addr::from(value))
         };
         // Wrapped/reused address: evict its previous owner.
-        if let Some(previous) = self.by_ip.get(&ip).cloned() {
-            let previous_key = (previous, qtype);
-            if previous_key != key {
-                self.evict(&previous_key);
-            }
-        }
+        self.evict_previous_owner(ip, qtype, &key);
         self.by_domain.insert(key.clone(), ip);
         self.by_ip.insert(ip, key.0.clone());
         (ip, true)
@@ -351,12 +376,28 @@ impl FakeIpState {
     /// transaction; this only mirrors it for hits and
     /// reverse lookup). A stale in-memory owner of the
     /// same address is evicted, like wrap reuse.
-    pub fn insert_leased(&mut self, domain: &str, qtype: u16, ip: IpAddr, network: u128) {
+    pub fn insert_leased(
+        &mut self,
+        domain: &str,
+        qtype: u16,
+        ip: IpAddr,
+        network: u128,
+        mapping_epoch: u64,
+    ) {
         let key = (domain.trim_end_matches('.').to_string(), qtype);
-        if let Some(previous) = self.by_ip.get(&ip).cloned() {
-            let previous_key = (previous, qtype);
-            if previous_key != key {
-                self.evict(&previous_key);
+        self.evict_previous_owner(ip, qtype, &key);
+        // Remapped domain (revalidation allocated a new
+        // address): drop its stale reverse entry so the
+        // old address no longer reverse-maps here.
+        if let Some(old_ip) = self.by_domain.get(&key).copied() {
+            if old_ip != ip
+                && self
+                    .by_ip
+                    .get(&old_ip)
+                    .map(|d| d == &key.0)
+                    .unwrap_or(false)
+            {
+                self.by_ip.remove(&old_ip);
             }
         }
         let value = match ip {
@@ -371,7 +412,13 @@ impl FakeIpState {
         }
         self.by_domain.insert(key.clone(), ip);
         self.by_ip.insert(ip, key.0.clone());
-        self.lease_renewed.insert(key, Some(Instant::now()));
+        self.lease_renewed.insert(
+            key,
+            FakeIpLeaseClock {
+                renewed: Some(Instant::now()),
+                mapping_epoch,
+            },
+        );
     }
 
     /// insert_leased only if no flush happened since
@@ -385,12 +432,26 @@ impl FakeIpState {
         ip: IpAddr,
         network: u128,
         epoch: u64,
+        mapping_epoch: u64,
     ) -> bool {
         if self.epoch != epoch {
             return false;
         }
-        self.insert_leased(domain, qtype, ip, network);
+        self.insert_leased(domain, qtype, ip, network, mapping_epoch);
         true
+    }
+
+    /// Whether this mapping was inserted under an older
+    /// cache mapping epoch than `current` (batch 4): a
+    /// recycle/clear/recovery repair since then may
+    /// have reassigned or dropped its address, so a hit
+    /// must revalidate through the lease path instead
+    /// of answering the possibly-recycled address.
+    /// Ephemeral (untracked) mappings never revalidate.
+    pub fn lease_epoch_stale(&self, domain: &str, qtype: u16, current: u64) -> bool {
+        self.lease_renewed
+            .get(&(domain.trim_end_matches('.').to_string(), qtype))
+            .is_some_and(|clock| clock.mapping_epoch < current)
     }
 
     /// Whether a hit on this mapping should renew its
@@ -399,7 +460,7 @@ impl FakeIpState {
     pub fn lease_renewal_due(&self, domain: &str, qtype: u16) -> bool {
         self.lease_renewed
             .get(&(domain.trim_end_matches('.').to_string(), qtype))
-            .is_some_and(|renewed| match renewed {
+            .is_some_and(|clock| match clock.renewed {
                 None => true,
                 Some(renewed) => {
                     renewed.elapsed() >= Duration::from_millis(adapter::FAKEIP_LEASE_RENEW_AFTER_MS)
@@ -411,9 +472,21 @@ impl FakeIpState {
     /// trip (renewal failed / no durable store): retry
     /// at the next threshold instead of every query.
     pub fn mark_lease_renewed(&mut self, domain: &str, qtype: u16) {
+        // Keep the recorded mapping epoch: a failed
+        // renewal must not mark a stale-epoch mapping
+        // current (batch 4 revalidation still applies).
+        let key = (domain.trim_end_matches('.').to_string(), qtype);
+        let mapping_epoch = self
+            .lease_renewed
+            .get(&key)
+            .map(|clock| clock.mapping_epoch)
+            .unwrap_or(0);
         self.lease_renewed.insert(
-            (domain.trim_end_matches('.').to_string(), qtype),
-            Some(Instant::now()),
+            key,
+            FakeIpLeaseClock {
+                renewed: Some(Instant::now()),
+                mapping_epoch,
+            },
         );
     }
 }

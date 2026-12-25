@@ -187,6 +187,11 @@ impl ServiceManager {
         let mut fakeip_range4 = None;
         let mut fakeip_range6 = None;
         let mut fakeip_tags: Vec<String> = Vec::new();
+        // Batch 4: distinct ranges per family beyond the
+        // first cannot be represented in the durable
+        // store (one official metadata range pair);
+        // collected for the startup warning below.
+        let mut fakeip_range_conflicts: Vec<String> = Vec::new();
         for server in &self.options.dns.servers {
             if let common::DnsServerKind::FakeIp {
                 inet4_range,
@@ -194,6 +199,33 @@ impl ServiceManager {
             } = &server.kind
             {
                 fakeip_tags.push(server.tag.clone());
+                for (range, chosen, v6) in [
+                    (inet4_range, fakeip_range4, false),
+                    (inet6_range, fakeip_range6, true),
+                ] {
+                    if let (Some(range), Some(chosen)) = (range, chosen) {
+                        // Normalized network compare, matching
+                        // the lease-time range check.
+                        let normalized = |(base, prefix): (u128, u32), v6: bool| {
+                            let bits = if v6 { 128 } else { 32 };
+                            let host_bits = bits - prefix.min(bits);
+                            let network = if host_bits >= 128 {
+                                0
+                            } else {
+                                base & !((1u128 << host_bits) - 1)
+                            };
+                            (network, prefix)
+                        };
+                        let parsed = common::parse_cidr(range)
+                            .map(|(base, prefix, v6)| normalized((base, prefix), v6));
+                        let chosen_normalized = normalized(chosen, v6);
+                        if parsed != Some(chosen_normalized)
+                            && !fakeip_range_conflicts.contains(range)
+                        {
+                            fakeip_range_conflicts.push(range.clone());
+                        }
+                    }
+                }
                 if fakeip_range4.is_none() {
                     fakeip_range4 = inet4_range
                         .as_deref()
@@ -242,6 +274,18 @@ impl ServiceManager {
                     "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
                 );
             }
+        } else if !fakeip_range_conflicts.is_empty() {
+            // Batch 4: leases for a non-primary range
+            // fail closed (SERVFAIL) rather than allocate
+            // into shared-cursor space recovery deletes.
+            self.log_tagged(
+                LogLevel::Warn,
+                "cache-file",
+                format!(
+                    "fakeip: multiple distinct ranges configured; the durable store carries one range pair, leases for {} will fail; align the fakeip server ranges",
+                    fakeip_range_conflicts.join(", ")
+                ),
+            );
         }
         // experimental/cachefile/cache.go New: default path
         // cache.db, buffer_size 0 -> 1MiB, store_rdrc

@@ -80,21 +80,70 @@ fn fakeip_lease_renewal_due_after_half_ttl() {
     let mut state = FakeIpState::default();
     let base = u32::from(Ipv4Addr::new(198, 18, 0, 0)) as u128;
     let ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
-    state.insert_leased("a.test", TYPE_A, ip, base);
+    state.insert_leased("a.test", TYPE_A, ip, base, 7);
     assert!(!state.lease_renewal_due("a.test", TYPE_A));
+    // Batch 4 mapping epoch: current at insert, stale
+    // once the cache epoch moves (recycle/clear/repair).
+    assert!(!state.lease_epoch_stale("a.test", TYPE_A, 7));
+    assert!(state.lease_epoch_stale("a.test", TYPE_A, 8));
+    // A failed renewal keeps the recorded epoch, so the
+    // stale hit still revalidates next time.
+    state.mark_lease_renewed("a.test", TYPE_A);
+    assert!(state.lease_epoch_stale("a.test", TYPE_A, 8));
     // Restored mapping: renewal due on first hit.
-    state
-        .lease_renewed
-        .insert(("a.test".to_string(), TYPE_A), None);
+    state.lease_renewed.insert(
+        ("a.test".to_string(), TYPE_A),
+        FakeIpLeaseClock {
+            renewed: None,
+            mapping_epoch: 0,
+        },
+    );
     assert!(state.lease_renewal_due("a.test", TYPE_A));
     state.mark_lease_renewed("a.test", TYPE_A);
     assert!(!state.lease_renewal_due("a.test", TYPE_A));
-    // Ephemeral allocation: untracked, never due.
+    // Ephemeral allocation: untracked, never due and
+    // never epoch-stale (official wrap behavior).
     state.allocate("b.test", TYPE_A, base, 15, 32);
     assert!(!state.lease_renewal_due("b.test", TYPE_A));
+    assert!(!state.lease_epoch_stale("b.test", TYPE_A, u64::MAX));
     // Eviction (recycled owner) drops the clock.
     state.evict(&("a.test".to_string(), TYPE_A));
     assert!(!state.lease_renewal_due("a.test", TYPE_A));
+}
+
+#[test]
+fn fakeip_insert_leased_remap_keeps_current_mapping() {
+    // Batch 4 epoch revalidation sequence: a.example's
+    // address is recycled to b.example; a revalidates
+    // and remaps to a new address, then b inserts the
+    // recycled address. Neither insert may delete the
+    // other domain's current mapping or leave a stale
+    // reverse entry.
+    let mut state = FakeIpState::default();
+    let base = u32::from(Ipv4Addr::new(198, 18, 0, 0)) as u128;
+    let recycled = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
+    let remapped = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 9));
+    state.insert_leased("a.test", TYPE_A, recycled, base, 0);
+    state.insert_leased("a.test", TYPE_A, remapped, base, 1);
+    assert_eq!(state.by_ip.get(&recycled), None);
+    assert_eq!(
+        state.by_ip.get(&remapped).map(String::as_str),
+        Some("a.test")
+    );
+    state.insert_leased("b.test", TYPE_A, recycled, base, 1);
+    assert_eq!(
+        state.by_domain.get(&("a.test".to_string(), TYPE_A)),
+        Some(&remapped)
+    );
+    assert_eq!(
+        state.by_domain.get(&("b.test".to_string(), TYPE_A)),
+        Some(&recycled)
+    );
+    assert_eq!(
+        state.by_ip.get(&recycled).map(String::as_str),
+        Some("b.test")
+    );
+    assert!(!state.lease_epoch_stale("a.test", TYPE_A, 1));
 }
 
 #[test]
@@ -1120,6 +1169,7 @@ fn fakeip_flush_epoch_blocks_resurrection_and_restore_keeps_leased() {
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
             base,
             epoch,
+            0,
         ));
         assert!(state.by_domain.is_empty());
         // Current-epoch insert works.
@@ -1130,7 +1180,10 @@ fn fakeip_flush_epoch_blocks_resurrection_and_restore_keeps_leased() {
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)),
             base,
             current,
+            3,
         ));
+        assert!(!state.lease_epoch_stale("a.test", TYPE_A, 3));
+        assert!(state.lease_epoch_stale("a.test", TYPE_A, 4));
     }
     // Restore snapshot naming a different address for
     // a.test must not overwrite the leased mapping.

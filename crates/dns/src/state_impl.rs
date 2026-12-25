@@ -339,7 +339,18 @@ impl DnsState {
                 // it rewrites allocated_ms only when due.
                 // One group-committed adopt per restored
                 // domain, then the clock runs normally.
-                state.lease_renewed.insert(key, None);
+                // Mapping epoch 0: renewal is already due
+                // on first hit, and any recycle/clear
+                // since restore bumps the cache epoch
+                // past 0, so the hit revalidates either
+                // way (batch 4).
+                state.lease_renewed.insert(
+                    key,
+                    FakeIpLeaseClock {
+                        renewed: None,
+                        mapping_epoch: 0,
+                    },
+                );
             }
         }
         state.next4 = state.next4.max(next4);

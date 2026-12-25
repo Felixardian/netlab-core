@@ -131,6 +131,9 @@ impl CacheFile {
         }
         match self.recover_fakeip_once() {
             Ok(report) => {
+                if report.repaired() {
+                    self.bump_fakeip_mapping_epoch();
+                }
                 self.log_fakeip_recovery(&report, None);
                 self.finish_fakeip_barrier(epoch, Ok(()));
                 (report.map, report.next4, report.next6)
@@ -145,6 +148,9 @@ impl CacheFile {
                 let _ = self.transact(|_tx, _state| Ok(()));
                 match self.recover_fakeip_once() {
                     Ok(report) => {
+                        // Deep-corruption reset dropped every
+                        // mapping, repaired or not.
+                        self.bump_fakeip_mapping_epoch();
                         self.log_fakeip_recovery(&report, Some(&error));
                         self.finish_fakeip_barrier(epoch, Ok(()));
                         (report.map, report.next4, report.next6)
@@ -177,12 +183,7 @@ impl CacheFile {
     }
 
     fn log_fakeip_recovery(&self, report: &FakeIpRecoveryReport, deep_corruption: Option<&str>) {
-        let repaired = report.reset_reason.is_some()
-            || report.dropped_index > 0
-            || report.dropped_out_of_range > 0
-            || report.dropped_records > 0
-            || report.cursor_clamped
-            || deep_corruption.is_some();
+        let repaired = report.repaired() || deep_corruption.is_some();
         let message = format!(
             "fakeip recovery: kept={} legacy_recordless={} dropped_index={} dropped_out_of_range={} dropped_records={} generation={} cursor4={} cursor6={} cursor_clamped={} reset={:?} deep_corruption={:?}",
             report.kept,
@@ -679,7 +680,10 @@ impl CacheFile {
         let _flush_guard = self.flush_lock.lock().unwrap();
         let epoch = self.begin_fakeip_barrier("clear");
         match self.reset_fakeip_storage() {
-            Ok(()) => self.finish_fakeip_barrier(epoch, Ok(())),
+            Ok(()) => {
+                self.bump_fakeip_mapping_epoch();
+                self.finish_fakeip_barrier(epoch, Ok(()))
+            }
             Err(error) => {
                 self.logger.log_tagged(
                     LogLevel::Error,
@@ -694,6 +698,19 @@ impl CacheFile {
 
 /// Batch 3 recovery outcome/report (counts only, no
 /// domain names: the log line is the registration).
+impl FakeIpRecoveryReport {
+    /// Whether recovery changed persisted mappings
+    /// (repair/reset): in-memory tables recorded under
+    /// an older mapping epoch must revalidate (batch 4).
+    pub(crate) fn repaired(&self) -> bool {
+        self.reset_reason.is_some()
+            || self.dropped_index > 0
+            || self.dropped_out_of_range > 0
+            || self.dropped_records > 0
+            || self.cursor_clamped
+    }
+}
+
 pub(crate) struct FakeIpRecoveryReport {
     pub(crate) map: HashMap<String, String>,
     pub(crate) next4: u32,

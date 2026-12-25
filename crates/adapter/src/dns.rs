@@ -220,6 +220,17 @@ pub trait DnsContext: Send + Sync {
     ) -> BoxFuture<'a, Option<Result<IpAddr, CoreError>>> {
         Box::pin(async { None })
     }
+    /// Durable fakeip mapping epoch (lease batch 4):
+    /// bumps when persisted mappings are recycled,
+    /// cleared, or dropped by recovery repair. The DNS
+    /// layer records it at insert; a hit recorded under
+    /// an older epoch revalidates through
+    /// cache_lease_fakeip instead of answering an
+    /// address that may have been reassigned. `None` =
+    /// no durable store (ephemeral, never revalidates).
+    fn cache_fakeip_mapping_epoch(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Durable FakeIP lease lifetime (batch 2 ownership): a

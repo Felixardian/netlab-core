@@ -351,6 +351,12 @@ impl adapter::DnsContext for Engine {
         }
     }
 
+    fn cache_fakeip_mapping_epoch(&self) -> Option<u64> {
+        self.cache_file()
+            .filter(|cache| cache.store_fakeip)
+            .map(|cache| cache.fakeip_mapping_epoch())
+    }
+
     fn cache_lease_fakeip<'a>(
         &'a self,
         domain: &'a str,
