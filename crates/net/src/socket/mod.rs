@@ -50,11 +50,10 @@ mod listen;
 #[allow(unused_imports)]
 use listen::*;
 pub use listen::{
-    apply_udp_socket_buffer, apply_udp_socket_buffer_to, bind_tcp_listener,
-    bind_tcp_listener_str, bind_tcp_listener_str_with_options, bind_udp, bind_udp_exact,
-    bind_udp_exact_std, bind_udp_listener, bind_udp_listener_host,
-    bind_udp_listener_host_with_options, bind_udp_std, protect_std_udp, udp_socket_buffers,
-    UdpSocketBuffers, UDP_SOCKET_BUFFER_SIZE,
+    apply_udp_socket_buffer, apply_udp_socket_buffer_to, bind_tcp_listener, bind_tcp_listener_str,
+    bind_tcp_listener_str_with_options, bind_udp, bind_udp_exact, bind_udp_exact_std,
+    bind_udp_listener, bind_udp_listener_host, bind_udp_listener_host_with_options, bind_udp_std,
+    protect_std_udp, udp_socket_buffers, UdpSocketBuffers, UDP_SOCKET_BUFFER_SIZE,
 };
 mod tproxy;
 #[allow(unused_imports)]
@@ -374,5 +373,61 @@ mod tests {
             }
             assert_eq!(received, payloads, "disable_gso={disable_gso}");
         }
+    }
+
+    #[tokio::test]
+    async fn udp_factory_sockets_request_8mib_buffers() {
+        // Detail batch 5: every factory UDP socket (listener
+        // and egress) requests the official 8 MiB per
+        // direction, best-effort. The kernel may clamp to
+        // rmem_max/wmem_max (unprivileged Linux/Android) or
+        // report twice the accounting value, so assert the
+        // readback is observable and never below a plain
+        // socket's default, not an exact grant.
+        let plain = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let plain_buffers = udp_socket_buffers(&plain);
+        let listener = bind_udp_listener("127.0.0.1:0".parse().unwrap(), &DialerOptions::default())
+            .await
+            .unwrap();
+        let egress = bind_udp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        for (name, socket) in [("listener", &listener), ("egress", &egress)] {
+            let buffers = udp_socket_buffers(socket);
+            // BSD/darwin request the official maxsockbuf
+            // fraction instead of the full 8 MiB.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            assert_eq!(buffers.requested, UDP_SOCKET_BUFFER_SIZE, "{name}");
+            assert!(buffers.requested > 0, "{name} requested");
+            let recv = buffers.recv.expect("recv readback");
+            let send = buffers.send.expect("send readback");
+            assert!(recv > 0 && send > 0, "{name}: {buffers:?}");
+            if let Some(plain_recv) = plain_buffers.recv {
+                assert!(
+                    recv >= plain_recv,
+                    "{name} recv {recv} < plain {plain_recv}"
+                );
+            }
+            if let Some(plain_send) = plain_buffers.send {
+                assert!(
+                    send >= plain_send,
+                    "{name} send {send} < plain {plain_send}"
+                );
+            }
+        }
+        // Loopback datagram still flows factory-to-factory.
+        let destination = listener.local_addr().unwrap();
+        egress.send_to(b"ping", destination).await.unwrap();
+        let mut buf = [0u8; 16];
+        let (n, source) =
+            tokio::time::timeout(Duration::from_secs(2), listener.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        listener.send_to(b"pong", source).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), egress.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"pong");
     }
 }

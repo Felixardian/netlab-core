@@ -2166,3 +2166,105 @@ has no engine hook yet (node kept process-lifetime;
 close_idle implemented unwired), DialerOptions socket
 fields not applied to DERP/disco sockets (detour +
 domain_resolver honored).
+
+## Addendum 2026-12-25 (detail batch 5, UDP socket buffers
+8 MiB; real-device UNVERIFIED, no speed claim without
+measurement):
+
+Audit before the change (13b6dcc): no SO_RCVBUF/SO_SNDBUF
+anywhere in the tree; every UDP socket ran on OS defaults
+(Linux/Android rmem_default/wmem_default, commonly
+~208 KiB-1 MiB). Creation points: the central factory in
+crates/net/src/socket/{listen,tproxy}.rs (bind_udp/
+bind_udp_std egress — outbound UDP relay flows, DNS,
+QUIC/Hysteria2/TUIC clients, WireGuard/tailcat endpoints,
+shadowsocks relay, engine packet leaf, openvpn/ikev2/
+openconnect/masque clients, cloudflared, xhttp/QUIC
+transports, NTP; bind_udp_exact(_std) — realm, portmap;
+bind_udp_listener(_host) — socks/mixed/QUIC inbound
+listeners, ikev2/openvpn/masque servers, resolved, DERP
+STUN; bind_tproxy_udp + writeback), plus bypasses:
+openconnect Juniper ESP data socket, tailscale loopback
+FramedPacketConn, ICMP ping socket, and short-lived probe
+sockets (ikev2 local-address, cert-challenge route, ffi
+port-free check). TUN itself is a packet device, not a
+UDP socket; its egress goes through the factory.
+
+Reference comparison: official sing-box v1.15.0-beta.4
+constant/network.go UDPSocketBufferSize = 8 << 20, applied
+per direction by sing common/control/socket_buffer.go
+UDPSocketBuffer on the DefaultDialer dial+listen control
+chain (common/dialer/default.go) and on inbound UDP
+listeners (common/listener/listener_udp.go ListenUDP/
+ListenPacket, tproxy included). sing
+common/control/socket_buffer_linux.go tries
+SO_RCVBUFFORCE/SO_SNDBUFFORCE first and falls back to the
+plain options; socket_buffer_unix.go/windows.go set the
+plain options; all errors ignored (best-effort, never
+fails a dial/bind). BSD/darwin request
+kern.ipc.maxsockbuf*2048/2304 instead
+(common/listener/socket_buffer_bsd.go) because xnu
+sbreserve() rejects oversized requests with ENOBUFS
+rather than clamping. FlClash delegates to the mihomo
+core, which sets no SO_RCVBUF/SO_SNDBUF (searched
+MetaCubeX/mihomo: zero hits) and runs on OS defaults.
+honk (doc/en/design/outbound.md) requests 8 MiB each way
+on marked UDP sockets and additionally raises the sysctl
+maxima at startup — that sysctl write is NOT adopted
+here: an Android app process cannot, and silently
+rewriting host tuning from a kernel library is out of
+scope; the clamp is accepted and made observable instead.
+
+Change: net::apply_udp_socket_buffer(fd) in
+crates/net/src/socket/listen.rs, official semantics
+(8 MiB per direction, Linux/Android BUFFORCE-then-plain,
+BSD/darwin maxsockbuf fraction, errors ignored), wired
+into every factory path above plus tproxy writeback and
+the Juniper ESP bypass socket. Granted values are read
+back via getsockopt (net::udp_socket_buffers /
+UdpSocketBuffers) so clamping is observable rather than
+silent. Deliberately not enlarged: probe sockets (no
+data plane), the ICMP ping socket (low rate, shared),
+the tailscale 127.0.0.1 loopback conn (no kernel queue
+loss to absorb), and test sockets. Windows is a
+registered no-op (no winsock fd path in this crate;
+official sets the options there). setsockopt_i32 widened
+from Linux/Android-only to unix so darwin/BSD requests
+actually execute. Note: the bulk of this batch's code
+landed inside parallel commit 819b1d6 (swept up by that
+line's commit); the behaviour test and this addendum are
+the detail-batch-5 commit proper.
+
+Rationality (evaluated, not measured): the size is a
+queue cap, not an allocation — kernel memory is consumed
+only by datagrams actually queued (skb accounting, Linux
+reports twice the accounting value on readback), so an
+idle socket costs nothing extra; the benefit is burst
+absorption (QUIC/WireGuard/UDP relay) instead of silent
+kernel drops when the receive loop is briefly behind.
+Worst case is real: many per-flow egress sockets under a
+flood could each queue up to the granted cap in kernel
+memory (bounded by traffic actually sent to us, flow
+idle timeouts, and userspace byte budgets; official and
+honk accept the same bound). On unprivileged
+Android/Linux the plain request clamps to
+net.core.rmem_max/wmem_max (BUFFORCE needs
+CAP_NET_ADMIN), so the effective grant on the target
+device may be well under 8 MiB — readback exposes it,
+device value UNVERIFIED. CPU/power: two extra setsockopt
++ two getsockopt per socket creation, no per-packet
+cost; fewer drops should mean fewer retransmits, not
+claimed without measurement. Complexity: one helper at
+the existing factory chokepoint instead of per-protocol
+tuning.
+
+Evidence: crates/net/src/socket/mod.rs test
+udp_factory_sockets_request_8mib_buffers (listener +
+egress readback observable, requested 8 MiB on
+Linux/Android, granted never below a plain socket's
+default despite clamping, factory-to-factory loopback
+ping/pong intact); existing UDP/QUIC/WireGuard suites in
+CI. Residuals: Android grant value and all real-device
+behaviour UNVERIFIED; Windows no-op deviation above;
+no throughput/drop improvement claimed without
+measurement.
