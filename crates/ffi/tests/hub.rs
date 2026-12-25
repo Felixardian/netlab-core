@@ -144,22 +144,30 @@ fn hub_hello_and_protocol_errors() {
         .iter()
         .map(|m| m.as_str().unwrap())
         .collect();
-    // 89 former sbffi_* functions + 12 hub-native methods
-    // (core.hello, events.watch/unwatch, tun.adoptFd,
-    // tun.releaseFd, service.logs, service.fetchViaOutbound,
-    // service.fetchRouted, service.memoryStats,
-    // service.clearMemoryCaches, service.trimMemory,
-    // service.tailscaleStatus).
-    assert_eq!(methods.len(), 101, "{methods:?}");
+    // Advertised methods only: the 16 removed-processing
+    // stubs dispatch but are not advertised (see
+    // UNADVERTISED_REMOVED_METHODS). Hub-native additions
+    // include service.tailscaleStatus and service.stunTest.
+    assert_eq!(methods.len(), 86, "{methods:?}");
+    for removed in [
+        "config.describeModule",
+        "service.mitmGenerateCa",
+        "service.processingStatus",
+        "ui.generateCaptureCa",
+        "ui.stopCapture",
+    ] {
+        assert!(!methods.contains(&removed), "{removed} still advertised");
+    }
     for expected in [
         "service.create",
         "service.fetchRouted",
         "service.memoryStats",
         "service.clearMemoryCaches",
         "service.trimMemory",
-        "service.tailscaleStatus",
         "service.fetchViaOutbound",
         "service.urlTest",
+        "service.stunTest",
+        "service.tailscaleStatus",
         "ui.addConfigNodes",
         "warpTask.register",
         "events.watch",

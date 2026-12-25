@@ -207,6 +207,23 @@ Params are snake_case; `service`/`task` are handle ids.
 Byte payloads travel base64 (`data_base64`,
 `public_key_der_base64`).
 
+The removed-processing rows below (`config.describeModule`,
+`config.modulePanels`, `config.modules`,
+`config.needsMitmCa`, `service.mitmGenerateCa`,
+`service.notifyScriptEvent`, `service.processingStatus`,
+`service.runScriptTask`, `service.setMitmCa`,
+`service.setProcessingDirectory`,
+`ui.describeProfileModule`,
+`ui.describeProfileModulePanels`, `ui.generateCaptureCa`,
+`ui.readCaptureStatus`, `ui.setScriptNotificationHandler`,
+`ui.stopCapture`) are kept in this table only as the shim
+ABI mapping: `core.hello` no longer advertises them.
+Dispatch still accepts them with their REMOVED-error /
+inert / inactive-shape behaviour so old hosts fail
+explicitly instead of `method_not_found`.
+`ui.removeRetiredCaptureOptions` is not in that set; it is
+a working migration transform and stays advertised.
+
 | Method | Params | Result | Former C function |
 | --- | --- | --- | --- |
 | `config.check` | `config` | {} | `sbffi_check_config` |

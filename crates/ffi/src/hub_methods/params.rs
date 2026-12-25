@@ -829,3 +829,48 @@ mod stun_test_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod removed_advertisement_tests {
+    use super::*;
+
+    /// The removed-processing stubs are no longer
+    /// advertised in `core.hello`, but `dispatch` still
+    /// accepts them (shim ABI / explicit REMOVED errors,
+    /// not `method_not_found`). The working migration
+    /// transform `ui.removeRetiredCaptureOptions` stays
+    /// advertised.
+    #[test]
+    fn removed_processing_methods_not_advertised_but_still_dispatch() {
+        let ctx = CallCtx::default();
+        let hello = dispatch("core.hello", &json!({}), &ctx).expect("core.hello");
+        let methods: Vec<&str> = hello["methods"]
+            .as_array()
+            .expect("methods array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for method in UNADVERTISED_REMOVED_METHODS {
+            assert!(
+                !methods.contains(method),
+                "{method} must not be advertised: {methods:?}"
+            );
+        }
+        assert!(
+            methods.contains(&"ui.removeRetiredCaptureOptions"),
+            "working migration transform stays advertised"
+        );
+        // Still dispatched with the explicit removal error.
+        let error = dispatch("config.describeModule", &json!({}), &ctx)
+            .expect_err("removed stub must error");
+        assert_ne!(error.kind, "method_not_found");
+        assert!(error.message.contains("removed"), "{}", error.message);
+        // Inactive status shape still answers.
+        let status = dispatch("service.processingStatus", &json!({"service": 0}), &ctx)
+            .expect("processingStatus inactive shape");
+        assert!(
+            status.as_str().unwrap().contains("\"active\":false"),
+            "{status}"
+        );
+    }
+}
