@@ -371,3 +371,157 @@ impl adapter::DnsContext for Engine {
         })
     }
 }
+
+/// Durable FakeIP lease ownership (batch 2): a stream /
+/// packet conn carrying the lease hold for its session
+/// lifetime, so the address is never recycled under an
+/// active connection.
+struct FakeIpHoldStream {
+    inner: BoxStream,
+    _hold: adapter::FakeIpHold,
+}
+
+impl tokio::io::AsyncRead for FakeIpHoldStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for FakeIpHoldStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.inner.as_mut().poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+struct FakeIpHoldPacket {
+    inner: PacketConn,
+    _hold: adapter::FakeIpHold,
+}
+
+impl adapter::PacketConnection for FakeIpHoldPacket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        self.inner.send_to(payload, dst)
+    }
+
+    fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        self.inner.recv_from()
+    }
+
+    fn send_batch<'a>(
+        &'a self,
+        packets: &'a [(UdpAddr, Vec<u8>)],
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        self.inner.send_batch(packets)
+    }
+
+    fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
+        self.inner.try_recv_from()
+    }
+
+    fn recv_batch<'a>(
+        &'a self,
+        max: usize,
+    ) -> adapter::BoxFuture<'a, Result<Vec<(UdpAddr, Vec<u8>)>, CoreError>> {
+        self.inner.recv_batch(max)
+    }
+}
+
+impl Engine {
+    /// Acquire the durable-lease hold for a reverse-
+    /// mapped fake address (batch 2 ownership). `Ok(None)`
+    /// when no durable store is configured; `Err` when
+    /// the persisted mapping changed under the lookup.
+    pub(crate) fn fakeip_hold(
+        &self,
+        ip: IpAddr,
+        domain: &str,
+    ) -> Result<Option<adapter::FakeIpHold>, CoreError> {
+        let Some(cache_file) = self.cache_file().filter(|cache| cache.store_fakeip) else {
+            return Ok(None);
+        };
+        match cache_file.hold_fakeip(ip, domain) {
+            Ok(Some(hold)) => Ok(Some(Arc::new(hold) as adapter::FakeIpHold)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(msg(error)),
+        }
+    }
+
+    /// Reverse-map a fake address and hold its lease:
+    /// (domain, hold) for TUN flow verdicts.
+    pub(crate) fn fakeip_reverse_hold(
+        &self,
+        ip: IpAddr,
+    ) -> Result<Option<(String, Option<adapter::FakeIpHold>)>, CoreError> {
+        let Some(domain) = self.dns.dns_state.fakeip_reverse(ip) else {
+            return Ok(None);
+        };
+        let hold = self.fakeip_hold(ip, &domain)?;
+        Ok(Some((domain, hold)))
+    }
+
+    pub(crate) fn hold_stream(stream: BoxStream, hold: Option<adapter::FakeIpHold>) -> BoxStream {
+        match hold {
+            Some(hold) => {
+                // Keep the raw-fd walk (mux brutal
+                // setsockopt) working through the wrapper.
+                let fd = common::box_stream_raw_fd(&stream);
+                common::preserve_raw_fd(
+                    Box::pin(FakeIpHoldStream {
+                        inner: stream,
+                        _hold: hold,
+                    }),
+                    fd,
+                )
+            }
+            None => stream,
+        }
+    }
+
+    pub(crate) fn hold_packet(conn: PacketConn, hold: Option<adapter::FakeIpHold>) -> PacketConn {
+        match hold {
+            Some(hold) => Arc::new(FakeIpHoldPacket {
+                inner: conn,
+                _hold: hold,
+            }),
+            None => conn,
+        }
+    }
+}

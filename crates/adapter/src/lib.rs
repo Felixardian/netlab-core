@@ -24,13 +24,13 @@ pub use connection::ConnectionInfo;
 pub use context::{BoxFuture, DialContext, HttpClientContext, ResolvedHttpClient};
 pub use dns::{
     with_exchange_dial_guard, DnsContext, RuleSetMetadata, TailscaleDnsNode, TailscaleDnsStatus,
-    EXCHANGE_DIAL_DEPTH, EXCHANGE_DIAL_MAX_DEPTH,
+    EXCHANGE_DIAL_DEPTH, EXCHANGE_DIAL_MAX_DEPTH, FAKEIP_LEASE_RENEW_AFTER_MS, FAKEIP_LEASE_TTL_MS,
 };
 pub use endpoint::{Endpoint, EndpointDnsConfig, EndpointDnsResolver};
 pub use experimental::SavedBinary;
 pub use flow::{
-    FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn, FlowTracker,
-    FlowVerdict,
+    FakeIpHold, FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn,
+    FlowTracker, FlowVerdict,
 };
 pub use group::{
     group_chain_snapshot, record_group_chain, GroupConnectionRegistry, GroupContext,

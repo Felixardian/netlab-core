@@ -295,6 +295,7 @@ impl DnsState {
         let mut state = self.fakeip.lock().unwrap();
         state.by_domain.clear();
         state.by_ip.clear();
+        state.lease_renewed.clear();
         state.next4 = 0;
         state.next6 = 0;
     }
@@ -319,7 +320,15 @@ impl DnsState {
                 if state.by_domain.insert(key.clone(), ip).is_none() {
                     restored += 1;
                 }
-                state.by_ip.insert(ip, key.0);
+                state.by_ip.insert(ip, key.0.clone());
+                // Renewal due on first hit after restore:
+                // the persisted lease may already be past
+                // the threshold (or expired), and only the
+                // adopt in the lease transaction can tell;
+                // it rewrites allocated_ms only when due.
+                // One group-committed adopt per restored
+                // domain, then the clock runs normally.
+                state.lease_renewed.insert(key, None);
             }
         }
         state.next4 = state.next4.max(next4);
@@ -477,7 +486,9 @@ impl DnsState {
                     .by_ip
                     .values()
                     .map(|domain| domain.capacity())
-                    .sum::<usize>();
+                    .sum::<usize>()
+                + fakeip.lease_renewed.capacity()
+                    * (std::mem::size_of::<((String, u16), Option<Instant>)>() + 1);
             (used, bytes)
         };
         DnsMemoryStats {

@@ -33,10 +33,14 @@ impl Engine {
         self: &Arc<Self>,
         target: &Target,
     ) -> Result<PacketConn, CoreError> {
+        // Batch 2 ownership: hold the durable lease for
+        // the UDP session lifetime (see dial_routed).
+        let mut fakeip_hold = None;
         let mut owned;
         let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
             match self.dns.dns_state.fakeip_reverse(ip) {
                 Some(domain) => {
+                    fakeip_hold = self.fakeip_hold(ip, &domain)?;
                     owned = target.clone();
                     owned.host = domain;
                     owned.network = "udp".into();
@@ -100,7 +104,9 @@ impl Engine {
                 } else {
                     conn
                 };
-                Ok(self.track_packet_connection(conn, &udp_target, &leaf, plan.matched_rule))
+                let conn =
+                    self.track_packet_connection(conn, &udp_target, &leaf, plan.matched_rule);
+                Ok(Self::hold_packet(conn, fakeip_hold))
             }
             RouteDecision::Reject { .. } => {
                 self.log_tagged(

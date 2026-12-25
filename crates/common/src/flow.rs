@@ -129,6 +129,11 @@ pub trait FlowPort: Send + Sync {
     fn close(&self) {}
 }
 
+/// Opaque durable-FakeIP lease hold guard (batch 2
+/// ownership): dropping the last clone releases the
+/// active-connection reference.
+pub type FakeIpHold = Arc<dyn Send + Sync>;
+
 /// One judged flow (sing-tun `FlowVerdict` plus the accepted
 /// L4 handoff: the routed target/leaf so an accepted flow does
 /// not re-walk rules or re-consume group selection).
@@ -166,6 +171,14 @@ pub struct FlowVerdict {
     /// Accepted packet belongs to the stack itself (ICMP echo
     /// to a TUN/DNS-hijack address answered locally).
     pub local_stack: bool,
+    /// Durable FakeIP lease hold for this flow's fake
+    /// destination (batch 2 ownership): while any clone
+    /// of this verdict (dispatcher accept entry, bridge
+    /// task, forwarded-flow state) lives, the lease is
+    /// never recycled. Opaque guard; dropping the last
+    /// clone releases it. None for non-fake destinations
+    /// and ephemeral (no store_fakeip) allocation.
+    pub fakeip_hold: Option<FakeIpHold>,
 }
 
 impl FlowVerdict {
@@ -184,6 +197,7 @@ impl FlowVerdict {
             bypass: false,
             dns_hijack_address: false,
             local_stack: false,
+            fakeip_hold: None,
         }
     }
 

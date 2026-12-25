@@ -2850,3 +2850,98 @@ retest by parent. Behaviour tests: rebuild-before-first
 -byte replays request and returns response, no rebuild
 after first byte; relay flush gate test. Local
 fmt+clippy clean; tests on GitHub.
+
+Addendum 2026-12-26 (FakeIP durable lease batch 2,
+ownership / safe recycling; real-device UNVERIFIED):
+
+Batch 1 never reused an occupied address, so a durable
+pool could only exhaust permanently. Batch 2 adds
+ownership: a lease expires 7 days after its last
+renewal (adapter FAKEIP_LEASE_TTL_MS; renewal is
+allocation, re-lease/adopt past the half-TTL threshold
+rewriting allocated_ms, and a DNS hit past the
+threshold re-leasing once per period — restored
+mappings renew on first hit, since their persisted age
+is unknown to the new process). An actively resolved
+domain therefore never expires. Active connections
+hold the lease: TCP dial, UDP packet session, and TUN
+flow setup that reverse-map a fake address acquire a
+refcounted FakeIpLeaseHold kept for the session
+lifetime (stream/packet-conn wrapper; TUN verdict
+clones in the dispatcher accept entry, bridge task, and
+forwarded-flow state — the accept-entry clone can hold
+until flow-entry idle expiry, the safe side).
+Acquisition verifies the persisted ip->domain mapping
+under the ownership registry lock; recycling holds the
+same lock across candidate selection and commit, so a
+hold either lands first and blocks recycling, or
+observes the new owner and fails the connection
+explicitly instead of dialing a stale mapping. After
+the last hold drops, a 600s grace (the DNS answer TTL)
+must pass before recycling.
+
+Recycling runs only under pool pressure: the batch
+commits normally first, exhausted requests retry in a
+second transaction under the registry lock. A
+candidate must be expired, unreferenced, past grace,
+generation- and fingerprint-consistent with lease
+meta, and bidirectionally consistent; the oldest such
+lease in the requested range is reassigned in that
+same transaction (old domain index deleted, both index
+directions, lease record, and meta/cursor rewritten
+together; the cursor never wraps or moves backward,
+recycled addresses sit behind it). No candidate is
+SERVFAIL: an active or unexpired lease is never
+reused, and stale-generation or legacy record-less
+mappings are never recycled (batch 3 recovery owns
+them; legacy mappings gain a record on first re-lease
+as in batch 1). Ephemeral no-store mode keeps official
+wrap-reuse and takes no holds.
+
+Evaluation (registered, not measured; batch 4
+measures): reference tracking is one hashmap entry per
+fake address with a live or recently released hold
+(pruned in the recycle pass) plus one snapshot read
+per fake-IP connection setup; no per-packet or
+per-query cost, hits write nothing except one
+group-committed renewal adopt per domain per 3.5 days
+(and per restored domain on first hit). The candidate
+scan is O(lease bucket) once per recycle transaction,
+only when the pool is already exhausted, under the
+registry/commit/state locks; hold acquisition blocks
+for that transaction's commit. The 7-day TTL trades
+slow small-pool recovery against never stranding a
+client holding a cached answer; expiry uses wall
+clock, so a forward clock jump can expire leases early
+(active holds and grace still protect connections).
+
+Evidence: cache_fakeip_lease tests — expired lease
+under an active hold is not reused at pool-full
+(SERVFAIL, owner intact), release grace blocks, then
+close+expiry+grace recycles to the new domain with the
+old mapping cleared and both directions agreeing,
+stale hold for the old owner fails explicitly, new
+unexpired lease cannot be taken back; fresh and
+just-under-TTL leases and generation-inconsistent
+records are never recycled; oldest-first recycling
+with cursor unchanged; adopt renews only past the
+threshold; batch recycle of two candidates is atomic
+with a third request failing without index damage, and
+an injected commit failure leaves mappings untouched.
+DNS renewal-clock unit test (due on restore, not due
+after renewal, ephemeral untracked, eviction clears).
+Local fmt + clippy clean; targeted tests local, full
+suite on GitHub after merge. Real-device UNVERIFIED.
+
+Residuals: batch 3 startup recovery barrier and
+corruption handling (stale-generation records,
+deep-corruption reset timing, lease in flight across a
+clear), batch 4 latency/power/compatibility
+measurement (recycle scan cost on a full /15 bucket,
+hold-acquisition contention during a recycle commit,
+Android fsync). A DNS hit in the window between a
+recycle commit and the in-memory eviction can still
+answer the recycled address for the old domain; the
+connection hold then fails explicitly and the client
+re-resolves. Multiple fakeip ranges still share one
+cursor/fingerprint as registered in batch 1.

@@ -219,6 +219,25 @@ pub trait DnsContext: Send + Sync {
     }
 }
 
+/// Durable FakeIP lease lifetime (batch 2 ownership): a
+/// lease expires this long after its last renewal
+/// (allocation, re-lease/adopt, or a DNS hit past the
+/// renewal threshold). Only an expired lease with no
+/// active connection reference may be recycled, and only
+/// under pool pressure; unexpired or referenced leases
+/// are never reused (the request SERVFAILs instead).
+/// Seven days is far beyond the 600s DNS answer TTL, so
+/// a client holding a cached answer cannot be stranded
+/// by recycling while the domain is still being
+/// resolved; the trade-off is that a small pool recovers
+/// addresses slowly (registered in docs/parity).
+pub const FAKEIP_LEASE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// A DNS hit renews the persisted lease once it is this
+/// old (half the TTL), so an actively resolved domain
+/// never expires; the renewal is one group-committed
+/// adopt per domain per threshold period.
+pub const FAKEIP_LEASE_RENEW_AFTER_MS: u64 = FAKEIP_LEASE_TTL_MS / 2;
+
 tokio::task_local! {
     /// DNS exchange <-> dial recursion depth. A DNS detour dial
     /// resolves the node server through DNS, whose detour dials

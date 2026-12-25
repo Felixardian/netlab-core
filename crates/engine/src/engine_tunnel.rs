@@ -278,6 +278,13 @@ impl adapter::TunnelContext for Engine {
         self.dns.dns_state.fakeip_reverse(ip)
     }
 
+    fn fakeip_reverse_hold(
+        &self,
+        ip: IpAddr,
+    ) -> Result<Option<(String, Option<adapter::FakeIpHold>)>, CoreError> {
+        Engine::fakeip_reverse_hold(self, ip)
+    }
+
     fn route_plan(
         &self,
         target: &Target,

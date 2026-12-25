@@ -65,13 +65,27 @@ impl TunnelManager {
         self: &Arc<Self>,
         request: &FlowJudgeRequest,
     ) -> Result<FlowVerdict, CoreError> {
+        // Batch 2 ownership: hold the durable FakeIP
+        // lease before judging, so the address cannot be
+        // recycled under this flow; the hold rides the
+        // verdict (dispatcher accept entry / bridge task
+        // / forwarded-flow state) for the flow lifetime.
+        // A mapping changed under the lookup fails the
+        // flow explicitly instead of routing stale.
+        let fakeip_hold = match self.host().fakeip_reverse_hold(request.destination.ip())? {
+            Some((_, hold)) => hold,
+            None => None,
+        };
         if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
-            return self.judge_flow_inner(request).await;
+            let mut verdict = self.judge_flow_inner(request).await?;
+            verdict.fakeip_hold = fakeip_hold;
+            return Ok(verdict);
         }
         let chain = Arc::new(Mutex::new((Vec::new(), true)));
         let mut verdict = adapter::GROUP_CHAIN
             .scope(chain.clone(), self.judge_flow_inner(request))
             .await?;
+        verdict.fakeip_hold = fakeip_hold;
         verdict.groups = chain.lock().unwrap().0.clone();
         if let Some(target) = &verdict.target {
             verdict.udp_disable_domain_unmapping |= target.meta.udp_disable_domain_unmapping;

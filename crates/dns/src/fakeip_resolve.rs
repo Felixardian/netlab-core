@@ -69,16 +69,73 @@ impl DnsRouter {
             return Err(msg("domain name too long for fakeip"));
         }
         // In-memory hit (restored durable lease or
-        // ephemeral allocation): answer immediately, a
-        // hit writes nothing.
-        let hit = {
+        // ephemeral allocation): answer immediately; a
+        // hit writes nothing, except the batch 2 lease
+        // renewal once per half-TTL threshold period.
+        let (hit, renewal_due) = {
             let state = self.dns_state.fakeip.lock().unwrap();
-            state
-                .by_domain
-                .get(&(domain.to_string(), question.qtype))
-                .copied()
+            (
+                state
+                    .by_domain
+                    .get(&(domain.to_string(), question.qtype))
+                    .copied(),
+                state.lease_renewal_due(domain, question.qtype),
+            )
+        };
+        let network = {
+            let host_bits = bits.saturating_sub(prefix);
+            if host_bits >= 128 {
+                0
+            } else {
+                base & !((1u128 << host_bits) - 1)
+            }
         };
         let ip = match hit {
+            Some(ip) if renewal_due => {
+                // Renew the durable lease (adopt rewrites
+                // allocated_ms) so an actively resolved
+                // domain never expires / is never recycled.
+                match self
+                    .ctx()
+                    .cache_lease_fakeip(domain, question.qtype, base, prefix, bits)
+                    .await
+                {
+                    Some(Ok(leased)) => {
+                        self.dns_state.fakeip.lock().unwrap().insert_leased(
+                            domain,
+                            question.qtype,
+                            leased,
+                            network,
+                        );
+                        leased
+                    }
+                    Some(Err(error)) => {
+                        // The mapping is still persisted;
+                        // answering the hit is not answering
+                        // an unpersisted address. Log and
+                        // retry at the next threshold.
+                        self.log_tagged(
+                            common::LogLevel::Warn,
+                            "dns",
+                            format!("fakeip lease renewal for {domain} failed: {error}"),
+                        );
+                        self.dns_state
+                            .fakeip
+                            .lock()
+                            .unwrap()
+                            .mark_lease_renewed(domain, question.qtype);
+                        ip
+                    }
+                    None => {
+                        self.dns_state
+                            .fakeip
+                            .lock()
+                            .unwrap()
+                            .mark_lease_renewed(domain, question.qtype);
+                        ip
+                    }
+                }
+            }
             Some(ip) => ip,
             None => {
                 // Durable lease (store_fakeip): the address
@@ -93,12 +150,6 @@ impl DnsRouter {
                     .await
                 {
                     Some(Ok(ip)) => {
-                        let host_bits = bits.saturating_sub(prefix);
-                        let network = if host_bits >= 128 {
-                            0
-                        } else {
-                            base & !((1u128 << host_bits) - 1)
-                        };
                         self.dns_state.fakeip.lock().unwrap().insert_leased(
                             domain,
                             question.qtype,

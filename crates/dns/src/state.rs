@@ -225,12 +225,23 @@ pub struct FakeIpState {
     /// the other and churn allocations).
     pub by_domain: HashMap<(String, u16), IpAddr>,
     pub by_ip: HashMap<IpAddr, String>,
+    /// Durable-lease renewal clock per mapping (batch 2
+    /// ownership): when this process last leased/renewed
+    /// or restored the mapping. A hit past the half-TTL
+    /// threshold re-leases (adopt renews the persisted
+    /// lease) so an actively resolved domain never
+    /// expires and is never recycled. Only durable
+    /// (leased/restored) mappings are tracked.
+    /// None = renewal due on next hit (restored mapping
+    /// whose persisted age is unknown to this process).
+    pub lease_renewed: HashMap<(String, u16), Option<Instant>>,
     pub next4: u32,
     pub next6: u128,
 }
 
 impl FakeIpState {
     pub fn evict(&mut self, key: &(String, u16)) {
+        self.lease_renewed.remove(key);
         if let Some(ip) = self.by_domain.remove(key) {
             if self.by_ip.get(&ip).map(|d| d == &key.0).unwrap_or(false) {
                 self.by_ip.remove(&ip);
@@ -352,7 +363,32 @@ impl FakeIpState {
             self.next6 = self.next6.max(offset);
         }
         self.by_domain.insert(key.clone(), ip);
-        self.by_ip.insert(ip, key.0);
+        self.by_ip.insert(ip, key.0.clone());
+        self.lease_renewed.insert(key, Some(Instant::now()));
+    }
+
+    /// Whether a hit on this mapping should renew its
+    /// durable lease (batch 2): tracked and past the
+    /// half-TTL renewal threshold.
+    pub fn lease_renewal_due(&self, domain: &str, qtype: u16) -> bool {
+        self.lease_renewed
+            .get(&(domain.trim_end_matches('.').to_string(), qtype))
+            .is_some_and(|renewed| match renewed {
+                None => true,
+                Some(renewed) => {
+                    renewed.elapsed() >= Duration::from_millis(adapter::FAKEIP_LEASE_RENEW_AFTER_MS)
+                }
+            })
+    }
+
+    /// Restart the renewal clock without a lease round
+    /// trip (renewal failed / no durable store): retry
+    /// at the next threshold instead of every query.
+    pub fn mark_lease_renewed(&mut self, domain: &str, qtype: u16) {
+        self.lease_renewed.insert(
+            (domain.trim_end_matches('.').to_string(), qtype),
+            Some(Instant::now()),
+        );
     }
 }
 

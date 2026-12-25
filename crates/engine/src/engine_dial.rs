@@ -141,10 +141,16 @@ impl Engine {
         target: &Target,
     ) -> Result<BoxStream, CoreError> {
         // FakeIP reverse mapping: route/dial by domain (dns/router.go).
+        // Batch 2 ownership: hold the durable lease for
+        // the connection lifetime so it is never recycled
+        // under this stream; a mapping changed under the
+        // lookup fails explicitly.
+        let mut fakeip_hold = None;
         let mut owned;
         let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
             match self.dns.dns_state.fakeip_reverse(ip) {
                 Some(domain) => {
+                    fakeip_hold = self.fakeip_hold(ip, &domain)?;
                     owned = target.clone();
                     owned.host = domain;
                     &owned
@@ -208,7 +214,8 @@ impl Engine {
                 // returned stream: the user's own
                 // ClientHello gets the decoy injection.
                 let stream = tls::tls::wrap_route_spoof(stream, &route_tls)?;
-                Ok(self.track_connection(stream, target, &leaf, plan.matched_rule))
+                let stream = self.track_connection(stream, target, &leaf, plan.matched_rule);
+                Ok(Self::hold_stream(stream, fakeip_hold))
             }
             RouteDecision::Reject { .. } => {
                 self.log_tagged(

@@ -26,12 +26,12 @@
 // - Single-flight: concurrent requests for the same
 //   (domain, family) join one queued lease and share
 //   its ack, including while its batch is committing.
-// - The cursor never wraps and never reuses an occupied
-//   address; a full pool fails the request (stated
-//   deviation from official wrap-reuse; ownership /
-//   safe recycling is batch 2, startup recovery barrier
-//   and corruption handling batch 3, performance
-//   acceptance batch 4).
+// - The cursor never wraps; a full pool fails the
+//   request unless batch 2 recycling can reassign an
+//   expired, unreferenced lease (stated deviation from
+//   official wrap-reuse; startup recovery barrier and
+//   corruption handling batch 3, performance acceptance
+//   batch 4).
 //
 // Compatibility: the official buckets and metadata keep
 // their exact shape, so an official/older kernel reads
@@ -51,6 +51,53 @@
 // allocating into a range the persisted state was not
 // built for; the range-change reset itself stays in
 // load_fakeip, which bumps the generation.
+//
+// Batch 2 (ownership / safe recycling) builds on the
+// batch 1 core below:
+//
+// - A lease expires FAKEIP_LEASE_TTL_MS (7d) after its
+//   last renewal. Renewal is allocation, re-lease/adopt
+//   (the adopt path rewrites allocated_ms), and a DNS
+//   hit past the half-TTL threshold (dns layer re-leases
+//   once per threshold period; hits otherwise write
+//   nothing). An actively resolved domain therefore
+//   never expires.
+// - Active connections hold the lease: dial / packet /
+//   TUN-flow setup that reverse-maps a fake address
+//   acquires a FakeIpLeaseHold (refcount in the
+//   ownership registry) and keeps it for the session
+//   lifetime (stream/packet-conn wrapper, flow verdict).
+//   Acquisition verifies the persisted ip->domain
+//   mapping under the registry lock; recycling holds
+//   the same lock across candidate selection and its
+//   commit, so a hold either lands before the recycle
+//   decision (and blocks it) or observes the new owner
+//   and fails explicitly instead of dialing a stale
+//   mapping. After the last hold drops, a grace period
+//   (the 600s DNS answer TTL) must pass before the
+//   address is recyclable, covering clients reconnecting
+//   from a cached answer.
+// - Recycling happens only under pool pressure (cursor
+//   exhausted): the batch first commits normally, then
+//   exhausted requests retry in a second transaction
+//   under the registry lock. A candidate must be
+//   expired, unreferenced, past grace, generation- and
+//   fingerprint-consistent with lease meta, and
+//   bidirectionally consistent; the oldest such lease
+//   in the requested range is reassigned in that same
+//   transaction (old domain index deleted, both index
+//   directions, lease record and meta/cursor rewritten
+//   together). No candidate means SERVFAIL: an active
+//   or unexpired lease is never reused. The cursor
+//   never wraps or moves backward; recycled addresses
+//   sit behind it.
+// - Cost: one hashmap entry per fake address with a
+//   live or recently released hold (pruned in the
+//   recycle pass), one snapshot read per fake-IP
+//   connection setup, and an O(lease-bucket) candidate
+//   scan only in a recycle transaction (pool already
+//   exhausted; one scan serves the whole batch).
+//   Registered in docs/parity; batch 4 measures.
 //
 // Cost accounting (batch 4 measures on device; nothing
 // here claims to be faster): group commit trades a
@@ -76,6 +123,54 @@ pub(crate) const LEASE_BATCH_BYTES: usize = 256 * 1024;
 pub(crate) const LEASE_QUEUE_MAX: usize = 4096;
 pub(crate) const LEASE_WINDOW: Duration = Duration::from_millis(2);
 
+/// After the last active hold on an address drops, this
+/// long must pass before it may be recycled (the 600s
+/// TTL of a fakeip DNS answer: a client may still
+/// reconnect from its cached answer).
+pub(crate) const LEASE_RELEASE_GRACE_MS: u64 = 600_000;
+
+/// Active-ownership registry entry (batch 2): live
+/// connection references plus when the last one dropped
+/// (grace accounting). Entries with no references are
+/// pruned in the recycle pass once past grace.
+#[derive(Default)]
+pub(crate) struct OwnershipEntry {
+    pub(crate) refs: u32,
+    pub(crate) last_release_ms: u64,
+}
+
+pub(crate) type OwnershipRegistry = Arc<Mutex<HashMap<std::net::IpAddr, OwnershipEntry>>>;
+
+/// One active connection's hold on a fakeip lease
+/// (batch 2 ownership). While any hold on an address
+/// lives, that lease is never recycled, expired or not.
+/// Dropping the last hold starts the release grace.
+/// Engine wrappers keep this for the TCP stream / UDP
+/// session / TUN flow lifetime.
+pub struct FakeIpLeaseHold {
+    ip: std::net::IpAddr,
+    registry: OwnershipRegistry,
+}
+
+impl FakeIpLeaseHold {
+    pub fn ip(&self) -> std::net::IpAddr {
+        self.ip
+    }
+}
+
+impl Drop for FakeIpLeaseHold {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = self.registry.lock() {
+            if let Some(entry) = registry.get_mut(&self.ip) {
+                entry.refs = entry.refs.saturating_sub(1);
+                if entry.refs == 0 {
+                    entry.last_release_ms = now_ms();
+                }
+            }
+        }
+    }
+}
+
 pub(crate) const LEASE_META_KEY: &[u8] = b"lease_meta";
 const LEASE_META_MAGIC: &[u8; 4] = b"FLS1";
 const LEASE_RECORD_MAGIC: &[u8; 4] = b"FLR1";
@@ -98,6 +193,31 @@ impl LeaseRequest {
 }
 
 type LeaseAck = Result<std::net::IpAddr, String>;
+
+/// Per-request outcome inside a lease transaction:
+/// cursor exhaustion is distinct so the batch can retry
+/// those requests in the recycle pass (batch 2).
+enum LeaseOne {
+    Ack(LeaseAck),
+    Exhausted,
+}
+
+/// One recyclable lease candidate (batch 2): expired,
+/// unreferenced, generation/fingerprint-consistent at
+/// scan time; revalidated when popped.
+struct RecycleCandidate {
+    allocated_ms: u64,
+    address: Vec<u8>,
+    domain: String,
+}
+
+/// Recycle candidates for one transaction, oldest
+/// first per family.
+#[derive(Default)]
+struct RecyclePool {
+    v4: VecDeque<RecycleCandidate>,
+    v6: VecDeque<RecycleCandidate>,
+}
 type LeaseWaiters = Arc<Mutex<Vec<tokio::sync::oneshot::Sender<LeaseAck>>>>;
 
 struct LeaseEntry {
@@ -124,6 +244,12 @@ pub(crate) struct LeaseQueue {
     full_notify: Arc<tokio::sync::Notify>,
     /// Committed batches (evidence for tests/metrics).
     commits: AtomicU64,
+    /// Active-connection ownership (batch 2): refcount
+    /// per fake address. Lock order: ownership ->
+    /// commit -> state; the recycle pass holds it across
+    /// candidate selection and commit, hold acquisition
+    /// verifies the persisted mapping under it.
+    ownership: OwnershipRegistry,
     /// Test hooks: fail the next batch commit, or delay
     /// it. Inert in production (never set outside tests).
     fail_next_commit: AtomicBool,
@@ -136,6 +262,7 @@ impl LeaseQueue {
             state: Mutex::new(LeaseQueueState::default()),
             full_notify: Arc::new(tokio::sync::Notify::new()),
             commits: AtomicU64::new(0),
+            ownership: Arc::new(Mutex::new(HashMap::new())),
             fail_next_commit: AtomicBool::new(false),
             commit_delay_ms: AtomicU64::new(0),
         }
@@ -206,10 +333,35 @@ fn lease_record(generation: u64, fingerprint: u64, allocated_ms: u64, domain: &s
     out.extend_from_slice(&generation.to_be_bytes());
     out.extend_from_slice(&fingerprint.to_be_bytes());
     out.extend_from_slice(&allocated_ms.to_be_bytes());
-    // Flags byte reserved for batch 2 ownership state.
+    // Flags byte: reserved (batch 2 ownership state is
+    // the in-memory registry; expiry derives from
+    // allocated_ms, the last renewal).
     out.push(0);
     out.extend_from_slice(domain.as_bytes());
     out
+}
+
+/// Decoded per-address lease record (fakeip_lease/<addr>).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeaseRecord {
+    pub(crate) generation: u64,
+    pub(crate) fingerprint: u64,
+    /// Allocation / last renewal time (expiry base).
+    pub(crate) allocated_ms: u64,
+    pub(crate) domain: String,
+}
+
+pub(crate) fn decode_lease_record(data: &[u8]) -> Option<LeaseRecord> {
+    if data.len() < 29 || &data[..4] != LEASE_RECORD_MAGIC {
+        return None;
+    }
+    Some(LeaseRecord {
+        generation: u64::from_be_bytes(data[4..12].try_into().ok()?),
+        fingerprint: u64::from_be_bytes(data[12..20].try_into().ok()?),
+        allocated_ms: u64::from_be_bytes(data[20..28].try_into().ok()?),
+        // data[28] is the reserved flags byte.
+        domain: String::from_utf8(data[29..].to_vec()).ok()?,
+    })
 }
 
 fn now_ms() -> u64 {
@@ -220,6 +372,65 @@ fn now_ms() -> u64 {
 }
 
 impl CacheFile {
+    /// Acquire an active-connection hold on the lease
+    /// for `ip`/`domain` (batch 2 ownership): while the
+    /// returned hold lives, the address is never
+    /// recycled. Callers reverse-map the fake address,
+    /// then hold before routing/dialing, and keep the
+    /// hold for the session lifetime.
+    ///
+    /// `Ok(None)`: no durable store (store_fakeip off),
+    /// ephemeral allocation keeps official wrap behavior
+    /// and needs no hold. `Err`: the persisted mapping
+    /// no longer names `domain` (recycled or flushed
+    /// between reverse lookup and hold) — the caller
+    /// must fail the connection explicitly rather than
+    /// dial a stale mapping; the client re-resolves.
+    pub fn hold_fakeip(
+        &self,
+        ip: std::net::IpAddr,
+        domain: &str,
+    ) -> Result<Option<FakeIpLeaseHold>, String> {
+        if !self.store_fakeip {
+            return Ok(None);
+        }
+        let address: Vec<u8> = match ip {
+            std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+            std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        // Verify + register under the registry lock: the
+        // recycle pass holds the same lock across its
+        // candidate check and commit, so this either
+        // lands first (and blocks recycling) or observes
+        // the committed new owner.
+        let registry = self.fakeip_lease.ownership.clone();
+        let mut entries = registry.lock().unwrap();
+        let persisted = self
+            .with_db(|db| db.get_path(&[BUCKET_FAKEIP], &address))
+            .flatten();
+        match persisted {
+            Some(owner) if owner == domain.as_bytes() => {
+                entries.entry(ip).or_default().refs += 1;
+                drop(entries);
+                Ok(Some(FakeIpLeaseHold { ip, registry }))
+            }
+            _ => Err(format!(
+                "fakeip {ip} mapping changed before connection setup (was {domain}); re-resolve"
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fakeip_active_refs(&self, ip: std::net::IpAddr) -> u32 {
+        self.fakeip_lease
+            .ownership
+            .lock()
+            .unwrap()
+            .get(&ip)
+            .map(|entry| entry.refs)
+            .unwrap_or(0)
+    }
+
     /// Lease one durable fake address for `domain`
     /// (qtype A/AAAA, range base/prefix/bits as parsed
     /// by the DNS layer). Resolves only after the group
@@ -452,6 +663,10 @@ impl CacheFile {
     /// One group commit: allocate/adopt every request in
     /// a single transaction and return per-request acks.
     /// Synchronous (apply+fsync inside transact).
+    /// Requests the cursor cannot serve retry once in a
+    /// recycle transaction under the ownership lock
+    /// (batch 2); only expired, unreferenced leases are
+    /// reassigned there, otherwise the request fails.
     pub(crate) fn commit_lease_batch(&self, batch: &[LeaseRequest]) -> Vec<LeaseAck> {
         let queue = &self.fakeip_lease;
         let delay = queue.commit_delay_ms.load(Ordering::SeqCst);
@@ -464,6 +679,61 @@ impl CacheFile {
                 .map(|_| Err("fakeip lease commit failed (injected)".to_string()))
                 .collect();
         }
+        let first = self.commit_lease_batch_pass(batch, None);
+        let exhausted: Vec<usize> = first
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| matches!(result, LeaseOne::Exhausted))
+            .map(|(index, _)| index)
+            .collect();
+        let mut results: Vec<LeaseAck> = first
+            .into_iter()
+            .map(|result| match result {
+                LeaseOne::Ack(ack) => ack,
+                LeaseOne::Exhausted => Err("fakeip pool exhausted".to_string()),
+            })
+            .collect();
+        if exhausted.is_empty() {
+            return results;
+        }
+        // Recycle pass: hold the ownership lock across
+        // candidate selection and commit so hold
+        // acquisition cannot race the decision. Prune
+        // release entries past grace to bound the map.
+        let retry: Vec<LeaseRequest> = exhausted
+            .iter()
+            .map(|&index| batch[index].clone())
+            .collect();
+        let second = {
+            let mut ownership = queue.ownership.lock().unwrap();
+            let now = now_ms();
+            ownership.retain(|_, entry| {
+                entry.refs > 0 || entry.last_release_ms.saturating_add(LEASE_RELEASE_GRACE_MS) > now
+            });
+            self.commit_lease_batch_pass(&retry, Some(&ownership))
+        };
+        for (&index, result) in exhausted.iter().zip(second) {
+            results[index] = match result {
+                LeaseOne::Ack(ack) => ack,
+                LeaseOne::Exhausted => Err(format!(
+                    "fakeip pool exhausted for {}; refusing to reuse an active or unexpired lease",
+                    batch[index].domain
+                )),
+            };
+        }
+        results
+    }
+
+    /// One lease transaction. `ownership` is Some only
+    /// in the recycle pass (registry lock held by the
+    /// caller); without it, cursor exhaustion reports
+    /// LeaseOne::Exhausted instead of reusing anything.
+    fn commit_lease_batch_pass(
+        &self,
+        batch: &[LeaseRequest],
+        ownership: Option<&HashMap<std::net::IpAddr, OwnershipEntry>>,
+    ) -> Vec<LeaseOne> {
+        let queue = &self.fakeip_lease;
         let batch: Vec<LeaseRequest> = batch.to_vec();
         let outcome = self.transact(|tx, state| {
             let fingerprint = lease_fingerprint(state.fakeip_range4, state.fakeip_range6);
@@ -478,12 +748,12 @@ impl CacheFile {
                     return Ok(batch
                         .iter()
                         .map(|_| {
-                            Err(
+                            LeaseOne::Ack(Err(
                                 "fakeip lease config fingerprint mismatch; refusing allocation"
                                     .to_string(),
-                            )
+                            ))
                         })
-                        .collect::<Vec<LeaseAck>>());
+                        .collect::<Vec<LeaseOne>>());
                 }
             }
             // Cursor floor: lease meta, in-memory counters,
@@ -508,7 +778,17 @@ impl CacheFile {
             }
             let generation = existing_meta.map(|meta| meta.generation).unwrap_or(1);
             let allocated_ms = now_ms();
-            let mut results: Vec<LeaseAck> = Vec::with_capacity(batch.len());
+            // Recycle candidates are scanned once per
+            // recycle transaction (oldest first), not per
+            // request; lease_one revalidates each popped
+            // candidate against the transaction state.
+            let mut recycle_pool = match ownership {
+                Some(ownership) => {
+                    Self::recycle_candidates(tx, generation, fingerprint, allocated_ms, ownership)?
+                }
+                None => RecyclePool::default(),
+            };
+            let mut results: Vec<LeaseOne> = Vec::with_capacity(batch.len());
             for request in &batch {
                 results.push(Self::lease_one(
                     tx,
@@ -518,6 +798,7 @@ impl CacheFile {
                     allocated_ms,
                     &mut cursor4,
                     &mut cursor6,
+                    ownership.map(|_| &mut recycle_pool),
                 )?);
             }
             let meta = LeaseMeta {
@@ -547,19 +828,22 @@ impl CacheFile {
             Ok(None) => batch
                 .iter()
                 .map(|_| {
-                    Err("cache_file corrupted and reset; fakeip lease not persisted".to_string())
+                    LeaseOne::Ack(Err(
+                        "cache_file corrupted and reset; fakeip lease not persisted".to_string(),
+                    ))
                 })
                 .collect(),
             Err(error) => batch
                 .iter()
-                .map(|_| Err(format!("fakeip lease commit failed: {error}")))
+                .map(|_| LeaseOne::Ack(Err(format!("fakeip lease commit failed: {error}"))))
                 .collect(),
         }
     }
 
     /// Allocate or adopt one lease inside `tx`. Per-
     /// request failures (pool exhausted) do not abort
-    /// the batch transaction.
+    /// the batch transaction. `recycle_pool` is Some
+    /// only in the recycle pass (ownership lock held).
     #[allow(clippy::too_many_arguments)]
     fn lease_one(
         tx: &mut crate::bbolt_db::WriteTx,
@@ -569,7 +853,8 @@ impl CacheFile {
         allocated_ms: u64,
         cursor4: &mut u128,
         cursor6: &mut u128,
-    ) -> Result<LeaseAck, String> {
+        mut recycle_pool: Option<&mut RecyclePool>,
+    ) -> Result<LeaseOne, String> {
         let domain_bucket = if request.v6 {
             BUCKET_FAKEIP_DOMAIN6
         } else {
@@ -578,13 +863,34 @@ impl CacheFile {
         // Adopt an existing consistent mapping (restart,
         // single-flight loser, pre-lease database),
         // backfilling its lease record in this commit.
+        // Adopting renews the lease (batch 2): a record
+        // older than the renewal threshold is rewritten
+        // with allocated_ms = now, so an actively
+        // resolved domain never expires. A record from
+        // another generation/fingerprint is left alone
+        // (never recyclable; batch 3 recovery owns it).
         if let Some(address) = tx.get_path(&[domain_bucket], request.domain.as_bytes())? {
             let want_len = if request.v6 { 16 } else { 4 };
             if address.len() == want_len
                 && tx.get_path(&[BUCKET_FAKEIP], &address)?.as_deref()
                     == Some(request.domain.as_bytes())
             {
-                if tx.get_path(&[BUCKET_FAKEIP_LEASE], &address)?.is_none() {
+                let record = tx
+                    .get_path(&[BUCKET_FAKEIP_LEASE], &address)?
+                    .and_then(|data| decode_lease_record(&data));
+                let renew = match &record {
+                    None => true,
+                    Some(record) => {
+                        record.generation == generation
+                            && record.fingerprint == fingerprint
+                            && record.domain == request.domain
+                            && record
+                                .allocated_ms
+                                .saturating_add(adapter::FAKEIP_LEASE_RENEW_AFTER_MS)
+                                <= allocated_ms
+                    }
+                };
+                if renew {
                     tx.put_path(
                         &[BUCKET_FAKEIP_LEASE],
                         &address,
@@ -600,7 +906,7 @@ impl CacheFile {
                         <[u8; 4]>::try_from(address.as_slice()).unwrap(),
                     ))
                 };
-                return Ok(Ok(ip));
+                return Ok(LeaseOne::Ack(Ok(ip)));
             }
         }
         let host_bits = request.bits.saturating_sub(request.prefix);
@@ -616,17 +922,30 @@ impl CacheFile {
         };
         // Usable offsets 2..=range_size-2 (network,
         // network+1 and broadcast/last reserved, as
-        // official). No wrap, no reuse: past the end the
+        // official). The cursor never wraps: past the
+        // end, the recycle pass may reassign an expired,
+        // unreferenced lease (batch 2); otherwise the
         // request fails instead of evicting an owner.
         let max_offset = range_size.saturating_sub(2);
         let cursor = if request.v6 { cursor6 } else { cursor4 };
         let mut offset = (*cursor).max(1) + 1;
         let ip = loop {
             if offset > max_offset {
-                return Ok(Err(format!(
-                    "fakeip pool exhausted for {}; refusing to reuse an address",
-                    request.domain
-                )));
+                if let Some(pool) = recycle_pool.as_deref_mut() {
+                    if let Some(ip) = Self::recycle_one(
+                        tx,
+                        request,
+                        generation,
+                        fingerprint,
+                        allocated_ms,
+                        network,
+                        max_offset,
+                        pool,
+                    )? {
+                        return Ok(LeaseOne::Ack(Ok(ip)));
+                    }
+                }
+                return Ok(LeaseOne::Exhausted);
             }
             let value = network + offset;
             let address: Vec<u8> = if request.v6 {
@@ -658,7 +977,170 @@ impl CacheFile {
             &address,
             &lease_record(generation, fingerprint, allocated_ms, &request.domain),
         )?;
-        Ok(Ok(ip))
+        Ok(LeaseOne::Ack(Ok(ip)))
+    }
+
+    /// Scan the lease bucket once for recyclable leases
+    /// (batch 2): expired (allocated_ms + TTL <= now),
+    /// no active hold, release grace passed, and
+    /// generation/fingerprint consistent with lease
+    /// meta. A record failing any check is never a
+    /// candidate (stale-generation records stay for
+    /// batch 3 recovery; the request SERVFAILs instead
+    /// of reusing them). Oldest first per family.
+    fn recycle_candidates(
+        tx: &mut crate::bbolt_db::WriteTx,
+        generation: u64,
+        fingerprint: u64,
+        now_ms: u64,
+        ownership: &HashMap<std::net::IpAddr, OwnershipEntry>,
+    ) -> Result<RecyclePool, String> {
+        let mut pool = RecyclePool::default();
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        tx.for_each_path(&[BUCKET_FAKEIP_LEASE], &mut |key, is_bucket, value| {
+            if !is_bucket && key != LEASE_META_KEY {
+                entries.push((key.to_vec(), value.to_vec()));
+            }
+            true
+        })?;
+        for (address, data) in entries {
+            let Some(record) = decode_lease_record(&data) else {
+                continue;
+            };
+            if record.generation != generation || record.fingerprint != fingerprint {
+                continue;
+            }
+            if record
+                .allocated_ms
+                .saturating_add(adapter::FAKEIP_LEASE_TTL_MS)
+                > now_ms
+            {
+                continue;
+            }
+            let ip = match address.len() {
+                4 => std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                    <[u8; 4]>::try_from(address.as_slice()).unwrap(),
+                )),
+                16 => std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                    <[u8; 16]>::try_from(address.as_slice()).unwrap(),
+                )),
+                _ => continue,
+            };
+            if let Some(entry) = ownership.get(&ip) {
+                if entry.refs > 0
+                    || entry.last_release_ms.saturating_add(LEASE_RELEASE_GRACE_MS) > now_ms
+                {
+                    continue;
+                }
+            }
+            let candidate = RecycleCandidate {
+                allocated_ms: record.allocated_ms,
+                address,
+                domain: record.domain,
+            };
+            if ip.is_ipv6() {
+                pool.v6.push_back(candidate);
+            } else {
+                pool.v4.push_back(candidate);
+            }
+        }
+        for queue in [&mut pool.v4, &mut pool.v6] {
+            queue
+                .make_contiguous()
+                .sort_by_key(|candidate| candidate.allocated_ms);
+        }
+        Ok(pool)
+    }
+
+    /// Reassign the oldest recyclable lease in the
+    /// requested range to `request.domain`, inside `tx`
+    /// (batch 2): the old domain index entry is deleted
+    /// and both index directions plus the lease record
+    /// are rewritten in the same transaction as the
+    /// meta/cursor update the caller commits. The
+    /// cursor does not move (recycled addresses sit
+    /// behind it; it never wraps). Each popped
+    /// candidate is revalidated against the transaction
+    /// state (bidirectional consistency, record
+    /// unchanged, in-range usable offset); a candidate
+    /// failing revalidation is discarded, never reused.
+    #[allow(clippy::too_many_arguments)]
+    fn recycle_one(
+        tx: &mut crate::bbolt_db::WriteTx,
+        request: &LeaseRequest,
+        generation: u64,
+        fingerprint: u64,
+        allocated_ms: u64,
+        network: u128,
+        max_offset: u128,
+        pool: &mut RecyclePool,
+    ) -> Result<Option<std::net::IpAddr>, String> {
+        let domain_bucket = if request.v6 {
+            BUCKET_FAKEIP_DOMAIN6
+        } else {
+            BUCKET_FAKEIP_DOMAIN4
+        };
+        let queue = if request.v6 {
+            &mut pool.v6
+        } else {
+            &mut pool.v4
+        };
+        while let Some(candidate) = queue.pop_front() {
+            if candidate.domain == request.domain {
+                continue;
+            }
+            let value: u128 = candidate
+                .address
+                .iter()
+                .fold(0u128, |acc, byte| (acc << 8) | u128::from(*byte));
+            let offset = value.wrapping_sub(network);
+            if !(2..=max_offset).contains(&offset) {
+                continue;
+            }
+            // Bidirectional consistency + record unchanged
+            // since the scan (an earlier request in this
+            // batch may have adopted or reassigned it).
+            if tx
+                .get_path(&[BUCKET_FAKEIP], &candidate.address)?
+                .as_deref()
+                != Some(candidate.domain.as_bytes())
+                || tx
+                    .get_path(&[domain_bucket], candidate.domain.as_bytes())?
+                    .as_deref()
+                    != Some(candidate.address.as_slice())
+            {
+                continue;
+            }
+            let record = tx
+                .get_path(&[BUCKET_FAKEIP_LEASE], &candidate.address)?
+                .and_then(|data| decode_lease_record(&data));
+            match record {
+                Some(record)
+                    if record.generation == generation
+                        && record.fingerprint == fingerprint
+                        && record.allocated_ms == candidate.allocated_ms
+                        && record.domain == candidate.domain => {}
+                _ => continue,
+            }
+            let ip = if request.v6 {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(value))
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(value as u32))
+            };
+            // Old owner cleared first, then both index
+            // directions point at the new domain
+            // (put_fakeip dedupes the same way; explicit
+            // here so the old mapping cannot survive).
+            tx.delete_path(&[domain_bucket], candidate.domain.as_bytes())?;
+            put_fakeip(tx, ip, &request.domain)?;
+            tx.put_path(
+                &[BUCKET_FAKEIP_LEASE],
+                &candidate.address,
+                &lease_record(generation, fingerprint, allocated_ms, &request.domain),
+            )?;
+            return Ok(Some(ip));
+        }
+        Ok(None)
     }
 
     /// Stamp lease meta for a pre-lease database whose
@@ -1030,6 +1512,272 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map["dual.example#6"], "fd00::2");
         assert_eq!(next6, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rewrite a lease record's allocated_ms (and
+    /// optionally generation) to simulate ageing.
+    fn age_lease(cache: &CacheFile, ip: std::net::IpAddr, age_ms: u64, generation_delta: u64) {
+        let address: Vec<u8> = match ip {
+            std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+            std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        cache
+            .transact(|tx, _state| {
+                let record = tx
+                    .get_path(&[BUCKET_FAKEIP_LEASE], &address)?
+                    .and_then(|data| decode_lease_record(&data))
+                    .expect("lease record");
+                tx.put_path(
+                    &[BUCKET_FAKEIP_LEASE],
+                    &address,
+                    &lease_record(
+                        record.generation + generation_delta,
+                        record.fingerprint,
+                        now_ms().saturating_sub(age_ms),
+                        &record.domain,
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    fn lease_record_of(cache: &CacheFile, ip: std::net::IpAddr) -> LeaseRecord {
+        let address: Vec<u8> = match ip {
+            std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+            std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        cache
+            .with_db(|db| db.get_path(&[BUCKET_FAKEIP_LEASE], &address))
+            .flatten()
+            .and_then(|data| decode_lease_record(&data))
+            .expect("lease record")
+    }
+
+    /// Move the release-grace clock past expiry.
+    fn pass_release_grace(cache: &CacheFile, ip: std::net::IpAddr) {
+        let mut ownership = cache.fakeip_lease.ownership.lock().unwrap();
+        if let Some(entry) = ownership.get_mut(&ip) {
+            entry.last_release_ms = now_ms().saturating_sub(LEASE_RELEASE_GRACE_MS + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn active_hold_blocks_recycling_until_close_and_expiry() {
+        let (cache, dir) = test_cache("hold-blocks");
+        // /30: one usable address.
+        cache.set_fakeip_ranges(Some((0xc612_0000, 30)), None);
+        let ip = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .unwrap();
+        // Expired, but an active connection holds it:
+        // pool-full must fail, never reuse the address.
+        age_lease(&cache, ip, adapter::FAKEIP_LEASE_TTL_MS + 1, 0);
+        let hold = cache
+            .hold_fakeip(ip, "a.example")
+            .unwrap()
+            .expect("durable hold");
+        assert_eq!(cache.fakeip_active_refs(ip), 1);
+        let err = cache
+            .lease_fakeip("b.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pool exhausted"), "{err}");
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map["a.example#4"], ip.to_string());
+        // Connection closes; release grace still blocks.
+        drop(hold);
+        assert_eq!(cache.fakeip_active_refs(ip), 0);
+        let err = cache
+            .lease_fakeip("b.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pool exhausted"), "{err}");
+        // Grace passed + expired + unreferenced: recycle.
+        pass_release_grace(&cache, ip);
+        let recycled = cache
+            .lease_fakeip("b.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .unwrap();
+        assert_eq!(recycled, ip);
+        // Old domain mapping cleared, both directions
+        // agree on the new owner (load_fakeip check).
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["b.example#4"], ip.to_string());
+        assert_eq!(lease_record_of(&cache, ip).domain, "b.example");
+        // A stale hold for the old owner fails explicitly;
+        // the new owner holds fine.
+        assert!(cache.hold_fakeip(ip, "a.example").is_err());
+        assert!(cache.hold_fakeip(ip, "b.example").unwrap().is_some());
+        // The new lease is unexpired: the old domain
+        // cannot take the address back.
+        let err = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pool exhausted"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unexpired_and_stale_generation_never_recycled() {
+        let (cache, dir) = test_cache("no-reuse-unexpired");
+        cache.set_fakeip_ranges(Some((0xc612_0000, 30)), None);
+        let ip = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .unwrap();
+        // Fresh lease: pool full fails.
+        assert!(cache
+            .lease_fakeip("b.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .is_err());
+        // Just under the TTL: still not recyclable.
+        age_lease(&cache, ip, adapter::FAKEIP_LEASE_TTL_MS - 60_000, 0);
+        assert!(cache
+            .lease_fakeip("b.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .is_err());
+        // Expired but generation-inconsistent with meta:
+        // never recycled (batch 3 recovery owns it).
+        age_lease(&cache, ip, adapter::FAKEIP_LEASE_TTL_MS + 1, 1);
+        assert!(cache
+            .lease_fakeip("b.example", 1, 0xc612_0000, 30, 32)
+            .await
+            .is_err());
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map["a.example#4"], ip.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recycle_oldest_first_and_cursor_unchanged() {
+        let (cache, dir) = test_cache("recycle-oldest");
+        // /29: usable offsets 2..=6 (five addresses).
+        cache.set_fakeip_ranges(Some((0xc612_0000, 29)), None);
+        let mut ips = Vec::new();
+        for i in 0..5 {
+            ips.push(
+                cache
+                    .lease_fakeip(&format!("h{i}.example"), 1, 0xc612_0000, 29, 32)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let cursor_before = cache.lease_meta().unwrap().cursor4;
+        // All expired; h2 is the oldest.
+        for (i, ip) in ips.iter().enumerate() {
+            let age = adapter::FAKEIP_LEASE_TTL_MS + if i == 2 { 100_000 } else { 1_000 };
+            age_lease(&cache, *ip, age, 0);
+        }
+        let recycled = cache
+            .lease_fakeip("new.example", 1, 0xc612_0000, 29, 32)
+            .await
+            .unwrap();
+        assert_eq!(recycled, ips[2], "oldest lease recycled first");
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 5);
+        assert!(!map.contains_key("h2.example#4"));
+        assert_eq!(map["new.example#4"], ips[2].to_string());
+        // Cursor never wraps or moves backward on recycle.
+        assert_eq!(cache.lease_meta().unwrap().cursor4, cursor_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn adopt_renews_only_past_threshold() {
+        let (cache, dir) = test_cache("adopt-renew");
+        let ip = cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        // Young record: adopt does not rewrite it.
+        age_lease(&cache, ip, 60_000, 0);
+        let before = lease_record_of(&cache, ip).allocated_ms;
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        assert_eq!(lease_record_of(&cache, ip).allocated_ms, before);
+        // Past the renewal threshold: adopt renews, so
+        // the lease is no longer near expiry.
+        age_lease(&cache, ip, adapter::FAKEIP_LEASE_RENEW_AFTER_MS + 1, 0);
+        cache
+            .lease_fakeip("a.example", 1, 0xc612_0000, 15, 32)
+            .await
+            .unwrap();
+        let renewed = lease_record_of(&cache, ip).allocated_ms;
+        assert!(now_ms().saturating_sub(renewed) < 60_000, "{renewed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recycle_batch_atomic_and_partial_candidate() {
+        let (cache, dir) = test_cache("recycle-batch");
+        // /29 pool filled, only two leases expired.
+        cache.set_fakeip_ranges(Some((0xc612_0000, 29)), None);
+        let fill: Vec<LeaseRequest> = (0..5)
+            .map(|i| LeaseRequest {
+                domain: format!("h{i}.example"),
+                v6: false,
+                base: 0xc612_0000,
+                prefix: 29,
+                bits: 32,
+            })
+            .collect();
+        let filled = cache.commit_lease_batch(&fill);
+        let ips: Vec<std::net::IpAddr> = filled.into_iter().map(|ack| ack.unwrap()).collect();
+        age_lease(&cache, ips[0], adapter::FAKEIP_LEASE_TTL_MS + 2_000, 0);
+        age_lease(&cache, ips[1], adapter::FAKEIP_LEASE_TTL_MS + 1_000, 0);
+        // Three new domains, two candidates: two recycle
+        // atomically in one transaction, the third fails
+        // without disturbing any index.
+        let batch: Vec<LeaseRequest> = (0..3)
+            .map(|i| LeaseRequest {
+                domain: format!("n{i}.example"),
+                v6: false,
+                base: 0xc612_0000,
+                prefix: 29,
+                bits: 32,
+            })
+            .collect();
+        let results = cache.commit_lease_batch(&batch);
+        assert_eq!(results[0].clone().unwrap(), ips[0]);
+        assert_eq!(results[1].clone().unwrap(), ips[1]);
+        assert!(results[2].is_err(), "{:?}", results[2]);
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 5);
+        assert_eq!(map["n0.example#4"], ips[0].to_string());
+        assert_eq!(map["n1.example#4"], ips[1].to_string());
+        assert!(!map.contains_key("h0.example#4"));
+        assert!(!map.contains_key("h1.example#4"));
+        assert!(map.contains_key("h2.example#4"));
+        // Injected commit failure leaves every mapping
+        // untouched (no partial recycle).
+        age_lease(&cache, ips[2], adapter::FAKEIP_LEASE_TTL_MS + 1, 0);
+        cache
+            .fakeip_lease
+            .fail_next_commit
+            .store(true, Ordering::SeqCst);
+        let results = cache.commit_lease_batch(&[LeaseRequest {
+            domain: "n3.example".to_string(),
+            v6: false,
+            base: 0xc612_0000,
+            prefix: 29,
+            bits: 32,
+        }]);
+        assert!(results[0].is_err());
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 5);
+        assert!(map.contains_key("h2.example#4"));
+        assert!(!map.contains_key("n3.example#4"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

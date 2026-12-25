@@ -73,6 +73,31 @@ fn fakeip_no_mapping_cap_and_flush_restart() {
 }
 
 #[test]
+fn fakeip_lease_renewal_due_after_half_ttl() {
+    // Batch 2 ownership: a leased mapping renews on a
+    // hit once past the half-TTL threshold; ephemeral
+    // allocations are not tracked and never renew.
+    let mut state = FakeIpState::default();
+    let base = u32::from(Ipv4Addr::new(198, 18, 0, 0)) as u128;
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
+    state.insert_leased("a.test", TYPE_A, ip, base);
+    assert!(!state.lease_renewal_due("a.test", TYPE_A));
+    // Restored mapping: renewal due on first hit.
+    state
+        .lease_renewed
+        .insert(("a.test".to_string(), TYPE_A), None);
+    assert!(state.lease_renewal_due("a.test", TYPE_A));
+    state.mark_lease_renewed("a.test", TYPE_A);
+    assert!(!state.lease_renewal_due("a.test", TYPE_A));
+    // Ephemeral allocation: untracked, never due.
+    state.allocate("b.test", TYPE_A, base, 15, 32);
+    assert!(!state.lease_renewal_due("b.test", TYPE_A));
+    // Eviction (recycled owner) drops the clock.
+    state.evict(&("a.test".to_string(), TYPE_A));
+    assert!(!state.lease_renewal_due("a.test", TYPE_A));
+}
+
+#[test]
 fn hosts_file_parse_and_hot_reload() {
     // Stage-1 D26 (hosts_file.go): comments/aliases,
     // 5s cache window, mtime+size reload after it.

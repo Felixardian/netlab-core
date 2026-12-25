@@ -270,6 +270,10 @@ struct FlowState {
     routed: bool,
     effective_mtu: u32,
     tracker: Option<Arc<dyn FlowTracker>>,
+    /// Durable FakeIP lease hold (batch 2 ownership),
+    /// cloned from the verdict: the lease is not
+    /// recycled while this forwarded flow lives.
+    _fakeip_hold: Option<common::flow::FakeIpHold>,
     established: bool,
     fin_forward: bool,
     fin_reverse: bool,
@@ -1832,6 +1836,7 @@ impl FlowDispatcher {
             routed,
             effective_mtu,
             tracker: verdict.tracker.clone(),
+            _fakeip_hold: verdict.fakeip_hold.clone(),
             established: false,
             fin_forward: false,
             fin_reverse: false,

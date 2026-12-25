@@ -40,7 +40,7 @@
 
 use crate::context::{BoxFuture, DialContext};
 use crate::endpoint::Endpoint;
-use crate::flow::{FlowJudgeRequest, FlowTracker, FlowVerdict};
+use crate::flow::{FakeIpHold, FlowJudgeRequest, FlowTracker, FlowVerdict};
 use crate::group::InterruptHandle;
 use crate::outbound::PacketConn;
 use crate::route::{NatBehavior, ReplySink, ResolveRequest, RouteDecision, RoutePlan};
@@ -237,6 +237,21 @@ pub trait TunnelContext: Send + Sync {
     /// FakeIP reverse mapping: the domain a fake address
     /// was allocated for, if any.
     fn fakeip_reverse(&self, ip: IpAddr) -> Option<String>;
+    /// FakeIP reverse mapping plus a durable-lease hold
+    /// (batch 2 ownership): the returned opaque guard
+    /// keeps the lease from being recycled while the
+    /// flow lives; attach it to the flow verdict.
+    /// `Ok(None)` = no mapping. The guard is None when
+    /// no durable store is configured (ephemeral
+    /// allocation). `Err` = the persisted mapping
+    /// changed under the lookup (recycled/flushed); the
+    /// flow must fail explicitly, not dial stale.
+    fn fakeip_reverse_hold(
+        &self,
+        ip: IpAddr,
+    ) -> Result<Option<(String, Option<FakeIpHold>)>, CoreError> {
+        Ok(self.fakeip_reverse(ip).map(|domain| (domain, None)))
+    }
     /// Walk route rules from `from_index` (route
     /// PreMatch / L4 plan; sniff/resolve pending actions
     /// returned, not executed).
