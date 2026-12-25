@@ -79,6 +79,7 @@ pub(crate) fn api_outbound_type(engine: &ServiceManager, tag: &str) -> Option<&'
         common::OutboundKind::Cns { .. } => "cns",
         common::OutboundKind::Tor { .. } => "tor",
         common::OutboundKind::Bridge { .. } => "bridge",
+        common::OutboundKind::Tailcat(_) => "tailcat",
     })
 }
 

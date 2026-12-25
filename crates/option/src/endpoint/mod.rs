@@ -124,7 +124,7 @@ mod masque;
 mod openconnect;
 mod openvpn;
 mod sstp;
-mod tailscale;
+pub(crate) mod tailscale;
 mod vpn;
 mod wireguard;
 

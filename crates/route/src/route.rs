@@ -369,6 +369,9 @@ impl RouteManager {
                     && packet_encoding == "packetaddr"
                     && !target.meta.udp_connect
             }
+            // protocol/tailscale/tailcat_outbound.go
+            // IPOnly() = true.
+            Some(OutboundKind::Tailcat(_)) => true,
             _ => false,
         }
     }

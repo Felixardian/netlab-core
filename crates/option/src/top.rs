@@ -2268,9 +2268,8 @@ mod tests {
             assert!(err.contains("unknown"), "{config}: {err}");
         }
 
-        // New generic shape: tailcat inbound parses (explicit
-        // unimplemented at start), tailcat outbound errors
-        // explicitly as unimplemented, not unknown-field.
+        // New generic shape: tailcat inbound and outbound
+        // parse (runtime in endpoint::tailcat).
         parse(
             r#"{"inbounds":[{"type":"tailcat","tag":"tc","private_key":"k",
                 "derp_servers":[{"server":"derp.example.com","server_port":8443,
@@ -2284,15 +2283,36 @@ mod tests {
                 "outbounds":[{"type":"direct","tag":"direct"}]}"#,
         )
         .unwrap();
-        let err = parse(
+        parse(
             r#"{"outbounds":[{"type":"tailcat","tag":"tc",
                 "server_public_key":"a","server_disco_key":"b",
                 "derp_servers":[{"server":"derp.example.com"}]}]}"#,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("tailcat outbound is unimplemented"), "{err}");
-        assert!(!err.contains("unknown"), "{err}");
+        .unwrap();
+        // DERP exclusivity conflicts error at parse
+        // (newTailcatDERP).
+        for config in [
+            r#"{"outbounds":[{"type":"tailcat","tag":"tc",
+                "server_public_key":"a","server_disco_key":"b"}]}"#,
+            r#"{"outbounds":[{"type":"tailcat","tag":"tc",
+                "server_public_key":"a","server_disco_key":"b",
+                "derp_region":1,"derp_servers":["derp.example.com"]}]}"#,
+            r#"{"inbounds":[{"type":"tailcat","tag":"tc","private_key":"k",
+                "derp_map_url":"https://example.com/map.json",
+                "derp_servers":["derp.example.com"]}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+            r#"{"inbounds":[{"type":"tailcat","tag":"tc","private_key":"k",
+                "http_client":"chosen",
+                "derp_servers":["derp.example.com"]}],
+                "outbounds":[{"type":"direct","tag":"direct"}],
+                "http_clients":[{"tag":"chosen"}]}"#,
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(
+                err.contains("derp") || err.contains("http_client"),
+                "{config}: {err}"
+            );
+        }
     }
 
     #[test]

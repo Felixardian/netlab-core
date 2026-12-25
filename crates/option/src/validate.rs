@@ -258,6 +258,11 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                     check_ref(member, "group member", problems);
                 }
             }
+            OutboundKind::Tailcat(options) => {
+                if let Some(d) = &options.detour {
+                    check_ref(d, "detour", problems);
+                }
+            }
             OutboundKind::Block | OutboundKind::Pass | OutboundKind::Bridge { .. } => {}
         }
     }

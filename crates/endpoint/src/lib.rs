@@ -20,5 +20,6 @@ pub mod openvpn;
 pub mod sstp;
 pub mod stack;
 pub mod system_device;
+pub mod tailcat;
 pub mod tailscale;
 pub mod wireguard;

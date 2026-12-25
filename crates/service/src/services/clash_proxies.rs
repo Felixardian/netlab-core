@@ -51,6 +51,7 @@ impl ServiceManager {
             OutboundKind::Cns { .. } => "CNS",
             OutboundKind::Tor { .. } => "Tor",
             OutboundKind::Bridge { .. } => "Bridge",
+            OutboundKind::Tailcat(_) => "Tailcat",
         })
     }
 

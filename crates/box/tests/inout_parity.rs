@@ -126,8 +126,10 @@ fn stub_and_unknown_types() {
     assert!(err.contains("dns outbound is deprecated"), "{err}");
     let err = parse_err(r#"{"outbounds":[{"type":"wireguard","tag":"wg"}]}"#);
     assert!(err.contains("WireGuard outbound is deprecated"), "{err}");
+    // tailcat parses; missing DERP selection is the
+    // explicit newTailcatDERP error.
     let err = parse_err(r#"{"outbounds":[{"type":"tailcat","tag":"tc"}]}"#);
-    assert!(err.contains("tailcat"), "{err}");
+    assert!(err.contains("derp_region"), "{err}");
     let err = parse_err(r#"{"outbounds":[{"type":"nosuch","tag":"x"}]}"#);
     assert!(err.contains("unknown outbound type: nosuch"), "{err}");
 }

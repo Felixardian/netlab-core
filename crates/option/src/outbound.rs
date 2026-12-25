@@ -1512,12 +1512,6 @@ fn parse_outbound_kind(
             ));
         }
         "tailcat" => {
-            // Field table first (option/tailcat.go
-            // TailcatOutboundOptions + TailcatDERPOptions +
-            // DialerOptions): unknown fields, including the
-            // pre-beta.5 derp_servers entry shape handled in
-            // inout_validate, error as decode errors before
-            // the explicit unimplemented error below.
             let mut keys = vec![
                 "type",
                 "tag",
@@ -1532,9 +1526,15 @@ fn parse_outbound_kind(
             ];
             keys.extend(DIALER_KEYS);
             check_keys(obj, &keys, "tailcat outbound")?;
-            return Err(invalid(
-                "tailcat outbound is unimplemented: tailcat is a control-plane-free DERP/disco/WireGuard mesh node (protocol/tailscale/tailcat_*.go), which the tsnet sidecar cannot provide (tsnet requires a control server); use a tailscale endpoint instead",
-            ));
+            OutboundKind::Tailcat(Box::new(common::TailcatOutboundOptions {
+                private_key: get_str(obj, "private_key").unwrap_or_default(),
+                server_public_key: get_str(obj, "server_public_key").unwrap_or_default(),
+                server_disco_key: get_str(obj, "server_disco_key").unwrap_or_default(),
+                pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
+                derp: crate::inbound::parse_tailcat_derp(obj, "tailcat outbound")?,
+                detour: get_ref(obj, "detour").filter(|v| !v.is_empty()),
+                domain_resolver: opt_resolver(obj)?,
+            }))
         }
         other => return Err(invalid(format!("unknown outbound type: {other}"))),
     };

@@ -564,15 +564,19 @@ async fn route_options_override_address() {
 
 #[tokio::test]
 async fn unimplemented_inbounds_listed_at_startup() {
+    // tailcat is implemented: a malformed private_key
+    // fails startup explicitly (NewTailcatInbound).
     let options = option::parse(
         r#"{"inbounds":[
-              {"type":"tailcat","tag":"tailcat"}],
+              {"type":"tailcat","tag":"tailcat","private_key":"k",
+               "derp_servers":["127.0.0.1"]}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     )
     .unwrap();
     let engine = Engine::new(options);
     let err = engine.start_inbounds().await.unwrap_err().to_string();
     assert!(err.contains("tailcat"), "{err}");
+    assert!(err.contains("private_key"), "{err}");
     // cloudflared is implemented: a malformed token fails
     // startup explicitly, a well-formed token starts (edge
     // connection retries in the background; no real

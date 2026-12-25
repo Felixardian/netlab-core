@@ -320,6 +320,38 @@ pub(crate) async fn start_derp(
             .ok_or_else(|| msg(format!("invalid verify_client_key: {key}")))?;
         verify_keys.push(bytes.try_into().unwrap());
     }
+    // verify_client_inbound: tailcat users allowlist keys
+    // (official derp Admission source HasNodeKey over
+    // TailcatInbound.UserPublicKeys).
+    let mut verify_inbound_configured = false;
+    for inbound_tag in &service.verify_client_inbound {
+        let inbound = engine
+            .options
+            .inbounds
+            .iter()
+            .find(|inbound| &inbound.tag == inbound_tag)
+            .ok_or_else(|| {
+                msg(format!(
+                    "verify_client_inbound: inbound not found: {inbound_tag}"
+                ))
+            })?;
+        let common::InboundKind::Tailcat(options) = &inbound.kind else {
+            return Err(msg(format!(
+                "verify_client_inbound: inbound is not Tailcat: {inbound_tag}"
+            )));
+        };
+        verify_inbound_configured = true;
+        for user in &options.users {
+            let bytes = common::base64_decode_strict(&user.public_key)
+                .filter(|bytes| bytes.len() == 32)
+                .ok_or_else(|| {
+                    msg(format!(
+                        "verify_client_inbound[{inbound_tag}]: invalid user public_key"
+                    ))
+                })?;
+            verify_keys.push(bytes.try_into().unwrap());
+        }
+    }
     let mut verify_urls = Vec::new();
     for (index, verify) in service.verify_client_url.iter().enumerate() {
         let client = engine
@@ -335,6 +367,7 @@ pub(crate) async fn start_derp(
         clients: Mutex::new(HashMap::new()),
         watchers: Mutex::new(Vec::new()),
         verify_keys,
+        verify_inbound_configured,
         verify_urls,
         verify_endpoint_tags: service.verify_client_endpoint.clone(),
         forwarders: Mutex::new(HashMap::new()),

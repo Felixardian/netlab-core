@@ -658,6 +658,9 @@ pub async fn start_endpoint(
                 udp_nat_max: options.udp_nat_max,
                 udp_mapping: nat_behavior(&options.udp_mapping),
                 udp_filtering: nat_behavior(&options.udp_filtering),
+                user_lookup: None,
+                dst_rewrite: None,
+                reply_source: None,
             }),
             packet_out_tx,
             StackOptions {

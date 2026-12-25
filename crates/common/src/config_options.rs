@@ -52,6 +52,7 @@ impl OutboundKind {
             OutboundKind::Hysteria { .. } => "hysteria",
             OutboundKind::Cns { .. } => "cns",
             OutboundKind::Tor { .. } => "tor",
+            OutboundKind::Tailcat(_) => "tailcat",
             OutboundKind::Bridge { .. } => "bridge",
         }
     }
@@ -163,6 +164,7 @@ impl OutboundKind {
             | OutboundKind::Hysteria { detour, .. }
             | OutboundKind::Cns { detour, .. }
             | OutboundKind::Tor { detour, .. } => detour,
+            OutboundKind::Tailcat(options) => &options.detour,
             OutboundKind::Block
             | OutboundKind::Pass
             | OutboundKind::Selector { .. }
@@ -478,6 +480,9 @@ pub enum OutboundKind {
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
     },
+    /// option/tailcat.go TailcatOutboundOptions
+    /// (protocol/tailscale/tailcat_outbound.go).
+    Tailcat(Box<TailcatOutboundOptions>),
     /// option/bridge.go BridgeOutboundOptions: L3-only platform
     /// backend (protocol/bridge); modeled, dialing errors.
     Bridge {
@@ -673,6 +678,7 @@ pub fn outbound_detour(kind: &OutboundKind) -> Option<&str> {
         | OutboundKind::Hysteria { detour, .. }
         | OutboundKind::Cns { detour, .. }
         | OutboundKind::Tor { detour, .. } => detour.as_deref(),
+        OutboundKind::Tailcat(options) => options.detour.as_deref(),
         _ => None,
     }
 }
@@ -696,6 +702,7 @@ pub fn set_outbound_detour(kind: &mut OutboundKind, value: Option<String>) {
         | OutboundKind::Hysteria { detour, .. }
         | OutboundKind::Cns { detour, .. }
         | OutboundKind::Tor { detour, .. } => *detour = value,
+        OutboundKind::Tailcat(options) => options.detour = value,
         _ => {}
     }
 }
@@ -761,6 +768,7 @@ pub fn outbound_domain_resolver_mut(
         | OutboundKind::Tor {
             domain_resolver, ..
         } => Some(domain_resolver),
+        OutboundKind::Tailcat(options) => Some(&mut options.domain_resolver),
         _ => None,
     }
 }
@@ -1447,10 +1455,13 @@ pub enum InboundKind {
     Tun(Box<TunOptions>),
     /// option/cloudflared.go CloudflaredInboundOptions.
     Cloudflared(Box<CloudflaredOptions>),
+    /// option/tailcat.go TailcatInboundOptions
+    /// (protocol/tailscale/tailcat_inbound.go).
+    Tailcat(Box<TailcatInboundOptions>),
     /// Modeled/validated types whose runtime is platform- or
     /// endpoint-bound and not ported; startup errors explicitly
     /// listing every such inbound (redirect/tproxy need original
-    /// destination syscalls, tailcat needs its control plane,
+    /// destination syscalls,
     /// hysteria v1 and snell servers are not ported yet).
     Unimplemented {
         type_name: String,
@@ -1481,6 +1492,7 @@ impl InboundKind {
             InboundKind::TProxy { .. } => "tproxy",
             InboundKind::Tun(_) => "tun",
             InboundKind::Cloudflared(_) => "cloudflared",
+            InboundKind::Tailcat(_) => "tailcat",
             InboundKind::Unimplemented { .. } => "unimplemented",
         }
     }
@@ -1506,6 +1518,7 @@ impl InboundKind {
             | InboundKind::TProxy { listen, .. } => Some(listen),
             InboundKind::Tun(_)
             | InboundKind::Cloudflared(_)
+            | InboundKind::Tailcat(_)
             | InboundKind::Unimplemented { .. } => None,
         }
     }

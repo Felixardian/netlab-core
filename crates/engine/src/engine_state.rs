@@ -98,6 +98,12 @@ pub(crate) struct ProtoCacheState {
     /// endpoint (`base[peer=p]`) builds from the shared
     /// base device instead of starting a second one.
     pub(crate) wg_nodes: Mutex<HashMap<String, Arc<endpoint::wireguard::WgEndpoint>>>,
+    /// Lazy tailcat outbound clients by tag
+    /// (protocol/tailscale/tailcat_outbound.go node cache).
+    pub(crate) tailcat_clients: Mutex<HashMap<String, Arc<endpoint::tailcat::TailcatClient>>>,
+    /// Running tailcat inbound servers by tag (kept alive;
+    /// verify_client_inbound reads user keys from options).
+    pub(crate) tailcat_servers: Mutex<HashMap<String, Arc<endpoint::tailcat::TailcatServer>>>,
 }
 
 /// platform domain state (Phase 3a; 7 fields).

@@ -453,6 +453,17 @@ pub struct Forwarder {
     pub udp_nat_max: u32,
     pub udp_mapping: NatBehavior,
     pub udp_filtering: NatBehavior,
+    /// Authenticated user name for a flow source address
+    /// (tailcat users allowlist; official metadata.User).
+    pub user_lookup: Option<Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>>,
+    /// Destination rewrite before routing (tailcat NAT64
+    /// unmap / own-address loopback); replaces the default
+    /// host-flow loopback rewrite when set.
+    pub dst_rewrite: Option<Arc<dyn Fn(IpAddr) -> IpAddr + Send + Sync>>,
+    /// UDP reply source presentation: (reply source,
+    /// original destination) -> source shown to the client
+    /// (tailcat NAT64 map back / own address).
+    pub reply_source: Option<Arc<dyn Fn(IpAddr, IpAddr) -> IpAddr + Send + Sync>>,
 }
 
 /// Start the inner stack. `packet_out` receives inner IP packets to
@@ -968,6 +979,12 @@ async fn run_stack(
                         if src_ip.is_loopback() && local_ips.contains(&orig_dst) {
                             src_ip = orig_dst;
                         }
+                        if let Some(present) = forwarder
+                            .as_ref()
+                            .and_then(|forwarder| forwarder.reply_source.as_ref())
+                        {
+                            src_ip = present(src_ip, orig_dst);
+                        }
                         let packet = common::build_udp_packet(
                             src_ip, source.port, client_ip, client_port, &payload,
                         );
@@ -1087,14 +1104,32 @@ fn handle_inner(
             let nat_max = forwarder.udp_nat_max;
             let mapping = forwarder.udp_mapping;
             let filtering = forwarder.udp_filtering;
-            let dst = UdpAddr::new(host_flow_dst(local_ips, parsed.dst), dst_port);
+            let dst = UdpAddr::new(
+                match &forwarder.dst_rewrite {
+                    Some(rewrite) => rewrite(parsed.dst).to_string(),
+                    None => host_flow_dst(local_ips, parsed.dst),
+                },
+                dst_port,
+            );
+            let user = forwarder
+                .user_lookup
+                .as_ref()
+                .and_then(|lookup| lookup(parsed.src));
             let payload = payload[8..].to_vec();
             let sink = ReplySink::Channel(reply_tx.clone());
             runtime::spawn_scoped(async move {
                 let _ = engine
-                    .udp_forward(
-                        &inbound, client, &dst, &payload, timeout, mapping, filtering, nat_max,
+                    .udp_forward_with_user(
+                        &inbound,
+                        client,
+                        &dst,
+                        &payload,
+                        timeout,
+                        mapping,
+                        filtering,
+                        nat_max,
                         sink,
+                        user.as_deref(),
                     )
                     .await;
             });
@@ -1137,13 +1172,20 @@ fn handle_inner(
                         let stream = bridge_stream(id, from_stack, flow_tx.clone());
                         let engine = forwarder.engine.clone();
                         let target = Target {
-                            host: host_flow_dst(local_ips, parsed.dst),
+                            host: match &forwarder.dst_rewrite {
+                                Some(rewrite) => rewrite(parsed.dst).to_string(),
+                                None => host_flow_dst(local_ips, parsed.dst),
+                            },
                             port: dst_port,
                             network: "tcp".into(),
                             inbound: forwarder.inbound.clone(),
                             meta: common::TargetMeta {
                                 source_ip: Some(parsed.src),
                                 source_port: Some(src_port),
+                                auth_user: forwarder
+                                    .user_lookup
+                                    .as_ref()
+                                    .and_then(|lookup| lookup(parsed.src)),
                                 ..Default::default()
                             },
                         };

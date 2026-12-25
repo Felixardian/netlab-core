@@ -113,7 +113,8 @@ pub use packet::{
 };
 pub use proto_options::{
     base64_decode_strict, parse_uuid, CloudflaredDialer, CloudflaredOptions, GroupProviders,
-    Hy2Realm, Masquerade, NamedUser, SsDestination, User,
+    Hy2Realm, Masquerade, NamedUser, SsDestination, TailcatDerpOptions, TailcatInboundOptions,
+    TailcatOutboundOptions, TailcatUser, User,
 };
 pub use route_types::{RejectMethod, RouteOptionsFields};
 pub use rule_options::{

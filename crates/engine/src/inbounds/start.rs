@@ -64,6 +64,11 @@ impl Engine {
                         problems.push(format!("inbound[{tag}]: {error}"));
                     }
                 }
+                InboundKind::Tailcat(options) => {
+                    if let Err(error) = endpoint::tailcat::validate_inbound(options) {
+                        problems.push(format!("inbound[{tag}]: {error}"));
+                    }
+                }
                 InboundKind::Hysteria { tls, .. } if !tls_enabled(tls) => {
                     problems.push(format!(
                         "inbound[{tag}]: hysteria inbound: tls.enabled is required"
@@ -223,6 +228,31 @@ impl Engine {
         // the Cloudflare edge (protocol/cloudflared). Token
         // validation fails startup explicitly; the tunnel
         // itself reconnects in the background.
+        // tailcat has no listen socket either: it connects
+        // to its DERP region and admits meowing clients
+        // (protocol/tailscale/tailcat_inbound.go Start:
+        // DERP map resolution is synchronous, so a bad
+        // region fails startup).
+        if let InboundKind::Tailcat(options) = &inbound.kind {
+            let fetcher = if options.derp.derp_servers.is_empty() {
+                self.tailcat_map_fetcher(&options.derp.http_client)?
+            } else {
+                None
+            };
+            let server = endpoint::tailcat::start_server(
+                self.clone() as Arc<dyn DialContext>,
+                inbound.tag.clone(),
+                options,
+                fetcher,
+            )
+            .await?;
+            self.proto_cache
+                .tailcat_servers
+                .lock()
+                .unwrap()
+                .insert(inbound.tag.clone(), server);
+            return Ok(None);
+        }
         if let InboundKind::Cloudflared(options) = &inbound.kind {
             cloudflared::validate(options)?;
             runtime::spawn_scoped(cloudflared::serve(

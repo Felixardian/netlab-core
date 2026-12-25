@@ -29,7 +29,8 @@ pub use common::{
     LOG_LEVELS,
 };
 pub use common::{
-    CloudflaredDialer, CloudflaredOptions, Masquerade, NamedUser, SsDestination, User,
+    CloudflaredDialer, CloudflaredOptions, Masquerade, NamedUser, SsDestination,
+    TailcatDerpOptions, TailcatInboundOptions, TailcatOutboundOptions, TailcatUser, User,
 };
 pub use common::{TunHttpProxyOptions, TunOptions, TunPlatformOptions};
 use serde_json::{Map, Value};
@@ -47,6 +48,32 @@ pub(crate) fn legacy_sniff_timeout_set(obj: &Map<String, Value>) -> bool {
         }
         Some(_) => true,
     }
+}
+
+/// `option/tailcat.go` TailcatDERPOptions shared by the
+/// tailcat inbound and outbound: field table + the
+/// newTailcatDERP conflict rules. Presence of `http_client`
+/// counts for the conflict even when it parses to the empty
+/// client (official checks the non-nil pointer).
+pub(crate) fn parse_tailcat_derp(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<TailcatDerpOptions, ConfigError> {
+    let http_client_present = obj.get("http_client").is_some_and(|v| !v.is_null());
+    let derp = TailcatDerpOptions {
+        derp_map_url: get_str(obj, "derp_map_url").unwrap_or_default(),
+        derp_region: get_i64_opt(obj, "derp_region", what)?.unwrap_or(0),
+        derp_servers: crate::endpoint::tailscale::parse_derp_servers(obj, what)?,
+        http_client: match obj.get("http_client") {
+            Some(value) => parse_http_client_ref(value, what)?,
+            None => None,
+        },
+    };
+    if http_client_present && !derp.derp_servers.is_empty() {
+        return Err(invalid("`http_client` conflicts with `derp_servers`"));
+    }
+    derp.validate().map_err(invalid)?;
+    Ok(derp)
 }
 
 pub(crate) fn parse_listen(
@@ -1584,11 +1611,30 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             ];
             allowed.extend_from_slice(DIALER_KEYS);
             check_keys(obj, &allowed, "tailcat inbound")?;
-            InboundKind::Unimplemented {
-                type_name: ty.clone(),
-                reason: "tailcat inbound is unimplemented: tailcat is a control-plane-free DERP/disco/WireGuard mesh node (protocol/tailscale/tailcat_*.go), which the tsnet sidecar cannot provide (tsnet requires a control server); use a tailscale endpoint instead"
-                    .into(),
+            let mut users = Vec::new();
+            if let Some(items) = obj.get("users").and_then(Value::as_array) {
+                for (index, item) in items.iter().enumerate() {
+                    let item = obj_of(item, &format!("tailcat inbound users[{index}]"))?;
+                    check_keys(
+                        item,
+                        &["name", "public_key"],
+                        &format!("tailcat inbound users[{index}]"),
+                    )?;
+                    users.push(TailcatUser {
+                        name: get_str(item, "name").unwrap_or_default(),
+                        public_key: get_str(item, "public_key").unwrap_or_default(),
+                    });
+                }
             }
+            InboundKind::Tailcat(Box::new(TailcatInboundOptions {
+                private_key: get_str(obj, "private_key").unwrap_or_default(),
+                pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
+                users,
+                derp: parse_tailcat_derp(obj, "tailcat inbound")?,
+                detour: get_ref(obj, "detour").filter(|v| !v.is_empty()),
+                domain_resolver: opt_resolver(obj)?,
+                dialer: parse_dialer_options(obj, "tailcat inbound")?,
+            }))
         }
         "ebpf" => {
             // Removed 2026-12-20 by user decision. Official/SBR

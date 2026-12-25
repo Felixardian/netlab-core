@@ -24,7 +24,6 @@ pub(crate) fn service_unimplemented(
     service: &common::Service,
 ) -> Vec<String> {
     let mut bad = Vec::new();
-    let label = format!("service {}[{}]", service.service_type, service.tag);
     if service.service_type == "derp" {
         // service/derp/service.go Start validation wording.
         for inbound_tag in &service.verify_client_inbound {
@@ -33,17 +32,11 @@ pub(crate) fn service_unimplemented(
                     "verify_client_inbound: inbound not found: {inbound_tag}"
                 )),
                 Some(inbound) => {
-                    let is_tailcat = matches!(
-                        &inbound.kind,
-                        common::InboundKind::Unimplemented { type_name, .. }
-                            if type_name == "tailcat"
-                    );
-                    if is_tailcat {
-                        bad.push(format!(
-                            "{label} verify_client_inbound[{inbound_tag}] unimplemented: \
-                             tailcat inbound runtime is not ported"
-                        ));
-                    } else {
+                    // Real admission: the tailcat inbound's
+                    // users allowlist keys are collected in
+                    // start_derp (official Admission source
+                    // from TailcatInbound.UserPublicKeys).
+                    if !matches!(&inbound.kind, common::InboundKind::Tailcat(_)) {
                         bad.push(format!(
                             "verify_client_inbound: inbound is not Tailcat: {inbound_tag}"
                         ));

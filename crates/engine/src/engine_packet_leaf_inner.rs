@@ -1113,6 +1113,7 @@ impl Engine {
             Some(OutboundKind::Tor { .. }) => Err(msg(
                 "tor outbound: UDP unsupported (protocol/tor ListenPacket returns os.ErrInvalid)",
             )),
+            Some(OutboundKind::Tailcat(options)) => self.listen_packet_tailcat(tag, &options).await,
             Some(OutboundKind::Bridge { .. }) => Err(msg("only L3 traffic is supported by bridge")),
             Some(_) => {
                 let key = (String::new(), dst.host.clone());

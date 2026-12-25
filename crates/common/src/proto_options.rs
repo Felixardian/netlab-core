@@ -6,7 +6,7 @@
 //! Hy2Realm::validate returns the message text; option
 //! wraps it in ConfigError at the parse site (same text).
 
-use crate::{DialerOptions, DomainResolver, HttpClientRef};
+use crate::{DerpServerOptions, DialerOptions, DomainResolver, HttpClientRef};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -86,6 +86,83 @@ pub struct CloudflaredOptions {
     pub region: String,
     pub control_dialer: CloudflaredDialer,
     pub tunnel_dialer: CloudflaredDialer,
+}
+
+/// `option/tailcat.go` TailcatDERPOptions: exactly one of
+/// `derp_region` (DERP map fetched from `derp_map_url`,
+/// default https://tailcat.dev/derpmap.json, through
+/// `http_client`) or `derp_servers` (generic DERP server
+/// entries, TLS on unless the entry's tls disables it).
+#[derive(Debug, Clone, Default)]
+pub struct TailcatDerpOptions {
+    pub derp_map_url: String,
+    pub derp_region: i64,
+    pub derp_servers: Vec<DerpServerOptions>,
+    pub http_client: Option<HttpClientRef>,
+}
+
+impl TailcatDerpOptions {
+    /// protocol/tailscale/tailcat_derp.go newTailcatDERP
+    /// conflict rules (official wording).
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.derp_servers.is_empty() && self.derp_region != 0 {
+            return Err("`derp_region` conflicts with `derp_servers`".into());
+        }
+        if !self.derp_servers.is_empty() {
+            if !self.derp_map_url.is_empty() {
+                return Err("`derp_map_url` conflicts with `derp_servers`".into());
+            }
+            if self.http_client.is_some() {
+                return Err("`http_client` conflicts with `derp_servers`".into());
+            }
+            for server in &self.derp_servers {
+                if server.server.is_empty() {
+                    return Err("missing `server` in `derp_servers`".into());
+                }
+            }
+            return Ok(());
+        }
+        if self.derp_region > 0 {
+            return Ok(());
+        }
+        Err("one of `derp_region` or `derp_servers` is required".into())
+    }
+}
+
+/// `option/tailcat.go` TailcatUser: allowlisted client node
+/// key with an optional display name (route `user`).
+#[derive(Debug, Clone, Default)]
+pub struct TailcatUser {
+    pub name: String,
+    pub public_key: String,
+}
+
+/// `option/tailcat.go` TailcatInboundOptions. Keys are
+/// base64-std 32-byte Curve25519 keys; empty `users` admits
+/// any client that can reach the DERP region.
+#[derive(Debug, Clone, Default)]
+pub struct TailcatInboundOptions {
+    pub private_key: String,
+    pub pre_shared_key: String,
+    pub users: Vec<TailcatUser>,
+    pub derp: TailcatDerpOptions,
+    pub detour: Option<String>,
+    pub domain_resolver: Option<DomainResolver>,
+    pub dialer: DialerOptions,
+}
+
+/// `option/tailcat.go` TailcatOutboundOptions. Empty
+/// `private_key` generates a process-lifetime key at
+/// construction (official NewTailcatOutbound).
+#[derive(Debug, Clone, Default)]
+pub struct TailcatOutboundOptions {
+    pub private_key: String,
+    pub server_public_key: String,
+    pub server_disco_key: String,
+    pub pre_shared_key: String,
+    pub derp: TailcatDerpOptions,
+    pub detour: Option<String>,
+    pub domain_resolver: Option<DomainResolver>,
 }
 
 /// Hysteria2Realm (option/hysteria2.go): NAT-traversal

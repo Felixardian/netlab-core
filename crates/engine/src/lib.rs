@@ -80,6 +80,7 @@ mod engine_route;
 mod engine_service;
 mod engine_start;
 mod engine_state;
+mod engine_tailcat;
 mod engine_traits;
 mod engine_transport_dial;
 mod engine_tunnel;

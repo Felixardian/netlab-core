@@ -557,6 +557,10 @@ impl Engine {
                     "inbound {} is cloudflared and cannot accept TCP detour injection",
                     inbound.tag
                 ))),
+                InboundKind::Tailcat(_) => Err(msg(format!(
+                    "inbound {} is tailcat and cannot accept TCP detour injection",
+                    inbound.tag
+                ))),
                 InboundKind::Unimplemented { type_name, reason } => Err(msg(format!(
                     "inbound {} ({type_name}) unimplemented: {reason}",
                     inbound.tag

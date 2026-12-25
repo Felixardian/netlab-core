@@ -102,6 +102,9 @@ pub async fn start_server(
         udp_nat_max: options.common.udp_nat_max,
         udp_mapping: crate::stack::nat_behavior(&options.common.udp_mapping),
         udp_filtering: crate::stack::nat_behavior(&options.common.udp_filtering),
+        user_lookup: None,
+        dst_rewrite: None,
+        reply_source: None,
     };
     let (handle, inner_tx) = start_stack(
         tag.clone(),

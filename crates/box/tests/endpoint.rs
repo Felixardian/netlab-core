@@ -492,6 +492,9 @@ async fn spawn_openconnect_gateway(
         udp_nat_max: 0,
         udp_mapping: endpoint::stack::nat_behavior(""),
         udp_filtering: endpoint::stack::nat_behavior(""),
+        user_lookup: None,
+        dst_rewrite: None,
+        reply_source: None,
     };
     let (handle, inner_tx) = endpoint::stack::start_stack(
         "cstp-gateway".into(),

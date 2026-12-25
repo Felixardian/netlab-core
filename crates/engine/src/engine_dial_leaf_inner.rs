@@ -908,6 +908,7 @@ impl Engine {
                     .clone();
                 proto::outbound::tor::dial(&client, target).await
             }
+            Some(OutboundKind::Tailcat(options)) => self.dial_tailcat(tag, &options, target).await,
             Some(OutboundKind::Bridge { .. }) => Err(msg("only L3 traffic is supported by bridge")),
             Some(_) => {
                 let key = (

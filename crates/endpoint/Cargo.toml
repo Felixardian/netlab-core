@@ -56,6 +56,7 @@ ml-kem = { workspace = true }
 rcgen = { workspace = true }
 h2 = { workspace = true }
 serde_json = { workspace = true }
+crypto_box = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]

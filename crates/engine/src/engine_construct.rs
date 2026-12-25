@@ -192,6 +192,8 @@ impl Engine {
                 wg_clients: tokio::sync::Mutex::new(HashMap::new()),
                 tailscale_nodes: Mutex::new(HashMap::new()),
                 wg_nodes: Mutex::new(HashMap::new()),
+                tailcat_clients: Mutex::new(HashMap::new()),
+                tailcat_servers: Mutex::new(HashMap::new()),
             },
             http_client: http_client::HttpClientState::new(),
             service: service_manager,
