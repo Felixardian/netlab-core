@@ -294,7 +294,7 @@ pub static OFFICIAL_FINGERPRINTS: &[OfficialFingerprint] = &[
     },
     OfficialFingerprint {
         name: "android",
-        target: OfficialTarget::Parrot("android_11_okhttp"),
+        target: OfficialTarget::Parrot("android_11_ok_http"),
     },
     OfficialFingerprint {
         name: "random",
@@ -528,7 +528,7 @@ mod tests {
             "firefox_56",
             "ios_11_1",
             "ios_12_1",
-            "android_11_okhttp",
+            "android_11_ok_http",
             "360_7_5",
         ] {
             let parrot = parrot(name).expect(name);

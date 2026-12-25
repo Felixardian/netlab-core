@@ -2442,7 +2442,7 @@ assessment, fatal vs registered-deviation blockers per
 element, conclusion boring-first. Distribution: boring
 16, hand-written 14, none fully expressible 11
 (chrome 58/62, 115_pq/120_pq/115_pq_psk Kyber draft
-share, firefox 55/56, ios 11.1/12.1, android_11_okhttp,
+share, firefox 55/56, ios 11.1/12.1, android_11_ok_http,
 360_7_5), rustls 0. Official targets: chrome/edge/qq
 boring, firefox/safari/ios hand-written, 360/android
 none (keep today's approximate hand-written shape

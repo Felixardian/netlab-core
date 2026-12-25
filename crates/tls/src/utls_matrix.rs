@@ -550,7 +550,7 @@ mod tests {
                 "firefox_56",
                 "ios_11_1",
                 "ios_12_1",
-                "android_11_okhttp",
+                "android_11_ok_http",
                 "360_7_5",
                 "chrome_115_pq_psk",
             ]
@@ -584,7 +584,7 @@ mod tests {
         // (1.3-only), boring is assessed on its elements
         // (1.2 handshake itself is expressible there);
         // the TLS 1.2 floor does not delete them.
-        for name in ["chrome_58", "firefox_55", "android_11_okhttp", "360_7_5"] {
+        for name in ["chrome_58", "firefox_55", "android_11_ok_http", "360_7_5"] {
             let row = assess(parrot(name).expect(name));
             assert!(row.handwritten.has_fatal(), "{name}");
             assert!(
