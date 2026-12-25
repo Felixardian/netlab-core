@@ -122,11 +122,13 @@ impl CacheFile {
         // addresses can be reallocated to other domains.
         self.flush();
         let mut state = self.state.lock().unwrap();
-        let metadata = state
-            .root
-            .bucket(BUCKET_FAKEIP)
-            .and_then(|bucket| bucket.get(KEY_FAKEIP_METADATA))
-            .and_then(Self::parse_fakeip_metadata);
+        let metadata = match state.db.get_path(&[BUCKET_FAKEIP], KEY_FAKEIP_METADATA) {
+            Ok(value) => value.and_then(|value| Self::parse_fakeip_metadata(&value)),
+            Err(error) => {
+                self.note_read_error(&mut state, error);
+                None
+            }
+        };
         let ranges_match = match &metadata {
             Some((range4, range6, _, _)) => {
                 *range4 == state.fakeip_range4 && *range6 == state.fakeip_range6
@@ -140,18 +142,15 @@ impl CacheFile {
             // buckets are left untouched.
             if state.fakeip_range4.is_some() || state.fakeip_range6.is_some() {
                 drop_pending_fakeip(&mut state);
-                state.root.delete_bucket(BUCKET_FAKEIP);
-                state.root.delete_bucket(BUCKET_FAKEIP_DOMAIN4);
-                state.root.delete_bucket(BUCKET_FAKEIP_DOMAIN6);
                 state.fakeip_next4 = 0;
                 state.fakeip_next6 = 0;
-                if let Err(e) = self.save_locked(&mut state) {
-                    self.logger.log_tagged(
-                        LogLevel::Warn,
-                        "cache-file",
-                        format!("cache_file save failed: {e}"),
-                    );
-                }
+                drop(state);
+                self.mutate(|tx| {
+                    tx.delete_bucket_path(&[BUCKET_FAKEIP])?;
+                    tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN4])?;
+                    tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN6])?;
+                    Ok(())
+                });
             }
             return (HashMap::new(), 0, 0);
         }
@@ -169,35 +168,58 @@ impl CacheFile {
         state.fakeip_next4 = state.fakeip_next4.max(next4);
         state.fakeip_next6 = state.fakeip_next6.max(next6);
         // loadFakeIP: domain buckets only count when the
-        // address bucket agrees.
-        let mut map = HashMap::new();
-        if let Some(address_bucket) = state.root.bucket(BUCKET_FAKEIP) {
-            for (bucket_name, suffix, v6) in [
-                (BUCKET_FAKEIP_DOMAIN4, "4", false),
-                (BUCKET_FAKEIP_DOMAIN6, "6", true),
-            ] {
-                if let Some(domain_bucket) = state.root.bucket(bucket_name) {
-                    for (domain, entry) in &domain_bucket.entries {
-                        let crate::bbolt::Entry::Value(address) = entry else {
-                            continue;
-                        };
-                        if address.len() != if v6 { 16 } else { 4 } || domain.is_empty() {
-                            continue;
-                        }
-                        if address_bucket.get(address) == Some(&**domain) {
-                            let ip: std::net::IpAddr = if v6 {
-                                std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&**address).unwrap())
-                                    .into()
-                            } else {
-                                std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&**address).unwrap())
-                                    .into()
-                            };
-                            map.insert(
-                                format!("{}#{suffix}", String::from_utf8_lossy(domain)),
-                                ip.to_string(),
-                            );
-                        }
+        // address bucket agrees. Both buckets stream from
+        // the snapshot; the returned map is the consumer's
+        // allocation table, not cache residency.
+        let mut address_map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        if let Err(error) =
+            state
+                .db
+                .for_each_path(&[BUCKET_FAKEIP], &mut |key, is_bucket, value| {
+                    if !is_bucket {
+                        address_map.insert(key.to_vec(), value.to_vec());
                     }
+                    true
+                })
+        {
+            self.note_read_error(&mut state, error);
+            return (HashMap::new(), state.fakeip_next4, state.fakeip_next6);
+        }
+        let mut map = HashMap::new();
+        for (bucket_name, suffix, v6) in [
+            (BUCKET_FAKEIP_DOMAIN4, "4", false),
+            (BUCKET_FAKEIP_DOMAIN6, "6", true),
+        ] {
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            if let Err(error) =
+                state
+                    .db
+                    .for_each_path(&[bucket_name], &mut |key, is_bucket, value| {
+                        if !is_bucket {
+                            entries.push((key.to_vec(), value.to_vec()));
+                        }
+                        true
+                    })
+            {
+                self.note_read_error(&mut state, error);
+                return (HashMap::new(), state.fakeip_next4, state.fakeip_next6);
+            }
+            for (domain, address) in entries {
+                if address.len() != if v6 { 16 } else { 4 } || domain.is_empty() {
+                    continue;
+                }
+                if address_map.get(&address) == Some(&domain) {
+                    let ip: std::net::IpAddr = if v6 {
+                        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(address.as_slice()).unwrap())
+                            .into()
+                    } else {
+                        std::net::Ipv4Addr::from(<[u8; 4]>::try_from(address.as_slice()).unwrap())
+                            .into()
+                    };
+                    map.insert(
+                        format!("{}#{suffix}", String::from_utf8_lossy(&domain)),
+                        ip.to_string(),
+                    );
                 }
             }
         }
@@ -262,19 +284,17 @@ impl CacheFile {
     /// official Store.Reset.
     pub fn clear_fakeip(&self) {
         let _flush_guard = self.flush_lock.lock().unwrap();
-        let mut state = self.state.lock().unwrap();
-        drop_pending_fakeip(&mut state);
-        state.root.delete_bucket(BUCKET_FAKEIP);
-        state.root.delete_bucket(BUCKET_FAKEIP_DOMAIN4);
-        state.root.delete_bucket(BUCKET_FAKEIP_DOMAIN6);
-        state.fakeip_next4 = 0;
-        state.fakeip_next6 = 0;
-        if let Err(e) = self.save_locked(&mut state) {
-            self.logger.log_tagged(
-                LogLevel::Warn,
-                "cache-file",
-                format!("cache_file save failed: {e}"),
-            );
+        {
+            let mut state = self.state.lock().unwrap();
+            drop_pending_fakeip(&mut state);
+            state.fakeip_next4 = 0;
+            state.fakeip_next6 = 0;
         }
+        self.mutate(|tx| {
+            tx.delete_bucket_path(&[BUCKET_FAKEIP])?;
+            tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN4])?;
+            tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN6])?;
+            Ok(())
+        });
     }
 }

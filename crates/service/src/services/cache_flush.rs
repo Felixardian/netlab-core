@@ -6,113 +6,109 @@ use super::*;
 
 impl CacheFile {
     /// pending.go Flush: apply pending dns/rdrc/fakeip
-    /// entries to the root, then commit. The root is
-    /// shallow-cloned under the state lock (Arc-shared
-    /// tree; later mutations copy-on-write their path) and
-    /// the dirty-page planning + commit + fsync runs
-    /// outside it (under
-    /// commit_lock), so query-path enqueues never wait on
-    /// disk. On failure entries return to pending.
+    /// entries in one write transaction, then commit.
+    /// The transaction is built under commit+state locks
+    /// (only the touched node paths load), the state lock
+    /// drops for apply+fsync so query-path enqueues never
+    /// wait on disk, and readers keep the previous
+    /// snapshot until the committed one swaps in. On
+    /// failure entries return to pending.
     pub fn flush(&self) {
         let _flush_guard = self.flush_lock.lock().unwrap();
-        let (writing, mut snapshot_root, mut gen, mut last_written) = {
+        let _commit_guard = self.commit_lock.lock().unwrap();
+        let (writing, plan) = {
             let mut state = self.state.lock().unwrap();
             if state.pending.count == 0 {
                 return;
             }
-            let writing = std::mem::take(&mut state.pending);
-            for (key, value) in &writing.dns_cache {
-                let (transport, qname, qtype) = key;
-                self.create_bucket(&mut state.root, BUCKET_DNS_CACHE)
-                    .bucket_mut(transport.as_bytes())
-                    .put_arc(
-                        std::sync::Arc::from(dns_cache_key_bytes(qname, *qtype)),
-                        value.clone(),
-                    );
-            }
-            for (key, expire) in &writing.rdrc {
-                let (transport, qname, qtype) = key;
-                self.create_bucket(&mut state.root, BUCKET_RDRC)
-                    .bucket_mut(transport.as_bytes())
-                    .put(
-                        dns_cache_key_bytes(qname, *qtype),
-                        expire.to_be_bytes().to_vec(),
-                    );
-            }
-            if !writing.fakeip.is_empty() {
-                for ((domain, _is_v6), ip) in &writing.fakeip {
-                    put_fakeip(&mut state.root, *ip, domain);
+            match self.prepare_locked(&mut state) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Corrupted and reset empty: the queued
+                    // batch is lost like upstream's failed
+                    // batch (prepare cleared pending).
+                    return;
                 }
-                let metadata = Self::fakeip_metadata_bytes(&state);
-                state
-                    .root
-                    .bucket_mut(BUCKET_FAKEIP)
-                    .put(KEY_FAKEIP_METADATA.to_vec(), metadata);
-            }
-            state.root_gen += 1;
-            let gen = state.root_gen;
-            let last_written = state.last_written;
-            (writing, state.root.clone(), gen, last_written)
-        };
-        // Commit outside the state lock, reconciling with
-        // synchronous saves that raced us: commit_lock
-        // serializes commits, root_gen/committed_gen say
-        // whether our snapshot is current, already
-        // persisted by a newer save, or superseded by a
-        // newer root whose save failed (commit that one
-        // instead of overwriting it with our snapshot).
-        let outcome = loop {
-            let _commit_guard = self.commit_lock.lock().unwrap();
-            // Never block on the state lock while holding
-            // commit_lock: a synchronous save holds state
-            // and waits for commit_lock, so blocking here
-            // deadlocks. Release and retry instead; that
-            // save then commits and the generation check
-            // below settles who persists what.
-            let state = match self.state.try_lock() {
-                Ok(state) => state,
-                Err(_) => {
-                    drop(_commit_guard);
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-            };
-            if state.committed_gen >= gen {
-                // A newer (or equal) root already persisted,
-                // including these entries unless a clear
-                // intentionally removed them.
-                return;
-            }
-            if state.root_gen != gen {
-                snapshot_root = state.root.clone();
-                gen = state.root_gen;
-                last_written = state.last_written;
-            }
-            drop(state);
-            match self.commit_snapshot(&snapshot_root, last_written) {
-                Ok(outcome) => break outcome,
                 Err(e) => {
                     self.logger.log_tagged(
                         LogLevel::Warn,
                         "cache-file",
                         format!("save cache: {e}"),
                     );
-                    drop(_commit_guard);
+                    return;
+                }
+            }
+            let writing = std::mem::take(&mut state.pending);
+            // Visible to load_dns_entry/load_rdrc while the
+            // commit applies outside the state lock.
+            state.writing = Some(writing.clone());
+            let metadata = if writing.fakeip.is_empty() {
+                None
+            } else {
+                Some(Self::fakeip_metadata_bytes(&state))
+            };
+            let mut tx = state.db.begin_write();
+            let applied = (|| -> Result<(), String> {
+                for (key, value) in &writing.dns_cache {
+                    let (transport, qname, qtype) = key;
+                    let mut path = self.bucket_path(BUCKET_DNS_CACHE);
+                    path.push(transport.as_bytes().to_vec());
+                    let refs = Self::path_refs(&path);
+                    tx.put_path(&refs, &dns_cache_key_bytes(qname, *qtype), value)?;
+                }
+                for (key, expire) in &writing.rdrc {
+                    let (transport, qname, qtype) = key;
+                    let mut path = self.bucket_path(BUCKET_RDRC);
+                    path.push(transport.as_bytes().to_vec());
+                    let refs = Self::path_refs(&path);
+                    tx.put_path(
+                        &refs,
+                        &dns_cache_key_bytes(qname, *qtype),
+                        &expire.to_be_bytes(),
+                    )?;
+                }
+                if let Some(metadata) = &metadata {
+                    for ((domain, _is_v6), ip) in &writing.fakeip {
+                        put_fakeip(&mut tx, *ip, domain)?;
+                    }
+                    tx.put_path(&[BUCKET_FAKEIP], KEY_FAKEIP_METADATA, metadata)?;
+                }
+                Ok(())
+            })();
+            let plan = applied.and_then(|_| tx.plan_commit());
+            match plan {
+                Ok(plan) => (writing, plan),
+                Err(e) => {
+                    self.logger.log_tagged(
+                        LogLevel::Warn,
+                        "cache-file",
+                        format!("save cache: {e}"),
+                    );
+                    state.writing = None;
+                    drop(state);
                     self.requeue_pending(writing);
                     return;
                 }
             }
         };
-        let mut state = self.state.lock().unwrap();
-        if outcome.corrupted && state.root_gen == gen {
-            state.root = crate::bbolt::Bucket::default();
-            state.pending = PendingWrites::default();
-            state.writing = None;
-        }
-        if state.committed_gen < gen {
-            state.txid = outcome.txid;
-            state.last_written = Some(outcome.fingerprint);
-            state.committed_gen = gen;
+        let outcome = match plan {
+            Some(plan) => self.apply_plan(&plan),
+            None => Ok(()),
+        };
+        match outcome {
+            Ok(()) => {
+                let mut state = self.state.lock().unwrap();
+                state.writing = None;
+            }
+            Err(e) => {
+                self.logger
+                    .log_tagged(LogLevel::Warn, "cache-file", format!("save cache: {e}"));
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.writing = None;
+                }
+                self.requeue_pending(writing);
+            }
         }
     }
 

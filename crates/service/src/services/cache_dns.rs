@@ -61,7 +61,7 @@ impl CacheFile {
         qtype: u16,
     ) -> Option<(Vec<u8>, u64)> {
         let key = (transport.to_string(), qname.to_string(), qtype);
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let pending_value = state
             .pending
             .dns_cache
@@ -75,11 +75,19 @@ impl CacheFile {
             .cloned();
         let value: std::sync::Arc<[u8]> = match pending_value {
             Some(value) => value,
-            None => self
-                .bucket(&state.root, BUCKET_DNS_CACHE)
-                .and_then(|bucket| bucket.bucket(transport.as_bytes()))
-                .and_then(|bucket| bucket.get(&dns_cache_key_bytes(qname, qtype)))
-                .map(std::sync::Arc::from)?,
+            None => {
+                let mut path = self.bucket_path(BUCKET_DNS_CACHE);
+                path.push(transport.as_bytes().to_vec());
+                let refs = Self::path_refs(&path);
+                match state.db.get_path(&refs, &dns_cache_key_bytes(qname, qtype)) {
+                    Ok(Some(value)) => std::sync::Arc::from(value),
+                    Ok(None) => return None,
+                    Err(error) => {
+                        self.note_read_error(&mut state, error);
+                        return None;
+                    }
+                }
+            }
         };
         if value.len() < 8 {
             return None;
@@ -98,14 +106,12 @@ impl CacheFile {
             state.pending.count -= 1;
             state.pending.size -= (key.1.len() + entry.len()) as i64;
         }
-        self.delete_bucket(&mut state.root, BUCKET_DNS_CACHE);
-        if let Err(e) = self.save_locked(&mut state) {
-            self.logger.log_tagged(
-                LogLevel::Warn,
-                "cache-file",
-                format!("cache_file save failed: {e}"),
-            );
-        }
+        drop(state);
+        let path = self.bucket_path(BUCKET_DNS_CACHE);
+        self.mutate(|tx| {
+            let refs = Self::path_refs(&path);
+            tx.delete_bucket_path(&refs).map(|_| ())
+        });
     }
 
     /// SaveRDRCAsync (rdrc.go queueRDRC).
@@ -124,7 +130,7 @@ impl CacheFile {
     pub fn load_rdrc(&self, transport: &str, qname: &str, qtype: u16) -> bool {
         let key = (transport.to_string(), qname.to_string(), qtype);
         let now = unix_now();
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if let Some(expire) = state.pending.rdrc.get(&key).or_else(|| {
             state
                 .writing
@@ -135,15 +141,18 @@ impl CacheFile {
                 return true;
             }
         }
-        match self
-            .bucket(&state.root, BUCKET_RDRC)
-            .and_then(|bucket| bucket.bucket(transport.as_bytes()))
-            .and_then(|bucket| bucket.get(&dns_cache_key_bytes(qname, qtype)))
-        {
-            Some(content) if content.len() >= 8 => {
+        let mut path = self.bucket_path(BUCKET_RDRC);
+        path.push(transport.as_bytes().to_vec());
+        let refs = Self::path_refs(&path);
+        match state.db.get_path(&refs, &dns_cache_key_bytes(qname, qtype)) {
+            Ok(Some(content)) if content.len() >= 8 => {
                 now < u64::from_be_bytes(content[..8].try_into().unwrap())
             }
-            _ => false,
+            Ok(_) => false,
+            Err(error) => {
+                self.note_read_error(&mut state, error);
+                false
+            }
         }
     }
 
@@ -155,60 +164,64 @@ impl CacheFile {
             state.pending.size -= key.1.len() as i64;
         }
         state.pending.rdrc.clear();
-        self.delete_bucket(&mut state.root, BUCKET_RDRC);
-        if let Err(e) = self.save_locked(&mut state) {
-            self.logger
-                .log_tagged(LogLevel::Warn, "cache-file", format!("clear RDRC: {e}"));
-        }
+        drop(state);
+        let path = self.bucket_path(BUCKET_RDRC);
+        self.mutate(|tx| {
+            let refs = Self::path_refs(&path);
+            tx.delete_bucket_path(&refs).map(|_| ())
+        });
     }
 
     /// cleanupDNSCache / cleanupRDRC: drop expired (and
     /// malformed) entries and empty transport buckets.
+    /// The scan runs inside the write transaction (its
+    /// view, commit lock held) so a concurrent flush
+    /// cannot re-add an entry between scan and delete;
+    /// a cleanup that finds nothing expired writes
+    /// nothing.
     pub(crate) fn cleanup_bucket(&self, bucket_name: &[u8], optimistic: Duration) {
         let now = unix_now();
-        self.mutate(|cache, root| {
-            let Some(bucket) = (match cache.namespace_key() {
-                None => root.entries.get_mut(bucket_name),
-                Some(namespace) => {
-                    root.entries
-                        .get_mut(&namespace[..])
-                        .and_then(|entry| match entry {
-                            crate::bbolt::Entry::Bucket(ns) => {
-                                std::sync::Arc::make_mut(ns).entries.get_mut(bucket_name)
-                            }
-                            _ => None,
-                        })
+        let path = self.bucket_path(bucket_name);
+        self.mutate(|tx| {
+            let refs = Self::path_refs(&path);
+            let mut transports: Vec<Vec<u8>> = Vec::new();
+            tx.for_each_path(&refs, &mut |key, is_bucket, _value| {
+                if is_bucket {
+                    transports.push(key.to_vec());
                 }
-            }) else {
-                return;
-            };
-            let crate::bbolt::Entry::Bucket(bucket) = bucket else {
-                return;
-            };
-            let bucket = std::sync::Arc::make_mut(bucket);
-            let mut empty_transports = Vec::new();
-            for (transport, entry) in bucket.entries.iter_mut() {
-                let crate::bbolt::Entry::Bucket(transport_bucket) = entry else {
-                    continue;
-                };
-                let transport_bucket = std::sync::Arc::make_mut(transport_bucket);
-                transport_bucket.entries.retain(|_, entry| match entry {
-                    crate::bbolt::Entry::Value(value) => {
-                        if value.len() < 8 {
-                            return false;
+                true
+            })?;
+            for transport in transports {
+                let mut transport_path = path.clone();
+                transport_path.push(transport.clone());
+                let transport_refs = Self::path_refs(&transport_path);
+                let mut expired: Vec<Vec<u8>> = Vec::new();
+                let mut total = 0usize;
+                let mut has_sub_bucket = false;
+                tx.for_each_path(&transport_refs, &mut |key, is_bucket, value| {
+                    if is_bucket {
+                        has_sub_bucket = true;
+                    } else {
+                        total += 1;
+                        let keep = value.len() >= 8 && {
+                            let expire = u64::from_be_bytes(value[..8].try_into().unwrap());
+                            now <= expire + optimistic.as_secs()
+                        };
+                        if !keep {
+                            expired.push(key.to_vec());
                         }
-                        let expire = u64::from_be_bytes(value[..8].try_into().unwrap());
-                        now <= expire + optimistic.as_secs()
                     }
-                    crate::bbolt::Entry::Bucket(_) => true,
-                });
-                if transport_bucket.entries.is_empty() {
-                    empty_transports.push(transport.clone());
+                    true
+                })?;
+                if !has_sub_bucket && expired.len() == total {
+                    tx.delete_bucket_path(&transport_refs)?;
+                } else {
+                    for key in expired {
+                        tx.delete_path(&transport_refs, &key)?;
+                    }
                 }
             }
-            for transport in empty_transports {
-                bucket.entries.remove(&*transport);
-            }
+            Ok(())
         });
     }
 }

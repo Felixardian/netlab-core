@@ -58,7 +58,7 @@ pub(crate) fn cache_registry_key(path: &str) -> String {
 pub(crate) const FAKEIP_BATCH_ENTRIES: usize = 128;
 pub(crate) const FAKEIP_BATCH_WINDOW: Duration = Duration::from_millis(250);
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct PendingWrites {
     /// Arc-shared with the bucket tree after flush
     /// (put_arc), so a queued entry is never copied into
@@ -73,18 +73,17 @@ pub(crate) struct PendingWrites {
 }
 
 pub(crate) struct CacheState {
-    pub(crate) root: crate::bbolt::Bucket,
-    pub(crate) txid: u64,
-    /// Root generation: bumped by every save attempt
-    /// (save_locked / flush apply) under the state lock.
-    /// The batched flush clones the root, drops the state
-    /// lock and commits outside it; the generation tells
-    /// it whether a newer root already committed (its
-    /// snapshot is then redundant) or superseded it
-    /// (re-snapshot instead of overwriting newer state).
-    pub(crate) root_gen: u64,
-    /// Highest root generation known persisted.
-    pub(crate) committed_gen: u64,
+    /// Immutable committed snapshot (mmap / on-demand
+    /// page reads, crate::bbolt_db). The bucket tree is
+    /// never materialized in the heap; reads touch only
+    /// the pages they need, write transactions load only
+    /// their dirty paths.
+    pub(crate) db: crate::bbolt_db::Db,
+    /// Deep corruption found by a read (data page, not
+    /// meta): the next write transaction resets the
+    /// database before proceeding, like official
+    /// resetDB on a failed batch.
+    pub(crate) db_corrupt: Option<String>,
     pub(crate) pending: PendingWrites,
     pub(crate) writing: Option<PendingWrites>,
     /// FakeIP ranges from config (base, prefix, is_v6) for
@@ -96,13 +95,10 @@ pub(crate) struct CacheState {
     /// even when store_fakeip snapshots race.
     pub(crate) fakeip_next4: u32,
     pub(crate) fakeip_next6: u128,
-    /// Fingerprint (len, FNV-1a) of the file content as
-    /// last written/read by this instance, for runtime
-    /// corruption detection before each save (cache.go
-    /// resetDB). None until a known-good bbolt image is on
-    /// disk (fresh/legacy-migrated files skip detection on
-    /// their first save, which overwrites them anyway).
-    pub(crate) last_written: Option<(u64, u64)>,
+    /// Cost of the most recent commit (pages loaded /
+    /// written / freed): the incremental-commit evidence,
+    /// asserted by tests.
+    pub(crate) last_commit: Option<crate::bbolt_db::CommitStats>,
 }
 
 /// cache_file on the official bbolt layout
@@ -126,12 +122,14 @@ pub struct CacheFile {
     pub(crate) state: Mutex<CacheState>,
     /// Serializes flush() like official flushAccess.
     pub(crate) flush_lock: Mutex<()>,
-    /// Serializes whole-DB commits (plan + apply + fsync).
-    /// Lock order: state -> commit for the synchronous
-    /// save_locked paths; flush() never holds the state
-    /// lock while waiting on this (it snapshots, drops
-    /// state, then commits), so a query-path enqueue only
-    /// ever waits on the brief state lock, never on fsync.
+    /// Serializes write transactions (build + apply +
+    /// fsync). Lock order: flush -> commit -> state ->
+    /// lock_file. A transaction is built against the
+    /// current snapshot under commit+state, then the
+    /// state lock drops for apply+fsync, so a query-path
+    /// enqueue only ever waits on the brief state lock,
+    /// never on fsync; readers keep using the previous
+    /// snapshot until the committed one swaps in.
     pub(crate) commit_lock: Mutex<()>,
     /// Wakeup for the pending flush loop (buffer full or
     /// flush_interval timer armed by the first pending entry).

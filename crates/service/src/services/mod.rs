@@ -22,16 +22,19 @@
 //!   option::service and rejected here at startup, all listed.
 //!
 //! Deviations:
-//! - Cache file is the official bbolt layout (crate::bbolt,
-//!   inline buckets included); a cache.db written by the
+//! - Cache file is the official bbolt layout (inline
+//!   buckets included); a cache.db written by the
 //!   official kernel is readable here and vice versa.
-//!   Commits are copy-on-write transactions through the
+//!   Reads are mmap/on-demand snapshot page reads and
+//!   commits are copy-on-write write transactions that
+//!   load and write only dirty node paths, through the
 //!   lifetime-locked handle (flock on unix, LockFileEx on
-//!   windows; mmap + msync ordering on unix), rewriting
-//!   the whole tree into freed/extended pages instead of
-//!   bbolt's dirty-path-only pages (see bbolt module
-//!   docs). A pre-bbolt JSON cache.db
-//!   from this kernel is migrated into the bucket shape.
+//!   windows; mmap + msync ordering on unix) — see
+//!   crate::bbolt_db for the engine and its stated
+//!   deviations (synced freelist, 4096 fresh page size,
+//!   existing page size preserved). A pre-bbolt JSON
+//!   cache.db from this kernel is migrated into the
+//!   bucket shape.
 //!   store_rdrc is its own channel (rdrc2 bucket,
 //!   rdrc_timeout, deprecated warning); the only upstream
 //!   consumer is the DNS response-checker path

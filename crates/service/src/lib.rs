@@ -51,6 +51,7 @@
 //! `impl Engine` code.
 
 pub mod bbolt;
+pub mod bbolt_db;
 pub mod cert_provider;
 mod command;
 pub mod host;

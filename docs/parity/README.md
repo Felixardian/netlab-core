@@ -1796,3 +1796,137 @@ out-of-order; h3 behavior is config-pinned plus existing
 e2e, no slow-consumer QUIC loopback test; real-device and
 real-server (Xray/reF1nd) verification outstanding. No
 throughput improvement is claimed.
+
+Addendum 2026-12-25 (detail batch 2, cache_file
+mmap/on-demand reads + incremental transactions;
+real-device UNVERIFIED):
+
+Audit before the change (crates/service/src/bbolt.rs +
+services/cache_*.rs at 859c57c) — verified, not assumed:
+- The format was already true bbolt (meta/freelist/
+  branch/leaf/overflow/inline buckets, flock lifetime,
+  CoW commit with meta flip last, crash-atomic), and a
+  file written here was readable by the official kernel
+  and vice versa. "Not bbolt-compatible" would have
+  been a false premise; no format change was needed.
+- But the whole bucket tree was heap-resident: open
+  read the entire file into a Vec and materialized
+  every key/value into an Arc-shared tree, held for
+  the process lifetime.
+- Commit was dirty-page in write volume only: every
+  commit re-read the whole previous file, header-scanned
+  every page (scan_info), walked and hashed the whole
+  in-memory tree to dedup unchanged pages, and
+  fingerprinted the whole resulting file byte by byte.
+  CPU and transient heap were O(database) per commit,
+  however small the change. Sequential-fill repacking
+  also meant one insert into a large bucket shifted
+  most following leaf boundaries, so dedup missed and
+  write volume could approach O(bucket) for
+  fakeip/dns flushes.
+- Official comparison: bbolt mmaps the file, read
+  transactions touch only the pages they traverse,
+  write transactions materialize only touched nodes
+  and write dirty nodes + meta (NoFreelistSync: no
+  freelist write; the freelist is reconstructed by a
+  page scan on open). cache.go's batch is one such
+  transaction per flush/mutation.
+
+Evaluation (memory/CPU/write amplification/complexity/
+device): a bucket-level lazy overlay with repacking
+was rejected — it removes heap residency but keeps
+O(bucket) repack CPU and leaf-shift write amplification
+on every fakeip/dns flush, i.e. it would not have
+fixed the commit path. The chosen design is a
+page-level CoW B+tree transaction engine
+(crate::bbolt_db) mirroring bbolt's shape: immutable
+mmap snapshot reads (positioned-read fallback off
+unix), nodes loaded only along touched paths, balanced
+split at spill (~75% fill target), allocation only
+from the previous freelist or by extension, synced
+freelist, meta flip last through the existing
+mmap/msync apply. Complexity is contained in one new
+module; the cache layer's public behavior (buckets,
+namespacing, pending batching, resetDB semantics,
+legacy JSON migration, unknown-bucket cleanup) is
+unchanged. On device the win is startup heap/time on a
+large cache.db and per-flush CPU/write volume; the
+risk is a new storage engine under every cache
+consumer, mitigated by format-level tests below and
+by keeping the old full-tree parser as an independent
+reader that must parse every image the new engine
+writes. No speed multiple is claimed.
+
+Change: Db snapshot (meta + freelist at open; a
+NoFreelistSync official file reconstructs its freelist
+by header walk once, like bbolt, and the first commit
+writes a synced freelist); WriteTx with
+get/put/delete/create-bucket/delete-bucket/iterate by
+bucket path, rollback by drop, no-op transactions
+write nothing; CacheFile::transact as the single
+incremental-transaction entry (commit+state lock order,
+apply+fsync outside the state lock, previous snapshot
+serves readers until swap); runtime damage detection
+is O(1) meta-identity + inode instead of a whole-file
+fingerprint (corrupt -> reset empty and the triggering
+write is lost, as before; deleted/replaced -> snapshot
+image rewritten into the recreated file, tree kept, as
+before; changed-but-valid -> adopted instead of
+overwritten, a stated change that cannot mix pages
+from two transactions); existing page size is
+preserved (a 16KiB-page official file is no longer
+migration-rewritten at 4096), fresh files stay 4096.
+The former whole-tree commit planner (plan_commit,
+content dedup, whole-file fingerprint) is deleted;
+crate::bbolt keeps parse/serialize for migration and
+verification only.
+
+FakeIP durable-lease foundation: a lease allocation
+can now check address/domain buckets, write both
+directions plus the metadata counter, and commit or
+roll back as one atomic WriteTx through
+CacheFile::transact, instead of the pending-queue
+batch. Contract (documented on transact): the closure
+runs under commit+state locks, must be short, must
+not await, must not re-enter locking CacheFile
+methods. The lease policy itself is not implemented
+in this batch.
+
+Evidence: crates/service/src/bbolt_db.rs tests —
+50k-entry cache (>500 pages) opens touching <=4 pages
+and point-reads <=6; one put/delete in it loads <=8
+pages and writes <=10 (stats asserted, independent of
+database size); 2000 head inserts do not fragment;
+crash before meta flip keeps the old transaction;
+torn meta falls back, both-metas/truncation/data-page
+corruption error without panic; legacy serialize()
+image and 16KiB-page image open/commit/round-trip
+through the independent parser; NoFreelistSync image
+opens and commits; inline bucket grow/shrink/delete
+cycles recycle pages; rollback by drop. Cache-level
+tests: 20k-entry dns cache reopens and one
+store_selected commits within the same page bounds;
+legacy JSON still migrates; the pre-existing runtime
+corruption reset test passes unchanged.
+
+Residuals: freelist stays synced (official
+NoFreelistSync writes none per commit; ours writes
+O(free pages), small in steady state); delete
+rebalancing is drop-empty/collapse-single-child only
+(sparse leaves rebalance when next touched, not
+merged eagerly); no concurrent read transactions with
+page retention (snapshot under state lock); deep
+data-page corruption is detected on read and reset on
+the next write, not at open (official with a synced
+freelist behaves the same way; NoFreelistSync open
+scan detects more); load_fakeip still builds the
+consumer's full allocation map (that is dns state, not
+cache residency); external truncation under a live
+mmap can fault, same exposure as official bbolt.
+Real-device (Android mmap/flock/fsync behavior, large
+real cache.db) UNVERIFIED. The stale E1/E5 wordings in
+the stage-3 residual list above ("buckets not inline,
+whole-tree rewrite", "no runtime resetDB") predate
+the bbolt work and are superseded by this addendum
+and the batch-1-era cache state; they are not
+re-counted here.

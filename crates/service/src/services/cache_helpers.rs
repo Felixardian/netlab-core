@@ -11,8 +11,14 @@ pub(crate) fn dns_cache_key_bytes(qname: &str, qtype: u16) -> Vec<u8> {
     key
 }
 
-/// fakeip.go putFakeIP bidirectional dedupe.
-pub(crate) fn put_fakeip(root: &mut crate::bbolt::Bucket, ip: std::net::IpAddr, domain: &str) {
+/// fakeip.go putFakeIP bidirectional dedupe, inside a
+/// write transaction (sees its own writes, so a batch
+/// of allocations dedupes against itself).
+pub(crate) fn put_fakeip(
+    tx: &mut crate::bbolt_db::WriteTx,
+    ip: std::net::IpAddr,
+    domain: &str,
+) -> Result<(), String> {
     let address_bytes: Vec<u8> = match ip {
         std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
         std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
@@ -22,33 +28,24 @@ pub(crate) fn put_fakeip(root: &mut crate::bbolt::Bucket, ip: std::net::IpAddr, 
     } else {
         BUCKET_FAKEIP_DOMAIN6
     };
-    let old_domain = root
-        .bucket(BUCKET_FAKEIP)
-        .and_then(|bucket| bucket.get(&address_bytes))
-        .map(|value| value.to_vec());
+    let old_domain = tx.get_path(&[BUCKET_FAKEIP], &address_bytes)?;
     if let Some(old_domain) = old_domain {
         if old_domain != domain.as_bytes()
-            && root
-                .bucket(domain_bucket_name)
-                .and_then(|bucket| bucket.get(&old_domain))
+            && tx.get_path(&[domain_bucket_name], &old_domain)?.as_deref()
                 == Some(address_bytes.as_slice())
         {
-            root.bucket_mut(domain_bucket_name).delete(&old_domain);
+            tx.delete_path(&[domain_bucket_name], &old_domain)?;
         }
     }
-    let old_address = root
-        .bucket(domain_bucket_name)
-        .and_then(|bucket| bucket.get(domain.as_bytes()))
-        .map(|value| value.to_vec());
+    let old_address = tx.get_path(&[domain_bucket_name], domain.as_bytes())?;
     if let Some(old_address) = old_address {
         if old_address != address_bytes {
-            root.bucket_mut(BUCKET_FAKEIP).delete(&old_address);
+            tx.delete_path(&[BUCKET_FAKEIP], &old_address)?;
         }
     }
-    root.bucket_mut(BUCKET_FAKEIP)
-        .put(address_bytes.clone(), domain.as_bytes().to_vec());
-    root.bucket_mut(domain_bucket_name)
-        .put(domain.as_bytes().to_vec(), address_bytes);
+    tx.put_path(&[BUCKET_FAKEIP], &address_bytes, domain.as_bytes())?;
+    tx.put_path(&[domain_bucket_name], domain.as_bytes(), &address_bytes)?;
+    Ok(())
 }
 
 /// Migrate a pre-bbolt JSON cache.db (this kernel's old
@@ -156,7 +153,22 @@ pub(crate) fn migrate_legacy_json(bytes: &[u8]) -> Option<crate::bbolt::Bucket> 
                     Some((domain, "4" | "6")) => domain,
                     _ => key.as_str(),
                 };
-                put_fakeip(&mut root, ip, domain);
+                // Tree-shaped dedupe for the one-time
+                // legacy migration (the runtime path uses
+                // put_fakeip on a WriteTx).
+                let address_bytes: Vec<u8> = match ip {
+                    std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+                    std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+                };
+                let domain_bucket_name = if ip.is_ipv4() {
+                    BUCKET_FAKEIP_DOMAIN4
+                } else {
+                    BUCKET_FAKEIP_DOMAIN6
+                };
+                root.bucket_mut(BUCKET_FAKEIP)
+                    .put(address_bytes.clone(), domain.as_bytes().to_vec());
+                root.bucket_mut(domain_bucket_name)
+                    .put(domain.as_bytes().to_vec(), address_bytes);
             }
             // Counters ride along in a marker the loader
             // stamps into real metadata (see
@@ -188,35 +200,20 @@ impl CacheFile {
     /// official range-match rule keeps the mappings. No-op
     /// for native bbolt files (no legacy marker).
     pub fn stamp_migrated_fakeip(&self) {
-        let mut state = self.state.lock().unwrap();
-        let marker = state
-            .root
-            .bucket(BUCKET_FAKEIP)
-            .and_then(|bucket| bucket.get(b"fakeip_legacy_next"))
-            .map(|value| String::from_utf8_lossy(value).into_owned());
-        let Some(marker) = marker else {
-            return;
-        };
-        if let Some((next4, next6)) = marker.split_once(':') {
-            state.fakeip_next4 = next4.parse().unwrap_or(0);
-            state.fakeip_next6 = next6.parse().unwrap_or(0);
-        }
-        state
-            .root
-            .bucket_mut(BUCKET_FAKEIP)
-            .delete(b"fakeip_legacy_next");
-        let metadata = Self::fakeip_metadata_bytes(&state);
-        state
-            .root
-            .bucket_mut(BUCKET_FAKEIP)
-            .put(KEY_FAKEIP_METADATA.to_vec(), metadata);
-        if let Err(e) = self.save_locked(&mut state) {
-            self.logger.log_tagged(
-                LogLevel::Warn,
-                "cache-file",
-                format!("cache_file save failed: {e}"),
-            );
-        }
+        let _ = self.transact(|tx, state| {
+            let Some(marker) = tx.get_path(&[BUCKET_FAKEIP], b"fakeip_legacy_next")? else {
+                return Ok(());
+            };
+            let marker = String::from_utf8_lossy(&marker).into_owned();
+            if let Some((next4, next6)) = marker.split_once(':') {
+                state.fakeip_next4 = next4.parse().unwrap_or(0);
+                state.fakeip_next6 = next6.parse().unwrap_or(0);
+            }
+            tx.delete_path(&[BUCKET_FAKEIP], b"fakeip_legacy_next")?;
+            let metadata = Self::fakeip_metadata_bytes(state);
+            tx.put_path(&[BUCKET_FAKEIP], KEY_FAKEIP_METADATA, &metadata)?;
+            Ok(())
+        });
     }
 }
 
