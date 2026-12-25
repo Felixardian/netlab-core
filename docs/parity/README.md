@@ -2595,3 +2595,10 @@ real catalogue parse) and live + offline runs exit 0;
 local fmt + clippy (tls crate, default and boring-utls
 features) clean; tests on GitHub. Real-device behaviour
 UNVERIFIED, no deviation-zero claim.
+
+Addendum 2026-12-26 (gap analysis index): per-domain
+upstream gap analysis with decisions and re-evaluation
+conditions is recorded in
+`docs/architecture-upstream-gap-analysis.md` (analysis
+only, no code change authorised by it; this ledger stays
+the residual-count authority).
