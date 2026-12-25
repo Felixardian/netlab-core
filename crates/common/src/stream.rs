@@ -825,11 +825,8 @@ async fn splice_relay(
     Some(result)
 }
 
-/// One splice direction: socket -> pipe -> socket. The
-/// pipe is filled until it is full or the source would
-/// block, then drained to the destination before refilling,
-/// which keeps every EAGAIN unambiguous (source-empty vs
-/// pipe-full) without extra readiness registrations.
+/// One splice direction: socket -> pipe -> socket, one
+/// chunk at a time (fill, drain, repeat).
 /// Drained chunks are credited to `counters` (the
 /// transparent layers' read/write counters) as they land,
 /// so traffic totals stay live during the connection.
@@ -921,12 +918,19 @@ async fn splice_direction(
     let mut total = 0u64;
     let mut in_pipe = 0usize;
     let mut src_eof = false;
+    // Fill one chunk, drain it, repeat. Filling the whole
+    // pipe before draining delays first byte and delivers
+    // pipe-sized bursts; interleaving keeps latency and
+    // burst size at one splice chunk (64KiB) while staying
+    // zero-copy, and every EAGAIN stays unambiguous
+    // because the pipe is empty at fill time and non-empty
+    // at drain time.
+    let chunk = capacity.min(64 * 1024);
     loop {
         if is_closed(&close) {
             return Err(TransparentStream::closed_error());
         }
-        // Fill the pipe.
-        while !src_eof && in_pipe < capacity {
+        if !src_eof && in_pipe == 0 {
             let guard = tokio::select! {
                 guard = src.readable() => guard?,
                 _ = wait_closed(&close) => {
@@ -934,17 +938,13 @@ async fn splice_direction(
                 }
             };
             let mut guard = guard;
-            match guard.try_io(|inner| {
-                splice_once(
-                    inner.get_ref().as_raw_fd(),
-                    pipe_write_fd,
-                    capacity - in_pipe,
-                )
-            }) {
+            match guard
+                .try_io(|inner| splice_once(inner.get_ref().as_raw_fd(), pipe_write_fd, chunk))
+            {
                 Ok(Ok(0)) => src_eof = true,
                 Ok(Ok(n)) => in_pipe += n,
                 Ok(Err(error)) => return Err(error),
-                Err(_would_block) => break,
+                Err(_would_block) => continue,
             }
         }
         // Drain the pipe to the destination.

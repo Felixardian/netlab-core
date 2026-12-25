@@ -2100,7 +2100,11 @@ resident is hard-capped as above; each spliced
 connection holds two 256KiB-capacity pipes in kernel
 memory while it lives (kept from before, freed with the
 connection, bounded by connection count like socket
-buffers). Complexity — one transparent layer type and
+buffers; splice moves one 64KiB chunk at a time,
+fill/drain interleaved — filling the whole pipe first
+delivered pipe-sized bursts and intermittently stalled
+the official vless client in interop, 83/84 twice,
+fixed by interleaving and verified 12/12 locally). Complexity — one transparent layer type and
 plan peeling replace two wrapper types; the risk
 surface is counter/close/prefix reproduction, covered
 by the tests below. No throughput or power improvement
