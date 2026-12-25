@@ -53,10 +53,54 @@ pub struct NaiveParams {
     pub stream_receive_window: Option<u64>,
     pub connection_receive_window: Option<u64>,
     /// Pooled connections stop taking new streams once this
-    /// old (cronet ConnectionRotationInterval); in-flight
+    /// old (cronet ConnectionRotationInterval, resolved by
+    /// resolve_connection_rotation_interval: unset/0 is the
+    /// Android 10m / other 30m platform default); in-flight
     /// streams keep their connection.
     pub connection_rotation_interval: Option<std::time::Duration>,
     pub udp_over_tcp_version: i64,
+}
+
+/// Official default when connection_rotation_interval is
+/// unset or non-positive: cronet-go passes only a positive
+/// interval as NaivePreamble tunnel_timeout_ms
+/// (engine_params_experimental_options.go
+/// SetNaivePreambleOptions), and the Chromium side falls
+/// back to DefaultTunnelTimeout (naive_preamble_manager.cc:
+/// Android 10m, other platforms 30m). An explicit 0 (or a
+/// negative duration, which decodes upstream) therefore
+/// means the platform default, not "never rotate" — unlike
+/// http_client/http/masque rotation, where 0 disables.
+pub fn default_connection_rotation_interval() -> std::time::Duration {
+    rotation_default(cfg!(target_os = "android"))
+}
+
+fn rotation_default(is_android: bool) -> std::time::Duration {
+    if is_android {
+        std::time::Duration::from_secs(10 * 60)
+    } else {
+        std::time::Duration::from_secs(30 * 60)
+    }
+}
+
+/// Resolve the configured interval to the effective one:
+/// a positive value wins, anything else (unset, explicit
+/// 0, negative-unparseable) is the platform default.
+pub fn resolve_connection_rotation_interval(
+    configured: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    resolve_rotation(configured, cfg!(target_os = "android"))
+}
+
+fn resolve_rotation(
+    configured: Option<std::time::Duration>,
+    is_android: bool,
+) -> Option<std::time::Duration> {
+    Some(
+        configured
+            .filter(|interval| !interval.is_zero())
+            .unwrap_or_else(|| rotation_default(is_android)),
+    )
 }
 
 /// Whether a pooled connection created at `created` may no
@@ -498,6 +542,40 @@ mod rotation_tests {
             created + std::time::Duration::from_secs(3600),
             None
         ));
+        assert!(!super::connection_expired(
+            created,
+            created + std::time::Duration::from_secs(3600),
+            Some(std::time::Duration::ZERO)
+        ));
+    }
+
+    #[test]
+    fn connection_rotation_default_platform() {
+        use std::time::Duration;
+        // Unset / explicit 0: Android 10m, other 30m
+        // (naive_preamble_manager.cc DefaultTunnelTimeout).
+        for configured in [None, Some(Duration::ZERO)] {
+            assert_eq!(
+                super::resolve_rotation(configured, true),
+                Some(Duration::from_secs(600))
+            );
+            assert_eq!(
+                super::resolve_rotation(configured, false),
+                Some(Duration::from_secs(1800))
+            );
+        }
+        // A positive configured value wins on both.
+        for is_android in [true, false] {
+            assert_eq!(
+                super::resolve_rotation(Some(Duration::from_secs(42)), is_android),
+                Some(Duration::from_secs(42))
+            );
+        }
+        // The public resolver follows the build platform.
+        assert_eq!(
+            super::resolve_connection_rotation_interval(None),
+            Some(super::default_connection_rotation_interval())
+        );
     }
 }
 

@@ -1747,8 +1747,8 @@ mod tests {
             ),
             (
                 r#"{"endpoints":[{"type":"masque-client","tag":"m","server":"example.com",
-                    "server_port":443,"capsule_include_context_id":"yes"}]}"#,
-                "capsule_include_context_id",
+                    "server_port":443,"disable_capsule_context_id":"yes"}]}"#,
+                "disable_capsule_context_id",
             ),
             (
                 r#"{"endpoints":[{"type":"masque-server","tag":"m","listen_port":443,
@@ -2131,6 +2131,7 @@ mod tests {
             username: name.into(),
             password: "p".into(),
             address: address.iter().map(|a| a.to_string()).collect(),
+            allowed_routes: Vec::new(),
         };
         let server = vec!["10.88.0.1/24".to_string()];
         // Happy path + identical duplicate collapses.
@@ -2196,6 +2197,126 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("outside the server address pools"), "{err}");
+    }
+    #[test]
+    fn beta5_masque_disable_capsule_context_id_and_allowed_routes() {
+        // option/masque.go (beta.5+): capsule_include_context_id
+        // renamed to disable_capsule_context_id, polarity
+        // flipped, old name deleted. Default false = context
+        // ID included (the old include=true default).
+        let client = |extra: &str| {
+            parse(&format!(
+                r#"{{"endpoints":[{{"type":"masque-client","tag":"m","server":"example.com","server_port":443{extra}}}]}}"#
+            ))
+        };
+        for (extra, disable, include) in [
+            ("", false, true),
+            (r#","disable_capsule_context_id":false"#, false, true),
+            (r#","disable_capsule_context_id":true"#, true, false),
+        ] {
+            let options = client(extra).unwrap();
+            let crate::EndpointKind::MasqueClient(masque) = &options.endpoints[0].kind else {
+                panic!("expected masque-client");
+            };
+            assert_eq!(masque.disable_capsule_context_id, disable, "{extra}");
+            assert_eq!(masque.include_context_id(), include, "{extra}");
+        }
+        // Old name is a strict unknown-field error, either value.
+        for value in ["true", "false"] {
+            let err = client(&format!(r#","capsule_include_context_id":{value}"#))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unknown field: capsule_include_context_id"),
+                "{err}"
+            );
+        }
+        // Warp (reF1nd Validate): explicit true conflicts,
+        // false/default accepted.
+        let warp = |extra: &str| {
+            client(&format!(
+                r#","address":["172.16.0.2/32"]{extra},"warp":{{"enabled":true,"private_key":"k","peer_public_key":"p"}}"#
+            ))
+        };
+        warp("").unwrap();
+        warp(r#","disable_capsule_context_id":false"#).unwrap();
+        let err = warp(r#","disable_capsule_context_id":true"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("warp does not support disable_capsule_context_id"),
+            "{err}"
+        );
+
+        // users[].allowed_routes (MASQUEServerUser only):
+        // single string and list forms parse.
+        let server = |users: &str| {
+            parse(&format!(
+                r#"{{"endpoints":[{{"type":"masque-server","tag":"s","listen":"127.0.0.1","listen_port":443,"version":[1],"address":["10.80.1.1/24"],"users":{users}}}]}}"#
+            ))
+        };
+        let options = server(
+            r#"[{"username":"b","password":"pb","address":"10.80.1.8/32","allowed_routes":"10.9.0.0/24"},
+                {"username":"c","password":"pc","allowed_routes":["192.168.10.0/24","fd10::/64"]}]"#,
+        )
+        .unwrap();
+        let crate::EndpointKind::MasqueServer(masque) = &options.endpoints[0].kind else {
+            panic!("expected masque-server");
+        };
+        assert_eq!(masque.users[0].allowed_routes, ["10.9.0.0/24"]);
+        assert_eq!(
+            masque.users[1].allowed_routes,
+            ["192.168.10.0/24", "fd10::/64"]
+        );
+        // buildAllowedRoutes validation at parse, official texts.
+        for (users, needle) in [
+            (
+                r#"[{"password":"p","allowed_routes":["10.9.0.0/24"]}]"#,
+                "allowed_routes requires a username",
+            ),
+            (
+                r#"[{"username":"b","password":"p","allowed_routes":["10.9.0.0/24"]},
+                    {"username":"b","password":"p","allowed_routes":["10.10.0.0/24"]}]"#,
+                "allowed_routes conflicts with another entry",
+            ),
+            (
+                r#"[{"username":"b","password":"p","allowed_routes":["10.9.0.1/24"]}]"#,
+                "expected a network prefix",
+            ),
+            (
+                r#"[{"username":"b","password":"p","allowed_routes":["10.80.1.0/25"]}]"#,
+                "is inside the server address pools",
+            ),
+            (
+                r#"[{"username":"b","password":"p","allowed_routes":["10.9.0.0/24"]},
+                    {"username":"c","password":"p","allowed_routes":["10.9.0.128/25"]}]"#,
+                "overlaps with the allowed routes of user b",
+            ),
+            (
+                r#"[{"username":"b","password":"p","allowed_routes":["10.9.0.1"]}]"#,
+                "invalid allowed_routes prefix",
+            ),
+        ] {
+            let err = server(users).unwrap_err().to_string();
+            assert!(err.contains(needle), "{users}: {err}");
+        }
+        // Identical duplicate entries collapse; a broader
+        // allowed prefix covering the pool is accepted here
+        // (the pool is stripped at runtime).
+        server(
+            r#"[{"username":"b","password":"p","allowed_routes":["10.0.0.0/8"]},
+                {"username":"b","password":"p","allowed_routes":["10.0.0.0/8"]}]"#,
+        )
+        .unwrap();
+        // Other VPN servers reject the key (VPNServerUser).
+        let err = parse(
+            r#"{"endpoints":[{"type":"openvpn-server","tag":"s","listen":"127.0.0.1",
+                "listen_port":1194,"address":["10.8.0.1/24"],
+                "users":[{"username":"alice","password":"p","allowed_routes":["10.9.0.0/24"]}]}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field: allowed_routes"), "{err}");
     }
     #[test]
     fn brutal_huge_mbps_does_not_overflow() {

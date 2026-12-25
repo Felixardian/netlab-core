@@ -205,7 +205,7 @@ pub(crate) fn parse_ikev2_server(
         key: get_str_list(obj, "key"),
         key_path: get_str(obj, "key_path").unwrap_or_default(),
         pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
-        users: parse_vpn_users(obj, what, &mut problems),
+        users: parse_vpn_users(obj, what, &mut problems, false),
         client_certificate: get_str_list(obj, "client_certificate"),
         client_certificate_path: get_str(obj, "client_certificate_path").unwrap_or_default(),
         eap_tls: parse_ikev2_server_eap_tls(obj, what, &mut problems),

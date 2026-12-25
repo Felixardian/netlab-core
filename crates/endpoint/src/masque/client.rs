@@ -479,7 +479,7 @@ pub(super) async fn connect_client_attempt(
         // SBR warp{} shorthand = cf-connect-ip with Cloudflare
         // headers, no capsule context ID, static addresses.
         options.protocol = "cf-connect-ip".into();
-        options.capsule_include_context_id = Some(false);
+        options.disable_capsule_context_id = true;
         if options.path.is_empty() {
             options.path = "/".into();
         }
@@ -648,7 +648,7 @@ pub(super) async fn connect_client_attempt(
         conn: conn.clone(),
         stream_id,
         send: Arc::new(Mutex::new(send)),
-        include_context_id: options.capsule_include_context_id.unwrap_or(true),
+        include_context_id: options.include_context_id(),
     });
     session
         .send
@@ -849,7 +849,7 @@ pub(super) async fn connect_client_http2(
         )));
     }
     let mut recv_stream = response.into_body();
-    let include_context_id = options.capsule_include_context_id.unwrap_or(true);
+    let include_context_id = options.include_context_id();
     let requested = parse_addresses(&options.address);
     if !requested.is_empty() && options.address_mode != "static" {
         let addresses: Vec<(u64, IpAddr, u8)> = requested
@@ -1040,7 +1040,7 @@ pub(super) async fn connect_client_http1(
         )));
     }
     let leftover = head[head_end..].to_vec();
-    let include_context_id = options.capsule_include_context_id.unwrap_or(true);
+    let include_context_id = options.include_context_id();
     let requested = parse_addresses(&options.address);
     let (mut read_half, mut write_half) = tokio::io::split(tls_stream);
     if !requested.is_empty() && options.address_mode != "static" {

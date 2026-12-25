@@ -276,10 +276,15 @@ pub(super) fn parse_vpn_common(
     common
 }
 
+/// `allow_allowed_routes`: only masque-server users carry
+/// allowed_routes (option/masque.go MASQUEServerUser); the
+/// shared VPNServerUser of the other servers rejects it as
+/// an unknown field.
 pub(super) fn parse_vpn_users(
     obj: &Map<String, Value>,
     what: &str,
     problems: &mut Vec<String>,
+    allow_allowed_routes: bool,
 ) -> Vec<VpnUser> {
     let mut users = Vec::new();
     if let Some(values) = obj.get("users").filter(|v| !v.is_null()) {
@@ -293,7 +298,9 @@ pub(super) fn parse_vpn_users(
                         }
                         Some(user) => {
                             for key in user.keys() {
-                                if !matches!(key.as_str(), "username" | "password" | "address") {
+                                if !matches!(key.as_str(), "username" | "password" | "address")
+                                    && !(allow_allowed_routes && key == "allowed_routes")
+                                {
                                     problems.push(format!(
                                         "{what} endpoint: users[{i}]: unknown field: {key}"
                                     ));
@@ -340,10 +347,41 @@ pub(super) fn parse_vpn_users(
                                     },
                                 }
                             }
+                            // option/masque.go MASQUEServerUser
+                            // .allowed_routes: Listable[netip.Prefix]
+                            // (a bare IP is not a prefix upstream);
+                            // stored normalized "ip/bits", unmasked
+                            // prefixes kept so buildAllowedRoutes
+                            // reports them.
+                            let mut allowed_routes = Vec::new();
+                            if allow_allowed_routes {
+                                for value in get_str_list(user, "allowed_routes") {
+                                    let parsed = value.split_once('/').and_then(|(addr, bits)| {
+                                        if !common::valid_prefix_bits(bits) {
+                                            return None;
+                                        }
+                                        addr.parse::<std::net::IpAddr>()
+                                            .ok()
+                                            .zip(bits.parse::<u8>().ok())
+                                    });
+                                    match parsed {
+                                        Some((ip, bits))
+                                            if bits
+                                                <= if ip.is_ipv4() { 32 } else { 128 } =>
+                                        {
+                                            allowed_routes.push(format!("{ip}/{bits}"))
+                                        }
+                                        _ => problems.push(format!(
+                                            "{what} endpoint: users[{i}]: invalid allowed_routes prefix: {value}"
+                                        )),
+                                    }
+                                }
+                            }
                             users.push(VpnUser {
                                 username: get_str(user, "username").unwrap_or_default(),
                                 password: get_str(user, "password").unwrap_or_default(),
                                 address,
+                                allowed_routes,
                             });
                         }
                     }

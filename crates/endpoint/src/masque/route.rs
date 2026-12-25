@@ -207,6 +207,113 @@ pub(super) fn advertised_route_ranges(values: &[String]) -> Option<Vec<RouteRang
     Some(merged)
 }
 
+/// transport/masque/capsule.go intersectRoutes: the part of
+/// each advertised range that lies inside the user's
+/// allowed routes, keeping the advertised protocol. A user
+/// with no allowed_routes entry intersects to nothing, so
+/// every advertised route is ignored (official default:
+/// peer routes are opt-in per user).
+pub(super) fn intersect_route_ranges(
+    routes: &[RouteRange],
+    allowed: &[RouteRange],
+) -> Vec<RouteRange> {
+    let mut accepted = Vec::new();
+    for route in routes {
+        for allowed_route in allowed {
+            if ip_version(route.start) != ip_version(allowed_route.start) {
+                continue;
+            }
+            let start = route.start.max(allowed_route.start);
+            let end = route.end.min(allowed_route.end);
+            if start <= end {
+                accepted.push(RouteRange {
+                    start,
+                    end,
+                    protocol: route.protocol,
+                });
+            }
+        }
+    }
+    accepted
+}
+
+fn ip_to_u128(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(v4) => u32::from(v4) as u128,
+        IpAddr::V6(v6) => u128::from(v6),
+    }
+}
+
+fn ip_from_u128(version: u8, value: u128) -> IpAddr {
+    if version == 4 {
+        IpAddr::V4(std::net::Ipv4Addr::from(value as u32))
+    } else {
+        IpAddr::V6(std::net::Ipv6Addr::from(value))
+    }
+}
+
+/// `range` minus `cut` (same family), for stripping the
+/// server address pools out of a user's allowed routes
+/// (transport/masque/server.go NewServer RemovePrefix).
+fn subtract_route_range(range: &RouteRange, cut: &RouteRange) -> Vec<RouteRange> {
+    if ip_version(range.start) != ip_version(cut.start)
+        || cut.end < range.start
+        || range.end < cut.start
+    {
+        return vec![range.clone()];
+    }
+    let version = ip_version(range.start);
+    let mut out = Vec::new();
+    if range.start < cut.start {
+        out.push(RouteRange {
+            start: range.start,
+            end: ip_from_u128(version, ip_to_u128(cut.start) - 1),
+            protocol: range.protocol,
+        });
+    }
+    if cut.end < range.end {
+        out.push(RouteRange {
+            start: ip_from_u128(version, ip_to_u128(cut.end) + 1),
+            end: range.end,
+            protocol: range.protocol,
+        });
+    }
+    out
+}
+
+/// One user's authorized advertised-route set
+/// (users[].allowed_routes), normalized/merged with the
+/// server address pools stripped out. Empty when the user
+/// has no entry (advertises nothing) or the config is
+/// invalid (start_server rejects invalid configs first).
+pub(super) fn allowed_route_ranges(
+    options: &MasqueServerOptions,
+    username: &str,
+) -> Vec<RouteRange> {
+    let Ok(map) = common::build_masque_allowed_routes(&options.users, &options.address) else {
+        return Vec::new();
+    };
+    let Some(prefixes) = map.get(username) else {
+        return Vec::new();
+    };
+    let Some(mut ranges) = advertised_route_ranges(prefixes) else {
+        return Vec::new();
+    };
+    for (pool_ip, pool_bits) in parse_addresses(&options.address) {
+        let (start, end) = prefix_range(pool_ip, pool_bits);
+        let cut = RouteRange {
+            start,
+            end,
+            protocol: 0,
+        };
+        ranges = ranges
+            .iter()
+            .flat_map(|range| subtract_route_range(range, &cut))
+            .collect();
+    }
+    ranges
+}
+
 pub(super) fn ip_in_prefix(ip: IpAddr, network: IpAddr, bits: u8) -> bool {
     let (start, end) = prefix_range(network, bits);
     RouteRange {

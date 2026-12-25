@@ -78,6 +78,11 @@ pub async fn start_server(
             "masque-server endpoint {tag}: missing address"
         )));
     }
+    // protocol/masque/server.go buildAllowedRoutes at
+    // construction (parse already checked; programmatic
+    // options get the same errors here).
+    common::build_masque_allowed_routes(&options.users, &options.address)
+        .map_err(|e| msg(format!("masque-server endpoint {tag}: {e}")))?;
     let mtu = if options.common.mtu == 0 {
         DEFAULT_MTU
     } else {
@@ -399,6 +404,7 @@ pub(super) async fn serve_connection(
     );
     // Answer ADDRESS_REQUEST; track ROUTE_ADVERTISEMENT
     // (superseding sets; malformed aborts the session).
+    let allowed_routes = allowed_route_ranges(options, &username);
     let session_capsule = session.clone();
     let capsule_task = runtime::spawn_scoped(async move {
         while let Some(event) = capsule_rx.recv().await {
@@ -420,7 +426,12 @@ pub(super) async fn serve_connection(
                     }
                 }
                 CapsuleEvent::Routes(Ok(routes)) => {
-                    *peer_routes.lock().unwrap() = Some(routes);
+                    // transport/masque/server.go
+                    // handleRouteAdvertisement: only the part
+                    // inside users[].allowed_routes is
+                    // accepted; the rest is ignored.
+                    *peer_routes.lock().unwrap() =
+                        Some(intersect_route_ranges(&routes, &allowed_routes));
                 }
                 CapsuleEvent::Routes(Err(_)) => {
                     session_capsule
@@ -494,6 +505,7 @@ pub(super) async fn serve_tcp_session(
     if let Some(routes) = &local_routes {
         let _ = capsule_out.send(route_capsule_ranges(routes)).await;
     }
+    let allowed_routes = allowed_route_ranges(options, username);
     let client_ips: Vec<IpAddr> = client_addresses.iter().map(|(_, ip, _)| *ip).collect();
     let client_prefixes: Vec<(IpAddr, u8)> = client_addresses
         .iter()
@@ -585,7 +597,10 @@ pub(super) async fn serve_tcp_session(
                 }
                 CAPSULE_ROUTE_ADVERTISEMENT => match parse_route_capsule(&payload) {
                     Ok(routes) => {
-                        *peer_routes.lock().unwrap() = Some(routes);
+                        // Same allowed_routes intersection as
+                        // the HTTP/3 session path.
+                        *peer_routes.lock().unwrap() =
+                            Some(intersect_route_ranges(&routes, &allowed_routes));
                     }
                     // Malformed advertisement aborts the
                     // request stream (RFC 9484 §4.7.3).

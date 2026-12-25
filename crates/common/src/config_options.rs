@@ -407,7 +407,9 @@ pub enum OutboundKind {
         connection_receive_window: Option<u64>,
         /// option/naive.go ConnectionRotationInterval: pooled
         /// h2/h3 connections stop taking new streams once
-        /// this old (0/unset = never).
+        /// this old. Unset/0/non-positive is the cronet
+        /// platform default (Android 10m, other 30m), not
+        /// "never" — see proto naive resolve function.
         connection_rotation_interval: Option<String>,
         udp_over_tcp_enabled: bool,
         udp_over_tcp_version: i64,

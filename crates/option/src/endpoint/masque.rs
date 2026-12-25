@@ -18,7 +18,7 @@ pub(crate) fn parse_masque_client(
         "version",
         "disable_version_fallback",
         "http2_connect_mode",
-        "capsule_include_context_id",
+        "disable_capsule_context_id",
         "address",
         "address_mode",
         "advertise_routes",
@@ -79,11 +79,14 @@ pub(crate) fn parse_masque_client(
             out.http2_connect_mode
         ));
     }
-    out.capsule_include_context_id = match get_bool_opt(obj, "capsule_include_context_id", what) {
-        Ok(v) => v,
+    // option/masque.go DisableCapsuleContextID (beta.5+
+    // rename, polarity flipped); the deleted old name
+    // capsule_include_context_id is an unknown field here.
+    out.disable_capsule_context_id = match get_bool_opt(obj, "disable_capsule_context_id", what) {
+        Ok(v) => v.unwrap_or(false),
         Err(e) => {
             problems.push(e.to_string());
-            None
+            false
         }
     };
     out.address_mode = get_str(obj, "address_mode").unwrap_or_default();
@@ -155,8 +158,12 @@ pub(crate) fn parse_masque_client(
             if !out.http2_connect_mode.is_empty() {
                 problems.push("warp does not support http2_connect_mode".into());
             }
-            if out.capsule_include_context_id.is_some() {
-                problems.push("warp does not support capsule_include_context_id".into());
+            // reF1nd option/masque.go Validate: warp forces
+            // no-context-ID internally, so only an explicit
+            // disable_capsule_context_id: true conflicts;
+            // false (the default) is accepted.
+            if out.disable_capsule_context_id {
+                problems.push("warp does not support disable_capsule_context_id".into());
             }
             if !out.address_mode.is_empty() {
                 problems.push("warp does not support address_mode".into());
@@ -203,7 +210,7 @@ pub(crate) fn parse_masque_server(
     let mut problems = vpn_problems(obj, what, &allowed, &[]);
     let mut out = MasqueServerOptions {
         common: parse_vpn_common(obj, what, &mut problems, true),
-        users: parse_vpn_users(obj, what, &mut problems),
+        users: parse_vpn_users(obj, what, &mut problems, true),
         path: get_str(obj, "path").unwrap_or_default(),
         address: get_str_list(obj, "address"),
         advertise_routes: get_str_list(obj, "advertise_routes"),
@@ -272,6 +279,11 @@ pub(crate) fn parse_masque_server(
     }
     out.h3_congestion_control = validate_h3_congestion(obj, what, &versions, &mut problems);
     vpn_user_pools(&mut problems, what, &out.users, &out.address);
+    // protocol/masque/server.go buildAllowedRoutes runs at
+    // server construction upstream; same errors at parse.
+    if let Err(error) = build_masque_allowed_routes(&out.users, &out.address) {
+        problems.push(format!("{what} endpoint: {error}"));
+    }
     if out.address.is_empty() {
         problems.push(format!("{what} endpoint: missing address"));
     }

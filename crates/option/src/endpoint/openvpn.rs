@@ -429,7 +429,7 @@ pub(crate) fn parse_openvpn_server(
         network: get_str(obj, "network").unwrap_or_default(),
         address: get_str_list(obj, "address"),
         peer_address: get_str(obj, "peer_address").unwrap_or_default(),
-        users: parse_vpn_users(obj, what, &mut problems),
+        users: parse_vpn_users(obj, what, &mut problems, false),
         static_key: get_str_list(obj, "static_key"),
         static_key_path: get_str(obj, "static_key_path").unwrap_or_default(),
         key_direction: get_str(obj, "key_direction").unwrap_or_default(),

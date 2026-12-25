@@ -198,7 +198,7 @@ pub(crate) fn parse_sstp_server(
     let mut problems = vpn_problems(obj, what, &allowed, &[]);
     let mut out = SstpServerOptions {
         common: parse_vpn_common(obj, what, &mut problems, true),
-        users: parse_vpn_users(obj, what, &mut problems),
+        users: parse_vpn_users(obj, what, &mut problems, false),
         auth_methods: parse_sstp_auth_methods(obj, what, &mut problems),
         mppe: get_bool(obj, "mppe"),
         address: get_str_list(obj, "address"),

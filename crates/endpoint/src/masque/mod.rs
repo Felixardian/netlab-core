@@ -34,7 +34,10 @@
 //! rate-limited synthesized ICMP error (transport/masque/
 //! icmp.go, RFC 9484 §7.2.1) instead of a silent drop.
 //! Address assignment is first-fit from the server `address`
-//! prefixes. Flattened QUIC/HTTP2 tuning
+//! prefixes; users[].allowed_routes (beta.5+) authorizes
+//! which client-advertised routes the server accepts
+//! (intersection, server pools stripped, no entry = none
+//! accepted). Flattened QUIC/HTTP2 tuning
 //! (option/http.go) and `h3_congestion_control`
 //! (new_reno/cubic/bbr/none) map onto quinn/h2; version fallback
 //! tries lower HTTP versions unless disabled; detour works for
@@ -576,6 +579,109 @@ mod tests {
                 1280
             ),
             PacketVerdict::Forward
+        );
+    }
+
+    #[test]
+    fn allowed_routes_intersection_and_default_deny() {
+        // transport/masque/server.go handleRouteAdvertisement
+        // + NewServer allowed-set construction (beta.5+).
+        let user = |name: &str, allowed: &[&str]| common::VpnUser {
+            username: name.into(),
+            password: "p".into(),
+            address: Vec::new(),
+            allowed_routes: allowed.iter().map(|a| a.to_string()).collect(),
+        };
+        let options = MasqueServerOptions {
+            address: vec!["10.80.1.1/24".into()],
+            users: vec![
+                user("alice", &["192.168.10.0/24", "fd10::/64"]),
+                user("bob", &[]),
+                // Broader than the server pool: pool stripped.
+                user("carol", &["10.0.0.0/8"]),
+            ],
+            ..Default::default()
+        };
+        let alice = allowed_route_ranges(&options, "alice");
+        assert_eq!(alice.len(), 2);
+        // No entry / unknown user: advertise nothing.
+        assert!(allowed_route_ranges(&options, "bob").is_empty());
+        assert!(allowed_route_ranges(&options, "mallory").is_empty());
+        assert!(allowed_route_ranges(&options, "").is_empty());
+        // Server pool 10.80.1.0/24 is cut out of 10.0.0.0/8.
+        let carol = allowed_route_ranges(&options, "carol");
+        assert!(!routes_allow(&carol, ip("10.80.1.9"), 17));
+        assert!(routes_allow(&carol, ip("10.80.0.9"), 17));
+        assert!(routes_allow(&carol, ip("10.80.2.9"), 17));
+
+        // Advertised superset is clipped to the allowed set,
+        // protocol preserved; outside parts are ignored, not
+        // an error (session stays up).
+        let advertised = vec![
+            RouteRange {
+                start: ip("192.168.0.0"),
+                end: ip("192.168.255.255"),
+                protocol: 17,
+            },
+            RouteRange {
+                start: ip("fd10::"),
+                end: ip("fd10::ffff"),
+                protocol: 0,
+            },
+            RouteRange {
+                start: ip("172.16.0.0"),
+                end: ip("172.16.0.255"),
+                protocol: 0,
+            },
+        ];
+        let accepted = intersect_route_ranges(&advertised, &alice);
+        assert_eq!(
+            accepted,
+            vec![
+                RouteRange {
+                    start: ip("192.168.10.0"),
+                    end: ip("192.168.10.255"),
+                    protocol: 17,
+                },
+                RouteRange {
+                    start: ip("fd10::"),
+                    end: ip("fd10::ffff"),
+                    protocol: 0,
+                },
+            ]
+        );
+        // Default deny: bob's advertisement accepts nothing.
+        assert!(
+            intersect_route_ranges(&advertised, &allowed_route_ranges(&options, "bob")).is_empty()
+        );
+
+        // Enforcement chain: a source inside the accepted
+        // (authorized) subnet forwards; the same source
+        // outside the allowed set is an invalid source.
+        let client = vec![(ip("10.80.1.2"), 32)];
+        let gateway = vec![(ip("10.80.1.1"), 24)];
+        let accepted = Some(accepted);
+        assert_eq!(
+            server_inbound_verdict(
+                &udp("192.168.10.9", "10.80.1.1"),
+                &client,
+                &accepted,
+                &None,
+                &gateway,
+                1280
+            ),
+            PacketVerdict::Forward
+        );
+        assert_eq!(
+            server_inbound_verdict(
+                &udp("192.168.11.9", "10.80.1.1"),
+                &client,
+                &accepted,
+                &None,
+                &gateway,
+                1280
+            ),
+            PacketVerdict::Reject(IcmpErrorKind::InvalidSource)
         );
     }
 

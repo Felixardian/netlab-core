@@ -382,6 +382,16 @@ pub struct VpnUser {
     /// Validated against the server `address` pools by
     /// [`build_vpn_address_pools`].
     pub address: Vec<String>,
+    /// option/masque.go MASQUEServerUser.allowed_routes
+    /// (beta.5+): prefixes this user may advertise via
+    /// ROUTE_ADVERTISEMENT; the server intersects advertised
+    /// routes with this set (transport/masque/server.go
+    /// handleRouteAdvertisement), so a user without an entry
+    /// may advertise nothing. Only the masque-server parser
+    /// populates it; other VPN servers reject the key as an
+    /// unknown field, as upstream. Validated by
+    /// [`build_masque_allowed_routes`].
+    pub allowed_routes: Vec<String>,
 }
 
 /// option/vpn.go BuildVPNAddressPools: group user address
@@ -490,6 +500,115 @@ pub fn build_vpn_address_pools(
     Ok(pools)
 }
 
+/// protocol/masque/server.go buildAllowedRoutes (beta.5+):
+/// group users[].allowed_routes by username, rejecting
+/// allowed_routes-without-username, conflicting entries for
+/// one username, non-masked prefixes, prefixes inside the
+/// server address pools, and prefixes overlapping another
+/// user's allowed routes. Identical duplicate entries for
+/// one username collapse; overlapping prefixes within one
+/// user are merged later by the range builder, as upstream
+/// (netipx IPSet). Returns username -> prefixes. Upstream
+/// runs this at server construction; callers here run it at
+/// config parse and again at server start (same errors).
+pub fn build_masque_allowed_routes(
+    users: &[VpnUser],
+    server_addresses: &[String],
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let prefix_of = |text: &str| -> Option<(std::net::IpAddr, u8)> {
+        let (addr, bits) = text.split_once('/')?;
+        if !crate::valid_prefix_bits(bits) {
+            return None;
+        }
+        let addr: std::net::IpAddr = addr.parse().ok()?;
+        let bits: u8 = bits.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        (bits <= max).then_some((addr, bits))
+    };
+    let masked = |(addr, bits): (std::net::IpAddr, u8)| -> std::net::IpAddr {
+        match addr {
+            std::net::IpAddr::V4(v4) => {
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - bits)
+                };
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from(v4) & mask))
+            }
+            std::net::IpAddr::V6(v6) => {
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - bits)
+                };
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & mask))
+            }
+        }
+    };
+    let contains = |(network, bits): (std::net::IpAddr, u8), addr: std::net::IpAddr| -> bool {
+        addr.is_ipv4() == network.is_ipv4() && masked((addr, bits)) == masked((network, bits))
+    };
+    let overlaps = |a: (std::net::IpAddr, u8), b: (std::net::IpAddr, u8)| -> bool {
+        a.0.is_ipv4() == b.0.is_ipv4() && (contains(a, b.0) || contains(b, a.0))
+    };
+    let server: Vec<(std::net::IpAddr, u8)> = server_addresses
+        .iter()
+        .filter_map(|a| prefix_of(a))
+        .collect();
+    let mut allowed: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (user_index, user) in users.iter().enumerate() {
+        if user.allowed_routes.is_empty() {
+            continue;
+        }
+        if user.username.is_empty() {
+            return Err(format!(
+                "users[{user_index}].allowed_routes requires a username"
+            ));
+        }
+        if let Some(previous) = allowed.get(&user.username) {
+            if previous != &user.allowed_routes {
+                return Err(format!(
+                    "users[{user_index}].allowed_routes conflicts with another entry for the same username"
+                ));
+            }
+            continue;
+        }
+        for (prefix_index, text) in user.allowed_routes.iter().enumerate() {
+            let prefix = prefix_of(text).ok_or_else(|| {
+                format!(
+                    "users[{user_index}].allowed_routes[{prefix_index}]: invalid prefix: {text}"
+                )
+            })?;
+            if masked(prefix) != prefix.0 {
+                return Err(format!(
+                    "users[{user_index}].allowed_routes[{prefix_index}]: expected a network prefix, got {text}"
+                ));
+            }
+            if server
+                .iter()
+                .any(|pool| pool.1 <= prefix.1 && contains(*pool, prefix.0))
+            {
+                return Err(format!(
+                    "users[{user_index}].allowed_routes[{prefix_index}]: {text} is inside the server address pools"
+                ));
+            }
+            for (username, routes) in &allowed {
+                if routes
+                    .iter()
+                    .filter_map(|route| prefix_of(route))
+                    .any(|route| overlaps(route, prefix))
+                {
+                    return Err(format!(
+                        "users[{user_index}].allowed_routes[{prefix_index}]: {text} overlaps with the allowed routes of user {username}"
+                    ));
+                }
+            }
+        }
+        allowed.insert(user.username.clone(), user.allowed_routes.clone());
+    }
+    Ok(allowed)
+}
+
 /// `option/masque.go` MASQUEClientEndpointOptions.
 #[derive(Debug, Clone, Default)]
 pub struct MasqueClientOptions {
@@ -508,7 +627,15 @@ pub struct MasqueClientOptions {
     pub advertise_routes: Vec<String>,
     pub disable_version_fallback: bool,
     pub http2_connect_mode: String,
-    pub capsule_include_context_id: Option<bool>,
+    /// option/masque.go DisableCapsuleContextID (beta.5+
+    /// rename of capsule_include_context_id, polarity
+    /// flipped: disable=true is the old include=false; the
+    /// old name is deleted upstream and rejected here).
+    /// Default false: DATAGRAM capsules carry context ID 0
+    /// (transport/masque OmitCapsuleContextID). Warp mode
+    /// forces it on internally (cf-connect-ip) and rejects
+    /// an explicit true in config (reF1nd Validate).
+    pub disable_capsule_context_id: bool,
     pub address_mode: String,
     /// option/http.go HTTPClientTransportOptions (embedded
     /// in MASQUEClientEndpointOptions): the HTTP/2/3
@@ -520,6 +647,15 @@ pub struct MasqueClientOptions {
     /// Flattened QUICOptions/HTTP2Options (option/http.go),
     /// version-dependent; see parse_masque_client.
     pub quic: QuicOptions,
+}
+
+impl MasqueClientOptions {
+    /// Whether DATAGRAM capsules carry the context ID:
+    /// the inverse of `disable_capsule_context_id`
+    /// (default true, matching the official default).
+    pub fn include_context_id(&self) -> bool {
+        !self.disable_capsule_context_id
+    }
 }
 
 #[derive(Debug, Clone, Default)]

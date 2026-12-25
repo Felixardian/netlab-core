@@ -256,7 +256,7 @@ impl WarpTask {
                 ])),
             ),
             ("http2_connect_mode", Value::from("plain")),
-            ("capsule_include_context_id", Value::Bool(false)),
+            ("disable_capsule_context_id", Value::Bool(true)),
             (
                 "address",
                 Value::List(addresses.into_iter().map(Value::Str).collect()),

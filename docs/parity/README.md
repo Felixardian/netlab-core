@@ -1246,3 +1246,101 @@ Residual deviations (explicit, not silent):
   exit-node match/mismatch via the mock tsnet sidecar in
   `tailscale.rs::tailscale_exit_node_reference_selection`
   (mock ≠ real tailnet). Real device unverified.
+
+## Addendum: MASQUE rename + allowed_routes + Naive rotation default (2026-12-25)
+
+Not a baseline bump (locked baseline above stays beta.4;
+inventory not re-run). Verified against official
+**v1.15.0-beta.6** (`option/masque.go`,
+`protocol/masque/{client,server}.go`,
+`transport/masque/{server,capsule}.go`, `option/naive.go`,
+`protocol/naive/outbound.go`, `option/http.go`,
+`transport/http/client_h3.go`,
+`transport/http2client/client_conn.go`,
+`common/httpclient/managed_transport.go`) and reF1nd
+`347b973` (same rename/allowed_routes semantics, plus the
+warp conflict rule in its `option/masque.go` Validate).
+The Naive default is not in sing-box itself: cronet-go
+(dev branch, the line sing-box pins) forwards only a
+positive interval as NaivePreamble `tunnel_timeout_ms`
+(`engine_params_experimental_options.go`
+SetNaivePreambleOptions), and the Chromium side
+(SagerNet/naiveproxy `06f6bd6`,
+`src/components/cronet/naive_preamble_manager.cc`)
+defaults a non-positive tunnel timeout to
+DefaultTunnelTimeout: Android 10m, other platforms 30m.
+
+Evaluation (benefit/cost): the rename is a hard config
+break upstream (old name deleted), so keeping the old name
+would silently diverge from every beta.5+ config and from
+the SBR client generating the new name; cost is that
+pre-beta.5 configs with the old name now error (matching
+official). allowed_routes closes a real authorization
+hole: before this batch any authenticated MASQUE client
+could advertise arbitrary site-to-site routes and the
+server accepted them as valid sources/dispatch targets;
+cost is that existing site-to-site setups must now list
+their subnets in allowed_routes (official default-deny).
+The Naive default changes long-lived connection behaviour
+(rotation now happens even when unconfigured, as
+official); cost is periodic new h2/h3 connections on
+Android every 10m / elsewhere 30m, in-flight streams
+unaffected.
+
+Implemented:
+
+- `disable_capsule_context_id` (bool, default false =
+  context ID included, the old `capsule_include_context_id:
+  true` default; true = old false). The old name is a
+  strict unknown-field error. Warp mode forces
+  no-context-ID internally and rejects explicit true
+  (explicit false accepted, reF1nd Validate); the UI warp
+  node generator now emits the new name.
+- `users[].allowed_routes` on masque-server only (other
+  VPN servers reject the key): Listable prefixes, single
+  string or list, bare IPs rejected. buildAllowedRoutes
+  validation at parse and at server start with official
+  texts (username required, same-username conflict,
+  masked prefix, not inside server address pools, no
+  overlap with another user's routes; identical duplicates
+  collapse, own overlaps merge). Runtime: advertised
+  routes are intersected with the user's allowed set
+  (server address pools stripped from that set first) on
+  both HTTP/3 and TCP sessions; the excess is ignored, not
+  an error; no entry (or anonymous) accepts nothing.
+  Accepted routes feed the existing source validation and
+  return-traffic dispatch, so unauthorized subnets are
+  neither valid sources nor dispatch targets.
+- Naive `connection_rotation_interval`: unset, explicit
+  0, or negative resolves to Android 10m / other 30m
+  (h2 pool and QUIC cached connection, TCP and UoT paths);
+  a positive value wins. There is no way to disable
+  rotation, as official.
+- Same-field defaults elsewhere re-checked and already
+  aligned, no change: http_client / http outbound /
+  masque-client rotation is 0/unset/negative = never
+  (official `> 0` checks in managed_transport.go,
+  client_h3.go, http2client client_conn.go; masque-client
+  here dials a fresh connection per tunnel, so rotation
+  is vacuous). The asymmetry with Naive is upstream's.
+
+Residual deviations (explicit, not silent):
+
+- Naive rotation epoch starts at pooled-connection
+  creation here; official starts the tunnel deadline at
+  preamble-slot rotation (before the replacement session
+  exists). Observable difference is sub-handshake timing
+  of the next rotation.
+- Official logs a warning when advertised routes fall
+  outside allowed_routes; the server session here has no
+  logger plumbing, so the excess is dropped silently
+  (behaviour identical, observability only).
+- Evidence: parse/validation tests in
+  `crates/option/src/top.rs`
+  (`beta5_masque_disable_capsule_context_id_and_allowed_routes`),
+  intersection/strip/default-deny/verdict tests in
+  `crates/endpoint/src/masque/mod.rs`
+  (`allowed_routes_intersection_and_default_deny`),
+  rotation resolution tests in
+  `crates/proto/src/outbound/naive.rs`. No official-binary
+  interop run for this batch; real device unverified.

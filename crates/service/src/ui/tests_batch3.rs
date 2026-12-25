@@ -448,8 +448,8 @@ fn warp_two_phase_masque_registration() {
     assert_eq!(text(&node, "protocol"), "cf-connect-ip");
     assert_eq!(text(&node, "http2_connect_mode"), "plain");
     assert_eq!(
-        field(&node, "capsule_include_context_id"),
-        &Value::Bool(false)
+        field(&node, "disable_capsule_context_id"),
+        &Value::Bool(true)
     );
     let Value::List(addresses) = field(&node, "address") else {
         panic!("address");
