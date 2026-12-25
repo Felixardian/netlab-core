@@ -2807,3 +2807,46 @@ real-network testing is in progress; restore the job
 only after local Tor bootstrap + example.com fetch passes
 reliably. Tor real-network acceptance remains UNVERIFIED
 until then -- not claimed passing.
+
+
+### Tor Reliability fix batch (2026-12-26, local evidence)
+
+Local real-network attempts 3/3 failed
+(/tmp/tor-reliability/attempt{1,2,3}.log): bootstrap
+returned ready_for_traffic=false (frac 0.45/1.00/1.00),
+dial succeeded after 22-37s, stream died exactly ~15s
+later with bare "Circuit closed", empty response; dial
+retry never triggered (failure is data-phase, post-dial).
+
+Root-cause assessment: two candidate causes fit the
+evidence and both are fixed. (a) First connect released
+before Arti ready_for_traffic: bootstrap now waits for
+ready_for_traffic (180s bound, layer=bootstrap progress
+logs), dial/rebuild re-gate (60s) if status regressed.
+(b) Relay copy never flushed and Arti's DataWriter packs
+partial Tor cells, guaranteeing delivery only after
+poll_flush (tor-proto DataWriter docs): a small GET could
+sit in the client until the circuit timed out.
+copy_relay now flushes each drained chunk before reading
+more (buffered-writer regression test models the Arti
+gate). Which of (a)/(b) dominated is not distinguishable
+from the logs alone; local retest decides.
+
+Belt-and-suspenders: ArtiRetryStream rebuilds the whole
+connection on data-phase Circuit closed before the first
+received byte (redial with dial retry + replay of
+buffered writes capped at 64KiB + flush, up to 3
+rebuilds); after first byte / cap / write-shutdown,
+errors surface unchanged. Relay-phase diagnostics log
+layer=circuit/stream kind=CircuitClosed/Rebuilt/
+FirstByte/IoError with phase and rebuild count. Circuit
+closed io detection is a registered string fallback
+(io::Error carries no Arti ErrorKind; tor-proto maps it
+to ConnectionReset/"Circuit closed").
+
+tor-bootstrap job stays removed from Interop (above);
+real Tor acceptance still UNVERIFIED pending local
+retest by parent. Behaviour tests: rebuild-before-first
+-byte replays request and returns response, no rebuild
+after first byte; relay flush gate test. Local
+fmt+clippy clean; tests on GitHub.

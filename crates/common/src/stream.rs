@@ -526,7 +526,13 @@ fn clear_prefixes(stream: &mut BoxStream) {
 ///   end, other platforms): pooled-buffer copy at 64KiB
 ///   per direction (global buffer pool, bounded; instead
 ///   of tokio's 8KiB default and its per-connection
-///   allocation).
+///   allocation). Each drained chunk is flushed to the
+///   destination: buffered writers (Arti's DataWriter
+///   packs partial Tor cells and only guarantees delivery
+///   after poll_flush) otherwise hold small requests
+///   indefinitely -- the tor-bootstrap Circuit-closed
+///   failure (GET never left the client, circuit timed
+///   out ~15s after a successful dial).
 pub async fn relay_bidirectional(
     a: &mut BoxStream,
     b: &mut BoxStream,
@@ -557,6 +563,7 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
         len: usize,
         src_eof: bool,
         dst_shutdown: bool,
+        needs_flush: bool,
         total: u64,
     }
     impl Direction {
@@ -569,11 +576,12 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
                 len: 0,
                 src_eof: false,
                 dst_shutdown: false,
+                needs_flush: false,
                 total: 0,
             }
         }
         fn done(&self) -> bool {
-            self.src_eof && self.pos == self.len && self.dst_shutdown
+            self.src_eof && self.pos == self.len && !self.needs_flush && self.dst_shutdown
         }
         /// One poll step src -> dst; Ok(true) = progress.
         fn step(
@@ -583,6 +591,19 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
             dst: &mut BoxStream,
         ) -> std::io::Result<bool> {
             use std::task::Poll;
+            // Flush before reading more: a drained chunk
+            // must reach buffered destinations (Arti cell
+            // packing) even when the source then idles.
+            if self.needs_flush {
+                match dst.as_mut().poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.needs_flush = false;
+                        return Ok(true);
+                    }
+                    Poll::Ready(Err(error)) => return Err(error),
+                    Poll::Pending => return Ok(false),
+                }
+            }
             if self.pos == self.len && !self.src_eof {
                 self.pos = 0;
                 self.len = 0;
@@ -610,6 +631,9 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
                     Poll::Ready(Ok(n)) => {
                         self.pos += n;
                         self.total += n as u64;
+                        if self.pos == self.len {
+                            self.needs_flush = true;
+                        }
                         return Ok(true);
                     }
                     Poll::Ready(Err(error)) => return Err(error),
@@ -1262,6 +1286,96 @@ mod splice_scope_tests {
         peer_b.shutdown().await.unwrap();
         let (a_to_b, b_to_a) = relay.await.unwrap().unwrap();
         assert_eq!((a_to_b, b_to_a), (8, 4));
+    }
+
+    /// Buffered-writer regression (tor-bootstrap): a
+    /// destination that holds written bytes until
+    /// poll_flush (Arti DataWriter partial-cell packing)
+    /// must receive a small request while the source
+    /// stays open and idle -- without the relay flush the
+    /// request never leaves and the circuit times out.
+    #[tokio::test]
+    async fn relay_copy_flushes_buffered_destination() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+        struct FlushGate {
+            inner: tokio::io::DuplexStream,
+            held: Vec<u8>,
+        }
+        impl AsyncRead for FlushGate {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for FlushGate {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.held.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.held.is_empty() {
+                    return Pin::new(&mut self.inner).poll_flush(cx);
+                }
+                let held = self.held.clone();
+                match Pin::new(&mut self.inner).poll_write(cx, &held) {
+                    Poll::Ready(Ok(n)) => {
+                        self.held.drain(..n);
+                        if self.held.is_empty() {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    }
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (mut peer_a, relay_a) = tokio::io::duplex(64 * 1024);
+        let (mut peer_b, relay_b) = tokio::io::duplex(64 * 1024);
+        let mut relay_a: BoxStream = Box::pin(relay_a);
+        let mut relay_b: BoxStream = Box::pin(FlushGate {
+            inner: relay_b,
+            held: Vec::new(),
+        });
+        let relay =
+            tokio::spawn(async move { relay_bidirectional(&mut relay_a, &mut relay_b).await });
+        // Small request, source stays open (HTTP GET shape).
+        peer_a.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut got = [0u8; 18];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer_b.read_exact(&mut got),
+        )
+        .await
+        .expect("buffered destination flushed without source EOF")
+        .unwrap();
+        assert_eq!(&got, b"GET / HTTP/1.0\r\n\r\n");
+        peer_a.shutdown().await.unwrap();
+        peer_b.shutdown().await.unwrap();
+        let (a_to_b, _) = relay.await.unwrap().unwrap();
+        assert_eq!(a_to_b, 18);
     }
 
     #[tokio::test]

@@ -63,6 +63,24 @@
 //! (general/network/host-unreachable transient;
 //! refused/not-allowed permanent). Deviation from official
 //! (bine dials once): stated, dial-phase only.
+//!
+//! Tor Reliability follow-up (2026-12-26, local 3/3 fail):
+//! bootstrap returned with ready_for_traffic=false
+//! (frac 0.45-1.00), dial then succeeded after 22-37s and
+//! the stream died exactly ~15s later with bare "Circuit
+//! closed", empty response, dial retry never triggered.
+//! Two candidate causes, both fixed: (a) first connect
+//! released before Arti was ready for traffic -- now
+//! bootstrap/dial wait for ready_for_traffic; (b) relay
+//! copy never flushed, and Arti's DataWriter packs
+//! partial cells, guaranteeing delivery only after
+//! poll_flush (tor-proto docs) -- copy_relay now flushes
+//! each drained chunk (crates/common/src/stream.rs).
+//! Belt-and-suspenders: an Arti stream wrapper rebuilds
+//! the whole connection (redial + replay of buffered
+//! writes, capped) when Circuit closed hits before the
+//! first received byte, up to 3 rebuilds; after the first
+//! byte, errors surface unchanged.
 
 use common::{msg, BoxStream, CoreError, Target};
 use std::sync::{Arc, Mutex};
@@ -550,17 +568,70 @@ async fn bootstrap_arti(config: &TorConfig) -> Result<Arc<ArtiClient>, CoreError
             );
             msg(format!("tor outbound: arti bootstrap failed: {error}"))
         })?;
-    let status = client.bootstrap_status();
-    eprintln!(
-        "tor outbound: layer=bootstrap arti bootstrap ready frac={:.2} ready_for_traffic={} blocked={}",
-        status.as_frac(),
-        status.ready_for_traffic(),
-        status
-            .blocked()
-            .map(|b| format!("{:?}", b.kind()))
-            .unwrap_or_else(|| "none".to_string())
-    );
+    // create_bootstrapped can return before the client is
+    // ready for traffic (local evidence: frac up to 1.00
+    // with ready_for_traffic=false, first circuit then
+    // collapsed in the data phase). Gate first use on
+    // ready_for_traffic.
+    wait_arti_ready(&client, std::time::Duration::from_secs(180), "bootstrap").await?;
     Ok(client)
+}
+
+/// Wait until Arti reports ready_for_traffic, logging
+/// bootstrap layer progress (frac/ready/blocked kind, no
+/// target/node data). Bounded; timeout is an explicit
+/// bootstrap-layer error, never a silent release.
+pub async fn wait_arti_ready(
+    client: &ArtiClient,
+    timeout: std::time::Duration,
+    phase: &str,
+) -> Result<(), CoreError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_log = tokio::time::Instant::now() - std::time::Duration::from_secs(10);
+    loop {
+        let status = client.bootstrap_status();
+        if status.ready_for_traffic() {
+            eprintln!(
+                "tor outbound: layer=bootstrap phase={} ready frac={:.2} ready_for_traffic=true blocked={}",
+                phase,
+                status.as_frac(),
+                status
+                    .blocked()
+                    .map(|b| format!("{:?}", b.kind()))
+                    .unwrap_or_else(|| "none".to_string())
+            );
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!(
+                "tor outbound: layer=bootstrap phase={} ready timeout frac={:.2} ready_for_traffic=false blocked={}",
+                phase,
+                status.as_frac(),
+                status
+                    .blocked()
+                    .map(|b| format!("{:?}", b.kind()))
+                    .unwrap_or_else(|| "none".to_string())
+            );
+            return Err(msg(format!(
+                "tor outbound: arti not ready_for_traffic within {}s (frac={:.2})",
+                timeout.as_secs(),
+                status.as_frac()
+            )));
+        }
+        if last_log.elapsed() >= std::time::Duration::from_secs(5) {
+            last_log = tokio::time::Instant::now();
+            eprintln!(
+                "tor outbound: layer=bootstrap phase={} waiting frac={:.2} ready_for_traffic=false blocked={}",
+                phase,
+                status.as_frac(),
+                status
+                    .blocked()
+                    .map(|b| format!("{:?}", b.kind()))
+                    .unwrap_or_else(|| "none".to_string())
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }
 
 /// External tor process handle. Dropping kills the process
@@ -865,34 +936,336 @@ async fn socks_greeting_ok(addr: std::net::SocketAddr) -> bool {
     )
 }
 
+/// Arti connect with dial-phase retry classification.
+pub async fn arti_connect_retry(
+    client: &Arc<ArtiClient>,
+    host: &str,
+    port: u16,
+) -> Result<BoxStream, TorDialFailure> {
+    dial_with_retry(
+        |_attempt| async {
+            client
+                .connect((host, port))
+                .await
+                .map(|stream| Box::pin(stream) as BoxStream)
+                .map_err(|error| {
+                    let kind = arti_client::HasKind::kind(&error);
+                    let message = error.to_string();
+                    let (layer, retryable) = classify_arti_error(kind, &message);
+                    TorDialFailure {
+                        error: msg(format!(
+                            "tor outbound: connect {host}:{port} via tor failed: {error}"
+                        )),
+                        layer,
+                        retryable,
+                        kind: format!("{kind:?}"),
+                    }
+                })
+        },
+        |delay| tokio::time::sleep(delay),
+        retry_jitter_ms,
+    )
+    .await
+}
+
+/// Data-phase Circuit-closed detection on an Arti stream.
+/// tor-proto maps CircuitClosed to io ConnectionReset with
+/// Display "Circuit closed"; the typed ErrorKind is not
+/// available on io::Error, so this is a registered string
+/// fallback (same wording as the dial classification).
+pub fn is_circuit_closed_io(error: &std::io::Error) -> bool {
+    error.to_string().contains("Circuit closed")
+}
+
+/// Replay cap for first-byte rebuild: writes beyond this
+/// before any received byte disable rebuild (bounded).
+pub const TOR_REPLAY_CAP: usize = 64 * 1024;
+
+type RedialFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<BoxStream, TorDialFailure>> + Send>>;
+
+/// Arti stream wrapper: if Circuit closed hits in the data
+/// phase before the first received byte, rebuild the whole
+/// connection (redial + replay buffered writes + flush),
+/// up to TOR_DIAL_MAX_RETRIES rebuilds. After the first
+/// byte (or replay cap exceeded, or write shutdown),
+/// errors surface unchanged. Relay-phase diagnostics log
+/// layer/kind/phase on rebuild and on final failure.
+pub struct ArtiRetryStream<F>
+where
+    F: FnMut() -> RedialFuture + Send + Unpin,
+{
+    inner: BoxStream,
+    redial: F,
+    replay: Vec<u8>,
+    replay_pos: usize,
+    replaying: bool,
+    received_any: bool,
+    rebuilds_left: u32,
+    rebuild_no: u32,
+    pending: Option<RedialFuture>,
+}
+
+impl<F> ArtiRetryStream<F>
+where
+    F: FnMut() -> RedialFuture + Send + Unpin,
+{
+    pub fn new(inner: BoxStream, redial: F) -> Self {
+        Self {
+            inner,
+            redial,
+            replay: Vec::new(),
+            replay_pos: 0,
+            replaying: false,
+            received_any: false,
+            rebuilds_left: TOR_DIAL_MAX_RETRIES,
+            rebuild_no: 0,
+            pending: None,
+        }
+    }
+
+    fn can_rebuild(&self) -> bool {
+        !self.received_any && self.rebuilds_left > 0 && self.pending.is_none()
+    }
+
+    fn start_rebuild(&mut self, cx: &mut std::task::Context<'_>, phase: &str) {
+        self.rebuilds_left -= 1;
+        self.rebuild_no += 1;
+        eprintln!(
+            "tor outbound: layer=circuit kind=CircuitClosed phase={} received_any=false rebuild={} replay_bytes={} rebuilding connection",
+            phase,
+            self.rebuild_no,
+            self.replay.len()
+        );
+        self.pending = Some((self.redial)());
+        cx.waker().wake_by_ref();
+    }
+
+    /// Poll a pending rebuild + replay. Ready(Ok) = inner
+    /// is live and replay flushed; Pending = wait;
+    /// Ready(Err) = rebuild failed, surface it.
+    fn poll_reconnect(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        if let Some(future) = &mut self.pending {
+            match future.as_mut().poll(cx) {
+                Poll::Ready(Ok(stream)) => {
+                    self.inner = stream;
+                    self.pending = None;
+                    self.replaying = true;
+                    self.replay_pos = 0;
+                    eprintln!(
+                        "tor outbound: layer=stream kind=Rebuilt phase=data-first-byte rebuild={} replaying {} bytes",
+                        self.rebuild_no,
+                        self.replay.len()
+                    );
+                }
+                Poll::Ready(Err(failure)) => {
+                    self.pending = None;
+                    eprintln!(
+                        "tor outbound: layer={} kind={} phase=data-first-byte rebuild={} redial failed",
+                        failure.layer.as_str(),
+                        failure.kind,
+                        self.rebuild_no
+                    );
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        failure.error.to_string(),
+                    )));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if self.replaying {
+            while self.replay_pos < self.replay.len() {
+                let buf = self.replay[self.replay_pos..].to_vec();
+                match self.inner.as_mut().poll_write(cx, &buf) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "write returned zero bytes",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => self.replay_pos += n,
+                    Poll::Ready(Err(error)) => {
+                        if is_circuit_closed_io(&error) && self.can_rebuild() {
+                            self.start_rebuild(cx, "data-first-byte-replay");
+                            return Poll::Pending;
+                        }
+                        return Poll::Ready(Err(error));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            match self.inner.as_mut().poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.replaying = false;
+                    self.replay_pos = 0;
+                }
+                Poll::Ready(Err(error)) => {
+                    if is_circuit_closed_io(&error) && self.can_rebuild() {
+                        self.start_rebuild(cx, "data-first-byte-replay-flush");
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn note_write(&mut self, buf: &[u8]) {
+        if self.received_any {
+            return;
+        }
+        if self.replay.len() + buf.len() > TOR_REPLAY_CAP {
+            // Bounded: too much unacknowledged data to
+            // replay safely; disable rebuild.
+            self.received_any = true;
+            self.replay.clear();
+            eprintln!(
+                "tor outbound: layer=stream kind=ReplayCap phase=data-first-byte rebuild disabled"
+            );
+            return;
+        }
+        self.replay.extend_from_slice(buf);
+    }
+}
+
+impl<F> tokio::io::AsyncRead for ArtiRetryStream<F>
+where
+    F: FnMut() -> RedialFuture + Send + Unpin,
+{
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        match self.poll_reconnect(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+        let before = buf.filled().len();
+        match self.inner.as_mut().poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before && !self.received_any {
+                    self.received_any = true;
+                    self.replay.clear();
+                    eprintln!(
+                        "tor outbound: layer=stream kind=FirstByte phase=data rebuilds_used={}",
+                        self.rebuild_no
+                    );
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                if is_circuit_closed_io(&error) && self.can_rebuild() {
+                    self.start_rebuild(cx, "data-first-byte-read");
+                    Poll::Pending
+                } else {
+                    eprintln!(
+                        "tor outbound: layer=stream kind=IoError phase=data received_any={} error={}",
+                        self.received_any, error
+                    );
+                    Poll::Ready(Err(error))
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<F> tokio::io::AsyncWrite for ArtiRetryStream<F>
+where
+    F: FnMut() -> RedialFuture + Send + Unpin,
+{
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        match self.poll_reconnect(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => {
+                // Buffer the write for replay after rebuild
+                // instead of blocking the relay direction.
+                if !self.received_any && self.replay.len() + buf.len() <= TOR_REPLAY_CAP {
+                    self.replay.extend_from_slice(buf);
+                    return Poll::Ready(Ok(buf.len()));
+                }
+                return Poll::Pending;
+            }
+        }
+        match self.inner.as_mut().poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                self.note_write(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(error)) => {
+                if is_circuit_closed_io(&error) && self.can_rebuild() {
+                    self.note_write(buf);
+                    self.start_rebuild(cx, "data-first-byte-write");
+                    Poll::Ready(Ok(buf.len()))
+                } else {
+                    eprintln!(
+                        "tor outbound: layer=stream kind=IoError phase=data-write received_any={} error={}",
+                        self.received_any, error
+                    );
+                    Poll::Ready(Err(error))
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        match self.poll_reconnect(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+        match self.inner.as_mut().poll_flush(cx) {
+            Poll::Ready(Err(error)) if is_circuit_closed_io(&error) && self.can_rebuild() => {
+                self.start_rebuild(cx, "data-first-byte-flush");
+                Poll::Pending
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // Write shutdown ends rebuild eligibility (Tor
+        // streams are not half-open).
+        self.received_any = true;
+        self.replay.clear();
+        self.inner.as_mut().poll_shutdown(cx)
+    }
+}
+
 pub async fn dial(client: &TorClient, target: &Target) -> Result<BoxStream, CoreError> {
     let result = match client {
         TorClient::Arti(client) => {
-            dial_with_retry(
-                |_attempt| async {
-                    client
-                        .connect((target.host.as_str(), target.port))
-                        .await
-                        .map(|stream| Box::pin(stream) as BoxStream)
-                        .map_err(|error| {
-                            let kind = arti_client::HasKind::kind(&error);
-                            let message = error.to_string();
-                            let (layer, retryable) = classify_arti_error(kind, &message);
-                            TorDialFailure {
-                                error: msg(format!(
-                                    "tor outbound: connect {}:{} via tor failed: {error}",
-                                    target.host, target.port
-                                )),
-                                layer,
-                                retryable,
-                                kind: format!("{kind:?}"),
-                            }
-                        })
-                },
-                |delay| tokio::time::sleep(delay),
-                retry_jitter_ms,
-            )
-            .await
+            // Gate on ready_for_traffic (bootstrap already
+            // waited; status can regress if directory
+            // expires). Bounded wait, explicit error.
+            if !client.bootstrap_status().ready_for_traffic() {
+                wait_arti_ready(client, std::time::Duration::from_secs(60), "dial").await?;
+            }
+            arti_connect_retry(client, &target.host, target.port).await
         }
         TorClient::External(tor) => {
             dial_with_retry(
@@ -904,7 +1277,31 @@ pub async fn dial(client: &TorClient, target: &Target) -> Result<BoxStream, Core
         }
     };
     match result {
-        Ok(stream) => Ok(stream),
+        Ok(stream) => match client {
+            TorClient::Arti(client) => {
+                let redial_client = client.clone();
+                let host = target.host.clone();
+                let port = target.port;
+                Ok(Box::pin(ArtiRetryStream::new(stream, move || {
+                    let client = redial_client.clone();
+                    let host = host.clone();
+                    Box::pin(async move {
+                        if !client.bootstrap_status().ready_for_traffic() {
+                            wait_arti_ready(&client, std::time::Duration::from_secs(60), "rebuild")
+                                .await
+                                .map_err(|error| TorDialFailure {
+                                    error,
+                                    layer: TorLayer::Bootstrap,
+                                    retryable: false,
+                                    kind: "not-ready".to_string(),
+                                })?;
+                        }
+                        arti_connect_retry(&client, &host, port).await
+                    }) as RedialFuture
+                })) as BoxStream)
+            }
+            TorClient::External(_) => Ok(stream),
+        },
         Err(failure) => {
             // Final failure: layer/kind diagnostics (target
             // stays only in the error itself, as before);
@@ -1341,5 +1738,93 @@ while True:
         .await;
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(err.unwrap_err().error.to_string(), "connection refused");
+    }
+    /// Data-phase rebuild: Circuit closed before first
+    /// byte redials and replays the buffered request;
+    /// after first byte the same error surfaces unchanged.
+    #[tokio::test]
+    async fn arti_retry_stream_rebuilds_before_first_byte_only() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // Failing stream: writes ok, reads Circuit closed.
+        struct CircuitClosedStream;
+        impl tokio::io::AsyncRead for CircuitClosedStream {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "Circuit closed",
+                )))
+            }
+        }
+        impl tokio::io::AsyncWrite for CircuitClosedStream {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let redials = Arc::new(AtomicU32::new(0));
+        let counter = redials.clone();
+        let (mut peer, rebuilt) = tokio::io::duplex(64 * 1024);
+        let rebuilt = Arc::new(Mutex::new(Some(rebuilt)));
+        let mut stream =
+            ArtiRetryStream::new(Box::pin(CircuitClosedStream) as BoxStream, move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let rebuilt = rebuilt.clone();
+                Box::pin(async move {
+                    let stream = rebuilt.lock().unwrap().take().unwrap();
+                    Ok(Box::pin(stream) as BoxStream)
+                }) as RedialFuture
+            });
+        stream.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        stream.flush().await.unwrap();
+        // Read triggers rebuild; replayed request reaches
+        // the new stream's peer, response flows back.
+        let read_task = tokio::spawn(async move {
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).await.unwrap();
+            (stream, buf)
+        });
+        let mut request = [0u8; 18];
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"GET / HTTP/1.0\r\n\r\n");
+        peer.write_all(b"hello").await.unwrap();
+        let (mut stream, buf) = read_task.await.unwrap();
+        assert_eq!(&buf, b"hello");
+        assert_eq!(redials.load(Ordering::SeqCst), 1);
+
+        // After first byte: peer drops, error/EOF surfaces
+        // without another rebuild.
+        drop(peer);
+        let mut buf = [0u8; 1];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(redials.load(Ordering::SeqCst), 1);
+        assert!(is_circuit_closed_io(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "Circuit closed"
+        )));
+        assert!(!is_circuit_closed_io(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused"
+        )));
     }
 }
