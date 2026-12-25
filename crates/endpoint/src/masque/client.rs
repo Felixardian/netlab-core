@@ -98,6 +98,105 @@ impl ClientConnection {
     }
 }
 
+/// `preferred_by` state shared between the supervisor and
+/// the stack handle checker (protocol/masque/client.go
+/// ClientEndpoint.PreferredAddress: configured && Ready &&
+/// RoutesContain(negotiated routes, address, protocol);
+/// PreferredDomain is always false). No advertisement
+/// received yet means no preferred routes, even though
+/// packet forwarding stays unrestricted in that state.
+#[derive(Default)]
+pub(super) struct ClientPreferredState {
+    pub(super) ready: std::sync::atomic::AtomicBool,
+    pub(super) routes: std::sync::Mutex<Option<Vec<RouteRange>>>,
+}
+
+impl ClientPreferredState {
+    pub(super) fn checker(self: &Arc<Self>) -> crate::stack::PreferredChecker {
+        let state = self.clone();
+        Arc::new(move |network, _domain, address| {
+            let Some(address) = address else {
+                return false;
+            };
+            if !state.ready.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            state.routes.lock().unwrap().as_ref().is_some_and(|routes| {
+                routes_allow(routes, address, preferred_protocol(network, address))
+            })
+        })
+    }
+}
+
+/// Normalize a WARP private key to PKCS8 PEM
+/// (protocol/masque/warp_tls.go ParseWARPPrivateKey forms:
+/// PEM EC/PKCS8, or base64 SEC1 DER as emitted by
+/// `generate warp-masque`). rcgen/tls client_key consume
+/// PKCS8 PEM only.
+pub(super) fn normalize_warp_private_key(input: &str) -> Result<String, CoreError> {
+    let trimmed = input.trim();
+    if trimmed.starts_with("-----BEGIN PRIVATE KEY-----") {
+        return Ok(trimmed.to_string());
+    }
+    let der = if trimmed.starts_with("-----BEGIN EC PRIVATE KEY-----") {
+        let body: String = trimmed
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        base64_decode(body.trim())
+    } else if trimmed.starts_with("-----BEGIN ") {
+        None
+    } else {
+        base64_decode(trimmed)
+    }
+    .ok_or_else(|| msg("masque-client warp private_key: invalid key encoding"))?;
+    // SEC1 (SEQUENCE { INTEGER 1, ... }) wraps into PKCS8;
+    // PKCS8 DER (INTEGER 0) is used as-is.
+    let is_sec1 = der.len() > 4 && der[0] == 0x30 && {
+        // Skip the SEQUENCE length to reach the version INTEGER.
+        let mut index = 1;
+        if der[index] & 0x80 != 0 {
+            index += 1 + (der[index] & 0x7f) as usize;
+        } else {
+            index += 1;
+        }
+        der.get(index) == Some(&0x02) && der.get(index + 2) == Some(&1)
+    };
+    let pkcs8 = if is_sec1 {
+        let mut algorithm = vec![0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+        algorithm.extend([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
+        let mut body = vec![0x02, 0x01, 0x00];
+        body.extend(der_tlv(0x30, &algorithm));
+        body.extend(der_tlv(0x04, &der));
+        der_tlv(0x30, &body)
+    } else {
+        der
+    };
+    let encoded = common::base64_encode(&pkcs8);
+    let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PRIVATE KEY-----\n");
+    Ok(pem)
+}
+
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if body.len() < 128 {
+        out.push(body.len() as u8);
+    } else if body.len() < 256 {
+        out.push(0x81);
+        out.push(body.len() as u8);
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(body);
+    out
+}
+
 pub async fn start_client(
     engine: Arc<dyn DialContext>,
     tag: String,
@@ -127,6 +226,8 @@ pub async fn start_client(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     )?;
+    let preferred = Arc::new(ClientPreferredState::default());
+    handle.set_preferred_checker(preferred.checker());
     runtime::spawn_scoped(run_client_supervisor(
         engine,
         tag,
@@ -136,6 +237,7 @@ pub async fn start_client(
         mtu,
         packet_out_rx,
         inner_tx,
+        preferred,
     ));
     Ok(handle)
 }
@@ -233,6 +335,7 @@ pub(super) async fn run_client_supervisor(
     mtu: usize,
     mut packet_out_rx: mpsc::Receiver<Vec<u8>>,
     inner_tx: mpsc::Sender<Vec<u8>>,
+    preferred: Arc<ClientPreferredState>,
 ) {
     let log_tag = common::instance_log_tag("endpoint", "masque-client", &tag);
     let local_routes = advertised_route_ranges(&options.advertise_routes);
@@ -304,6 +407,7 @@ pub(super) async fn run_client_supervisor(
         };
         if connection.initial_peer_routes.is_some() {
             peer_routes = connection.initial_peer_routes.clone();
+            *preferred.routes.lock().unwrap() = peer_routes.clone();
         }
         let session_start = Instant::now();
         let ClientConnection {
@@ -323,16 +427,25 @@ pub(super) async fn run_client_supervisor(
         while let Ok(event) = event_rx.try_recv() {
             if let CapsuleEvent::Routes(routes) = event {
                 match routes {
-                    Ok(routes) => peer_routes = Some(routes),
+                    Ok(routes) => {
+                        *preferred.routes.lock().unwrap() = Some(routes.clone());
+                        peer_routes = Some(routes);
+                    }
                     Err(e) => malformed = Some(e),
                 }
             }
         }
         if malformed.is_none() {
+            preferred
+                .ready
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             'session: loop {
                 tokio::select! {
                     packet = packet_out_rx.recv() => {
                         let Some(packet) = packet else {
+                            preferred
+                                .ready
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
                             if let Some(close) = close {
                                 close();
                             }
@@ -399,6 +512,8 @@ pub(super) async fn run_client_supervisor(
                                 // Each advertisement supersedes
                                 // the previous set (RFC 9484
                                 // §4.7.3), including an empty one.
+                                *preferred.routes.lock().unwrap() =
+                                    Some(routes.clone());
                                 peer_routes = Some(routes);
                             }
                             Some(CapsuleEvent::Routes(Err(e))) => {
@@ -413,6 +528,9 @@ pub(super) async fn run_client_supervisor(
                 }
             }
         }
+        preferred
+            .ready
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(close) = close {
             close();
         }
@@ -502,7 +620,8 @@ pub(super) async fn connect_client_attempt(
         if tls.client_certificate.is_empty() && tls.client_key.is_empty() {
             // Self-signed client certificate from the warp EC key
             // (ui_warp.go enrollment shape).
-            let key_pair = rcgen::KeyPair::from_pem(&warp.private_key)
+            let private_key_pem = normalize_warp_private_key(&warp.private_key)?;
+            let key_pair = rcgen::KeyPair::from_pem(&private_key_pem)
                 .map_err(|e| msg(format!("masque-client warp private_key: {e}")))?;
             let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
                 .map_err(|e| msg(format!("masque-client warp cert: {e}")))?;
@@ -513,7 +632,7 @@ pub(super) async fn connect_client_attempt(
                 .self_signed(&key_pair)
                 .map_err(|e| msg(format!("masque-client warp cert: {e}")))?;
             tls.client_certificate = vec![cert.pem()];
-            tls.client_key = vec![warp.private_key.clone()];
+            tls.client_key = vec![private_key_pem];
         }
         if tls.server_name.is_none() {
             tls.server_name = Some("consumer-masque.cloudflareclient.com".into());

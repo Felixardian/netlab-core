@@ -73,6 +73,82 @@ impl adapter::PacketConnection for InnerResolvingPacket {
     }
 }
 
+/// Lazy endpoint startup state (adapter/endpoint/
+/// startup.go): in-flight single-flight starts by tag and
+/// the wait-for graph between endpoint constructions.
+type EndpointStartResult = Result<Arc<dyn adapter::Endpoint>, String>;
+type EndpointStartWatch = tokio::sync::watch::Receiver<Option<EndpointStartResult>>;
+
+#[derive(Default)]
+pub struct EndpointStarts {
+    inflight: HashMap<String, EndpointStartWatch>,
+    /// builder tag -> target tags it is waiting on.
+    waiting: HashMap<String, Vec<String>>,
+}
+
+impl EndpointStarts {
+    /// Path from `from` to `to` over wait-for edges, if
+    /// adding builder->target would close a cycle.
+    fn wait_path(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        let mut visited: Vec<String> = vec![from.to_string()];
+        let mut queue: Vec<Vec<String>> = vec![vec![from.to_string()]];
+        while let Some(path) = queue.pop() {
+            let last = path.last().unwrap();
+            if last == to {
+                return Some(path);
+            }
+            if let Some(targets) = self.waiting.get(last) {
+                for target in targets {
+                    if !visited.contains(target) {
+                        visited.push(target.clone());
+                        let mut next = path.clone();
+                        next.push(target.clone());
+                        queue.push(next);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+tokio::task_local! {
+    /// Endpoint tags whose construction is on this task
+    /// chain (startup owner stack for cycle detection and
+    /// interactive-auth fail-fast).
+    static BUILDING_STACK: Vec<String>;
+}
+
+fn current_building_stack() -> Vec<String> {
+    BUILDING_STACK
+        .try_with(|stack| stack.clone())
+        .unwrap_or_default()
+}
+
+/// Removes a wait-for edge when the waiter finishes or is
+/// cancelled.
+struct WaitEdgeGuard {
+    manager: std::sync::Weak<TunnelManager>,
+    builder: String,
+    target: String,
+}
+
+impl Drop for WaitEdgeGuard {
+    fn drop(&mut self) {
+        if let Some(manager) = self.manager.upgrade() {
+            let mut starts = manager.endpoint_starts.lock().unwrap();
+            if let Some(targets) = starts.waiting.get_mut(&self.builder) {
+                if let Some(position) = targets.iter().position(|target| target == &self.target) {
+                    targets.remove(position);
+                }
+                if targets.is_empty() {
+                    starts.waiting.remove(&self.builder);
+                }
+            }
+        }
+    }
+}
+
 /// Asynchronous VPN client endpoint (openconnect /
 /// openvpn-client): the connect/auth loop runs in the
 /// background (official ensureStarted + client loop), the
@@ -156,6 +232,14 @@ impl adapter::Endpoint for AsyncVpnEndpoint {
                 node.close().await;
             }
         })
+    }
+    fn preferred_domain(&self, domain: &str) -> bool {
+        self.ready_node()
+            .is_some_and(|node| node.preferred_domain(domain))
+    }
+    fn preferred_address(&self, network: &str, address: IpAddr) -> bool {
+        self.ready_node()
+            .is_some_and(|node| node.preferred_address(network, address))
     }
 }
 
@@ -430,24 +514,155 @@ impl TunnelManager {
     }
 
     /// Lazily start (once) and return the endpoint node
-    /// (official: endpoint registry construction at Start).
+    /// (adapter/endpoint/startup.go StartupCoordinator):
+    /// a cold-start dial triggers the shared start or waits
+    /// for the in-flight one; the registry lock is never
+    /// held across construction, so an endpoint whose
+    /// underlay detours through another endpoint starts
+    /// that endpoint instead of deadlocking on the table.
+    /// Circular startup dependencies (direct, transitive
+    /// in one task chain, or concurrent wait-for cycles)
+    /// fail fast with the cycle named. A startup-required
+    /// dial (from inside another endpoint's construction)
+    /// to an endpoint waiting on interactive auth fails
+    /// fast instead of hanging startup.
     pub async fn endpoint_node(
         self: &Arc<Self>,
         tag: &str,
     ) -> Result<Arc<dyn adapter::Endpoint>, CoreError> {
         let host = self.host();
-        // The registry session lock is held across
-        // construction exactly as the former wg_clients
-        // table lock was.
-        let mut clients = host.lock_endpoint_registry().await;
-        if host.take_stale_endpoint(tag) {
-            clients.remove(tag);
-            host.remove_tailscale_node(tag);
-            host.remove_vpn_auth_broker(tag);
+        {
+            let mut clients = host.lock_endpoint_registry().await;
+            if host.take_stale_endpoint(tag) {
+                clients.remove(tag);
+                host.remove_tailscale_node(tag);
+                host.remove_vpn_auth_broker(tag);
+            }
+            if let Some(endpoint) = clients.get(tag) {
+                return self.check_startup_auth(tag, endpoint);
+            }
         }
-        if let Some(endpoint) = clients.get(tag) {
-            return Ok(endpoint);
+        let building = current_building_stack();
+        if building.iter().any(|entry| entry == tag) {
+            let mut cycle = building.clone();
+            cycle.push(tag.to_string());
+            return Err(msg(format!(
+                "circular endpoint startup dependency: {}",
+                cycle.join(" -> ")
+            )));
         }
+        // Claim the start or join the in-flight one.
+        enum Claim {
+            Build(
+                tokio::sync::watch::Sender<Option<Result<Arc<dyn adapter::Endpoint>, String>>>,
+                tokio::sync::watch::Receiver<Option<Result<Arc<dyn adapter::Endpoint>, String>>>,
+            ),
+            Wait(tokio::sync::watch::Receiver<Option<Result<Arc<dyn adapter::Endpoint>, String>>>),
+        }
+        let claim = {
+            let mut starts = self.endpoint_starts.lock().unwrap();
+            if let Some(receiver) = starts.inflight.get(tag).cloned() {
+                // Register the wait-for edge (builder ->
+                // target) and reject cycles across tasks.
+                if let Some(builder) = building.last() {
+                    if let Some(path) = starts.wait_path(tag, builder) {
+                        let mut cycle = vec![builder.clone()];
+                        cycle.extend(path);
+                        return Err(msg(format!(
+                            "circular endpoint startup dependency: {}",
+                            cycle.join(" -> ")
+                        )));
+                    }
+                    starts
+                        .waiting
+                        .entry(builder.clone())
+                        .or_default()
+                        .push(tag.to_string());
+                }
+                Claim::Wait(receiver)
+            } else {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                starts.inflight.insert(tag.to_string(), receiver.clone());
+                Claim::Build(sender, receiver)
+            }
+        };
+        let (receiver, _edge_guard) = match claim {
+            Claim::Wait(receiver) => {
+                let guard = building.last().map(|builder| WaitEdgeGuard {
+                    manager: Arc::downgrade(self),
+                    builder: builder.clone(),
+                    target: tag.to_string(),
+                });
+                (receiver, guard)
+            }
+            Claim::Build(sender, receiver) => {
+                // The shared start runs in its own scoped
+                // task: one caller's cancellation never
+                // aborts startup for the other waiters.
+                let manager = self.clone();
+                let tag_owned = tag.to_string();
+                let mut stack = building.clone();
+                stack.push(tag.to_string());
+                runtime::spawn_scoped(async move {
+                    let result = BUILDING_STACK
+                        .scope(stack, manager.build_endpoint_node(&tag_owned))
+                        .await
+                        .map_err(|error| error.to_string());
+                    {
+                        let mut starts = manager.endpoint_starts.lock().unwrap();
+                        starts.inflight.remove(&tag_owned);
+                        starts.waiting.remove(&tag_owned);
+                    }
+                    let _ = sender.send(Some(result));
+                });
+                (receiver, None)
+            }
+        };
+        let mut receiver = receiver;
+        let node = loop {
+            match &*receiver.borrow_and_update() {
+                Some(Ok(node)) => break node.clone(),
+                Some(Err(error)) => return Err(msg(error.clone())),
+                None => {}
+            }
+            if receiver.changed().await.is_err() {
+                return Err(msg(format!("endpoint {tag}: start task ended")));
+            }
+        };
+        self.check_startup_auth(tag, node)
+    }
+
+    /// Startup-required dials (from inside another
+    /// endpoint's construction) fail fast on interactive
+    /// auth instead of blocking startup on a user prompt
+    /// (adapter/endpoint/startup.go
+    /// ErrInteractiveAuthRequired).
+    fn check_startup_auth(
+        &self,
+        tag: &str,
+        node: Arc<dyn adapter::Endpoint>,
+    ) -> Result<Arc<dyn adapter::Endpoint>, CoreError> {
+        if !current_building_stack().is_empty() && !node.is_ready() {
+            if let Some(broker) = node.auth_broker() {
+                if broker.has_pending() {
+                    return Err(msg(format!(
+                        "interactive authentication required: endpoint {tag} is waiting for authentication"
+                    )));
+                }
+            }
+        }
+        Ok(node)
+    }
+
+    /// Build and register one endpoint node. Runs at most
+    /// once per tag at a time (single-flight claim in
+    /// `endpoint_node`); the registry lock is taken only
+    /// briefly to publish the finished node.
+    async fn build_endpoint_node(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<Arc<dyn adapter::Endpoint>, CoreError> {
+        let host = self.host();
         let endpoint = self
             .endpoint_clone(tag)
             .ok_or_else(|| msg(format!("unknown endpoint: {tag}")))?;
@@ -480,10 +695,13 @@ impl TunnelManager {
                 inner: inner_rx,
                 keep_idle: Mutex::new(true),
             });
-            clients.insert(
-                tag.to_string(),
-                placeholder.clone() as Arc<dyn adapter::Endpoint>,
-            );
+            {
+                let mut clients = host.lock_endpoint_registry().await;
+                clients.insert(
+                    tag.to_string(),
+                    placeholder.clone() as Arc<dyn adapter::Endpoint>,
+                );
+            }
             // Reference-manager keep-idle policy, applied to
             // the inner node when it becomes ready.
             adapter::Endpoint::set_keep_idle_connections(
@@ -593,7 +811,10 @@ impl TunnelManager {
         // Reference-manager keep-idle policy at registration
         // (on-demand endpoints suspend when unreferenced).
         node.set_keep_idle_connections(host.endpoint_keep_idle(tag));
-        clients.insert(tag.to_string(), node.clone());
+        {
+            let mut clients = host.lock_endpoint_registry().await;
+            clients.insert(tag.to_string(), node.clone());
+        }
         Ok(node)
     }
 

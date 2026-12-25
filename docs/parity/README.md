@@ -1633,3 +1633,87 @@ Tailcat field table — updated, runtime unchanged:
   start-validation tests in
   `crates/endpoint/src/tailscale/mod.rs`, sidecar config
   tests in `crates/endpoint/tsnet-go/config_test.go`.
+
+Addendum 2026-12-25 (batch 5, reF1nd 347b973 extensions;
+real-device UNVERIFIED for every item below):
+1. MASQUE preferred_by: route `preferred_by` now consults
+   the running endpoint for negotiated routes, not only
+   static WireGuard allowed_ips / DNS-context transports.
+   Client: false until the session is ready, then the
+   advertised routes with reF1nd protocol filtering
+   (proto-0 ranges match all; scoped ranges match their
+   protocol plus ICMP control). Server: started server,
+   exact assigned client address or peer-advertised route
+   under the same filter. PreferredDomain stays false for
+   MASQUE both sides, as reF1nd. Residuals: server
+   latest-owner/user-conflict rule unmodeled (sessions
+   carry no username here; any owning session counts);
+   other negotiated endpoints (tailscale/openvpn/
+   openconnect/ikev2/sstp) still answer false except
+   static WireGuard and MASQUE — registered, not claimed.
+   Benefit: split-tunnel rules follow negotiated routes;
+   cost: one synchronous route scan per preferred_by
+   evaluation; no power impact (no timers added).
+2. Endpoint lazy start / on-demand: the on-demand
+   controller + reference manager already existed; the
+   missing piece was cold-start safety — endpoint
+   construction no longer holds the registry lock, starts
+   are single-flight per tag, concurrent wait-for cycles
+   and direct/transitive self-detour fail fast naming the
+   cycle, and a dial from inside another endpoint's
+   construction to an endpoint awaiting interactive auth
+   errors explicitly instead of deadlocking. Residuals:
+   not a literal StartupCoordinator port (prepared/
+   inbound-ready/ever-ready/close phases unmodeled);
+   static endpoints still start eagerly at engine start
+   (provider endpoints already lazy); auth fail-fast only
+   when the broker is already pending at check time.
+   Power: suspension after keep-idle unchanged; no new
+   wakeups. Real-device keepalive/power unverified.
+3. WARP generate: `generate warp-wireguard` and
+   `generate warp-masque` implemented against the
+   Cloudflare client API (v0a4471): registration (always
+   WireGuard first, MASQUE PATCH-enrolls an EC key),
+   account-file reuse with .pending recovery, re-enroll,
+   license binding, Zero Trust JWT, name update, delete,
+   TOS prompt, stateless cleanup on failure, atomic
+   0600 account file with advisory lock, endpoint JSON
+   rendering (incl. reserved bytes from client_id, MASQUE
+   SEC1/SPKI keys, alternate endpoints on stderr).
+   Residuals: only the .pending recovery slot (reF1nd
+   also has .pending.next and deeper concurrent-change
+   handling); non-unix lock is create-new only; duplicate
+   JSON fields in the account file not detected; public
+   key validation is shape-based; TOS timestamp is UTC
+   not local offset. Real Cloudflare API / real WARP
+   device / Zero Trust / license UNVERIFIED (no real
+   registration performed). Cost: one-shot CLI, no
+   runtime/power impact.
+4. HTTP CONNECT-UDP udp_fast_open: already implemented
+   (h1/h2/h3 early stream, rejection/timeout surfaces on
+   first read); batch 5 adds the missing h3 real-QUIC
+   behavior test (#[ignore] like its sibling h3 test;
+   sandbox QUIC loopback fails for both, and the CI
+   gated UDP set does not include protocol8 — h3 fast
+   open is therefore not CI-verified, only h1/h2 are). Supersedes the stale OUT-14
+   explicit-error listing above. Residuals: local h3
+   waits for peer SETTINGS then sends HEADERS and uses
+   the capsule stream path, not reF1nd/quic-go early
+   QUIC datagram buffering; server-side early datagram
+   buffering not literally reproduced. Benefit: first
+   UDP packet not gated on CONNECT response; cost:
+   writes may be dropped if the tunnel is rejected
+   (surfaced on read, as reF1nd).
+5. Observability API: already implemented under clash
+   and service APIs at /observability/v1 (capabilities,
+   metrics, status, connections active/recent, top,
+   events; sensitive-field gating; defaults/maxima
+   aligned). Batch 5 aligns 404 body ("not found") and
+   query-parameter validation scope with reF1nd.
+   Residuals: E14 multiplex-warm absent; go_version
+   label reports the Rust build, memory is process RSS,
+   goroutines are OS thread count; version string is
+   local. Power: metrics computed on scrape only.
+eBPF inbound stays removed; MitM/modules/scripts not
+restored. CI green is not real-device verification and
+none of the above claims deviation zero.

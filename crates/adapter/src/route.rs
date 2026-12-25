@@ -416,6 +416,17 @@ pub trait RouteContext: Send + Sync {
     /// DNS transports whose PreferredDomain covers the
     /// domain (`preferred_by` DNS context).
     fn dns_preferred_by(&self, domain: &str) -> Vec<String>;
+    /// Running endpoint's `preferred_by` verdict
+    /// (adapter.OutboundWithPreferredRoutes): domain (when
+    /// non-empty) or any of `addresses` on `network`.
+    /// False when the endpoint is not running yet.
+    fn endpoint_preferred(
+        &self,
+        tag: &str,
+        network: &str,
+        domain: &str,
+        addresses: &[IpAddr],
+    ) -> bool;
     /// Reject a rule-set metadata update that would flip
     /// DNS legacy mode (dns/router.go
     /// ValidateRuleSetMetadataUpdate); the DNS domain

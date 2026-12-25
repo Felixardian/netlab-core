@@ -85,14 +85,19 @@ impl ServiceManager {
             .await;
             return;
         }
-        let allowed: &[&str] = match sub {
-            "/connections/active" => &["cursor", "limit"],
-            "/connections/recent" => &["cursor", "limit", "window"],
-            "/top" => &["dimension", "limit", "window"],
-            "/events" => &["heartbeat"],
-            _ => &[],
+        // experimental/observability/http.go validates query
+        // parameters only on the parameterized endpoints;
+        // root/capabilities/metrics/status ignore them and an
+        // unknown path is a plain 404.
+        let allowed: Option<&[&str]> = match sub {
+            "/connections/active" => Some(&["cursor", "limit"]),
+            "/connections/recent" => Some(&["cursor", "limit", "window"]),
+            "/top" => Some(&["dimension", "limit", "window"]),
+            "/events" => Some(&["heartbeat"]),
+            _ => None,
         };
         for key in request.query.keys() {
+            let Some(allowed) = allowed else { break };
             if !allowed.contains(&key.as_str()) {
                 let body = obs_error_body(
                     "unknown_query_parameter",
@@ -162,7 +167,7 @@ impl ServiceManager {
             _ => Err(ObsHttpError {
                 status: 404,
                 code: "not_found",
-                message: "resource not found".into(),
+                message: "not found".into(),
                 parameter: None,
                 maximum: None,
             }),

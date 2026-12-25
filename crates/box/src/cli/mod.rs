@@ -29,13 +29,14 @@
 //! Subcommand coverage vs official: run/check/format/merge/
 //! version/schema, generate {uuid,rand,wg-keypair,
 //! reality-keypair,vapid-keypair,tls-keypair,ech-keypair,
-//! tailcat-keypair,pinsha256}, rule-set {compile,decompile,
+//! tailcat-keypair,pinsha256,warp-wireguard,warp-masque},
+//! rule-set {compile,decompile,
 //! format,match,merge,convert,upgrade}, tools {connect,fetch,
 //! synctime,stun,networkquality}, api (version/status/logs/mode/
 //! group/outbounds/connection/stun/networkquality/ebpf/
 //! openconnect/openvpn/ikev2/tailscale/usbip status+actions).
 //! Explicit unimplemented naming the command: geoip, geosite,
-//! generate warp-{wireguard,masque}, tools ebpf, api interactive
+//! tools ebpf, api interactive
 //! tailscale ssh/taildrop send+get, usbip share, openconnect/
 //! openvpn auth; nothing is faked. `format` reformats JSON (2-space
 //! indent, key order preserved) after full validation; upstream
@@ -51,6 +52,7 @@ mod generate;
 mod rule_set;
 mod run;
 mod tools;
+mod warp;
 
 use api::cmd_api;
 use config::{cmd_check, cmd_format, cmd_merge, pretty};
@@ -63,7 +65,7 @@ use tools::cmd_tools;
 
 pub const VERSION: &str = concat!("sing-box-rust ", env!("CARGO_PKG_VERSION"));
 
-const USAGE: &str = "Usage: sing-box [flags] <command>\n\nCommands:\n  run            Run service\n  check          Check configuration\n  format         Format configuration (-w write in place)\n  merge <output> Merge configurations\n  version        Print current version (-n name only)\n  generate       Generate things (uuid, rand, wg-keypair,\n                 reality-keypair, vapid-keypair, tls-keypair,\n                 ech-keypair, tailcat-keypair, pinsha256)\n  rule-set       Manage rule-sets (compile, decompile,\n                 format, match, merge, convert, upgrade)\n  tools          Experimental tools (connect, fetch,\n                 synctime, stun, networkquality)\n  api            API service client (--url/--secret)\n  schema         Generate configuration JSON schema\n\nFlags:\n  -c, --config <path>            set configuration file path (repeatable)\n  -C, --config-directory <path>  set configuration directory path (repeatable)\n  -D, --directory <path>         set working directory\n      --disable-color            disable color output\n  -h, --help                     show this help";
+const USAGE: &str = "Usage: sing-box [flags] <command>\n\nCommands:\n  run            Run service\n  check          Check configuration\n  format         Format configuration (-w write in place)\n  merge <output> Merge configurations\n  version        Print current version (-n name only)\n  generate       Generate things (uuid, rand, wg-keypair,\n                 reality-keypair, vapid-keypair, tls-keypair,\n                 ech-keypair, tailcat-keypair, pinsha256,\n                 warp-wireguard, warp-masque)\n  rule-set       Manage rule-sets (compile, decompile,\n                 format, match, merge, convert, upgrade)\n  tools          Experimental tools (connect, fetch,\n                 synctime, stun, networkquality)\n  api            API service client (--url/--secret)\n  schema         Generate configuration JSON schema\n\nFlags:\n  -c, --config <path>            set configuration file path (repeatable)\n  -C, --config-directory <path>  set configuration directory path (repeatable)\n  -D, --directory <path>         set working directory\n      --disable-color            disable color output\n  -h, --help                     show this help";
 
 #[derive(Default, Clone)]
 struct Global {

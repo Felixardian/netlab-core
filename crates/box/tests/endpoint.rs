@@ -1508,3 +1508,43 @@ fn ep9_out14_config_surface() {
         assert!(option::parse(&config.to_string()).is_err(), "{name}");
     }
 }
+
+#[tokio::test]
+async fn endpoint_lazy_start_circular_detour_fails_fast() {
+    // adapter/endpoint/startup.go: a cold-start dial that
+    // waits on its own endpoint (directly or transitively)
+    // fails fast naming the cycle instead of deadlocking
+    // on the registry lock across construction.
+    for (name, endpoints) in [
+        (
+            "self",
+            r#"[{"type": "masque-client", "tag": "a", "version": 1,
+                 "server": "127.0.0.1", "server_port": 9,
+                 "detour": "a"}]"#,
+        ),
+        (
+            "transitive",
+            r#"[{"type": "masque-client", "tag": "a", "version": 1,
+                 "server": "127.0.0.1", "server_port": 9,
+                 "detour": "b"},
+                {"type": "masque-client", "tag": "b", "version": 1,
+                 "server": "127.0.0.1", "server_port": 9,
+                 "detour": "a"}]"#,
+        ),
+    ] {
+        let json = format!(
+            r#"{{"endpoints": {endpoints},
+                "outbounds": [{{"type": "direct", "tag": "direct"}}],
+                "route": {{"final": "direct"}}}}"#
+        );
+        let engine = Engine::new(option::parse(&json).unwrap());
+        let result = tokio::time::timeout(Duration::from_secs(15), engine.start_endpoints())
+            .await
+            .unwrap_or_else(|_| panic!("{name}: endpoint start deadlocked"));
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("circular endpoint startup dependency"),
+            "{name}: {err}"
+        );
+    }
+}

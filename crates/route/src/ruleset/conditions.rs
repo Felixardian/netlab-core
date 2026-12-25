@@ -102,7 +102,10 @@ impl RouteManager {
     /// PreferredDomain covers the query domain; route
     /// context names outbounds/endpoints whose preferred
     /// routes cover the destination domain or addresses
-    /// (wireguard allowed_ips; bridge in pre-match).
+    /// (wireguard allowed_ips statically; running endpoint
+    /// nodes for negotiated routes, e.g. MASQUE client
+    /// peer advertisements / server ContainsRoute with the
+    /// protocol filter; bridge in pre-match).
     pub(crate) fn preferred_by_matches(
         &self,
         tags: &[String],
@@ -145,9 +148,26 @@ impl RouteManager {
                     }
                     return addresses.iter().any(|ip| options.covers_destination(*ip));
                 }
-                return false;
+                // Negotiated-route endpoints (MASQUE
+                // client/server): the running node decides;
+                // not started / not ready reads false.
+                let domain = if host.parse::<IpAddr>().is_ok() {
+                    ""
+                } else {
+                    host
+                };
+                return self.host_opt().is_some_and(|ctx| {
+                    ctx.endpoint_preferred(tag, &target.network, domain, &addresses)
+                });
             }
-            matches!(
+            self.host_opt().is_some_and(|ctx| {
+                let domain = if host.parse::<IpAddr>().is_ok() {
+                    ""
+                } else {
+                    host
+                };
+                ctx.endpoint_preferred(tag, &target.network, domain, &addresses)
+            }) || matches!(
                 self.host_opt().and_then(|ctx| ctx.kind_clone(tag)),
                 Some(common::OutboundKind::Bridge { .. })
             ) && meta.pre_match

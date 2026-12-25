@@ -81,6 +81,25 @@ pub(super) fn ip_version(ip: IpAddr) -> u8 {
     }
 }
 
+/// reF1nd protocol/masque/endpoint.go preferredProtocol:
+/// tcp=6, udp=17, icmp=1 (IPv4) / 58 (IPv6); nil metadata
+/// or an unknown network maps to 0, which only
+/// protocol-0 ranges match (RoutesContain).
+pub(super) fn preferred_protocol(network: &str, address: IpAddr) -> u8 {
+    match network {
+        "tcp" => 6,
+        "udp" => 17,
+        "icmp" => {
+            if address.is_ipv6() {
+                58
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    }
+}
+
 pub(super) fn routes_allow(routes: &[RouteRange], ip: IpAddr, protocol: u8) -> bool {
     routes.iter().any(|route| route.allows(ip, protocol))
 }

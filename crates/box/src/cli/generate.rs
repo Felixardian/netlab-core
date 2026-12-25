@@ -1,4 +1,4 @@
-use super::{fatal, unimplemented, usage_err};
+use super::{fatal, usage_err};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use std::io::Write;
 use std::process::ExitCode;
@@ -274,10 +274,7 @@ pub(super) fn cmd_generate(args: &[String]) -> ExitCode {
                 Err(e) => fatal(&e.to_string()),
             }
         }
-        "warp-wireguard" | "warp-masque" => unimplemented(
-            &format!("generate {sub}"),
-            "Cloudflare WARP registration not ported",
-        ),
+        "warp-wireguard" | "warp-masque" => super::warp::cmd_generate_warp(sub, &args[1..]),
         other => usage_err(&format!("generate: unknown subcommand {other}")),
     }
 }

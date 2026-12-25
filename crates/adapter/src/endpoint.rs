@@ -121,4 +121,21 @@ pub trait Endpoint: Send + Sync {
     fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
+    /// `preferred_by` route condition
+    /// (adapter.OutboundWithPreferredRoutes): the endpoint
+    /// prefers traffic for this domain. Default false;
+    /// MASQUE client/server always return false here
+    /// (protocol/masque PreferredDomain).
+    fn preferred_domain(&self, _domain: &str) -> bool {
+        false
+    }
+    /// `preferred_by` for a destination address on
+    /// `network` ("tcp"/"udp"/"icmp"; anything else maps
+    /// to IP protocol 0, reF1nd preferredProtocol with nil
+    /// metadata). MASQUE evaluates its negotiated /
+    /// peer-advertised route ranges with the protocol
+    /// filter (ICMPv4=1, ICMPv6=58 by address family).
+    fn preferred_address(&self, _network: &str, _address: IpAddr) -> bool {
+        false
+    }
 }

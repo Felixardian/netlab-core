@@ -113,7 +113,36 @@ pub async fn start_server(
     // client-advertised route (site-to-site). Packets for a
     // destination no session advertised are dropped here --
     // there is no peer left to signal.
-    let sessions: SessionRegistry = Arc::new(Mutex::new(Vec::new()));
+    let sessions: SessionRegistry = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // preferred_by (protocol/masque/server.go
+    // ServerEndpoint.PreferredAddress -> Server.ContainsRoute):
+    // an exact assigned client address, or a peer-advertised
+    // route containing the address under the protocol
+    // filter. PreferredDomain is always false. The
+    // latest-owner/user conflict rule of transport/masque
+    // lookupLocked is not modeled (sessions carry no user
+    // here); any owning session counts.
+    {
+        let sessions = sessions.clone();
+        handle.set_preferred_checker(Arc::new(move |network, _domain, address| {
+            let Some(address) = address else {
+                return false;
+            };
+            let protocol = preferred_protocol(network, address);
+            sessions.lock().unwrap().iter().any(|session| {
+                session
+                    .client_addresses
+                    .iter()
+                    .any(|(ip, _)| *ip == address)
+                    || session
+                        .peer_routes
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|routes| routes_allow(routes, address, protocol))
+            })
+        }));
+    }
     let sessions_out = sessions.clone();
     let inner_dispatch = inner_tx.clone();
     runtime::spawn_scoped(async move {
@@ -122,7 +151,7 @@ pub async fn start_server(
             let Some(parsed) = netstack::stack::parse_ip(&packet) else {
                 continue;
             };
-            let registered = sessions_out.lock().await.clone();
+            let registered = sessions_out.lock().unwrap().clone();
             let mut best: Option<(u128, Arc<ServerSession>)> = None;
             for session in registered {
                 let width = if session
@@ -343,7 +372,7 @@ pub(super) async fn serve_connection(
         peer_routes: peer_routes.clone(),
         sender,
     });
-    sessions.lock().await.push(registered.clone());
+    sessions.lock().unwrap().push(registered.clone());
     let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     drop(packet_out_tx);
     let (capsule_tx, mut capsule_rx) = mpsc::channel::<CapsuleEvent>(64);
@@ -450,7 +479,7 @@ pub(super) async fn serve_connection(
     }
     sessions
         .lock()
-        .await
+        .unwrap()
         .retain(|session| !Arc::ptr_eq(session, &registered));
     let mut assigned = assigned.lock().await;
     for ip in &client_ips {
@@ -524,7 +553,7 @@ pub(super) async fn serve_tcp_session(
         peer_routes: peer_routes.clone(),
         sender,
     });
-    sessions.lock().await.push(registered.clone());
+    sessions.lock().unwrap().push(registered.clone());
     let mtu = if options.common.mtu == 0 {
         DEFAULT_MTU
     } else {
@@ -612,7 +641,7 @@ pub(super) async fn serve_tcp_session(
     }
     sessions
         .lock()
-        .await
+        .unwrap()
         .retain(|session| !Arc::ptr_eq(session, &registered));
     let mut assigned = assigned.lock().await;
     for ip in &client_ips {

@@ -238,6 +238,32 @@ impl adapter::RouteContext for Engine {
         Engine::dns_preferred_by(self, domain)
     }
 
+    fn endpoint_preferred(
+        &self,
+        tag: &str,
+        network: &str,
+        domain: &str,
+        addresses: &[std::net::IpAddr],
+    ) -> bool {
+        // Snapshot the running node without holding the
+        // registry across the checker; a start in flight
+        // (table locked) reads as not preferred, matching
+        // the not-configured/not-ready gate upstream.
+        let node = {
+            let Ok(clients) = self.proto_cache.wg_clients.try_lock() else {
+                return false;
+            };
+            clients.get(tag).cloned()
+        };
+        let Some(node) = node else {
+            return false;
+        };
+        (!domain.is_empty() && node.preferred_domain(domain))
+            || addresses
+                .iter()
+                .any(|address| node.preferred_address(network, *address))
+    }
+
     fn validate_rule_set_metadata_update(
         &self,
         tag: &str,

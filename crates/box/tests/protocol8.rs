@@ -1029,3 +1029,26 @@ async fn http_v3_connect_and_connect_udp_real_quic() {
     assert_eq!(src, dst);
     assert_eq!(payload, b"h3-capsule");
 }
+
+#[tokio::test]
+#[ignore]
+async fn http_v3_connect_udp_fast_open_real_quic() {
+    // option/simple.go udp_fast_open (reF1nd cc94b322):
+    // CONNECT-UDP returns once HEADERS are sent (after peer
+    // SETTINGS), response verified asynchronously; the
+    // first datagram must still round-trip.
+    udp_gate();
+    let echo = echo_server().await;
+    let _ = echo;
+    let (server, _cert_pem) = h3_server(false).await;
+    let (engine, _mixed) = run_config(format!(
+        r#"{{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":{server},"version":3,
+            "udp_fast_open":true,
+            "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    let dst = UdpAddr::new("127.0.0.1", 5353);
+    let (src, payload) = udp_round_trip(&engine, dst.clone(), b"h3-fast-open").await;
+    assert_eq!(src, dst);
+    assert_eq!(payload, b"h3-fast-open");
+}

@@ -252,6 +252,11 @@ impl FlowPort for EndpointFlowPort {
 /// Graceful protocol teardown hook (adapter::Endpoint::close).
 pub type CloseHook = Arc<dyn Fn() -> adapter::BoxFuture<'static, ()> + Send + Sync>;
 
+/// `preferred_by` checker: (network, domain, address) ->
+/// preferred. Exactly one of domain/address is set.
+pub type PreferredChecker =
+    std::sync::Arc<dyn Fn(&str, Option<&str>, Option<IpAddr>) -> bool + Send + Sync>;
+
 /// Endpoint node handle: dial/listen_packet over the inner stack.
 pub struct StackHandle {
     tag: String,
@@ -262,6 +267,10 @@ pub struct StackHandle {
     flow_port: Arc<EndpointFlowPort>,
     on_demand: Arc<OnDemandController>,
     dns_config: Mutex<Option<EndpointDnsConfig>>,
+    /// `preferred_by` checker registered by the endpoint
+    /// implementation (MASQUE client/server route ranges);
+    /// `None` = no preferred routes.
+    preferred: Mutex<Option<PreferredChecker>>,
     /// Graceful protocol teardown registered by the endpoint
     /// implementation (adapter::Endpoint::close), e.g. the
     /// IKEv2 client Delete exchange. Taken on first close so
@@ -295,6 +304,12 @@ impl StackHandle {
     /// `adapter::Endpoint::close` on engine shutdown.
     pub fn set_close_hook(&self, hook: CloseHook) {
         *self.close_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Register the `preferred_by` route checker
+    /// (adapter.OutboundWithPreferredRoutes).
+    pub fn set_preferred_checker(&self, checker: PreferredChecker) {
+        *self.preferred.lock().unwrap() = Some(checker);
     }
 
     pub fn on_demand_suspended(&self) -> bool {
@@ -404,6 +419,20 @@ impl adapter::Endpoint for StackHandle {
     fn set_keep_idle_connections(&self, keep: bool) {
         self.on_demand.set_keep_idle_connections(keep);
     }
+    fn preferred_domain(&self, domain: &str) -> bool {
+        self.preferred
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|check| check("", Some(domain), None))
+    }
+    fn preferred_address(&self, network: &str, address: IpAddr) -> bool {
+        self.preferred
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|check| check(network, None, Some(address)))
+    }
     fn close<'a>(&'a self) -> adapter::BoxFuture<'a, ()> {
         Box::pin(async move {
             let hook = self.close_hook.lock().unwrap().take();
@@ -502,6 +531,7 @@ pub fn start_stack(
         flow_port: flow_port.clone(),
         on_demand,
         dns_config: Mutex::new(None),
+        preferred: Mutex::new(None),
         close_hook: Mutex::new(None),
     });
     // Dedicated stack thread: carry the starting engine's

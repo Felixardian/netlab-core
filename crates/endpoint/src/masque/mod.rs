@@ -91,7 +91,9 @@ struct ServerSession {
     sender: PacketSender,
 }
 
-type SessionRegistry = Arc<Mutex<Vec<Arc<ServerSession>>>>;
+/// std mutex (not tokio): the `preferred_by` checker reads
+/// the registry synchronously from route matching.
+type SessionRegistry = Arc<std::sync::Mutex<Vec<Arc<ServerSession>>>>;
 
 struct Session {
     conn: quinn::Connection,
@@ -757,5 +759,44 @@ mod tests {
         assert!(!limiter.allow(start));
         // Next window allows again.
         assert!(limiter.allow(start + Duration::from_secs(1)));
+    }
+    #[test]
+    fn preferred_by_client_protocol_filter() {
+        // reF1nd 347b973 preferred_by edge cases: nil/unknown
+        // network -> protocol 0; ICMP splits v4/v6; a
+        // protocol-scoped range matches only its protocol
+        // (plus ICMP control), a protocol-0 range matches all.
+        let state = Arc::new(ClientPreferredState::default());
+        let check = state.checker();
+        let udp_range = RouteRange {
+            start: "10.9.0.0".parse().unwrap(),
+            end: "10.9.0.255".parse().unwrap(),
+            protocol: 17,
+        };
+        let all_range = RouteRange {
+            start: "fd09::".parse().unwrap(),
+            end: "fd09::ffff".parse().unwrap(),
+            protocol: 0,
+        };
+        // Not ready yet: never preferred.
+        *state.routes.lock().unwrap() = Some(vec![udp_range, all_range]);
+        assert!(!check("udp", None, Some("10.9.0.7".parse().unwrap())));
+        state.ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(check("udp", None, Some("10.9.0.7".parse().unwrap())));
+        assert!(!check("tcp", None, Some("10.9.0.7".parse().unwrap())));
+        // ICMP is always allowed inside a range.
+        assert!(check("icmp", None, Some("10.9.0.7".parse().unwrap())));
+        assert!(check("icmp", None, Some("fd09::7".parse().unwrap())));
+        // Unknown network -> protocol 0: only the
+        // protocol-0 range matches.
+        assert!(!check("", None, Some("10.9.0.7".parse().unwrap())));
+        assert!(check("", None, Some("fd09::7".parse().unwrap())));
+        assert!(check("tcp", None, Some("fd09::7".parse().unwrap())));
+        // PreferredDomain is always false; outside ranges too.
+        assert!(!check("", Some("example.com"), None));
+        assert!(!check("udp", None, Some("192.0.2.1".parse().unwrap())));
+        // No advertisement received: no preferred routes.
+        *state.routes.lock().unwrap() = None;
+        assert!(!check("udp", None, Some("10.9.0.7".parse().unwrap())));
     }
 }

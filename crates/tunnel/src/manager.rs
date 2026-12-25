@@ -57,6 +57,12 @@ pub struct TunnelManager {
     /// contract instead.
     pub(crate) options: Arc<common::Options>,
     host: Mutex<Option<Weak<dyn TunnelHost>>>,
+    /// Lazy endpoint startup single-flight + wait-for graph
+    /// (adapter/endpoint/startup.go StartupCoordinator /
+    /// StartupGraph): cold-start dials trigger or await the
+    /// one shared start instead of serializing on the
+    /// registry lock across construction.
+    pub(crate) endpoint_starts: Mutex<crate::endpoint::EndpointStarts>,
     /// Self weak reference for the
     /// `adapter::TunnelDataPlane` trait entry points
     /// (inherent data-plane methods take Arc<Self> for
@@ -81,6 +87,7 @@ impl TunnelManager {
             bridge_started: Mutex::new(false),
             options,
             host: Mutex::new(None),
+            endpoint_starts: Mutex::new(crate::endpoint::EndpointStarts::default()),
             self_weak: Mutex::new(Weak::new()),
         });
         *manager.self_weak.lock().unwrap() = Arc::downgrade(&manager);
