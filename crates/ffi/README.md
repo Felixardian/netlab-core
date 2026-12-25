@@ -263,6 +263,7 @@ Byte payloads travel base64 (`data_base64`,
 | `service.start` | `service` | {} | `sbffi_service_start` |
 | `service.startedAt` | `service` | {started_at} | `sbffi_service_started_at` |
 | `service.status` | `service` | string (JSON text) | `sbffi_status` |
+| `service.tailscaleStatus` | `service` | string (JSON text) | (hub-native) |
 | `service.trimMemory` | `service, level` (Android TRIM_MEMORY_* integer) | {} | (hub-native) |
 | `service.stop` | `service` | {} | `sbffi_service_stop` |
 | `service.updateDefaultInterface` | `service, interface_name, interface_index, interface_type, is_expensive, is_constrained` | {} | `sbffi_update_default_interface` |
@@ -411,8 +412,8 @@ yet and must not be assumed:
 - System proxy (`Get/SetSystemProxyStatus/Enabled`), deprecated
   notes, group expand persistence, API version negotiation.
 - Network quality test, STUN test (`networkquality.go`, `stun.go`).
-- Tailscale status/ping/SSH/taildrop (endpoint modeled, startup
-  error), USB/IP status, OpenConnect/OpenVPN/IKEv2 status+auth
+- Tailscale ping/SSH/taildrop (status snapshot is exposed as
+  hub-native `service.tailscaleStatus`), USB/IP status, OpenConnect/OpenVPN/IKEv2 status+auth
   subscriptions (the endpoint types themselves are implemented
   in the kernel; only the libbox status surface is missing).
 - `PlatformInterface` remainder: default-interface monitor start/stop + `RegisterMyInterface`

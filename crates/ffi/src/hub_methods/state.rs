@@ -93,6 +93,15 @@ pub(super) fn service_status(params: &Value, ctx: &CallCtx) -> HubResult {
     finish_string(code, out, err)
 }
 
+pub(super) fn service_tailscale_status(params: &Value, ctx: &CallCtx) -> HubResult {
+    let (service, _guard) = resolve_service(params, ctx)?;
+    let mut out: *mut c_char = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: args converted above; out/err are local slots.
+    let code = unsafe { impl_tailscale_status(service, &mut out, &mut err) };
+    finish_string(code, out, err)
+}
+
 pub(super) fn service_memory_stats(params: &Value, ctx: &CallCtx) -> HubResult {
     let (service, _guard) = resolve_service(params, ctx)?;
     let mut out: *mut c_char = std::ptr::null_mut();

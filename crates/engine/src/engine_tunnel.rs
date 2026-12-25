@@ -111,6 +111,93 @@ impl Engine {
         self.tunnel.udp_session_count()
     }
 
+    /// Read-only Tailscale status snapshot for the host UI
+    /// (hub `service.tailscaleStatus`). One entry per
+    /// configured tailscale endpoint; an endpoint whose
+    /// tsnet node has not been built yet reports
+    /// `started: false` instead of being started by the
+    /// poll. Fresh sidecar status/peers are used when the
+    /// node exists, falling back to the cached status and
+    /// an empty peer list (with `error`) when the sidecar
+    /// call fails, so a transient failure never blanks the
+    /// page. No auth key or node key material is included.
+    pub async fn tailscale_status_snapshot(&self) -> serde_json::Value {
+        let mut endpoints = Vec::new();
+        for endpoint in self.all_endpoints() {
+            if !matches!(endpoint.kind, option::EndpointKind::Tailscale(_)) {
+                continue;
+            }
+            let tag = endpoint.tag.clone();
+            let node = self
+                .proto_cache
+                .tailscale_nodes
+                .lock()
+                .unwrap()
+                .get(&tag)
+                .cloned();
+            let Some(node) = node else {
+                endpoints.push(serde_json::json!({
+                    "tag": tag,
+                    "started": false,
+                    "state": "stopped",
+                    "auth_url": "",
+                    "ips": [],
+                    "dns_name": "",
+                    "magic_dns_suffix": "",
+                    "exit_node_applied": false,
+                    "health": [],
+                    "self_peer": null,
+                    "peers": [],
+                }));
+                continue;
+            };
+            let (status, mut error) = match node.status().await {
+                Ok(status) => (status, String::new()),
+                Err(err) => (node.cached_status(), err.to_string()),
+            };
+            let peers = match node.peers().await {
+                Ok(peers) => peers,
+                Err(err) => {
+                    if error.is_empty() {
+                        error = err.to_string();
+                    }
+                    endpoint::tailscale::TailscalePeers::default()
+                }
+            };
+            let peer_json = |peer: &endpoint::tailscale::TailscalePeer| {
+                serde_json::json!({
+                    "stable_id": peer.stable_id,
+                    "hostname": peer.hostname,
+                    "dns_name": peer.dns_name,
+                    "os": peer.os,
+                    "user_id": peer.user_id,
+                    "ips": peer.ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "online": peer.online,
+                    "exit_node": peer.exit_node,
+                    "exit_node_option": peer.exit_node_option,
+                    "can_receive_files": peer.can_receive_files,
+                })
+            };
+            endpoints.push(serde_json::json!({
+                "tag": tag,
+                "started": true,
+                "state": status.state,
+                "auth_url": status.auth_url,
+                "ips": status.ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "dns_name": status.dns_name,
+                "magic_dns_suffix": status.magic_dns_suffix,
+                "exit_node_applied": status.exit_node_applied,
+                "prefs_error": status.prefs_error,
+                "health": status.health,
+                "can_share_files": peers.can_share_files,
+                "self_peer": peers.self_peer.as_ref().map(peer_json),
+                "peers": peers.peers.iter().map(peer_json).collect::<Vec<_>>(),
+                "error": error,
+            }));
+        }
+        serde_json::json!({ "endpoints": endpoints })
+    }
+
     /// Concrete tailscale endpoint by tag for the DNS
     /// transport and certificate provider (official
     /// endpointManager.Get + *Endpoint assertion in

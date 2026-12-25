@@ -66,6 +66,7 @@ pub(super) fn allowed_params(method: &str) -> Option<&'static [&'static str]> {
         "service.start" => &["service"],
         "service.startedAt" => &["service"],
         "service.status" => &["service"],
+        "service.tailscaleStatus" => &["service"],
         "service.stop" => &["service"],
         "service.trimMemory" => &["service", "level"],
         "service.updateDefaultInterface" => &[

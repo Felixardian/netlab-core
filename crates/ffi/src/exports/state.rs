@@ -283,6 +283,26 @@ pub(crate) unsafe fn impl_status(
     )
 }
 
+/// Tailscale status snapshot JSON (hub-native
+/// `service.tailscaleStatus`): one entry per configured
+/// tailscale endpoint with state/auth_url/self/peers/
+/// exit_node_applied. Read-only; polling never starts an
+/// endpoint. Requires a running service like the other
+/// snapshot diagnostics.
+pub(crate) unsafe fn impl_tailscale_status(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_running_engine(service, err_out, out_json, |engine, handle| {
+        Ok(Some(
+            handle
+                .block_on(engine.tailscale_status_snapshot())
+                .to_string(),
+        ))
+    })
+}
+
 /// Kernel memory snapshot JSON for the host memory page
 /// (hub-native `service.memoryStats`; no libbox
 /// counterpart). Fields with no live source are omitted
