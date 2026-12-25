@@ -44,6 +44,25 @@
 //! apply, same limitation as official libbox tor). UDP is
 //! unsupported, matching official ListenPacket (os.ErrInvalid).
 //! Clearnet and .onion targets both dial through Tor.
+//!
+//! Dial retry (2026-12-26): transient circuit/timeout
+//! failures during dial (before any application data is
+//! sent) are retried up to 3 times with exponential
+//! backoff + jitter; permanent errors (config, auth,
+//! target refused/rejected, invalid target) fail at once.
+//! Classification uses Arti's typed `ErrorKind`
+//! (`arti_client::HasKind`, tor-error 0.49: e.g.
+//! tor-proto `CircuitClosed` maps to `CircuitCollapse`).
+//! Registered string fallback: tor-proto also reports
+//! `CircProto("Circuit closed while waiting")`, whose kind
+//! is the otherwise-permanent `TorProtocolViolation`; only
+//! that exact circuit-closed wording is treated transient.
+//! After the retries the last error is reported unchanged
+//! (plus layer/kind/attempt diagnostics). External-backend
+//! SOCKS reply codes are classified the same way
+//! (general/network/host-unreachable transient;
+//! refused/not-allowed permanent). Deviation from official
+//! (bine dials once): stated, dial-phase only.
 
 use common::{msg, BoxStream, CoreError, Target};
 use std::sync::{Arc, Mutex};
@@ -322,6 +341,177 @@ pub async fn start(backend: &TorBackend) -> Result<Arc<TorClient>, CoreError> {
     }
 }
 
+/// Diagnostic layer a tor dial failure belongs to, so a
+/// failure log shows where it stuck: bootstrap (directory/
+/// guard access), circuit (path building/collapse), stream
+/// (stream launch/target), exit (exit relay/DNS at exit),
+/// or config (local config/auth/state, never transient).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TorLayer {
+    Bootstrap,
+    Circuit,
+    Stream,
+    Exit,
+    Config,
+}
+
+impl TorLayer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TorLayer::Bootstrap => "bootstrap",
+            TorLayer::Circuit => "circuit",
+            TorLayer::Stream => "stream",
+            TorLayer::Exit => "exit",
+            TorLayer::Config => "config",
+        }
+    }
+}
+
+/// Classify an Arti error by its typed `ErrorKind` into
+/// (layer, retryable). `message` is consulted only for the
+/// registered circuit-closed string fallback (see module
+/// docs); every other decision is kind-based.
+pub fn classify_arti_error(kind: arti_client::ErrorKind, message: &str) -> (TorLayer, bool) {
+    use arti_client::ErrorKind as EK;
+    use TorLayer as L;
+    match kind {
+        // Bootstrap / directory access: transient network
+        // conditions; a fresh attempt may get through.
+        EK::TorAccessFailed
+        | EK::BootstrapRequired
+        | EK::DirectoryExpired
+        | EK::TorDirectoryError
+        | EK::TorDirectoryUnusable
+        | EK::LocalNetworkError => (L::Bootstrap, true),
+        EK::ClockSkew | EK::TorDocumentRejected | EK::SoftwareDeprecated => (L::Bootstrap, false),
+        // Circuit construction / collapse / timeout: the
+        // classic transient tor failure (Circuit closed).
+        EK::CircuitCollapse
+        | EK::CircuitRefused
+        | EK::NoPath
+        | EK::NoExit
+        | EK::RelayTooBusy
+        | EK::TorNetworkTimeout
+        | EK::TransientFailure => (L::Circuit, true),
+        EK::TorProtocolViolation => {
+            // Registered string fallback: tor-proto
+            // CircProto("Circuit closed while waiting").
+            let transient = message.contains("Circuit closed");
+            (L::Circuit, transient)
+        }
+        EK::RelayIdMismatch | EK::LocalProtocolViolation => (L::Circuit, false),
+        // Exit relay / remote DNS: timeouts and exit-side
+        // network failure may succeed via another exit;
+        // policy rejection and NXDOMAIN will not change
+        // for this target.
+        EK::RemoteNetworkTimeout
+        | EK::ExitTimeout
+        | EK::RemoteNetworkFailed
+        | EK::RemoteHostResolutionFailed => (L::Exit, true),
+        EK::ExitPolicyRejected | EK::RemoteHostNotFound => (L::Exit, false),
+        // Stream launch: closed/reset/error streams and
+        // onion reachability are transient; refusal,
+        // invalid/forbidden target and auth are permanent.
+        EK::RemoteStreamClosed
+        | EK::RemoteStreamReset
+        | EK::RemoteStreamError
+        | EK::OnionServiceConnectionFailed
+        | EK::OnionServiceNotRunning => (L::Stream, true),
+        EK::RemoteConnectionRefused
+        | EK::InvalidStreamTarget
+        | EK::ForbiddenStreamTarget
+        | EK::OnionServiceNotFound
+        | EK::OnionServiceProtocolViolation
+        | EK::OnionServiceMissingClientAuth
+        | EK::OnionServiceWrongClientAuth
+        | EK::OnionServiceAddressInvalid
+        | EK::RemoteProtocolViolation => (L::Stream, false),
+        // Everything else (config, state, filesystem,
+        // keystore, shutdown, bugs, unknown): permanent.
+        _ => (L::Config, false),
+    }
+}
+
+/// Classify an external-tor SOCKS5 reply code (RFC 1928):
+/// general failure / network unreachable / host
+/// unreachable / TTL expired are transient circuit-side
+/// failures; not-allowed and connection-refused are the
+/// target/policy refusing, hence permanent.
+pub fn classify_socks_reply(code: u8) -> (TorLayer, bool) {
+    match code {
+        1 | 3 | 4 | 6 => (TorLayer::Circuit, true),
+        2 => (TorLayer::Exit, false),
+        5 => (TorLayer::Stream, false),
+        _ => (TorLayer::Stream, false),
+    }
+}
+
+/// Retries after the first attempt for transient errors.
+pub const TOR_DIAL_MAX_RETRIES: u32 = 3;
+
+/// Backoff before retry `retry` (1-based): 500ms, 1s, 2s
+/// plus caller-supplied jitter in [0, 250]ms.
+pub fn tor_retry_backoff(retry: u32, jitter_ms: u64) -> std::time::Duration {
+    let base_ms = 500u64 << retry.saturating_sub(1).min(2);
+    std::time::Duration::from_millis(base_ms + jitter_ms.min(250))
+}
+
+fn retry_jitter_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() % 251) as u64)
+        .unwrap_or_default()
+}
+
+/// One failed dial attempt with its classification.
+#[derive(Debug)]
+pub struct TorDialFailure {
+    pub error: CoreError,
+    pub layer: TorLayer,
+    pub retryable: bool,
+    /// Typed kind / reply code for diagnostics (no target).
+    pub kind: String,
+}
+
+/// Run `attempt` until success, a permanent failure, or
+/// the retry budget is spent. Only dial-phase work may be
+/// passed in (no application data sent yet). `sleep` is
+/// injected so tests observe the backoff schedule without
+/// waiting. Returns the last failure unchanged.
+pub async fn dial_with_retry<T, F, Fut, S, SFut>(
+    mut attempt: F,
+    mut sleep: S,
+    jitter_ms: impl Fn() -> u64,
+) -> Result<T, TorDialFailure>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, TorDialFailure>>,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    let mut attempt_no = 1u32;
+    loop {
+        match attempt(attempt_no).await {
+            Ok(value) => return Ok(value),
+            Err(failure) => {
+                if !failure.retryable || attempt_no > TOR_DIAL_MAX_RETRIES {
+                    return Err(failure);
+                }
+                let delay = tor_retry_backoff(attempt_no, jitter_ms());
+                eprintln!(
+                    "tor outbound: layer={} kind={} attempt={} transient failure, retrying in {}ms",
+                    failure.layer.as_str(),
+                    failure.kind,
+                    attempt_no,
+                    delay.as_millis()
+                );
+                sleep(delay).await;
+                attempt_no += 1;
+            }
+        }
+    }
+}
+
 async fn bootstrap_arti(config: &TorConfig) -> Result<Arc<ArtiClient>, CoreError> {
     let mut builder = if config.data_directory.is_empty() {
         arti_client::TorClientConfig::builder()
@@ -346,9 +536,31 @@ async fn bootstrap_arti(config: &TorConfig) -> Result<Arc<ArtiClient>, CoreError
     let config = builder
         .build()
         .map_err(|error| msg(format!("tor outbound: arti config: {error}")))?;
-    arti_client::TorClient::create_bootstrapped(config)
+    eprintln!("tor outbound: layer=bootstrap arti bootstrap starting");
+    let client = arti_client::TorClient::create_bootstrapped(config)
         .await
-        .map_err(|error| msg(format!("tor outbound: arti bootstrap failed: {error}")))
+        .map_err(|error| {
+            let (layer, retryable) =
+                classify_arti_error(arti_client::HasKind::kind(&error), &error.to_string());
+            eprintln!(
+                "tor outbound: layer={} kind={:?} retryable={} arti bootstrap failed",
+                layer.as_str(),
+                arti_client::HasKind::kind(&error),
+                retryable
+            );
+            msg(format!("tor outbound: arti bootstrap failed: {error}"))
+        })?;
+    let status = client.bootstrap_status();
+    eprintln!(
+        "tor outbound: layer=bootstrap arti bootstrap ready frac={:.2} ready_for_traffic={} blocked={}",
+        status.as_frac(),
+        status.ready_for_traffic(),
+        status
+            .blocked()
+            .map(|b| format!("{:?}", b.kind()))
+            .unwrap_or_else(|| "none".to_string())
+    );
+    Ok(client)
 }
 
 /// External tor process handle. Dropping kills the process
@@ -490,30 +702,48 @@ impl ExternalTor {
         })
     }
 
-    async fn dial(&self, target: &Target) -> Result<BoxStream, CoreError> {
+    async fn dial_once(&self, target: &Target) -> Result<BoxStream, TorDialFailure> {
         let mut stream = tokio::net::TcpStream::connect(self.socks_addr)
             .await
-            .map_err(|e| {
-                msg(format!(
+            .map_err(|e| TorDialFailure {
+                error: msg(format!(
                     "tor outbound: connect tor SOCKS {}: {e}",
                     self.socks_addr
-                ))
+                )),
+                layer: TorLayer::Bootstrap,
+                retryable: true,
+                kind: "socks-connect".to_string(),
             })?;
         // SOCKS5 greeting (no auth) + CONNECT. The request
         // blocks inside tor until a circuit is ready.
         stream
             .write_all(&[5, 1, 0])
             .await
-            .map_err(|e| msg(format!("tor outbound: socks greeting: {e}")))?;
+            .map_err(|e| TorDialFailure {
+                error: msg(format!("tor outbound: socks greeting: {e}")),
+                layer: TorLayer::Circuit,
+                retryable: true,
+                kind: "socks-io".to_string(),
+            })?;
         let mut greeting = [0u8; 2];
         stream
             .read_exact(&mut greeting)
             .await
-            .map_err(|e| msg(format!("tor outbound: socks greeting: {e}")))?;
+            .map_err(|e| TorDialFailure {
+                error: msg(format!("tor outbound: socks greeting: {e}")),
+                layer: TorLayer::Circuit,
+                retryable: true,
+                kind: "socks-io".to_string(),
+            })?;
         if greeting != [5, 0] {
-            return Err(msg(format!(
-                "tor outbound: tor SOCKS greeting rejected: {greeting:?}"
-            )));
+            return Err(TorDialFailure {
+                error: msg(format!(
+                    "tor outbound: tor SOCKS greeting rejected: {greeting:?}"
+                )),
+                layer: TorLayer::Config,
+                retryable: false,
+                kind: "socks-greeting".to_string(),
+            });
         }
         let mut request = vec![5, 1, 0];
         match target.host.parse::<std::net::IpAddr>() {
@@ -528,7 +758,12 @@ impl ExternalTor {
             Err(_) => {
                 let host = target.host.as_bytes();
                 if host.len() > 255 {
-                    return Err(msg("tor outbound: target host too long for SOCKS5"));
+                    return Err(TorDialFailure {
+                        error: msg("tor outbound: target host too long for SOCKS5"),
+                        layer: TorLayer::Stream,
+                        retryable: false,
+                        kind: "invalid-target".to_string(),
+                    });
                 }
                 request.push(3);
                 request.push(host.len() as u8);
@@ -539,17 +774,37 @@ impl ExternalTor {
         stream
             .write_all(&request)
             .await
-            .map_err(|e| msg(format!("tor outbound: socks connect request: {e}")))?;
+            .map_err(|e| TorDialFailure {
+                error: msg(format!("tor outbound: socks connect request: {e}")),
+                layer: TorLayer::Circuit,
+                retryable: true,
+                kind: "socks-io".to_string(),
+            })?;
         let mut head = [0u8; 4];
         stream
             .read_exact(&mut head)
             .await
-            .map_err(|e| msg(format!("tor outbound: socks connect reply: {e}")))?;
+            .map_err(|e| TorDialFailure {
+                error: msg(format!("tor outbound: socks connect reply: {e}")),
+                layer: TorLayer::Circuit,
+                retryable: true,
+                kind: "socks-io".to_string(),
+            })?;
         if head[0] != 5 || head[1] != 0 {
-            return Err(msg(format!(
-                "tor outbound: connect {}:{} via tor failed: SOCKS reply {}",
-                target.host, target.port, head[1]
-            )));
+            let (layer, retryable) = if head[0] == 5 {
+                classify_socks_reply(head[1])
+            } else {
+                (TorLayer::Config, false)
+            };
+            return Err(TorDialFailure {
+                error: msg(format!(
+                    "tor outbound: connect {}:{} via tor failed: SOCKS reply {}",
+                    target.host, target.port, head[1]
+                )),
+                layer,
+                retryable,
+                kind: format!("socks-reply-{}", head[1]),
+            });
         }
         let bound_len = match head[3] {
             1 => 4,
@@ -559,20 +814,35 @@ impl ExternalTor {
                 stream
                     .read_exact(&mut len)
                     .await
-                    .map_err(|e| msg(format!("tor outbound: socks connect reply: {e}")))?;
+                    .map_err(|e| TorDialFailure {
+                        error: msg(format!("tor outbound: socks connect reply: {e}")),
+                        layer: TorLayer::Circuit,
+                        retryable: true,
+                        kind: "socks-io".to_string(),
+                    })?;
                 len[0] as usize
             }
             other => {
-                return Err(msg(format!(
-                    "tor outbound: tor SOCKS reply address type {other}"
-                )))
+                return Err(TorDialFailure {
+                    error: msg(format!(
+                        "tor outbound: tor SOCKS reply address type {other}"
+                    )),
+                    layer: TorLayer::Config,
+                    retryable: false,
+                    kind: "socks-reply-atyp".to_string(),
+                })
             }
         };
         let mut bound = vec![0u8; bound_len + 2];
         stream
             .read_exact(&mut bound)
             .await
-            .map_err(|e| msg(format!("tor outbound: socks connect reply: {e}")))?;
+            .map_err(|e| TorDialFailure {
+                error: msg(format!("tor outbound: socks connect reply: {e}")),
+                layer: TorLayer::Circuit,
+                retryable: true,
+                kind: "socks-io".to_string(),
+            })?;
         Ok(Box::pin(stream))
     }
 }
@@ -596,20 +866,73 @@ async fn socks_greeting_ok(addr: std::net::SocketAddr) -> bool {
 }
 
 pub async fn dial(client: &TorClient, target: &Target) -> Result<BoxStream, CoreError> {
-    match client {
+    let result = match client {
         TorClient::Arti(client) => {
-            let stream = client
-                .connect((target.host.as_str(), target.port))
-                .await
-                .map_err(|error| {
-                    msg(format!(
-                        "tor outbound: connect {}:{} via tor failed: {error}",
-                        target.host, target.port
-                    ))
-                })?;
-            Ok(Box::pin(stream))
+            dial_with_retry(
+                |_attempt| async {
+                    client
+                        .connect((target.host.as_str(), target.port))
+                        .await
+                        .map(|stream| Box::pin(stream) as BoxStream)
+                        .map_err(|error| {
+                            let kind = arti_client::HasKind::kind(&error);
+                            let message = error.to_string();
+                            let (layer, retryable) = classify_arti_error(kind, &message);
+                            TorDialFailure {
+                                error: msg(format!(
+                                    "tor outbound: connect {}:{} via tor failed: {error}",
+                                    target.host, target.port
+                                )),
+                                layer,
+                                retryable,
+                                kind: format!("{kind:?}"),
+                            }
+                        })
+                },
+                |delay| tokio::time::sleep(delay),
+                retry_jitter_ms,
+            )
+            .await
         }
-        TorClient::External(tor) => tor.dial(target).await,
+        TorClient::External(tor) => {
+            dial_with_retry(
+                |_attempt| tor.dial_once(target),
+                |delay| tokio::time::sleep(delay),
+                retry_jitter_ms,
+            )
+            .await
+        }
+    };
+    match result {
+        Ok(stream) => Ok(stream),
+        Err(failure) => {
+            // Final failure: layer/kind diagnostics (target
+            // stays only in the error itself, as before);
+            // Arti bootstrap state shows if it stuck there.
+            let bootstrap = match client {
+                TorClient::Arti(client) => {
+                    let status = client.bootstrap_status();
+                    format!(
+                        " bootstrap_frac={:.2} ready_for_traffic={} blocked={}",
+                        status.as_frac(),
+                        status.ready_for_traffic(),
+                        status
+                            .blocked()
+                            .map(|b| format!("{:?}", b.kind()))
+                            .unwrap_or_else(|| "none".to_string())
+                    )
+                }
+                TorClient::External(_) => String::new(),
+            };
+            eprintln!(
+                "tor outbound: layer={} kind={} retryable={} dial failed{}",
+                failure.layer.as_str(),
+                failure.kind,
+                failure.retryable,
+                bootstrap
+            );
+            Err(failure.error)
+        }
     }
 }
 
@@ -873,5 +1196,150 @@ while True:
             Err(e) => e.to_string(),
         };
         assert!(error.contains("spawn tor process"), "{error}");
+    }
+    #[test]
+    fn arti_error_classification_table() {
+        use arti_client::ErrorKind as EK;
+        // Transient circuit/timeout class: retry, with layer.
+        for (kind, layer) in [
+            (EK::CircuitCollapse, TorLayer::Circuit), // "Circuit closed"
+            (EK::TorNetworkTimeout, TorLayer::Circuit),
+            (EK::NoPath, TorLayer::Circuit),
+            (EK::NoExit, TorLayer::Circuit),
+            (EK::RelayTooBusy, TorLayer::Circuit),
+            (EK::TransientFailure, TorLayer::Circuit),
+            (EK::RemoteNetworkTimeout, TorLayer::Exit),
+            (EK::ExitTimeout, TorLayer::Exit),
+            (EK::RemoteHostResolutionFailed, TorLayer::Exit),
+            (EK::RemoteStreamClosed, TorLayer::Stream),
+            (EK::RemoteStreamReset, TorLayer::Stream),
+            (EK::TorAccessFailed, TorLayer::Bootstrap),
+            (EK::DirectoryExpired, TorLayer::Bootstrap),
+            (EK::BootstrapRequired, TorLayer::Bootstrap),
+        ] {
+            assert_eq!(classify_arti_error(kind, ""), (layer, true), "{kind:?}");
+        }
+        // Permanent: config/auth/target refusal never retry.
+        for (kind, layer) in [
+            (EK::InvalidConfig, TorLayer::Config),
+            (EK::OnionServiceMissingClientAuth, TorLayer::Stream),
+            (EK::OnionServiceWrongClientAuth, TorLayer::Stream),
+            (EK::RemoteConnectionRefused, TorLayer::Stream),
+            (EK::ExitPolicyRejected, TorLayer::Exit),
+            (EK::RemoteHostNotFound, TorLayer::Exit),
+            (EK::InvalidStreamTarget, TorLayer::Stream),
+            (EK::ForbiddenStreamTarget, TorLayer::Stream),
+            (EK::FeatureDisabled, TorLayer::Config),
+            (EK::Internal, TorLayer::Config),
+            (EK::Other, TorLayer::Config),
+        ] {
+            assert_eq!(classify_arti_error(kind, ""), (layer, false), "{kind:?}");
+        }
+        // Registered string fallback only for circuit-closed
+        // wording under TorProtocolViolation.
+        assert_eq!(
+            classify_arti_error(
+                EK::TorProtocolViolation,
+                "tor: Tor network protocol violation: Circuit closed while waiting"
+            ),
+            (TorLayer::Circuit, true)
+        );
+        assert_eq!(
+            classify_arti_error(EK::TorProtocolViolation, "bad cell auth"),
+            (TorLayer::Circuit, false)
+        );
+        // External SOCKS reply codes.
+        assert_eq!(classify_socks_reply(1), (TorLayer::Circuit, true));
+        assert_eq!(classify_socks_reply(4), (TorLayer::Circuit, true));
+        assert_eq!(classify_socks_reply(5), (TorLayer::Stream, false));
+        assert_eq!(classify_socks_reply(2), (TorLayer::Exit, false));
+        // Backoff schedule + jitter cap.
+        assert_eq!(tor_retry_backoff(1, 0).as_millis(), 500);
+        assert_eq!(tor_retry_backoff(2, 100).as_millis(), 1100);
+        assert_eq!(tor_retry_backoff(3, 999).as_millis(), 2250);
+    }
+
+    #[tokio::test]
+    async fn dial_retry_transient_then_success_and_exhaustion() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // Transient twice, then success: 3 attempts, backoff
+        // schedule observed via injected sleep.
+        let attempts = Arc::new(AtomicU32::new(0));
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let a = attempts.clone();
+        let d = delays.clone();
+        let ok: Result<u32, TorDialFailure> = dial_with_retry(
+            |_n| {
+                let a = a.clone();
+                async move {
+                    let n = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n < 3 {
+                        Err(TorDialFailure {
+                            error: msg("circuit closed"),
+                            layer: TorLayer::Circuit,
+                            retryable: true,
+                            kind: "CircuitCollapse".into(),
+                        })
+                    } else {
+                        Ok(n)
+                    }
+                }
+            },
+            |delay| {
+                let d = d.clone();
+                async move { d.lock().unwrap().push(delay.as_millis()) }
+            },
+            || 0,
+        )
+        .await;
+        assert_eq!(ok.unwrap(), 3);
+        assert_eq!(*delays.lock().unwrap(), vec![500, 1000]);
+
+        // Transient forever: first attempt + 3 retries, then
+        // the last error surfaces unchanged.
+        let attempts = Arc::new(AtomicU32::new(0));
+        let a = attempts.clone();
+        let err: Result<u32, TorDialFailure> = dial_with_retry(
+            |_n| {
+                let a = a.clone();
+                async move {
+                    let n = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    Err(TorDialFailure {
+                        error: msg(format!("circuit closed #{n}")),
+                        layer: TorLayer::Circuit,
+                        retryable: true,
+                        kind: "CircuitCollapse".into(),
+                    })
+                }
+            },
+            |_delay| async {},
+            || 0,
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1 + TOR_DIAL_MAX_RETRIES);
+        assert_eq!(err.unwrap_err().error.to_string(), "circuit closed #4");
+
+        // Permanent: exactly one attempt, no sleep.
+        let attempts = Arc::new(AtomicU32::new(0));
+        let a = attempts.clone();
+        let err: Result<u32, TorDialFailure> = dial_with_retry(
+            |_n| {
+                let a = a.clone();
+                async move {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    Err(TorDialFailure {
+                        error: msg("connection refused"),
+                        layer: TorLayer::Stream,
+                        retryable: false,
+                        kind: "RemoteConnectionRefused".into(),
+                    })
+                }
+            },
+            |_delay| async { panic!("permanent error must not sleep/retry") },
+            || 0,
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(err.unwrap_err().error.to_string(), "connection refused");
     }
 }

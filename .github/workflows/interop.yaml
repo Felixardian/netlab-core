@@ -166,6 +166,8 @@ jobs:
           restore-keys: cargo-interop-tor-
       - name: Build sing-box-rust
         run: cargo build -p sing-box-box --bin sing-box --release -j2
+      - name: Tor script SOCKS fixture tests
+        run: python3 -m unittest discover -s scripts/interop -p 'test_tor_bootstrap.py' -v
       - name: Tor bootstrap check
         run: |
           python3 scripts/interop/tor_bootstrap.py \

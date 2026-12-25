@@ -2717,3 +2717,67 @@ servers with different ranges share one cursor and
 the first server's fingerprint, as the former metadata
 did. Real-device (Android fsync latency under the 2ms
 window, TUN DNS burst behavior) UNVERIFIED.
+
+
+## Addendum 2026-12-26: tor-bootstrap dial retry + diagnostics
+
+Root cause (verified): recent Interop failures were the
+dispatch-only tor-bootstrap job (push runs skip it, matrix
+green); Arti dial to example.com:80 died ~15s in with
+"Circuit closed", script saw empty response. Pre-existing
+flakiness since detail batch 4 dispatch, not a regression
+of recent batches.
+
+Fix, dial phase only (no application data sent yet):
+transient Arti errors retry up to 3 times (500ms/1s/2s
+backoff + <=250ms jitter), last error then reported
+unchanged. Classification by typed Arti `ErrorKind`
+(arti-client/tor-error 0.49 `HasKind`; tor-proto
+`CircuitClosed` -> `CircuitCollapse`), table in
+`crates/proto/src/outbound/tor.rs::classify_arti_error`:
+retryable = CircuitCollapse/CircuitRefused/NoPath/NoExit/
+RelayTooBusy/TorNetworkTimeout/TransientFailure (circuit),
+RemoteNetworkTimeout/ExitTimeout/RemoteNetworkFailed/
+RemoteHostResolutionFailed (exit), RemoteStreamClosed/
+Reset/Error + onion reachability (stream), TorAccessFailed/
+BootstrapRequired/DirectoryExpired/TorDirectoryError/
+TorDirectoryUnusable/LocalNetworkError (bootstrap).
+Permanent (no retry) = config/auth/state/filesystem,
+RemoteConnectionRefused, ExitPolicyRejected,
+RemoteHostNotFound, Invalid/ForbiddenStreamTarget, onion
+auth/not-found, protocol violations, Internal/Other.
+Registered string fallback: tor-proto
+`CircProto("Circuit closed while waiting")` carries kind
+TorProtocolViolation; only that circuit-closed wording is
+transient. External backend SOCKS reply codes classified
+likewise (1/3/4/6 retry; 2 exit-policy and 5 refused
+permanent). Deviation from official bine single dial:
+stated in module docs.
+
+Diagnostics: layer=bootstrap/circuit/stream/exit/config
+logs on bootstrap start/ready (frac, ready_for_traffic,
+blocked kind), each transient retry (layer/kind/attempt/
+delay), and final dial failure (layer/kind/retryable +
+Arti bootstrap state). No target/node data beyond the
+existing error message.
+
+Script: `tor_bootstrap.py` reads the SOCKS5 reply exactly
+by ATYP (IPv4 4B / domain len+bytes / IPv6 16B, +2B port;
+no drain-and-guess that could eat HTTP bytes or leave
+bound-addr bytes), readiness probe completes a full
+greeting instead of bare connect (early-EOF noise), real
+example.com "Example Domain" assertion unchanged.
+Fixture tests `scripts/interop/test_tor_bootstrap.py`
+(9 cases: all ATYP exactness, fragmentation, error code,
+unknown ATYP, early EOF, greeting) run in the tor job
+before the real bootstrap check.
+
+Evidence: classification + retry behaviour unit tests
+(transient success after 2 failures with 500/1000ms
+schedule, exhaustion = 1+3 attempts with last error
+unchanged, permanent = 1 attempt no sleep); script
+fixtures pass locally; fmt+clippy clean locally; tests
+and real Tor bootstrap verification on GitHub dispatch
+(real Tor network remains an external dependency: a
+dispatch failure after retries is reported as such, not
+masked).
