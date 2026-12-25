@@ -401,6 +401,40 @@ pub fn finish_cache_key(key: &CacheKey, environment: u64) -> Option<CacheKey> {
 /// ECS-only OPT is cacheable/deduped; anything richer (DO
 /// bit, other EDNS options, extra records) bypasses the
 /// cache entirely.
+/// EDNS0 TCP keepalive option code (RFC 7828).
+pub const EDNS0_TCP_KEEPALIVE: u16 = 11;
+
+/// dns/extension_edns0_tcp_keepalive.go StripTCPKeepalive
+/// (official d649db1): remove the keepalive option from a
+/// TCP DNS query before it reaches the router, so the
+/// option does not make the request non-simple and bypass
+/// the cache / singleflight. Returns whether one was
+/// present (the caller re-adds it to the response).
+pub fn strip_tcp_keepalive(message: &mut Message) -> bool {
+    let Some(edns) = &mut message.edns else {
+        return false;
+    };
+    let before = edns.options.len();
+    edns.options
+        .retain(|(code, _)| *code != EDNS0_TCP_KEEPALIVE);
+    edns.options.len() != before
+}
+
+/// dns/extension_edns0_tcp_keepalive.go SetTCPKeepalive:
+/// set/replace the keepalive option (timeout in 100ms
+/// units), creating a default OPT when absent.
+pub fn set_tcp_keepalive(message: &mut Message, timeout: Duration) {
+    let edns = message.edns.get_or_insert_with(|| Edns {
+        udp_size: 512,
+        ..Default::default()
+    });
+    let value = (timeout.as_millis() / 100).min(u16::MAX as u128) as u16;
+    edns.options
+        .retain(|(code, _)| *code != EDNS0_TCP_KEEPALIVE);
+    edns.options
+        .push((EDNS0_TCP_KEEPALIVE, value.to_be_bytes().to_vec()));
+}
+
 pub fn is_simple_request(query: &Message) -> bool {
     query.questions.len() == 1
         && query.authority.is_empty()

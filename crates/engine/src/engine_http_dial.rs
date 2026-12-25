@@ -70,11 +70,22 @@ impl Engine {
         else {
             unreachable!("http_client on non-http outbound")
         };
-        let authority = if server.contains(':') && !server.starts_with('[') {
-            format!("[{server}]:{server_port}")
-        } else {
-            format!("{server}:{server_port}")
-        };
+        // transport/http/client.go (official b4ea548): the
+        // proxy authority falls back to the TLS server name
+        // when TLS is enabled, else the server address, with
+        // the scheme-default port (443/80) omitted.
+        let tls_enabled = tls.as_ref().is_some_and(|t| t.enabled);
+        let authority_host = tls
+            .as_ref()
+            .filter(|t| t.enabled)
+            .and_then(|t| t.server_name.as_deref())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(server.as_str());
+        let authority = common::format_host_port(
+            authority_host,
+            *server_port,
+            if tls_enabled { 443 } else { 80 },
+        );
         let params = protocol::HttpClientParams {
             username: username.clone(),
             password: password.clone(),

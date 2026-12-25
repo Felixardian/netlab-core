@@ -629,7 +629,9 @@ pub(super) async fn connect_client_attempt(
         (":scheme".into(), "https".into()),
         (
             ":authority".into(),
-            format!("{}:{}", options.server, options.server_port),
+            // badhttp.FormatHostPort(SNI, port, 443)
+            // (official b4ea548 authority unification).
+            common::format_host_port(&server_name, options.server_port, 443),
         ),
         (":path".into(), expand_path(&options.path)),
         ("capsule-protocol".into(), "?1".into()),
@@ -990,11 +992,25 @@ pub(super) async fn connect_client_http1(
     } else {
         &options.protocol
     };
+    let authority_host = options
+        .tls
+        .as_ref()
+        .filter(|tls| tls.enabled)
+        .and_then(|tls| tls.server_name.as_deref())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&options.server);
+    let authority = common::format_host_port(
+        authority_host,
+        options.server_port,
+        if options.tls.as_ref().is_some_and(|tls| tls.enabled) {
+            443
+        } else {
+            80
+        },
+    );
     let mut request = format!(
-        "CONNECT {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: Upgrade\r\nUpgrade: {protocol}\r\nCapsule-Protocol: ?1\r\n",
+        "CONNECT {} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: {protocol}\r\nCapsule-Protocol: ?1\r\n",
         expand_path(&options.path),
-        options.server,
-        options.server_port
     );
     if !options.username.is_empty() || !options.password.is_empty() {
         request.push_str(&format!(

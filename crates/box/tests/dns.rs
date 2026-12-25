@@ -161,6 +161,16 @@ async fn dns_rules_reject_predefined_and_domain_dial() {
         .await
         .unwrap();
     assert!(matches!(ips[0], IpAddr::V4(ip) if ip.octets()[0] == 198));
+    // FakeIP HTTPS/SVCB: empty NOERROR, not an error
+    // (official 98d6c00).
+    for qtype in [65u16, 64] {
+        let resp = engine
+            .dns_exchange(&Message::query(7, "app.fake.test", qtype), "in")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), 0, "qtype {qtype}");
+        assert!(resp.answers.is_empty(), "qtype {qtype}");
+    }
 
     // Domain target through mixed inbound + selector + direct (DNS layer).
     let mut stream = TcpStream::connect(proxy).await.unwrap();

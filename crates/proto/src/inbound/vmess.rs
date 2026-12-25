@@ -42,8 +42,24 @@ pub async fn handle_vmess(
                 tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(adapter::UDP_REPLY_QUEUE_CAPACITY);
             let pump_engine = engine.clone();
             let pump_tag = tag.to_string();
-            runtime::spawn_scoped(async move {
-                while let Some((src, data)) = reply_rx.recv().await {
+            // The reply pump must not outlive the read loop
+            // (official cddbb59, sing-vmess: mux inbound
+            // sending to ended sessions): the NAT session
+            // keeps a reply-sender clone for udp_timeout, so
+            // without a close signal replies kept being
+            // written to the client after an XUDP End frame
+            // or EOF ended the session. Same shape as the
+            // VLESS writer close signal.
+            let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
+            let pump = runtime::spawn_scoped(async move {
+                'pump: loop {
+                    let (src, data) = tokio::select! {
+                        _ = &mut close_rx => break,
+                        reply = reply_rx.recv() => match reply {
+                            Some(pair) => pair,
+                            None => break,
+                        },
+                    };
                     let frame = if xudp {
                         xudp_encode(false, &src, &data)
                     } else if magic {
@@ -53,8 +69,13 @@ pub async fn handle_vmess(
                     };
                     match frame {
                         Ok(frame) => {
-                            if tx.send(frame).await.is_err() {
-                                break;
+                            tokio::select! {
+                                _ = &mut close_rx => break 'pump,
+                                sent = tx.send(frame) => {
+                                    if sent.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Err(error) => {
@@ -68,18 +89,29 @@ pub async fn handle_vmess(
                 }
             });
             let mut last_dst: Option<UdpAddr> = None;
-            while let Some(packet) = rx.recv().await {
+            let mut result: Result<(), CoreError> = Ok(());
+            'read: while let Some(packet) = rx.recv().await {
                 let (packet_dst, payload) = if magic {
-                    packetaddr_decode(&packet)?
+                    match packetaddr_decode(&packet) {
+                        Ok(decoded) => decoded,
+                        Err(error) => {
+                            result = Err(error);
+                            break 'read;
+                        }
+                    }
                 } else if xudp {
                     // XUDP frame in one chunk, validated by the
                     // parser shared with the VLESS path.
-                    match crate::outbound::udp::parse_xudp_frame(&packet, &mut last_dst)? {
-                        crate::outbound::udp::XudpFrame::Packet { dst, payload, .. } => {
+                    match crate::outbound::udp::parse_xudp_frame(&packet, &mut last_dst) {
+                        Ok(crate::outbound::udp::XudpFrame::Packet { dst, payload, .. }) => {
                             (dst, payload)
                         }
-                        crate::outbound::udp::XudpFrame::KeepAlive => continue,
-                        crate::outbound::udp::XudpFrame::End => return Ok(()),
+                        Ok(crate::outbound::udp::XudpFrame::KeepAlive) => continue,
+                        Ok(crate::outbound::udp::XudpFrame::End) => break 'read,
+                        Err(error) => {
+                            result = Err(error);
+                            break 'read;
+                        }
                     }
                 } else {
                     (dst.clone(), packet)
@@ -103,7 +135,9 @@ pub async fn handle_vmess(
                     );
                 }
             }
-            Ok(())
+            let _ = close_tx.send(());
+            let _ = pump.await;
+            result
         }
     }
 }

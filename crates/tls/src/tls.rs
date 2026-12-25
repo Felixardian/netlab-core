@@ -141,6 +141,57 @@ mod dispatch_tests {
     }
 
     #[test]
+    fn inbound_tls_inline_path_conflicts_error() {
+        // Official f081e0e: inline + path for the same slot
+        // errors with the official wording instead of the
+        // path being silently ignored/merged.
+        let base = common::InboundTlsOptions {
+            enabled: true,
+            ..Default::default()
+        };
+        let cases: Vec<(common::InboundTlsOptions, &str)> = vec![
+            (
+                common::InboundTlsOptions {
+                    certificate: vec!["pem".into()],
+                    certificate_path: "/tmp/cert.pem".into(),
+                    ..base.clone()
+                },
+                "certificate is conflict with certificate_path",
+            ),
+            (
+                common::InboundTlsOptions {
+                    key: vec!["pem".into()],
+                    key_path: "/tmp/key.pem".into(),
+                    ..base.clone()
+                },
+                "key is conflict with key_path",
+            ),
+            (
+                common::InboundTlsOptions {
+                    client_certificate: vec!["pem".into()],
+                    client_certificate_path: vec!["/tmp/ca.pem".into()],
+                    ..base.clone()
+                },
+                "client_certificate is conflict with client_certificate_path",
+            ),
+            (
+                common::InboundTlsOptions {
+                    ech_key: vec!["pem".into()],
+                    ech_key_path: "/tmp/ech.pem".into(),
+                    ..base
+                },
+                "ech.key is conflict with ech.key_path",
+            ),
+        ];
+        for (tls, expected) in cases {
+            let error = tls_server_config(&tls, &["h2"])
+                .err()
+                .unwrap_or_else(|| panic!("conflict must fail: {expected}"));
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
     fn capability_resolver_is_explicit() {
         use crate::tls_dispatch::{resolve, ResolveContext, TlsBackend};
         let backend = |tls: &TlsOptions, vision: bool| {

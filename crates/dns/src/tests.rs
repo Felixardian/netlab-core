@@ -1008,3 +1008,70 @@ fn review_163_dhcp_option119_split() {
         _ => panic!("expected offer"),
     }
 }
+
+/// Official aa917f0 (DNS query timeouts interrupting
+/// concurrent queries): one query timing out on the shared
+/// multiplexed connection must not invalidate it for the
+/// other in-flight query. Reproduction: two concurrent
+/// queries on one StreamMux; the server answers only the
+/// second, after the first has timed out.
+#[tokio::test]
+async fn mux_query_timeout_does_not_interrupt_concurrent_query() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (client, mut server) = tokio::io::duplex(64 * 1024);
+    let mux = StreamMux::new(Box::pin(client));
+    let slow = {
+        let mux = mux.clone();
+        tokio::spawn(async move {
+            mux.exchange(
+                &Message::query(1, "slow.test", TYPE_A),
+                Duration::from_millis(100),
+            )
+            .await
+        })
+    };
+    let fast = {
+        let mux = mux.clone();
+        tokio::spawn(async move {
+            mux.exchange(
+                &Message::query(2, "fast.test", TYPE_A),
+                Duration::from_secs(5),
+            )
+            .await
+        })
+    };
+    // Read both framed queries, remember wire IDs, answer
+    // only fast.test after slow.test has timed out.
+    let mut fast_wire_id = None;
+    for _ in 0..2 {
+        let mut len = [0u8; 2];
+        server.read_exact(&mut len).await.unwrap();
+        let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+        server.read_exact(&mut buf).await.unwrap();
+        let query = Message::decode(&buf).unwrap();
+        if query.questions[0].name == "fast.test" {
+            fast_wire_id = Some(query.id);
+        }
+    }
+    let slow_result = slow.await.unwrap();
+    assert!(
+        matches!(slow_result, Err(MuxError::Timeout)),
+        "slow query must time out: {slow_result:?}"
+    );
+    assert!(mux.usable(), "timeout must not kill the shared connection");
+    let mut resp = Message::query(fast_wire_id.unwrap(), "fast.test", TYPE_A).response_to(0);
+    resp.answers
+        .push(Record::a("fast.test", 60, Ipv4Addr::new(192, 0, 2, 1)));
+    let payload = resp.encode();
+    server
+        .write_all(&(payload.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+    server.write_all(&payload).await.unwrap();
+    let fast_resp = fast.await.unwrap().expect("concurrent query survives");
+    assert_eq!(fast_resp.id, 2);
+    assert_eq!(
+        fast_resp.answers[0].ip(),
+        Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+    );
+}

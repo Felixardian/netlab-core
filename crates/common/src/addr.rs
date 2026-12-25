@@ -337,6 +337,30 @@ pub fn socksaddr(host: &str, port: u16) -> Vec<u8> {
 pub fn is_ip(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
 }
+
+/// common/badhttp FormatHost (official b4ea548): a bare
+/// IPv6 literal is bracketed; anything else (domain, IPv4,
+/// already-bracketed) passes through. Callers pass bare
+/// hosts (SNI / server), so a plain IPv6 parse decides.
+pub fn format_host(host: &str) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+/// common/badhttp FormatHostPort: `host:port`, omitting
+/// the port when it is 0 or the scheme default; IPv6
+/// literals bracketed.
+pub fn format_host_port(host: &str, port: u16, default_port: u16) -> String {
+    if port != 0 && port != default_port {
+        format!("{}:{port}", format_host(host))
+    } else {
+        format_host(host)
+    }
+}
+
 pub fn split_host_port(s: &str, default_port: u16) -> (String, u16) {
     if let Some(rest) = s.strip_prefix('[') {
         if let Some((host, tail)) = rest.split_once(']') {

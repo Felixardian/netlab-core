@@ -16,10 +16,13 @@ pub struct ResolveQueryOptions {
 
 impl DnsRouter {
     /// FakeIP transport (dns/transport/fakeip fakeip.go
-    /// Exchange): non-IP qtypes and over-long domains
-    /// error explicitly, a family without a configured
-    /// range is empty NOERROR, and a server with no range
-    /// at all (rejected at parse) errors here too.
+    /// Exchange): HTTPS/SVCB qtypes are empty NOERROR
+    /// (official 98d6c00: clients probing ECH/SVCB must not
+    /// fail the whole lookup; no fake address is minted),
+    /// other non-IP qtypes and over-long domains error
+    /// explicitly, a family without a configured range is
+    /// empty NOERROR, and a server with no range at all
+    /// (rejected at parse) errors here too.
     pub fn exchange_fakeip(
         &self,
         query: &Message,
@@ -27,6 +30,10 @@ impl DnsRouter {
         inet6_range: Option<&str>,
     ) -> Result<Message, CoreError> {
         let question = &query.questions[0];
+        // TYPE_HTTPS=65, TYPE_SVCB=64 (dhcp_mdns_types).
+        if matches!(question.qtype, 64 | 65) {
+            return Ok(query.response_to(0));
+        }
         if inet4_range.is_none() && inet6_range.is_none() {
             return Err(msg(
                 "at least one of inet4_range or inet6_range must be set",

@@ -701,90 +701,114 @@ pub(super) async fn run_handshake(
     binding: BindingContext,
 ) -> Result<HandshakeResult, CoreError> {
     // SSTP call setup.
-    let binding = match negotiator.config.role {
-        Role::Client => {
-            let request = sstp_control(
-                MSG_CALL_CONNECT_REQUEST,
-                &[sstp_attribute(
-                    ATTR_ENCAPSULATED_PROTOCOL,
-                    &1u16.to_be_bytes(), // PPP
-                )],
-            );
-            conn.write_packet(&request).await?;
-            let (control, body) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.read_packet())
-                .await
-                .map_err(|_| msg("sstp: Call Connect Ack timeout"))??;
-            if !control {
-                return Err(msg("sstp: expected Call Connect Ack control packet"));
-            }
-            let message = parse_control(&body)?;
-            match message.message_type {
-                MSG_CALL_CONNECT_ACK => {
-                    let value =
-                        message
-                            .attribute(ATTR_CRYPTO_BINDING_REQUEST)
-                            .ok_or_else(|| {
-                                msg("sstp: Call Connect Ack missing crypto binding request")
-                            })?;
-                    if value.len() < 36 {
-                        return Err(msg("sstp: invalid crypto binding request"));
+    let binding =
+        match negotiator.config.role {
+            Role::Client => {
+                let request = sstp_control(
+                    MSG_CALL_CONNECT_REQUEST,
+                    &[sstp_attribute(
+                        ATTR_ENCAPSULATED_PROTOCOL,
+                        &1u16.to_be_bytes(), // PPP
+                    )],
+                );
+                conn.write_packet(&request).await?;
+                // sing-sstp ea01cc0 (overly strict peer
+                // validation): echo requests are answered and
+                // other unexpected control messages ignored
+                // while waiting for the Ack, instead of aborting
+                // call setup. The whole wait stays bounded by
+                // HANDSHAKE_TIMEOUT.
+                let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+                loop {
+                    let (control, body) = tokio::time::timeout_at(deadline, conn.read_packet())
+                        .await
+                        .map_err(|_| msg("sstp: Call Connect Ack timeout"))??;
+                    if !control {
+                        continue;
                     }
-                    BindingContext {
-                        hash_protocol: value[0],
-                        nonce: value[4..36].try_into().unwrap(),
-                        cert_der: binding.cert_der,
+                    let message = parse_control(&body)?;
+                    match message.message_type {
+                        MSG_CALL_CONNECT_ACK => {
+                            let value = message.attribute(ATTR_CRYPTO_BINDING_REQUEST).ok_or_else(
+                                || msg("sstp: Call Connect Ack missing crypto binding request"),
+                            )?;
+                            if value.len() < 36 {
+                                return Err(msg("sstp: invalid crypto binding request"));
+                            }
+                            break BindingContext {
+                                hash_protocol: value[0],
+                                nonce: value[4..36].try_into().unwrap(),
+                                cert_der: binding.cert_der.clone(),
+                            };
+                        }
+                        MSG_CALL_CONNECT_NAK | MSG_CALL_ABORT => {
+                            return Err(msg(format!(
+                                "sstp: server rejected the call (message {})",
+                                message.message_type
+                            )))
+                        }
+                        MSG_ECHO_REQUEST => {
+                            let reply = sstp_control(MSG_ECHO_RESPONSE, &[]);
+                            conn.write_packet(&reply).await?;
+                        }
+                        _ => {}
                     }
                 }
-                MSG_CALL_CONNECT_NAK | MSG_CALL_ABORT => {
-                    return Err(msg(format!(
-                        "sstp: server rejected the call (message {})",
-                        message.message_type
-                    )))
+            }
+            Role::Server => {
+                // Same relaxation on the server side: answer
+                // echo, ignore other control messages until the
+                // Call Connect Request; a missing encapsulated
+                // protocol attribute is accepted (some peers
+                // omit it), an explicit non-PPP value still NAKs.
+                let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+                loop {
+                    let (control, body) = tokio::time::timeout_at(deadline, conn.read_packet())
+                        .await
+                        .map_err(|_| msg("sstp: Call Connect Request timeout"))??;
+                    if !control {
+                        continue;
+                    }
+                    let message = parse_control(&body)?;
+                    match message.message_type {
+                        MSG_CALL_CONNECT_REQUEST => {
+                            match message.attribute(ATTR_ENCAPSULATED_PROTOCOL) {
+                                Some([0, 1]) | None => {}
+                                _ => {
+                                    let nak = sstp_control(
+                                        MSG_CALL_CONNECT_NAK,
+                                        &[sstp_attribute(ATTR_STATUS_INFO, &[0, 0, 0, 2])],
+                                    );
+                                    let _ = conn.write_packet(&nak).await;
+                                    return Err(msg("sstp: encapsulated protocol is not PPP"));
+                                }
+                            }
+                            let nonce = random_bytes::<32>()?;
+                            let mut value = vec![HASH_SHA256, 0, 0, 0];
+                            value.extend_from_slice(&nonce);
+                            let ack = sstp_control(
+                                MSG_CALL_CONNECT_ACK,
+                                &[sstp_attribute(ATTR_CRYPTO_BINDING_REQUEST, &value)],
+                            );
+                            conn.write_packet(&ack).await?;
+                            break BindingContext {
+                                hash_protocol: HASH_SHA256,
+                                nonce,
+                                cert_der: binding.cert_der.clone(),
+                            };
+                        }
+                        MSG_ECHO_REQUEST => {
+                            let reply = sstp_control(MSG_ECHO_RESPONSE, &[]);
+                            conn.write_packet(&reply).await?;
+                        }
+                        MSG_CALL_ABORT | MSG_CALL_DISCONNECT => {
+                            return Err(msg("sstp: peer aborted during call setup"))
+                        }
+                        _ => {}
+                    }
                 }
-                other => {
-                    return Err(msg(format!(
-                        "sstp: unexpected control message {other} during call setup"
-                    )))
-                }
             }
-        }
-        Role::Server => {
-            let (control, body) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.read_packet())
-                .await
-                .map_err(|_| msg("sstp: Call Connect Request timeout"))??;
-            if !control {
-                return Err(msg("sstp: expected Call Connect Request"));
-            }
-            let message = parse_control(&body)?;
-            if message.message_type != MSG_CALL_CONNECT_REQUEST {
-                return Err(msg("sstp: expected Call Connect Request"));
-            }
-            match message.attribute(ATTR_ENCAPSULATED_PROTOCOL) {
-                Some([0, 1]) => {}
-                _ => {
-                    let nak = sstp_control(
-                        MSG_CALL_CONNECT_NAK,
-                        &[sstp_attribute(ATTR_STATUS_INFO, &[0, 0, 0, 2])],
-                    );
-                    let _ = conn.write_packet(&nak).await;
-                    return Err(msg("sstp: encapsulated protocol is not PPP"));
-                }
-            }
-            let nonce = random_bytes::<32>()?;
-            let mut value = vec![HASH_SHA256, 0, 0, 0];
-            value.extend_from_slice(&nonce);
-            let ack = sstp_control(
-                MSG_CALL_CONNECT_ACK,
-                &[sstp_attribute(ATTR_CRYPTO_BINDING_REQUEST, &value)],
-            );
-            conn.write_packet(&ack).await?;
-            BindingContext {
-                hash_protocol: HASH_SHA256,
-                nonce,
-                cert_der: binding.cert_der,
-            }
-        }
-    };
+        };
 
     for frame in negotiator.start() {
         conn.write_packet(&sstp_packet(false, &frame)).await?;

@@ -40,9 +40,9 @@ pub mod x_forwarded_for;
 pub use addr::{
     build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_fragment_time_exceeded,
     build_icmp_info_reply, build_icmp_packet, build_icmp_protocol_unreachable,
-    build_icmp_unreachable, build_udp_packet, is_ip, normalize_mac_address, parse_socksaddr,
-    socks_udp_decode, socks_udp_encode, socksaddr, split_host_port, HostEnvironment, Target,
-    TargetMeta, UdpAddr,
+    build_icmp_unreachable, build_udp_packet, format_host, format_host_port, is_ip,
+    normalize_mac_address, parse_socksaddr, socks_udp_decode, socks_udp_encode, socksaddr,
+    split_host_port, HostEnvironment, Target, TargetMeta, UdpAddr,
 };
 
 pub use buffer_profile::{BufferProfile, ProfileParams};

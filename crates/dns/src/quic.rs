@@ -74,13 +74,22 @@ impl DnsRouter {
         // https.go NewHTTPS / http3.go NewHTTP3: a Host
         // header wins over the TLS server name and is not
         // forwarded as a regular header.
+        // Official b4ea548: an explicit Host header is used
+        // verbatim; the SNI/server fallback is
+        // FormatHostPort(host, server_port, 443) — a
+        // non-default port is kept and IPv6 is bracketed.
         let host = headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("host"))
             .map(|(_, value)| value.clone())
             .filter(|value| !value.is_empty())
-            .or_else(|| remote.tls_server_name().map(str::to_string))
-            .unwrap_or_else(|| remote.server.clone());
+            .unwrap_or_else(|| {
+                common::format_host_port(
+                    remote.tls_server_name().unwrap_or(&remote.server),
+                    remote.server_port.unwrap_or(0),
+                    443,
+                )
+            });
         let headers: Vec<(String, String)> = headers
             .iter()
             .filter(|(name, _)| !name.eq_ignore_ascii_case("host"))

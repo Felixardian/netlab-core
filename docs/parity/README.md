@@ -1344,3 +1344,168 @@ Residual deviations (explicit, not silent):
   rotation resolution tests in
   `crates/proto/src/outbound/naive.rs`. No official-binary
   interop run for this batch; real device unverified.
+
+## Addendum 2026-12-25 (batch 3): beta.5/beta.6/1.14.11 generic-fix audit
+
+Scope note: the baseline stays v1.15.0-beta.4. This batch
+enumerated the official fix commits from the v1.15.0-beta.5,
+v1.15.0-beta.6 and v1.14.11 releases/commits (the beta.5 and
+beta.6 lines are diverged, so commits were de-duplicated by
+subject; several fixes exist on both lines with different
+SHAs) and checked each generic fix against this Rust
+implementation: reproduced and fixed where the same bug
+existed, evidence registered where it does not, and the
+reason registered where the official change does not apply
+or is deliberately not followed. Real device unverified for
+the whole batch.
+
+Reproduced and fixed:
+
+- FakeIP HTTPS/SVCB (official 98d6c00): exchange_fakeip
+  errored "only IP queries are supported by fakeip" for
+  every non-A/AAAA qtype. HTTPS (65) and SVCB (64) now get
+  an empty NOERROR response, as official; other qtypes
+  still error. Evidence: crates/box/tests/dns.rs
+  dns_rules_reject_predefined_and_domain_dial asserts empty
+  NOERROR for both qtypes through a fakeip-routed domain.
+- HTTP Host / TLS SNI fallback unification (official
+  b4ea548 + 9ec0aff): transport_authority used the TLS
+  server name even when TLS was disabled and never
+  bracketed IPv6; DoH/H3 Host fallback dropped non-443
+  ports and brackets; the HTTP outbound :authority was
+  always server:port (no SNI, default port kept); MASQUE
+  client authority/Host likewise. Now: common
+  format_host/format_host_port (badhttp.FormatHost/
+  FormatHostPort semantics: bracket bare IPv6, omit the
+  default port), SNI only when TLS is enabled and
+  non-empty, explicit Host headers still win verbatim.
+  Evidence: transport_authority_sni_fallback_and_ipv6 unit
+  test. Residual: whether disable_sni also suppresses the
+  Host fallback was not verified against official
+  tlsConfig.ServerName() semantics; server_name is still
+  used for Host when disable_sni is set.
+- Inbound TLS inline/path conflicts (official f081e0e,
+  superseding 1.14.11's inline-wins reload fix 8b9dbbf):
+  certificate+certificate_path, key+key_path,
+  client_certificate+client_certificate_path (previously
+  silently merged) and ech.key+ech.key_path now error with
+  the official wording at server-config construction.
+  Evidence: inbound_tls_inline_path_conflicts_error unit
+  test (all four wordings).
+- DNS cache EDNS0 keepalive bypass (official d649db1):
+  a TCP DNS query carrying the EDNS0 TCP keepalive option
+  (code 11) was non-simple here and bypassed the cache and
+  singleflight. handle_hijack_dns now strips the option
+  before routing and re-adds keepalive=10s (the official
+  DNSTimeout) to TCP responses, including SERVFAIL.
+  Evidence: keepalive strip/set/is_simple_request unit
+  test in crates/dns/src/tests_cache.rs. Note: our
+  upstream TCP DNS never sends a keepalive option, so the
+  official multiplexer-side half does not apply.
+- VMess mux sending to an ended session (official
+  cddbb596, sing-vmess bump): the XUDP reply pump had no
+  close signal, so after XUDP End/EOF a NAT reply could
+  still be written to the finished session until
+  udp_timeout. The pump now selects on a close oneshot
+  (same structure as the existing VLESS fix) and the
+  handler awaits it before returning. No integration test
+  harness exists for VMess XUDP inbound; verified by code
+  structure parity with VLESS, marked as a test gap.
+- SSTP overly strict peer validation (official 33239b9 /
+  sing-sstp ea01cc0), partial: call setup aborted on any
+  unexpected control message, and the server NAKed a
+  missing encapsulated-protocol attribute. Client and
+  server now answer Echo Request and ignore other
+  unexpected control messages while waiting (whole wait
+  still bounded by HANDSHAKE_TIMEOUT); a missing
+  encapsulated-protocol attribute is accepted.
+  Deliberate deviation: an explicit non-PPP encapsulated
+  protocol still NAKs (real incompatibility, not peer
+  strictness), and the Ack crypto-binding requirement is
+  kept. The wider official relaxations (CHAP/EAP corner
+  cases) were not reproduced item-by-item; real SSTP peer
+  unverified.
+
+No same bug here (evidence registered, no change):
+
+- DNS query timeout interrupting concurrent queries
+  (official aa917f0/3af3806): the official multiplexer
+  invalidated the whole shared connection on one query's
+  deadline. Here await_response timeout only removes that
+  wire ID's pending entry; the connection is failed only
+  on reader EOF/write error. Evidence: new
+  mux_query_timeout_does_not_interrupt_concurrent_query
+  test (one query times out on a shared StreamMux, the
+  concurrent query still completes, connection stays
+  usable).
+- Relay half-close truncation / stall after peer shutdown
+  (official 6c33fba/95869c): core relay is
+  copy_bidirectional (splice on Linux/Android bare TCP)
+  with shutdown(SHUT_WR) on EOF and the reverse direction
+  continuing; wrapper poll_shutdown implementations
+  forward to the underlying transport. Evidence: existing
+  relay_bidirectional_moves_data_and_half_closes test
+  (300000 bytes, half-close, tail data still delivered).
+  Residual: HTTP/2 CONNECT and Naive inbound bridges do
+  not propagate an upstream EOF as a stream reset to the
+  client (half-close semantics only); real device
+  unverified.
+- SSH half-close (official 17d5208/359c78b): russh
+  ChannelStream::poll_shutdown sends ChannelMsg::Eof, not
+  Close, so CloseWrite already propagates. Real SSH
+  server unverified.
+- Naive inbound padding (official 9909dc9 + 83a8418):
+  PaddingReader is a feed-based state machine; the 8th
+  frame's padding is stripped and partial headers/padding
+  survive split feeds. Evidence: new
+  padding_stripped_across_splits_including_eighth_frame
+  test (byte-at-a-time feed of 10 frames).
+- Android WireGuard loopback into TUN (official
+  eed15eaa): WireGuard UDP sockets are created through
+  net::bind_udp, which protects the fd after bind and
+  before any send/connect, so there is no pre-start
+  unprotected window. Android system-WG + TUN combination
+  device-unverified.
+- Padding/DNS uninitialized data (official ba7ac65 +
+  library bumps): a Go pooled-buffer bug class. Rust side
+  audited: Naive padding is zero-filled, DNS encoding is
+  built from the Message, and MaybeUninit/set_len uses are
+  confined to TUN/UDP-batch read paths where set_len only
+  follows a kernel read of that many bytes.
+- WireGuard/Tailscale UDP performance (official
+  4058a67/7a1a8e1): batch UDP already exists here
+  (recvmmsg/UDP_GRO/sendmmsg/GSO in crates/net/src/
+  udp_batch.rs, WireGuard endpoint send_batch/recv_batch);
+  Tailscale runs through the tsnet sidecar. No throughput
+  numbers measured; no speedup claimed.
+
+Not applicable / deliberately not followed (reason
+registered):
+
+- Android IPv6 DNS hijack (official 9753350/79ebc67) and
+  TUN auto-redirect hijack/IPv6 stalls (official
+  fea7da1/f96ad2c, sing-tun bump): the official fixes add
+  a host packet-fd redirect interface and bump sing-tun.
+  This kernel installs its own nftables/iptables
+  auto-redirect rules; the hijack rendering already emits
+  IPv6 UDP/53 DNAT alongside IPv4 when an IPv6 DNS address
+  is known, with port-53 exceptions to the
+  link-local/multicast exclusions. No reproduced gap;
+  residual: a v4-only TUN with an explicit IPv6
+  dns_address, and IPv6 long-lived connections under
+  auto-redirect, are device-unverified.
+- Multiplexed DNS idle timeout (official e996c9b removes
+  the default 10s idle timeout): deliberately not
+  followed. Our 60s idle eviction (same as the DoH pool)
+  is not the official 10s churn bug; keeping it bounds
+  detour connection lifetime and stale-connection
+  probability at the cost of one re-dial after idle.
+  Server-initiated close is handled by reader EOF plus
+  retry-once.
+- IKEv2 overly strict peer validation (official 96c943b /
+  sing-ikev2 9048c43): the certificate-class strictness
+  official removed (EKU, RSA key size, KeyUsage) does not
+  exist in our implementation (checked). The broad
+  payload/proposal/EAP relaxations were not reproduced
+  item-by-item; real IKEv2 peer unverified. Registered
+  as a residual, not claimed aligned.

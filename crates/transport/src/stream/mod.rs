@@ -383,11 +383,20 @@ pub fn prepare_transport_tls(
     None
 }
 
-/// :authority / Host for a transport dial: TLS server name
-/// when configured, else the server address.
+/// :authority / Host for a transport dial (official
+/// b4ea548 + 9ec0aff WebSocket Host fallback): the TLS
+/// server name when TLS is enabled and one is configured,
+/// else the server address; IPv6 literals bracketed
+/// (badhttp.FormatHost). A disabled TLS block's
+/// server_name must not leak into the Host header, and
+/// grpc authority carries no port.
 pub fn transport_authority(tls: Option<&TlsOptions>, server: &str) -> String {
-    tls.and_then(|t| t.server_name.clone())
-        .unwrap_or_else(|| server.to_string())
+    let host = tls
+        .filter(|t| t.enabled)
+        .and_then(|t| t.server_name.as_deref())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(server);
+    common::format_host(host)
 }
 
 /// Whether this transport dial multiplexes over a pooled h2
@@ -481,6 +490,49 @@ mod upgrade_request_tests {
         assert_eq!(req.matches("Host:").count(), 1);
         assert!(req.contains("Host: cdn.example.com\r\n"));
         assert!(req.contains("X-Test: 1\r\n"));
+    }
+
+    #[test]
+    fn transport_authority_sni_fallback_and_ipv6() {
+        // Official 9ec0aff/b4ea548: Host/:authority falls
+        // back to the TLS server name only when TLS is
+        // enabled; IPv6 literals are bracketed.
+        let mut tls = common::TlsOptions {
+            enabled: true,
+            server_name: Some("cdn.example.com".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::transport_authority(Some(&tls), "203.0.113.1"),
+            "cdn.example.com"
+        );
+        tls.enabled = false;
+        assert_eq!(
+            super::transport_authority(Some(&tls), "203.0.113.1"),
+            "203.0.113.1"
+        );
+        tls.enabled = true;
+        tls.server_name = Some("2001:db8::1".into());
+        assert_eq!(
+            super::transport_authority(Some(&tls), "203.0.113.1"),
+            "[2001:db8::1]"
+        );
+        assert_eq!(
+            super::transport_authority(None, "2001:db8::2"),
+            "[2001:db8::2]"
+        );
+        assert_eq!(
+            common::format_host_port("example.com", 443, 443),
+            "example.com"
+        );
+        assert_eq!(
+            common::format_host_port("example.com", 8443, 443),
+            "example.com:8443"
+        );
+        assert_eq!(
+            common::format_host_port("2001:db8::1", 8443, 443),
+            "[2001:db8::1]:8443"
+        );
     }
 
     #[test]

@@ -102,6 +102,21 @@ fn client_subnet_normalization_and_message_ecs() {
     let mut do_query = query.clone();
     do_query.edns.as_mut().unwrap().flags = 0x8000;
     assert!(!is_simple_request(&do_query));
+    // EDNS0 TCP keepalive (official d649db1): present it
+    // makes the request non-simple (cache bypass); after
+    // stripping, the same query is cacheable again, and
+    // set_tcp_keepalive re-adds exactly one option.
+    let mut ka_query = Message::query(2, "example.com", TYPE_A);
+    set_tcp_keepalive(&mut ka_query, Duration::from_secs(10));
+    assert!(!is_simple_request(&ka_query));
+    assert!(strip_tcp_keepalive(&mut ka_query));
+    assert!(is_simple_request(&ka_query));
+    assert!(!strip_tcp_keepalive(&mut ka_query));
+    set_tcp_keepalive(&mut ka_query, Duration::from_secs(10));
+    set_tcp_keepalive(&mut ka_query, Duration::from_secs(5));
+    let options = &ka_query.edns.as_ref().unwrap().options;
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0], (EDNS0_TCP_KEEPALIVE, vec![0, 50]));
 }
 
 #[test]

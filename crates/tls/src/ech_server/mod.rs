@@ -112,6 +112,10 @@ fn validate_public_name(name: &[u8]) -> Result<(), CoreError> {
 /// ECHConfig contents parsed (ech_shared.go marshalECHConfig
 /// inverse).
 pub fn parse_ech_keys(tls: &common::InboundTlsOptions) -> Result<Vec<EchKey>, CoreError> {
+    // ech.go parseECHServerConfig (official f081e0e).
+    if !tls.ech_key.is_empty() && !tls.ech_key_path.is_empty() {
+        return Err(msg("ech.key is conflict with ech.key_path"));
+    }
     let pem = read_pem_source(&tls.ech_key, &tls.ech_key_path, "ech keys")?
         .ok_or_else(|| msg("tls ech: missing ECH keys"))?;
     let block = crate::tls::pem_blocks(&pem, "ECH KEYS")

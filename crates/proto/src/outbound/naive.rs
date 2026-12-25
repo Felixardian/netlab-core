@@ -588,3 +588,36 @@ mod send_assert {
         assert_send_sync::<std::sync::Arc<super::NaiveClient>>();
     }
 }
+
+#[cfg(test)]
+mod padding_reader_tests {
+    use super::{PaddingReader, PaddingWriter};
+
+    /// Official 9909dc9 + 83a8418 (Naive inbound padding
+    /// forwarded as data / data loss after read timeouts):
+    /// the 8th frame's padding must still be stripped, and
+    /// arbitrarily split feeds (partial header, partial
+    /// padding) must not lose or leak bytes.
+    #[test]
+    fn padding_stripped_across_splits_including_eighth_frame() {
+        let mut writer = PaddingWriter::new();
+        let mut wire = Vec::new();
+        let mut plain = Vec::new();
+        for i in 0..10u8 {
+            let chunk = vec![b'a' + i; 100 + i as usize];
+            plain.extend_from_slice(&chunk);
+            wire.extend_from_slice(&writer.encode(&chunk));
+        }
+        // Feed one byte at a time: every header/padding
+        // boundary is split.
+        let mut reader = PaddingReader::default();
+        let mut decoded = Vec::new();
+        for byte in &wire {
+            decoded.extend_from_slice(&reader.decode(&[*byte]));
+        }
+        assert_eq!(decoded, plain);
+        // Whole-buffer feed agrees.
+        let mut reader = PaddingReader::default();
+        assert_eq!(reader.decode(&wire), plain);
+    }
+}

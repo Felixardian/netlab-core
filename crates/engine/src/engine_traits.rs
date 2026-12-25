@@ -477,9 +477,19 @@ impl DialContext for Engine {
                 }
                 let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
                 stream.read_exact(&mut buf).await?;
-                let query = dns::Message::decode(&buf)?;
+                let mut query = dns::Message::decode(&buf)?;
+                // protocol/dns/handle.go (official d649db1):
+                // strip EDNS0 TCP keepalive before the router
+                // so it cannot bypass the DNS cache, and
+                // answer with keepalive = DNSTimeout (10s).
+                let tcp_keepalive = dns::strip_tcp_keepalive(&mut query);
                 let payload = match engine.dns_exchange(&query, inbound).await {
-                    Ok(resp) => resp.encode(),
+                    Ok(mut resp) => {
+                        if tcp_keepalive {
+                            dns::set_tcp_keepalive(&mut resp, std::time::Duration::from_secs(10));
+                        }
+                        resp.encode()
+                    }
                     Err(error) => {
                         adapter::record_dns_hijack_failed();
                         engine.log(
@@ -493,6 +503,12 @@ impl DialContext for Engine {
                         servfail.answers.clear();
                         servfail.authority.clear();
                         servfail.additional.clear();
+                        if tcp_keepalive {
+                            dns::set_tcp_keepalive(
+                                &mut servfail,
+                                std::time::Duration::from_secs(10),
+                            );
+                        }
                         servfail.encode()
                     }
                 };

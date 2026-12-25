@@ -79,10 +79,34 @@ pub(crate) fn client_auth_plan(
     }
 }
 
+/// common/tls std_server.go + ech.go (official f081e0e,
+/// superseding the 1.14.11 inline-wins reload rule):
+/// inline material and a path for the same slot conflict
+/// and error, instead of the path being silently ignored
+/// (or, for client_certificate, merged).
+pub fn validate_inbound_tls_conflicts(tls: &common::InboundTlsOptions) -> Result<(), CoreError> {
+    if !tls.certificate.is_empty() && !tls.certificate_path.is_empty() {
+        return Err(msg("certificate is conflict with certificate_path"));
+    }
+    if !tls.key.is_empty() && !tls.key_path.is_empty() {
+        return Err(msg("key is conflict with key_path"));
+    }
+    if !tls.client_certificate.is_empty() && !tls.client_certificate_path.is_empty() {
+        return Err(msg(
+            "client_certificate is conflict with client_certificate_path",
+        ));
+    }
+    if !tls.ech_key.is_empty() && !tls.ech_key_path.is_empty() {
+        return Err(msg("ech.key is conflict with ech.key_path"));
+    }
+    Ok(())
+}
+
 pub fn tls_server_config(
     tls: &common::InboundTlsOptions,
     default_alpn: &[&str],
 ) -> Result<Arc<rustls::ServerConfig>, CoreError> {
+    validate_inbound_tls_conflicts(tls)?;
     // std_server.go: with a certificate provider the static
     // certificate/key are not read at all, and insecure is an
     // error (errInsecureUnused).
