@@ -18,8 +18,10 @@ surface stay in sync. Method table and接入方式 live in
   openTun, local DNS, …) stay C callbacks registered once,
   like Concord's platform host.
 - All 89 former `sbffi_*` functions map to hub methods
-  (93 methods with hub-native `core.hello`, `events.watch`,
-  `events.unwatch`, `tun.adoptFd`); none dropped. Removed
+  (100 methods at last sync, incl. hub-native `core.hello`,
+  `events.watch`/`events.unwatch`, `tun.adoptFd`,
+  `service.trimMemory`, `service.fetchRouted`/
+  `fetchViaOutbound`; 93 at migration time); none dropped. Removed
   MitM/modules/scripts surface keeps its explicit-error /
   inert semantics as methods. Log/clash-mode/select pushes
   are `events.watch` topics; status/traffic is the
@@ -36,10 +38,10 @@ surface stay in sync. Method table and接入方式 live in
   and `sbffi_free_string` (frees shim-handed strings).
   Shim-created services keep `on_log`/`on_clash_mode`/
   `on_select` C pushes; hub-created services push events.
-- B-box shell (Flutter, separate repo)接 hub 接口 via
-  dart:ffi (`sbffi_hub_open` Dart port);接入方式 documented
-  in `crates/ffi/README.md`. MitM/module/script/rewrite entries are
-  hidden in the shell (kernel deleted them).
+- Flutter hosts接 hub 接口 via dart:ffi (`sbffi_hub_open`
+  Dart port);接入方式 documented in `crates/ffi/README.md`.
+  MitM/module/script/rewrite entries are hidden in hosts
+  (kernel deleted them).
 
 ## Migration state
 
@@ -48,7 +50,7 @@ surface stay in sync. Method table and接入方式 live in
 | Kernel hub dispatch + sessions + events + adopt_fd | done, `crates/ffi/tests/hub.rs` |
 | 89/89 functions mapped, shim deprecated + forwarding | done |
 | SBR client on hub (Kotlin + JNI entries) | done, kernel pin bumped in SBR |
-| B-box shell接 hub | not in this repo; interface documented |
+| Flutter host接 hub | not in this repo; interface documented |
 | Shim removal | pending: after no host links `sbffi_*` |
 | Device verification of hub build | pending (next package) |
 

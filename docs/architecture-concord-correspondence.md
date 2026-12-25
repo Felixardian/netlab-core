@@ -189,7 +189,7 @@ netlab-core/
 
 ## 7. 冻结决策检查
 
-全部建议不触碰，前提保留原公开路径：ui_nodes 仍 service/ui 内分文件；Engine State 所有权不动；adapter 不依赖 option；领域不反向依赖 engine；ResolvedTlsConfig/Capability Resolver（tls_dispatch 零改动）；cert_provider 实现归 service/trait 归 tls；tsnet-go 整目录原地；ffi 7 入口/93 method/89 shim 符号不变；protect fail-closed、MitM/ebpf 删除不变。依赖变化除 platform 摘 adapter/option（→common+netstack）外零 crate 级变化。
+全部建议不触碰，前提保留原公开路径：ui_nodes 仍 service/ui 内分文件；Engine State 所有权不动；adapter 不依赖 option；领域不反向依赖 engine；ResolvedTlsConfig/Capability Resolver（tls_dispatch 零改动）；cert_provider 实现归 service/trait 归 tls；tsnet-go 整目录原地；ffi 7 入口/100 method（审计时 93，后增至 100）/89 shim 符号不变；protect fail-closed、MitM/ebpf 删除不变。依赖变化除 platform 摘 adapter/option（→common+netstack）外零 crate 级变化。
 
 ## 8. 建议批次（修复完再搬，每批独立提交独立四绿）
 

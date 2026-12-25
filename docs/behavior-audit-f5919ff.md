@@ -1,4 +1,5 @@
 # 逐行为对照审计（基线 f5919ff，只读）
+> Historical audit at its named baseline; counts/statuses below are as of that audit (e.g. ffi hub has since grown to 100 methods). Current status: `docs/parity/README.md` addenda + `docs/architecture-upstream-gap-analysis.md`.
 
 对照官方 sing-box v1.15.0-beta.4 `cabe4b2`（扩展 reF1nd-testing `33ab127`）。
 证据层：源码对照，未跑真机/官方互通复现者标待验证。protect fail-closed、MitM/ebpf 删除为拍板偏差不计缺陷。已登记/已修不重复立项。真机未验单独标记（§F）。

@@ -1,9 +1,12 @@
 # INTEROP — official test alignment inventory
 
 Reference: SagerNet/sing-box `v1.15.0-beta.4` `test/` directory
-(baseline migrated beta.1 -> beta.4 on 2026-12-22; the
-inventory below was taken against beta.1 and the beta.4
-test/ delta has not been re-inventoried yet)
+(locked baseline, approved/migrated 2026-12-22; beta.5/beta.6
+and reF1nd `347b973` alignment is tracked item by item in
+`docs/parity/README.md` addenda, the interop image stays
+pinned to beta.4; the inventory below was taken against
+beta.1 and the beta.4 test/ delta has not been
+re-inventoried yet)
 (read-only text inventory: `func Test*` names + docker image
 constants; no official test files copied, cases rewritten by
 semantics). Official suite: 135 Test functions in 47 files.
@@ -58,17 +61,23 @@ nginx:stable, plus locally built openvpn/openconnect images.
   3/4 (ss2022 inbound UDP codec bug, fixed), second run 4/4
   (dispatch 50008821135).
 - Official image: ghcr.io/sagernet/sing-box:v1.15.0-beta.4
-  (beta.1 tag verified present 2026-12-17; beta.4 tag
-  presence is verified by the first interop CI pull,
-  not yet re-verified at migration time). Official binary and peer
+  (pinned; beta.5/beta.6 alignment does not move this pin
+  until the baseline is bumped). Official binary and peer
   images are actions/cache-cached (restore-hit verified).
+- tor-bootstrap (dispatch-only job): real Tor network is
+  an external dependency. Dial-phase transient circuit/
+  timeout errors now retry (max 3, layer diagnostics);
+  a dispatch failure after retries is external-dependency
+  evidence and must be reported separately from the
+  matrix result — matrix green neither proves nor is
+  disproved by tor-bootstrap.
 
 - Real third-party servers (workflow job `real-servers`,
   schedule/dispatch only, ubuntu-24.04 pinned, scripts in
   `scripts/interop/real_*.py` + `real_common.py`; missing
   tools/versions/privileges fail loudly, no silent skips).
-  Added 2026-12-21, **pending first green CI run** — not yet
-  evidence until a dispatch/schedule run passes:
+  Added 2026-12-21; evidence is the dispatch/schedule run
+  record — a suite counts only for runs that passed:
   - `ikev2-strongswan`: strongSwan charon (apt, version
     asserted 5.9/6.x, kernel XFRM) vs Rust ikev2-client:
     PSK / X.509 cert / EAP-TLS auth, CFG pool address
@@ -149,7 +158,7 @@ nginx:stable, plus locally built openvpn/openconnect images.
 | http_udp_test.go | 6 | http udp | not covered |
 | hysteria2_test.go | 4 | hy2 self/in/out, salamander, port hopping | matrix hy2 + salamander; port hopping not covered |
 | hysteria_test.go | 3 | hy1 | matrix hysteria + hysteria-xplus (both directions) |
-| ikev2_test.go | 7 | ikev2 endpoint | real strongSwan CI (below), pending first green run |
+| ikev2_test.go | 7 | ikev2 endpoint | real strongSwan CI (below); evidence per run record |
 | inbound_detour_test.go | 1 | inbound detour | partial (self e2e) |
 | ktls_test.go | 3 | kTLS | not covered (explicit error) |
 | masque_test.go | 8 | masque endpoint | not covered (cf-connect-ip/http2/warp implemented, unverified vs Cloudflare) |
@@ -157,7 +166,7 @@ nginx:stable, plus locally built openvpn/openconnect images.
 | mux_test.go | 4 | mux | partial (self e2e) |
 | naive_self_test.go | 5 | naive self | matrix naive both directions |
 | naive_test.go | 3 | naive docker peer | matrix vs official binary instead |
-| openconnect_test.go | 1 | openconnect endpoint | real ocserv CI (below), pending first green run |
+| openconnect_test.go | 1 | openconnect endpoint | real ocserv CI (below); evidence per run record |
 | openvpn_test.go | 11 | openvpn endpoint | not covered |
 | reality_test.go | 1 | reality | matrix vless-reality both directions (CI dest) + xray docker peer |
 | shadowsocks_legacy_test.go | 1 | ss legacy stream | client stream ciphers implemented (known-vector unit tests); official inbound rejects legacy methods, no matrix case |
@@ -165,7 +174,7 @@ nginx:stable, plus locally built openvpn/openconnect images.
 | shadowtls_test.go | 7 | shadowtls | matrix shadowtls both directions + TLS1.2 camo CI (below) |
 | socks_test.go | 2 | socks | covered (matrix both directions) |
 | ss_plugin_test.go | 1 | ss plugin | obfs http/tls + v2ray ws/mux e2e vs fake plugin servers (crates/box/tests/plugin.rs) |
-| tailcat_test.go | 1 | tailcat | platform item |
+| tailcat_test.go | 1 | tailcat | implemented (inbound+outbound); loopback via own DERP service, real DERP/NAT/official interop unverified, no matrix case |
 | tfo_test.go | 1 | tcp fast open | partial (dialer option) |
 | tls_test.go | 1 | tls | partial (self e2e) |
 | trojan_test.go | 3 | trojan | matrix trojan + trojan-ws |

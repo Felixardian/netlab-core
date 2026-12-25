@@ -1,6 +1,6 @@
 # 上游差距分析（architecture gap analysis）
 
-状态：分析文档，2026-12-26，基线 main `22611d8`。本文件只做
+状态：分析文档，2026-12-26，基线 main `22611d8`（FakeIP Lease 与文档债状态 2026-12-26 文档清理时更新）。本文件只做
 盘点与决策登记，**不授权任何代码改动**：下列每一项在动手前
 先报用户确认范围，再按批实施。台账细节以
 `docs/parity/README.md` 各 addendum 为准，本文件不替代台账，
@@ -352,14 +352,15 @@ Android 数据面 = host fd → `packet_channel_from_fd`
   resident map（load_fakeip 建全量分配表，是 dns 状态
   不是 cache 驻留）。
 - **真实缺口**：
-  - **FakeIP Durable Lease 待实施**：地基已就绪
-    （细节批 2：`CacheFile::transact` 单事务内查
-    address/domain 双向 + metadata counter、原子
-    commit/rollback，契约已文档化），**lease 策略
-    本身未实施**——分配仍走 pending-queue batch，
-    崩溃/重启后的租约一致性语义未定版。这是本域
-    唯一已立项未完成功能，实施前需用户确认策略
-    （租约时长、回收、与现有持久化映射的迁移）。
+  - **FakeIP Durable Lease 批 1 已完成、批 2–4 进行中**：
+    地基为细节批 2 的 `CacheFile::transact`；批 1
+    group-commit 一致性核心（commit_ack 后才答 DNS、
+    lease fingerprint 在首次分配前证明 ranges、
+    generation 跨重启稳定）已合入，台账见
+    `docs/parity/README.md` FakeIP lease addendum。
+    批 2 所有权/活跃连接回收、批 3 启动恢复屏障与
+    损坏处理、批 4 延迟/功耗/兼容测量进行中；
+    真机 fsync 延迟与 TUN DNS burst 未验。
   - 登记偏差：multiplexed DNS 60s idle（上）；
     rdrc 已存、consumer 已接（批 5 闭）；legacy DNS
     错误文案缺 migration URL 后缀（N9）；mdns IPv4
@@ -377,8 +378,8 @@ Android 数据面 = host fd → `packet_channel_from_fd`
   断言：50k 条库单 put 加载 ≤8 页、写 ≤10 页）。
 - **成本**：自研已成熟保留；Durable Lease 是自研
   策略实施（地基已付），无 fork 问题。
-- **决策**：保留自研；Durable Lease 列长期队列，
-  策略先报用户再动代码。
+- **决策**：保留自研；Durable Lease 按批 1–4 推进
+  （批 1 已完成），批 2–4 残余以台账为准。
 - **重评条件**：用户确认 lease 策略；或真机出现
   FakeIP 映射丢失/冲突的可复现报告（则提前）。
 
@@ -393,8 +394,7 @@ Android 数据面 = host fd → `packet_channel_from_fd`
   inline bucket、flock、meta flip 最后、崩溃原子），
   与官方互读已验；immutable mmap snapshot 读
   （非 unix positioned-read 回退）；旧全树 parser 保留
-  为独立校验 reader。README「whole-tree rewrite」
-  字样已过期，属文档债（见 §13）。
+  为独立校验 reader。
 - **真实缺口**：
   - 登记偏差：freelist 保持 synced（官方
     NoFreelistSync 每 commit 不写；我们写
@@ -634,9 +634,9 @@ Android 数据面 = host fd → `packet_channel_from_fd`
   service/jni 分层已定版，不再拆。MitM 相关 FFI 名
   保留为 inert/显式报错 stub（host ABI 兼容）。
 - **真实缺口**：
-  - 登记偏差：`service.trimMemory` 已加但
-    `crates/ffi/README.md` 方法表未同步（细节批 6
-    登记的文档清理，未做）；api 配置 endpoint 状态
+  - 登记偏差：`service.trimMemory` 等方法表已同步
+    `crates/ffi/README.md`（hub 100 方法，2026-12-26
+    文档清理）；api 配置 endpoint 状态
     订阅与 bidi/test stream（tailscale ssh/taildrop
     send、usb provide、network-quality/STUN test）
     显式 Unimplemented。
@@ -665,21 +665,20 @@ Android 数据面 = host fd → `packet_channel_from_fd`
   gate 未闭）；real-servers CI job 已建、证据以
   run 记录为准；docs/PARITY.md 字段计数待按 beta.4
   重生成（N10，需 SBR tree 或改标 baseline-only）；
-  README 多处过期（tailscale「decision」行、cache
-  「whole-tree rewrite」、warp generate「未实现」、
-  ikev2 MOBIKE 行等与台账现状不符）——文档债，
-  修时逐行对台账，不顺手改语义。
+  README 过期行（tailscale「decision」、cache
+  「whole-tree rewrite」、warp generate「未实现」等）
+  已于 2026-12-26 文档清理逐行对台账修正。
 - **长期队列（已登记、未授权实施，逐项报用户）**：
   1. 协议 A–E 同步（逐协议行为对照上游）；
   2. 真机矩阵 M1–M8 + C 级资源采样（perf-c 场景）；
   3. 统一验收证据（每批 CI/Interop/真机层级标注
      一致化，tor 外部失败与 matrix 分开记）；
-  4. FakeIP Durable Lease 策略定版与实施（§6）；
+  4. FakeIP Durable Lease 批 2–4（批 1 已完成，§6）；
   5. ccm/ocm 去留决定（N7/S8，§9）；
   6. 360/android 指纹是否投入手写 TLS 1.2（§4）；
   7. SBR client trim 接线（跨仓，§10/§11）；
-  8. 文档债：README 过期行、ffi README 方法表、
-     PARITY.md 重生成（N10）。
+  8. 文档债：PARITY.md 重生成（N10）；README/ffi
+     方法表已于 2026-12-26 清理。
 - **决策**：队列只登记不自动执行；每项动手前报
   范围、成本与证据层级，用户确认后分批。
 - **重评条件**：基线升版（beta.6 或 1.15 正式版）
@@ -693,7 +692,7 @@ Android 数据面 = host fd → `packet_channel_from_fd`
 | TUN/网络栈 | 自研保留，不字面 1:1 | 无 | 真机 CPU 成本差 >20% / 可复现 stall |
 | TLS/uTLS/REALITY | 三后端适配保留 | boring（第一候选，未启动） | 360/android 实际需求 / 目录变更 |
 | h2/h3/QUIC | 原版+适配保留 | h2（第二候选，未启动） | 半关闭/窗口真故障 |
-| DNS/FakeIP | 自研保留，Lease 待策略 | 无 | 策略确认 / 映射丢失报告 |
+| DNS/FakeIP | 自研保留，Lease 批1完成、批2–4进行中 | 无 | 批2–4 残余 / 映射丢失报告 |
 | cache_file/bbolt | 自研保留 | 无 | 写放大实测 |
 | endpoint | 现状保留，DERP 字段显式报错 | Tailscale（不做） | 私有 DERP 需求 / tsnet 新 API |
 | 协议出入站 | 自研+原版库保留 | 无 | A–E 同步发现差 / 真机失败 |
@@ -704,5 +703,5 @@ Android 数据面 = host fd → `packet_channel_from_fd`
 
 一句话：当前没有一项满足「立即 fork」或「立即重写」
 的证据条件；最高价值的下一步是真机证据（矩阵+采样）
-与两项用户决策（Durable Lease 策略、ccm/ocm 去留），
+与一项用户决策（ccm/ocm 去留）及 FakeIP Lease 批 2–4，
 其余全部保持显式报错/登记偏差，不静默、不假装对齐。

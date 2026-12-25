@@ -77,7 +77,7 @@
 - ResolvedTlsConfig/Capability Resolver：tls_dispatch 零改动。
 - cert_provider 归 service：实现归 service、trait 归 tls 的现状正确，不改所有权。
 - tsnet-go sidecar 随 endpoint：整目录原地。
-- ffi hub 兼容：7 入口/93 method/89 shim 符号不变。
+- ffi hub 兼容：7 入口/100 method（审计时 93，后增至 100）/89 shim 符号不变。
 
 ## 依赖变化
 

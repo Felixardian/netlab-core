@@ -48,7 +48,7 @@ diff-experimental E15 updates).
 | certificate_providers | diff-certificate_providers.md | C3-C4 | 2 | independent segment; provider runtime done (acme + cloudflare-origin-ca; tailscale provider explicit error) |
 | http_clients | diff-http_clients.md | H1-H17 | 17 | H13 was no-difference |
 | network_namespaces | diff-network_namespaces.md | NN1-NN8 | 8 | real creation needs a privileged environment |
-| endpoints | diff-endpoints.md | EP1-EP13 | 13 | tailscale stays explicit-error |
+| endpoints | diff-endpoints.md | EP1-EP13 | 13 | tailscale via tsnet sidecar (DERP fields explicit-error) |
 | inbounds | diff-inbounds.md | IN-01~35 | 27 | 8 ID gaps in the original list, not renumbered |
 | outbounds+GEN | diff-outbounds.md | GEN-01~03, OUT-01~22 | 22 | OUT 3 ID gaps |
 | route | diff-route.md | R1-R9 | 9 | |
@@ -160,7 +160,7 @@ S6 heap-dump/GC-release no Rust equivalent; S7 h2 bridge
 64MiB body cap (413) and RFC 8441 upgrade superset;
 S8 ssm/ccm/ocm per-field deep-check may still have
 unexamined corners; E1 bbolt buckets not inline,
-whole-tree rewrite, no lock off-unix; E3 rdrc stored,
+whole-tree rewrite (superseded by mmap/incremental transactions, detail batch 2), no lock off-unix; E3 rdrc stored,
 no responseChecker consumer (no legacy address-limit
 DNS condition modeled); E5 no runtime resetDB; E6
 external_ui download behind startup with 300s cap

@@ -518,7 +518,7 @@ throughput). Own engine:
   egress_dropped counter. Regression tests:
   bulk_download_loss_recovery_with_varying_window,
   sustained_download_completes_without_stall. Device
-  re-verification pending (prism.9 held by user).
+  re-verification pending on device (see device-matrix).
 smoltcp fallback (`SING_BOX_TUN_TCP_ENGINE=smoltcp`), 4 flows
 2s x2: 0.95 / 0.90 MiB/s, fairness 0.000 / 0.711 (3 / 4 flows
 established), RTT p50 1.396 / 1.363ms p95 1.642 / 1.668ms
@@ -536,7 +536,7 @@ or nft unavailable). That is an environment limit, not a
 matrix result: the matrix still only counts on CI (sudo) and
 the user VM/device run in `docs/device-matrix.md`.
 
-## sing-tun 1:1 gap list (batches 1-6 done; rest pending)
+## sing-tun gap list (batches 1-6 done; rest registered, not literal 1:1)
 
 Target: sing-tun as shipped in the SBR fork — default `go`
 stack is sing-tun's own engine on a gVisor-derived TCP/IP

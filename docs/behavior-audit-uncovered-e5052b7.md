@@ -1,4 +1,5 @@
 # 未覆盖域逐行为审计（基线 e5052b7，只读）
+> Historical audit at its named baseline; counts/statuses below are as of that audit (e.g. ffi hub has since grown to 100 methods). Current status: `docs/parity/README.md` addenda + `docs/architecture-upstream-gap-analysis.md`.
 
 补 `docs/behavior-audit-f5919ff.md` §C 未覆盖项：xhttp 全量、
 TLS rustls/tls13/boring/legacy provider 全量、QUIC server

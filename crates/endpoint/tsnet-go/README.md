@@ -18,7 +18,7 @@ for the target (Android: NDK clang as `CC`, `GOOS=android`).
 
 ## Loading
 
-The Rust host (`crates/endpoint/src/tailscale.rs`) searches:
+The Rust host (`crates/endpoint/src/tailscale/`) searches:
 
 1. `$SING_BOX_TSNET_LIB` (exact path; the only candidate
    when set, so a typo fails loudly),
@@ -130,8 +130,9 @@ DNS transport. DNS exchanges go to MagicDNS
   the sidecar.
 - **Tailcat** is not provided by this sidecar: tailcat is a
   control-plane-free DERP/disco/WireGuard mesh, while tsnet
-  requires a control server. Tailcat in/outbounds stay
-  explicit errors in the kernel.
+  requires a control server. Tailcat inbound+outbound are
+  implemented in the Rust kernel itself (real DERP/NAT/
+  official interop unverified).
 
 ## Mock
 

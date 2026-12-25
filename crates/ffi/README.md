@@ -6,7 +6,11 @@ the Concord ffi crate (`abi`/`callback`/`dart`/`hub` files,
 session semantics reimplemented for this kernel). The former
 89 `sbffi_*` functions are hub methods; the C names remain
 only as a deprecated shim forwarding through the same
-dispatch (see "Compatibility decision" below). Internal
+dispatch (see "Compatibility decision" below). The hub
+method table has 100 methods (89 mapped former functions
+plus hub-native additions incl. `service.trimMemory`,
+`service.fetchRouted`, `service.fetchViaOutbound`).
+Internal
 layout: `hub/` (session/outbox/dispatch/jsonrpc/registry/
 platform_host/adopted_fd), `hub_methods/` (per-domain method
 arms plus params/finish support), `exports/` (the single
@@ -149,9 +153,9 @@ Messages are JSON-RPC-2.0-shaped, one per send/deliver:
 - `core.hello` returns version, ABI/hub versions, the full
   method list, event topics and limits.
 
-### B-box shell (Flutter / dart:ffi)接入
+### Flutter host (dart:ffi)接入
 
-B-box 壳不在本仓，按 hub 接口接：
+Flutter 宿主不在本仓，按 hub 接口接：
 
 1. `DynamicLibrary.open` 加载本 crate 的 cdylib
    （`libsingbox_ffi.so` / `.dylib` / `.dll`），lookup 上表
@@ -232,6 +236,8 @@ Byte payloads travel base64 (`data_base64`,
 | `service.connections` | `service` | string (JSON text) | `sbffi_connections` |
 | `service.create` | `config, platform?` | {service} | `sbffi_service_create` |
 | `service.destroy` | `service` | {} | `sbffi_service_destroy` |
+| `service.fetchRouted` | `service, url` | string (JSON text) | (hub-native) |
+| `service.fetchViaOutbound` | `service, outbound, url` | string (JSON text) | (hub-native) |
 | `service.groups` | `service` | string (JSON text) | `sbffi_groups` |
 | `service.logs` | `service` | string (JSON text) | (hub-native) |
 | `service.memoryStats` | `service` | string (JSON text) | (hub-native) |
@@ -257,6 +263,7 @@ Byte payloads travel base64 (`data_base64`,
 | `service.start` | `service` | {} | `sbffi_service_start` |
 | `service.startedAt` | `service` | {started_at} | `sbffi_service_started_at` |
 | `service.status` | `service` | string (JSON text) | `sbffi_status` |
+| `service.trimMemory` | `service, level` (Android TRIM_MEMORY_* integer) | {} | (hub-native) |
 | `service.stop` | `service` | {} | `sbffi_service_stop` |
 | `service.updateDefaultInterface` | `service, interface_name, interface_index, interface_type, is_expensive, is_constrained` | {} | `sbffi_update_default_interface` |
 | `service.updateHostEnvironment` | `service, environment_json` | {} | `sbffi_update_host_environment` |
@@ -336,7 +343,7 @@ when unknown) for host owner resolution.
 
 Migration status: all 89 former functions mapped (above),
 SBR client on the hub, JNI reduced to hub entries, shim
-deprecated and forwarding. Not yet: B-box shell itself
+deprecated and forwarding. Not yet: Flutter host itself
 (separate repo;接入方式 above), shim removal (after no
 host links it), device verification of the hub build.
 
