@@ -147,31 +147,19 @@ jobs:
       - name: Run docker peer interop tests
         run: cargo test -p sing-box-box --test interop -j2 -- --ignored --nocapture --test-threads=1
 
-  tor-bootstrap:
-    # Real Tor network bootstrap via Arti; dispatch/schedule
-    # only (external network, slow first bootstrap).
-    if: github.event_name != 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
-        with:
-          path: |
-            /home/runner/.cargo/registry
-            /home/runner/.cargo/git
-            target
-          key: cargo-interop-tor-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-interop-tor-
-      - name: Build sing-box-rust
-        run: cargo build -p sing-box-box --bin sing-box --release -j2
-      - name: Tor script SOCKS fixture tests
-        run: python3 -m unittest discover -s scripts/interop -p 'test_tor_bootstrap.py' -v
-      - name: Tor bootstrap check
-        run: |
-          python3 scripts/interop/tor_bootstrap.py \
-            --rust-bin "$PWD/target/release/sing-box" --timeout 300
+  # tor-bootstrap: REMOVED 2026-12-26 (user decision).
+  # Real Tor network acceptance is split out of the Interop
+  # gate (Tor Reliability split): the dispatch-only job kept
+  # failing on the live Tor network (e.g. dispatch
+  # 51831142302 tor-bootstrap failure, every other job
+  # success; same pattern on 51832670727) even after the
+  # dial-retry/diagnostics/script fixes in e45b1d5, so it
+  # must not block Interop. scripts/interop/tor_bootstrap.py
+  # (+ fixture tests) and the tor outbound code are kept;
+  # local real-network testing is in progress. Restore
+  # condition: local Tor bootstrap + example.com fetch
+  # passes reliably first, then re-add the job here (do
+  # not create a separate workflow for it).
 
   real-servers:
     # Real third-party server interop (strongSwan charon,

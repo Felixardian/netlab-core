@@ -2781,3 +2781,29 @@ and real Tor bootstrap verification on GitHub dispatch
 (real Tor network remains an external dependency: a
 dispatch failure after retries is reported as such, not
 masked).
+
+
+### Update 2026-12-26: tor-bootstrap job removed from Interop
+
+User decision: stop GitHub tor_bootstrap verification.
+The tor-bootstrap job is removed from
+`.github/workflows/interop.yaml` (comment there records
+reason + restore condition; no new workflow). Real Tor
+network acceptance is split out of the Interop gate (Tor
+Reliability split); `scripts/interop/tor_bootstrap.py`,
+its fixture tests, and the tor outbound retry/diagnostic
+code (e45b1d5) are retained, other jobs unchanged.
+
+Failure history at removal: push runs at e45b1d5 all four
+workflows green (tor job skipped on push). Dispatch
+51831142302 and 51832670727: tor-bootstrap failure, all
+other jobs (interop matrix, docker-peers, real-servers)
+success. Logs show Arti bootstrap ready and dial
+succeeding (connection tracked), then bare "Circuit
+closed" ~15s later with no HTTP bytes -- i.e. the
+remaining failure is post-dial stream/circuit collapse,
+not the dial-phase transient the retry covers. Local
+real-network testing is in progress; restore the job
+only after local Tor bootstrap + example.com fetch passes
+reliably. Tor real-network acceptance remains UNVERIFIED
+until then -- not claimed passing.
