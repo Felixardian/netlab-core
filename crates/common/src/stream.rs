@@ -5,9 +5,13 @@ pub trait Io: AsyncRead + AsyncWrite {
     /// walk, reduced to the bare-socket case): multiplex
     /// brutal needs the underlying TCP fd for setsockopt.
     fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 impl<T: AsyncRead + AsyncWrite + 'static> Io for T {
     fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
 }
@@ -33,7 +37,12 @@ pub fn box_stream_raw_fd(stream: &BoxStream) -> Option<i32> {
         use std::os::fd::AsRawFd;
         let any = stream.as_ref().get_ref().as_any();
         if let Some(tagged) = any.downcast_ref::<FdTaggedStream>() {
-            return tagged.fd;
+            // Prefer the live inner walk; the dup is the
+            // fallback when the inner layer hides the socket.
+            return box_stream_raw_fd(&tagged.inner).or(tagged.fd);
+        }
+        if let Some(transparent) = any.downcast_ref::<TransparentStream>() {
+            return box_stream_raw_fd(&transparent.inner);
         }
         any.downcast_ref::<tokio::net::TcpStream>()
             .map(|tcp| tcp.as_raw_fd())
@@ -155,6 +164,221 @@ where
     preserve_raw_fd(Box::pin(stream), fd)
 }
 
+/// Transparent wrapper (detail batch 4): prefix replay
+/// (sniff peek / transport leftover), traffic counting and
+/// force-close, in one layer the relay can *see through*.
+/// Unlike a protocol bridge, every byte this wrapper
+/// passes is byte-identical to the inner stream's, so when
+/// the inner stream is a bare TCP socket the relay may
+/// splice the socket directly and reproduce this layer's
+/// effects itself: the prefix is written first in
+/// userspace, spliced chunks are added to the same
+/// counters, and force-close interrupts the splice.
+/// Official comparison: Go `io.Copy` splice/sendfile only
+/// fires for unwrapped *net.TCPConn pairs, and sing's
+/// trafficcontrol/sniff wrappers therefore disable it;
+/// reproducing the wrapper effects around splice is a
+/// deliberate, behaviour-preserving widening (counting
+/// stays per-chunk live, force-close stays an error).
+pub struct TransparentStream {
+    inner: BoxStream,
+    prefix: std::collections::VecDeque<u8>,
+    /// Counters incremented per byte read (download).
+    read_counters: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Counters incremented per byte written (upload).
+    write_counters: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    closed: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+    read_notified: Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    write_notified: Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl TransparentStream {
+    fn new(inner: BoxStream) -> Self {
+        TransparentStream {
+            inner,
+            prefix: std::collections::VecDeque::new(),
+            read_counters: Vec::new(),
+            write_counters: Vec::new(),
+            closed: None,
+            read_notified: None,
+            write_notified: None,
+            on_drop: None,
+        }
+    }
+
+    /// True when force-closed; registers the current task
+    /// before re-checking the flag so a racing close either
+    /// is seen or wakes this poll (B-T1 semantics, moved
+    /// here from the former service CountingStream).
+    fn poll_closed(
+        closed: &Option<(
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<tokio::sync::Notify>,
+        )>,
+        notified: &mut Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+        cx: &mut std::task::Context<'_>,
+    ) -> bool {
+        use std::future::Future as _;
+        use std::sync::atomic::Ordering;
+        let Some((flag, notify)) = closed else {
+            return false;
+        };
+        if flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        let notified = notified.get_or_insert_with(|| Box::pin(notify.clone().notified_owned()));
+        if notified.as_mut().poll(cx).is_ready() {
+            return true;
+        }
+        flag.load(Ordering::SeqCst)
+    }
+
+    fn closed_error() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "connection closed via clash_api",
+        )
+    }
+
+    fn count(counters: &[std::sync::Arc<std::sync::atomic::AtomicU64>], n: usize) {
+        for counter in counters {
+            counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for TransparentStream {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+impl AsyncRead for TransparentStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if Self::poll_closed(&this.closed, &mut this.read_notified, cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        if !this.prefix.is_empty() {
+            // Copy out of the deque's slices; no allocation.
+            let mut n = 0;
+            let (head, tail) = this.prefix.as_slices();
+            for slice in [head, tail] {
+                let take = slice.len().min(buf.remaining());
+                buf.put_slice(&slice[..take]);
+                n += take;
+                if buf.remaining() == 0 {
+                    break;
+                }
+            }
+            this.prefix.drain(..n);
+            Self::count(&this.read_counters, n);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        let result = this.inner.as_mut().poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &result {
+            Self::count(&this.read_counters, buf.filled().len() - before);
+        }
+        result
+    }
+}
+
+impl AsyncWrite for TransparentStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if Self::poll_closed(&this.closed, &mut this.write_notified, cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        let result = this.inner.as_mut().poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &result {
+            Self::count(&this.write_counters, *n);
+        }
+        result
+    }
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if Self::poll_closed(&this.closed, &mut this.write_notified, cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        let result = this.inner.as_mut().poll_write_vectored(cx, bufs);
+        if let std::task::Poll::Ready(Ok(n)) = &result {
+            Self::count(&this.write_counters, *n);
+        }
+        result
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if Self::poll_closed(&this.closed, &mut this.write_notified, cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        this.inner.as_mut().poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner.as_mut().poll_shutdown(cx)
+    }
+}
+
+/// Prefix-replay wrapper the relay can splice through
+/// (sniff peek / transport leftover). Empty prefix is a
+/// no-op returning the stream itself.
+pub fn prefixed_stream(prefix: Vec<u8>, inner: BoxStream) -> BoxStream {
+    if prefix.is_empty() {
+        return inner;
+    }
+    let mut stream = TransparentStream::new(inner);
+    stream.prefix = prefix.into();
+    Box::pin(stream)
+}
+
+/// Traffic-counting + force-close wrapper the relay can
+/// splice through (official trafficcontrol tracker).
+/// `upload` counters count bytes written to the stream,
+/// `download` bytes read from it.
+#[allow(clippy::too_many_arguments)]
+pub fn counting_stream(
+    inner: BoxStream,
+    upload: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    download: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    close_notify: std::sync::Arc<tokio::sync::Notify>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+) -> BoxStream {
+    let mut stream = TransparentStream::new(inner);
+    stream.write_counters = upload;
+    stream.read_counters = download;
+    stream.closed = Some((closed, close_notify));
+    stream.on_drop = on_drop;
+    Box::pin(stream)
+}
+
 /// sing-mux brutal_linux.go SetBrutalOptions: select the
 /// "brutal" congestion control (tcp-brutal kernel module)
 /// and set rate + cwnd gain 20 via TCP_BRUTAL_PARAMS.
@@ -212,28 +436,71 @@ pub fn set_tcp_brutal(fd: i32, send_bps: u64) -> Result<(), String> {
     }
 }
 
-/// Fd of a stream that *is* a bare tokio TcpStream (no
-/// wrapping layer). Deliberately stricter than
-/// [`box_stream_raw_fd`]: a wrapped stream reports a dup
-/// of its underlay socket for setsockopt, but splicing
-/// that fd would bypass the protocol layer that owns the
-/// bytes (TLS, counting, prefixed replay, ...), so only
-/// an exact TcpStream downcast qualifies for zero-copy.
-fn box_stream_bare_tcp_fd(stream: &BoxStream) -> Option<i32> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        stream
-            .as_ref()
-            .get_ref()
-            .as_any()
-            .downcast_ref::<tokio::net::TcpStream>()
-            .map(|tcp| tcp.as_raw_fd())
+/// What the relay needs to splice one end of a connection
+/// while reproducing every transparent layer around the
+/// bare socket (detail batch 4). Built only when peeling
+/// FdTagged/Transparent layers reaches a bare TcpStream;
+/// any protocol layer (TLS, mux, duplex bridge, ...) makes
+/// the plan None, because splicing its underlay fd would
+/// bypass the layer that owns the bytes.
+struct SplicePlan {
+    fd: i32,
+    /// Bytes to write to the peer before splicing, in
+    /// order (outer prefix before inner prefix).
+    prefix: Vec<u8>,
+    read_counters: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    write_counters: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    closes: Vec<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn splice_plan(stream: &BoxStream) -> Option<SplicePlan> {
+    use std::os::fd::AsRawFd;
+    let any = stream.as_ref().get_ref().as_any();
+    if let Some(tcp) = any.downcast_ref::<tokio::net::TcpStream>() {
+        return Some(SplicePlan {
+            fd: tcp.as_raw_fd(),
+            prefix: Vec::new(),
+            read_counters: Vec::new(),
+            write_counters: Vec::new(),
+            closes: Vec::new(),
+        });
     }
-    #[cfg(not(unix))]
-    {
-        let _ = stream;
-        None
+    if let Some(tagged) = any.downcast_ref::<FdTaggedStream>() {
+        // The tag only carries a dup for setsockopt; the
+        // inner stream must itself qualify.
+        return splice_plan(&tagged.inner);
+    }
+    if let Some(transparent) = any.downcast_ref::<TransparentStream>() {
+        let mut plan = splice_plan(&transparent.inner)?;
+        let mut prefix: Vec<u8> = transparent.prefix.iter().copied().collect();
+        prefix.extend_from_slice(&plan.prefix);
+        plan.prefix = prefix;
+        plan.read_counters
+            .extend(transparent.read_counters.iter().cloned());
+        plan.write_counters
+            .extend(transparent.write_counters.iter().cloned());
+        if let Some(closed) = &transparent.closed {
+            plan.closes.push(closed.clone());
+        }
+        return Some(plan);
+    }
+    None
+}
+
+/// Drop replayed prefixes after the relay wrote them to
+/// the peer, keeping the wrapper state consistent.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clear_prefixes(stream: &mut BoxStream) {
+    let any = stream.as_mut().get_mut().as_any_mut();
+    if let Some(tagged) = any.downcast_mut::<FdTaggedStream>() {
+        clear_prefixes(&mut tagged.inner);
+    } else if let Some(transparent) = any.downcast_mut::<TransparentStream>() {
+        transparent.prefix.clear();
+        clear_prefixes(&mut transparent.inner);
     }
 }
 
@@ -242,54 +509,299 @@ fn box_stream_bare_tcp_fd(stream: &BoxStream) -> Option<i32> {
 /// `tokio::io::copy_bidirectional` (EOF shuts down the
 /// peer's write side, the reverse direction keeps
 /// flowing; an error aborts the relay). Returns
-/// (a->b, b->a) byte counts.
+/// (a->b, b->a) byte counts, prefixes included.
 ///
 /// Copy-chain reduction, in order:
-/// - Linux/Android with a bare TCP socket on both ends
-///   (direct outbound to a socks/http/tun-bridge client,
-///   fallback relays): `splice(2)` through a pipe, no
-///   userspace copy at all.
-/// - Everything else (any protocol/counting/prefixed
-///   wrapper on either end, other platforms):
-///   `copy_bidirectional_with_sizes` at 64KiB per
-///   direction instead of tokio's 8KiB default, so a
-///   bulk flow does an eighth of the read/write syscalls
-///   and wakeups.
+/// - Linux/Android with a bare TCP socket at the core of
+///   both ends, optionally wrapped in transparent layers
+///   (sniff prefix, traffic counting, force-close — the
+///   normal socks/http -> direct path): `splice(2)`
+///   through a pipe, no userspace copy; prefixes are
+///   written first and spliced chunks feed the same
+///   counters, so counting/force-close behaviour is
+///   unchanged (detail batch 4 widening; previously only
+///   completely bare pairs spliced, which real counted/
+///   sniffed traffic never is).
+/// - Everything else (any protocol wrapper on either
+///   end, other platforms): pooled-buffer copy at 64KiB
+///   per direction (global buffer pool, bounded; instead
+///   of tokio's 8KiB default and its per-connection
+///   allocation).
 pub async fn relay_bidirectional(
     a: &mut BoxStream,
     b: &mut BoxStream,
 ) -> std::io::Result<(u64, u64)> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        if let (Some(fd_a), Some(fd_b)) = (box_stream_bare_tcp_fd(a), box_stream_bare_tcp_fd(b)) {
-            if let Some(result) = splice_relay(fd_a, fd_b).await {
+        if let (Some(plan_a), Some(plan_b)) = (splice_plan(a), splice_plan(b)) {
+            if let Some(result) = splice_relay(a, b, plan_a, plan_b).await {
                 return result;
             }
             // Splice setup failed before any byte moved
-            // (pipe/dup exhaustion): fall through to copy.
+            // (pipe/dup exhaustion): fall through to copy
+            // with prefixes still in place.
         }
     }
-    tokio::io::copy_bidirectional_with_sizes(a, b, 64 * 1024, 64 * 1024).await
+    copy_relay(a, b).await
 }
 
-/// Zero-copy relay between two bare socket fds. The fds
-/// are dup()ed so each direction task owns its ends; the
-/// original streams stay borrowed (and untouched) for the
-/// whole relay. Returns None only when setup fails
-/// before any byte moved, so the caller can fall back to
-/// copying without losing data.
+/// Pooled-buffer bidirectional copy (the non-splice
+/// path). Manual poll loop over the borrowed streams —
+/// same half-close/error semantics as
+/// copy_bidirectional, streams stay usable afterwards,
+/// buffers come from the bounded global pool.
+async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u64, u64)> {
+    struct Direction {
+        buf: crate::buffer_pool::PooledBuffer,
+        pos: usize,
+        len: usize,
+        src_eof: bool,
+        dst_shutdown: bool,
+        total: u64,
+    }
+    impl Direction {
+        fn new() -> Self {
+            let mut buf = crate::buffer_pool::acquire_buffer(64 * 1024);
+            buf.resize(64 * 1024, 0);
+            Direction {
+                buf,
+                pos: 0,
+                len: 0,
+                src_eof: false,
+                dst_shutdown: false,
+                total: 0,
+            }
+        }
+        fn done(&self) -> bool {
+            self.src_eof && self.pos == self.len && self.dst_shutdown
+        }
+        /// One poll step src -> dst; Ok(true) = progress.
+        fn step(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+            src: &mut BoxStream,
+            dst: &mut BoxStream,
+        ) -> std::io::Result<bool> {
+            use std::task::Poll;
+            if self.pos == self.len && !self.src_eof {
+                self.pos = 0;
+                self.len = 0;
+                let mut read_buf = tokio::io::ReadBuf::new(&mut self.buf);
+                match src.as_mut().poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        self.len = read_buf.filled().len();
+                        if self.len == 0 {
+                            self.src_eof = true;
+                        }
+                        return Ok(true);
+                    }
+                    Poll::Ready(Err(error)) => return Err(error),
+                    Poll::Pending => return Ok(false),
+                }
+            }
+            if self.pos < self.len {
+                match dst.as_mut().poll_write(cx, &self.buf[self.pos..self.len]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "write returned zero bytes",
+                        ));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.pos += n;
+                        self.total += n as u64;
+                        return Ok(true);
+                    }
+                    Poll::Ready(Err(error)) => return Err(error),
+                    Poll::Pending => return Ok(false),
+                }
+            }
+            if self.src_eof && !self.dst_shutdown {
+                match dst.as_mut().poll_shutdown(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.dst_shutdown = true;
+                        return Ok(true);
+                    }
+                    Poll::Ready(Err(error)) => return Err(error),
+                    Poll::Pending => return Ok(false),
+                }
+            }
+            Ok(false)
+        }
+    }
+    let mut a_to_b = Direction::new();
+    let mut b_to_a = Direction::new();
+    std::future::poll_fn(|cx| loop {
+        if a_to_b.done() && b_to_a.done() {
+            return std::task::Poll::Ready(Ok((a_to_b.total, b_to_a.total)));
+        }
+        let progressed_a = match a_to_b.step(cx, a, b) {
+            Ok(progressed) => progressed,
+            Err(error) => return std::task::Poll::Ready(Err(error)),
+        };
+        let progressed_b = match b_to_a.step(cx, b, a) {
+            Ok(progressed) => progressed,
+            Err(error) => return std::task::Poll::Ready(Err(error)),
+        };
+        if !progressed_a && !progressed_b {
+            return std::task::Poll::Pending;
+        }
+    })
+    .await
+}
+
+/// Zero-copy relay between two planned socket ends. The
+/// fds are dup()ed so each direction task owns its ends.
+/// Returns None only when setup fails before any byte
+/// moved, so the caller can fall back to copying without
+/// losing data (prefixes untouched in that case).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-async fn splice_relay(fd_a: i32, fd_b: i32) -> Option<std::io::Result<(u64, u64)>> {
+async fn splice_relay(
+    a: &mut BoxStream,
+    b: &mut BoxStream,
+    plan_a: SplicePlan,
+    plan_b: SplicePlan,
+) -> Option<std::io::Result<(u64, u64)>> {
     use std::os::fd::{FromRawFd, OwnedFd};
+    use tokio::io::AsyncWriteExt;
     let dup = |fd: i32| -> Option<OwnedFd> {
         // SAFETY: fcntl dup of a live socket fd; the new
         // fd is owned exactly once by the returned OwnedFd.
         let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         (dup >= 0).then(|| unsafe { OwnedFd::from_raw_fd(dup) })
     };
-    let (a_read, b_write, b_read, a_write) = (dup(fd_a)?, dup(fd_b)?, dup(fd_b)?, dup(fd_a)?);
-    let mut a_to_b = tokio::spawn(splice_direction(a_read, b_write));
-    let mut b_to_a = tokio::spawn(splice_direction(b_read, a_write));
+    let make_pipe = || -> Option<(OwnedFd, OwnedFd, usize)> {
+        let mut pipe_fds = [0i32; 2];
+        // SAFETY: pipe2 into a stack array; both ends are
+        // taken over by OwnedFd on success.
+        if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        // SAFETY: pipe2 just created these fds; owned once.
+        let pipe_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let pipe_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+        // Best effort: a larger pipe means fewer splice
+        // calls per bulk transfer (256KiB kernel memory per
+        // direction while the connection lives; evaluated
+        // in detail batch 4 and kept — it is freed with the
+        // connection and bounded by connection count, same
+        // as the socket buffers it replaces).
+        // SAFETY: fcntl on our own pipe fd.
+        unsafe {
+            libc::fcntl(
+                std::os::fd::AsRawFd::as_raw_fd(&pipe_write),
+                libc::F_SETPIPE_SZ,
+                256 * 1024,
+            )
+        };
+        // SAFETY: fcntl on our own pipe fd.
+        let capacity = unsafe {
+            libc::fcntl(
+                std::os::fd::AsRawFd::as_raw_fd(&pipe_write),
+                libc::F_GETPIPE_SZ,
+            )
+        };
+        let capacity = if capacity > 0 {
+            capacity as usize
+        } else {
+            64 * 1024
+        };
+        Some((pipe_read, pipe_write, capacity))
+    };
+    let (a_read, b_write, b_read, a_write) = (
+        dup(plan_a.fd)?,
+        dup(plan_b.fd)?,
+        dup(plan_b.fd)?,
+        dup(plan_a.fd)?,
+    );
+    let pipe_a_to_b = make_pipe()?;
+    let pipe_b_to_a = make_pipe()?;
+
+    // Prefixes first, both directions concurrently (a
+    // blocked prefix must not stall the reverse prefix).
+    // Writing through the peer wrapper reproduces its
+    // write counting / force-close; the source read
+    // counters are credited here exactly as a prefix
+    // replay read would have.
+    let prefix_a = plan_a.prefix.len() as u64;
+    let prefix_b = plan_b.prefix.len() as u64;
+    let write_prefixes = async {
+        let to_b = async {
+            if !plan_a.prefix.is_empty() {
+                b.write_all(&plan_a.prefix).await?;
+                TransparentStream::count(&plan_a.read_counters, plan_a.prefix.len());
+            }
+            std::io::Result::Ok(())
+        };
+        let to_a = async {
+            if !plan_b.prefix.is_empty() {
+                a.write_all(&plan_b.prefix).await?;
+                TransparentStream::count(&plan_b.read_counters, plan_b.prefix.len());
+            }
+            std::io::Result::Ok(())
+        };
+        tokio::try_join!(to_b, to_a).map(|_| ())
+    };
+    if let Err(error) = write_prefixes.await {
+        return Some(Err(error));
+    }
+    clear_prefixes(a);
+    clear_prefixes(b);
+
+    // Merge force-close signals into one flag+notify the
+    // direction tasks select on; watcher tasks forward any
+    // layer's close and are aborted when the relay ends.
+    let merged_close = if plan_a.closes.is_empty() && plan_b.closes.is_empty() {
+        None
+    } else {
+        Some((
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        ))
+    };
+    let mut watchers = Vec::new();
+    if let Some((flag, notify)) = &merged_close {
+        for (closed_flag, closed_notify) in plan_a.closes.iter().chain(plan_b.closes.iter()) {
+            let (flag, notify) = (flag.clone(), notify.clone());
+            let (closed_flag, closed_notify) = (closed_flag.clone(), closed_notify.clone());
+            watchers.push(tokio::spawn(async move {
+                let notified = closed_notify.notified_owned();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !closed_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    notified.await;
+                }
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                notify.notify_waiters();
+            }));
+        }
+    }
+    let counters_a_to_b: Vec<_> = plan_a
+        .read_counters
+        .iter()
+        .chain(plan_b.write_counters.iter())
+        .cloned()
+        .collect();
+    let counters_b_to_a: Vec<_> = plan_b
+        .read_counters
+        .iter()
+        .chain(plan_a.write_counters.iter())
+        .cloned()
+        .collect();
+    let mut a_to_b = tokio::spawn(splice_direction(
+        a_read,
+        b_write,
+        pipe_a_to_b,
+        counters_a_to_b,
+        merged_close.clone(),
+    ));
+    let mut b_to_a = tokio::spawn(splice_direction(
+        b_read,
+        a_write,
+        pipe_b_to_a,
+        counters_b_to_a,
+        merged_close,
+    ));
     // First error aborts the relay (copy_bidirectional
     // semantics); both tasks are always joined/aborted so
     // no direction outlives the relay.
@@ -299,14 +811,17 @@ async fn splice_relay(fd_a: i32, fd_b: i32) -> Option<std::io::Result<(u64, u64)
     };
     let result: std::io::Result<(u64, u64)> = tokio::select! {
         joined = &mut a_to_b => match flatten(joined) {
-            Ok(bytes) => flatten(b_to_a.await).map(|other| (bytes, other)),
+            Ok(bytes) => flatten(b_to_a.await).map(|other| (bytes + prefix_a, other + prefix_b)),
             Err(error) => { b_to_a.abort(); let _ = b_to_a.await; Err(error) }
         },
         joined = &mut b_to_a => match flatten(joined) {
-            Ok(bytes) => flatten(a_to_b.await).map(|other| (other, bytes)),
+            Ok(bytes) => flatten(a_to_b.await).map(|other| (other + prefix_a, bytes + prefix_b)),
             Err(error) => { a_to_b.abort(); let _ = a_to_b.await; Err(error) }
         },
     };
+    for watcher in watchers {
+        watcher.abort();
+    }
     Some(result)
 }
 
@@ -315,36 +830,24 @@ async fn splice_relay(fd_a: i32, fd_b: i32) -> Option<std::io::Result<(u64, u64)
 /// block, then drained to the destination before refilling,
 /// which keeps every EAGAIN unambiguous (source-empty vs
 /// pipe-full) without extra readiness registrations.
+/// Drained chunks are credited to `counters` (the
+/// transparent layers' read/write counters) as they land,
+/// so traffic totals stay live during the connection.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 async fn splice_direction(
     src: std::os::fd::OwnedFd,
     dst: std::os::fd::OwnedFd,
+    pipe: (std::os::fd::OwnedFd, std::os::fd::OwnedFd, usize),
+    counters: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    close: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
 ) -> std::io::Result<u64> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsRawFd;
     use tokio::io::unix::AsyncFd;
 
-    let mut pipe_fds = [0i32; 2];
-    // SAFETY: pipe2 into a stack array; both ends are
-    // taken over by OwnedFd on success.
-    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 just created these fds; owned once.
-    let pipe_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-    let pipe_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-    // Best effort: a larger pipe means fewer splice calls
-    // per bulk transfer. F_GETPIPE_SZ reports the real
-    // capacity either way.
-    // SAFETY: fcntl on our own pipe fd.
-    unsafe { libc::fcntl(pipe_write.as_raw_fd(), libc::F_SETPIPE_SZ, 256 * 1024) };
-    // SAFETY: fcntl on our own pipe fd.
-    let capacity = unsafe { libc::fcntl(pipe_write.as_raw_fd(), libc::F_GETPIPE_SZ) };
-    let capacity = if capacity > 0 {
-        capacity as usize
-    } else {
-        64 * 1024
-    };
-
+    let (pipe_read, pipe_write, capacity) = pipe;
     // SAFETY: both are owned dup()s of live sockets,
     // moved into the AsyncFd which deregisters before
     // the OwnedFd closes them; nothing else closes or
@@ -384,13 +887,53 @@ async fn splice_direction(
         }
     }
 
+    // Force-close wait: resolves when the merged close
+    // flag is set (registered before the flag re-check).
+    async fn wait_closed(
+        close: &Option<(
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<tokio::sync::Notify>,
+        )>,
+    ) {
+        match close {
+            None => std::future::pending().await,
+            Some((flag, notify)) => {
+                let notified = notify.clone().notified_owned();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    notified.await;
+                }
+            }
+        }
+    }
+    fn is_closed(
+        close: &Option<(
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<tokio::sync::Notify>,
+        )>,
+    ) -> bool {
+        close
+            .as_ref()
+            .is_some_and(|(flag, _)| flag.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     let mut total = 0u64;
     let mut in_pipe = 0usize;
     let mut src_eof = false;
     loop {
+        if is_closed(&close) {
+            return Err(TransparentStream::closed_error());
+        }
         // Fill the pipe.
         while !src_eof && in_pipe < capacity {
-            let mut guard = src.readable().await?;
+            let guard = tokio::select! {
+                guard = src.readable() => guard?,
+                _ = wait_closed(&close) => {
+                    return Err(TransparentStream::closed_error());
+                }
+            };
+            let mut guard = guard;
             match guard.try_io(|inner| {
                 splice_once(
                     inner.get_ref().as_raw_fd(),
@@ -406,7 +949,13 @@ async fn splice_direction(
         }
         // Drain the pipe to the destination.
         while in_pipe > 0 {
-            let mut guard = dst.writable().await?;
+            let guard = tokio::select! {
+                guard = dst.writable() => guard?,
+                _ = wait_closed(&close) => {
+                    return Err(TransparentStream::closed_error());
+                }
+            };
+            let mut guard = guard;
             match guard
                 .try_io(|inner| splice_once(pipe_read_fd, inner.get_ref().as_raw_fd(), in_pipe))
             {
@@ -419,6 +968,7 @@ async fn splice_direction(
                 Ok(Ok(n)) => {
                     in_pipe -= n;
                     total += n as u64;
+                    TransparentStream::count(&counters, n);
                 }
                 Ok(Err(error)) => return Err(error),
                 Err(_would_block) => continue,
@@ -532,6 +1082,186 @@ mod splice_scope_tests {
         let (a_to_b, b_to_a) = relay.await.unwrap().unwrap();
         assert_eq!(a_to_b, payload.len() as u64);
         assert_eq!(b_to_a, 9);
+    }
+
+    /// Detail batch 4: sniff prefix + counting wrapper
+    /// still splice (Linux/Android), counters are exact
+    /// and live, half-close keeps the reverse direction.
+    #[tokio::test]
+    async fn relay_splices_through_prefix_and_counting() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer_a = tokio::net::TcpStream::connect(listener_a.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut peer_b = tokio::net::TcpStream::connect(listener_b.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (relay_a, _) = listener_a.accept().await.unwrap();
+        let (relay_b, _) = listener_b.accept().await.unwrap();
+        // Sniffed prefix already read from peer_a.
+        let prefix = vec![0x41u8; 1000];
+        let mut relay_a = prefixed_stream(prefix.clone(), Box::pin(relay_a));
+        let upload = Arc::new(AtomicU64::new(0));
+        let download = Arc::new(AtomicU64::new(0));
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_notify = Arc::new(tokio::sync::Notify::new());
+        let mut relay_b = counting_stream(
+            Box::pin(relay_b),
+            vec![upload.clone()],
+            vec![download.clone()],
+            closed,
+            close_notify,
+            None,
+        );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert!(splice_plan(&relay_a).is_some(), "prefix must splice");
+            assert!(splice_plan(&relay_b).is_some(), "counting must splice");
+        }
+        let relay =
+            tokio::spawn(async move { relay_bidirectional(&mut relay_a, &mut relay_b).await });
+        let payload = vec![0x5au8; 300_000];
+        peer_a.write_all(&payload).await.unwrap();
+        let mut received = vec![0u8; prefix.len() + payload.len()];
+        peer_b.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received[..prefix.len()], &prefix[..]);
+        assert_eq!(&received[prefix.len()..], &payload[..]);
+        // Counting is live mid-connection and exact.
+        assert_eq!(
+            upload.load(Ordering::Relaxed),
+            (prefix.len() + payload.len()) as u64
+        );
+        let reply = vec![0x6bu8; 50_000];
+        peer_b.write_all(&reply).await.unwrap();
+        let mut got_reply = vec![0u8; reply.len()];
+        peer_a.read_exact(&mut got_reply).await.unwrap();
+        assert_eq!(got_reply, reply);
+        assert_eq!(download.load(Ordering::Relaxed), reply.len() as u64);
+        // Half-close A: B sees EOF, B->A still open.
+        peer_a.shutdown().await.unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(peer_b.read(&mut eof).await.unwrap(), 0);
+        peer_b.write_all(b"tail").await.unwrap();
+        let mut tail = [0u8; 4];
+        peer_a.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"tail");
+        peer_b.shutdown().await.unwrap();
+        let (a_to_b, b_to_a) = relay.await.unwrap().unwrap();
+        assert_eq!(a_to_b, (prefix.len() + payload.len()) as u64);
+        assert_eq!(b_to_a, (reply.len() + 4) as u64);
+        assert_eq!(download.load(Ordering::Relaxed), b_to_a);
+    }
+
+    /// Force-close interrupts an idle spliced relay as an
+    /// error (B-T1), not EOF.
+    #[tokio::test]
+    async fn relay_splice_force_close_wakes_idle() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer_a = tokio::net::TcpStream::connect(listener_a.local_addr().unwrap())
+            .await
+            .unwrap();
+        let _peer_b = tokio::net::TcpStream::connect(listener_b.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (relay_a, _) = listener_a.accept().await.unwrap();
+        let (relay_b, _) = listener_b.accept().await.unwrap();
+        let mut relay_a: BoxStream = Box::pin(relay_a);
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_notify = Arc::new(tokio::sync::Notify::new());
+        let mut relay_b = counting_stream(
+            Box::pin(relay_b),
+            vec![Arc::new(AtomicU64::new(0))],
+            vec![Arc::new(AtomicU64::new(0))],
+            closed.clone(),
+            close_notify.clone(),
+            None,
+        );
+        let relay =
+            tokio::spawn(async move { relay_bidirectional(&mut relay_a, &mut relay_b).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!relay.is_finished());
+        closed.store(true, Ordering::SeqCst);
+        close_notify.notify_waiters();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), relay)
+            .await
+            .expect("force-close woke the relay")
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    /// A protocol/duplex layer never splices, even when
+    /// fd-tagged or transparent-wrapped (splicing would
+    /// bypass the layer owning the bytes).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn splice_plan_rejects_non_bare_layers() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_server, _) = listener.accept().await.unwrap();
+        let bare: BoxStream = Box::pin(client);
+        let fd = box_stream_raw_fd(&bare).unwrap();
+        let (app, _bridge) = tokio::io::duplex(64);
+        let tagged = tag_stream(app, Some(fd));
+        assert!(splice_plan(&tagged).is_none());
+        let (app, _bridge) = tokio::io::duplex(64);
+        let counted = counting_stream(
+            Box::pin(app),
+            vec![Arc::new(AtomicU64::new(0))],
+            vec![Arc::new(AtomicU64::new(0))],
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+        );
+        assert!(splice_plan(&counted).is_none());
+        // Nested transparent layers over a bare socket do.
+        let nested = prefixed_stream(b"hi".to_vec(), bare);
+        let plan = splice_plan(&nested).expect("nested transparent splices");
+        assert_eq!(plan.prefix, b"hi");
+    }
+
+    /// Non-splice path: pooled copy preserves data,
+    /// counting and half-close over duplex streams.
+    #[tokio::test]
+    async fn relay_copy_fallback_counts_and_half_closes() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut peer_a, relay_a) = tokio::io::duplex(64 * 1024);
+        let (mut peer_b, relay_b) = tokio::io::duplex(64 * 1024);
+        let mut relay_a = prefixed_stream(b"pre".to_vec(), Box::pin(relay_a));
+        let upload = Arc::new(AtomicU64::new(0));
+        let mut relay_b = counting_stream(
+            Box::pin(relay_b),
+            vec![upload.clone()],
+            vec![Arc::new(AtomicU64::new(0))],
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+        );
+        let relay =
+            tokio::spawn(async move { relay_bidirectional(&mut relay_a, &mut relay_b).await });
+        peer_a.write_all(b"hello").await.unwrap();
+        let mut got = [0u8; 8];
+        peer_b.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"prehello");
+        assert_eq!(upload.load(Ordering::Relaxed), 8);
+        peer_a.shutdown().await.unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(peer_b.read(&mut eof).await.unwrap(), 0);
+        peer_b.write_all(b"tail").await.unwrap();
+        let mut tail = [0u8; 4];
+        peer_a.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"tail");
+        peer_b.shutdown().await.unwrap();
+        let (a_to_b, b_to_a) = relay.await.unwrap().unwrap();
+        assert_eq!((a_to_b, b_to_a), (8, 4));
     }
 
     #[tokio::test]

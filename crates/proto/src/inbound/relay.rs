@@ -61,9 +61,17 @@ impl tokio::io::AsyncRead for Prefixed {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         if !self.prefix.is_empty() {
-            let n = self.prefix.len().min(buf.remaining());
-            let chunk: Vec<u8> = self.prefix.drain(..n).collect();
-            buf.put_slice(&chunk);
+            let mut n = 0;
+            let (head, tail) = self.prefix.as_slices();
+            for slice in [head, tail] {
+                let take = slice.len().min(buf.remaining());
+                buf.put_slice(&slice[..take]);
+                n += take;
+                if buf.remaining() == 0 {
+                    break;
+                }
+            }
+            self.prefix.drain(..n);
             return std::task::Poll::Ready(Ok(()));
         }
         std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
@@ -92,19 +100,12 @@ impl tokio::io::AsyncWrite for Prefixed {
 }
 
 pub fn prefixed(prefix: Vec<u8>, inner: BoxStream) -> BoxStream {
-    if prefix.is_empty() {
-        inner
-    } else {
-        // fd passthrough (multiplex brutal Upstream() walk).
-        let underlay_fd = common::box_stream_raw_fd(&inner);
-        common::preserve_raw_fd(
-            Box::pin(Prefixed {
-                prefix: prefix.into(),
-                inner,
-            }),
-            underlay_fd,
-        )
-    }
+    // Transparent layer (detail batch 4): the relay can
+    // splice through the sniff prefix when the inner
+    // stream is a bare socket, and box_stream_raw_fd walks
+    // it for multiplex brutal. The Prefixed struct remains
+    // for direct construction (snell server peek).
+    common::prefixed_stream(prefix, inner)
 }
 
 // ---- generic routed relay ----

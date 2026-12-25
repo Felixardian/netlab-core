@@ -2023,3 +2023,104 @@ and domain_regex lists remain resident strings (official
 keeps them as lists too); interface_address prefixes
 remain strings beside their precompiled ranges;
 real-device memory/matching UNVERIFIED.
+
+## Addendum 2026-12-25 (detail batch 4, splice widening +
+global buffer pool; real-device UNVERIFIED, no speed
+claim without measurement):
+
+Audit before the change (crates/common/src/stream.rs +
+crates/proto/src/inbound/relay.rs + crates/service/src/
+services/counting.rs at a9f6ff1): splice(2) existed but
+only for completely bare TcpStream pairs. Real direct
+traffic is never bare: the inbound side carries the
+sniff prefix wrapper (Prefixed + FdTagged) and the
+dialed side carries the trafficcontrol counting wrapper,
+so the normal socks/http -> direct path always fell back
+to copy_bidirectional_with_sizes (64KiB x2 allocated per
+connection by tokio). Buffer allocation points on the
+relay path: tokio copy buffers per connection, sniff
+4KiB stack chunk per read loop, Prefixed poll_read
+collecting a fresh Vec per read; TUN slab pool and
+framing PendingBuffer already pooled/retained (not
+re-done here; push_out recursion and connection queue
+byte budgets were fixed in .50 and are not re-opened).
+
+Reference comparison: official Go io.Copy splice/
+sendfile fires only for unwrapped *net.TCPConn pairs —
+sing's sniff (common/sniff PeekStream buffered prefix)
+and trafficcontrol tracker wrappers disable it, and
+official copy buffers come from the sing buf sync.Pool.
+FlClash delegates to the mihomo core (same Go wrapper
+constraint, pooled buffers); honk pools packet buffers
+with caps. Principle-level only, no code/model taken.
+Reproducing wrapper effects around splice (prefix
+written first, per-chunk counter credit, force-close as
+error) is a deliberate behaviour-preserving widening
+past official, registered here.
+
+Change: common::TransparentStream unifies prefix replay
++ counting + force-close in one layer the relay can see
+through. relay_bidirectional builds a SplicePlan by
+peeling FdTagged/Transparent layers to a bare TcpStream
+(any protocol/duplex layer => no plan, never spliced);
+prefixes are written to the peer through its wrapper
+concurrently before splicing (write counting and
+force-close reproduced, source read counters credited),
+spliced chunks credit the same read/write counter lists
+as they land (traffic totals stay live), merged
+force-close watchers interrupt idle splice waits with
+BrokenPipe (B-T1), half-close is shutdown(SHUT_WR) with
+the reverse direction unaffected, and setup failure
+(pipe/dup) still falls back to copy with prefixes
+intact — pipes are now created in setup so that
+guarantee holds. Service CountingStream is replaced by
+common::counting_stream; proto prefixed() delegates to
+common::prefixed_stream (snell direct Prefixed remains,
+its poll_read no longer allocates). Non-splice relay is
+a manual poll loop over pooled 64KiB buffers (streams
+stay usable, same half-close/error semantics).
+Global buffer pool (crates/common/src/buffer_pool.rs):
+4/16/64KiB classes, per-class caps (resident ceiling
+896KiB Android / 1.75MiB elsewhere regardless of
+connection count), return-beyond-cap and grown-past-
+class buffers dropped (peak release), idle entries
+evicted to cap/4 low-water after 30s on next
+acquire/return, explicit trim_buffer_pool(). Wired into
+relay copy buffers and the sniff chunk; contents are
+not zeroed on return (Go sync.Pool trade-off, in-process
+relay bytes only).
+
+Benefit/cost (evaluated, not measured): CPU/power —
+spliced direct traffic avoids userspace copy and the
+64KiB buffer touches per chunk, at the cost of pipe
+syscalls per fill/drain cycle and one watcher task per
+force-close layer per connection; pooled copy removes
+per-connection 128KiB allocation churn. Memory — pool
+resident is hard-capped as above; each spliced
+connection holds two 256KiB-capacity pipes in kernel
+memory while it lives (kept from before, freed with the
+connection, bounded by connection count like socket
+buffers). Complexity — one transparent layer type and
+plan peeling replace two wrapper types; the risk
+surface is counter/close/prefix reproduction, covered
+by the tests below. No throughput or power improvement
+is claimed without measurement.
+
+Evidence: crates/common/src/stream.rs tests
+(relay_splices_through_prefix_and_counting: prefix +
+300000 bytes, live exact upload/download counters,
+half-close tail; relay_splice_force_close_wakes_idle;
+splice_plan_rejects_non_bare_layers: fd-tagged duplex
+and counting-over-duplex never splice, nested
+transparent does; relay_copy_fallback_counts_and_
+half_closes; existing bare relay test unchanged);
+crates/common/src/buffer_pool.rs tests (cap + peak
+drop + grown/oversized drop + reuse, idle expiry and
+trim to low-water, global pool within cap); service
+force-close test now runs over common::counting_stream.
+Residuals: TUN-bridge and protocol-bridge relays still
+copy (kernel splice into the TUN stack remains the
+registered TUN residual); outbound-side PrefixedStream
+(http) and proxy-protocol prefix wrappers are not yet
+transparent, so those paths copy; splice on Android
+and all real-device behaviour UNVERIFIED.

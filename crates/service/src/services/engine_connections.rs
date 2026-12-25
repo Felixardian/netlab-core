@@ -188,24 +188,25 @@ impl ServiceManager {
         let (extra_up, extra_down) = self.register_connection(&info, target, leaf);
         let weak = Arc::downgrade(self);
         let info_on_drop = info.clone();
-        Box::pin(CountingStream {
-            inner: stream,
-            upload: info.upload.clone(),
-            download: info.download.clone(),
-            total_up: self.host().traffic_counters().0,
-            total_down: self.host().traffic_counters().1,
-            extra_up,
-            extra_down,
-            closed: info.closed.clone(),
-            close_notify: info.close_notify.clone(),
-            read_notified: None,
-            write_notified: None,
-            on_drop: Some(Box::new(move || {
+        // Transparent counting layer (detail batch 4): the
+        // relay splices through it when the dialed stream
+        // is a bare socket, crediting the same counters.
+        let mut upload = vec![info.upload.clone(), self.host().traffic_counters().0];
+        upload.extend(extra_up);
+        let mut download = vec![info.download.clone(), self.host().traffic_counters().1];
+        download.extend(extra_down);
+        common::counting_stream(
+            stream,
+            upload,
+            download,
+            info.closed.clone(),
+            info.close_notify.clone(),
+            Some(Box::new(move || {
                 if let Some(engine) = weak.upgrade() {
                     engine.unregister_connection(&info_on_drop);
                 }
             })),
-        })
+        )
     }
 
     /// v2ray_api counters for one connection

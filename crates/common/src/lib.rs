@@ -2,6 +2,7 @@
 //! (official: `common/`, `adapter/` address types).
 
 pub mod addr;
+pub mod buffer_pool;
 pub mod buffer_profile;
 pub mod cert_options;
 pub mod config_options;
@@ -45,6 +46,7 @@ pub use addr::{
     split_host_port, HostEnvironment, Target, TargetMeta, UdpAddr,
 };
 
+pub use buffer_pool::{acquire_buffer, buffer_pool_stats, trim_buffer_pool, PooledBuffer};
 pub use buffer_profile::{BufferProfile, ProfileParams};
 pub use cert_options::{
     AcmeDns01Options, CertificateProvider, CertificateProviderRef, SecretString,
@@ -85,8 +87,8 @@ pub use netns_options::{
 };
 pub use session_gate::SessionDialGate;
 pub use stream::{
-    box_stream_raw_fd, preserve_raw_fd, relay_bidirectional, set_tcp_brutal, tag_stream, BoxStream,
-    FdTaggedStream, Io,
+    box_stream_raw_fd, counting_stream, prefixed_stream, preserve_raw_fd, relay_bidirectional,
+    set_tcp_brutal, tag_stream, BoxStream, FdTaggedStream, Io, TransparentStream,
 };
 pub use vision::{
     current_vision_splice, vision_splice_capture, with_vision_splice, with_vision_splice_capture,

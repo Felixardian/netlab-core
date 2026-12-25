@@ -701,9 +701,11 @@ pub async fn sniff_stream(
     timeout: std::time::Duration,
 ) -> (SniffResult, Vec<u8>) {
     let mut buf: Vec<u8> = Vec::new();
+    // Pooled sniff chunk (detail batch 4 global pool).
+    let mut chunk = common::acquire_buffer(4096);
+    chunk.resize(4096, 0);
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let mut chunk = [0u8; 4096];
         let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await;
         match read {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,

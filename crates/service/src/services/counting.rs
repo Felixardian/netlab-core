@@ -4,142 +4,9 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// Counting wrapper for /traffic and /connections totals
-/// (official trafficcontrol tracker wrapping the dialed stream).
-pub(crate) struct CountingStream {
-    pub(crate) inner: BoxStream,
-    pub(crate) upload: Arc<AtomicU64>,
-    pub(crate) download: Arc<AtomicU64>,
-    pub(crate) total_up: Arc<AtomicU64>,
-    pub(crate) total_down: Arc<AtomicU64>,
-    pub(crate) extra_up: Vec<Arc<AtomicU64>>,
-    pub(crate) extra_down: Vec<Arc<AtomicU64>>,
-    pub(crate) closed: Arc<AtomicBool>,
-    /// Force-close wakeup (B-T1): registered by pending
-    /// reads/writes so close_connection/close_all interrupt
-    /// them immediately, like official trafficcontrol Close
-    /// closing the underlying connection.
-    pub(crate) close_notify: Arc<tokio::sync::Notify>,
-    /// Kept across polls: dropping a Notified deregisters
-    /// its waker, so each direction owns one registration.
-    pub(crate) read_notified: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
-    pub(crate) write_notified: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
-    pub(crate) on_drop: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl CountingStream {
-    /// True when force-closed. Registers the current task on
-    /// `notified` before re-checking the flag, so a close
-    /// racing this poll either is seen by the re-check or
-    /// wakes the registered waker (request_close stores the
-    /// flag before notify_waiters).
-    fn poll_closed(
-        closed: &AtomicBool,
-        close_notify: &Arc<tokio::sync::Notify>,
-        notified: &mut Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
-        cx: &mut Context<'_>,
-    ) -> bool {
-        use std::future::Future as _;
-        if closed.load(Ordering::SeqCst) {
-            return true;
-        }
-        let notified =
-            notified.get_or_insert_with(|| Box::pin(close_notify.clone().notified_owned()));
-        if notified.as_mut().poll(cx).is_ready() {
-            return true;
-        }
-        closed.load(Ordering::SeqCst)
-    }
-
-    fn closed_error() -> io::Error {
-        io::Error::new(io::ErrorKind::BrokenPipe, "connection closed via clash_api")
-    }
-}
-
-impl AsyncRead for CountingStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        // Force-close is an error, not EOF: copy_bidirectional
-        // treats EOF as half-close and would keep relaying
-        // (and keep the connection tracked) while the client
-        // side stays idle-open.
-        let this = self.as_mut().get_mut();
-        if Self::poll_closed(
-            &this.closed,
-            &this.close_notify,
-            &mut this.read_notified,
-            cx,
-        ) {
-            return Poll::Ready(Err(Self::closed_error()));
-        }
-        let before = buf.filled().len();
-        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &result {
-            let n = (buf.filled().len() - before) as u64;
-            self.download.fetch_add(n, Ordering::Relaxed);
-            self.total_down.fetch_add(n, Ordering::Relaxed);
-            for counter in &self.extra_down {
-                counter.fetch_add(n, Ordering::Relaxed);
-            }
-        }
-        result
-    }
-}
-
-impl AsyncWrite for CountingStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.as_mut().get_mut();
-        if Self::poll_closed(
-            &this.closed,
-            &this.close_notify,
-            &mut this.write_notified,
-            cx,
-        ) {
-            return Poll::Ready(Err(Self::closed_error()));
-        }
-        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = &result {
-            self.upload.fetch_add(*n as u64, Ordering::Relaxed);
-            self.total_up.fetch_add(*n as u64, Ordering::Relaxed);
-            for counter in &self.extra_up {
-                counter.fetch_add(*n as u64, Ordering::Relaxed);
-            }
-        }
-        result
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.as_mut().get_mut();
-        if Self::poll_closed(
-            &this.closed,
-            &this.close_notify,
-            &mut this.write_notified,
-            cx,
-        ) {
-            return Poll::Ready(Err(Self::closed_error()));
-        }
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-impl Drop for CountingStream {
-    fn drop(&mut self) {
-        if let Some(on_drop) = self.on_drop.take() {
-            on_drop();
-        }
-    }
-}
+// TCP counting lives in common::counting_stream (transparent
+// layer, detail batch 4) so the relay can splice through it;
+// only the UDP packet counting wrapper remains here.
 
 /// Counting wrapper for UDP packet connections: upload =
 /// payload sent to the outbound, download = payload received
@@ -376,6 +243,9 @@ impl adapter::FlowTracker for EngineFlowTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     /// Inner stream whose reads and writes never complete.
     struct PendingStream;
@@ -406,23 +276,17 @@ mod tests {
         }
     }
 
-    fn counting_stream() -> (CountingStream, Arc<AtomicBool>, Arc<tokio::sync::Notify>) {
+    fn counting_stream() -> (BoxStream, Arc<AtomicBool>, Arc<tokio::sync::Notify>) {
         let closed = Arc::new(AtomicBool::new(false));
         let close_notify = Arc::new(tokio::sync::Notify::new());
-        let stream = CountingStream {
-            inner: Box::pin(PendingStream),
-            upload: Arc::new(AtomicU64::new(0)),
-            download: Arc::new(AtomicU64::new(0)),
-            total_up: Arc::new(AtomicU64::new(0)),
-            total_down: Arc::new(AtomicU64::new(0)),
-            extra_up: Vec::new(),
-            extra_down: Vec::new(),
-            closed: closed.clone(),
-            close_notify: close_notify.clone(),
-            read_notified: None,
-            write_notified: None,
-            on_drop: None,
-        };
+        let stream = common::counting_stream(
+            Box::pin(PendingStream),
+            vec![Arc::new(AtomicU64::new(0))],
+            vec![Arc::new(AtomicU64::new(0))],
+            closed.clone(),
+            close_notify.clone(),
+            None,
+        );
         (stream, closed, close_notify)
     }
 
