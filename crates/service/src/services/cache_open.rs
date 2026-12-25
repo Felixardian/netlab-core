@@ -67,6 +67,23 @@ impl CacheFile {
             }
             match Self::open_snapshot(&mut file, &logger) {
                 Ok(snapshot) => {
+                    if let Some(note) = snapshot.meta_fallback() {
+                        logger.log_tagged(
+                            LogLevel::Warn,
+                            "cache-file",
+                            format!("{note}; serving previous transaction"),
+                        );
+                    }
+                    // One parent-directory sync per open:
+                    // a newly created cache file's directory
+                    // entry must be durable before the first
+                    // commit ack can claim power-loss safety
+                    // (file sync alone does not persist the
+                    // name). Official bbolt does not do this;
+                    // our durable-lease ack does, so the
+                    // entry is synced here instead of on
+                    // every commit.
+                    sync_parent_dir(&path, &logger);
                     db = snapshot;
                     lock_file = Some(file);
                     last_error = None;
@@ -515,6 +532,9 @@ impl CacheFile {
         }
         file.sync_all()
             .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
+        // The path was just recreated (remove + create):
+        // sync the directory entry like at open.
+        sync_parent_dir(&self.path, &self.logger);
         state.db = Db::open(&file).map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
         *guard = Some(file);
         Ok(())

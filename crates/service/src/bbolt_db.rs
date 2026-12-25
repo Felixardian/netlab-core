@@ -302,11 +302,75 @@ fn parse_meta_bytes(header_and_meta: &[u8], page_id: u64) -> Option<MetaInfo> {
     })
 }
 
+fn validate_meta(meta: &MetaInfo, len: u64) -> Result<(), String> {
+    // A meta is usable when every page it references is
+    // fully present. Trailing bytes past high-water (a
+    // torn newest transaction's partial page) do not
+    // invalidate an older meta whose pages are intact.
+    if meta.high_water < 4
+        || meta
+            .high_water
+            .checked_mul(meta.page_size as u64)
+            .is_none_or(|end| end > len)
+    {
+        return Err("invalid database: high-water out of bounds".into());
+    }
+    if meta.root < 2 || meta.root >= meta.high_water {
+        return Err("invalid database: root out of bounds".into());
+    }
+    if meta.freelist != NO_FREELIST && (meta.freelist < 2 || meta.freelist >= meta.high_water) {
+        return Err("invalid database: freelist out of bounds".into());
+    }
+    Ok(())
+}
+
+/// Pick the newest meta that validates against the file
+/// length. A torn newest transaction (meta flipped but
+/// its pages truncated) falls back to the previous
+/// meta instead of declaring the whole database
+/// corrupt; the fallback is reported so the caller can
+/// log it (silently serving an older transaction would
+/// hide the tear).
+fn select_meta(mut metas: Vec<MetaInfo>, len: u64) -> Result<(MetaInfo, Option<String>), String> {
+    metas.sort_by_key(|meta| std::cmp::Reverse(meta.txid));
+    let mut newest_error: Option<String> = None;
+    for (index, meta) in metas.iter().enumerate() {
+        match validate_meta(meta, len) {
+            Ok(()) => {
+                let fallback = if index == 0 {
+                    None
+                } else {
+                    Some(format!(
+                        "newest meta txid {} invalid ({}): fell back to txid {}",
+                        metas[0].txid,
+                        newest_error.as_deref().unwrap_or("invalid"),
+                        meta.txid
+                    ))
+                };
+                return Ok((*meta, fallback));
+            }
+            Err(error) => {
+                if newest_error.is_none() {
+                    newest_error = Some(error);
+                }
+            }
+        }
+    }
+    Err(newest_error.unwrap_or_else(|| "invalid database".into()))
+}
+
 /// Read the newest valid meta from a file without
 /// mapping it: meta 0 at offset 0 (its page-size field
 /// locates meta 1). A torn/corrupt meta falls back to
 /// the other, like bbolt.
 pub fn probe_meta(file: &std::fs::File) -> Result<MetaInfo, String> {
+    Ok(probe_meta_report(file)?.0)
+}
+
+/// [`probe_meta`] plus a human-readable note when the
+/// newest meta was unusable and an older one was
+/// selected, for the caller's log.
+pub fn probe_meta_report(file: &std::fs::File) -> Result<(MetaInfo, Option<String>), String> {
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     if len < 2 * 1024 {
         return Err("invalid database".into());
@@ -335,28 +399,15 @@ pub fn probe_meta(file: &std::fs::File) -> Result<MetaInfo, String> {
             }
         }
     }
-    let meta = metas
-        .into_iter()
-        .max_by_key(|meta| meta.txid)
-        .ok_or_else(|| "invalid database".to_string())?;
-    if len % meta.page_size as u64 != 0 {
-        return Err("invalid database: truncated".into());
-    }
-    if meta.high_water < 4 || meta.high_water > len / meta.page_size as u64 {
-        return Err("invalid database: high-water out of bounds".into());
-    }
-    if meta.root < 2 || meta.root >= meta.high_water {
-        return Err("invalid database: root out of bounds".into());
-    }
-    if meta.freelist != NO_FREELIST && (meta.freelist < 2 || meta.freelist >= meta.high_water) {
-        return Err("invalid database: freelist out of bounds".into());
-    }
-    Ok(meta)
+    select_meta(metas, len)
 }
 
 struct DbInner {
     source: Source,
     meta: MetaInfo,
+    /// Set when open fell back to an older meta because
+    /// the newest was torn; the caller logs it once.
+    meta_fallback: Option<String>,
     file_len: u64,
     /// Pages named by the synced freelist (allocatable
     /// by the next write transaction), sorted.
@@ -401,6 +452,7 @@ impl Db {
                     freelist: 2,
                     high_water: 4,
                 },
+                meta_fallback: None,
                 file_len: 0,
                 free: Vec::new(),
                 freelist_run: 1,
@@ -413,7 +465,7 @@ impl Db {
     /// only (plus the header walk a NoFreelistSync file
     /// forces, like bbolt). The tree stays on disk.
     pub fn open(file: &std::fs::File) -> Result<Db, String> {
-        let meta = probe_meta(file)?;
+        let (meta, meta_fallback) = probe_meta_report(file)?;
         let file_len = file.metadata().map_err(|e| e.to_string())?.len();
         #[cfg(unix)]
         let source = match Mmap::map(file, file_len as usize) {
@@ -422,7 +474,7 @@ impl Db {
         };
         #[cfg(not(unix))]
         let source = Source::File(Arc::new(file.try_clone().map_err(|e| e.to_string())?));
-        Self::from_source(source, meta, file_len)
+        Self::from_source(source, meta, meta_fallback, file_len)
     }
 
     /// Snapshot an in-memory image (tests, migration
@@ -430,16 +482,22 @@ impl Db {
     pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Db, String> {
         // Probe through a cursor file substitute: parse
         // metas directly from the slice.
-        let meta = probe_meta_bytes(&bytes)?;
+        let (meta, meta_fallback) = probe_meta_bytes(&bytes)?;
         let file_len = bytes.len() as u64;
-        Self::from_source(Source::Bytes(bytes), meta, file_len)
+        Self::from_source(Source::Bytes(bytes), meta, meta_fallback, file_len)
     }
 
-    fn from_source(source: Source, meta: MetaInfo, file_len: u64) -> Result<Db, String> {
+    fn from_source(
+        source: Source,
+        meta: MetaInfo,
+        meta_fallback: Option<String>,
+        file_len: u64,
+    ) -> Result<Db, String> {
         let mut db = Db {
             inner: Arc::new(DbInner {
                 source,
                 meta,
+                meta_fallback,
                 file_len,
                 free: Vec::new(),
                 freelist_run: 0,
@@ -497,6 +555,13 @@ impl Db {
 
     pub fn meta(&self) -> MetaInfo {
         self.inner.meta
+    }
+
+    /// Note recorded at open when the newest meta was
+    /// torn and this snapshot serves the previous
+    /// transaction instead; the caller logs it once.
+    pub fn meta_fallback(&self) -> Option<&str> {
+        self.inner.meta_fallback.as_deref()
     }
 
     pub fn file_len(&self) -> u64 {
@@ -760,7 +825,7 @@ impl Db {
     }
 }
 
-fn probe_meta_bytes(bytes: &[u8]) -> Result<MetaInfo, String> {
+fn probe_meta_bytes(bytes: &[u8]) -> Result<(MetaInfo, Option<String>), String> {
     if bytes.len() < 2 * 1024 {
         return Err("invalid database".into());
     }
@@ -790,23 +855,7 @@ fn probe_meta_bytes(bytes: &[u8]) -> Result<MetaInfo, String> {
             }
         }
     }
-    let meta = metas
-        .into_iter()
-        .max_by_key(|meta| meta.txid)
-        .ok_or_else(|| "invalid database".to_string())?;
-    if !bytes.len().is_multiple_of(meta.page_size) {
-        return Err("invalid database: truncated".into());
-    }
-    if meta.high_water < 4 || meta.high_water > (bytes.len() / meta.page_size) as u64 {
-        return Err("invalid database: high-water out of bounds".into());
-    }
-    if meta.root < 2 || meta.root >= meta.high_water {
-        return Err("invalid database: root out of bounds".into());
-    }
-    if meta.freelist != NO_FREELIST && (meta.freelist < 2 || meta.freelist >= meta.high_water) {
-        return Err("invalid database: freelist out of bounds".into());
-    }
-    Ok(meta)
+    select_meta(metas, bytes.len() as u64)
 }
 
 /// One leaf element: (flags, key, value) borrowed from
@@ -2237,7 +2286,7 @@ mod tests {
             true
         })
         .unwrap();
-        assert_eq!(count, 2000);
+        assert_eq!(count, 600);
     }
 
     #[test]
@@ -2281,8 +2330,8 @@ mod tests {
         torn[16] ^= 0xff;
         torn[PAGE_SIZE + 16] ^= 0xff;
         assert!(Db::from_bytes(Arc::from(torn)).is_err());
-        // Truncated file.
-        assert!(Db::from_bytes(Arc::from(image[..image.len() - PAGE_SIZE].to_vec())).is_err());
+        // Truncated below both metas' high-water: invalid.
+        assert!(Db::from_bytes(Arc::from(image[..2 * PAGE_SIZE].to_vec())).is_err());
         // Data-page corruption surfaces as a read error,
         // not a panic or a wrong value: point the root
         // bucket's first branch/leaf child at garbage by
@@ -2297,6 +2346,110 @@ mod tests {
         if let Ok(db) = Db::from_bytes(Arc::from(corrupt)) {
             let _ = db.get_path(&[b"many"], b"key-000001");
             let _ = db.for_each_path(&[b"many"], &mut |_k, _b, _v| true);
+        }
+    }
+
+    #[test]
+    fn torn_newest_transaction_falls_back_to_previous_meta() {
+        // Two commits: the second extends the file, then
+        // simulate power loss tearing it — meta flipped
+        // but the file truncated back below the newest
+        // high-water (with a partial trailing page).
+        let image = fresh_image(PAGE_SIZE);
+        let db = Db::from_bytes(Arc::from(image.clone())).unwrap();
+        let (db, image, _) = commit(&db, &image, |tx| {
+            tx.put_path(&[b"b"], b"k", b"old").unwrap();
+        });
+        let old_len = image.len();
+        let old_txid = db.meta().txid;
+        let (db, image, _) = commit(&db, &image, |tx| {
+            for i in 0..500u32 {
+                tx.put_path(
+                    &[b"b"],
+                    format!("key-{i:04}").as_bytes(),
+                    vec![b'x'; 200].as_slice(),
+                )
+                .unwrap();
+            }
+        });
+        assert!(image.len() > old_len, "second commit extends");
+        assert_eq!(db.meta().txid, old_txid + 1);
+        // Tear: keep the flipped meta, truncate the data.
+        let mut torn = image.clone();
+        torn.truncate(old_len + PAGE_SIZE / 2);
+        let db = Db::from_bytes(Arc::from(torn)).unwrap();
+        assert_eq!(db.meta().txid, old_txid);
+        assert!(db.meta_fallback().is_some(), "fallback is reported");
+        assert_eq!(db.get_path(&[b"b"], b"k").unwrap().unwrap(), b"old");
+        // A healthy image reports no fallback.
+        let db = Db::from_bytes(Arc::from(image)).unwrap();
+        assert!(db.meta_fallback().is_none());
+    }
+
+    #[test]
+    fn go_bbolt_fixture_opens_reads_and_commits() {
+        // Real file written by Go sagernet/bbolt with the
+        // official cache.go open shape (NoFreelistSync);
+        // regenerate with scripts/gen_bbolt_fixture.go.
+        // This is the Go -> Rust direction of the format
+        // contract; the reverse direction was verified by
+        // opening a Rust-committed image (dumped via
+        // BBOLT_DUMP_PATH) with the same Go library.
+        let image: &[u8] = include_bytes!("../tests/fixtures/go_bbolt_cache.db");
+        let db = Db::from_bytes(Arc::from(image)).unwrap();
+        assert_eq!(db.meta().page_size, 4096);
+        assert_eq!(db.meta().txid, 3);
+        assert!(db.meta_fallback().is_none());
+        assert_eq!(
+            db.get_path(&[b"selected"], b"group-a").unwrap().unwrap(),
+            b"node-1"
+        );
+        assert_eq!(
+            db.get_path(&[b"mode"], b"clash_mode").unwrap().unwrap(),
+            b"Rule"
+        );
+        assert_eq!(
+            db.get_path(&[b"fakeip_address"], &[198, 18, 0, 1])
+                .unwrap()
+                .unwrap(),
+            b"example.com"
+        );
+        assert_eq!(
+            db.get_path(&[b"outer", b"inner"], b"k").unwrap().unwrap(),
+            b"v"
+        );
+        assert_eq!(
+            db.get_path(&[b"unknown_bucket"], b"keep").unwrap().unwrap(),
+            b"me"
+        );
+        let mut count = 0u32;
+        db.for_each_path(&[b"many"], &mut |key, is_bucket, value| {
+            assert!(!is_bucket);
+            assert_eq!(key, format!("key-{count:06}").as_bytes());
+            assert_eq!(
+                value,
+                format!("value-{count:06}-{}", "x".repeat(80)).as_bytes()
+            );
+            count += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(count, 600);
+        // Commit on top of the Go file (first commit here
+        // writes a synced freelist), then re-read.
+        let (db, image, _) = commit(&db, image, |tx| {
+            tx.put_path(&[b"selected"], b"group-a", b"node-2").unwrap();
+        });
+        assert_eq!(
+            db.get_path(&[b"selected"], b"group-a").unwrap().unwrap(),
+            b"node-2"
+        );
+        assert_eq!(
+            db.get_path(&[b"unknown_bucket"], b"keep").unwrap().unwrap(),
+            b"me"
+        );
+        if let Ok(path) = std::env::var("BBOLT_DUMP_PATH") {
+            std::fs::write(path, &image).unwrap();
         }
     }
 

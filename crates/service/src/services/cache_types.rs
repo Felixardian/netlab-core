@@ -181,6 +181,40 @@ pub(crate) const BUCKET_NAME_LIST: &[&[u8]] = &[
     BUCKET_DNS_CACHE,
 ];
 
+/// Sync the cache file's parent directory once at open
+/// so a newly created file's directory entry survives
+/// power loss before any commit ack relies on it.
+/// Best-effort with a warning: some filesystems reject
+/// directory sync, and failing startup over it would be
+/// worse than the (logged) weaker guarantee. Windows
+/// has no directory-fsync equivalent in this shape;
+/// NTFS metadata journaling covers the entry there.
+pub(crate) fn sync_parent_dir(path: &str, logger: &Arc<Logger>) {
+    #[cfg(unix)]
+    {
+        let parent = std::path::Path::new(path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let result = std::fs::File::open(&parent).and_then(|dir| dir.sync_all());
+        if let Err(error) = result {
+            logger.log_tagged(
+                LogLevel::Warn,
+                "cache-file",
+                format!(
+                    "parent directory sync failed for {path}: {error}; \
+                     new-file durability is filesystem-dependent"
+                ),
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, logger);
+    }
+}
+
 /// bbolt lifetime lock with timeout: unix flock(2)
 /// LOCK_EX|LOCK_NB, windows LockFileEx
 /// LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY (what
