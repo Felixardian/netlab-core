@@ -110,6 +110,7 @@ impl CacheFile {
             flush_lock: Mutex::new(()),
             commit_lock: Mutex::new(()),
             flush_notify: Arc::new(tokio::sync::Notify::new()),
+            fakeip_lease: LeaseQueue::new(),
             logger,
             lock_file: Mutex::new(lock_file),
         };

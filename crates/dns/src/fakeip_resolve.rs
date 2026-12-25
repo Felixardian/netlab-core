@@ -23,7 +23,7 @@ impl DnsRouter {
     /// explicitly, a family without a configured range is
     /// empty NOERROR, and a server with no range at all
     /// (rejected at parse) errors here too.
-    pub fn exchange_fakeip(
+    pub async fn exchange_fakeip(
         &self,
         query: &Message,
         inet4_range: Option<&str>,
@@ -68,26 +68,66 @@ impl DnsRouter {
         if domain.len() > 255 {
             return Err(msg("domain name too long for fakeip"));
         }
-        let mut resp = query.response_to(0);
-        let newly_allocated = {
-            let mut state = self.dns_state.fakeip.lock().unwrap();
-            let (ip, newly_allocated) =
-                state.allocate_tracked(domain, question.qtype, base, prefix, bits);
-            match ip {
-                IpAddr::V4(ip) => resp.answers.push(Record::a(&question.name, 600, ip)),
-                IpAddr::V6(ip) => resp.answers.push(Record::aaaa(&question.name, 600, ip)),
-            }
-            newly_allocated.then_some((ip, state.next4, state.next6))
+        // In-memory hit (restored durable lease or
+        // ephemeral allocation): answer immediately, a
+        // hit writes nothing.
+        let hit = {
+            let state = self.dns_state.fakeip.lock().unwrap();
+            state
+                .by_domain
+                .get(&(domain.to_string(), question.qtype))
+                .copied()
         };
-        // cache_file store_fakeip persistence
-        // (experimental/cachefile/fakeip.go): a hit writes
-        // nothing; a new allocation queues exactly one
-        // incremental entry for the batched flush. The former
-        // code snapshotted and re-stored the whole mapping
-        // table (whole-DB commit + fsync) on every query.
-        if let Some((ip, next4, next6)) = newly_allocated {
-            self.ctx()
-                .cache_store_fakeip_entry(domain, ip, next4, next6);
+        let ip = match hit {
+            Some(ip) => ip,
+            None => {
+                // Durable lease (store_fakeip): the address
+                // is chosen and committed inside the cache
+                // transaction; answer only after commit_ack.
+                // Failure (commit error, queue full, pool
+                // exhausted) is SERVFAIL, never an
+                // unpersisted address.
+                match self
+                    .ctx()
+                    .cache_lease_fakeip(domain, question.qtype, base, prefix, bits)
+                    .await
+                {
+                    Some(Ok(ip)) => {
+                        let host_bits = bits.saturating_sub(prefix);
+                        let network = if host_bits >= 128 {
+                            0
+                        } else {
+                            base & !((1u128 << host_bits) - 1)
+                        };
+                        self.dns_state.fakeip.lock().unwrap().insert_leased(
+                            domain,
+                            question.qtype,
+                            ip,
+                            network,
+                        );
+                        ip
+                    }
+                    Some(Err(error)) => {
+                        self.log_tagged(
+                            common::LogLevel::Warn,
+                            "dns",
+                            format!("fakeip lease for {domain} failed: {error}"),
+                        );
+                        return Ok(query.response_to(2));
+                    }
+                    // No durable store: ephemeral in-memory
+                    // allocation, official wrap-reuse shape.
+                    None => {
+                        let mut state = self.dns_state.fakeip.lock().unwrap();
+                        state.allocate(domain, question.qtype, base, prefix, bits)
+                    }
+                }
+            }
+        };
+        let mut resp = query.response_to(0);
+        match ip {
+            IpAddr::V4(ip) => resp.answers.push(Record::a(&question.name, 600, ip)),
+            IpAddr::V6(ip) => resp.answers.push(Record::aaaa(&question.name, 600, ip)),
         }
         Ok(resp)
     }

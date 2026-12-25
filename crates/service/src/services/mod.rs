@@ -143,6 +143,7 @@ use tokio::net::TcpStream;
 // glob re-exports keep every `crate::...` path unchanged.
 mod cache_dns;
 mod cache_fakeip;
+mod cache_fakeip_lease;
 mod cache_flush;
 mod cache_helpers;
 mod cache_open;
@@ -178,6 +179,8 @@ pub(crate) use adapter::ConnectionInfo;
 pub use cache_dns::*;
 #[allow(unused_imports)]
 pub use cache_fakeip::*;
+#[allow(unused_imports)]
+pub use cache_fakeip_lease::*;
 #[allow(unused_imports)]
 pub use cache_flush::*;
 #[allow(unused_imports)]

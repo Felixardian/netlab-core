@@ -149,7 +149,10 @@ impl DnsRouter {
             DnsServerKind::FakeIp {
                 inet4_range,
                 inet6_range,
-            } => self.exchange_fakeip(query, inet4_range.as_deref(), inet6_range.as_deref()),
+            } => {
+                self.exchange_fakeip(query, inet4_range.as_deref(), inet6_range.as_deref())
+                    .await
+            }
             DnsServerKind::Group { servers } => {
                 // dns/transport/group.go ExchangeAsync: all
                 // members race concurrently, the first success

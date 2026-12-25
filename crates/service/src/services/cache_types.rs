@@ -49,25 +49,15 @@ pub(crate) fn cache_registry_key(path: &str) -> String {
     normalized.to_string_lossy().into_owned()
 }
 
-/// FakeIP pending batch: flush immediately once this many
-/// new allocations are queued; below it the flush loop
-/// waits one batch window (flush_interval when configured,
-/// else FAKEIP_BATCH_WINDOW) so a burst of allocations
-/// lands in one commit instead of one whole-DB commit +
-/// fsync per query.
-pub(crate) const FAKEIP_BATCH_ENTRIES: usize = 128;
-pub(crate) const FAKEIP_BATCH_WINDOW: Duration = Duration::from_millis(250);
-
 #[derive(Default, Clone)]
 pub(crate) struct PendingWrites {
     /// Arc-shared with the bucket tree after flush
     /// (put_arc), so a queued entry is never copied into
-    /// the tree.
+    /// the tree. FakeIP allocations are NOT pending
+    /// writes: they are durable leases acked before the
+    /// DNS answer (cache_fakeip_lease).
     pub(crate) dns_cache: HashMap<DnsCacheKey3, std::sync::Arc<[u8]>>,
     pub(crate) rdrc: HashMap<DnsCacheKey3, u64>,
-    /// Newly allocated fakeip mappings only, keyed by
-    /// (domain, is_v6); hits never enter this queue.
-    pub(crate) fakeip: HashMap<(String, bool), std::net::IpAddr>,
     pub(crate) count: usize,
     pub(crate) size: i64,
 }
@@ -134,6 +124,10 @@ pub struct CacheFile {
     /// Wakeup for the pending flush loop (buffer full or
     /// flush_interval timer armed by the first pending entry).
     pub(crate) flush_notify: Arc<tokio::sync::Notify>,
+    /// FakeIP durable-lease group-commit queue
+    /// (cache_fakeip_lease): bounded, single-flight,
+    /// acked only after commit+fsync.
+    pub(crate) fakeip_lease: LeaseQueue,
     pub(crate) logger: Arc<Logger>,
     /// Lifetime flock on the cache file (bbolt Open holds
     /// LOCK_EX until Close; cache.go retries a 1s lock
@@ -170,6 +164,11 @@ pub(crate) const BUCKET_DNS_CACHE: &[u8] = b"dns_cache";
 pub(crate) const BUCKET_FAKEIP: &[u8] = b"fakeip_address";
 pub(crate) const BUCKET_FAKEIP_DOMAIN4: &[u8] = b"fakeip_domain4";
 pub(crate) const BUCKET_FAKEIP_DOMAIN6: &[u8] = b"fakeip_domain6";
+/// Durable-lease state: generation, fingerprint,
+/// cursors, per-address lease records. Extra bucket
+/// beyond the official three; the fakeip_ prefix keeps
+/// it through unknown-bucket cleanup.
+pub(crate) const BUCKET_FAKEIP_LEASE: &[u8] = b"fakeip_lease";
 pub(crate) const KEY_FAKEIP_METADATA: &[u8] = b"fakeip_metadata";
 pub(crate) const BUCKET_NAME_LIST: &[&[u8]] = &[
     BUCKET_SELECTED,

@@ -197,13 +197,26 @@ pub trait DnsContext: Send + Sync {
     ) -> Option<(Vec<u8>, u64)> {
         None
     }
-    /// Persistent cache file: queue one newly allocated
-    /// fakeip mapping (store_fakeip bucket) for the batched
-    /// incremental flush. Called only on a new allocation,
-    /// never on a hit; `next4`/`next6` are the allocation
-    /// counters after this allocation (metadata current
-    /// addresses). Default: no cache file configured.
-    fn cache_store_fakeip_entry(&self, _domain: &str, _ip: IpAddr, _next4: u32, _next6: u128) {}
+    /// Persistent cache file: lease one durable fakeip
+    /// address (store_fakeip). `None` = no durable store
+    /// configured, allocate ephemerally in memory.
+    /// `Some(Ok(ip))` = the lease (both index directions,
+    /// cursor, generation/fingerprint) is committed and
+    /// fsynced; only then may the DNS answer carry `ip`.
+    /// `Some(Err(_))` = commit failed / queue full / pool
+    /// exhausted: the caller must SERVFAIL and must not
+    /// answer with an unpersisted address. Default: no
+    /// cache file configured.
+    fn cache_lease_fakeip<'a>(
+        &'a self,
+        _domain: &'a str,
+        _qtype: u16,
+        _base: u128,
+        _prefix: u32,
+        _bits: u32,
+    ) -> BoxFuture<'a, Option<Result<IpAddr, CoreError>>> {
+        Box::pin(async { None })
+    }
 }
 
 tokio::task_local! {

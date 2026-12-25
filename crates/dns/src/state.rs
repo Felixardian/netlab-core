@@ -327,6 +327,33 @@ impl FakeIpState {
         self.by_ip.insert(ip, key.0.clone());
         (ip, true)
     }
+
+    /// Record a durable lease acked by the cache file
+    /// (allocation was decided inside the commit
+    /// transaction; this only mirrors it for hits and
+    /// reverse lookup). A stale in-memory owner of the
+    /// same address is evicted, like wrap reuse.
+    pub fn insert_leased(&mut self, domain: &str, qtype: u16, ip: IpAddr, network: u128) {
+        let key = (domain.trim_end_matches('.').to_string(), qtype);
+        if let Some(previous) = self.by_ip.get(&ip).cloned() {
+            let previous_key = (previous, qtype);
+            if previous_key != key {
+                self.evict(&previous_key);
+            }
+        }
+        let value = match ip {
+            IpAddr::V4(v4) => u32::from(v4) as u128,
+            IpAddr::V6(v6) => u128::from(v6),
+        };
+        let offset = value.saturating_sub(network);
+        if ip.is_ipv4() {
+            self.next4 = self.next4.max(offset.min(u32::MAX as u128) as u32);
+        } else {
+            self.next6 = self.next6.max(offset);
+        }
+        self.by_domain.insert(key.clone(), ip);
+        self.by_ip.insert(ip, key.0);
+    }
 }
 
 /// Canonical hosts key: lowercase, no trailing dot

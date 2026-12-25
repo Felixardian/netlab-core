@@ -2602,3 +2602,118 @@ conditions is recorded in
 `docs/architecture-upstream-gap-analysis.md` (analysis
 only, no code change authorised by it; this ledger stays
 the residual-count authority).
+
+Addendum 2026-12-26 (FakeIP durable lease batch 1,
+consistency core; real-device UNVERIFIED):
+
+Scheme adopted by the user, replacing simple sync
+persistence: Durable Address Lease + bounded Group
+Commit + commit_ack before the DNS answer, in four
+batches (1 consistency core, 2 ownership/safe
+recycling, 3 startup recovery barrier/corruption,
+4 performance/compatibility acceptance). This batch is
+batch 1 only.
+
+Before: with store_fakeip, allocation happened in
+memory, the DNS answer returned immediately, and the
+mapping queued into pending for a batched flush up to
+250ms later; a crash in that window lost mappings
+whose addresses clients already held, and a failed
+flush left the in-memory mapping answering hits that
+were never persisted.
+
+Change (crates/service/src/services/
+cache_fakeip_lease.rs; adapter DnsContext::
+cache_lease_fakeip; dns exchange_fakeip async):
+- Allocation is decided inside the write transaction:
+  an existing consistent domain mapping is adopted,
+  otherwise the per-family cursor advances past
+  occupied addresses. Both index directions (official
+  fakeip_address/fakeip_domain4/fakeip_domain6), the
+  cursors, the official fakeip_metadata, and lease
+  metadata commit in ONE transaction through
+  CacheFile::transact (detail batch 2 entry contract).
+- Lease metadata lives in the extra top-level
+  fakeip_lease bucket: lease_meta (generation u64,
+  config fingerprint u64 over inet4/inet6 base+prefix+
+  presence, cursor4/cursor6, updated_ms) plus one
+  record per address (generation, fingerprint,
+  allocated_ms, flags byte reserved for batch 2
+  ownership, domain). Generation bumps on
+  clear/range-change reset, in the same transaction
+  that drops the buckets. A fingerprint mismatch
+  inside a lease transaction fails closed.
+- Group commit bounds: batches of at most 128 leases
+  / 256KiB estimated, 2ms collection window, queue
+  capped at 4096 waiters (duplicates count), one
+  transaction per batch, commit on a blocking thread.
+  Single-flight: concurrent same (domain, family)
+  requests join one lease, including while its batch
+  commits. Every waiter is acked only after
+  apply+fsync; the DNS layer inserts the mapping into
+  its in-memory table and answers only after the ack.
+  Commit failure, queue full, pool exhaustion, and
+  fingerprint mismatch are SERVFAIL with no answer
+  record, never an unpersisted address. The pending
+  fakeip queue and store_fakeip_entry are deleted;
+  dns/rdrc pending flush is unchanged.
+- Cursor never wraps and never reuses an occupied
+  address; a full pool fails instead of evicting the
+  owner. Stated deviation from official wrap-reuse in
+  durable mode (ephemeral no-store mode keeps official
+  wrap behavior); safe recycling is batch 2.
+- Compatibility: official buckets/metadata keep their
+  exact shape, so official/older kernels read mappings
+  and cursors as before; a kernel that drops the
+  unknown fakeip_lease bucket loses only generation/
+  fingerprint/lease records. Pre-lease databases need
+  no up-front migration: load_fakeip stamps lease meta
+  (generation 1, current fingerprint, cursors from
+  official metadata) when ranges match, mappings are
+  adopted untouched, and lease records backfill on
+  first re-lease. Legacy JSON migration path unchanged
+  (stamp_migrated_fakeip then the same load stamp).
+
+Evaluation (registered, not measured; batch 4
+measures on device, no speed claim): group commit
+trades a fixed 2ms window plus one fsync wait on the
+miss path for at most one transaction per 128
+allocations (write amplification and fsync/wakeup
+count ~1/128 of per-query sync commits in a burst,
+identical for an isolated query); hits are unchanged.
+Queue memory is bounded by 4096 waiters x (<=255B
+domain + overhead) ~1.5MiB worst case. Idle kernels
+commit nothing.
+
+Evidence: cache_fakeip_lease tests — 32-way same-
+domain single-flight is one lease/one commit/one
+address; dropped pre-commit batch and injected commit
+failure leave nothing visible and do not consume the
+cursor; 64-lease burst commits atomically with both
+index directions agreeing (load_fakeip check), meta
+generation/fingerprint/cursor persisted; queue fills
+at 4096 and refuses (duplicates included), batch
+drain caps at 128; /30 pool exhaustion fails without
+reuse and the owner keeps its address; legacy
+official-only database is adopted, stamped, and
+backfilled; fingerprint mismatch fails closed and
+the load reset bumps generation; v6 lease + dual
+stack consistency. Box e2e: 64 concurrent allocations
+survive restart with identical addresses; pool
+exhaustion is SERVFAIL with the owner intact. Local
+fmt + clippy clean; tests on GitHub.
+
+Residuals: batch 2 ownership/active-connection
+recycling (flags byte reserved; a lease in flight
+across a clear can still land after it, serialized by
+the commit lock), batch 3 startup recovery barrier
+and corruption handling (generation/fingerprint are
+persisted now; deep-corruption reset still follows
+the cache_file resetDB timing, and a lease-meta
+fingerprint that disagrees while official metadata
+matches fails closed until reset), batch 4 latency/
+power/compatibility measurement. Multiple fakeip
+servers with different ranges share one cursor and
+the first server's fingerprint, as the former metadata
+did. Real-device (Android fsync latency under the 2ms
+window, TUN DNS burst behavior) UNVERIFIED.

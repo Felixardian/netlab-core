@@ -4,15 +4,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// Drop queued fakeip entries (flush/reset/clear paths),
-/// keeping pending count/size accounting exact.
-pub(crate) fn drop_pending_fakeip(state: &mut CacheState) {
-    for ((domain, _), _) in state.pending.fakeip.drain() {
-        state.pending.count -= 1;
-        state.pending.size -= (domain.len() + 16) as i64;
-    }
-}
-
 impl CacheFile {
     // ---- fakeip (experimental/cachefile/fakeip.go) ----
 
@@ -115,11 +106,9 @@ impl CacheFile {
     /// metadata only when ranges were known at migration;
     /// see migrate_legacy_json.
     pub fn load_fakeip(&self) -> (HashMap<String, String>, u32, u128) {
-        // A reused in-process cache (restart/reload) may
-        // still hold queued allocations from the previous
-        // engine; persist them before reading the buckets
-        // back, or the restored table misses them and their
-        // addresses can be reallocated to other domains.
+        // Lease allocations are durable before they are
+        // answered, so there is no queued fakeip state to
+        // persist first; flush only drains dns/rdrc.
         self.flush();
         let mut state = self.state.lock().unwrap();
         let metadata = match state.db.get_path(&[BUCKET_FAKEIP], KEY_FAKEIP_METADATA) {
@@ -141,16 +130,11 @@ impl CacheFile {
             // configured at all; with no fakeip server the
             // buckets are left untouched.
             if state.fakeip_range4.is_some() || state.fakeip_range6.is_some() {
-                drop_pending_fakeip(&mut state);
-                state.fakeip_next4 = 0;
-                state.fakeip_next6 = 0;
                 drop(state);
-                self.mutate(|tx| {
-                    tx.delete_bucket_path(&[BUCKET_FAKEIP])?;
-                    tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN4])?;
-                    tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN6])?;
-                    Ok(())
-                });
+                // One transaction: official buckets and
+                // lease bucket drop together, generation
+                // bumps under the new fingerprint.
+                self.reset_fakeip_storage();
             }
             return (HashMap::new(), 0, 0);
         }
@@ -223,59 +207,13 @@ impl CacheFile {
                 }
             }
         }
-        (map, state.fakeip_next4, state.fakeip_next6)
-    }
-
-    /// Queue one newly allocated mapping for the batched
-    /// flush (pending.go shape, like store_dns_entry).
-    /// Hits never reach here. No formatting, no commit, no
-    /// fsync on the query path: flush() applies the batch
-    /// through put_fakeip + metadata and commits outside
-    /// the state lock. Counters only move forward (wrap
-    /// reuse keeps the high-water mark; load then resets
-    /// the offset into range on the next allocation).
-    pub fn store_fakeip_entry(&self, domain: &str, ip: std::net::IpAddr, next4: u32, next6: u128) {
-        let domain = domain.trim_end_matches('.');
-        let key = (domain.to_string(), ip.is_ipv6());
-        let fakeip_len = {
-            let mut state = self.state.lock().unwrap();
-            state.fakeip_next4 = state.fakeip_next4.max(next4);
-            state.fakeip_next6 = state.fakeip_next6.max(next6);
-            // Batch reserve: size the queue for a full batch
-            // once instead of rehashing through a burst.
-            if state.pending.fakeip.capacity() < FAKEIP_BATCH_ENTRIES {
-                let additional = FAKEIP_BATCH_ENTRIES - state.pending.fakeip.len();
-                state.pending.fakeip.reserve(additional);
-            }
-            // Wrap reuse: this address's previous owner may
-            // still be queued in the same batch. Drop that
-            // entry so batch apply order cannot resurrect it
-            // over the new owner (put_fakeip dedupes against
-            // the persisted buckets at flush).
-            let stale: Vec<(String, bool)> = state
-                .pending
-                .fakeip
-                .iter()
-                .filter(|(queued_key, queued_ip)| **queued_ip == ip && *queued_key != &key)
-                .map(|(queued_key, _)| queued_key.clone())
-                .collect();
-            for stale_key in stale {
-                state.pending.fakeip.remove(&stale_key);
-                state.pending.count -= 1;
-                state.pending.size -= (stale_key.0.len() + 16) as i64;
-            }
-            let added = state.pending.fakeip.insert(key, ip).is_none();
-            if added {
-                self.enqueue_locked(&mut state, true, (domain.len() + 16) as i64);
-            }
-            state.pending.fakeip.len()
-        };
-        // First entry arms the batch window; a full batch
-        // flushes immediately (buffer_size also signals via
-        // enqueue_locked).
-        if fakeip_len == 1 || fakeip_len >= FAKEIP_BATCH_ENTRIES {
-            self.flush_notify.notify_one();
-        }
+        let (next4, next6) = (state.fakeip_next4, state.fakeip_next6);
+        drop(state);
+        // Pre-lease database: stamp generation/fingerprint
+        // /cursors now (mappings adopted untouched), so
+        // lease state exists before the first allocation.
+        self.stamp_lease_meta_if_absent(next4, next6);
+        (map, next4, next6)
     }
 
     /// clash_api fakeip flush (FakeIPReset): drop the three
@@ -284,17 +222,6 @@ impl CacheFile {
     /// official Store.Reset.
     pub fn clear_fakeip(&self) {
         let _flush_guard = self.flush_lock.lock().unwrap();
-        {
-            let mut state = self.state.lock().unwrap();
-            drop_pending_fakeip(&mut state);
-            state.fakeip_next4 = 0;
-            state.fakeip_next6 = 0;
-        }
-        self.mutate(|tx| {
-            tx.delete_bucket_path(&[BUCKET_FAKEIP])?;
-            tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN4])?;
-            tx.delete_bucket_path(&[BUCKET_FAKEIP_DOMAIN6])?;
-            Ok(())
-        });
+        self.reset_fakeip_storage();
     }
 }

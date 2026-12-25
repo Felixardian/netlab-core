@@ -1285,11 +1285,10 @@ async fn clash_group_delay_returns_member_map() {
 
 #[tokio::test]
 async fn fakeip_mappings_survive_concurrent_queries_and_restart() {
-    // Regression: concurrent fakeip allocations queue
-    // incremental entries for the batched flush; every
-    // mapping must survive restart (drop flushes the
-    // batch), with no whole-table snapshot store racing
-    // newer mappings away.
+    // Durable lease batch 1: concurrent fakeip
+    // allocations group-commit and are acked before the
+    // DNS answer; every mapping must survive restart
+    // with the same address (no reallocation, no reuse).
     let dir = temp_dir("fakeip-concurrent");
     let cache_path = dir.join("cache.db");
     let config = format!(
@@ -1335,6 +1334,59 @@ async fn fakeip_mappings_survive_concurrent_queries_and_restart() {
         let resp = engine.dns_exchange(&query, "").await.unwrap();
         assert_eq!(resp.answers[0].ip().unwrap(), ip, "host{i} mapping lost");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn fakeip_lease_pool_exhaustion_is_servfail_without_reuse() {
+    // Durable lease batch 1: a /30 pool has one usable
+    // address. The second domain gets SERVFAIL (rcode 2,
+    // no answer) instead of evicting/reusing the first
+    // owner's address, and the owner keeps resolving.
+    let dir = temp_dir("fakeip-lease-servfail");
+    let cache_path = dir.join("cache.db");
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "dns": {{
+            "servers": [
+              {{"type": "local", "tag": "local"}},
+              {{"type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/30"}}
+            ],
+            "rules": [{{"domain_suffix": "example.com", "server": "fake"}}],
+            "final": "local"
+          }},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "experimental": {{
+            "cache_file": {{"enabled": true, "path": "{}", "cache_id": "test", "store_fakeip": true}}
+          }}
+        }}"#,
+        cache_path.display()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    let resp = engine
+        .dns_exchange(&singbox::dns::Message::query(1, "a.example.com", 1), "")
+        .await
+        .unwrap();
+    assert_eq!(resp.rcode(), 0);
+    assert_eq!(resp.answers[0].ip().unwrap().to_string(), "198.18.0.2");
+    let resp = engine
+        .dns_exchange(&singbox::dns::Message::query(2, "b.example.com", 1), "")
+        .await
+        .unwrap();
+    assert_eq!(resp.rcode(), 2, "pool exhaustion must SERVFAIL");
+    assert!(resp.answers.is_empty());
+    let resp = engine
+        .dns_exchange(&singbox::dns::Message::query(3, "a.example.com", 1), "")
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.answers[0].ip().unwrap().to_string(),
+        "198.18.0.2",
+        "owner evicted by exhausted allocation"
+    );
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

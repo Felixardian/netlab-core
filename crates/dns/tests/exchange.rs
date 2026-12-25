@@ -814,6 +814,7 @@ async fn fakeip_exchange_validation() {
             Some("198.18.0.0/15"),
             None,
         )
+        .await
         .unwrap_err()
         .to_string();
     assert!(
@@ -828,12 +829,14 @@ async fn fakeip_exchange_validation() {
             Some("198.18.0.0/15"),
             None,
         )
+        .await
         .unwrap_err()
         .to_string();
     assert!(err.contains("domain name too long for fakeip"), "{err}");
     let err = engine
         .dns_router()
         .exchange_fakeip(&Message::query(1, "a.fake.test", TYPE_A), None, None)
+        .await
         .unwrap_err()
         .to_string();
     assert!(err.contains("at least one of inet4_range"), "{err}");

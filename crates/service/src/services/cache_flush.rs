@@ -5,7 +5,7 @@
 use super::*;
 
 impl CacheFile {
-    /// pending.go Flush: apply pending dns/rdrc/fakeip
+    /// pending.go Flush: apply pending dns/rdrc
     /// entries in one write transaction, then commit.
     /// The transaction is built under commit+state locks
     /// (only the touched node paths load), the state lock
@@ -42,11 +42,6 @@ impl CacheFile {
             // Visible to load_dns_entry/load_rdrc while the
             // commit applies outside the state lock.
             state.writing = Some(writing.clone());
-            let metadata = if writing.fakeip.is_empty() {
-                None
-            } else {
-                Some(Self::fakeip_metadata_bytes(&state))
-            };
             let mut tx = state.db.begin_write();
             let applied = (|| -> Result<(), String> {
                 for (key, value) in &writing.dns_cache {
@@ -66,12 +61,6 @@ impl CacheFile {
                         &dns_cache_key_bytes(qname, *qtype),
                         &expire.to_be_bytes(),
                     )?;
-                }
-                if let Some(metadata) = &metadata {
-                    for ((domain, _is_v6), ip) in &writing.fakeip {
-                        put_fakeip(&mut tx, *ip, domain)?;
-                    }
-                    tx.put_path(&[BUCKET_FAKEIP], KEY_FAKEIP_METADATA, metadata)?;
                 }
                 Ok(())
             })();
@@ -132,13 +121,6 @@ impl CacheFile {
                 state.pending.rdrc.insert(key, expire);
             }
         }
-        for (key, ip) in writing.fakeip {
-            if !state.pending.fakeip.contains_key(&key) {
-                state.pending.size += (key.0.len() + 16) as i64;
-                state.pending.count += 1;
-                state.pending.fakeip.insert(key, ip);
-            }
-        }
         if was_empty && state.pending.count > 0 && !self.flush_interval.is_zero() {
             self.flush_notify.notify_one();
         }
@@ -174,29 +156,16 @@ impl CacheFile {
                     let Some(cache) = weak.upgrade() else {
                         return;
                     };
-                    let (count, size, fakeip_len) = {
+                    let (count, size) = {
                         let state = cache.state.lock().unwrap();
-                        (
-                            state.pending.count,
-                            state.pending.size,
-                            state.pending.fakeip.len(),
-                        )
+                        (state.pending.count, state.pending.size)
                     };
-                    // Batch window: a full fakeip batch or a
-                    // full buffer flushes now; otherwise wait
-                    // flush_interval when configured, else the
-                    // short fakeip window so allocations land
-                    // promptly without a commit per query.
-                    // dns/rdrc-only pending with no interval
-                    // keeps the former buffer-only behavior.
-                    if count > 0 && size < cache.buffer_size && fakeip_len < FAKEIP_BATCH_ENTRIES {
-                        if !cache.flush_interval.is_zero() {
-                            cache.flush_interval
-                        } else if fakeip_len > 0 {
-                            FAKEIP_BATCH_WINDOW
-                        } else {
-                            Duration::ZERO
-                        }
+                    // A full buffer flushes now; otherwise
+                    // wait flush_interval when configured.
+                    // (FakeIP leases group-commit on their
+                    // own queue, never through pending.)
+                    if count > 0 && size < cache.buffer_size {
+                        cache.flush_interval
                     } else {
                         Duration::ZERO
                     }

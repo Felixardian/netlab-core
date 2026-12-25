@@ -351,11 +351,23 @@ impl adapter::DnsContext for Engine {
         }
     }
 
-    fn cache_store_fakeip_entry(&self, domain: &str, ip: IpAddr, next4: u32, next6: u128) {
-        if let Some(cache_file) = self.cache_file() {
-            if cache_file.store_fakeip {
-                cache_file.store_fakeip_entry(domain, ip, next4, next6);
-            }
-        }
+    fn cache_lease_fakeip<'a>(
+        &'a self,
+        domain: &'a str,
+        qtype: u16,
+        base: u128,
+        prefix: u32,
+        bits: u32,
+    ) -> adapter::BoxFuture<'a, Option<Result<IpAddr, CoreError>>> {
+        let cache_file = self.cache_file().filter(|cache| cache.store_fakeip);
+        let domain = domain.to_string();
+        Box::pin(async move {
+            let cache_file = cache_file?;
+            Some(
+                cache_file
+                    .lease_fakeip(&domain, qtype, base, prefix, bits)
+                    .await,
+            )
+        })
     }
 }
