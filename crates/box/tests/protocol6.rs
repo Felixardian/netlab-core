@@ -904,10 +904,43 @@ async fn capture_hello(fingerprint: &str) -> (Vec<u16>, Vec<u16>) {
         .unwrap()
 }
 
+/// Like capture_hello, but returns None when no ClientHello
+/// arrives (explicit pre-handshake error fingerprints).
+async fn capture_hello_opt(fingerprint: &str) -> Option<(Vec<u16>, Vec<u16>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            if let Some((_, hello)) = read_record(&mut s).await {
+                let _ = tx.send(parse_client_hello(&hello));
+            }
+        }
+    });
+    let mixed = run_config(format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{port},"uuid":"{UUID}",
+            "tls":{{"enabled":true,"server_name":"example.com","insecure":true,
+                    "utls":{{"enabled":true,"fingerprint":"{fingerprint}"}}}}}}"#
+    ))
+    .await;
+    let mut s = TcpStream::connect(("127.0.0.1", mixed)).await.unwrap();
+    s.write_all(&[5, 1, 0]).await.unwrap();
+    let mut r = [0u8; 2];
+    let _ = s.read_exact(&mut r).await;
+    s.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+        .await
+        .unwrap();
+    match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
+        Ok(Ok(hello)) => Some(hello),
+        _ => None,
+    }
+}
+
 #[tokio::test]
 async fn utls_fingerprint_shapes() {
-    // Shape approximation only (see tls13.rs module doc): assert
-    // cipher/extension ordering and GREASE presence per family.
+    // Catalogue shapes (batch 2; per-parrot structure is
+    // asserted in tls utls_structure tests): cipher/
+    // extension ordering and GREASE presence per family.
     let (chrome_ciphers, chrome_exts) = capture_hello("chrome").await;
     assert!(
         chrome_ciphers.iter().any(|c| c & 0x0f0f == 0x0a0a),
@@ -926,8 +959,6 @@ async fn utls_fingerprint_shapes() {
         "edge",
         "safari",
         "ios",
-        "android",
-        "360",
         "qq",
         "random",
         "randomized",
@@ -935,6 +966,16 @@ async fn utls_fingerprint_shapes() {
         let (ciphers, exts) = capture_hello(fp).await;
         assert!(ciphers.contains(&0x1301), "{fp} missing TLS1.3 cipher");
         assert!(exts.contains(&51), "{fp} missing key_share");
+    }
+    // Batch 2: 360/android resolve to parrots no backend
+    // fully expresses; the dial errors explicitly before
+    // any ClientHello byte (error text listing the missing
+    // elements is asserted in tls_dispatch unit tests).
+    for fp in ["android", "360"] {
+        assert!(
+            capture_hello_opt(fp).await.is_none(),
+            "{fp} must not send an approximate ClientHello"
+        );
     }
     // Unknown fingerprint rejected at config time.
     let err = option::parse(
