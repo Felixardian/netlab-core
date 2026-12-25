@@ -25,10 +25,11 @@ requires re-running the inventory against the new tag and updating
 this table in the same commit.
 
 Out of scope by user decision (explicit error, not silently
-accepted): tailcat inbound. (Tailscale/cloudflared were in
-this list until the user overturned the decision on
-2026-12-21; both are implemented, real tailnet/edge
-unverified. SSTP was pending until batch 12; implemented,
+accepted): (none of the former list; tailcat was authorised
+and implemented 2026-12-25, see the tailcat addendum at the
+end. Tailscale/cloudflared were in this list until the user
+overturned the decision on 2026-12-21; both are
+implemented, real tailnet/edge unverified. SSTP was pending until batch 12; implemented,
 field set re-verified against beta.4 option/sstp.go in the
 migration section below.) The ebpf inbound and the
 mitm/http_rewrite/scripts/modules extension were removed
@@ -2128,3 +2129,40 @@ registered TUN residual); outbound-side PrefixedStream
 (http) and proxy-protocol prefix wrappers are not yet
 transparent, so those paths copy; splice on Android
 and all real-device behaviour UNVERIFIED.
+
+## Addendum 2026-12-25 (tailcat inbound+outbound)
+
+User authorised tailcat implementation (previously
+explicit-error by decision). Own-written Rust per official
+v1.15.0-beta.4 semantics (`option/tailcat.go`,
+`protocol/tailscale/tailcat_{inbound,outbound,node,derp,
+disco,key}.go` read for behaviour/wire format, no code
+copied): `crates/endpoint/src/tailcat/` (node, DERP client,
+meow admission with users allowlist, disco CallMeMaybe +
+ping/pong direct path with DERP fallback, WireGuard via
+gotatun on the generic inner stack, NAT64 64:ff9b::/96,
+own-address ::1 rewrite, DERP map fetch with
+Tailcat-Mode/ETag/1h cache/stale fallback through
+http_client, derp_region XOR derp_servers exclusivity with
+the beta.5 generic entry shape). Engine wiring: inbound
+start (synchronous region resolve), lazy outbound node
+(first dial waits <=10s for meow pong, teardown+retry on
+failure), IPOnly route promotion, DERP service
+verify_client_inbound admission from tailcat users keys.
+All 20 official inbound types now implemented; cloudflared
+already was (README status corrected in the same pass).
+
+Evidence layers: parse/validation unit tests
+(`crates/option/src/top.rs`), key/address/meow/disco/STUN
+unit tests (`crates/endpoint/src/tailcat/mod.rs`), CI
+loopback two nodes through the own DERP service
+(`crates/box/tests/tailcat.rs`: TCP echo via NAT64, UDP
+echo, own-address rewrite, allowlist rejection). NOT
+verified: real tailcat.dev DERP map/region, real NAT
+direct path (endpoint gathering is interface addresses +
+STUN reflexive only; no port mapping), official-binary
+interop, real device. Residuals: outbound idle teardown
+has no engine hook yet (node kept process-lifetime;
+close_idle implemented unwired), DialerOptions socket
+fields not applied to DERP/disco sockets (detour +
+domain_resolver honored).

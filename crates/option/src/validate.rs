@@ -102,6 +102,15 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             problems.push(format!("{what} references unknown outbound: {tag}"));
         }
     };
+    // Tailcat inbound DialerOptions.detour is an outbound
+    // reference (tailcat_inbound.go References).
+    for inbound in &options.inbounds {
+        if let InboundKind::Tailcat(options) = &inbound.kind {
+            if let Some(detour) = &options.detour {
+                check_ref(detour, "detour", problems);
+            }
+        }
+    }
     for endpoint in &options.endpoints {
         if let Some(detour) = endpoint.detour() {
             check_ref(detour, "detour", problems);

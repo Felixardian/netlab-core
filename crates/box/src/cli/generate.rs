@@ -19,34 +19,9 @@ fn b64_raw_url(data: &[u8]) -> String {
         .to_string()
 }
 
-fn clamp_curve25519(key: &mut [u8]) {
-    key[0] &= 248;
-    key[31] = (key[31] & 127) | 64;
-}
-
 fn x25519_public(private: &[u8]) -> [u8; 32] {
     let secret = x25519_dalek::StaticSecret::from(<[u8; 32]>::try_from(private).unwrap());
     *x25519_dalek::PublicKey::from(&secret).as_bytes()
-}
-
-/// tailcat_key.go TailcatDiscoPrivateKey: HMAC-SHA256(private,
-/// label), clamped.
-fn tailcat_disco_private_key(private: &[u8]) -> Vec<u8> {
-    use sha2::Digest as _;
-    let mut key_block = [0u8; 64];
-    key_block[..private.len()].copy_from_slice(private);
-    let inner_pad: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
-    let outer_pad: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
-    let mut inner = sha2::Sha256::new();
-    inner.update(&inner_pad);
-    inner.update(b"github.com/tailscale/tailcat disco key v1");
-    let inner_hash = inner.finalize();
-    let mut outer = sha2::Sha256::new();
-    outer.update(&outer_pad);
-    outer.update(inner_hash);
-    let mut disco = outer.finalize().to_vec();
-    clamp_curve25519(&mut disco);
-    disco
 }
 
 fn pem_encode(kind: &str, der: &[u8]) -> String {
@@ -233,20 +208,18 @@ pub(super) fn cmd_generate(args: &[String]) -> ExitCode {
             if args.len() > 1 {
                 return usage_err("generate tailcat-keypair");
             }
-            let mut private = random_bytes(32);
-            clamp_curve25519(&mut private);
-            let public = x25519_public(&private);
-            let disco_private = tailcat_disco_private_key(&private);
-            let disco_public = x25519_public(&disco_private);
+            // Shared with the runtime node
+            // (endpoint::tailcat key/address derivation).
+            let private = endpoint::tailcat::generate_private_key();
+            let public = endpoint::tailcat::public_key(&private);
+            let disco_private = endpoint::tailcat::disco_private_key(&private);
+            let disco_public = endpoint::tailcat::public_key(&disco_private);
             let preshared = random_bytes(32);
-            let mut address = [0u8; 16];
-            address[..6].copy_from_slice(&[0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]);
-            address[6..].copy_from_slice(&public[..10]);
             println!("PrivateKey: {}", b64_std(&private));
             println!("PublicKey: {}", b64_std(&public));
             println!("DiscoKey: {}", b64_std(&disco_public));
             println!("PreSharedKey: {}", b64_std(&preshared));
-            println!("Address: {}", std::net::Ipv6Addr::from(address));
+            println!("Address: {}", endpoint::tailcat::address_for_key(&public));
             ExitCode::SUCCESS
         }
         "pinsha256" => {

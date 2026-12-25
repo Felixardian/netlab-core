@@ -47,8 +47,9 @@ Runtime deviations: duration fields accept d/w/y beyond Go
 units (client configs use e.g. update_interval "10d"). DNS
 failure negative-cache/detour breaker and warn rate limiting
 were removed 2026-12-19 for official parity (stage-1 D11/L3).
-Platform/decision items: cloudflared/tailcat/dns dhcp/mdns
-explicit errors; ebpf inbound removed 2026-12-20 (explicit
+Platform/decision items: dns dhcp/mdns explicit errors;
+cloudflared + tailcat implemented (tailcat loopback via own
+DERP service; real DERP/NAT/official interop unverified); ebpf inbound removed 2026-12-20 (explicit
 parse error, deliberate deviation); tailscale
 not for now (user decision 2026-12-17, tailscale-rs Android
 unsupported/unaudited). Done since first inventory:

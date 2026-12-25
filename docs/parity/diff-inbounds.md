@@ -144,7 +144,7 @@
 |差异及影响|三类配置不可用，但显式报错非静默|
 |测试/复现方法|`{"inbounds":[{"type":"cloudflared","token":"<token>"}]}` 预期官方启动、Rust unimplemented 报错|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P2；保留/暂缓（用户决定 ebpf/cloudflared 先不要，tailcat 随 tailscale；c1c7c28 仅补字段校验）|
+|修复优先级/处理决定|P2；cloudflared 已实现，tailcat 2026-12-25 用户授权后已实现（见 parity README tailcat addendum），ebpf 删除决定不变|
 
 ### IN-13 UDP 默认监听 0.0.0.0 vs 官方 127.0.0.1，暴露面扩大
 |字段|内容|

@@ -110,13 +110,14 @@ implementing crate; the summary below must not run ahead of code.
 | tun | done | host packet channel + flow dispatcher (self-written TCP engine), DNS hijack, Linux auto_route/auto_redirect; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all (see docs/TUN.md) |
 | redirect | done | SO_ORIGINAL_DST (Linux/Android; other platforms explicit error) |
 | tproxy | done | IP_TRANSPARENT TCP + UDP origdst/write-back (Linux/Android, needs CAP_NET_ADMIN) |
-| cloudflared | error | modeled, startup error |
-| tailcat | error | modeled, startup error |
+| cloudflared | done | token tunnel (QUIC/HTTP2 edge, ingress pushed by Cloudflare) |
+| tailcat | done | DERP rendezvous + meow users allowlist, disco direct path, WireGuard, NAT64; real DERP/NAT/official interop unverified (loopback via own DERP service) |
 | hysteria | done | v1 server: control-stream auth, TCP, UDP sessions, XPlus obfs; Brutal CC not ported (rates exchanged only) |
 | snell | done | v5 (obfs none/http) + v6 shaped (default) / unshaped / unsafe-raw server, multi-user userkey + psk (psk+shaped/unsafe-raw explicit parse error), UDP, reuse |
 | ebpf (SBR) | removed | deleted 2026-12-20; explicit parse error (deliberate deviation: official/SBR has this type) |
 
-Inbound detour injection with loop detection, route sniff action
+All 20 official inbound types are implemented (ebpf removed
+by decision, below). Inbound detour injection with loop detection, route sniff action
 (TLS SNI/HTTP Host/SSH/DNS stream; QUIC/STUN/DTLS/NTP packet) and
 route-options override are implemented.
 
@@ -149,6 +150,7 @@ route-options override are implemented.
 | pass (SBR) | done | |
 | loadbalance (SBR) | done | health checks + round-robin/consistent-hashing/sticky-sessions (FNV-1a hash + built-in suffix table deviations) |
 | cns (SBR) | done | tcp+udp |
+| tailcat | done | lazy node, meow wait, IPOnly, NAT64 tcp+udp; idle teardown hook pending, real DERP/NAT/official interop unverified |
 
 Transports ws (early data)/httpupgrade/grpc/http/quic/xhttp
 (HTTP/1.1 + HTTP/2 + HTTP/3 client and server with
@@ -187,7 +189,7 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 | api | done | gRPC-Web + native gRPC (h2) unary and Subscribe* server streaming + grpc-websockets bridge + dashboard download/static + CORS + Bearer; configured-endpoint status subscribes and bidi/test streams (tailscale ssh/taildrop send, usb provide, network-quality/STUN tests) error Unimplemented |
 | resolved | done | DNS listener UDP+TCP; D-Bus registration not ported |
 | ssm-api | done | user CRUD + traffic stats, cache_path persistence |
-| derp | done | frame relay, naclbox, verify_client_key/url admission, STUN, mesh_with dial-out; verify_client_endpoint/inbound error |
+| derp | done | frame relay, naclbox, verify_client_key/url/endpoint/inbound (tailcat users) admission, STUN, mesh_with dial-out |
 | hysteria-realm | done | register/heartbeat/SSE/connect over HTTP/1.1 |
 | oom-killer | done | /proc pressure modes, closes tracked connections |
 | usbip-server / usbip-client | done | devlist/import wire protocol + sysfs; URB forwarding/VHCI not ported (import returns DeviceError) |
@@ -312,9 +314,8 @@ deviation — nothing is silently accepted, narrowed, or
 faked. Reasons are technical/ecosystem, not TODOs that a
 config can work around:
 
-- Decisions / platform: tailscale + tailcat + cloudflared
-  (official embeds Go tsnet / cloudflared; no Rust
-  equivalent; user decision 2026-12-17 for tailscale),
+- Decisions / platform: tailscale endpoint tsnet sidecar
+  limits (see endpoint row),
   tailscale certificate provider, bridge off Linux
   (darwin pf / Windows WinDivert / Android platform session
   not ported; Linux L3 backend done), `set_system_proxy`

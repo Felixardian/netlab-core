@@ -50,7 +50,7 @@
 |差异及影响|tailcat 配置不可用；wireguard/dns 旧配置报错文案不给迁移指引。|
 |测试/复现方法|分别配 `{"type":"wireguard","tag":"w"}`、`{"type":"dns","tag":"d"}`、`{"type":"tailcat","tag":"t","server_public_key":"x","server_disco_key":"y"}` 对比报错文案与可启动性。|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P2；已销项（`c1c7c28`：dns/wireguard 官方移除文案、未知类型官方文案；`9d39a20`+`155a7ef` 收尾，CI/Interop 双绿）；tailcat 运行时仍显式 Unimplemented（用户先不要，保留）。|
+|修复优先级/处理决定|P2；已销项（`c1c7c28`：dns/wireguard 官方移除文案、未知类型官方文案；`9d39a20`+`155a7ef` 收尾，CI/Interop 双绿）；tailcat 运行时 2026-12-25 用户授权后已实现（见 parity README tailcat addendum；真实 DERP/NAT/官方互通未验证）。|
 
 ### OUT-02 bridge domain_resolver 缺失
 |字段|内容|
