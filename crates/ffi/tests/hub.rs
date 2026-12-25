@@ -144,17 +144,18 @@ fn hub_hello_and_protocol_errors() {
         .iter()
         .map(|m| m.as_str().unwrap())
         .collect();
-    // 89 former sbffi_* functions + 10 hub-native methods
+    // 89 former sbffi_* functions + 11 hub-native methods
     // (core.hello, events.watch/unwatch, tun.adoptFd,
     // tun.releaseFd, service.logs, service.fetchViaOutbound,
     // service.fetchRouted, service.memoryStats,
-    // service.clearMemoryCaches).
-    assert_eq!(methods.len(), 99, "{methods:?}");
+    // service.clearMemoryCaches, service.trimMemory).
+    assert_eq!(methods.len(), 100, "{methods:?}");
     for expected in [
         "service.create",
         "service.fetchRouted",
         "service.memoryStats",
         "service.clearMemoryCaches",
+        "service.trimMemory",
         "service.fetchViaOutbound",
         "service.urlTest",
         "ui.addConfigNodes",
