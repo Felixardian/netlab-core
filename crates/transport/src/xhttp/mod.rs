@@ -70,7 +70,19 @@
 //! buffer (default 30, upload_queue.go), sc_stream_up_server_secs
 //! drives periodic X padding on the stream-up response
 //! (default 20-80s, server.go handleStreamUp),
-//! server_max_header_bytes caps request heads. user_agent
+//! server_max_header_bytes caps request heads.
+//!
+//! Backpressure (detail batch 1): every h2 send waits for
+//! flow-control capacity (crate::h2_send_data) and receive
+//! capacity is released only after the sink consumes, so a
+//! slow peer/app throttles through the window instead of
+//! queueing inside the h2 crate; the h2 server uses the
+//! shared inbound builder (stream 4 MiB / connection 16 MiB
+//! windows, 250 concurrent streams); session upload queueing
+//! is byte-budgeted (1 MiB) rather than item-counted; the h3
+//! client pins QUIC windows to the shared bounded defaults
+//! (stream 6 MiB / connection 15 MiB) instead of quinn's
+//! unbounded connection window. user_agent
 //! browser names (and the no-UA default) expand to the full
 //! masquerade header set (browser.go tryDefaultHeadersWith,
 //! fetch variant) with date-extrapolated versions.

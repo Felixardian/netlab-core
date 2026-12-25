@@ -21,8 +21,76 @@ use super::*;
 // unbound sessions after 30s; ours are always bound, so an
 // activity TTL is the deviation that bounds the leak).
 
+/// Per-session upload byte budget: bytes queued between the
+/// upload legs (stream-up body / packet-up delivery) and the
+/// handler bridge. The old channel bounded only the item
+/// count (64), so packet-up posts of up to
+/// sc_max_each_post_bytes (default 1_000_000) could queue
+/// ~64 MiB per session behind a slow handler. 1 MiB admits
+/// one maximum-size post; senders wait for budget (true
+/// backpressure into the h2/h3/h1 body pump and, for
+/// packet-up, into the POST response), never drop.
+pub(crate) const UPLOAD_BYTE_BUDGET: usize = 1024 * 1024;
+
+/// Upload sender with a byte budget (see UPLOAD_BYTE_BUDGET).
+/// The permit rides with the queued chunk and is released by
+/// the receiver after the chunk is written to the bridge, so
+/// queued + in-write bytes never exceed the budget (a single
+/// chunk larger than the budget takes the whole budget and
+/// is bounded by its own protocol cap).
+#[derive(Clone)]
+pub(crate) struct UploadTx {
+    tx: tokio::sync::mpsc::Sender<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>,
+    budget: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl UploadTx {
+    pub(crate) async fn send(&self, data: Vec<u8>) -> Result<(), ()> {
+        let permits = data.len().clamp(1, UPLOAD_BYTE_BUDGET) as u32;
+        let permit = self
+            .budget
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| ())?;
+        self.tx.send((data, permit)).await.map_err(|_| ())
+    }
+}
+
+pub(crate) type UploadRx =
+    tokio::sync::mpsc::Receiver<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>;
+
+/// Byte-budgeted upload channel; the 64-item cap stays as a
+/// secondary bound for many small chunks.
+pub(crate) fn upload_channel() -> (UploadTx, UploadRx) {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    (
+        UploadTx {
+            tx,
+            budget: std::sync::Arc::new(tokio::sync::Semaphore::new(UPLOAD_BYTE_BUDGET)),
+        },
+        rx,
+    )
+}
+
+/// Drain an upload channel into the handler bridge, holding
+/// each chunk's budget permit until the write completes.
+pub(crate) fn spawn_upload_drain(
+    mut upload_rx: UploadRx,
+    mut bridge_wr: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) {
+    runtime::spawn_scoped(async move {
+        while let Some((data, _permit)) = upload_rx.recv().await {
+            if bridge_wr.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = bridge_wr.shutdown().await;
+    });
+}
+
 pub(crate) struct XHttpSession {
-    pub(crate) upload_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pub(crate) upload_tx: UploadTx,
     pub(crate) seq: std::sync::Mutex<(u64, std::collections::BTreeMap<u64, Vec<u8>>)>,
     /// sc_max_buffered_posts (config.go default 30).
     pub(crate) max_buffered_posts: usize,
@@ -389,16 +457,9 @@ pub(crate) fn register_session(
         }
     }
     let (app, bridge) = tokio::io::duplex(64 * 1024);
-    let (bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
-    let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    runtime::spawn_scoped(async move {
-        while let Some(data) = upload_rx.recv().await {
-            if bridge_wr.write_all(&data).await.is_err() {
-                break;
-            }
-        }
-        let _ = bridge_wr.shutdown().await;
-    });
+    let (bridge_rd, bridge_wr) = tokio::io::split(bridge);
+    let (upload_tx, upload_rx) = upload_channel();
+    spawn_upload_drain(upload_rx, bridge_wr);
     xhttp_sessions().lock().unwrap().insert(
         key.to_string(),
         std::sync::Arc::new(XHttpSession {
@@ -777,22 +838,15 @@ pub(crate) async fn xhttp_serve_h1(
         let Some(session_id) = session else {
             // stream-one: chunked up + chunked down on one request.
             let (app, bridge) = tokio::io::duplex(64 * 1024);
-            let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
+            let (mut bridge_rd, bridge_wr) = tokio::io::split(bridge);
             let handler = handler.clone();
             runtime::spawn_scoped(async move {
                 handler(Box::pin(app), None).await;
             });
             stream.write_all(download_head(options).as_bytes()).await?;
             let (mut rd, mut wr) = tokio::io::split(stream);
-            let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-            runtime::spawn_scoped(async move {
-                while let Some(data) = upload_rx.recv().await {
-                    if bridge_wr.write_all(&data).await.is_err() {
-                        break;
-                    }
-                }
-                let _ = bridge_wr.shutdown().await;
-            });
+            let (upload_tx, upload_rx) = upload_channel();
+            spawn_upload_drain(upload_rx, bridge_wr);
             let upload = async {
                 pump_body(&mut rd, &headers, leftover, move |data| {
                     let upload_tx = upload_tx.clone();
@@ -942,7 +996,17 @@ pub(crate) async fn xhttp_serve_h2(
     handler: crate::stream::H2StreamHandler,
     scope: &str,
 ) -> Result<(), CoreError> {
-    let mut builder = h2::server::Builder::new();
+    // Shared inbound h2 builder: receive windows stream
+    // 4 MiB / connection 16 MiB and the 250 concurrent-stream
+    // cap (Go x/net/http2 server default), instead of the h2
+    // crate's bare defaults (64 KiB window, unlimited
+    // streams — one connection could spawn unbounded handler
+    // tasks). The connection window bounds total in-flight
+    // upload buffering per connection; capacity is released
+    // only after the sink consumes (pump_body_h2), so the
+    // larger stream window is not a buffering promise beyond
+    // the connection cap.
+    let mut builder = crate::h2_server_builder();
     if options.server_max_header_bytes > 0 {
         // Explicit cap only: the 8192 default is Go
         // http.Server MaxHeaderBytes (HTTP/1.1); Go's h2
@@ -993,17 +1057,23 @@ pub(crate) fn h2_respond_download(
     respond.send_response(response, false).ok()
 }
 
-/// Pump an h2 request body into a sink closure.
+/// Pump an h2 request body into a sink closure. Capacity is
+/// released only after the sink consumes the chunk (the sink
+/// waits on the session byte budget), so a slow handler
+/// throttles the uploading peer through the flow-control
+/// window instead of letting the h2 crate buffer DATA
+/// without bound behind an already-replenished window.
 pub(crate) async fn pump_body_h2<F, Fut>(mut recv_stream: h2::RecvStream, mut sink: F)
 where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: Future<Output = bool>,
 {
     while let Some(Ok(data)) = recv_stream.data().await {
-        let _ = recv_stream.flow_control().release_capacity(data.len());
+        let len = data.len();
         if !sink(data.to_vec()).await {
             return;
         }
+        let _ = recv_stream.flow_control().release_capacity(len);
     }
 }
 
@@ -1073,9 +1143,14 @@ pub(crate) async fn xhttp_handle_h2_request(
             match bridge_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if send_stream
-                        .send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false)
-                        .is_err()
+                    // Capacity-waiting send: bare send_data
+                    // queues beyond the peer window without
+                    // bound behind a slow download consumer.
+                    if !crate::h2_send_data(
+                        &mut send_stream,
+                        bytes::Bytes::copy_from_slice(&buf[..n]),
+                    )
+                    .await
                     {
                         break;
                     }
@@ -1092,7 +1167,7 @@ pub(crate) async fn xhttp_handle_h2_request(
         // stream-one: DATA frames up + DATA frames down on one
         // h2 stream.
         let (app, bridge) = tokio::io::duplex(64 * 1024);
-        let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
+        let (mut bridge_rd, bridge_wr) = tokio::io::split(bridge);
         let handler = handler.clone();
         runtime::spawn_scoped(async move {
             handler(Box::pin(app), None).await;
@@ -1100,15 +1175,8 @@ pub(crate) async fn xhttp_handle_h2_request(
         let Some(mut send_stream) = h2_respond_download(&mut respond, options) else {
             return;
         };
-        let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        runtime::spawn_scoped(async move {
-            while let Some(data) = upload_rx.recv().await {
-                if bridge_wr.write_all(&data).await.is_err() {
-                    break;
-                }
-            }
-            let _ = bridge_wr.shutdown().await;
-        });
+        let (upload_tx, upload_rx) = upload_channel();
+        spawn_upload_drain(upload_rx, bridge_wr);
         let upload = async {
             pump_body_h2(body, move |data| {
                 let upload_tx = upload_tx.clone();
@@ -1122,9 +1190,11 @@ pub(crate) async fn xhttp_handle_h2_request(
                 match bridge_rd.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if send_stream
-                            .send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false)
-                            .is_err()
+                        if !crate::h2_send_data(
+                            &mut send_stream,
+                            bytes::Bytes::copy_from_slice(&buf[..n]),
+                        )
+                        .await
                         {
                             break;
                         }
@@ -1203,13 +1273,18 @@ pub(crate) async fn xhttp_handle_h2_request(
     if let Some(data) = placed_data {
         let _ = session_state.upload_tx.send(data).await;
     }
-    let send_stream = std::sync::Arc::new(std::sync::Mutex::new(send_stream));
+    // tokio Mutex: the padding send waits for flow-control
+    // capacity like every other h2 send (a window-closed peer
+    // must not accumulate queued padding); aborting the task
+    // after the upload ends releases the lock for the final
+    // empty DATA frame.
+    let send_stream = std::sync::Arc::new(tokio::sync::Mutex::new(send_stream));
     let padding_task = stream_up_padding(options, &headers).map(|(range, padding_len)| {
         let send_stream = send_stream.clone();
         runtime::spawn_scoped(async move {
             loop {
                 let chunk = bytes::Bytes::from(vec![b'X'; padding_len]);
-                if send_stream.lock().unwrap().send_data(chunk, false).is_err() {
+                if !crate::h2_send_data(&mut *send_stream.lock().await, chunk).await {
                     return;
                 }
                 tokio::time::sleep(stream_up_interval(range)).await;
@@ -1227,7 +1302,7 @@ pub(crate) async fn xhttp_handle_h2_request(
     }
     let _ = send_stream
         .lock()
-        .unwrap()
+        .await
         .send_data(bytes::Bytes::new(), true);
 }
 
@@ -1393,7 +1468,7 @@ pub(crate) async fn xhttp_handle_h3_request(
     let Some(session_id) = session else {
         // stream-one: DATA frames up + down on one h3 stream.
         let (app, bridge) = tokio::io::duplex(64 * 1024);
-        let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
+        let (mut bridge_rd, bridge_wr) = tokio::io::split(bridge);
         let handler = handler.clone();
         runtime::spawn_scoped(async move {
             handler(Box::pin(app), None).await;
@@ -1401,15 +1476,8 @@ pub(crate) async fn xhttp_handle_h3_request(
         if !h3_respond_download(&mut send, options).await {
             return;
         }
-        let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        runtime::spawn_scoped(async move {
-            while let Some(data) = upload_rx.recv().await {
-                if bridge_wr.write_all(&data).await.is_err() {
-                    break;
-                }
-            }
-            let _ = bridge_wr.shutdown().await;
-        });
+        let (upload_tx, upload_rx) = upload_channel();
+        spawn_upload_drain(upload_rx, bridge_wr);
         let upload = async {
             pump_body_h3(recv, move |data| {
                 let upload_tx = upload_tx.clone();
@@ -1525,4 +1593,105 @@ pub(crate) async fn xhttp_handle_h3_request(
         task.abort();
     }
     let _ = send.lock().await.finish().await;
+}
+
+#[cfg(test)]
+mod backpressure_tests {
+    use super::*;
+
+    /// Byte budget: two 600 KiB chunks cannot both queue
+    /// behind a stalled bridge (budget 1 MiB); the second
+    /// sender waits until the first chunk is consumed, then
+    /// proceeds — bounded queueing, no drop. The old
+    /// 64-item channel admitted both (and 62 more).
+    #[tokio::test]
+    async fn upload_byte_budget_waits_and_recovers() {
+        let (tx, mut rx) = upload_channel();
+        tx.send(vec![1u8; 600 * 1024]).await.expect("first fits");
+        let tx2 = tx.clone();
+        let second = tokio::spawn(async move { tx2.send(vec![2u8; 600 * 1024]).await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!second.is_finished(), "second chunk must wait for budget");
+        let (data, permit) = rx.recv().await.expect("first chunk");
+        assert_eq!(data.len(), 600 * 1024);
+        drop(permit);
+        tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("second recovers")
+            .expect("task")
+            .expect("send");
+        let (data, _permit) = rx.recv().await.expect("second chunk");
+        assert_eq!(data.len(), 600 * 1024);
+        assert!(data.iter().all(|b| *b == 2));
+    }
+
+    /// Concurrent-stream cap: the h2 server advertises
+    /// max_concurrent_streams=250 (shared inbound builder).
+    /// 250 held stream-one requests get response heads; the
+    /// 251st is held by flow control until one stream ends,
+    /// then it is admitted. With the old bare builder
+    /// (unlimited) all 251 answered immediately.
+    #[tokio::test]
+    async fn h2_server_concurrent_stream_cap() {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let options = XHttpOptions::default();
+        let handler: crate::stream::H2StreamHandler = std::sync::Arc::new(|stream, _| {
+            Box::pin(async move {
+                let mut stream = stream;
+                let mut buf = Vec::new();
+                let _ = stream.read_to_end(&mut buf).await;
+            })
+        });
+        tokio::spawn(async move {
+            let _ = xhttp_serve_h2(Box::pin(server_io), &options, handler, "test-cap").await;
+        });
+        let (mut send_request, connection) = crate::h2_client_builder()
+            .handshake(client_io)
+            .await
+            .expect("client handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let padding = "X".repeat(100);
+        let mut send_streams = Vec::new();
+        let mut responses = Vec::new();
+        for _ in 0..251 {
+            let request = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(format!("https://example.com/?x_padding={padding}"))
+                .body(())
+                .unwrap();
+            // No ready(): send_request queues beyond the
+            // advertised limit inside the h2 client, which is
+            // exactly the admission control under test.
+            let (response, send_stream) = send_request
+                .send_request(request, false)
+                .expect("send_request");
+            responses.push(response);
+            send_streams.push(send_stream);
+        }
+        // First 250 answer; the 251st waits.
+        for response in responses.iter_mut().take(250) {
+            let response = tokio::time::timeout(std::time::Duration::from_secs(10), response)
+                .await
+                .expect("within cap answers")
+                .expect("response");
+            assert!(response.status().is_success());
+        }
+        let mut last = responses.into_iter().nth(250).expect("251st");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(400), &mut last)
+                .await
+                .is_err(),
+            "251st stream must wait for a slot"
+        );
+        // End one stream: handler sees EOF, server ends the
+        // download side, the slot frees, 251st is admitted.
+        let _ = send_streams[0].send_data(bytes::Bytes::new(), true);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), last)
+            .await
+            .expect("251st admitted after slot frees")
+            .expect("response");
+        assert!(response.status().is_success());
+    }
 }

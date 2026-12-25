@@ -80,6 +80,30 @@ pub enum XHttpDialed {
     H3(H3Client),
 }
 
+/// QUIC transport config for the xhttp h3 client: flow-control
+/// windows pinned to the shared quic defaults (stream 6 MiB /
+/// connection 15 MiB, the static equivalent of quic-go's
+/// auto-tuning ceilings used by the other QUIC paths) instead
+/// of quinn's defaults (stream 1.25 MiB, connection window
+/// unbounded, send buffer 10 MiB). The connection cap is what
+/// bounds total receive buffering when the app consumer is
+/// slow; `send_window` bounds locally buffered unacked upload
+/// bytes per stream, so `send_data().await` backpressures the
+/// duplex bridge instead of queueing. Concurrent-stream caps
+/// stay at quinn's 100/100, now explicit.
+pub(crate) fn xhttp_h3_transport_config() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(
+        quinn::VarInt::from_u64(quic::DEFAULT_STREAM_RECEIVE_WINDOW).unwrap(),
+    );
+    transport
+        .receive_window(quinn::VarInt::from_u64(quic::DEFAULT_CONNECTION_RECEIVE_WINDOW).unwrap());
+    transport.send_window(quic::DEFAULT_STREAM_RECEIVE_WINDOW);
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(100).unwrap());
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u64(100).unwrap());
+    transport
+}
+
 /// Dial one HTTP/3 connection (h3.go buildH3Transport): QUIC
 /// over a protected UDP socket, or over the detour packet
 /// connection when given. `options` supplies
@@ -106,9 +130,12 @@ pub async fn xhttp_h3_dial(
         quinn::crypto::rustls::QuicClientConfig::try_from(config)
             .map_err(|e| msg(format!("xhttp h3 tls: {e}")))?,
     ));
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = xhttp_h3_transport_config();
     // const.go ConnIdleTimeout. quic-go MaxIncomingStreams -1
-    // (no peer stream limit); quinn defaults stand here.
+    // (no peer stream limit); the explicit concurrent-stream
+    // caps in xhttp_h3_transport_config are the bounded
+    // equivalent (h3 needs only the server's uni control /
+    // QPACK streams inbound).
     transport.max_idle_timeout(Some(
         quinn::IdleTimeout::try_from(std::time::Duration::from_secs(300))
             .map_err(|_| msg("xhttp h3 idle timeout"))?,
@@ -434,23 +461,37 @@ pub(crate) async fn h2_send_request(
     Ok((response, send_stream))
 }
 
-/// Pump an h2 response body into app writes, releasing flow
-/// control capacity as data is consumed.
+/// Pump an h2 response body into app writes. Flow-control
+/// capacity is released only after the chunk is written into
+/// the bounded duplex bridge: releasing on receipt (the old
+/// behavior) replenished the peer's window before the app
+/// consumed anything, so a slow consumer let the h2 crate
+/// buffer DATA without bound. Now in-flight buffering is
+/// capped by the receive window (stream 4 MiB / connection
+/// 16 MiB) plus one chunk plus the 64 KiB duplex, and a slow
+/// app throttles the peer through the window.
 pub(crate) async fn pump_download_h2(
     mut recv_stream: h2::RecvStream,
     mut app_wr: tokio::io::WriteHalf<tokio::io::DuplexStream>,
 ) {
     while let Some(Ok(data)) = recv_stream.data().await {
-        let _ = recv_stream.flow_control().release_capacity(data.len());
+        let len = data.len();
         if app_wr.write_all(&data).await.is_err() {
             return;
         }
+        let _ = recv_stream.flow_control().release_capacity(len);
     }
     let _ = app_wr.shutdown().await;
 }
 
 /// Pump app writes into an h2 request body (stream-one /
 /// stream-up upload leg), ending the stream at app EOF.
+/// Sends wait for flow-control capacity (`crate::h2_send_data`):
+/// bare `send_data` queues beyond the peer window inside the
+/// h2 crate without bound, so a fast local writer against a
+/// slow / window-closed peer grew memory instead of
+/// backpressuring the duplex bridge (Go's http2 transport
+/// blocks the body reader the same way).
 pub(crate) fn spawn_upload_h2(
     mut app_rd: tokio::io::ReadHalf<tokio::io::DuplexStream>,
     mut send_stream: h2::SendStream<bytes::Bytes>,
@@ -461,9 +502,11 @@ pub(crate) fn spawn_upload_h2(
             match app_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if send_stream
-                        .send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false)
-                        .is_err()
+                    if !crate::h2_send_data(
+                        &mut send_stream,
+                        bytes::Bytes::copy_from_slice(&buf[..n]),
+                    )
+                    .await
                     {
                         return;
                     }
@@ -1106,10 +1149,24 @@ where
                                             failed.set(true);
                                             return;
                                         };
+                                        // Capacity-waiting send: the
+                                        // POST body (up to
+                                        // sc_max_each_post_bytes)
+                                        // must not queue beyond the
+                                        // peer window; the parallel
+                                        // semaphore slot is held
+                                        // while waiting, which is
+                                        // what backpressures the
+                                        // upload read loop.
                                         if !body.is_empty()
-                                            && send_stream
-                                                .send_data(bytes::Bytes::from(body), true)
-                                                .is_err()
+                                            && (!crate::h2_send_data(
+                                                &mut send_stream,
+                                                bytes::Bytes::from(body),
+                                            )
+                                            .await
+                                                || send_stream
+                                                    .send_data(bytes::Bytes::new(), true)
+                                                    .is_err())
                                         {
                                             failed.set(true);
                                             return;
@@ -1246,4 +1303,218 @@ where
         });
     }
     Ok(Box::pin(app))
+}
+
+#[cfg(test)]
+mod backpressure_tests {
+    use super::*;
+
+    /// h2 pair over an in-memory duplex with a tiny server
+    /// receive window, so flow-control exhaustion is reached
+    /// with a modest payload.
+    async fn h2_pair_tiny_window(
+        window: u32,
+    ) -> (
+        h2::client::SendRequest<bytes::Bytes>,
+        tokio::sync::mpsc::Receiver<(
+            http::Request<h2::RecvStream>,
+            h2::server::SendResponse<bytes::Bytes>,
+        )>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut server_builder = h2::server::Builder::new();
+        server_builder.initial_window_size(window);
+        server_builder.initial_connection_window_size(window);
+        let server = tokio::spawn(async move { server_builder.handshake(server_io).await });
+        let (send_request, connection) = crate::h2_client_builder()
+            .handshake(client_io)
+            .await
+            .expect("client handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut connection = server
+            .await
+            .expect("server task")
+            .expect("server handshake");
+        // The accept loop drives the h2 connection (flushes
+        // frames, processes WINDOW_UPDATE); without it a
+        // capacity-waiting sender stalls forever.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Some(Ok(stream)) = connection.accept().await {
+                if tx.send(stream).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (send_request, rx)
+    }
+
+    fn request() -> http::Request<()> {
+        http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.com/xh")
+            .body(())
+            .unwrap()
+    }
+
+    /// Slow consumer / window exhaustion: the server accepts
+    /// the stream but does not read the body, so its 16 KiB
+    /// window closes. The upload pump must stop pulling from
+    /// the app duplex (writer stays blocked) instead of
+    /// queueing the whole payload inside the h2 crate; once
+    /// the server drains and releases capacity, the upload
+    /// completes byte-exact.
+    #[tokio::test]
+    async fn upload_waits_for_capacity_and_recovers() {
+        let (send_request, mut server_streams) = h2_pair_tiny_window(16 * 1024).await;
+        let server = tokio::spawn(async move {
+            let (req, mut respond) = server_streams.recv().await.expect("stream");
+            let mut body = req.into_body();
+            let response = http::Response::builder().status(200).body(()).unwrap();
+            let _send = respond.send_response(response, false).unwrap();
+            // Hold the window closed: do not poll the body
+            // until the test signals via the oneshot in the
+            // body-drain phase below (sleep stands in for a
+            // slow consumer).
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let mut received = Vec::new();
+            while let Some(Ok(data)) = body.data().await {
+                let len = data.len();
+                received.extend_from_slice(&data);
+                let _ = body.flow_control().release_capacity(len);
+            }
+            received
+        });
+        let ready = send_request.ready().await.expect("ready");
+        let mut ready = ready;
+        let (_response, send_stream) = ready.send_request(request(), false).expect("send");
+        let (mut app, bridge) = tokio::io::duplex(64 * 1024);
+        let (app_rd, _app_wr) = tokio::io::split(bridge);
+        spawn_upload_h2(app_rd, send_stream);
+        let payload: Vec<u8> = (0..512 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            app.write_all(&payload).await.expect("write");
+            app.shutdown().await.expect("shutdown");
+        });
+        // Window (16 KiB) + duplex (64 KiB) + one pump chunk
+        // cannot absorb 512 KiB: the writer must still be
+        // blocked while the server is not reading. With bare
+        // send_data queueing it finished immediately.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!writer.is_finished(), "writer must backpressure");
+        tokio::time::timeout(std::time::Duration::from_secs(10), writer)
+            .await
+            .expect("writer recovers after drain")
+            .expect("writer task");
+        let received = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("server drains")
+            .expect("server task");
+        assert_eq!(received, expected);
+    }
+
+    /// Download side: capacity is released only after the
+    /// chunk lands in the app duplex, so a consumer that does
+    /// not read closes the window and the server's
+    /// capacity-waiting send stalls instead of buffering the
+    /// whole body client-side; reading resumes it byte-exact.
+    #[tokio::test]
+    async fn download_releases_capacity_after_consume() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut client_builder = h2::client::Builder::new();
+        client_builder.initial_window_size(16 * 1024);
+        client_builder.initial_connection_window_size(16 * 1024);
+        let server_builder = h2::server::Builder::new();
+        let server = tokio::spawn(async move {
+            let mut conn = server_builder.handshake(server_io).await.expect("hs");
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<(
+                http::Request<h2::RecvStream>,
+                h2::server::SendResponse<bytes::Bytes>,
+            )>(4);
+            // Accept loop drives the connection while the
+            // sender below waits for capacity.
+            tokio::spawn(async move {
+                while let Some(Ok(stream)) = conn.accept().await {
+                    if tx.send(stream).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let (req, mut respond) = rx.recv().await.expect("stream");
+            let _body = req.into_body();
+            let response = http::Response::builder().status(200).body(()).unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            let payload: Vec<u8> = (0..512 * 1024u32).map(|i| (i % 251) as u8).collect();
+            let sent = crate::h2_send_data(&mut send, bytes::Bytes::from(payload)).await;
+            let _ = send.send_data(bytes::Bytes::new(), true);
+            sent
+        });
+        let (send_request, connection) = client_builder
+            .handshake::<_, bytes::Bytes>(client_io)
+            .await
+            .expect("hs");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut ready = send_request.ready().await.expect("ready");
+        let (response, _send_stream) = ready.send_request(request(), true).expect("send");
+        let response = response.await.expect("response");
+        let (mut app, bridge) = tokio::io::duplex(64 * 1024);
+        let (_app_rd, app_wr) = tokio::io::split(bridge);
+        let pump = tokio::spawn(pump_download_h2(response.into_body(), app_wr));
+        // Do not read the app side: window + duplex absorb far
+        // less than 512 KiB, so the server send must stall.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!server.is_finished(), "server send must backpressure");
+        let mut received = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.read_to_end(&mut received),
+        )
+        .await
+        .expect("download recovers")
+        .expect("read");
+        let expected: Vec<u8> = (0..512 * 1024u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(received, expected);
+        pump.await.expect("pump task");
+        drop(ready);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
+    }
+
+    /// h3 QUIC windows are pinned to the shared bounded
+    /// defaults, not quinn's unbounded connection window.
+    #[test]
+    fn h3_transport_windows_are_bounded() {
+        let config = xhttp_h3_transport_config();
+        let debug = format!("{config:?}");
+        assert!(
+            debug.contains(&format!(
+                "stream_receive_window: {}",
+                quic::DEFAULT_STREAM_RECEIVE_WINDOW
+            )),
+            "{debug}"
+        );
+        assert!(
+            debug.contains(&format!(
+                "receive_window: {}",
+                quic::DEFAULT_CONNECTION_RECEIVE_WINDOW
+            )),
+            "{debug}"
+        );
+        assert!(
+            debug.contains(&format!(
+                "send_window: {}",
+                quic::DEFAULT_STREAM_RECEIVE_WINDOW
+            )),
+            "{debug}"
+        );
+        assert!(
+            debug.contains("max_concurrent_bidi_streams: 100"),
+            "{debug}"
+        );
+        assert!(debug.contains("max_concurrent_uni_streams: 100"), "{debug}");
+    }
 }

@@ -1717,3 +1717,82 @@ real-device UNVERIFIED for every item below):
 eBPF inbound stays removed; MitM/modules/scripts not
 restored. CI green is not real-device verification and
 none of the above claims deviation zero.
+
+Addendum 2026-12-25 (detail batch 1, xhttp true backpressure;
+real-device UNVERIFIED, no speed claim without measurement):
+
+Audit before the change (crates/transport/src/xhttp/):
+- Client h2 upload (stream-one/stream-up) and packet-up POST
+  bodies used bare `SendStream::send_data`, which queues
+  beyond the peer flow-control window inside the h2 crate
+  without bound: a fast local writer against a slow or
+  window-closed peer grew memory instead of backpressuring
+  the 64 KiB duplex bridge. Server h2 download/stream-one
+  and stream-up padding had the same defect.
+- Client download and server body pumps released receive
+  capacity on receipt, before the app/sink consumed the
+  chunk, replenishing the peer window early and letting the
+  h2 crate buffer DATA behind a slow consumer.
+- The h2 server used the bare h2 crate builder: 64 KiB
+  stream window and unlimited concurrent streams (unbounded
+  handler tasks per connection).
+- Session upload queueing was item-counted (64 chunks), so
+  packet-up posts up to sc_max_each_post_bytes (default
+  1_000_000) could queue ~64 MiB per session.
+- The h3 client used quinn defaults: stream window
+  1.25 MiB, connection receive window unbounded, send
+  buffer 10 MiB. The h3 server already had bounded windows
+  (6/15 MiB) and 1024-stream caps via server_transport_base.
+- Already bounded, unchanged: h3 send_data().await waits on
+  QUIC flow control; packet-up parallel semaphore + 64 KiB
+  read chunks; h1 write_chunk awaits TCP; discard drains
+  (stream-up upload response, packet-up response body)
+  release on receipt by design.
+
+Reference comparison: official sing-box has no xhttp (SBR /
+reF1nd extension, Xray splithttp semantics); Go's http2
+transport blocks the request-body reader on flow control
+and x/net/http2 server defaults to 250 concurrent streams,
+which this now matches. Receive windows follow the house
+decision in docs/perf-h2-window-audit.md (stream 4 MiB as
+Go transportDefaultStreamFlow, connection capped 16 MiB as
+a memory guard instead of Go's 1 GiB). honk has no xhttp
+transport to compare; its bounded-queue principle is the
+same one applied here. QUIC windows reuse the shared
+quic-go auto-tuning-ceiling equivalents (6/15 MiB).
+
+Change: all xhttp h2 sends go through capacity waiting
+(crate::h2_send_data, splitting at granted capacity);
+receive capacity releases only after the sink consumes;
+h2 server uses the shared inbound builder (4/16 MiB, 250
+streams); session upload channel is byte-budgeted at
+1 MiB (one maximum post) with senders waiting, never
+dropping; h3 client pins stream/connection/send windows
+(6/15/6 MiB) and explicit 100/100 concurrent-stream caps.
+
+Benefit/cost: worst-case queued memory per logical
+connection drops from unbounded to window + budget + duplex
+bounds; slow consumers throttle peers instead of inflating
+RSS (the failure mode behind the memory-governance work).
+Cost: one poll_capacity wait per 16 KiB chunk on the upload
+path (no extra copies, no timers, no wakeups beyond flow
+control), and packet-up POST responses can now wait on the
+session byte budget behind a slow handler (intended
+backpressure; parallel slots held while waiting). Larger
+server receive windows raise the per-connection in-flight
+promise to the 16 MiB connection cap, still far below the
+previous unbounded queue. Power: no new timers or polling.
+
+Evidence: behavior tests in
+crates/transport/src/xhttp/client.rs (upload waits for
+capacity and recovers byte-exact at a 16 KiB window;
+download releases after consume, server send stalls then
+recovers; h3 window config pinned) and server.rs (byte
+budget waits/recovers; 251st concurrent stream held until
+a slot frees). Residuals: session registry count itself is
+unbounded across connections; packet-up reassembly still
+buffers up to sc_max_buffered_posts x sc_max_each_post_bytes
+out-of-order; h3 behavior is config-pinned plus existing
+e2e, no slow-consumer QUIC loopback test; real-device and
+real-server (Xray/reF1nd) verification outstanding. No
+throughput improvement is claimed.
