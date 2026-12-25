@@ -42,8 +42,9 @@ is the unified entry + validation + backend selection:
 | Backend | Selected when | Versions |
 |---|---|---|
 | rustls | plain TLS, ECH | 1.2–1.3 |
-| BoringSSL uTLS | chrome/edge fingerprint, feature `boring-utls`, no roots/pins/client-cert/cipher/curve overrides | 1.2–1.3 |
-| Custom TLS 1.3 (tls13.rs) | REALITY, Vision splice, other fingerprints | 1.3 only |
+| BoringSSL uTLS | boring-conclusion parrot (chrome family/edge/qq/random-when-chrome, per utls_matrix), feature `boring-utls`, no roots/pins/client-cert/cipher overrides/kernel TLS | 1.2–1.3 (bounded by the parrot's offered versions) |
+| Custom TLS 1.3 (tls13.rs) | REALITY, Vision splice (legacy shapes, unchanged), other fingerprints (catalogue parrot shapes), boring-conclusion parrots when BoringSSL is off/ineligible | 1.3 only (hello offers catalogue versions ∩ bounds; a TLS 1.2 negotiation errors explicitly) |
+| (none) | fingerprint whose parrot no backend fully expresses (official `360`/`android`), outside REALITY/Vision | explicit resolver error listing the missing elements; no approximate shape, no silent downgrade |
 | (none) | explicit `min_version`/`max_version` 1.0/1.1 (either bound) | TLS 1.0/1.1 support was removed (user decision): explicit resolver error on every entry (TCP, QUIC/DTLS config, server, ECH/uTLS/REALITY/Vision), minimum TLS 1.2; never silently raised to 1.2, never a downgrade retry |
 
 Version semantics: `min_version` is a floor and `max_version`

@@ -2464,3 +2464,67 @@ explicit-error handling for none-rows batch 3; service
 UI link-import fingerprint subset (crates/service/src/
 ui/link.rs) intentionally unchanged; real-device
 behaviour UNVERIFIED, no deviation-zero claim.
+
+## Addendum 2026-12-26 (uTLS fingerprint batch 2, backend wiring + ClientHello structure tests)
+
+Scope: wire dispatch/backends per the batch 1 capability
+matrix and verify ClientHello structure per parrot.
+Distribution unchanged after element-by-element re-check:
+boring 16 / hand-written 14 / none 11 / rustls 0.
+
+Change: tls_dispatch resolves the fingerprint to its
+catalogue parrot + matrix conclusion (recorded in
+ResolvedTlsConfig); boring-conclusion parrots go to
+BoringSSL when feature boring-utls is compiled in and the
+config is eligible, else to the hand-written catalogue
+shape; hand-written-conclusion parrots go hand-written;
+none-conclusion parrots error pre-handshake listing the
+missing elements. Runtime consequence: official `360`
+and `android` fingerprints now explicit-error (TLS
+1.2-era parrots: fake DHE/RC4/CBC ciphers, NPN,
+channel_id, DSA sigalgs / TLS 1.2-only OkHttp hello)
+instead of the batch 1 approximate TLS 1.3 shape;
+REALITY/Vision exempt and byte-for-byte unchanged
+(legacy shapes, regression-tested). Hand-written hello
+is catalogue-transcribed (cipher/extension order,
+groups, sigalgs, ALPN, versions with below-1.2 dropped,
+key shares incl. GREASE slot and firefox_148 key reuse,
+ALPS 17513/17613, compress_certificate, GREASE ECH
+suites/lengths, delegated credentials, record size
+limit, trust anchors, channel_id/NPN fakes, padding
+window, PSK omitted without ticket); certificate
+decompression wired (zlib/brotli/zstd RFC 8879).
+Hello offers catalogue versions ∩ config bounds;
+hand-written completes TLS 1.3 only (TLS 1.2 negotiation
+errors explicitly, max<1.3 still dispatch-rejected),
+boring completes TLS 1.2 for its parrots (offered =
+bounds ∩ parrot versions). BoringSSL per-parrot: cipher
+list, curves, sigalgs verbatim (ML-DSA incl.), ALPN,
+version bounds, GREASE, permutation for shuffle
+parrots, OCSP/SCT, zlib/brotli decompressors, GREASE
+ECH. Registered boring deviations: ALPS/trust_anchors
+absent (no safe wrapper, no own unsafe FFI), Chromium
+extension order for fixed-order parrots, no PSK
+resumption, zstd compress has no boring constant.
+None-rows: chrome 58/62, firefox 55/56, ios 11.1/12.1,
+android, 360_7_5 (TLS 1.2-only + fake elements) and
+chrome 115_pq/120_pq/115_pq_psk (X25519Kyber768Draft00
+0x6399; ML-KEM not wire-compatible) — completing them
+needs a hand-written TLS 1.2 client and/or Kyber768,
+not done, not faked. random picks one parrot per
+process shared by dispatch/backends; randomized keeps
+generated legacy shape (weights deviation).
+
+Evidence: utls_structure tests — hand-written hello
+constructed+parsed for all 30 expressible parrots,
+BoringSSL hello captured for all 16 boring parrots,
+none-row error contract for 11, REALITY/Vision legacy
+regression, randomized validity; dispatch unit tests
+(360/android error listing, boring-conclusion backends,
+reality/vision exemption); compress_certificate
+advertised-per-catalogue + zlib/brotli/zstd round-trips.
+Local: tls lib 118 + tls_contract 4 (default), lib 120 +
+contract 4 (boring-utls). Residuals: structure
+consistency != real-browser equivalence != real-server
+acceptance; real-device behaviour UNVERIFIED; no
+deviation-zero claim.

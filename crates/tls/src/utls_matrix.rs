@@ -1,6 +1,9 @@
-//! uTLS fingerprint capability matrix. Batch 1 is
-//! catalogue + matrix + name validation; ClientHello
-//! structure tests are batch 2, backend wiring batch 3.
+//! uTLS fingerprint capability matrix. Batch 1 was
+//! catalogue + matrix + name validation; batch 2 wires
+//! the backends per this matrix (boring first, hand-written
+//! catalogue shapes, explicit errors for none-rows) and
+//! adds per-parrot ClientHello structure tests
+//! (utls_structure.rs).
 //!
 //! For every catalogue parrot (`common::utls_catalog`)
 //! this records, per backend, which ClientHello elements
@@ -14,7 +17,7 @@
 //!   under a registered deviation (the existing dispatch
 //!   rule), stated here per element instead of silently.
 //!
-//! Conclusion rule (batch 3 wiring order): BoringSSL
+//! Conclusion rule (batch 2 wiring order): BoringSSL
 //! first when it has no fatal blocker, else the
 //! hand-written TLS 1.3 backend (which covers ALPS and
 //! other elements BoringSSL's safe wrapper cannot
@@ -22,16 +25,21 @@
 //! rustls never expresses a fingerprint (fixed hello
 //! shape); it remains the plain-TLS/ECH backend.
 //!
-//! This module is assessment only: it does not change
-//! runtime dispatch. Today's wiring stays chrome/edge ->
-//! boring when eligible, everything else -> hand-written
-//! (docs/tls-parity.md), including official names whose
-//! parrot no backend fully expresses (`360`, `android`):
-//! those keep today's approximate hand-written shape
-//! until batch 3 decides their explicit-error/deviation
-//! handling. REALITY/Vision paths are untouched: they
-//! stay on the hand-written backend regardless of this
-//! matrix (boring cannot do REALITY, see boring_utls.rs).
+//! Dispatch (tls_dispatch::resolve) consumes this matrix:
+//! a boring-conclusion parrot goes to BoringSSL when the
+//! feature is compiled in and the config is eligible,
+//! otherwise to the hand-written catalogue shape (which
+//! expresses every boring-conclusion parrot too, ALPS
+//! included); a hand-written-conclusion parrot goes to
+//! the hand-written backend; a none-conclusion parrot is
+//! an explicit pre-handshake error listing the missing
+//! elements (`missing_elements`) — no approximate shape,
+//! no silent downgrade. That makes the official `360`
+//! and `android` names explicit errors (their parrots are
+//! TLS 1.2-era hellos no backend completes). REALITY and
+//! Vision are exempt: they keep the legacy hand-written
+//! shapes byte-for-byte regardless of this matrix
+//! (boring cannot do REALITY, see boring_utls.rs).
 //!
 //! Capability facts are stated against the pinned
 //! `boring` 5.6.1 safe wrapper (no own unsafe FFI, per
@@ -113,9 +121,9 @@ impl BackendAssessment {
 pub enum Conclusion {
     Boring,
     HandwrittenTls13,
-    /// No backend fully expresses this parrot; batch 3
-    /// must error explicitly or register deviations
-    /// before it can be selected.
+    /// No backend fully expresses this parrot; selecting
+    /// it errors explicitly listing the missing elements
+    /// (batch 2), never an approximate shape.
     NoneFullyExpressible,
 }
 
@@ -163,6 +171,16 @@ fn assess_boring(parrot: &Parrot) -> BackendAssessment {
             "extension order: BoringSSL emits Chromium order, not {} order",
             parrot.client
         )));
+    } else if !parrot.shuffle_extensions {
+        // BoringSSL emits its current Chromium extension
+        // order; it cannot reproduce an older parrot's
+        // fixed order (the extension set matches modulo
+        // the ALPS/trust-anchors/PSK deviations below).
+        // Shuffle parrots permute, as catalogued.
+        blockers.push(Blocker::deviation(
+            "extension order: BoringSSL emits its current Chromium order, \
+             not the parrot's fixed order (set matches modulo registered deviations)",
+        ));
     }
     if let Some(versions) = parrot.offered_versions() {
         for version in versions {
@@ -255,13 +273,16 @@ fn assess_boring(parrot: &Parrot) -> BackendAssessment {
                 ));
             }
             Extension::CompressCertificate(algorithms) => {
+                // zlib/brotli decompressors are wired
+                // through the boring compressor trait
+                // (batch 2); boring 5.6.1 exposes no zstd
+                // CertificateCompressionAlgorithm constant.
                 for algorithm in *algorithms {
-                    if *algorithm != 2 {
-                        blockers.push(Blocker::deviation(format!(
-                            "compress_certificate algorithm {algorithm} (zlib/zstd): \
-                             boring compressor trait can implement it, not wired \
-                             (only brotli is)"
-                        )));
+                    if *algorithm == 3 {
+                        blockers.push(Blocker::deviation(
+                            "compress_certificate algorithm 3 (zstd): no \
+                             CertificateCompressionAlgorithm constant in boring 5.6.1",
+                        ));
                     }
                 }
             }
@@ -357,19 +378,14 @@ fn assess_handwritten(parrot: &Parrot) -> BackendAssessment {
                 }
             }
             Extension::CompressCertificate(_) => {
-                blockers.push(Blocker::deviation(
-                    "compress_certificate advertised but certificate decompression \
-                     is not wired on the hand-written backend (batch 3)",
-                ));
+                // Advertised per catalogue and decodable:
+                // zlib/brotli/zstd decompression is wired
+                // in tls13/client.rs (batch 2).
             }
-            Extension::ApplicationSettings {
-                new_codepoint: true,
-                ..
-            } => {
-                blockers.push(Blocker::deviation(
-                    "ALPS new codepoint 17613 not yet emitted by hello builder \
-                     (17513 is); batch 3",
-                ));
+            Extension::ApplicationSettings { .. } => {
+                // Both ALPS codepoints (17513/17613) are
+                // emitted by the catalogue hello builder
+                // (batch 2).
             }
             Extension::DelegatedCredentials(_) => {
                 blockers.push(Blocker::deviation(
@@ -470,6 +486,36 @@ pub fn matrix() -> Vec<MatrixRow> {
     common::utls_catalog::PARROTS.iter().map(assess).collect()
 }
 
+/// Fatal missing elements for a none-conclusion parrot:
+/// every element neither backend can express, deduplicated
+/// in catalogue order. Dispatch lists these in the
+/// explicit pre-handshake error.
+pub fn missing_elements(parrot: &'static Parrot) -> Vec<String> {
+    let row = assess(parrot);
+    let mut elements: Vec<String> = Vec::new();
+    for assessment in [&row.boring, &row.handwritten] {
+        for blocker in &assessment.blockers {
+            if blocker.severity == Severity::Fatal && !elements.contains(&blocker.element) {
+                elements.push(blocker.element.clone());
+            }
+        }
+    }
+    elements
+}
+
+/// Explicit error text for selecting a parrot no backend
+/// fully expresses. `fingerprint` is the config name when
+/// known (official `360`/`android`), else the parrot name.
+pub fn none_error(parrot: &'static Parrot, fingerprint: &str) -> String {
+    format!(
+        "utls fingerprint {fingerprint} (parrot {} / {}) cannot be fully expressed \
+         by any backend; missing elements: {}",
+        parrot.name,
+        parrot.utls_id,
+        missing_elements(parrot).join("; ")
+    )
+}
+
 /// Assessment for the generated (randomized) IDs, which
 /// have no fixed spec to transcribe: upstream randomizes
 /// extensions/ciphers/groups per seed under weights.
@@ -528,9 +574,11 @@ mod tests {
                 .filter(|row| row.conclusion == conclusion)
                 .count()
         };
-        // Pinned distribution at batch 1; batch 3 wiring
-        // (ALPS FFI, Kyber shares, decompression) is what
-        // may move rows between buckets.
+        // Pinned distribution: batch 2 wiring (catalogue
+        // shapes, ALPS, certificate decompression, boring
+        // per-parrot settings) did not move any row; the
+        // none-rows were re-checked element by element
+        // (docs/tls-parity.md) and stay none.
         assert_eq!(count(Conclusion::Boring), 16);
         assert_eq!(count(Conclusion::HandwrittenTls13), 14);
         assert_eq!(count(Conclusion::NoneFullyExpressible), 11);
@@ -594,6 +642,28 @@ mod tests {
                     .any(|blocker| blocker.element.contains("TLS 1.2-only")),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn none_rows_list_missing_elements() {
+        for row in matrix() {
+            if row.conclusion == Conclusion::NoneFullyExpressible {
+                let missing = missing_elements(row.parrot);
+                assert!(!missing.is_empty(), "{}", row.parrot.name);
+                let error = none_error(row.parrot, row.parrot.name);
+                for element in &missing {
+                    assert!(error.contains(element), "{}: {error}", row.parrot.name);
+                }
+            }
+        }
+        // The two official names that error at runtime.
+        for name in ["360", "android"] {
+            let Some(OfficialTarget::Parrot(target)) = resolve_official(name) else {
+                panic!("{name} must resolve to a parrot");
+            };
+            let error = none_error(parrot(target).expect(target), name);
+            assert!(error.contains("cannot be fully expressed"), "{error}");
         }
     }
 

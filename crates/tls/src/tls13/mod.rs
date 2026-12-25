@@ -8,10 +8,15 @@
 //! approach already used for ShadowTLS v3
 //! (`crates/proto/src/outbound/shadowtls_v3.rs`), generalized here.
 //!
-//! Fingerprint shapes approximate the utls parrot ClientHellos:
-//! cipher-suite list/order, supported groups, signature algorithms,
-//! extension set/order, GREASE (chrome/edge), ALPN defaults and
-//! padding. Deviations (explicit, not equivalent to utls):
+//! Plain uTLS fingerprint shapes are catalogue-driven
+//! (utls_catalog parrots via hello::parrot_shape, batch 2):
+//! cipher-suite list/order, supported groups, signature
+//! algorithms, extension set/order, GREASE positions, ALPN
+//! defaults, ALPS, compress_certificate and padding match
+//! the parrot modulo the registered deviations in
+//! utls_matrix. REALITY/Vision keep the legacy hand-tuned
+//! shapes byte-for-byte. Deviations (explicit, not
+//! equivalent to utls):
 //! - TLS 1.3 only; a TLS 1.2-only server is rejected (utls parrots
 //!   also offer TLS 1.2). HelloRetryRequest (RFC 8446 4.1.4) is
 //!   answered for every generatable group (x25519, X25519MLKEM768,
@@ -34,12 +39,12 @@
 //!   extension), GREASE ECH only (no real ECH), no delegated credentials /
 //!   record-size-limit handling beyond advertising, extension
 //!   payloads for SCT/OCSP/status_request are the common forms.
-//! - compress_certificate (27) is not advertised: this backend
-//!   cannot decode a CompressedCertificate (no brotli/zlib
-//!   decoder in the default build), and advertising an
-//!   algorithm we cannot decode breaks the handshake against
-//!   servers that select it. Chrome/Safari parrots in utls do
-//!   advertise it; omitting it is the stated deviation.
+//! - compress_certificate (27) follows the parrot catalogue
+//!   on the plain uTLS path (batch 2) and zlib/brotli/zstd
+//!   CompressedCertificate decompression is wired
+//!   (client.rs), so no advertised algorithm can break the
+//!   handshake. The legacy REALITY/Vision shapes still omit
+//!   it, unchanged.
 //! - `random` picks chrome/firefox/safari at process start like
 //!   official; `randomized` shuffles extension order and cipher
 //!   order per connection (utls uses weighted generation).
@@ -383,11 +388,11 @@ mod grease_tests {
     fn grease_group_matches_supported_groups_and_key_share() {
         for fingerprint in ["chrome", "safari", "firefox", "ios", "edge"] {
             let shape = shape_for(fingerprint);
-            if !shape.grease {
+            if !shape.grease() {
                 continue;
             }
             let shares: Vec<KeyShare> = shape
-                .key_shares
+                .share_groups()
                 .iter()
                 .map(|g| gen_key_share(*g).unwrap())
                 .collect();
@@ -817,30 +822,60 @@ mod grease_tests {
     }
 
     #[test]
-    fn compress_certificate_not_advertised() {
-        for fingerprint in [
-            "chrome", "edge", "firefox", "safari", "ios", "android", "360",
-        ] {
-            let shape = shape_for(fingerprint);
+    fn compress_certificate_advertised_per_catalogue_and_decodable() {
+        // Batch 2: plain uTLS shapes advertise the parrot's
+        // compress_certificate algorithms and every one of
+        // them decodes (zlib/brotli/zstd); the legacy
+        // REALITY/Vision shapes still omit the extension.
+        for fingerprint in ["chrome", "edge", "firefox", "safari", "qq"] {
+            let tls = TlsOptions {
+                enabled: true,
+                utls: Some(common::UtlsOptions {
+                    enabled: true,
+                    fingerprint: fingerprint.into(),
+                }),
+                ..Default::default()
+            };
+            let shape = select_shape(&tls, false);
             assert!(
-                !shape.extensions.contains(&27),
-                "{fingerprint} advertises compress_certificate"
+                !shape.compress_certificate.is_empty(),
+                "{fingerprint} catalogue shape advertises compress_certificate"
             );
-            let shares: Vec<KeyShare> = shape
-                .key_shares
-                .iter()
-                .map(|g| gen_key_share(*g).unwrap())
-                .collect();
-            let (hello, _) = build_client_hello(
-                &TlsOptions::default(),
-                "example.com",
-                &shape,
-                &shares,
-                &[0u8; 32],
+            assert!(shape.has_ext(27), "{fingerprint} extension slot");
+            let legacy = shape_for(fingerprint);
+            assert!(
+                legacy.compress_certificate.is_empty() && !legacy.has_ext(27),
+                "{fingerprint} legacy shape omits compress_certificate"
+            );
+        }
+        // Decompression round-trips per algorithm, and an
+        // unadvertised algorithm errors explicitly.
+        let cert_body = b"\x00\x00\x03abc".to_vec();
+        let encode = |algorithm: u16, compressed: Vec<u8>| {
+            let mut body = algorithm.to_be_bytes().to_vec();
+            body.extend_from_slice(&(cert_body.len() as u32).to_be_bytes()[1..]);
+            body.extend_from_slice(&(compressed.len() as u32).to_be_bytes()[1..]);
+            body.extend_from_slice(&compressed);
+            body
+        };
+        use std::io::Write as _;
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(&cert_body).unwrap();
+        let zlib = zlib.finish().unwrap();
+        let mut brotli = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+        brotli.write_all(&cert_body).unwrap();
+        let brotli = brotli.into_inner();
+        let zstd = zstd::stream::encode_all(&cert_body[..], 3).unwrap();
+        for (algorithm, compressed) in [(1u16, zlib), (2, brotli), (3, zstd)] {
+            let body = encode(algorithm, compressed);
+            assert_eq!(
+                decompress_certificate(&body, &[1, 2, 3]).unwrap(),
+                cert_body,
+                "algorithm {algorithm}"
             );
             assert!(
-                ext_data(&hello, 27).is_none(),
-                "{fingerprint} hello carries compress_certificate"
+                decompress_certificate(&body, &[2]).is_err() || algorithm == 2,
+                "unadvertised algorithm {algorithm} must error"
             );
         }
     }

@@ -1,14 +1,21 @@
-//! Phase0 spike: BoringSSL-backed uTLS for the `chrome`/`edge`
-//! fingerprints only (feature `boring-utls`, default off;
-//! boring/tokio-boring/boring-sys pinned `=5.6.1`).
+//! BoringSSL-backed uTLS for boring-conclusion parrots
+//! (feature `boring-utls`, default off; boring/tokio-boring/
+//! boring-sys pinned `=5.6.1`). Batch 2 wires this backend
+//! per catalogue parrot (utls_matrix): cipher list, curves,
+//! signature algorithms, ALPN, version bounds, GREASE,
+//! extension permutation, OCSP/SCT, certificate compression
+//! algorithms and GREASE ECH are all set from the parrot
+//! spec through the boring safe wrapper.
 //!
 //! Dispatch lives in `tls_dispatch::resolve` and is explicit:
-//! this path is taken only for utls enabled + fingerprint
-//! exactly `chrome` or `edge` + no Vision splice + no REALITY +
+//! this path is taken only for utls enabled + a
+//! boring-conclusion parrot (chrome family / edge / qq /
+//! random-when-chrome) + no Vision splice + no REALITY +
 //! no ECH + no custom roots/pins/client-cert/cipher_suites/
-//! curve_preferences. Everything else keeps the previous path
-//! (hand-written tls13.rs, or rustls for ECH/plain), so enabling
-//! the feature never silently drops a configured field.
+//! kernel TLS. Everything else keeps the hand-written
+//! catalogue shape (which expresses these parrots too), so
+//! enabling the feature never silently drops a configured
+//! field.
 //!
 //! Why stock boring cannot do REALITY (research conclusion,
 //! Phase0 scope): REALITY needs (1) the ClientHello session_id
@@ -31,25 +38,34 @@
 //! prerequisite for a Vision record-layer handoff; Vision
 //! itself stays on tls13.rs until that handoff lands.
 //!
-//! Deviations vs the hand-written chrome/edge shape (explicit):
-//! - No ALPS (application_settings, 17513): BoringSSL has
-//!   `SSL_add_application_settings` but boring 5.6.1 has no safe
-//!   wrapper, and Phase0 adds no unsafe FFI of its own.
+//! Deviations vs the catalogue parrot (explicit, registered
+//! in utls_matrix; the hand-written shape has none of these
+//! except PSK):
+//! - No ALPS (application_settings, 17513/17613) and no
+//!   trust_anchors: BoringSSL has
+//!   `SSL_add_application_settings` /
+//!   `SSL_set1_requested_trust_anchors` but boring 5.6.1 has
+//!   no safe wrapper, and we add no unsafe FFI of our own.
+//! - Extension order is BoringSSL's current Chromium order
+//!   (permuted for shuffle parrots, as catalogued); an older
+//!   parrot's fixed order cannot be reproduced. The set
+//!   matches modulo ALPS/trust-anchors/PSK.
+//! - No session resumption / PSK across dials (fresh
+//!   `SslConnector` per dial; same as hand-written).
 //! - Certificate verification uses BoringSSL's default verify
 //!   paths (system roots). On Android those paths are typically
-//!   absent, so verified dials may fail there until Phase1 wires
-//!   a root store; `insecure` dials are unaffected.
-//! - A fresh `SslConnector` per dial: no session resumption /
-//!   PSK across dials (same as the hand-written path).
+//!   absent, so verified dials may fail there until a root
+//!   store is wired; `insecure` dials are unaffected.
 //! - TLS 1.2 fallback is possible (hand-written is 1.3-only);
 //!   this matches the uTLS parrots, which offer both.
-//! - Edge mirrors the hand-written edge shape relative to
-//!   chrome: no extension permutation, no ECH GREASE.
+//!   supported_versions entries below TLS 1.2 in older
+//!   parrots are dropped (TLS 1.0/1.1 removed).
 
 use boring::ssl::{
     CertificateCompressionAlgorithm, CertificateCompressor, SslConnector, SslMethod,
     SslSignatureAlgorithm, SslVerifyMode, SslVersion,
 };
+use common::utls_catalog::{Extension as CatalogExtension, Parrot, GREASE_PLACEHOLDER};
 use common::TlsOptions;
 use common::{msg, BoxStream, CoreError};
 use std::io::{Read as _, Write};
@@ -117,71 +133,106 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Chrome TLS<=1.2 cipher list, in the hand-written chrome_shape
-/// order (tls13.rs). TLS 1.3 suites are fixed by BoringSSL
-/// (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), as in Chrome.
-const CHROME_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:\
-    ECDHE-RSA-AES128-GCM-SHA256:\
-    ECDHE-ECDSA-AES256-GCM-SHA384:\
-    ECDHE-RSA-AES256-GCM-SHA384:\
-    ECDHE-ECDSA-CHACHA20-POLY1305:\
-    ECDHE-RSA-CHACHA20-POLY1305:\
-    ECDHE-RSA-AES128-SHA:\
-    ECDHE-RSA-AES256-SHA:\
-    AES128-GCM-SHA256:\
-    AES256-GCM-SHA384:\
-    AES128-SHA:\
-    AES256-SHA";
-
-/// Supported groups in hand-written chrome_shape order
-/// (X25519MLKEM768, X25519, P-256, P-384).
-const CHROME_GROUPS: &str = "X25519MLKEM768:X25519:P-256:P-384";
-
-/// Signature algorithms in hand-written chrome_shape order
-/// (0403, 0804, 0401, 0503, 0805, 0501, 0806, 0601).
-const CHROME_SIGALGS: &[SslSignatureAlgorithm] = &[
-    SslSignatureAlgorithm::ECDSA_SECP256R1_SHA256,
-    SslSignatureAlgorithm::RSA_PSS_RSAE_SHA256,
-    SslSignatureAlgorithm::RSA_PKCS1_SHA256,
-    SslSignatureAlgorithm::ECDSA_SECP384R1_SHA384,
-    SslSignatureAlgorithm::RSA_PSS_RSAE_SHA384,
-    SslSignatureAlgorithm::RSA_PKCS1_SHA384,
-    SslSignatureAlgorithm::RSA_PSS_RSAE_SHA512,
-    SslSignatureAlgorithm::RSA_PKCS1_SHA512,
-];
-
-/// Brotli certificate decompression (compress_certificate ext,
-/// algorithm 2) so the extension is advertised like Chrome and
-/// compressed certificates actually decode. Client side never
-/// compresses.
-struct BrotliCertDecompressor;
-
-impl CertificateCompressor for BrotliCertDecompressor {
-    const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::BROTLI;
-    const CAN_COMPRESS: bool = false;
-    const CAN_DECOMPRESS: bool = true;
-
-    fn decompress<W>(&self, input: &[u8], output: &mut W) -> std::io::Result<()>
-    where
-        W: Write,
-    {
-        let mut reader = brotli::Decompressor::new(input, 4096);
-        std::io::copy(&mut reader, output)?;
-        // Drain to EOF so a truncated stream errors here rather
-        // than producing a short certificate.
-        let mut tail = [0u8; 1];
-        if reader.read(&mut tail)? != 0 {
-            return Err(std::io::Error::other(
-                "brotli certificate decompression: trailing data",
-            ));
-        }
-        Ok(())
-    }
+/// OpenSSL cipher name for a TLS<=1.2 catalogue cipher
+/// suite. TLS 1.3 suites are fixed by BoringSSL
+/// (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), which is
+/// the catalogue order for every boring-conclusion parrot.
+fn cipher_name(cipher: u16) -> Option<&'static str> {
+    Some(match cipher {
+        0xc02b => "ECDHE-ECDSA-AES128-GCM-SHA256",
+        0xc02f => "ECDHE-RSA-AES128-GCM-SHA256",
+        0xc02c => "ECDHE-ECDSA-AES256-GCM-SHA384",
+        0xc030 => "ECDHE-RSA-AES256-GCM-SHA384",
+        0xcca9 => "ECDHE-ECDSA-CHACHA20-POLY1305",
+        0xcca8 => "ECDHE-RSA-CHACHA20-POLY1305",
+        0xc013 => "ECDHE-RSA-AES128-SHA",
+        0xc014 => "ECDHE-RSA-AES256-SHA",
+        0x009c => "AES128-GCM-SHA256",
+        0x009d => "AES256-GCM-SHA384",
+        0x002f => "AES128-SHA",
+        0x0035 => "AES256-SHA",
+        _ => return None,
+    })
 }
+
+fn group_name(group: u16) -> Option<&'static str> {
+    Some(match group {
+        4588 => "X25519MLKEM768",
+        29 => "X25519",
+        23 => "P-256",
+        24 => "P-384",
+        25 => "P-521",
+        _ => return None,
+    })
+}
+
+fn parrot_has(parrot: &Parrot, pred: impl Fn(&CatalogExtension) -> bool) -> bool {
+    parrot.extensions.iter().any(pred)
+}
+
+/// Certificate decompression (compress_certificate, RFC
+/// 8879) so the extension is advertised like the parrot
+/// and compressed certificates actually decode. Client
+/// side never compresses.
+macro_rules! cert_decompressor {
+    ($name:ident, $algorithm:expr, $decode:expr) => {
+        struct $name;
+        impl CertificateCompressor for $name {
+            const ALGORITHM: CertificateCompressionAlgorithm = $algorithm;
+            const CAN_COMPRESS: bool = false;
+            const CAN_DECOMPRESS: bool = true;
+
+            fn decompress<W>(&self, input: &[u8], output: &mut W) -> std::io::Result<()>
+            where
+                W: Write,
+            {
+                let decode: fn(&[u8]) -> std::io::Result<Vec<u8>> = $decode;
+                output.write_all(&decode(input)?)
+            }
+        }
+    };
+}
+
+fn decode_zlib(input: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut reader = flate2::read::ZlibDecoder::new(input);
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn decode_brotli(input: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut reader = brotli::Decompressor::new(input, 4096);
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out)?;
+    // Drain to EOF so a truncated stream errors here rather
+    // than producing a short certificate.
+    let mut tail = [0u8; 1];
+    if reader.read(&mut tail)? != 0 {
+        return Err(std::io::Error::other(
+            "brotli certificate decompression: trailing data",
+        ));
+    }
+    Ok(out)
+}
+
+cert_decompressor!(
+    ZlibCertDecompressor,
+    CertificateCompressionAlgorithm::ZLIB,
+    decode_zlib
+);
+cert_decompressor!(
+    BrotliCertDecompressor,
+    CertificateCompressionAlgorithm::BROTLI,
+    decode_brotli
+);
+// No zstd decompressor here: boring 5.6.1 exposes only
+// ZLIB/BROTLI CertificateCompressionAlgorithm constants
+// (registered deviation in utls_matrix; no
+// boring-conclusion parrot catalogues zstd).
 
 fn build_connector(
     tls: &TlsOptions,
-    edge: bool,
+    parrot: &Parrot,
     secrets: SecretSlot,
 ) -> Result<SslConnector, CoreError> {
     let mut builder = SslConnector::builder(SslMethod::tls())
@@ -189,47 +240,159 @@ fn build_connector(
     let apply = |what: &str, result: Result<(), boring::error::ErrorStack>| {
         result.map_err(|e| msg(format!("boring utls: {what}: {e}")))
     };
-    apply("cipher list", builder.set_cipher_list(CHROME_CIPHERS))?;
-    apply("groups", builder.set_curves_list(CHROME_GROUPS))?;
-    apply(
-        "sigalgs",
-        builder.set_verify_algorithm_prefs(CHROME_SIGALGS),
-    )?;
-    builder.set_grease_enabled(true);
-    // Chrome permutes ClientHello extensions; the hand-written
-    // edge shape does not shuffle.
-    builder.set_permute_extensions(!edge);
-    builder.enable_ocsp_stapling();
-    builder.enable_signed_cert_timestamps();
-    apply(
-        "certificate compression",
-        builder.add_certificate_compression_algorithm(BrotliCertDecompressor),
-    )?;
-    // ALPN: configured list, else the chrome/edge default
-    // (hand-written shape default_alpn).
+    // Cipher list: catalogue TLS<=1.2 suites in order
+    // (TLS 1.3 suites are fixed by BoringSSL in catalogue
+    // order for these parrots). An unmappable suite is an
+    // explicit error, never a silent drop.
+    let mut ciphers: Vec<&str> = Vec::new();
+    for cipher in parrot.cipher_suites {
+        if *cipher == GREASE_PLACEHOLDER || (0x1301..=0x1303).contains(cipher) {
+            continue;
+        }
+        match cipher_name(*cipher) {
+            Some(name) => ciphers.push(name),
+            None => {
+                return Err(msg(format!(
+                    "boring utls: cipher suite 0x{cipher:04x} of parrot {} is not offerable by BoringSSL",
+                    parrot.name
+                )))
+            }
+        }
+    }
+    apply("cipher list", builder.set_cipher_list(&ciphers.join(":")))?;
+    // Supported groups in catalogue order (GREASE out;
+    // BoringSSL greases itself when enabled below).
+    let mut groups: Vec<&str> = Vec::new();
+    if let Some(CatalogExtension::SupportedGroups(catalogue_groups)) =
+        parrot.extension(|ext| matches!(ext, CatalogExtension::SupportedGroups(_)))
+    {
+        for group in *catalogue_groups {
+            if *group == GREASE_PLACEHOLDER {
+                continue;
+            }
+            match group_name(*group) {
+                Some(name) => groups.push(name),
+                None => {
+                    return Err(msg(format!(
+                        "boring utls: supported group 0x{group:04x} of parrot {} is not offerable by BoringSSL",
+                        parrot.name
+                    )))
+                }
+            }
+        }
+    }
+    if !groups.is_empty() {
+        apply("groups", builder.set_curves_list(&groups.join(":")))?;
+    }
+    // Signature algorithms verbatim (IANA codepoints,
+    // ML-DSA included; GREASE placeholder out).
+    if let Some(CatalogExtension::SignatureAlgorithms(sigalgs)) =
+        parrot.extension(|ext| matches!(ext, CatalogExtension::SignatureAlgorithms(_)))
+    {
+        let prefs: Vec<SslSignatureAlgorithm> = sigalgs
+            .iter()
+            .copied()
+            .filter(|sigalg| *sigalg != GREASE_PLACEHOLDER)
+            .map(SslSignatureAlgorithm::from)
+            .collect();
+        if !prefs.is_empty() {
+            apply("sigalgs", builder.set_verify_algorithm_prefs(&prefs))?;
+        }
+    }
+    let grease = parrot.cipher_suites.contains(&GREASE_PLACEHOLDER)
+        || parrot_has(parrot, |ext| matches!(ext, CatalogExtension::Grease));
+    builder.set_grease_enabled(grease);
+    // Shuffle parrots permute ClientHello extensions, as
+    // catalogued; fixed-order parrots keep BoringSSL's
+    // current Chromium order (registered deviation).
+    builder.set_permute_extensions(parrot.shuffle_extensions);
+    if parrot_has(parrot, |ext| matches!(ext, CatalogExtension::StatusRequest)) {
+        builder.enable_ocsp_stapling();
+    }
+    if parrot_has(parrot, |ext| {
+        matches!(ext, CatalogExtension::SignedCertificateTimestamp)
+    }) {
+        builder.enable_signed_cert_timestamps();
+    }
+    // Certificate compression algorithms from the parrot
+    // (zlib/brotli decodable here; zstd has no boring
+    // constant and is a registered deviation).
+    if let Some(CatalogExtension::CompressCertificate(algorithms)) =
+        parrot.extension(|ext| matches!(ext, CatalogExtension::CompressCertificate(_)))
+    {
+        for algorithm in *algorithms {
+            match algorithm {
+                1 => apply(
+                    "certificate compression",
+                    builder.add_certificate_compression_algorithm(ZlibCertDecompressor),
+                )?,
+                2 => apply(
+                    "certificate compression",
+                    builder.add_certificate_compression_algorithm(BrotliCertDecompressor),
+                )?,
+                _ => {}
+            }
+        }
+    }
+    // ALPN: configured list, else the parrot catalogue list.
+    let catalogue_alpn: Vec<&str> =
+        match parrot.extension(|ext| matches!(ext, CatalogExtension::Alpn(_))) {
+            Some(CatalogExtension::Alpn(protocols)) => protocols.to_vec(),
+            _ => Vec::new(),
+        };
     let alpn: Vec<&str> = if tls.alpn.is_empty() {
-        vec!["h2", "http/1.1"]
+        catalogue_alpn
     } else {
         tls.alpn.iter().map(String::as_str).collect()
     };
-    let mut wire = Vec::new();
-    for proto in alpn {
-        wire.push(proto.len() as u8);
-        wire.extend_from_slice(proto.as_bytes());
+    if !alpn.is_empty() {
+        let mut wire = Vec::new();
+        for proto in alpn {
+            wire.push(proto.len() as u8);
+            wire.extend_from_slice(proto.as_bytes());
+        }
+        apply("alpn", builder.set_alpn_protos(&wire))?;
     }
-    apply("alpn", builder.set_alpn_protos(&wire))?;
-    // min/max_version: dispatch guarantees "", "1.2" or "1.3".
-    let version = |value: &str| match value {
-        "1.2" => Some(SslVersion::TLS1_2),
-        "1.3" => Some(SslVersion::TLS1_3),
-        _ => None,
+    // Version bounds: configured bounds intersected with
+    // the parrot's offered versions (below TLS 1.2 dropped;
+    // TLS 1.0/1.1 removed). Dispatch guarantees config
+    // bounds are "", "1.2" or "1.3".
+    let offered = parrot.offered_versions().unwrap_or_else(|| vec![0x0303]);
+    let parrot_min = offered
+        .iter()
+        .copied()
+        .filter(|version| *version >= 0x0303)
+        .min()
+        .unwrap_or(0x0303);
+    let parrot_max = offered.iter().copied().max().unwrap_or(0x0303);
+    let config_min = match tls.min_version.as_str() {
+        "1.3" => 0x0304,
+        _ => 0x0303,
     };
-    if let Some(min) = version(&tls.min_version) {
-        apply("min_version", builder.set_min_proto_version(Some(min)))?;
+    let config_max = match tls.max_version.as_str() {
+        "1.2" => 0x0303,
+        _ => 0x0304,
+    };
+    let min_wire = parrot_min.max(config_min);
+    let max_wire = parrot_max.min(config_max);
+    if min_wire > max_wire {
+        return Err(msg(format!(
+            "boring utls: parrot {} offers no TLS version within the configured bounds",
+            parrot.name
+        )));
     }
-    if let Some(max) = version(&tls.max_version) {
-        apply("max_version", builder.set_max_proto_version(Some(max)))?;
-    }
+    let ssl_version = |wire: u16| match wire {
+        0x0304 => SslVersion::TLS1_3,
+        _ => SslVersion::TLS1_2,
+    };
+    apply(
+        "min_version",
+        builder.set_min_proto_version(Some(ssl_version(min_wire))),
+    )?;
+    apply(
+        "max_version",
+        builder.set_max_proto_version(Some(ssl_version(max_wire))),
+    )?;
     if tls.insecure {
         builder.set_verify(SslVerifyMode::NONE);
     }
@@ -258,7 +421,7 @@ fn build_connector(
 }
 
 /// BoringSSL uTLS dial over an already-connected stream.
-/// Caller (`tls_dispatch::resolve`) guarantees the Phase0
+/// Caller (`tls_dispatch::resolve`) guarantees the
 /// eligibility conditions documented at the top of this module
 /// and checks the returned negotiated version/ALPN/cipher
 /// against the resolved config.
@@ -272,8 +435,22 @@ pub async fn dial_boring(
         .as_ref()
         .map(|u| u.fingerprint.as_str())
         .unwrap_or_default();
+    let parrot = crate::tls13::official_parrot(fingerprint).ok_or_else(|| {
+        msg(format!(
+            "boring utls: fingerprint {fingerprint} has no catalogue parrot"
+        ))
+    })?;
+    dial_boring_parrot(stream, tls, server, parrot).await
+}
+
+async fn dial_boring_parrot(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+    parrot: &Parrot,
+) -> Result<(BoxStream, crate::tls_dispatch::NegotiatedTls), CoreError> {
     let secrets: SecretSlot = Arc::new(Mutex::new(BoringSecrets::default()));
-    let connector = build_connector(tls, fingerprint == "edge", secrets.clone())?;
+    let connector = build_connector(tls, parrot, secrets.clone())?;
     let mut config = connector
         .configure()
         .map_err(|e| msg(format!("boring utls: configure: {e}")))?;
@@ -294,9 +471,12 @@ pub async fn dial_boring(
     config
         .verify_param_mut()
         .set_time(runtime::unix_now_secs() as i64);
-    if fingerprint == "chrome" {
-        // GREASE ECH extension, as in the hand-written chrome
-        // shape; edge drops it there and here.
+    if parrot_has(parrot, |ext| {
+        matches!(ext, CatalogExtension::GreaseEch { .. })
+    }) {
+        // GREASE ECH extension, as catalogued for this
+        // parrot (chrome 120+; edge/qq/older chrome have
+        // none).
         config.set_enable_ech_grease(true);
     }
     // Record-aligned IO under BoringSSL (see record_io):
@@ -342,24 +522,65 @@ pub async fn dial_boring(
     ))
 }
 
+/// Capture the exact ClientHello handshake bytes
+/// BoringSSL emits for one parrot (structure tests): dial
+/// over a duplex pipe, read the first record, hang up.
+#[cfg(test)]
+pub(crate) async fn capture_client_hello(parrot: &'static Parrot) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let tls = TlsOptions {
+        enabled: true,
+        insecure: true,
+        ..Default::default()
+    };
+    let dial = tokio::spawn(async move {
+        dial_boring_parrot(Box::pin(client_io), &tls, "example.com", parrot).await
+    });
+    let mut header = [0u8; 5];
+    server_io
+        .read_exact(&mut header)
+        .await
+        .expect("hello record header");
+    assert_eq!(header[0], 22, "handshake record");
+    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    let mut hello = vec![0u8; len];
+    server_io
+        .read_exact(&mut hello)
+        .await
+        .expect("hello record body");
+    drop(server_io);
+    let _ = dial.await;
+    hello
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn connector_builds_for_chrome_and_edge() {
-        // Exercises the cipher/group/sigalg strings against the
-        // linked BoringSSL: a typo'd name fails here, not on a
-        // user's first dial.
+    fn connector_builds_for_every_boring_parrot() {
+        // Exercises the cipher/group/sigalg strings against
+        // the linked BoringSSL for every boring-conclusion
+        // parrot: a typo'd name fails here, not on a user's
+        // first dial.
         let tls = TlsOptions::default();
-        build_connector(&tls, false, SecretSlot::default()).expect("chrome connector");
-        build_connector(&tls, true, SecretSlot::default()).expect("edge connector");
+        let mut count = 0;
+        for row in crate::utls_matrix::matrix() {
+            if row.conclusion == crate::utls_matrix::Conclusion::Boring {
+                build_connector(&tls, row.parrot, SecretSlot::default())
+                    .unwrap_or_else(|err| panic!("{}: {err}", row.parrot.name));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 16);
         let tls = TlsOptions {
             insecure: true,
             alpn: vec!["h2".into()],
             min_version: "1.3".into(),
             ..Default::default()
         };
-        build_connector(&tls, false, SecretSlot::default()).expect("insecure tls1.3 connector");
+        let chrome = common::utls_catalog::parrot("chrome_133").unwrap();
+        build_connector(&tls, chrome, SecretSlot::default()).expect("insecure tls1.3 connector");
     }
 }

@@ -1,74 +1,198 @@
 //! Split from `tls13.rs` (layout batch6b, pure move).
+//!
+//! Batch 2 (uTLS wiring): the hand-written hello builder is
+//! catalogue-driven. `parrot_shape` transcribes a
+//! `common::utls_catalog::Parrot` into a `Shape` verbatim
+//! (cipher/extension order, groups, sigalgs, ALPN, versions,
+//! key shares, GREASE placeholder positions, ALPS codepoint,
+//! compress_certificate algorithms, GREASE ECH suites);
+//! GREASE placeholders (0x0a0a) in the lists are substituted
+//! with per-hello GREASE values at build time. The legacy
+//! hand-tuned shapes (`shape_for`) are kept byte-for-byte
+//! for the REALITY/Vision paths, whose fingerprint handling
+//! must not change (docs/tls-parity.md batch 2); plain
+//! (kernel-only) and randomized shapes are legacy too.
 
 #[allow(unused_imports)]
 use super::*;
+use common::utls_catalog::{
+    Extension as CatalogExtension, OfficialTarget, Parrot, GREASE_PLACEHOLDER,
+};
 
-#[derive(Clone)]
-pub(crate) struct Shape {
-    pub(crate) ciphers: Vec<u16>,
-    pub(crate) groups: Vec<u16>,
-    pub(crate) sigalgs: Vec<u16>,
-    /// Extension types in order; payloads built by build_extension.
-    pub(crate) extensions: Vec<u16>,
-    pub(crate) grease: bool,
-    pub(crate) grease_last: bool,
-    pub(crate) default_alpn: Vec<String>,
-    /// Key-share groups actually sent (subset of groups we can do).
-    pub(crate) key_shares: Vec<u16>,
-    pub(crate) ec_point_formats: Vec<u8>,
-    /// Chrome >= 106 shuffles extension order per hello
-    /// (GREASE first/last stay pinned).
-    pub(crate) shuffle_extensions: bool,
-    /// supported_versions after GREASE.
-    pub(crate) versions: Vec<u16>,
-    /// GREASE ECH extension (0xfe0d) payload shape:
-    /// (aead ids, payload lengths), meow-rs reality_hello
-    /// profile tables.
-    pub(crate) grease_ech: Option<(Vec<u16>, Vec<u16>)>,
+/// One extension slot in wire order. `Grease` is a GREASE
+/// extension (per-hello GREASE type; first one empty body,
+/// second one zero byte, per upstream `applyPreset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtSpec {
+    Grease,
+    Type(u16),
 }
 
+impl ExtSpec {
+    pub(crate) fn type_id(self) -> Option<u16> {
+        match self {
+            ExtSpec::Grease => None,
+            ExtSpec::Type(type_id) => Some(type_id),
+        }
+    }
+}
+
+/// GREASE ECH (0xfe0d) payload shape: candidate HPKE
+/// (kdf_id, aead_id) suites and wire payload lengths.
+#[derive(Clone)]
+pub(crate) struct GreaseEchSpec {
+    pub(crate) suites: Vec<(u16, u16)>,
+    pub(crate) payload_lens: Vec<u16>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Shape {
+    /// Cipher suites in wire order; may contain
+    /// `GREASE_PLACEHOLDER`.
+    pub(crate) ciphers: Vec<u16>,
+    /// supported_groups in wire order; may contain the
+    /// GREASE placeholder.
+    pub(crate) groups: Vec<u16>,
+    /// signature_algorithms in wire order; may contain the
+    /// GREASE placeholder (chrome_155).
+    pub(crate) sigalgs: Vec<u16>,
+    /// Extension slots in wire order (pre-shuffle base order
+    /// for shuffle parrots).
+    pub(crate) extensions: Vec<ExtSpec>,
+    pub(crate) default_alpn: Vec<String>,
+    /// Key-share groups in wire order; may contain the
+    /// GREASE placeholder (a 1-byte GREASE share entry).
+    pub(crate) key_shares: Vec<u16>,
+    /// ec_point_formats values (wire adds the length byte).
+    pub(crate) ec_point_formats: Vec<u8>,
+    /// Chrome >= 106 shuffles extension order per hello
+    /// (GREASE/padding/pre_shared_key slots stay pinned).
+    pub(crate) shuffle_extensions: bool,
+    /// supported_versions in wire order; may contain the
+    /// GREASE placeholder. Empty = no extension (TLS 1.2
+    /// parrot).
+    pub(crate) versions: Vec<u16>,
+    pub(crate) grease_ech: Option<GreaseEchSpec>,
+    /// compress_certificate algorithms (1=zlib, 2=brotli,
+    /// 3=zstd); empty = extension absent. Advertised only
+    /// when the client can decompress (client.rs).
+    pub(crate) compress_certificate: Vec<u16>,
+    /// application_settings (ALPS): (codepoint, protocols).
+    pub(crate) alps: Option<(u16, Vec<String>)>,
+    pub(crate) psk_modes: Vec<u8>,
+    pub(crate) delegated_credentials: Vec<u16>,
+    pub(crate) record_size_limit: Option<u16>,
+    pub(crate) trust_anchors: Vec<Vec<u8>>,
+    /// Session ID = SHA-256(client random) (chrome 58/62).
+    pub(crate) session_id_sha256: bool,
+    /// Hybrid and classical shares share one X25519 key
+    /// (firefox_148 upstream flag).
+    pub(crate) reuse_hybrid_classical: bool,
+}
+
+impl Shape {
+    #[cfg(test)]
+    pub(crate) fn has_ext(&self, type_id: u16) -> bool {
+        self.extensions
+            .iter()
+            .any(|ext| ext.type_id() == Some(type_id))
+    }
+    /// Any GREASE element (placeholder in a list or a GREASE
+    /// extension slot).
+    #[cfg(test)]
+    pub(crate) fn grease(&self) -> bool {
+        self.ciphers.contains(&GREASE_PLACEHOLDER)
+            || self.groups.contains(&GREASE_PLACEHOLDER)
+            || self.extensions.contains(&ExtSpec::Grease)
+    }
+    /// Real key-share groups to generate (placeholder out).
+    pub(crate) fn share_groups(&self) -> Vec<u16> {
+        self.key_shares
+            .iter()
+            .copied()
+            .filter(|group| *group != GREASE_PLACEHOLDER)
+            .collect()
+    }
+}
+
+fn exts(types: &[u16]) -> Vec<ExtSpec> {
+    types
+        .iter()
+        .map(|type_id| ExtSpec::Type(*type_id))
+        .collect()
+}
+
+/// Legacy Chrome shape, kept byte-for-byte for REALITY /
+/// Vision (batch 2 must not change those paths): ALPS old
+/// codepoint 17513, no compress_certificate, GREASE ECH,
+/// extension shuffle with GREASE pinned first/last.
 pub(crate) fn chrome_shape(pq: bool) -> Shape {
     let _ = pq;
     // Modern Chrome (and current REALITY servers) require the
     // X25519MLKEM768 share first.
-    let groups = vec![4588, 29, 23, 24];
     Shape {
         ciphers: vec![
-            0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
-            0x009c, 0x009d, 0x002f, 0x0035,
+            GREASE_PLACEHOLDER,
+            0x1301,
+            0x1302,
+            0x1303,
+            0xc02b,
+            0xc02f,
+            0xc02c,
+            0xc030,
+            0xcca9,
+            0xcca8,
+            0xc013,
+            0xc014,
+            0x009c,
+            0x009d,
+            0x002f,
+            0x0035,
         ],
-        groups,
+        groups: vec![GREASE_PLACEHOLDER, 4588, 29, 23, 24],
         sigalgs: vec![
             0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
         ],
-        extensions: vec![
-            0,     // server_name
-            23,    // extended_master_secret
-            65281, // renegotiation_info
-            10,    // supported_groups
-            11,    // ec_point_formats
-            35,    // session_ticket
-            16,    // alpn
-            5,     // status_request
-            13,    // signature_algorithms
-            18,    // signed_certificate_timestamp
-            51,    // key_share
-            43,    // supported_versions
-            45,    // psk_key_exchange_modes
-            17513, // application_settings (ALPS)
-            65037, // GREASE ECH (0xfe0d)
-        ],
-        grease: true,
-        grease_last: true,
+        extensions: [
+            vec![ExtSpec::Grease],
+            exts(&[
+                0,     // server_name
+                23,    // extended_master_secret
+                65281, // renegotiation_info
+                10,    // supported_groups
+                11,    // ec_point_formats
+                35,    // session_ticket
+                16,    // alpn
+                5,     // status_request
+                13,    // signature_algorithms
+                18,    // signed_certificate_timestamp
+                51,    // key_share
+                43,    // supported_versions
+                45,    // psk_key_exchange_modes
+                17513, // application_settings (ALPS)
+                65037, // GREASE ECH (0xfe0d)
+                21,    // padding (emitted only in the 256..512 window)
+            ]),
+            vec![ExtSpec::Grease],
+        ]
+        .concat(),
         default_alpn: vec!["h2".into(), "http/1.1".into()],
-        key_shares: vec![4588, 29],
-        ec_point_formats: vec![1, 0],
+        key_shares: vec![GREASE_PLACEHOLDER, 4588, 29],
+        ec_point_formats: vec![0],
         shuffle_extensions: true,
-        versions: vec![0x0304, 0x0303],
-        grease_ech: Some((vec![0x0001], vec![144, 176, 208, 240])),
+        versions: vec![GREASE_PLACEHOLDER, 0x0304, 0x0303],
+        grease_ech: Some(GreaseEchSpec {
+            suites: vec![(0x0001, 0x0001)],
+            payload_lens: vec![144, 176, 208, 240],
+        }),
+        alps: Some((17513, vec!["h2".into()])),
+        psk_modes: vec![1],
+        ..Default::default()
     }
 }
 
+/// Legacy Firefox shape (REALITY/Vision only; the plain
+/// firefox fingerprint uses the firefox_148 parrot).
 pub(crate) fn firefox_shape() -> Shape {
     Shape {
         ciphers: vec![
@@ -79,47 +203,77 @@ pub(crate) fn firefox_shape() -> Shape {
         sigalgs: vec![
             0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
         ],
-        extensions: vec![
+        extensions: exts(&[
             0, 23, 65281, 10, 11, 35, 16, 5, 34, // delegated_credentials
-            13, 43, 51, 45, 28, 65037, // record_size_limit, GREASE ECH
-        ],
-        grease: false,
-        grease_last: false,
+            13, 43, 51, 45, 28, 65037, 21, // record_size_limit, GREASE ECH, padding
+        ]),
         default_alpn: vec!["h2".into(), "http/1.1".into()],
         key_shares: vec![29, 23],
-        ec_point_formats: vec![1, 0],
+        ec_point_formats: vec![0],
         shuffle_extensions: false,
         versions: vec![0x0304, 0x0303],
-        grease_ech: Some((vec![0x0001, 0x0003], vec![239])),
+        grease_ech: Some(GreaseEchSpec {
+            suites: vec![(0x0001, 0x0001), (0x0001, 0x0003)],
+            payload_lens: vec![239],
+        }),
+        psk_modes: vec![1],
+        delegated_credentials: vec![0x0403, 0x0503, 0x0603, 0x0203],
+        record_size_limit: Some(0x4001),
+        ..Default::default()
     }
 }
 
+/// Legacy Safari/iOS shape (REALITY/Vision only; the plain
+/// safari/ios fingerprints use the safari_26_3 / ios_14
+/// parrots). Current Safari hello as sent by official
+/// sing-box uTLS (GREASE, X25519MLKEM768 + X25519 shares,
+/// application_settings_new; compress_certificate omitted,
+/// see module docs). REALITY servers validate hello
+/// consistency; the old Safari 16 shape with an injected
+/// MLKEM share is rejected.
 pub(crate) fn safari_shape(ios: bool) -> Shape {
-    // Current Safari hello as sent by official sing-box uTLS
-    // (GREASE, X25519MLKEM768 + X25519 shares,
-    // application_settings_new; compress_certificate omitted,
-    // see module docs). REALITY servers
-    // validate hello consistency; the old Safari 16 shape with
-    // an injected MLKEM share is rejected.
     let _ = ios;
     Shape {
         ciphers: vec![
-            0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
-            0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+            GREASE_PLACEHOLDER,
+            0x1301,
+            0x1302,
+            0x1303,
+            0xc02c,
+            0xc02b,
+            0xcca9,
+            0xc030,
+            0xc02f,
+            0xcca8,
+            0xc00a,
+            0xc009,
+            0xc014,
+            0xc013,
+            0x009d,
+            0x009c,
+            0x0035,
+            0x002f,
+            0xc008,
+            0xc012,
+            0x000a,
         ],
-        groups: vec![4588, 29, 23, 24, 25],
+        groups: vec![GREASE_PLACEHOLDER, 4588, 29, 23, 24, 25],
         sigalgs: vec![
             0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
         ],
-        extensions: vec![0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43],
-        grease: true,
-        grease_last: true,
+        extensions: [
+            vec![ExtSpec::Grease],
+            exts(&[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 21]),
+            vec![ExtSpec::Grease],
+        ]
+        .concat(),
         default_alpn: vec!["h2".into(), "http/1.1".into()],
-        key_shares: vec![4588, 29],
-        ec_point_formats: vec![1, 0],
+        key_shares: vec![GREASE_PLACEHOLDER, 4588, 29],
+        ec_point_formats: vec![0],
         shuffle_extensions: false,
-        versions: vec![0x0304, 0x0303, 0x0302, 0x0301],
-        grease_ech: None,
+        versions: vec![GREASE_PLACEHOLDER, 0x0304, 0x0303, 0x0302, 0x0301],
+        psk_modes: vec![1],
+        ..Default::default()
     }
 }
 
@@ -136,18 +290,21 @@ pub(crate) fn plain_shape() -> Shape {
         sigalgs: vec![
             0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
         ],
-        extensions: vec![0, 10, 11, 13, 16, 45, 43, 51],
-        grease: false,
-        grease_last: false,
+        extensions: exts(&[0, 10, 11, 13, 16, 45, 43, 51]),
         default_alpn: Vec::new(),
         key_shares: vec![4588, 29],
-        ec_point_formats: vec![1, 0],
+        ec_point_formats: vec![0],
         shuffle_extensions: false,
         versions: vec![0x0304],
-        grease_ech: None,
+        psk_modes: vec![1],
+        ..Default::default()
     }
 }
 
+/// Legacy shape by official fingerprint name. REALITY and
+/// Vision keep exactly this handling (batch 2 regression
+/// tests pin it); plain uTLS fingerprints go through
+/// `parrot_shape` instead.
 pub(crate) fn shape_for(fingerprint: &str) -> Shape {
     match fingerprint {
         "chrome_pq" | "chrome_pq_psk" => chrome_shape(true),
@@ -160,14 +317,16 @@ pub(crate) fn shape_for(fingerprint: &str) -> Shape {
             let mut shape = chrome_shape(false);
             shape.shuffle_extensions = false;
             shape.grease_ech = None;
-            shape.extensions.retain(|e| *e != 65037);
+            shape.extensions.retain(|ext| ext.type_id() != Some(65037));
             shape
         }
         "firefox" => firefox_shape(),
         "safari" => safari_shape(false),
         "ios" => safari_shape(true),
         "android" => Shape {
-            // HelloAndroid_11_OkHttp approximation.
+            // HelloAndroid_11_OkHttp approximation (legacy
+            // REALITY/Vision only; plain android is an
+            // explicit dispatch error, batch 2).
             ciphers: vec![
                 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
                 0xc014, 0x009c, 0x009d, 0x002f, 0x0035, 0x000a,
@@ -176,52 +335,230 @@ pub(crate) fn shape_for(fingerprint: &str) -> Shape {
             sigalgs: vec![
                 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
             ],
-            extensions: vec![0, 23, 65281, 10, 11, 35, 16, 5, 13, 43, 51, 45],
-            grease: false,
-            grease_last: false,
+            extensions: exts(&[0, 23, 65281, 10, 11, 35, 16, 5, 13, 43, 51, 45, 21]),
             default_alpn: vec!["h2".into(), "http/1.1".into()],
             key_shares: vec![29, 23],
-            ec_point_formats: vec![3, 0, 1, 2],
+            ec_point_formats: vec![0, 1, 2],
             shuffle_extensions: false,
             versions: vec![0x0304, 0x0303],
-            grease_ech: None,
+            psk_modes: vec![1],
+            ..Default::default()
         },
         "360" | "qq" => Shape {
             // Older Chromium-based parrots: TLS1.3 ciphers first,
-            // fewer extensions, no GREASE.
+            // fewer extensions, no GREASE (legacy REALITY/Vision
+            // only; plain qq uses the qq_11_1 parrot, plain 360
+            // is an explicit dispatch error, batch 2).
             ciphers: vec![
                 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
                 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
             ],
             groups: vec![29, 23, 24],
             sigalgs: vec![0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806],
-            extensions: vec![0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 43, 51, 45],
-            grease: false,
-            grease_last: false,
+            extensions: exts(&[0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 43, 51, 45, 21]),
             default_alpn: vec!["h2".into(), "http/1.1".into()],
             key_shares: vec![29, 23],
-            ec_point_formats: vec![3, 0, 1, 2],
+            ec_point_formats: vec![0, 1, 2],
             shuffle_extensions: false,
             versions: vec![0x0304, 0x0303],
-            grease_ech: None,
+            psk_modes: vec![1],
+            ..Default::default()
         },
         "random" => {
             // Official picks once at init among chrome/firefox/safari.
-            use std::sync::OnceLock;
-            static PICK: OnceLock<u8> = OnceLock::new();
-            match PICK.get_or_init(|| rand_bytes(1)[0] % 3) {
-                0 => chrome_shape(false),
-                1 => firefox_shape(),
-                _ => safari_shape(false),
+            match random_modern_pick().name {
+                "firefox_148" => firefox_shape(),
+                "safari_26_3" => safari_shape(false),
+                _ => chrome_shape(false),
             }
         }
-        "randomized" => {
-            let mut shape = chrome_shape(false);
-            shuffle(&mut shape.extensions);
-            shuffle(&mut shape.ciphers);
-            shape
-        }
+        "randomized" => randomized_shape(),
         _ => chrome_shape(false),
+    }
+}
+
+/// Generated `randomized` shape: legacy chrome base with
+/// shuffled extension/cipher order. Registered deviation:
+/// upstream weighted generation (cipher removal, version
+/// weights, random groups/shares) is not implemented
+/// (utls_matrix::assess_generated).
+pub(crate) fn randomized_shape() -> Shape {
+    let mut shape = chrome_shape(false);
+    // Shuffle non-GREASE extension slots in place and the
+    // non-GREASE ciphers (GREASE cipher stays first, as
+    // before).
+    let mut slots: Vec<ExtSpec> = shape
+        .extensions
+        .iter()
+        .copied()
+        .filter(|ext| *ext != ExtSpec::Grease)
+        .collect();
+    shuffle(&mut slots);
+    let mut slots = slots.into_iter();
+    for ext in &mut shape.extensions {
+        if *ext != ExtSpec::Grease {
+            *ext = slots.next().unwrap();
+        }
+    }
+    shuffle(&mut shape.ciphers[1..]);
+    shape
+}
+
+/// `random` official target: picked once per process among
+/// HelloChrome_Auto / HelloFirefox_Auto / HelloSafari_Auto
+/// (official picks once at init), shared by dispatch,
+/// boring and the hand-written builder so one config always
+/// lands on one parrot.
+pub(crate) fn random_modern_pick() -> &'static Parrot {
+    use std::sync::OnceLock;
+    static PICK: OnceLock<&'static Parrot> = OnceLock::new();
+    PICK.get_or_init(|| {
+        let name = match rand_bytes(1)[0] % 3 {
+            0 => "chrome_133",
+            1 => "firefox_148",
+            _ => "safari_26_3",
+        };
+        common::utls_catalog::parrot(name).expect("catalogue parrot")
+    })
+}
+
+/// The catalogue parrot an official fingerprint name
+/// resolves to (`random` = the process pick); `None` for
+/// `randomized` (generated, no fixed spec) and unknown
+/// names (dispatch errors on those before any dial).
+pub(crate) fn official_parrot(fingerprint: &str) -> Option<&'static Parrot> {
+    match common::utls_catalog::resolve_official(fingerprint)? {
+        OfficialTarget::Parrot(name) => common::utls_catalog::parrot(name),
+        OfficialTarget::RandomModern => Some(random_modern_pick()),
+        OfficialTarget::Randomized => None,
+    }
+}
+
+/// Catalogue-driven shape: transcribe the parrot verbatim.
+/// Deviations applied here (registered in utls_matrix):
+/// supported_versions entries below TLS 1.2 are dropped
+/// (TLS 1.0/1.1 removed); pre_shared_key is omitted at
+/// build time without a session ticket (as upstream).
+/// Everything else — including ALPS codepoint, trust
+/// anchors, channel_id/NPN fake extensions and
+/// compress_certificate algorithms — is emitted as
+/// catalogued.
+pub(crate) fn parrot_shape(parrot: &Parrot) -> Shape {
+    let mut shape = Shape {
+        ciphers: parrot.cipher_suites.to_vec(),
+        shuffle_extensions: parrot.shuffle_extensions,
+        session_id_sha256: parrot.session_id_sha256,
+        ..Default::default()
+    };
+    for extension in parrot.extensions {
+        match extension {
+            CatalogExtension::Grease => shape.extensions.push(ExtSpec::Grease),
+            CatalogExtension::SupportedGroups(groups) => {
+                shape.groups = groups.to_vec();
+                shape.extensions.push(ExtSpec::Type(10));
+            }
+            CatalogExtension::EcPointFormats(formats) => {
+                shape.ec_point_formats = formats.to_vec();
+                shape.extensions.push(ExtSpec::Type(11));
+            }
+            CatalogExtension::SignatureAlgorithms(sigalgs) => {
+                shape.sigalgs = sigalgs.to_vec();
+                shape.extensions.push(ExtSpec::Type(13));
+            }
+            CatalogExtension::Alpn(protocols) => {
+                shape.default_alpn = protocols.iter().map(|p| p.to_string()).collect();
+                shape.extensions.push(ExtSpec::Type(16));
+            }
+            CatalogExtension::KeyShare {
+                groups,
+                reuse_hybrid_classical,
+            } => {
+                shape.key_shares = groups.to_vec();
+                shape.reuse_hybrid_classical = *reuse_hybrid_classical;
+                shape.extensions.push(ExtSpec::Type(51));
+            }
+            CatalogExtension::PskKeyExchangeModes(modes) => {
+                shape.psk_modes = modes.to_vec();
+                shape.extensions.push(ExtSpec::Type(45));
+            }
+            CatalogExtension::SupportedVersions(versions) => {
+                shape.versions = versions
+                    .iter()
+                    .copied()
+                    .filter(|version| *version == GREASE_PLACEHOLDER || *version >= 0x0303)
+                    .collect();
+                shape.extensions.push(ExtSpec::Type(43));
+            }
+            CatalogExtension::CompressCertificate(algorithms) => {
+                shape.compress_certificate = algorithms.to_vec();
+                shape.extensions.push(ExtSpec::Type(27));
+            }
+            CatalogExtension::ApplicationSettings {
+                new_codepoint,
+                protocols,
+            } => {
+                let codepoint = if *new_codepoint { 17613 } else { 17513 };
+                shape.alps = Some((codepoint, protocols.iter().map(|p| p.to_string()).collect()));
+                shape.extensions.push(ExtSpec::Type(codepoint));
+            }
+            CatalogExtension::GreaseEch {
+                suites,
+                payload_lens,
+            } => {
+                shape.grease_ech = Some(GreaseEchSpec {
+                    suites: suites.to_vec(),
+                    // Catalogue lengths are pre-encryption;
+                    // wire payload is 16 bytes longer.
+                    payload_lens: payload_lens.iter().map(|len| len + 16).collect(),
+                });
+                shape.extensions.push(ExtSpec::Type(65037));
+            }
+            CatalogExtension::DelegatedCredentials(sigalgs) => {
+                shape.delegated_credentials = sigalgs.to_vec();
+                shape.extensions.push(ExtSpec::Type(34));
+            }
+            CatalogExtension::RecordSizeLimit(limit) => {
+                shape.record_size_limit = Some(*limit);
+                shape.extensions.push(ExtSpec::Type(28));
+            }
+            CatalogExtension::TrustAnchors(ids) => {
+                shape.trust_anchors = ids.iter().map(|id| id.to_vec()).collect();
+                shape.extensions.push(ExtSpec::Type(0xca34));
+            }
+            other => {
+                if let Some(type_id) = other.type_id() {
+                    shape.extensions.push(ExtSpec::Type(type_id));
+                }
+            }
+        }
+    }
+    shape
+}
+
+/// Shape selection for one dial (client.rs): plain hello
+/// for kernel-only configs, legacy shapes for REALITY /
+/// Vision (fingerprint handling unchanged, batch 2), and
+/// the catalogue parrot shape for plain uTLS fingerprints.
+pub(crate) fn select_shape(tls: &TlsOptions, vision: bool) -> Shape {
+    let utls_enabled = tls.utls.as_ref().is_some_and(|u| u.enabled);
+    let reality = tls.reality.as_ref().is_some_and(|r| r.enabled);
+    if !utls_enabled && !reality && !vision {
+        return plain_shape();
+    }
+    let fingerprint = tls
+        .utls
+        .as_ref()
+        .map(|u| u.fingerprint.as_str())
+        .unwrap_or("");
+    if reality || vision {
+        return shape_for(fingerprint);
+    }
+    match official_parrot(fingerprint) {
+        Some(parrot) => parrot_shape(parrot),
+        None if fingerprint == "randomized" => randomized_shape(),
+        // Unknown names error in dispatch before any dial;
+        // direct callers keep the legacy fallback.
+        None => shape_for(fingerprint),
     }
 }
 
@@ -445,6 +782,7 @@ pub(crate) struct Grease {
     pub(crate) extension1: u16,
     pub(crate) extension2: u16,
     pub(crate) version: u16,
+    pub(crate) sigalg: u16,
 }
 
 impl Grease {
@@ -460,6 +798,7 @@ impl Grease {
             extension1,
             extension2,
             version: grease_value(),
+            sigalg: grease_value(),
         }
     }
 }
@@ -470,6 +809,34 @@ pub(crate) struct HelloContext<'a> {
     pub(crate) shape: &'a Shape,
     pub(crate) shares: &'a [KeyShare],
     pub(crate) grease: Grease,
+}
+
+fn u16_list(values: &[u16], grease: u16) -> Vec<u8> {
+    let mut list = Vec::new();
+    for value in values {
+        let value = if *value == GREASE_PLACEHOLDER {
+            grease
+        } else {
+            *value
+        };
+        list.extend_from_slice(&value.to_be_bytes());
+    }
+    let mut data = Vec::new();
+    data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    data.extend_from_slice(&list);
+    data
+}
+
+fn protocol_list(protocols: &[String]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for proto in protocols {
+        list.push(proto.len() as u8);
+        list.extend_from_slice(proto.as_bytes());
+    }
+    let mut data = Vec::new();
+    data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    data.extend_from_slice(&list);
+    data
 }
 
 pub(crate) fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
@@ -486,95 +853,81 @@ pub(crate) fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u
             Some(data)
         }
         5 => Some(vec![1, 0, 0, 0, 0]), // status_request OCSP, empty lists
-        10 => {
-            let mut list = Vec::new();
-            if shape.grease {
-                list.extend_from_slice(&ctx.grease.group.to_be_bytes());
-            }
-            for g in &shape.groups {
-                list.extend_from_slice(&g.to_be_bytes());
-            }
-            let mut data = Vec::new();
-            data.extend_from_slice(&(list.len() as u16).to_be_bytes());
-            data.extend_from_slice(&list);
+        10 => Some(u16_list(&shape.groups, ctx.grease.group)),
+        11 => {
+            let mut data = vec![shape.ec_point_formats.len() as u8];
+            data.extend_from_slice(&shape.ec_point_formats);
             Some(data)
         }
-        11 => Some(shape.ec_point_formats.clone()),
-        13 => {
-            let mut data = Vec::new();
-            data.extend_from_slice(&((shape.sigalgs.len() * 2) as u16).to_be_bytes());
-            for s in &shape.sigalgs {
-                data.extend_from_slice(&s.to_be_bytes());
-            }
-            Some(data)
-        }
+        13 => Some(u16_list(&shape.sigalgs, ctx.grease.sigalg)),
         16 => {
             if ctx.alpn.is_empty() {
                 return None;
             }
-            let mut list = Vec::new();
-            for proto in &ctx.alpn {
-                list.push(proto.len() as u8);
-                list.extend_from_slice(proto.as_bytes());
-            }
-            let mut data = Vec::new();
-            data.extend_from_slice(&(list.len() as u16).to_be_bytes());
-            data.extend_from_slice(&list);
-            Some(data)
+            Some(protocol_list(&ctx.alpn))
         }
-        18 => Some(Vec::new()),                       // SCT
-        23 => Some(Vec::new()),                       // extended_master_secret
-        28 => Some(0x4001u16.to_be_bytes().to_vec()), // record_size_limit
-        34 => {
-            // delegated_credentials sigalgs
-            let schemes: [u16; 4] = [0x0403, 0x0503, 0x0603, 0x0203];
-            let mut data = Vec::new();
-            data.extend_from_slice(&((schemes.len() * 2) as u16).to_be_bytes());
-            for s in schemes {
-                data.extend_from_slice(&s.to_be_bytes());
+        18 => Some(Vec::new()), // SCT
+        23 => Some(Vec::new()), // extended_master_secret
+        27 => {
+            // compress_certificate: algorithm list, vec8 of
+            // u16 (RFC 8879).
+            if shape.compress_certificate.is_empty() {
+                return None;
+            }
+            let mut data = vec![(shape.compress_certificate.len() * 2) as u8];
+            for algorithm in &shape.compress_certificate {
+                data.extend_from_slice(&algorithm.to_be_bytes());
             }
             Some(data)
         }
+        28 => Some(shape.record_size_limit?.to_be_bytes().to_vec()),
+        34 => Some(u16_list(&shape.delegated_credentials, ctx.grease.sigalg)),
         35 => Some(Vec::new()), // session_ticket
+        // pre_shared_key: omitted without a session ticket,
+        // as upstream (no resumption wired).
+        41 => None,
         43 => {
-            let mut data = vec![0u8]; // length filled below
-            if shape.grease {
-                data.extend_from_slice(&ctx.grease.version.to_be_bytes());
+            if shape.versions.is_empty() {
+                return None;
             }
+            let mut data = vec![0u8]; // length filled below
             for version in &shape.versions {
+                let version = if *version == GREASE_PLACEHOLDER {
+                    ctx.grease.version
+                } else {
+                    *version
+                };
                 data.extend_from_slice(&version.to_be_bytes());
             }
             data[0] = (data.len() - 1) as u8;
             Some(data)
         }
-        65037 => {
-            // GREASE ECH (draft-ietf-tls-esni): outer hello,
-            // HKDF-SHA256, random aead/config_id/enc/payload
-            // shaped like the browser profile (meow-rs
-            // reality_hello grease_ech_data principle).
-            let (aeads, payload_lens) = shape.grease_ech.as_ref()?;
-            let pick = |n: usize| (rand_bytes(1)[0] as usize) % n;
-            let aead = aeads[pick(aeads.len())];
-            let payload_len = payload_lens[pick(payload_lens.len())] as usize;
-            let mut data = vec![0u8]; // outer
-            data.extend_from_slice(&0x0001u16.to_be_bytes());
-            data.extend_from_slice(&aead.to_be_bytes());
-            data.push(rand_bytes(1)[0]); // config_id
-            data.extend_from_slice(&32u16.to_be_bytes());
-            data.extend_from_slice(&rand_bytes(32));
-            data.extend_from_slice(&(payload_len as u16).to_be_bytes());
-            data.extend_from_slice(&rand_bytes(payload_len));
+        45 => {
+            if shape.psk_modes.is_empty() {
+                return None;
+            }
+            let mut data = vec![shape.psk_modes.len() as u8];
+            data.extend_from_slice(&shape.psk_modes);
             Some(data)
         }
-        45 => Some(vec![1, 1]), // psk_key_exchange_modes: psk_dhe_ke
         51 => {
             let mut list = Vec::new();
-            if shape.grease {
-                list.extend_from_slice(&ctx.grease.group.to_be_bytes());
-                list.extend_from_slice(&1u16.to_be_bytes());
-                list.push(0);
+            let mut shares = ctx.shares.iter();
+            for group in &shape.key_shares {
+                if *group == GREASE_PLACEHOLDER {
+                    list.extend_from_slice(&ctx.grease.group.to_be_bytes());
+                    list.extend_from_slice(&1u16.to_be_bytes());
+                    list.push(0);
+                } else if let Some(share) = shares.next() {
+                    list.extend_from_slice(&share.group.to_be_bytes());
+                    list.extend_from_slice(&(share.public.len() as u16).to_be_bytes());
+                    list.extend_from_slice(&share.public);
+                }
             }
-            for share in ctx.shares {
+            // Shares generated beyond the shape list (REALITY
+            // HRR retention builds its own entries; this is
+            // only a safety net for direct callers).
+            for share in shares {
                 list.extend_from_slice(&share.group.to_be_bytes());
                 list.extend_from_slice(&(share.public.len() as u16).to_be_bytes());
                 list.extend_from_slice(&share.public);
@@ -584,10 +937,47 @@ pub(crate) fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u
             data.extend_from_slice(&list);
             Some(data)
         }
-        17513 => {
-            // application_settings (ALPS): Chrome advertises
-            // only h2 here, whatever the ALPN list carries.
-            Some(vec![0, 3, 2, b'h', b'2'])
+        13172 => Some(Vec::new()), // next_protocol_negotiation (fake, as upstream)
+        17513 | 17613 => {
+            // application_settings (ALPS): protocol list from
+            // the parrot (Chrome advertises only h2 here,
+            // whatever the ALPN list carries).
+            let (_, protocols) = shape.alps.as_ref()?;
+            Some(protocol_list(protocols))
+        }
+        30031 | 30032 => Some(Vec::new()), // channel_id (fake, as upstream)
+        65037 => {
+            // GREASE ECH (draft-ietf-tls-esni): outer hello,
+            // candidate HPKE suite, random config_id/enc/
+            // payload shaped like the parrot profile.
+            let spec = shape.grease_ech.as_ref()?;
+            let pick = |n: usize| (rand_bytes(1)[0] as usize) % n;
+            let (kdf, aead) = spec.suites[pick(spec.suites.len())];
+            let payload_len = spec.payload_lens[pick(spec.payload_lens.len())] as usize;
+            let mut data = vec![0u8]; // outer
+            data.extend_from_slice(&kdf.to_be_bytes());
+            data.extend_from_slice(&aead.to_be_bytes());
+            data.push(rand_bytes(1)[0]); // config_id
+            data.extend_from_slice(&32u16.to_be_bytes());
+            data.extend_from_slice(&rand_bytes(32));
+            data.extend_from_slice(&(payload_len as u16).to_be_bytes());
+            data.extend_from_slice(&rand_bytes(payload_len));
+            Some(data)
+        }
+        0xca34 => {
+            // trust_anchors: vec16 of vec8 trust anchor IDs.
+            if shape.trust_anchors.is_empty() {
+                return None;
+            }
+            let mut list = Vec::new();
+            for id in &shape.trust_anchors {
+                list.push(id.len() as u8);
+                list.extend_from_slice(id);
+            }
+            let mut data = Vec::new();
+            data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+            data.extend_from_slice(&list);
+            Some(data)
         }
         65281 => Some(vec![0]), // renegotiation_info
         _ => None,
@@ -645,56 +1035,114 @@ pub(crate) fn build_client_hello_hrr(
         shares,
         grease,
     };
-    let mut extensions = Vec::new();
-    // First/last GREASE extensions must differ: a duplicate
-    // extension type is a fatal alert (uTLS picks distinct
-    // values too).
-    if shape.grease {
-        ext(&mut extensions, grease.extension1, &[]);
-    }
+    // Extension order: shuffle parrots shuffle every slot
+    // except GREASE / padding / pre_shared_key, which stay
+    // pinned at their catalogue positions (upstream
+    // ShuffleChromeTLSExtensions).
     let mut extension_order = shape.extensions.clone();
     if shape.shuffle_extensions {
-        // Chrome shuffle pins GREASE (added outside) and the
-        // padding extension last (meow-rs profile principle).
-        let has_padding = extension_order.contains(&21);
-        extension_order.retain(|e| *e != 21);
-        shuffle(&mut extension_order);
-        if has_padding {
-            extension_order.push(21);
+        let pinned =
+            |ext: &ExtSpec| *ext == ExtSpec::Grease || matches!(ext.type_id(), Some(21) | Some(41));
+        let mut slots: Vec<ExtSpec> = extension_order
+            .iter()
+            .copied()
+            .filter(|ext| !pinned(ext))
+            .collect();
+        shuffle(&mut slots);
+        let mut slots = slots.into_iter();
+        for ext in &mut extension_order {
+            if !pinned(ext) {
+                *ext = slots.next().unwrap();
+            }
         }
     }
-    for ext_type in &extension_order {
-        if let Some(data) = build_extension(*ext_type, &ctx) {
-            ext(&mut extensions, *ext_type, &data);
+    // Build every extension except padding first; padding
+    // (BoringSSL style) is emitted at its slot only when
+    // the hello would otherwise be 256..512 bytes, padding
+    // it to exactly 512.
+    let mut built: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut grease_seen = 0usize;
+    for ext_spec in &extension_order {
+        match ext_spec {
+            ExtSpec::Grease => {
+                // First GREASE extension empty, second one
+                // zero byte; values distinct (a duplicate
+                // extension type is a fatal alert).
+                let (type_id, body) = if grease_seen == 0 {
+                    (grease.extension1, Vec::new())
+                } else {
+                    (grease.extension2, vec![0u8])
+                };
+                grease_seen += 1;
+                let mut entry = Vec::new();
+                ext(&mut entry, type_id, &body);
+                built.push(Some(entry));
+            }
+            ExtSpec::Type(21) => built.push(None), // padding slot
+            ExtSpec::Type(type_id) => {
+                built.push(build_extension(*type_id, &ctx).map(|data| {
+                    let mut entry = Vec::new();
+                    ext(&mut entry, *type_id, &data);
+                    entry
+                }));
+            }
         }
     }
     if let Some(cookie) = cookie {
         // HRR cookie extension (44): cookie vec16.
         let mut data = (cookie.len() as u16).to_be_bytes().to_vec();
         data.extend_from_slice(cookie);
-        ext(&mut extensions, 44, &data);
+        let mut entry = Vec::new();
+        ext(&mut entry, 44, &data);
+        built.push(Some(entry));
     }
-    // utls padding extension to 512 when hello would be 256..512.
-    let approx = 4 + 2 + 32 + 1 + 32 + 2 + shape.ciphers.len() * 2 + 2 + 2 + extensions.len();
-    if (256..512).contains(&approx) {
-        let pad = 512 - approx - 4;
-        ext(&mut extensions, 21, &vec![0u8; pad]);
+    let extensions_len: usize = built.iter().flatten().map(|entry| entry.len()).sum();
+    // Handshake message length without padding: header(4) +
+    // version(2) + random(32) + session_id(1+32) +
+    // ciphers(2+2n) + compression(2) + extensions(2+n).
+    let approx = 4 + 2 + 32 + 1 + 32 + 2 + shape.ciphers.len() * 2 + 2 + 2 + extensions_len;
+    let padding = if (256..512).contains(&approx) {
+        // Padding extension header is 4 bytes; body fills
+        // the hello to exactly 512.
+        Some(512 - approx - 4)
+    } else {
+        None
+    };
+    let mut extensions = Vec::new();
+    for (ext_spec, entry) in extension_order.iter().zip(built.iter()) {
+        if *ext_spec == ExtSpec::Type(21) {
+            if let Some(pad) = padding {
+                ext(&mut extensions, 21, &vec![0u8; pad]);
+            }
+        } else if let Some(entry) = entry {
+            extensions.extend_from_slice(entry);
+        }
     }
-    if shape.grease && shape.grease_last {
-        ext(&mut extensions, grease.extension2, &[0]);
+    // Cookie entry (appended after the shape slots above).
+    if cookie.is_some() {
+        if let Some(Some(entry)) = built.last() {
+            extensions.extend_from_slice(entry);
+        }
     }
 
+    let session_id = if shape.session_id_sha256 {
+        sha2::Sha256::digest(random).into()
+    } else {
+        *session_id
+    };
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(&random);
     body.push(32);
-    body.extend_from_slice(session_id);
+    body.extend_from_slice(&session_id);
     let mut ciphers = Vec::new();
-    if shape.grease {
-        ciphers.extend_from_slice(&grease.cipher.to_be_bytes());
-    }
-    for c in &shape.ciphers {
-        ciphers.extend_from_slice(&c.to_be_bytes());
+    for cipher in &shape.ciphers {
+        let cipher = if *cipher == GREASE_PLACEHOLDER {
+            grease.cipher
+        } else {
+            *cipher
+        };
+        ciphers.extend_from_slice(&cipher.to_be_bytes());
     }
     body.extend_from_slice(&(ciphers.len() as u16).to_be_bytes());
     body.extend_from_slice(&ciphers);

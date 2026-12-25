@@ -63,11 +63,6 @@ pub async fn dial_tls13(
     roots_der: &[Vec<u8>],
     client_cert: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
 ) -> Result<(BoxStream, crate::tls_dispatch::NegotiatedTls), CoreError> {
-    let fingerprint = tls
-        .utls
-        .as_ref()
-        .map(|u| u.fingerprint.as_str())
-        .unwrap_or("");
     let utls_enabled = tls.utls.as_ref().is_some_and(|u| u.enabled);
     // kernel_tx/kernel_rx without uTLS/REALITY/Vision lands
     // here only for the traffic secrets (ktls.rs); use the
@@ -81,26 +76,51 @@ pub async fn dial_tls13(
             ));
         }
     }
-    let mut shape = if !utls_enabled
-        && tls.reality.as_ref().is_none_or(|r| !r.enabled)
-        && common::current_vision_splice().is_none()
-    {
-        plain_shape()
-    } else {
-        shape_for(fingerprint)
-    };
-    // Version bounds (tls_dispatch): this backend negotiates
-    // TLS 1.3 only, so the hello must offer exactly that —
-    // the parrot shapes list 1.2 (safari also 1.1/1.0), which
-    // previously advertised versions min_version forbade and
-    // hid that max_version 1.2 was being violated. Dispatch
-    // has already rejected max_version < 1.3 pre-handshake.
-    shape.versions = vec![0x0304];
+    let vision = common::current_vision_splice().is_some();
     let reality = tls.reality.as_ref().filter(|r| r.enabled);
+    let mut shape = select_shape(tls, vision);
+    // Version bounds (tls_dispatch): this backend completes
+    // TLS 1.3 only. REALITY/Vision/plain keep the legacy
+    // offer exactly (GREASE + 1.3 where the legacy shape
+    // greases). A plain uTLS parrot offers its catalogue
+    // versions intersected with the configured bounds
+    // (1.0/1.1 already dropped in parrot_shape); if the
+    // server nevertheless negotiates TLS 1.2 the handshake
+    // errors explicitly in parse_server_hello — no silent
+    // fallback, and dispatch has already rejected
+    // max_version < 1.3 for this backend pre-handshake.
+    if reality.is_some() || vision || !utls_enabled {
+        shape.versions = if shape
+            .versions
+            .contains(&common::utls_catalog::GREASE_PLACEHOLDER)
+        {
+            vec![common::utls_catalog::GREASE_PLACEHOLDER, 0x0304]
+        } else {
+            vec![0x0304]
+        };
+    } else {
+        let min_wire = match tls.min_version.as_str() {
+            "1.3" => 0x0304,
+            _ => 0x0303,
+        };
+        let max_wire = match tls.max_version.as_str() {
+            "1.2" => 0x0303,
+            _ => 0x0304,
+        };
+        shape.versions.retain(|version| {
+            *version == common::utls_catalog::GREASE_PLACEHOLDER
+                || (*version >= min_wire && *version <= max_wire)
+        });
+        if !shape.versions.contains(&0x0304) {
+            return Err(msg(
+                "tls13: fingerprint hello offers no TLS 1.3 within the configured version bounds",
+            ));
+        }
+    }
     if reality.is_some() && !shape.groups.contains(&4588) {
         shape.groups.insert(0, 4588);
     }
-    let mut share_groups = shape.key_shares.clone();
+    let mut share_groups = shape.share_groups();
     if reality.is_some() {
         // Current XTLS REALITY servers reject hellos without an
         // X25519MLKEM768 share before X25519 (XTLS/REALITY tls.go).
@@ -114,11 +134,17 @@ pub async fn dial_tls13(
     let mut shares: Vec<KeyShare> = Vec::new();
     // REALITY: one X25519 keypair across standalone + hybrid
     // shares and the auth ECDH (see gen_key_share_with_x25519).
-    let reality_x25519 = reality.map(|_| {
+    // REALITY: one X25519 keypair across standalone +
+    // hybrid shares and the auth ECDH. A parrot with
+    // reuse_hybrid_classical (firefox_148) shares the key
+    // the same way, per upstream.
+    let reality_x25519 = if reality.is_some() || shape.reuse_hybrid_classical {
         let mut secret = [0u8; 32];
         secret.copy_from_slice(&rand_bytes(32));
-        secret
-    });
+        Some(secret)
+    } else {
+        None
+    };
     for group in &share_groups {
         shares.push(gen_key_share_with_x25519(*group, reality_x25519)?);
     }
@@ -416,7 +442,17 @@ pub async fn dial_tls13(
             }
             let message: Vec<u8> = pending.drain(..4 + msg_len).collect();
             let msg_type = message[0];
-            let body = &message[4..];
+            // CompressedCertificate (RFC 8879): decompress
+            // to the Certificate body and process it as
+            // Certificate; the transcript keeps the original
+            // compressed message (appended below).
+            let decompressed;
+            let (msg_type, body) = if msg_type == 25 {
+                decompressed = decompress_certificate(&message[4..], &shape.compress_certificate)?;
+                (11, decompressed.as_slice())
+            } else {
+                (msg_type, &message[4..])
+            };
             match msg_type {
                 8 => {
                     // EncryptedExtensions: extensions vec16;
@@ -533,15 +569,6 @@ pub async fn dial_tls13(
                     server_finished = true;
                 }
                 4 => {} // NewSessionTicket
-                25 => {
-                    // CompressedCertificate: never advertised
-                    // (see module docs), so a server sending
-                    // one is out of spec; error explicitly
-                    // instead of misparsing it as Certificate.
-                    return Err(msg(
-                        "tls13: CompressedCertificate received but compress_certificate was not advertised",
-                    ));
-                }
                 other => return Err(msg(format!("tls13: unexpected handshake message {other}"))),
             }
             transcript.extend_from_slice(&message);
@@ -1261,4 +1288,70 @@ pub(crate) fn app_bridge_with_secrets(
         let _ = app_wr.shutdown().await;
     });
     Box::pin(app)
+}
+
+/// Decompress a CompressedCertificate body (RFC 8879):
+/// algorithm u16, uncompressed_length u24, compressed
+/// vec24. Only algorithms the hello advertised are
+/// accepted; the decompressed Certificate body is capped
+/// and its length must match exactly. Advertising follows
+/// the parrot catalogue (batch 2): zlib (1), brotli (2)
+/// and zstd (3) are all decodable here, so no advertised
+/// algorithm can break the handshake.
+pub(crate) fn decompress_certificate(
+    body: &[u8],
+    advertised: &[u16],
+) -> Result<Vec<u8>, CoreError> {
+    use std::io::Read as _;
+    let mut r = Reader::new(body);
+    let algorithm = r.u16()?;
+    if !advertised.contains(&algorithm) {
+        return Err(msg(format!(
+            "tls13: CompressedCertificate algorithm {algorithm} was not advertised              (advertised: {advertised:?})"
+        )));
+    }
+    let uncompressed_len = {
+        let bytes = r.take(3)?;
+        u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]) as usize
+    };
+    // Pre-authentication bound, in line with the server
+    // flight cap above.
+    if uncompressed_len > 512 * 1024 {
+        return Err(msg(
+            "tls13: CompressedCertificate uncompressed length too large",
+        ));
+    }
+    let compressed = r.vec24()?;
+    let mut out = Vec::with_capacity(uncompressed_len);
+    let read_result = match algorithm {
+        1 => flate2::read::ZlibDecoder::new(compressed)
+            .take(uncompressed_len as u64 + 1)
+            .read_to_end(&mut out),
+        2 => brotli::Decompressor::new(compressed, 4096)
+            .take(uncompressed_len as u64 + 1)
+            .read_to_end(&mut out),
+        3 => match zstd::stream::read::Decoder::new(compressed) {
+            Ok(decoder) => decoder
+                .take(uncompressed_len as u64 + 1)
+                .read_to_end(&mut out),
+            Err(err) => Err(err),
+        },
+        other => {
+            return Err(msg(format!(
+                "tls13: CompressedCertificate algorithm {other} unsupported"
+            )))
+        }
+    };
+    read_result.map_err(|err| {
+        msg(format!(
+            "tls13: CompressedCertificate decompression failed (algorithm {algorithm}): {err}"
+        ))
+    })?;
+    if out.len() != uncompressed_len {
+        return Err(msg(format!(
+            "tls13: CompressedCertificate length mismatch ({} != {uncompressed_len})",
+            out.len()
+        )));
+    }
+    Ok(out)
 }

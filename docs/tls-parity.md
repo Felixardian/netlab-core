@@ -20,10 +20,11 @@ row below claims official interop. Rows marked "unit" are
 | TLS 入口 | 选择后端 | min/max 预检 | 实际版本校验 | 测试 |
 |---|---|---|---|---|
 | 普通 TCP | rustls | Resolver：min>max/未知版本/显式 1.0/1.1 报错（TLS 1.0/1.1 已删除，最低 1.2），offer = bounds ∩ {1.3,1.2} | Validator：协商版本/cipher/ALPN/验证结果 | unit `rustls_offered_versions_follow_bounds`；loopback 5 行 |
-| Chrome uTLS | BoringSSL（feature 开 + eligible）否则 Custom TLS1.3 | Resolver：max<1.3 报错；cipher/curve 配指纹报错；eligible 字段决定 boring/custom 且记录在 ResolvedTlsConfig | Validator（boring 回报 version_str/cipher/ALPN；custom 回报 1.3/suite） | unit `capability_resolver_is_explicit`、矩阵行 |
-| 其它指纹 uTLS (firefox/safari/…) | Custom TLS1.3 | 同上；hello supported_versions 只 offer 1.3 | Validator + ServerHello 必须 1.3 | unit 六例矩阵、矩阵行 |
-| REALITY | Custom TLS1.3 | Resolver：需 uTLS、禁 disable_sni/ECH/cert-pin、public_key/short_id 预检、max<1.3 报错 | Validator，验证结果 = RealityVerified | unit `reality_requires_utls_and_valid_key` |
-| Vision | Custom TLS1.3（splice 在场时，即使无 uTLS） | Resolver：Vision+ECH 报错、max<1.3 报错 | Validator | unit 矩阵行 `vision splice` |
+| Chrome/Edge/QQ uTLS（boring 结论 parrot） | BoringSSL（feature 开 + eligible）否则 Custom TLS1.3 目录 shape | Resolver：按能力矩阵选后端并记录 parrot；boring 时 offered = bounds ∩ parrot versions（max1.2 可走 boring 1.2），custom 时 max<1.3 报错；cipher 配指纹报错 | Validator（boring 回报 version_str/cipher/ALPN；custom 回报 1.3/suite） | unit `boring_conclusion_fingerprints_resolve_with_parrot`、结构测试逐 parrot |
+| 其它指纹 uTLS (firefox/safari/ios) | Custom TLS1.3 目录 shape | 同上；hello supported_versions = 目录版本 ∩ bounds（1.0/1.1 已删），协商必须 1.3、选 1.2 显式报错不降级 | Validator + ServerHello 必须 1.3 | unit 六例矩阵、结构测试逐 parrot |
+| 360 / android uTLS（none 结论 parrot） | —（REALITY/Vision 除外，见下） | Resolver 预检显式报错，列缺失要素；无字节写出、不近似 shape | — | unit `none_parrot_fingerprints_error_listing_missing_elements` |
+| REALITY | Custom TLS1.3（legacy shape，批2 不变） | Resolver：需 uTLS、禁 disable_sni/ECH/cert-pin、public_key/short_id 预检、max<1.3 报错；矩阵 none 错误豁免（legacy 指纹处理保持现状） | Validator，验证结果 = RealityVerified | unit `reality_requires_utls_and_valid_key`、结构回归 `reality_and_vision_keep_legacy_shapes` |
+| Vision | Custom TLS1.3（splice 在场时，即使无 uTLS；legacy shape 不变） | Resolver：Vision+ECH 报错、max<1.3 报错；矩阵 none 错误豁免 | Validator | unit 矩阵行 `vision splice`、结构回归同上 |
 | ECH (TCP) | rustls | Resolver：ECH+指纹/Vision 报错、max<1.3 报错、offer 只剩 1.3（rustls with_ech 不吃版本，靠预检+后验） | Validator | unit `ech_max_12_errors_and_ech_offers_only_13`、`fingerprint_plus_ech_errors_before_handshake` |
 | QUIC（v2rayquic/xhttp h3/DNS QUIC/MASQUE/hy2/tuic 等同步配置） | rustls config | Resolver（RustlsConfig 入口）：指纹/REALITY/Vision/fragment 报错；强制 1.3 与 bounds 求交，max=1.2 报错 | QUIC 定义上 TLS1.3，配置 offer 已限定；握手结果由 quinn/rustls 保证，无独立后验（残留，见下） | unit `quic_forced_13_conflicts_with_max_12`、`quic_path_rejects_fingerprint_instead_of_ignoring` |
 | ShadowTLS v1/v2 raw | rustls | 同上，v1 强制 1.2 与 bounds 求交（min=1.3 报错） | Validator（`tls_handshake_raw`） | unit 强制版本冲突行 |
@@ -141,12 +142,159 @@ handshake; hand-written is fatal there); only TLS
 entries below 1.2 are a registered deviation (dropped),
 and explicit min/max 1.0/1.1 still errors.
 
-Batch 1 changes no handshake path: REALITY/Vision stay
-on hand-written tls13, dispatch wiring is unchanged
-(chrome/edge boring-when-eligible, rest hand-written,
-including 360/android approximate shapes). ClientHello
-structure tests per parrot are batch 2, backend wiring
-(ALPS FFI decision, Kyber share, certificate
-decompression, explicit errors for none-rows) batch 3.
-No claim that any fingerprint matches a real browser
-yet; real-device behaviour UNVERIFIED.
+Batch 1 changed no handshake path; batch 2 (below) wires
+the backends per this matrix. No claim that any
+fingerprint matches a real browser; real-device
+behaviour UNVERIFIED.
+
+## uTLS backend wiring + ClientHello structure tests (batch 2)
+
+Dispatch now consumes the capability matrix
+(`tls_dispatch::resolve`): a boring-conclusion parrot goes
+to BoringSSL when feature `boring-utls` is compiled in and
+the config is eligible (no roots/pins/client-cert/
+cipher_suites/kernel TLS), otherwise to the hand-written
+catalogue shape, which expresses every boring-conclusion
+parrot too (ALPS included). A hand-written-conclusion
+parrot goes to the hand-written backend. A none-conclusion
+parrot is an explicit pre-handshake resolver error listing
+the missing elements — no approximate shape, no silent
+downgrade. `random` picks one parrot per process
+(chrome_133/firefox_148/safari_26_3, official init pick)
+shared by dispatch and both backends; `randomized` stays
+the generated legacy shape with its registered deviation
+(upstream weights not implemented).
+
+Hand-written backend (`tls13/hello.rs::parrot_shape`): the
+hello is transcribed from the catalogue verbatim — cipher
+order, extension set/order (shuffle parrots shuffle all
+but GREASE/padding/pre_shared_key slots), groups, sigalgs
+(including the chrome_155 GREASE sigalg slot), ALPN,
+supported_versions (below-1.2 entries dropped, registered
+deviation), key shares (GREASE share slot, firefox_148
+hybrid/classical key reuse), ec_point_formats,
+compress_certificate algorithms, ALPS both codepoints
+(17513/17613), GREASE ECH candidate suites/payload
+lengths, delegated_credentials, record_size_limit,
+trust_anchors, channel_id/NPN fake extensions, padding in
+the 256..512 window, pre_shared_key omitted without a
+ticket (as upstream). Certificate decompression is wired
+(zlib/brotli/zstd, RFC 8879), so advertised
+compress_certificate algorithms are all decodable. The
+hello offers catalogue versions intersected with the
+configured bounds; this backend completes TLS 1.3 only,
+so a server negotiating TLS 1.2 errors explicitly (no
+fallback), and dispatch still rejects max_version < 1.3
+for it. TLS 1.2-era parrots are therefore not completable
+here; the boring backend completes TLS 1.2 for its
+parrots (offered = bounds ∩ parrot versions, so
+max_version 1.2 with a boring-conclusion fingerprint
+negotiates 1.2 there). Explicit min/max 1.0/1.1 still
+errors everywhere.
+
+BoringSSL backend (`boring_utls.rs`): per-parrot cipher
+list (TLS 1.3 suites fixed by BoringSSL in catalogue
+order), curves, signature algorithms verbatim (ML-DSA
+included), ALPN (config overrides catalogue), version
+bounds intersected with the parrot's offered versions,
+GREASE, extension permutation for shuffle parrots,
+OCSP/SCT per catalogue, zlib/brotli certificate
+decompressors per catalogue, GREASE ECH per catalogue.
+Registered deviations (no own unsafe FFI, Phase0 decision
+unchanged): ALPS and trust_anchors absent (boring 5.6.1
+has no safe wrapper for `SSL_add_application_settings` /
+`SSL_set1_requested_trust_anchors`), extension order is
+BoringSSL's current Chromium order for fixed-order
+parrots (set matches modulo ALPS/trust-anchors/PSK), no
+PSK/session resumption, zstd compress_certificate has no
+boring constant (no boring-conclusion parrot catalogues
+it).
+
+REALITY/Vision: fingerprint handling unchanged — legacy
+hand-tuned shapes byte-for-byte (ALPS 17513, no
+compress_certificate, GREASE+1.3 version offer), exempt
+from the matrix none-error, pinned by regression tests
+(`reality_and_vision_keep_legacy_shapes`). Vision splice
+mechanism untouched.
+
+None-rows re-checked element by element (11, unchanged):
+chrome_58/62 (TLS 1.2-only + channel_id + 3DES),
+chrome_115_pq/120_pq/115_pq_psk (X25519Kyber768Draft00
+share 0x6399: removed from current BoringSSL, no Kyber
+implementation hand-written; ML-KEM is not wire-compatible
+with Kyber), firefox_55/56 (TLS 1.2-only + fake DHE
+ciphers), ios_11_1/12_1 (TLS 1.2-only + NPN + CBC-SHA256/
+3DES), android_11_ok_http (TLS 1.2-only OkHttp hello, no
+ALPN extension; BoringSSL cannot reproduce its extension
+set/order), 360_7_5 (TLS 1.2-only + RC4/DHE/CBC fake
+ciphers + DSA sigalgs + NPN + channel_id). Runtime
+consequence: official `360` and `android` fingerprints
+now error explicitly at resolve time listing the missing
+elements, where batch 1 sent an approximate TLS 1.3
+shape; under REALITY/Vision they keep the legacy shape.
+Completing any of these needs a hand-written TLS 1.2
+client and/or a Kyber768 implementation — not done here,
+not faked.
+
+Structure tests (`crates/tls/src/utls_structure.rs`, in
+CI via tls-contract lib tests, boring rows under the
+boring-utls job): hand-written hello constructed and
+parsed for all 30 expressible parrots, BoringSSL hello
+captured per boring-conclusion parrot (16), none-rows
+assert the explicit-error contract (11), REALITY/Vision
+legacy regression, randomized structural validity.
+Assertions cover cipher order, extension set/order,
+groups, sigalgs, ALPN, versions, key-share groups and
+lengths, GREASE positions/bodies, and element payloads
+against the catalogue modulo the registered deviations
+above. Per-parrot backend/deviations/evidence:
+
+
+| Parrot | Backend | Missing elements / registered deviations | Test evidence |
+|---|---|---|---|
+| chrome_58 | none: explicit error | cipher suite 0x000a not offerable by BoringSSL; channel_id: boring wrapper has no channel-ID API (BoringSSL library still has SSL_set_tls_channel_id_enabled); TLS 1.2-only parrot: hand-written backend is TLS 1.3 only | error-contract |
+| chrome_62 | none: explicit error | cipher suite 0x000a not offerable by BoringSSL; channel_id: boring wrapper has no channel-ID API (BoringSSL library still has SSL_set_tls_channel_id_enabled); TLS 1.2-only parrot: hand-written backend is TLS 1.3 only | error-contract |
+| chrome_70 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); 5 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend; channel_id is a fake (empty) extension; a server echoing it breaks the handshake, as upstream | hand-written structure |
+| chrome_72 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); 5 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend | hand-written structure |
+| chrome_83 | boring (hand-written fallback) | extension order: BoringSSL emits its current Chromium order, not the parrot's fixed order (set matches modulo registered deviations); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed) | hand-written + boring capture structure |
+| chrome_87 | boring (hand-written fallback) | extension order: BoringSSL emits its current Chromium order, not the parrot's fixed order (set matches modulo registered deviations); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed) | hand-written + boring capture structure |
+| chrome_96 | boring (hand-written fallback) | extension order: BoringSSL emits its current Chromium order, not the parrot's fixed order (set matches modulo registered deviations); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs) | hand-written + boring capture structure |
+| chrome_100 | boring (hand-written fallback) | extension order: BoringSSL emits its current Chromium order, not the parrot's fixed order (set matches modulo registered deviations); ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs) | hand-written + boring capture structure |
+| chrome_102 | boring (hand-written fallback) | extension order: BoringSSL emits its current Chromium order, not the parrot's fixed order (set matches modulo registered deviations); ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs) | hand-written + boring capture structure |
+| chrome_106_shuffle | boring (hand-written fallback) | ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs) | hand-written + boring capture structure |
+| chrome_115_pq | none: explicit error | supported group 0x6399 not offerable by BoringSSL; multiple classical key shares: boring wrapper has no SSL_set1_client_key_shares; key share X25519Kyber768Draft00 (0x6399) not in current BoringSSL; key share group 0x6399 cannot be generated (no X25519Kyber768Draft00 implementation) | error-contract |
+| chrome_120 | boring (hand-written fallback) | ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs) | hand-written + boring capture structure |
+| chrome_120_pq | none: explicit error | supported group 0x6399 not offerable by BoringSSL; multiple classical key shares: boring wrapper has no SSL_set1_client_key_shares; key share X25519Kyber768Draft00 (0x6399) not in current BoringSSL; key share group 0x6399 cannot be generated (no X25519Kyber768Draft00 implementation) | error-contract |
+| chrome_131 | boring (hand-written fallback) | ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs) | hand-written + boring capture structure |
+| chrome_133 | boring (hand-written fallback) | ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs) | hand-written + boring capture structure |
+| chrome_155 | boring (hand-written fallback) | ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs); trust_anchors: BoringSSL has SSL_set1_requested_trust_anchors but boring 5.6.1 has no safe wrapper | hand-written + boring capture structure |
+| firefox_55 | none: explicit error | cipher suite 0x0033 not offerable by BoringSSL; cipher suite 0x0039 not offerable by BoringSSL; cipher suite 0x000a not offerable by BoringSSL; extension order: BoringSSL emits Chromium order, not firefox order; TLS 1.2-only parrot: hand-written backend is TLS 1.3 only | error-contract |
+| firefox_56 | none: explicit error | cipher suite 0x0033 not offerable by BoringSSL; cipher suite 0x0039 not offerable by BoringSSL; cipher suite 0x000a not offerable by BoringSSL; extension order: BoringSSL emits Chromium order, not firefox order; TLS 1.2-only parrot: hand-written backend is TLS 1.3 only | error-contract |
+| firefox_63 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); 5 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend; supported group 0x0100 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); supported group 0x0101 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); record_size_limit advertised; record layer does not enforce the advertised limit yet | hand-written structure |
+| firefox_65 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); 5 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend; supported group 0x0100 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); supported group 0x0101 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); record_size_limit advertised; record layer does not enforce the advertised limit yet | hand-written structure |
+| firefox_99 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); 5 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend; supported group 0x0100 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); supported group 0x0101 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); delegated_credentials advertised but delegated-credential verification is not implemented; record_size_limit advertised; record layer does not enforce the advertised limit yet | hand-written structure |
+| firefox_102 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); 4 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend; supported group 0x0100 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); supported group 0x0101 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); delegated_credentials advertised but delegated-credential verification is not implemented; record_size_limit advertised; record layer does not enforce the advertised limit yet | hand-written structure |
+| firefox_105 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); 4 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend; supported group 0x0100 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); supported group 0x0101 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); delegated_credentials advertised but delegated-credential verification is not implemented; record_size_limit advertised; record layer does not enforce the advertised limit yet | hand-written structure |
+| firefox_120 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); 4 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend; supported group 0x0100 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); supported group 0x0101 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); delegated_credentials advertised but delegated-credential verification is not implemented; record_size_limit advertised; record layer does not enforce the advertised limit yet | hand-written structure |
+| firefox_148 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); 4 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend; supported group 0x0100 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); supported group 0x0101 advertised but no key share can be generated for it (HelloRetryRequest selecting it fails); delegated_credentials advertised but delegated-credential verification is not implemented; record_size_limit advertised; record layer does not enforce the advertised limit yet | hand-written structure |
+| ios_11_1 | none: explicit error | cipher suite 0xc024 not offerable by BoringSSL; cipher suite 0xc023 not offerable by BoringSSL; cipher suite 0xc028 not offerable by BoringSSL; cipher suite 0xc027 not offerable by BoringSSL; cipher suite 0x003d not offerable by BoringSSL; cipher suite 0x003c not offerable by BoringSSL; extension order: BoringSSL emits Chromium order, not ios order; next_protocol_negotiation: removed from BoringSSL; TLS 1.2-only parrot: hand-written backend is TLS 1.3 only | error-contract |
+| ios_12_1 | none: explicit error | cipher suite 0xc024 not offerable by BoringSSL; cipher suite 0xc023 not offerable by BoringSSL; cipher suite 0xc028 not offerable by BoringSSL; cipher suite 0xc027 not offerable by BoringSSL; cipher suite 0x003d not offerable by BoringSSL; cipher suite 0x003c not offerable by BoringSSL; cipher suite 0xc008 not offerable by BoringSSL; cipher suite 0xc012 not offerable by BoringSSL; cipher suite 0x000a not offerable by BoringSSL; extension order: BoringSSL emits Chromium order, not ios order; next_protocol_negotiation: removed from BoringSSL; TLS 1.2-only parrot: hand-written backend is TLS 1.3 only | error-contract |
+| ios_13 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); 7 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend | hand-written structure |
+| ios_14 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); 7 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend | hand-written structure |
+| android_11_ok_http | none: explicit error | extension order: BoringSSL emits Chromium order, not android order; TLS 1.2-only parrot: hand-written backend is TLS 1.3 only | error-contract |
+| edge_85 | boring (hand-written fallback) | extension order: BoringSSL emits its current Chromium order, not the parrot's fixed order (set matches modulo registered deviations); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed) | hand-written + boring capture structure |
+| edge_106 | boring (hand-written fallback) | extension order: BoringSSL emits its current Chromium order, not the parrot's fixed order (set matches modulo registered deviations); ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs) | hand-written + boring capture structure |
+| safari_16_0 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); 5 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend | hand-written structure |
+| safari_26_3 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); 5 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend | hand-written structure |
+| 360_7_5 | none: explicit error | cipher suite 0x0039 not offerable by BoringSSL; cipher suite 0x006b not offerable by BoringSSL; cipher suite 0x003d not offerable by BoringSSL; cipher suite 0xc007 not offerable by BoringSSL; cipher suite 0xc023 not offerable by BoringSSL; cipher suite 0xc011 not offerable by BoringSSL; cipher suite 0xc027 not offerable by BoringSSL; cipher suite 0x0033 not offerable by BoringSSL; cipher suite 0x0067 not offerable by BoringSSL; cipher suite 0x0032 not offerable by BoringSSL; cipher suite 0x0005 not offerable by BoringSSL; cipher suite 0x0004 not offerable by BoringSSL; cipher suite 0x003c not offerable by BoringSSL; cipher suite 0x000a not offerable by BoringSSL; extension order: BoringSSL emits Chromium order, not 360 order; next_protocol_negotiation: removed from BoringSSL; channel_id: boring wrapper has no channel-ID API (BoringSSL library still has SSL_set_tls_channel_id_enabled); signature algorithm 0x0402 (DSA/SHA224 fake) not offerable by BoringSSL; signature algorithm 0x0202 (DSA/SHA224 fake) not offerable by BoringSSL; TLS 1.2-only parrot: hand-written backend is TLS 1.3 only | error-contract |
+| 360_11_0 | hand-written | supported_versions offers TLS 1.2 but hand-written backend cannot complete a TLS 1.2 handshake (no fallback); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); 5 TLS 1.2 cipher suites advertised but not negotiable on the TLS 1.3-only backend; channel_id is a fake (empty) extension; a server echoing it breaks the handshake, as upstream | hand-written structure |
+| qq_11_1 | boring (hand-written fallback) | extension order: BoringSSL emits its current Chromium order, not the parrot's fixed order (set matches modulo registered deviations); supported_versions 0x0302 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); supported_versions 0x0301 below TLS 1.2 floor, dropped (TLS 1.0/1.1 removed); ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs) | hand-written + boring capture structure |
+| chrome_100_psk | boring (hand-written fallback) | extension order: BoringSSL emits its current Chromium order, not the parrot's fixed order (set matches modulo registered deviations); ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs); pre_shared_key: no session resumption wired (fresh connector per dial); extension omitted without a ticket, as upstream | hand-written + boring capture structure |
+| chrome_112_psk_shuf | boring (hand-written fallback) | ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs); pre_shared_key: no session resumption wired (fresh connector per dial); extension omitted without a ticket, as upstream | hand-written + boring capture structure |
+| chrome_114_padding_psk_shuf | boring (hand-written fallback) | ALPS application_settings: BoringSSL has SSL_add_application_settings but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs); pre_shared_key: no session resumption wired (fresh connector per dial); extension omitted without a ticket, as upstream | hand-written + boring capture structure |
+| chrome_115_pq_psk | none: explicit error | supported group 0x6399 not offerable by BoringSSL; multiple classical key shares: boring wrapper has no SSL_set1_client_key_shares; key share X25519Kyber768Draft00 (0x6399) not in current BoringSSL; key share group 0x6399 cannot be generated (no X25519Kyber768Draft00 implementation) | error-contract |
+
+
+Structure consistency is not real-browser equivalence
+and not real-server acceptance; real-device behaviour
+remains UNVERIFIED.

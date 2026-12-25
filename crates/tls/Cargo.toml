@@ -8,7 +8,7 @@ license.workspace = true
 default = []
 # Phase0 spike: BoringSSL Chrome/Edge uTLS (no REALITY/Vision;
 # those stay on the hand-written tls13 path). Default off.
-boring-utls = ["dep:boring", "dep:tokio-boring", "dep:boring-sys", "dep:brotli"]
+boring-utls = ["dep:boring", "dep:tokio-boring", "dep:boring-sys"]
 # TLS 1.0/1.1 support was removed (user decision): an explicit
 # min_version/max_version of 1.0/1.1 errors in the resolver;
 # the minimum TLS version is 1.2.
@@ -39,7 +39,11 @@ rcgen = { workspace = true }
 boring = { workspace = true, optional = true }
 tokio-boring = { workspace = true, optional = true }
 boring-sys = { workspace = true, optional = true }
-brotli = { workspace = true, optional = true }
+# Certificate decompression (compress_certificate, RFC 8879)
+# for the hand-written backend and the boring compressors.
+brotli = { workspace = true }
+flate2 = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 option = { path = "../option", package = "sing-box-option" }

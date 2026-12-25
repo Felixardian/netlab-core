@@ -239,8 +239,8 @@ mod dispatch_tests {
             short_id: String::new(),
         });
         assert_eq!(backend(&tls, false).unwrap(), TlsBackend::CustomTls13);
-        // Other fingerprints and the empty default: hand-written.
-        for fingerprint in ["firefox", "safari", "chrome_pq", "random", ""] {
+        // Hand-written-conclusion fingerprints: hand-written.
+        for fingerprint in ["firefox", "safari", "ios"] {
             assert_eq!(
                 backend(&utls(fingerprint), false).unwrap(),
                 TlsBackend::CustomTls13,
@@ -257,15 +257,40 @@ mod dispatch_tests {
         let mut tls = utls("edge");
         tls.cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()];
         assert!(backend(&tls, false).is_err());
-        // chrome/edge without Vision: boring iff the feature is
-        // compiled in, hand-written otherwise.
+        // Boring-conclusion fingerprints (chrome family
+        // variants and the empty default all resolve to
+        // chrome_133; edge/qq likewise) without Vision:
+        // boring iff the feature is compiled in,
+        // hand-written catalogue shape otherwise.
         let expected = if cfg!(feature = "boring-utls") {
             TlsBackend::BoringUtls
         } else {
             TlsBackend::CustomTls13
         };
-        assert_eq!(backend(&utls("chrome"), false).unwrap(), expected);
-        assert_eq!(backend(&utls("edge"), false).unwrap(), expected);
+        for fingerprint in [
+            "chrome",
+            "chrome_pq",
+            "chrome_psk_shuffle",
+            "",
+            "edge",
+            "qq",
+        ] {
+            assert_eq!(
+                backend(&utls(fingerprint), false).unwrap(),
+                expected,
+                "{fingerprint}"
+            );
+        }
+        // random: backend follows the process parrot pick.
+        let resolved = resolve(&utls("random"), "example.com", &ResolveContext::tcp(false))
+            .expect("random resolves");
+        let expected_random =
+            if cfg!(feature = "boring-utls") && resolved.parrot == Some("chrome_133") {
+                TlsBackend::BoringUtls
+            } else {
+                TlsBackend::CustomTls13
+            };
+        assert_eq!(resolved.backend, expected_random, "random");
     }
 
     /// Live loopback handshake rows of the tls-parity matrix:

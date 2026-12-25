@@ -22,4 +22,6 @@ pub mod tls13;
 pub mod tls_dispatch;
 pub mod tls_spoof;
 pub mod utls_matrix;
+#[cfg(test)]
+mod utls_structure;
 pub mod verify;

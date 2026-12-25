@@ -18,8 +18,16 @@
 //!
 //! Backends (existing engines, architecture unchanged):
 //! rustls (default plain TLS + ECH), BoringSSL uTLS
-//! (chrome/edge, feature `boring-utls`), and hand-written
-//! TLS 1.3 (REALITY/Vision/other fingerprints, tls13.rs).
+//! (boring-conclusion parrots per utls_matrix, feature
+//! `boring-utls`), and hand-written TLS 1.3
+//! (REALITY/Vision/other fingerprints, tls13.rs). Batch 2
+//! fingerprint wiring: the selected backend must fully
+//! express the resolved catalogue parrot (registered
+//! deviations aside) or resolution errors before any byte
+//! — a none-conclusion parrot (official `360`/`android`)
+//! is an explicit error listing the missing elements,
+//! never an approximate shape. REALITY/Vision keep their
+//! legacy shapes and are exempt from the matrix.
 //! TLS 1.0/1.1 support was removed (user decision): an
 //! explicit `min_version`/`max_version` of 1.0/1.1 (either
 //! bound, below TLS 1.2) is an explicit resolver error on
@@ -245,6 +253,10 @@ pub struct ResolvedTlsConfig {
     /// Effective ALPN offered (backend default applied).
     pub alpn: Vec<String>,
     pub fingerprint: Option<String>,
+    /// Catalogue parrot the fingerprint resolves to
+    /// (`random` = the process pick); `None` for
+    /// `randomized`/no fingerprint.
+    pub parrot: Option<&'static str>,
     pub reality: bool,
     pub ech: bool,
     pub vision_splice: bool,
@@ -281,6 +293,9 @@ impl ResolvedTlsConfig {
         ];
         if let Some(fingerprint) = &self.fingerprint {
             features.push(format!("fingerprint={fingerprint}"));
+        }
+        if let Some(parrot) = self.parrot {
+            features.push(format!("parrot={parrot}"));
         }
         if self.ech {
             features.push("ech=present".into());
@@ -383,7 +398,7 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
 }
 
 /// Fields the boring Phase0 path does not honor; when any is
-/// set, chrome/edge stays on the hand-written path (which
+/// set, a boring-conclusion parrot stays on the hand-written path (which
 /// honors them) instead of silently dropping one.
 /// Registered architecture difference (F-T6, audit
 /// behavior-audit-uncovered): behavior stays correct, but
@@ -503,6 +518,26 @@ pub fn resolve(
             problems.push(format!("unknown uTLS fingerprint: {fingerprint}"));
         }
     }
+    // Batch 2: resolve the fingerprint to its catalogue
+    // parrot and capability-matrix conclusion. A parrot no
+    // backend fully expresses errors here, before any
+    // byte, listing the missing elements — except under
+    // REALITY/Vision, whose legacy fingerprint handling is
+    // unchanged.
+    let parrot = fingerprint
+        .as_deref()
+        .and_then(crate::tls13::official_parrot);
+    let parrot_conclusion = parrot.map(|parrot| crate::utls_matrix::assess(parrot).conclusion);
+    if let (Some(parrot), Some(crate::utls_matrix::Conclusion::NoneFullyExpressible)) =
+        (parrot, parrot_conclusion)
+    {
+        if !reality && !vision {
+            problems.push(crate::utls_matrix::none_error(
+                parrot,
+                fingerprint.as_deref().unwrap_or_default(),
+            ));
+        }
+    }
     for proto in &tls.alpn {
         if proto.is_empty() || proto.len() > 255 {
             problems.push(format!(
@@ -612,10 +647,16 @@ pub fn resolve(
     let backend = if entry == EntryKind::RustlsConfig {
         TlsBackend::Rustls
     } else if reality || vision || utls || kernel {
+        // Boring first per the capability matrix: any
+        // boring-conclusion parrot (chrome family, edge,
+        // qq, random-when-chrome) when eligible; the
+        // hand-written catalogue shape expresses those
+        // parrots too when BoringSSL is not compiled in or
+        // the config carries fields it cannot honor.
         let boring_candidate = utls
             && !reality
             && !vision
-            && matches!(fingerprint.as_deref(), Some("chrome" | "edge"))
+            && parrot_conclusion == Some(crate::utls_matrix::Conclusion::Boring)
             && boring_eligible(tls);
         if cfg!(feature = "boring-utls") && boring_candidate {
             TlsBackend::BoringUtls
@@ -704,6 +745,15 @@ pub fn resolve(
     }
 
     let mut offered = versions.offered(backend.supported_versions());
+    if backend == TlsBackend::BoringUtls {
+        // The parrot's own offered versions bound the
+        // handshake too (e.g. a TLS 1.2-max parrot could
+        // never negotiate 1.3); entries below TLS 1.2 are
+        // dropped with the removed TLS 1.0/1.1 support.
+        if let Some(parrot_versions) = parrot.and_then(|parrot| parrot.offered_versions()) {
+            offered.retain(|version| parrot_versions.contains(&version.wire()));
+        }
+    }
     if ech {
         offered.retain(|version| *version == TlsVersion::V13);
     }
@@ -766,7 +816,16 @@ pub fn resolve(
         && matches!(backend, TlsBackend::CustomTls13 | TlsBackend::BoringUtls)
         && (utls || reality || vision)
     {
-        vec!["h2".to_string(), "http/1.1".to_string()]
+        // Catalogue ALPN for the parrot; legacy default for
+        // REALITY/Vision/randomized shapes.
+        match parrot.and_then(|parrot| {
+            parrot.extension(|ext| matches!(ext, common::utls_catalog::Extension::Alpn(_)))
+        }) {
+            Some(common::utls_catalog::Extension::Alpn(protocols)) if !reality && !vision => {
+                protocols.iter().map(|proto| proto.to_string()).collect()
+            }
+            _ => vec!["h2".to_string(), "http/1.1".to_string()],
+        }
     } else {
         tls.alpn.clone()
     };
@@ -790,6 +849,7 @@ pub fn resolve(
         disable_sni: tls.disable_sni,
         alpn,
         fingerprint,
+        parrot: parrot.map(|parrot| parrot.name),
         reality,
         ech,
         vision_splice: vision,
@@ -874,6 +934,75 @@ mod tests {
     }
     fn resolve_tcp(tls: &TlsOptions) -> Result<ResolvedTlsConfig, CoreError> {
         resolve(tls, "example.com", &ResolveContext::tcp(false))
+    }
+
+    #[test]
+    fn none_parrot_fingerprints_error_listing_missing_elements() {
+        // Batch 2: official 360/android resolve to parrots
+        // no backend fully expresses; resolution errors
+        // pre-handshake listing the missing elements
+        // instead of sending an approximate shape.
+        for fingerprint in ["360", "android"] {
+            let err = resolve_tcp(&utls(fingerprint)).unwrap_err().to_string();
+            assert!(
+                err.contains("cannot be fully expressed by any backend"),
+                "{fingerprint}: {err}"
+            );
+            assert!(err.contains("missing elements:"), "{fingerprint}: {err}");
+        }
+        let err = resolve_tcp(&utls("360")).unwrap_err().to_string();
+        assert!(err.contains("channel_id"), "{err}");
+        assert!(err.contains("TLS 1.2-only"), "{err}");
+        let err = resolve_tcp(&utls("android")).unwrap_err().to_string();
+        assert!(err.contains("TLS 1.2-only"), "{err}");
+        // REALITY/Vision keep their legacy fingerprint
+        // handling and are exempt from the matrix error.
+        let mut reality = utls("360");
+        reality.reality = Some(RealityOptions {
+            enabled: true,
+            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            short_id: "0123456789abcdef".into(),
+        });
+        let resolved = resolve_tcp(&reality).expect("reality+360 legacy path");
+        assert_eq!(resolved.backend, TlsBackend::CustomTls13);
+        assert_eq!(resolved.parrot, Some("360_7_5"));
+        let resolved = resolve(&utls("android"), "example.com", &ResolveContext::tcp(true))
+            .expect("vision+android legacy path");
+        assert_eq!(resolved.backend, TlsBackend::CustomTls13);
+    }
+
+    #[test]
+    fn boring_conclusion_fingerprints_resolve_with_parrot() {
+        // chrome family variants, edge and qq are
+        // boring-conclusion: BoringSSL when compiled in and
+        // eligible, hand-written catalogue shape otherwise.
+        for (fingerprint, parrot) in [
+            ("chrome", "chrome_133"),
+            ("chrome_psk", "chrome_133"),
+            ("chrome_pq_psk", "chrome_133"),
+            ("edge", "edge_85"),
+            ("qq", "qq_11_1"),
+            ("firefox", "firefox_148"),
+            ("safari", "safari_26_3"),
+            ("ios", "ios_14"),
+        ] {
+            let resolved = resolve_tcp(&utls(fingerprint))
+                .unwrap_or_else(|err| panic!("{fingerprint}: {err}"));
+            assert_eq!(resolved.parrot, Some(parrot), "{fingerprint}");
+            let expected = if cfg!(feature = "boring-utls")
+                && matches!(parrot, "chrome_133" | "edge_85" | "qq_11_1")
+            {
+                TlsBackend::BoringUtls
+            } else {
+                TlsBackend::CustomTls13
+            };
+            assert_eq!(resolved.backend, expected, "{fingerprint}");
+            assert_eq!(resolved.alpn, ["h2", "http/1.1"], "{fingerprint}");
+        }
+        // Randomized has no fixed parrot.
+        let resolved = resolve_tcp(&utls("randomized")).unwrap();
+        assert_eq!(resolved.parrot, None);
+        assert_eq!(resolved.backend, TlsBackend::CustomTls13);
     }
 
     #[test]
