@@ -247,27 +247,10 @@ pub(crate) fn parse_provider_overrides(
             check_keys(u, &["enabled", "fingerprint"], "override_tls.utls")?;
             let fingerprint = get_str(u, "fingerprint");
             if let Some(fp) = &fingerprint {
-                // option/tls.go fingerprint enum (same list as
-                // parse_tls validation).
-                const FINGERPRINTS: &[&str] = &[
-                    "",
-                    "chrome_psk",
-                    "chrome_psk_shuffle",
-                    "chrome_padding_psk_shuffle",
-                    "chrome_pq",
-                    "chrome_pq_psk",
-                    "chrome",
-                    "firefox",
-                    "edge",
-                    "safari",
-                    "360",
-                    "qq",
-                    "ios",
-                    "android",
-                    "random",
-                    "randomized",
-                ];
-                if !FINGERPRINTS.contains(&fp.as_str()) {
+                // option/tls.go fingerprint enum via the
+                // uTLS catalogue (same validation as
+                // parse_tls).
+                if !common::utls_catalog::is_official_fingerprint_name(fp) {
                     return Err(invalid(format!(
                         "override_tls.utls: unknown uTLS fingerprint: {fp}"
                     )));

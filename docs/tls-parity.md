@@ -87,3 +87,66 @@ row below claims official interop. Rows marked "unit" are
   官方 uTLS 能同时做 ECH+指纹，这是与官方的行为偏差，
   以显式错误呈现而非假装支持，后续如需对齐应在 custom
   路径实现 ECH。
+
+## uTLS fingerprint catalogue + capability matrix (batch 1)
+
+Catalogue: `crates/common/src/utls_catalog.rs` +
+`utls_catalog_data.rs` — all 41 fixed parrots from
+refraction-networking/utls `u_parrots.go` at commit
+360383f893fbe954ff12a701b87295406abbc156 (BSD-3-Clause;
+provenance in the data file header), transcribed as a
+declarative table (cipher suites, extension order and
+payloads, groups, signature algorithms, ALPN, supported
+versions, key shares, PSK modes, compress_certificate,
+ALPS, GREASE ECH, trust anchors), plus 7 `Hello*_Auto`
+aliases and 3 generated (randomized) IDs. Transcription
+was cross-checked field-by-field against the upstream
+Go `UTLSIdToSpec` output for all 41 IDs (cipher suites,
+version bounds, compression, extension sequence — sets
+for shuffle parrots — and extension payloads).
+
+Official names: `option/tls.go` enum (15 names) mapped
+per `common/tls/utls_client.go`; the `chrome_*` variants
+all resolve to HelloChrome_Auto (= HelloChrome_133 in
+official's metacubex/utls v1.9.0-alpha.1 fork; upstream
+Auto now points at HelloChrome_155, also catalogued).
+Names outside the official enum — including catalogue
+names like `chrome_133` — are explicit
+`unknown uTLS fingerprint` errors, as official. Name
+validation in option/provider/dispatch now goes through
+the catalogue (single source).
+
+Capability matrix: `crates/tls/src/utls_matrix.rs`
+(per parrot x boring/hand-written/rustls, fatal vs
+registered-deviation blockers per element; conclusion =
+boring first, else hand-written, else none). Summary:
+
+| Conclusion | Count | Parrots |
+|---|---|---|
+| boring | 16 | chrome 83/87/96/100/102/106_shuffle/120/131/133/155, edge 85/106, qq 11.1, chrome 100_psk/112_psk_shuf/114_padding_psk_shuf |
+| hand-written tls13 | 14 | chrome 70/72, firefox 63/65/99/102/105/120/148, ios 13/14, safari 16.0/26.3, 360 11.0 |
+| none fully expressible | 11 | chrome 58/62, chrome 115_pq/120_pq/115_pq_psk (Kyber768 draft share), firefox 55/56, ios 11.1/12.1, android 11 okhttp, 360 7.5 |
+| rustls | 0 | fixed hello shape; plain TLS/ECH only |
+
+Official-name conclusions: chrome/edge/qq -> boring,
+firefox/safari/ios -> hand-written, 360/android -> none
+fully expressible (TLS 1.2-era parrots with elements no
+backend expresses: fake DHE/RC4 ciphers, NPN, channel_id
+for 360; android is a TLS 1.2-only OkHttp hello).
+Generated `randomized` -> hand-written with deviations
+(weights not implemented). TLS 1.2 parrots are kept in
+the catalogue and assessed (boring can do the 1.2
+handshake; hand-written is fatal there); only TLS
+1.0/1.1 remains removed — parrot supported_versions
+entries below 1.2 are a registered deviation (dropped),
+and explicit min/max 1.0/1.1 still errors.
+
+Batch 1 changes no handshake path: REALITY/Vision stay
+on hand-written tls13, dispatch wiring is unchanged
+(chrome/edge boring-when-eligible, rest hand-written,
+including 360/android approximate shapes). ClientHello
+structure tests per parrot are batch 2, backend wiring
+(ALPS FFI decision, Kyber share, certificate
+decompression, explicit errors for none-rows) batch 3.
+No claim that any fingerprint matches a real browser
+yet; real-device behaviour UNVERIFIED.

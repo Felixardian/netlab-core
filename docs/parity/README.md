@@ -2401,3 +2401,66 @@ mi_collect link + RSS effect and all real-device
 behaviour UNVERIFIED, ffi/README method table not
 updated in this batch (docs cleanup is a separate
 batch), no deviation-zero claim.
+
+## Addendum 2026-12-25 (uTLS fingerprint batch 1, catalogue + capability matrix)
+
+Scope: declarative uTLS parrot catalogue + per-backend
+capability matrix + fingerprint name validation through
+the catalogue. No handshake/dispatch behaviour change;
+REALITY/Vision paths untouched. ClientHello structure
+tests are batch 2, backend wiring batch 3.
+
+Reference comparison: official v1.15.0-beta.4
+`option/tls.go` fingerprint enum (15 names) and
+`common/tls/utls_client.go` `uTLSClientHelloID` mapping
+(chrome_* variants and "" all -> HelloChrome_Auto;
+random picks among chrome/firefox/safari Auto at init;
+randomized = HelloRandomized with adjusted weights;
+unknown names error). Official links metacubex/utls
+v1.9.0-alpha.1 (go.mod); catalogue data transcribed
+from refraction-networking/utls `u_parrots.go` at
+360383f893fbe954ff12a701b87295406abbc156 (BSD-3-Clause,
+header in crates/common/src/utls_catalog_data.rs). The
+fork's specs are identical except no HelloChrome_155
+and HelloChrome_Auto = HelloChrome_133 (upstream Auto
+= HelloChrome_155); both recorded in the catalogue.
+Transcription cross-checked against upstream Go
+UTLSIdToSpec output for all 41 parrots (ciphers, bounds,
+compression, extension sequence/payloads).
+
+Change: crates/common/src/utls_catalog.rs (types,
+official enum + targets, Auto aliases, generated IDs,
+lookup/validation) + utls_catalog_data.rs (41 parrots:
+ciphers, extension order/payloads, groups, sigalgs,
+ALPN, versions, key shares, PSK modes, compress cert,
+ALPS, GREASE ECH, trust anchors); option transport +
+provider override + tls_dispatch name validation now
+use the catalogue instead of three copied lists (same
+accepted set, same error text). crates/tls/src/
+utls_matrix.rs: per-parrot x boring/handwritten/rustls
+assessment, fatal vs registered-deviation blockers per
+element, conclusion boring-first. Distribution: boring
+16, hand-written 14, none fully expressible 11
+(chrome 58/62, 115_pq/120_pq/115_pq_psk Kyber draft
+share, firefox 55/56, ios 11.1/12.1, android_11_okhttp,
+360_7_5), rustls 0. Official targets: chrome/edge/qq
+boring, firefox/safari/ios hand-written, 360/android
+none (keep today's approximate hand-written shape
+until batch 3). TLS 1.2 parrots retained and assessed;
+supported_versions below 1.2 = registered deviation
+(dropped), explicit min/max 1.0/1.1 still errors.
+
+Evidence: catalogue completeness tests (41 entries,
+unique names/IDs, official enum verbatim + targets
+resolve, unknown names rejected, Auto aliases, TLS 1.2
+parrots kept) and matrix tests (every parrot has a
+conclusion consistent with fatal blockers, pinned
+16/14/11 distribution + none list, official-target
+conclusions, generated IDs). Local fmt + clippy only;
+tests on GitHub. Residuals: no per-parrot ClientHello
+structure verification yet (batch 2) — no claim of
+matching a real browser; backend wiring and
+explicit-error handling for none-rows batch 3; service
+UI link-import fingerprint subset (crates/service/src/
+ui/link.rs) intentionally unchanged; real-device
+behaviour UNVERIFIED, no deviation-zero claim.

@@ -239,25 +239,10 @@ pub(crate) fn parse_tls(
         let utls = obj_of(utls, "tls.utls")?;
         check_keys(utls, &["enabled", "fingerprint"], "tls.utls")?;
         let fingerprint = get_str(utls, "fingerprint").unwrap_or_default();
-        const FINGERPRINTS: &[&str] = &[
-            "",
-            "chrome_psk",
-            "chrome_psk_shuffle",
-            "chrome_padding_psk_shuffle",
-            "chrome_pq",
-            "chrome_pq_psk",
-            "chrome",
-            "firefox",
-            "edge",
-            "safari",
-            "360",
-            "qq",
-            "ios",
-            "android",
-            "random",
-            "randomized",
-        ];
-        if !FINGERPRINTS.contains(&fingerprint.as_str()) {
+        // Official enum (option/tls.go) via the uTLS
+        // catalogue; names outside it are rejected like
+        // common/tls/utls_client.go.
+        if !common::utls_catalog::is_official_fingerprint_name(&fingerprint) {
             return Err(invalid(format!(
                 "{what} tls: unknown uTLS fingerprint: {fingerprint}"
             )));

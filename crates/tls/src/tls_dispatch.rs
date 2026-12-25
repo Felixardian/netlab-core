@@ -378,25 +378,6 @@ pub struct NegotiatedTls {
     pub verification: VerificationOutcome,
 }
 
-const FINGERPRINTS: &[&str] = &[
-    "",
-    "chrome_psk",
-    "chrome_psk_shuffle",
-    "chrome_padding_psk_shuffle",
-    "chrome_pq",
-    "chrome_pq_psk",
-    "chrome",
-    "firefox",
-    "edge",
-    "safari",
-    "360",
-    "qq",
-    "ios",
-    "android",
-    "random",
-    "randomized",
-];
-
 fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|name| !name.is_empty())
 }
@@ -518,7 +499,7 @@ pub fn resolve(
         }
     }
     if let Some(fingerprint) = &fingerprint {
-        if !FINGERPRINTS.contains(&fingerprint.as_str()) {
+        if !common::utls_catalog::is_official_fingerprint_name(fingerprint) {
             problems.push(format!("unknown uTLS fingerprint: {fingerprint}"));
         }
     }

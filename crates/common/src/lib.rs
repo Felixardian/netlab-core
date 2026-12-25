@@ -35,6 +35,7 @@ pub mod tls_options;
 pub mod transport_options;
 pub mod tun_options;
 pub mod util;
+pub mod utls_catalog;
 pub mod vision;
 pub mod vless_encryption;
 pub mod x_forwarded_for;
