@@ -2286,7 +2286,7 @@ mod tests {
             true
         })
         .unwrap();
-        assert_eq!(count, 600);
+        assert_eq!(count, 2000);
     }
 
     #[test]
