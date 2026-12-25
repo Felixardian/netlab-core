@@ -210,7 +210,7 @@ pub(super) fn parse_vpn_common(
         detour: if server {
             None
         } else {
-            get_str(obj, "detour").filter(|d| !d.is_empty())
+            get_ref(obj, "detour").filter(|d| !d.is_empty())
         },
         ..Default::default()
     };

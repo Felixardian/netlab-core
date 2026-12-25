@@ -17,6 +17,61 @@ pub struct Endpoint {
     pub tag: String,
     pub kind: EndpointKind,
     pub dialer: DialerOptions,
+    /// Tag Options derived endpoint (official beta.5+
+    /// `option/outbound_reference.go` +
+    /// `adapter/outbound/reference.go`): a parameterized
+    /// reference `{"tag": base, "peer": p}` /
+    /// `{"tag": base, "exit_node": x}` resolves to a derived
+    /// outbound tagged `base[peer=p]` / `base[exit_node=x]`
+    /// sharing the base endpoint device. The config parser
+    /// synthesizes this entry (kind/dialer cloned from the
+    /// base); the engine builds it from the base node instead
+    /// of starting a second device. None for configured
+    /// endpoints.
+    pub derived: Option<DerivedEndpoint>,
+}
+
+/// Parameterized-reference selection carried by a derived
+/// endpoint (official `ParameterizedOutbound.DeriveOutbound`:
+/// `protocol/wireguard/peer.go`, `protocol/tailscale/exit.go`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DerivedEndpoint {
+    WireGuardPeer { base: String, peer: String },
+    TailscaleExitNode { base: String, exit_node: String },
+}
+
+impl DerivedEndpoint {
+    pub fn base(&self) -> &str {
+        match self {
+            DerivedEndpoint::WireGuardPeer { base, .. }
+            | DerivedEndpoint::TailscaleExitNode { base, .. } => base,
+        }
+    }
+
+    /// Derived tag suffix (`[peer=p]` / `[exit_node=x]`).
+    pub fn suffix(&self) -> String {
+        match self {
+            DerivedEndpoint::WireGuardPeer { peer, .. } => format!("[peer={peer}]"),
+            DerivedEndpoint::TailscaleExitNode { exit_node, .. } => {
+                format!("[exit_node={exit_node}]")
+            }
+        }
+    }
+
+    /// Base endpoint tag for a derived entry tag: static
+    /// derived tags are `base[peer=p]`; provider nodes
+    /// carry the provider prefix (`provider/base[peer=p]`),
+    /// so the base is `provider/base`.
+    pub fn base_tag_for(&self, derived_tag: &str) -> String {
+        let derived = format!("{}{}", self.base(), self.suffix());
+        if derived_tag == derived {
+            return self.base().to_string();
+        }
+        if let Some(prefix) = derived_tag.strip_suffix(&format!("/{derived}")) {
+            return format!("{prefix}/{}", self.base());
+        }
+        self.base().to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -187,13 +242,80 @@ pub struct WireGuardOptions {
 /// `address`+`port` here (not server/server_port).
 #[derive(Debug, Clone, Default)]
 pub struct WireGuardPeer {
+    /// beta.5+ peer tag: selects this peer in a parameterized
+    /// reference `{"tag": <endpoint>, "peer": <tag>}`
+    /// (`protocol/wireguard/peer.go`). Empty = untagged (only
+    /// reachable through the endpoint default route).
+    pub tag: String,
     pub address: String,
     pub port: u16,
     pub public_key: String,
     pub pre_shared_key: String,
+    /// Deprecated in 1.15.0, scheduled removal 1.17.0
+    /// (`experimental/deprecated` OptionWireGuardAllowedIPs).
+    /// `allowed_ips_set` distinguishes an absent field (new
+    /// peer-selection mode) from an explicit list (legacy
+    /// cryptokey routing for the whole endpoint), mirroring
+    /// the official nil-vs-non-nil slice check
+    /// (`protocol/wireguard/endpoint.go` legacyRouting).
     pub allowed_ips: Vec<String>,
+    pub allowed_ips_set: bool,
     pub persistent_keepalive_interval: u16,
     pub reserved: Vec<u8>,
+}
+
+impl WireGuardOptions {
+    /// Legacy cryptokey-routing mode: any peer carries an
+    /// explicit `allowed_ips` (official `legacyRouting`).
+    /// Peer tags / peer selection are rejected in this mode.
+    pub fn legacy_routing(&self) -> bool {
+        self.peers.iter().any(|peer| peer.allowed_ips_set)
+    }
+
+    /// Effective allowed prefixes for one peer. Legacy mode:
+    /// the configured list. New mode: the first peer owns the
+    /// endpoint default route (0.0.0.0/0 + ::/0, official
+    /// NewEndpoint) and later peers are reachable only
+    /// through their own peer stack, where every destination
+    /// is accepted (empty here means "no cryptokey filter";
+    /// callers that need a prefix list for matching use
+    /// [`Self::peer_covers`]).
+    pub fn effective_allowed_ips(&self, peer_index: usize) -> Vec<String> {
+        if self.legacy_routing() {
+            return self
+                .peers
+                .get(peer_index)
+                .map(|peer| peer.allowed_ips.clone())
+                .unwrap_or_default();
+        }
+        if peer_index == 0 {
+            vec!["0.0.0.0/0".to_string(), "::/0".to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether the endpoint (default route) covers a
+    /// destination for PreferredAddress-style matching:
+    /// legacy = any peer prefix; new mode = first peer
+    /// default route covers everything.
+    pub fn covers_destination(&self, ip: std::net::IpAddr) -> bool {
+        if !self.legacy_routing() {
+            return !self.peers.is_empty();
+        }
+        self.peers.iter().any(|peer| {
+            peer.allowed_ips.iter().any(|prefix| {
+                crate::parse_cidr(prefix).is_some_and(|(network, bits, is_v6)| {
+                    let (addr, total) = match ip {
+                        std::net::IpAddr::V4(v4) if !is_v6 => (u32::from(v4) as u128, 32),
+                        std::net::IpAddr::V6(v6) if is_v6 => (u128::from(v6), 128),
+                        _ => return false,
+                    };
+                    bits == 0 || (addr >> (total - bits)) == (network >> (total - bits))
+                })
+            })
+        })
+    }
 }
 
 /// Shared device fields (`MASQUEEndpointOptions` /

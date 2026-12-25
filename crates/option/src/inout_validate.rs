@@ -36,6 +36,9 @@ enum Kind {
     StrList,
     /// Plain []string: list only.
     ArrStr,
+    /// []OutboundReference (option/outbound_reference.go):
+    /// list of string-or-object references.
+    ArrRef,
     ArrObj,
     Obj,
     /// badoption.Duration: strict Go duration string.
@@ -88,7 +91,8 @@ const LISTEN: Spec = &[
 ];
 
 const DIALER: Spec = &[
-    ("detour", Str),
+    // OutboundReference: string tag or {"tag": ...} object.
+    ("detour", StrOrObj),
     ("bind_interface", Str),
     ("inet4_bind_address", Str),
     ("inet6_bind_address", Str),
@@ -628,12 +632,12 @@ fn outbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
             false,
             false,
             &[
-                ("outbounds", ArrStr),
+                ("outbounds", ArrRef),
                 ("providers", ArrStr),
                 ("exclude", Str),
                 ("include", Str),
                 ("use_all_providers", Bool),
-                ("default", Str),
+                ("default", StrOrObj),
                 ("interrupt_exist_connections", Bool),
             ],
         ),
@@ -641,7 +645,7 @@ fn outbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
             false,
             false,
             &[
-                ("outbounds", ArrStr),
+                ("outbounds", ArrRef),
                 ("providers", ArrStr),
                 ("exclude", Str),
                 ("include", Str),
@@ -658,7 +662,7 @@ fn outbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
             false,
             false,
             &[
-                ("outbounds", ArrStr),
+                ("outbounds", ArrRef),
                 ("providers", ArrStr),
                 ("exclude", Str),
                 ("include", Str),
@@ -760,6 +764,10 @@ fn check_kind(kind: Kind, value: &Value, path: &str, problems: &mut Vec<String>)
         ArrStr => value
             .as_array()
             .is_some_and(|a| a.iter().all(|v| v.is_string() || v.is_null())),
+        ArrRef => value.as_array().is_some_and(|a| {
+            a.iter()
+                .all(|v| v.is_string() || v.is_object() || v.is_null())
+        }),
         ArrObj => value
             .as_array()
             .is_some_and(|a| a.iter().all(|v| v.is_object())),

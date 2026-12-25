@@ -75,6 +75,7 @@ pub(crate) mod inbound_parse_tun;
 pub(crate) mod inout_validate;
 pub mod outbound;
 pub mod provider;
+pub(crate) mod reference;
 pub mod route;
 pub mod rule_set;
 pub mod service;
@@ -95,6 +96,9 @@ pub(crate) use helpers::*;
 pub use inbound::*;
 pub use outbound::*;
 pub use provider::*;
+pub(crate) use reference::{
+    get_ref, get_ref_list, resolve_parameterized_refs, take_current_refs, with_ref_scope,
+};
 pub use route::*;
 pub use rule_set::*;
 pub use service::*;

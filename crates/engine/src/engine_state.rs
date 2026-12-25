@@ -93,6 +93,11 @@ pub(crate) struct ProtoCacheState {
     /// as in wg_clients) for the DNS transport / certificate
     /// provider downcast.
     pub(crate) tailscale_nodes: Mutex<HashMap<String, Arc<endpoint::tailscale::TailscaleEndpoint>>>,
+    /// Concrete WireGuard endpoints by tag (same allocations
+    /// as in wg_clients) so a derived peer-selection
+    /// endpoint (`base[peer=p]`) builds from the shared
+    /// base device instead of starting a second one.
+    pub(crate) wg_nodes: Mutex<HashMap<String, Arc<endpoint::wireguard::WgEndpoint>>>,
 }
 
 /// platform domain state (Phase 3a; 7 fields).

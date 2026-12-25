@@ -301,6 +301,18 @@ impl TailscaleEndpoint {
     }
 
     pub async fn dial_tcp(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
+        self.dial_tcp_exit(dst, None).await
+    }
+
+    /// Dial with a parameterized-reference exit_node
+    /// selection; the sidecar validates it against the
+    /// configured exit node and errors explicitly when it
+    /// cannot select it (tsnet has no per-dial exit node).
+    pub async fn dial_tcp_exit(
+        &self,
+        dst: SocketAddr,
+        exit_node: Option<&str>,
+    ) -> Result<BoxStream, CoreError> {
         let lease = self
             .on_demand
             .acquire()
@@ -312,6 +324,7 @@ impl TailscaleEndpoint {
                     "network": "tcp",
                     "address": dst.to_string(),
                     "timeout_ms": self.dial_timeout.as_millis() as u64,
+                    "exit_node": exit_node.unwrap_or_default(),
                 }),
             )
             .await?;
@@ -327,6 +340,13 @@ impl TailscaleEndpoint {
     }
 
     pub async fn listen_packet(&self) -> Result<PacketConn, CoreError> {
+        self.listen_packet_exit(None).await
+    }
+
+    pub async fn listen_packet_exit(
+        &self,
+        exit_node: Option<&str>,
+    ) -> Result<PacketConn, CoreError> {
         let lease = self
             .on_demand
             .acquire()
@@ -338,6 +358,7 @@ impl TailscaleEndpoint {
                     "network": "udp",
                     "address": "0.0.0.0:0",
                     "timeout_ms": self.dial_timeout.as_millis() as u64,
+                    "exit_node": exit_node.unwrap_or_default(),
                 }),
             )
             .await?;
@@ -655,6 +676,43 @@ impl adapter::Endpoint for TailscaleEndpoint {
     }
     fn set_keep_idle_connections(&self, keep: bool) {
         self.on_demand.set_keep_idle_connections(keep);
+    }
+}
+
+/// Derived exit-node endpoint (beta.5+ Tag Options,
+/// official protocol/tailscale/exit.go DeriveOutbound):
+/// shares the base tsnet node and carries the exit_node
+/// selection into every dial. The sidecar selects it
+/// only when it names the endpoint's configured exit
+/// node and errors explicitly otherwise (tsnet prefs are
+/// node-global; there is no per-dial exit node), so a
+/// mismatched selection never silently dials direct.
+pub struct ExitNodeEndpoint {
+    base: Arc<TailscaleEndpoint>,
+    exit_node: String,
+}
+
+impl ExitNodeEndpoint {
+    pub fn new(base: Arc<TailscaleEndpoint>, exit_node: String) -> Self {
+        Self { base, exit_node }
+    }
+}
+
+impl adapter::Endpoint for ExitNodeEndpoint {
+    fn dial_tcp<'a>(
+        &'a self,
+        dst: SocketAddr,
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        Box::pin(async move { self.base.dial_tcp_exit(dst, Some(&self.exit_node)).await })
+    }
+    fn listen_packet<'a>(&'a self) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
+        Box::pin(async move { self.base.listen_packet_exit(Some(&self.exit_node)).await })
+    }
+    fn local_addresses(&self) -> Vec<IpAddr> {
+        adapter::Endpoint::local_addresses(&*self.base)
+    }
+    fn set_keep_idle_connections(&self, keep: bool) {
+        self.base.set_keep_idle_connections(keep);
     }
 }
 

@@ -126,6 +126,11 @@ type dialRequest struct {
 	Network   string `json:"network"` // tcp | udp
 	Address   string `json:"address"` // host:port (udp: default destination)
 	TimeoutMS int64  `json:"timeout_ms"`
+	// ExitNode is the parameterized-reference selection
+	// ({"tag": ..., "exit_node": ...}); tsnet has no
+	// per-dial exit node, so the dial only proceeds when
+	// it names the endpoint's configured exit node.
+	ExitNode string `json:"exit_node,omitempty"`
 }
 
 type listenRequest struct {

@@ -104,7 +104,7 @@ fn parse_outbound_kind(
                 ));
             }
             OutboundKind::Direct {
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(&direct_obj)?,
                 proxy_protocol,
             }
@@ -152,7 +152,7 @@ fn parse_outbound_kind(
                 version,
                 username: get_str(obj, "username"),
                 password: get_str(obj, "password"),
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
                 inner_domain_resolver: match obj.get("inner_domain_resolver") {
                     Some(v) if !v.is_null() => Some(parse_domain_resolver(v)?),
@@ -201,7 +201,7 @@ fn parse_outbound_kind(
                 server_port,
                 method,
                 password: get_str(obj, "password").unwrap_or_default(),
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
                 multiplex: parse_multiplex(obj, "shadowsocks outbound")?,
                 udp_over_tcp_enabled,
@@ -260,7 +260,7 @@ fn parse_outbound_kind(
                 tls,
                 transport,
                 multiplex: parse_multiplex(obj, "vless outbound")?,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -329,7 +329,7 @@ fn parse_outbound_kind(
                 tls,
                 transport,
                 multiplex: parse_multiplex(obj, "vmess outbound")?,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -359,7 +359,7 @@ fn parse_outbound_kind(
                 tls,
                 transport,
                 multiplex: parse_multiplex(obj, "trojan outbound")?,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -422,7 +422,7 @@ fn parse_outbound_kind(
                 client_metadata: get_str(obj, "client_metadata").unwrap_or_default(),
                 disable_reuse: get_bool(obj, "disable_reuse"),
                 tls,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -465,7 +465,7 @@ fn parse_outbound_kind(
                 version,
                 password: get_str(obj, "password").unwrap_or_default(),
                 tls,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -620,7 +620,7 @@ fn parse_outbound_kind(
                 password: get_str(obj, "password").unwrap_or_default(),
                 tls,
                 quic: parse_quic(obj, "hysteria2 outbound")?,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
                 realm,
                 obfs_type,
@@ -702,7 +702,7 @@ fn parse_outbound_kind(
                 heartbeat: get_str(obj, "heartbeat"),
                 tls,
                 quic: parse_quic(obj, "tuic outbound")?,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -746,7 +746,7 @@ fn parse_outbound_kind(
                 cipher: get_str_list(obj, "cipher"),
                 mac: get_str_list(obj, "mac"),
                 kex_algorithm: get_str_list(obj, "kex_algorithm"),
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -885,7 +885,7 @@ fn parse_outbound_kind(
                 h3_congestion_control,
                 quic: parse_quic(obj, "http outbound")?,
                 tls,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -1015,7 +1015,7 @@ fn parse_outbound_kind(
                 quic_congestion_control,
                 quic_session_receive_window: window("quic_session_receive_window")?,
                 tls,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -1117,7 +1117,7 @@ fn parse_outbound_kind(
                 obfs_host: get_str(obj, "obfs_host").unwrap_or_default(),
                 mode,
                 quic_proxy_mode,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -1249,7 +1249,7 @@ fn parse_outbound_kind(
                 auth,
                 tls,
                 quic,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -1281,7 +1281,7 @@ fn parse_outbound_kind(
                 password: get_str(obj, "password").unwrap_or_default(),
                 flag: get_str(obj, "flag").unwrap_or_default(),
                 headers: parse_headers(obj, "cns outbound")?,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -1321,7 +1321,7 @@ fn parse_outbound_kind(
                 extra_args: get_str_list(obj, "extra_args"),
                 data_directory: get_str(obj, "data_directory").unwrap_or_default(),
                 torrc,
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
         }
@@ -1377,8 +1377,8 @@ fn parse_outbound_kind(
                 "selector outbound",
             )?;
             OutboundKind::Selector {
-                outbounds: get_str_list(obj, "outbounds"),
-                default: get_str(obj, "default").filter(|d| !d.is_empty()),
+                outbounds: get_ref_list(obj, "outbounds"),
+                default: get_ref(obj, "default").filter(|d| !d.is_empty()),
                 interrupt_exist_connections: get_bool(obj, "interrupt_exist_connections"),
                 group: parse_group_providers(obj, "selector outbound")?,
             }
@@ -1423,7 +1423,7 @@ fn parse_outbound_kind(
                 }
             };
             OutboundKind::UrlTest {
-                outbounds: get_str_list(obj, "outbounds"),
+                outbounds: get_ref_list(obj, "outbounds"),
                 url: get_str(obj, "url"),
                 interval: get_str(obj, "interval"),
                 tolerance: get_u16(obj, "tolerance"),
@@ -1492,7 +1492,7 @@ fn parse_outbound_kind(
                 return Err(invalid("interval must be less or equal than idle_timeout"));
             }
             OutboundKind::LoadBalance {
-                outbounds: get_str_list(obj, "outbounds"),
+                outbounds: get_ref_list(obj, "outbounds"),
                 strategy,
                 url: get_str(obj, "url"),
                 interval,

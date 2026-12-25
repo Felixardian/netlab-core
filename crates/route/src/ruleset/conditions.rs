@@ -134,12 +134,16 @@ impl RouteManager {
         tags.iter().any(|tag| {
             if let Some(endpoint) = self.options.endpoints.iter().find(|e| &e.tag == tag) {
                 if let common::EndpointKind::WireGuard(options) = &endpoint.kind {
-                    return addresses.iter().any(|ip| {
-                        options
-                            .peers
-                            .iter()
-                            .any(|peer| cidr_match(&peer.allowed_ips, *ip))
-                    });
+                    // Legacy: allowed_ips prefixes. New peer
+                    // mode: first peer default route covers
+                    // everything (official PreferredAddress
+                    // over the effective allowed set). A
+                    // derived peer endpoint covers everything
+                    // through its peer stack.
+                    if endpoint.derived.is_some() {
+                        return !addresses.is_empty();
+                    }
+                    return addresses.iter().any(|ip| options.covers_destination(*ip));
                 }
                 return false;
             }

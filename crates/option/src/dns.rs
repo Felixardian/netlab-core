@@ -274,7 +274,7 @@ pub(crate) fn parse_remote_dns(
         // server_port 0 is unset: each transport substitutes
         // its default port (53/853/443, dns/transport/*.go).
         server_port: get_u16(obj, "server_port").filter(|port| *port != 0),
-        detour: get_str(obj, "detour"),
+        detour: get_ref(obj, "detour"),
         domain_resolver: opt_resolver(obj)?,
         tls,
         dialer: parse_dialer_options(obj, what)?,
@@ -472,7 +472,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             };
             collect_unimpl(obj, "local dns server", local_extra)?;
             DnsServerKind::Local {
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 prefer_go: get_bool(obj, "prefer_go"),
                 neighbor_domain: get_str_list(obj, "neighbor_domain"),
             }
@@ -487,7 +487,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             collect_unimpl(obj, "dhcp dns server", &local_dialer_unimpl(obj)?)?;
             DnsServerKind::Dhcp {
                 interface: get_str(obj, "interface").filter(|s| !s.is_empty()),
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 prefer_go: get_bool(obj, "prefer_go"),
                 neighbor_domain: get_str_list(obj, "neighbor_domain"),
             }
@@ -497,7 +497,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             collect_unimpl(obj, "mdns dns server", &local_dialer_unimpl(obj)?)?;
             DnsServerKind::Mdns {
                 interface: get_str_list(obj, "interface"),
-                detour: get_str(obj, "detour"),
+                detour: get_ref(obj, "detour"),
                 prefer_go: get_bool(obj, "prefer_go"),
                 neighbor_domain: get_str_list(obj, "neighbor_domain"),
             }

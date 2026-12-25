@@ -502,3 +502,70 @@ async fn derp_verify_client_endpoint_admission() {
         "non-netmap client must not complete derp handshake"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs mock sidecar: SING_BOX_TSNET_LIB=<libsbtsnet-mock.so>"]
+async fn tailscale_exit_node_reference_selection() {
+    // Tag Options exit_node: the reference matching the
+    // endpoint's configured exit node dials; a different
+    // exit node is an explicit error (tsnet has no
+    // per-dial exit node), never a silent direct dial.
+    mock_gate();
+    let echo_port = spawn_tcp_echo().await;
+    let config = |final_ref: &str| {
+        format!(
+            r#"{{
+              "log": {{"disabled": true}},
+              "inbounds": [{{"type": "mixed", "tag": "mixed-in",
+                             "listen": "127.0.0.1", "listen_port": 0}}],
+              "endpoints": [{{"type": "tailscale", "tag": "ts",
+                              "hostname": "mock-exit",
+                              "state_directory": "/tmp/sb-tsnet-mock-exit-state",
+                              "exit_node": "exit-a"}}],
+              "outbounds": [{{"type": "direct", "tag": "direct"}}],
+              "route": {{"final": {final_ref}}}
+            }}"#
+        )
+    };
+    async fn socks_echo(mixed: std::net::SocketAddr, echo_port: u16) -> Result<Vec<u8>, u8> {
+        let mut stream = TcpStream::connect(mixed).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0]);
+        let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+        request.extend_from_slice(&echo_port.to_be_bytes());
+        stream.write_all(&request).await.unwrap();
+        let mut reply = [0u8; 10];
+        stream.read_exact(&mut reply).await.unwrap();
+        if reply[1] != 0 {
+            return Err(reply[1]);
+        }
+        stream.write_all(b"exit node").await.unwrap();
+        let mut echoed = [0u8; 9];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        Ok(echoed.to_vec())
+    }
+
+    let engine =
+        Engine::new(option::parse(&config(r#"{"tag": "ts", "exit_node": "exit-a"}"#)).unwrap());
+    engine.start_endpoints().await.unwrap();
+    let addrs = engine.start_inbounds().await.unwrap();
+    assert_eq!(
+        socks_echo(addrs["mixed-in"], echo_port).await.unwrap(),
+        b"exit node"
+    );
+    drop(engine);
+
+    let engine =
+        Engine::new(option::parse(&config(r#"{"tag": "ts", "exit_node": "exit-b"}"#)).unwrap());
+    engine.start_endpoints().await.unwrap();
+    let addrs = engine.start_inbounds().await.unwrap();
+    assert!(
+        socks_echo(addrs["mixed-in"], echo_port).await.is_err(),
+        "mismatched exit_node must fail explicitly"
+    );
+}

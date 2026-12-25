@@ -84,7 +84,7 @@ pub(crate) fn parse_clash_api(v: &Value) -> Result<ClashApiOptions, ConfigError>
         external_ui: get_str(obj, "external_ui").filter(|s| !s.is_empty()),
         external_ui_download_url: get_str(obj, "external_ui_download_url")
             .filter(|s| !s.is_empty()),
-        external_ui_download_detour: get_str(obj, "external_ui_download_detour")
+        external_ui_download_detour: get_ref(obj, "external_ui_download_detour")
             .filter(|s| !s.is_empty()),
         external_ui_http_client: match obj.get("external_ui_http_client") {
             Some(v) => parse_http_client_ref(v, "experimental.clash_api.external_ui_http_client")?,

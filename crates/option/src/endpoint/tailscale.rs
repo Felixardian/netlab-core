@@ -33,7 +33,7 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
     allowed.extend(DIALER_EXTRA_KEYS);
     let mut problems = vpn_problems(obj, what, &allowed, &[]);
     let mut out = TailscaleOptions {
-        detour: get_str(obj, "detour").filter(|d| !d.is_empty()),
+        detour: get_ref(obj, "detour").filter(|d| !d.is_empty()),
         state_directory: get_str(obj, "state_directory").unwrap_or_default(),
         auth_key: get_str(obj, "auth_key").unwrap_or_default(),
         control_url: get_str(obj, "control_url").unwrap_or_default(),

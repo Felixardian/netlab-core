@@ -60,12 +60,12 @@ pub use config_options::{
     LOG_LEVELS,
 };
 pub use endpoint_options::{
-    build_vpn_address_pools, Endpoint, EndpointKind, IkeV2ClientEapTlsOptions, IkeV2ClientOptions,
-    IkeV2ServerEapTlsOptions, IkeV2ServerOptions, MasqueClientOptions, MasqueServerOptions,
-    MasqueWarpOptions, OpenConnectFormEntry, OpenConnectOptions, OpenVpnClientOptions,
-    OpenVpnPushDnsServer, OpenVpnRemote, OpenVpnServerOptions, OpenVpnTlsOptions,
-    SstpClientEapTlsOptions, SstpClientOptions, SstpServerEapTlsOptions, SstpServerOptions,
-    TailscaleOptions, VpnCommon, VpnUser, WireGuardOptions, WireGuardPeer,
+    build_vpn_address_pools, DerivedEndpoint, Endpoint, EndpointKind, IkeV2ClientEapTlsOptions,
+    IkeV2ClientOptions, IkeV2ServerEapTlsOptions, IkeV2ServerOptions, MasqueClientOptions,
+    MasqueServerOptions, MasqueWarpOptions, OpenConnectFormEntry, OpenConnectOptions,
+    OpenVpnClientOptions, OpenVpnPushDnsServer, OpenVpnRemote, OpenVpnServerOptions,
+    OpenVpnTlsOptions, SstpClientEapTlsOptions, SstpClientOptions, SstpServerEapTlsOptions,
+    SstpServerOptions, TailscaleOptions, VpnCommon, VpnUser, WireGuardOptions, WireGuardPeer,
 };
 pub use error::{is_closed_or_canceled, msg, CoreError};
 pub use framing::{

@@ -87,7 +87,8 @@ fn wireguard_config_validation_collects_problems() {
         "address": ["not-a-prefix"], "private_key": "aGVsbG8=",
         "listen_port": 51820, "detour": "direct",
         "peers": [{"address": "127.0.0.1", "port": 51820,
-                   "public_key": "!!!", "reserved": [1, 2]}],
+                   "public_key": "!!!", "reserved": [1, 2],
+                   "allowed_ips": []}],
         "bogus_field": 1
       }],
       "outbounds": [{"type": "direct", "tag": "wg"}]
@@ -253,6 +254,18 @@ async fn spawn_peer(
     client_public_b64: &str,
     reserved: [u8; 3],
 ) -> SocketAddr {
+    spawn_peer_marked(server_private, client_public_b64, reserved, b"").await
+}
+
+/// Like spawn_peer, but UDP echo replies carry `marker`
+/// as a payload prefix so multi-peer tests can tell
+/// which peer answered.
+async fn spawn_peer_marked(
+    server_private: [u8; 32],
+    client_public_b64: &str,
+    reserved: [u8; 3],
+    marker: &'static [u8],
+) -> SocketAddr {
     use boringtun::noise::{Tunn, TunnResult};
     use netstack::tcp_engine::{TcpEngine, TcpEngineConfig};
 
@@ -361,12 +374,14 @@ async fn spawn_peer(
                                     let udp = &packet[ihl..];
                                     let src_port = u16::from_be_bytes([udp[0], udp[1]]);
                                     let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
+                                    let mut payload = marker.to_vec();
+                                    payload.extend_from_slice(&udp[8..]);
                                     udp_replies.push_back(udp_reply_packet(
                                         Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
                                         dst_port,
                                         Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
                                         src_port,
-                                        &udp[8..],
+                                        &payload,
                                     ));
                                 } else if packet.len() >= 40 && packet[9] == 6 {
                                     let ihl = (packet[0] & 0x0f) as usize * 4;
@@ -482,4 +497,107 @@ async fn wireguard_real_chain_tcp_and_udp_echo() {
     assert_eq!(payload, b"udp-ping");
     assert_eq!(src.host, "10.0.0.1");
     assert_eq!(src.port, 5353);
+}
+
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn wireguard_peer_selection_by_tag() {
+    assert_eq!(
+        std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref(),
+        Ok("1"),
+        "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
+    );
+    // Two peers, no allowed_ips (official 1.15 new mode):
+    // p1 is the default route, p2 only reachable through
+    // a {"tag": "wg", "peer": "p2"} reference. UDP echo
+    // markers prove which peer carried the traffic.
+    let (_, client_priv, client_pub) = keypair(31);
+    let (priv_a, _, pub_a) = keypair(32);
+    let (priv_b, _, pub_b) = keypair(33);
+    let addr_a = spawn_peer_marked(priv_a, &client_pub, [0; 3], b"A:").await;
+    let addr_b = spawn_peer_marked(priv_b, &client_pub, [0; 3], b"B:").await;
+    let config = |final_ref: &str| {
+        format!(
+            r#"{{
+              "log": {{"disabled": true}},
+              "inbounds": [{{"type": "mixed", "tag": "mixed-in",
+                             "listen": "127.0.0.1", "listen_port": 0}}],
+              "endpoints": [{{
+                "type": "wireguard", "tag": "wg",
+                "address": ["10.0.0.2/24"],
+                "private_key": "{client_priv}",
+                "peers": [
+                  {{"tag": "p1", "address": "127.0.0.1", "port": {},
+                    "public_key": "{pub_a}",
+                    "persistent_keepalive_interval": 25}},
+                  {{"tag": "p2", "address": "127.0.0.1", "port": {},
+                    "public_key": "{pub_b}",
+                    "persistent_keepalive_interval": 25}}
+                ]
+              }}],
+              "outbounds": [{{"type": "direct", "tag": "direct"}}],
+              "route": {{"final": {final_ref}}}
+            }}"#,
+            addr_a.port(),
+            addr_b.port()
+        )
+    };
+    async fn udp_echo(engine: &std::sync::Arc<Engine>) -> Vec<u8> {
+        let target = Target {
+            host: "10.0.0.1".into(),
+            port: 5353,
+            network: "udp".into(),
+            inbound: "mixed-in".into(),
+            meta: Default::default(),
+        };
+        let conn = engine.listen_packet(&target).await.unwrap();
+        // Retry sends until the handshake completes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            conn.send_to(b"ping", &singbox::udp::UdpAddr::new("10.0.0.1", 5353))
+                .await
+                .unwrap();
+            match tokio::time::timeout(Duration::from_secs(2), conn.recv_from()).await {
+                Ok(Ok((_, payload))) => return payload,
+                _ => assert!(std::time::Instant::now() < deadline, "udp echo timeout"),
+            }
+        }
+    }
+
+    // Derived reference selects the second peer.
+    let engine = Engine::new(option::parse(&config(r#"{"tag": "wg", "peer": "p2"}"#)).unwrap());
+    let addrs = engine.start_inbounds().await.unwrap();
+    assert_eq!(udp_echo(&engine).await, b"B:ping");
+
+    // TCP through the derived peer stack as well.
+    let mixed = addrs["mixed-in"];
+    let mut stream = TcpStream::connect(mixed).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0x05, 0x00]);
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 10, 0, 0, 1];
+    req.extend_from_slice(&8080u16.to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut head))
+        .await
+        .expect("socks connect timeout")
+        .unwrap();
+    assert_eq!(head[1], 0x00, "socks connect failed: {head:?}");
+    stream.write_all(b"via p2").await.unwrap();
+    let mut echoed = vec![0u8; 6];
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut echoed))
+        .await
+        .expect("echo timeout")
+        .unwrap();
+    assert_eq!(echoed, b"via p2");
+    drop(stream);
+    drop(engine);
+
+    // Plain string reference dials the first peer
+    // (default route).
+    let engine = Engine::new(option::parse(&config(r#""wg""#)).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(udp_echo(&engine).await, b"A:ping");
 }

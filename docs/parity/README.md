@@ -1183,3 +1183,66 @@ P2/P3 ledger (not fixed here):
   has no equivalent; needs interface-address plumbing.
 - shadowtls v1 `handshake_for_server_name` entries are
   parsed here, official ignores them below v2.
+
+## Addendum: Tag Options + WireGuard peer selection (2026-12-25)
+
+Not a baseline bump (locked baseline above stays beta.4; inventory
+not re-run). This batch implements the official v1.15.0-beta.5+
+Tag Options surface, verified against official **v1.15.0-beta.6**
+(`option/outbound_reference.go`, `adapter/outbound/reference.go`,
+`protocol/wireguard/peer.go`, `protocol/tailscale/exit.go`,
+`option/wireguard.go`, `experimental/deprecated`) and reF1nd
+`347b973` (same two `DeriveOutbound` parameter sets: WireGuard
+`peer`, Tailscale `exit_node`; no others).
+
+Implemented:
+
+- Every outbound/endpoint reference position accepts a plain tag
+  string or `{"tag": ..., "peer": ...}` / `{"tag": ...,
+  "exit_node": ...}`: dialer `detour` (all embedded positions),
+  `route.final`, rule-action `outbound`, selector/urltest/
+  loadbalance `outbounds` + selector `default`, geo/rule-set/
+  provider `download_detour`, provider `override_dialer.detour`,
+  clash `external_ui_download_detour`. Inbound listen `detour`
+  and `dns.final` stay plain strings (not outbound references).
+- Unknown parameters, parameters on groups/plain outbounds,
+  missing `tag`, empty/unknown peer, empty `exit_node` all error
+  with official wording. Parameterized references synthesize a
+  derived endpoint (`wg[peer=p2]`, `ts[exit_node=x]`) sharing the
+  base device/node; provider-inline and sing-box subscription
+  documents resolve against their own nodes.
+- WireGuard `peer.tag`; `allowed_ips` optional. Any peer with an
+  explicit `allowed_ips` (including `[]`) keeps legacy cryptokey
+  routing for the whole endpoint (peer tags and peer selection
+  rejected, deprecation warning logged at start, removal planned
+  1.17.0 upstream). Without it the first peer is the default
+  route and later peers get their own inner stack, reachable via
+  `{"tag": "wg", "peer": "<tag>"}`; inbound packets route to the
+  receiving peer's stack. Peer stacks are created eagerly at
+  start (official: lazily on derive/inbound packet).
+
+Residual deviations (explicit, not silent):
+
+- First-peer selection: official resolves `{"tag":"wg",
+  "peer":"<first peer>"}` back to the base tag (no derived
+  outbound, group duplicate-tag error if listed twice); here it
+  synthesizes a derived view of the default stack, so a group
+  listing both dials the first peer through two members.
+- Tailscale `exit_node` references: tsnet has no per-dial exit
+  node, so a derived reference only dials when it selects the
+  endpoint's already-configured exit node (matched by name or
+  resolved peer identity in the sidecar); any other selection
+  fails explicitly at dial time instead of silently dialing
+  direct. Arbitrary per-reference exit-node choice on one node
+  is not supported.
+- Top-level parameterized references to provider-dynamic nodes
+  (`{"tag": "prov/wg", "peer": "p1"}`) error explicitly;
+  reference inside the provider document instead.
+- Official beta.6 Tailscale `derp_dialer`/`wireguard_dialer`
+  are not part of this batch and still error as unknown fields.
+- Evidence: parse/behaviour tests in `crates/box/tests/
+  tag_options.rs`; multi-peer selection over real UDP loopback
+  in `wireguard.rs::wireguard_peer_selection_by_tag` (CI);
+  exit-node match/mismatch via the mock tsnet sidecar in
+  `tailscale.rs::tailscale_exit_node_reference_selection`
+  (mock ≠ real tailnet). Real device unverified.

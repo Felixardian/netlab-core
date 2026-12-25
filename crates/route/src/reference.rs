@@ -388,7 +388,14 @@ impl RouteManager {
             }
             // Endpoints share the outbound tag space.
             if let Some(endpoint) = self.host().endpoint_clone(&tag) {
-                referenced.outbounds.insert(tag);
+                referenced.outbounds.insert(tag.clone());
+                // A derived peer/exit-node endpoint shares
+                // the base device: referencing it references
+                // the base (keep-idle must not suspend the
+                // shared device under the derived view).
+                if let Some(derived) = &endpoint.derived {
+                    outbound_queue.push(derived.base_tag_for(&tag));
+                }
                 if let Some(detour) = endpoint.detour() {
                     outbound_queue.push(detour.to_string());
                 }

@@ -497,7 +497,7 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                     }
                 }
             }
-            let download_detour = get_str(obj, "download_detour").filter(|s| !s.is_empty());
+            let download_detour = get_ref(obj, "download_detour").filter(|s| !s.is_empty());
             let http_client = match obj.get("http_client") {
                 Some(v) => parse_http_client_ref(v, "remote rule_set http_client")?,
                 None => None,

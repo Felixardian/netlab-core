@@ -323,7 +323,12 @@ pub fn parse(input: &str) -> Result<Options, ConfigError> {
     // defaults. The get_* helpers record them into this scope;
     // inbound/outbound fields are additionally type-tabled by
     // inout_validate, this covers every other section.
-    let (result, type_errors) = with_type_error_scope(|| parse_inner(input));
+    // Tag Options: parameterized outbound references record
+    // into this scope during the parse and resolve (derived
+    // endpoint synthesis) inside parse_inner before
+    // cross-reference validation.
+    let ((result, type_errors), _refs) =
+        with_ref_scope(|| with_type_error_scope(|| parse_inner(input)));
     merge_type_errors(result, type_errors)
 }
 
@@ -544,6 +549,18 @@ pub(crate) fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
+    // Tag Options resolution (official adapter/outbound/
+    // reference.go): validate parameterized references
+    // against their targets and synthesize derived
+    // endpoints before cross-reference validation, so
+    // derived tags resolve like configured ones.
+    let refs = take_current_refs();
+    resolve_parameterized_refs(
+        refs,
+        &options.outbounds,
+        &mut options.endpoints,
+        &mut problems,
+    );
     // Dialer/listen `netns` references are not resolved (or
     // checked against network_namespaces[]) at decode time:
     // upstream ResolvePath passes undeclared names/paths through

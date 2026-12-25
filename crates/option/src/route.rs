@@ -95,7 +95,7 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
                 Ok(Some(GeoDbOptions {
                     path: get_str(geo, "path").filter(|v| !v.is_empty()),
                     download_url: get_str(geo, "download_url").filter(|v| !v.is_empty()),
-                    download_detour: get_str(geo, "download_detour").filter(|v| !v.is_empty()),
+                    download_detour: get_ref(geo, "download_detour").filter(|v| !v.is_empty()),
                 }))
             }
         }
@@ -201,7 +201,7 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
         Some(_) => return Err(invalid("route: invalid default_mark")),
     };
     let mut route = Route {
-        final_outbound: get_str(obj, "final").filter(|v| !v.is_empty()),
+        final_outbound: get_ref(obj, "final").filter(|v| !v.is_empty()),
         find_process: get_bool(obj, "find_process"),
         auto_detect_interface: get_bool(obj, "auto_detect_interface"),
         default_interface: get_str(obj, "default_interface").filter(|s| !s.is_empty()),
@@ -381,7 +381,7 @@ fn parse_action(
         };
     match action_name.as_deref() {
         None | Some("route") => Ok(RuleAction::Route {
-            outbound: get_str(obj, "outbound")
+            outbound: get_ref(obj, "outbound")
                 .ok_or_else(|| invalid("route rule missing outbound"))?,
             options: parse_fields(obj)?,
         }),
@@ -399,7 +399,7 @@ fn parse_action(
             Ok(RuleAction::RouteOptions { options })
         }
         Some("bypass") => Ok(RuleAction::Bypass {
-            outbound: get_str(obj, "outbound").filter(|v| !v.is_empty()),
+            outbound: get_ref(obj, "outbound").filter(|v| !v.is_empty()),
             options: parse_fields(obj)?,
         }),
         Some("sniff-override-destination") => Ok(RuleAction::SniffOverrideDestination),

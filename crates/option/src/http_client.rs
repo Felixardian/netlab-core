@@ -82,7 +82,7 @@ pub(crate) fn parse_http_client_object(
         connection_rotation_interval,
         quic: parse_quic(obj, what)?,
         tls: parse_tls(obj, what)?,
-        detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
+        detour: get_ref(obj, "detour").filter(|s| !s.is_empty()),
         domain_resolver: opt_resolver(obj)?,
         dialer: parse_dialer_options(obj, what)?,
         default_outbound: false,

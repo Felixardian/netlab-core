@@ -143,6 +143,73 @@ impl Engine {
             .ok_or_else(|| msg(format!("endpoint is not Tailscale: {tag}")))
     }
 
+    /// Concrete WireGuard node by tag, building and caching
+    /// it on first use. Derived peer endpoints and the
+    /// base endpoint share one device through this cache;
+    /// endpoint construction is serialized by the registry
+    /// session lock, so no second device can race in.
+    pub(crate) async fn wg_node(
+        self: &Arc<Self>,
+        tag: &str,
+        endpoint: &option::Endpoint,
+    ) -> Result<Arc<endpoint::wireguard::WgEndpoint>, CoreError> {
+        if let Some(node) = self.proto_cache.wg_nodes.lock().unwrap().get(tag).cloned() {
+            return Ok(node);
+        }
+        let option::EndpointKind::WireGuard(options) = &endpoint.kind else {
+            return Err(msg(format!("endpoint is not WireGuard: {tag}")));
+        };
+        let ctx: Arc<dyn DialContext> = self.clone();
+        let node = net::with_dialer_options(
+            endpoint.dialer.clone(),
+            endpoint::wireguard::start_endpoint(ctx, tag.to_string(), (**options).clone()),
+        )
+        .await?;
+        self.proto_cache
+            .wg_nodes
+            .lock()
+            .unwrap()
+            .insert(tag.to_string(), node.clone());
+        Ok(node)
+    }
+
+    /// Concrete Tailscale node by tag, building and caching
+    /// it on first use (derived exit-node endpoints share
+    /// the base tsnet node through this cache).
+    pub(crate) async fn tailscale_base_node(
+        self: &Arc<Self>,
+        tag: &str,
+        endpoint: &option::Endpoint,
+    ) -> Result<Arc<endpoint::tailscale::TailscaleEndpoint>, CoreError> {
+        if let Some(node) = self
+            .proto_cache
+            .tailscale_nodes
+            .lock()
+            .unwrap()
+            .get(tag)
+            .cloned()
+        {
+            return Ok(node);
+        }
+        let option::EndpointKind::Tailscale(options) = &endpoint.kind else {
+            return Err(msg(format!("endpoint is not Tailscale: {tag}")));
+        };
+        let ctx: Arc<dyn DialContext> = self.clone();
+        let node = endpoint::tailscale::start_endpoint(
+            ctx,
+            tag.to_string(),
+            (**options).clone(),
+            endpoint.dialer.clone(),
+        )
+        .await?;
+        self.proto_cache
+            .tailscale_nodes
+            .lock()
+            .unwrap()
+            .insert(tag.to_string(), node.clone());
+        Ok(node)
+    }
+
     pub(crate) async fn dial_endpoint(
         self: &Arc<Self>,
         tag: &str,
@@ -369,6 +436,10 @@ impl adapter::TunnelContext for Engine {
 
     fn remove_tailscale_node(&self, tag: &str) {
         self.proto_cache.tailscale_nodes.lock().unwrap().remove(tag);
+        // Concrete-node caches share the stale lifecycle:
+        // a replaced provider endpoint must not serve a
+        // derived peer view from the old device.
+        self.proto_cache.wg_nodes.lock().unwrap().remove(tag);
     }
 
     fn record_endpoint_status(&self, tag: &str, status: adapter::EndpointStatus) {
@@ -561,20 +632,43 @@ impl tunnel::TunnelHost for Engine {
                 (Arc<dyn adapter::Endpoint>, Vec<String>, u32),
                 CoreError,
             > = match &endpoint.kind {
-                option::EndpointKind::WireGuard(options) => {
+                option::EndpointKind::WireGuard(_) => {
                     // The transport UDP socket is created through the
                     // endpoint dialer options (netns/bind/mark),
-                    // protocol/wireguard/endpoint.go ListenPacket.
-                    net::with_dialer_options(
-                        endpoint.dialer.clone(),
-                        endpoint::wireguard::start_endpoint(
-                            ctx,
-                            tag.to_string(),
-                            (**options).clone(),
-                        ),
-                    )
-                    .await
-                    .map(|node| (node as Arc<dyn adapter::Endpoint>, Vec::new(), 0))
+                    // protocol/wireguard/endpoint.go ListenPacket
+                    // (inside wg_node). A derived peer endpoint
+                    // shares the base device and dials through
+                    // the selected peer's stack.
+                    match &endpoint.derived {
+                        Some(common::DerivedEndpoint::WireGuardPeer { base, peer }) => {
+                            let base_tag = endpoint
+                                .derived
+                                .as_ref()
+                                .map(|derived| derived.base_tag_for(tag))
+                                .unwrap_or_else(|| base.clone());
+                            let base_endpoint = engine
+                                .endpoint_clone(&base_tag)
+                                .ok_or_else(|| msg(format!("endpoint not found: {base_tag}")));
+                            match base_endpoint {
+                                Ok(base_endpoint) => engine
+                                    .wg_node(&base_tag, &base_endpoint)
+                                    .await
+                                    .and_then(|node| {
+                                        node.peer_endpoint(peer).ok_or_else(|| {
+                                            msg(format!("WireGuard peer not found: {peer}"))
+                                        })
+                                    })
+                                    .map(|node| {
+                                        (node as Arc<dyn adapter::Endpoint>, Vec::new(), 0)
+                                    }),
+                                Err(error) => Err(error),
+                            }
+                        }
+                        _ => engine
+                            .wg_node(tag, endpoint)
+                            .await
+                            .map(|node| (node as Arc<dyn adapter::Endpoint>, Vec::new(), 0)),
+                    }
                 }
                 option::EndpointKind::MasqueClient(options) => {
                     endpoint::masque::start_client(ctx, tag.to_string(), (**options).clone())
@@ -693,34 +787,50 @@ impl tunnel::TunnelHost for Engine {
                             (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
                         })
                 }
-                option::EndpointKind::Tailscale(options) => {
+                option::EndpointKind::Tailscale(_) => {
                     // protocol/tailscale/endpoint.go: the Go
                     // tsnet stack runs in the on-demand sidecar
                     // library (endpoint/tsnet-go); start does
-                    // not block on authentication.
-                    endpoint::tailscale::start_endpoint(
-                        ctx,
-                        tag.to_string(),
-                        (**options).clone(),
-                        endpoint.dialer.clone(),
-                    )
-                    .await
-                    .map(|node| {
+                    // not block on authentication. A derived
+                    // exit-node endpoint shares the base node
+                    // and carries the selection into its dials
+                    // (sidecar validates it explicitly).
+                    let base = match &endpoint.derived {
+                        Some(common::DerivedEndpoint::TailscaleExitNode { base, exit_node }) => {
+                            let base_tag = endpoint
+                                .derived
+                                .as_ref()
+                                .map(|derived| derived.base_tag_for(tag))
+                                .unwrap_or_else(|| base.clone());
+                            match engine.endpoint_clone(&base_tag) {
+                                Some(base_endpoint) => engine
+                                    .tailscale_base_node(&base_tag, &base_endpoint)
+                                    .await
+                                    .map(|node| (node, Some(exit_node.clone()))),
+                                None => Err(msg(format!("endpoint not found: {base_tag}"))),
+                            }
+                        }
+                        _ => engine
+                            .tailscale_base_node(tag, endpoint)
+                            .await
+                            .map(|node| (node, None)),
+                    };
+                    base.map(|(node, exit_node)| {
                         let addresses = node
                             .cached_status()
                             .ips
                             .iter()
                             .map(|ip| format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
                             .collect();
-                        engine
-                            .proto_cache
-                            .tailscale_nodes
-                            .lock()
-                            .unwrap()
-                            .insert(tag.to_string(), node.clone());
                         // tsnet netstack MTU (tailscale
                         // DefaultMTU 1280).
-                        (node as Arc<dyn adapter::Endpoint>, addresses, 1280)
+                        let node: Arc<dyn adapter::Endpoint> = match exit_node {
+                            Some(exit_node) => Arc::new(
+                                endpoint::tailscale::ExitNodeEndpoint::new(node, exit_node),
+                            ),
+                            None => node,
+                        };
+                        (node, addresses, 1280)
                     })
                 }
             };

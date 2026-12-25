@@ -49,7 +49,7 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
         udp_mapping: get_str(obj, "udp_mapping").unwrap_or_default(),
         udp_filtering: get_str(obj, "udp_filtering").unwrap_or_default(),
         on_demand: get_bool(obj, "on_demand"),
-        detour: get_str(obj, "detour").filter(|d| !d.is_empty()),
+        detour: get_ref(obj, "detour").filter(|d| !d.is_empty()),
         ..Default::default()
     };
     parse_device_common(
@@ -154,12 +154,38 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
             None => problems.push("wireguard endpoint: peers must be an array".into()),
             Some(peers) => {
                 for (i, peer) in peers.iter().enumerate() {
-                    match parse_wireguard_peer(peer, i) {
-                        Ok(peer) => wg.peers.push(peer),
-                        Err(e) => problems.push(e.to_string()),
-                    }
+                    // Keep the peer even with problems so
+                    // endpoint-level checks (legacy mode,
+                    // duplicate tags) still see it and all
+                    // problems are reported together.
+                    let (peer, peer_problems) = parse_wireguard_peer(peer, i);
+                    wg.peers.push(peer);
+                    problems.extend(peer_problems);
                 }
             }
+        }
+    }
+    // beta.5+ peer selection (protocol/wireguard/
+    // endpoint.go NewEndpoint): any explicit allowed_ips
+    // puts the whole endpoint in legacy cryptokey-routing
+    // mode, where every peer needs allowed_ips and peer
+    // tags are rejected; without allowed_ips the first
+    // peer is the default route and later peers are
+    // selected by tag. Duplicate peer tags are an error.
+    if wg.legacy_routing() {
+        for (i, peer) in wg.peers.iter().enumerate() {
+            if peer.allowed_ips.is_empty() {
+                problems.push(format!("missing allowed ips for peer {i}"));
+            }
+            if !peer.tag.is_empty() {
+                problems.push("peer tag is not supported with allowed_ips".into());
+            }
+        }
+    }
+    let mut peer_tags = std::collections::HashSet::new();
+    for peer in &wg.peers {
+        if !peer.tag.is_empty() && !peer_tags.insert(peer.tag.as_str()) {
+            problems.push(format!("duplicate WireGuard peer tag: {}", peer.tag));
         }
     }
     if problems.is_empty() {
@@ -169,11 +195,15 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
     }
 }
 
-pub(crate) fn parse_wireguard_peer(v: &Value, index: usize) -> Result<WireGuardPeer, ConfigError> {
-    let obj = obj_of(v, "wireguard peer")?;
+pub(crate) fn parse_wireguard_peer(v: &Value, index: usize) -> (WireGuardPeer, Vec<String>) {
+    let obj = match obj_of(v, "wireguard peer") {
+        Ok(obj) => obj,
+        Err(e) => return (WireGuardPeer::default(), vec![e.to_string()]),
+    };
     let mut problems: Vec<String> = Vec::new();
     for key in obj.keys() {
         if ![
+            "tag",
             "address",
             "port",
             "public_key",
@@ -187,11 +217,20 @@ pub(crate) fn parse_wireguard_peer(v: &Value, index: usize) -> Result<WireGuardP
             problems.push(format!("wireguard peer {index}: unknown field: {key}"));
         }
     }
+    // option/wireguard.go checkPeerFields: an explicit
+    // empty peer tag is an error, not an untagged peer.
+    if matches!(obj.get("tag"), Some(Value::String(tag)) if tag.is_empty()) {
+        problems.push(format!("empty tag for peer {index}"));
+    }
     let mut peer = WireGuardPeer {
+        tag: get_str(obj, "tag").unwrap_or_default(),
         address: get_str(obj, "address").unwrap_or_default(),
         public_key: get_str(obj, "public_key").unwrap_or_default(),
         pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
         allowed_ips: get_str_list(obj, "allowed_ips"),
+        // Explicit allowed_ips (even an empty list) selects
+        // legacy routing; absent/null is the new mode.
+        allowed_ips_set: obj.get("allowed_ips").is_some_and(|v| !v.is_null()),
         ..Default::default()
     };
     peer.port = match obj.get("port") {
@@ -233,9 +272,8 @@ pub(crate) fn parse_wireguard_peer(v: &Value, index: usize) -> Result<WireGuardP
             )),
         }
     }
-    if peer.allowed_ips.is_empty() {
-        problems.push(format!("missing allowed ips for peer {index}"));
-    }
+    // Missing allowed_ips is only an error in legacy mode
+    // (checked at endpoint level, where the mode is known).
     for prefix in &peer.allowed_ips {
         if parse_cidr(prefix).is_none() {
             problems.push(format!(
@@ -264,9 +302,5 @@ pub(crate) fn parse_wireguard_peer(v: &Value, index: usize) -> Result<WireGuardP
             ));
         }
     }
-    if problems.is_empty() {
-        Ok(peer)
-    } else {
-        Err(invalid(problems.join("; ")))
-    }
+    (peer, problems)
 }

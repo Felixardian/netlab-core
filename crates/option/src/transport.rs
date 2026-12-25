@@ -774,7 +774,7 @@ pub(crate) fn parse_xhttp_download(
         server: get_str(obj, "server").unwrap_or_default(),
         server_port: get_u16(obj, "server_port").unwrap_or(0),
         tls: parse_tls(obj, &format!("{what} xhttp download_settings"))?,
-        detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
+        detour: get_ref(obj, "detour").filter(|s| !s.is_empty()),
         domain_resolver: match obj.get("domain_resolver") {
             Some(v) if !v.is_null() => Some(parse_domain_resolver(v)?),
             _ => get_str(obj, "domain_strategy")

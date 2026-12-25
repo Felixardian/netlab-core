@@ -202,7 +202,12 @@ pub(crate) fn parse_inbound_tls(
                 .cloned()
                 .unwrap_or_default();
             let handshake_dialer = parse_dialer_options(&handshake, what)?;
-            if get_str(&handshake, "detour").is_some_and(|v| !v.is_empty())
+            // Handshake detour is a DialerOptions outbound
+            // reference (string or Tag Options object); both
+            // forms are unimplemented here and error by name.
+            if handshake
+                .get("detour")
+                .is_some_and(|v| !v.is_null() && v != &Value::String(String::new()))
                 || handshake.contains_key("domain_resolver")
             {
                 return Err(invalid(format!(
@@ -1545,7 +1550,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     }
                 }
                 Ok(CloudflaredDialer {
-                    detour: get_str(dialer_obj, "detour").filter(|v| !v.is_empty()),
+                    detour: get_ref(dialer_obj, "detour").filter(|v| !v.is_empty()),
                     dialer: parse_dialer_options(
                         dialer_obj,
                         &format!("cloudflared inbound {key}"),

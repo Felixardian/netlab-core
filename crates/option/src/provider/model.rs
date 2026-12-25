@@ -87,7 +87,7 @@ pub(crate) fn parse_provider_overrides(
             ],
             "override_dialer",
         )?;
-        overrides.dialer_detour = get_str(d, "detour");
+        overrides.dialer_detour = get_ref(d, "detour");
         if let Some(r) = d.get("domain_resolver").filter(|v| !v.is_null()) {
             overrides.dialer_domain_resolver = Some(parse_domain_resolver(r)?);
         }
@@ -401,7 +401,7 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
                 ));
             }
             let user_agent = get_str(obj, "user_agent").filter(|u| !u.is_empty());
-            let download_detour = get_str(obj, "download_detour").filter(|d| !d.is_empty());
+            let download_detour = get_ref(obj, "download_detour").filter(|d| !d.is_empty());
             let http_client = match obj.get("http_client") {
                 Some(v) => parse_http_client_ref(v, "remote provider http_client")?,
                 None => None,
@@ -455,24 +455,37 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
                 &["type", "tag", "outbounds", "endpoints", "health_check"],
                 "inline provider",
             )?;
-            let mut outbounds = Vec::new();
-            if let Some(items) = obj.get("outbounds").filter(|v| !v.is_null()) {
-                let items = items
-                    .as_array()
-                    .ok_or_else(|| invalid("inline provider outbounds must be an array"))?;
-                for (i, item) in items.iter().enumerate() {
-                    outbounds.push(parse_outbound_tagged(item, i, false)?);
+            // Tag Options: parameterized references inside the
+            // inline section resolve against its own nodes
+            // (derived endpoints join the inline list and are
+            // provider-prefixed with the rest at load).
+            let (parsed, refs) = with_ref_scope(|| {
+                let mut outbounds = Vec::new();
+                if let Some(items) = obj.get("outbounds").filter(|v| !v.is_null()) {
+                    let items = items
+                        .as_array()
+                        .ok_or_else(|| invalid("inline provider outbounds must be an array"))?;
+                    for (i, item) in items.iter().enumerate() {
+                        outbounds.push(parse_outbound_tagged(item, i, false)?);
+                    }
                 }
-            }
-            // ProviderInlineOptions.Endpoints (option/provider.go).
-            let mut endpoints = Vec::new();
-            if let Some(items) = obj.get("endpoints").filter(|v| !v.is_null()) {
-                let items = items
-                    .as_array()
-                    .ok_or_else(|| invalid("inline provider endpoints must be an array"))?;
-                for (i, item) in items.iter().enumerate() {
-                    endpoints.push(crate::endpoint::parse_endpoint(item, i)?);
+                // ProviderInlineOptions.Endpoints (option/provider.go).
+                let mut endpoints = Vec::new();
+                if let Some(items) = obj.get("endpoints").filter(|v| !v.is_null()) {
+                    let items = items
+                        .as_array()
+                        .ok_or_else(|| invalid("inline provider endpoints must be an array"))?;
+                    for (i, item) in items.iter().enumerate() {
+                        endpoints.push(crate::endpoint::parse_endpoint(item, i)?);
+                    }
                 }
+                Ok::<_, ConfigError>((outbounds, endpoints))
+            });
+            let (outbounds, mut endpoints) = parsed?;
+            let mut problems = Vec::new();
+            resolve_parameterized_refs(refs, &outbounds, &mut endpoints, &mut problems);
+            if !problems.is_empty() {
+                return Err(invalid(problems.join("; ")));
             }
             ProviderKind::Inline {
                 outbounds,
@@ -717,6 +730,20 @@ pub(crate) fn parse_sip008_subscription(
 pub(super) type BoxNodes = (Vec<Outbound>, Vec<Endpoint>, Vec<FailedSubscriptionNode>);
 
 pub(crate) fn parse_box_subscription(content: &str) -> Result<BoxNodes, ConfigError> {
+    // Tag Options: parameterized references in the document
+    // resolve against its own nodes; derived endpoints join
+    // the endpoint list.
+    let (result, refs) = with_ref_scope(|| parse_box_subscription_inner(content));
+    let (nodes, mut endpoints, failed) = result?;
+    let mut problems = Vec::new();
+    resolve_parameterized_refs(refs, &nodes, &mut endpoints, &mut problems);
+    if !problems.is_empty() {
+        return Err(invalid(problems.join("; ")));
+    }
+    Ok((nodes, endpoints, failed))
+}
+
+fn parse_box_subscription_inner(content: &str) -> Result<BoxNodes, ConfigError> {
     let value: Value = serde_json::from_str(content)
         .map_err(|e| invalid(format!("sing-box subscription: {e}")))?;
     let obj = obj_of(&value, "sing-box subscription")?;

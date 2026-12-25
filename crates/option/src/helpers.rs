@@ -92,6 +92,18 @@ pub(crate) fn merge_type_errors<T>(
     }
 }
 
+/// Record a decode-style parse problem into the innermost
+/// GEN-02 scope (same channel as wrong-type records).
+pub(crate) fn record_parse_error(message: String) {
+    TYPE_ERROR_SCOPES.with(|scopes| {
+        if let Some(scope) = scopes.borrow_mut().last_mut() {
+            if scope.len() < 64 && !scope.contains(&message) {
+                scope.push(message);
+            }
+        }
+    });
+}
+
 pub(crate) fn record_type_error(key: &str, expected: &str, value: &Value) {
     let kind = match value {
         Value::Null => "null",

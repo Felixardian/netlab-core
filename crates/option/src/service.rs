@@ -48,7 +48,7 @@
 
 use crate::inbound::{parse_inbound_tls, parse_listen};
 use crate::{
-    check_keys, get_bool, get_i64_opt, get_str, get_str_list, get_u16, invalid, obj_of,
+    check_keys, get_bool, get_i64_opt, get_ref, get_str, get_str_list, get_u16, invalid, obj_of,
     opt_resolver, parse_dialer_options, parse_duration, parse_headers, parse_memory_bytes,
     parse_tls, ConfigError, DIALER_KEYS, LISTEN_KEYS,
 };
@@ -149,7 +149,7 @@ pub(crate) fn parse_ntp(v: &Value) -> Result<NtpOptions, ConfigError> {
         server_port: get_u16(obj, "server_port"),
         // Empty detour is "no detour" upstream
         // (`common/dialer` NewWithOptions checks Detour != "").
-        detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
+        detour: get_ref(obj, "detour").filter(|s| !s.is_empty()),
         domain_resolver: domain_resolver_tag(obj),
         domain_strategy: opt_resolver(obj)?.and_then(|r| r.strategy),
         dialer: parse_dialer_options(obj, "ntp")?,
@@ -444,7 +444,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                     server_port: get_u16(entry, "server_port").unwrap_or(0),
                     host: get_str(entry, "host").unwrap_or_default(),
                     tls: parse_tls(entry, "services[derp].mesh_with")?,
-                    detour: get_str(entry, "detour").filter(|d| !d.is_empty()),
+                    detour: get_ref(entry, "detour").filter(|d| !d.is_empty()),
                     domain_resolver: opt_resolver(entry)?,
                     dialer,
                 });
@@ -546,7 +546,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             service.server = get_str(obj, "server").filter(|s| !s.is_empty());
             service.server_port = get_u16(obj, "server_port");
             service.usbip_devices = parse_usbip_devices(obj)?;
-            service.detour = get_str(obj, "detour").filter(|s| !s.is_empty());
+            service.detour = get_ref(obj, "detour").filter(|s| !s.is_empty());
             service.domain_resolver = opt_resolver(obj)?;
             service.dialer = parse_dialer_options(obj, "services[usbip-client]")?;
         }
@@ -566,7 +566,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                 }
             }
             service.headers = parse_headers(obj, &format!("services[{service_type}]"))?;
-            service.detour = get_str(obj, "detour").filter(|s| !s.is_empty());
+            service.detour = get_ref(obj, "detour").filter(|s| !s.is_empty());
             service.usages_path = get_str(obj, "usages_path").filter(|s| !s.is_empty());
         }
         _ => {}

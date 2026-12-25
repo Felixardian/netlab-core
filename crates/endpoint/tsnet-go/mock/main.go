@@ -41,6 +41,7 @@ type mockNode struct {
 	mu        sync.Mutex
 	state     string
 	authURL   string
+	exitNode  string
 	listeners map[int64]func()
 	nextID    int64
 }
@@ -214,6 +215,9 @@ func SbTsnetStart(configJSON *C.char) *C.char {
 		return reply(nil, err)
 	}
 	n := &mockNode{state: "Running", listeners: make(map[int64]func())}
+	if exitNode, ok := config["exit_node"].(string); ok {
+		n.exitNode = exitNode
+	}
 	if config["auth_key"] == "bad" {
 		n.state = "NeedsLogin"
 		n.authURL = "https://example.com/auth"
@@ -237,16 +241,27 @@ func SbTsnetStatus(handle int64) *C.char {
 
 //export SbTsnetDial
 func SbTsnetDial(handle int64, requestJSON *C.char) *C.char {
-	if _, err := lookup(handle); err != nil {
+	node, err := lookup(handle)
+	if err != nil {
 		return reply(nil, err)
 	}
 	request, err := decode[struct {
 		Network   string `json:"network"`
 		Address   string `json:"address"`
 		TimeoutMS int64  `json:"timeout_ms"`
+		ExitNode  string `json:"exit_node,omitempty"`
 	}](requestJSON)
 	if err != nil {
 		return reply(nil, err)
+	}
+	// Mirror the real sidecar: a parameterized-reference
+	// exit_node selection only proceeds when it names the
+	// configured exit node.
+	if request.ExitNode != "" && request.ExitNode != node.exitNode {
+		if node.exitNode == "" {
+			return reply(nil, fmt.Errorf("exit_node %q selection via parameterized reference is not supported by the tsnet sidecar (no per-dial exit node in tsnet); set exit_node on the tailscale endpoint instead", request.ExitNode))
+		}
+		return reply(nil, fmt.Errorf("exit_node %q selection via parameterized reference is not supported by the tsnet sidecar (endpoint exit_node is %q; no per-dial exit node in tsnet)", request.ExitNode, node.exitNode))
 	}
 	timeout := time.Duration(request.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {

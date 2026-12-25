@@ -343,7 +343,73 @@ func (n *node) status(handle int64) statusReply {
 	return reply
 }
 
+// checkExitNode validates a parameterized-reference
+// exit_node selection against the configured exit node.
+// Official sing-box derives a per-exit-node dialer
+// (protocol/tailscale/exit.go); tsnet exposes no per-dial
+// exit node (prefs are node-global), so a selection that
+// differs from the configured exit node is an explicit
+// error, never a silent direct dial.
+func (n *node) checkExitNode(want string) error {
+	if want == "" {
+		return nil
+	}
+	configured := n.config.ExitNode
+	if configured == "" {
+		return fmt.Errorf("exit_node %q selection via parameterized reference is not supported by the tsnet sidecar (no per-dial exit node in tsnet); set exit_node on the tailscale endpoint instead", want)
+	}
+	if want == configured {
+		return n.exitNodeReady(want)
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
+	defer cancel()
+	status, err := n.client.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("exit node lookup: %w", err)
+	}
+	resolve := func(name string) (string, bool) {
+		for _, peer := range status.Peer {
+			if string(peer.ID) == name ||
+				strings.TrimSuffix(peer.DNSName, ".") == name ||
+				peer.HostName == name ||
+				firstLabel(peer.DNSName) == name {
+				return string(peer.ID), true
+			}
+			if addr, err := netip.ParseAddr(name); err == nil {
+				for _, ip := range peer.TailscaleIPs {
+					if ip == addr {
+						return string(peer.ID), true
+					}
+				}
+			}
+		}
+		return "", false
+	}
+	wantID, found := resolve(want)
+	if !found {
+		return fmt.Errorf("exit node not found in tailnet: %q", want)
+	}
+	configuredID, found := resolve(configured)
+	if !found || wantID != configuredID {
+		return fmt.Errorf("exit_node %q selection via parameterized reference is not supported by the tsnet sidecar (endpoint exit_node is %q; no per-dial exit node in tsnet)", want, configured)
+	}
+	return n.exitNodeReady(want)
+}
+
+func (n *node) exitNodeReady(want string) error {
+	n.mu.Lock()
+	applied := n.exitNodeApplied
+	n.mu.Unlock()
+	if !applied {
+		return fmt.Errorf("tailscale exit node %q is not applied yet (authentication may be pending)", want)
+	}
+	return nil
+}
+
 func (n *node) dial(request dialRequest) (map[string]any, error) {
+	if err := n.checkExitNode(request.ExitNode); err != nil {
+		return nil, err
+	}
 	timeout := time.Duration(request.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 30 * time.Second
