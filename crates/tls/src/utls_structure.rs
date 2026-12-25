@@ -9,8 +9,9 @@
 //! catalogue (`common::utls_catalog`), modulo the registered
 //! deviations in `utls_matrix` (versions below TLS 1.2
 //! dropped, pre_shared_key omitted without a ticket, padding
-//! only in the 256..512 window; on BoringSSL also ALPS /
-//! trust_anchors absent and Chromium extension order).
+//! only in the 256..512 window; on BoringSSL also Chromium
+//! extension order). ALPS and trust_anchors are asserted
+//! on the captured BoringSSL hello too (batch 3 FFI seam).
 //! None-conclusion parrots assert the explicit-error
 //! contract instead. REALITY/Vision legacy shapes are
 //! pinned by regression tests here.
@@ -175,8 +176,8 @@ fn catalogue_ext(
 
 /// Shared element assertions for one parsed hello against
 /// its parrot. `boring` relaxes exactly the registered
-/// BoringSSL deviations (ALPS/trust-anchors absent,
-/// extension order, GREASE sigalg insertion).
+/// BoringSSL deviations (extension order, GREASE sigalg
+/// insertion).
 pub(crate) fn assert_hello_matches_parrot(
     parrot: &Parrot,
     hello_bytes: &[u8],
@@ -193,15 +194,13 @@ pub(crate) fn assert_hello_matches_parrot(
     // Extension set/order. Expected slots from the
     // catalogue (GREASE = 0), minus pre_shared_key (omitted
     // without a ticket) and padding (window-dependent,
-    // checked separately); on BoringSSL also minus ALPS /
-    // trust_anchors (no safe wrapper).
+    // checked separately). ALPS/trust_anchors are expected
+    // on both backends (boring via the batch 3 FFI seam).
     let mut expected: Vec<u16> = Vec::new();
     for extension in parrot.extensions {
         match extension {
             CatalogExtension::Grease => expected.push(0),
             CatalogExtension::PreSharedKey | CatalogExtension::Padding => {}
-            CatalogExtension::ApplicationSettings { .. } | CatalogExtension::TrustAnchors(_)
-                if boring => {}
             other => expected.push(other.type_id().expect("non-GREASE type")),
         }
     }
@@ -368,18 +367,11 @@ pub(crate) fn assert_hello_matches_parrot(
         matches!(ext, CatalogExtension::ApplicationSettings { .. })
     }) {
         let codepoint = if *new_codepoint { 17613 } else { 17513 };
-        if boring {
-            assert!(
-                parsed.ext(codepoint).is_none(),
-                "{name}: ALPS absent on BoringSSL (registered deviation)"
-            );
-        } else {
-            assert_eq!(
-                protocol_list(parsed.ext(codepoint).expect("ALPS")),
-                *protocols,
-                "{name}: ALPS protocols"
-            );
-        }
+        assert_eq!(
+            protocol_list(parsed.ext(codepoint).expect("ALPS")),
+            *protocols,
+            "{name}: ALPS protocols"
+        );
     }
     if let Some(CatalogExtension::PskKeyExchangeModes(modes)) = catalogue_ext(parrot, |ext| {
         matches!(ext, CatalogExtension::PskKeyExchangeModes(_))
@@ -413,23 +405,16 @@ pub(crate) fn assert_hello_matches_parrot(
     if let Some(CatalogExtension::TrustAnchors(ids)) = catalogue_ext(parrot, |ext| {
         matches!(ext, CatalogExtension::TrustAnchors(_))
     }) {
-        if boring {
-            assert!(
-                parsed.ext(0xca34).is_none(),
-                "{name}: trust_anchors absent on BoringSSL (registered deviation)"
-            );
-        } else {
-            let body = parsed.ext(0xca34).expect("trust_anchors");
-            let mut pos = 2;
-            let mut actual: Vec<&[u8]> = Vec::new();
-            while pos < body.len() {
-                let len = body[pos] as usize;
-                pos += 1;
-                actual.push(&body[pos..pos + len]);
-                pos += len;
-            }
-            assert_eq!(actual, *ids, "{name}: trust_anchors");
+        let body = parsed.ext(0xca34).expect("trust_anchors");
+        let mut pos = 2;
+        let mut actual: Vec<&[u8]> = Vec::new();
+        while pos < body.len() {
+            let len = body[pos] as usize;
+            pos += 1;
+            actual.push(&body[pos..pos + len]);
+            pos += len;
         }
+        assert_eq!(actual, *ids, "{name}: trust_anchors");
     }
     if let Some(CatalogExtension::GreaseEch {
         suites,

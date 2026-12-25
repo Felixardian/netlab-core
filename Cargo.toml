@@ -87,3 +87,7 @@ tokio-boring = "=5.6.1"
 # Direct pin only: boring 5.6.1 accepts boring-sys <6, which
 # would drift the bundled BoringSSL past the pinned release.
 boring-sys = "=5.6.1"
+# Direct pin only: boring_utls FFI seam (ALPS/trust_anchors via
+# boring-sys) needs ForeignTypeRef::as_ptr on SslRef; boring
+# 5.6.1 already depends on foreign-types 0.5.
+foreign-types = "=0.5.0"

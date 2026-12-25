@@ -42,12 +42,15 @@
 //! (boring cannot do REALITY, see boring_utls.rs).
 //!
 //! Capability facts are stated against the pinned
-//! `boring` 5.6.1 safe wrapper (no own unsafe FFI, per
-//! boring_utls.rs) and the current hand-written tls13
-//! hello builder (`tls13/hello.rs`); elements BoringSSL
-//! the library supports but the wrapper does not expose
-//! (ALPS, trust anchors, channel ID, client key shares)
-//! are marked as such.
+//! `boring` 5.6.1 safe wrapper plus the batch 3 boring-sys
+//! FFI seam in boring_utls.rs (ALPS and trust anchors,
+//! which the wrapper does not expose, are wired there)
+//! and the current hand-written tls13 hello builder
+//! (`tls13/hello.rs`). Elements BoringSSL the library
+//! supports but neither wrapper nor seam exposes (channel
+//! ID, client key shares) stay marked fatal where they
+//! occur: wiring them changes no conclusion (batch 3
+//! residual decisions, docs/tls-parity.md).
 
 use common::utls_catalog::{Extension, GeneratedFingerprint, Parrot, GREASE_PLACEHOLDER};
 
@@ -175,11 +178,11 @@ fn assess_boring(parrot: &Parrot) -> BackendAssessment {
         // BoringSSL emits its current Chromium extension
         // order; it cannot reproduce an older parrot's
         // fixed order (the extension set matches modulo
-        // the ALPS/trust-anchors/PSK deviations below).
+        // the PSK deviation below).
         // Shuffle parrots permute, as catalogued.
         blockers.push(Blocker::deviation(
             "extension order: BoringSSL emits its current Chromium order, \
-             not the parrot's fixed order (set matches modulo registered deviations)",
+             not the parrot's fixed order (set matches modulo PSK)",
         ));
     }
     if let Some(versions) = parrot.offered_versions() {
@@ -239,17 +242,16 @@ fn assess_boring(parrot: &Parrot) -> BackendAssessment {
                     }
                 }
             }
-            Extension::ApplicationSettings { .. } => {
-                blockers.push(Blocker::deviation(
-                    "ALPS application_settings: BoringSSL has SSL_add_application_settings \
-                     but boring 5.6.1 has no safe wrapper (registered in boring_utls.rs)",
-                ));
-            }
-            Extension::TrustAnchors(_) => {
-                blockers.push(Blocker::deviation(
-                    "trust_anchors: BoringSSL has SSL_set1_requested_trust_anchors \
-                     but boring 5.6.1 has no safe wrapper",
-                ));
+            Extension::ApplicationSettings { .. } | Extension::TrustAnchors(_) => {
+                // Wired through the boring-sys FFI seam
+                // (batch 3, boring_utls.rs
+                // apply_ffi_parrot_extensions); structure
+                // tests assert both extensions on the
+                // captured BoringSSL hello. ALPS is skipped
+                // only when a config ALPN override excludes
+                // the catalogue ALPS protocol (registered
+                // in docs/tls-parity.md, not a parrot-level
+                // deviation).
             }
             Extension::ChannelId { .. } => {
                 blockers.push(Blocker::fatal(

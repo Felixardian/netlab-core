@@ -2528,3 +2528,70 @@ contract 4 (boring-utls). Residuals: structure
 consistency != real-browser equivalence != real-server
 acceptance; real-device behaviour UNVERIFIED; no
 deviation-zero claim.
+
+## Addendum 2026-12-26 (uTLS fingerprint batch 3, upstream update check + residual decisions)
+
+Scope: update mechanism for the batch 1 catalogue and
+final residual decisions for batch 1/2 registered
+deviations. Distribution unchanged: boring 16 /
+hand-written 14 / none 11 / rustls 0. REALITY/Vision
+untouched (legacy shapes byte-for-byte).
+
+Change: tools/utls_upstream_check.py compares the
+catalogue pin (360383f, read from utls_catalog_data.rs;
+parrot IDs/Auto targets read from the catalogue sources)
+against refraction-networking/utls HEAD: added/removed/
+changed fingerprint specs, defined-without-spec IDs,
+Hello*_Auto retargets, generated-ID removals, plus HEAD
+vs pin and latest release (v1.8.2 at batch time; HEAD =
+pin, live check exit 0). Exit codes: 0 no change, 2
+changes, 3 network failure (never record as no-change),
+1 local parse error; --offline fixture mode and
+--self-test embedded fixtures included. No workflow
+added/changed (not authorized): docs/tls-parity.md
+batch 3 section is the daily-check procedure (run
+script -> transcribe diff -> update catalogue pin ->
+structure tests -> matrix re-check) for the existing
+daily-check flow.
+
+ALPS + trust_anchors on BoringSSL are now wired through
+a narrow boring-sys FFI seam (SSL_set_alps_use_new_
+codepoint, SSL_add_application_settings,
+SSL_set1_requested_trust_anchors; checked return codes,
+explicit errors; new direct dep foreign-types =0.5.0,
+already in the lockfile via boring), superseding the
+Phase0 no-own-FFI registration for exactly these calls
+and the batch 2 ALPS/trust-anchors-absent deviation.
+Structure tests now assert ALPS codepoint/protocols and
+trust-anchor IDs on the captured BoringSSL hello; the
+per-parrot table lost those deviation clauses
+(chrome_120/131/133/155/106_shuffle now deviation-free
+on boring). Config ALPN override excluding the ALPS
+protocol drops ALPS (BoringSSL constraint, registered).
+
+Residual decisions (full table in docs/tls-parity.md
+batch 3): Kyber768 draft share not implemented
+(pre-standard Kyber != ML-KEM, no official name reaches
+the pq parrots; re-evaluate conditions recorded);
+compress_certificate hand-written zlib/brotli/zstd
+wired, boring zstd not expressible (no constant, FFI
+callback cost, no boring parrot needs it); GREASE ECH
+wired both backends; channel_id / client-key-shares
+FFI not wired (no conclusion change, dead code);
+extension order, PSK/resumption, delegated-credential
+verification, record_size_limit enforcement, FFDHE
+shares, ML-DSA verification, randomized weights,
+below-1.2 version drop retained as registered
+deviations with reasons; fake ciphers/NPN/DSA not
+expressible in current BoringSSL. Official 360/android
+explicit pre-handshake error is a real gap vs official
+(official dials, we error; REALITY/Vision exempt),
+stated as such, not alignment; closing it needs a
+hand-written TLS 1.2 client.
+
+Evidence: script --self-test (fixture add/remove/
+change/Auto/generated/comment-only/defined-no-spec +
+real catalogue parse) and live + offline runs exit 0;
+local fmt + clippy (tls crate, default and boring-utls
+features) clean; tests on GitHub. Real-device behaviour
+UNVERIFIED, no deviation-zero claim.

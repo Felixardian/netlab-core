@@ -38,18 +38,30 @@
 //! prerequisite for a Vision record-layer handoff; Vision
 //! itself stays on tls13.rs until that handoff lands.
 //!
+//! ALPS (application_settings, 17513/17613) and
+//! trust_anchors have no safe wrapper in boring 5.6.1, so
+//! batch 3 wires them through a narrow boring-sys FFI seam
+//! (`apply_ffi_parrot_extensions`): three pre-handshake
+//! calls on the owned `SSL*` (codepoint select, ALPS add
+//! per catalogue protocol, trust-anchor ID list), return
+//! codes checked, failures are explicit errors. This
+//! supersedes the Phase0 "no own unsafe FFI" registration
+//! for exactly these calls; the seam does not grow to
+//! channel_id / client key shares / certificate
+//! compression callbacks, which change no matrix
+//! conclusion (docs/tls-parity.md batch 3 decisions).
+//! ALPS is added only for catalogue protocols present in
+//! the effective ALPN list (BoringSSL requires the ALPS
+//! protocol to be ALPN-offered); a config ALPN override
+//! excluding it drops ALPS, registered in tls-parity.
+//!
 //! Deviations vs the catalogue parrot (explicit, registered
 //! in utls_matrix; the hand-written shape has none of these
 //! except PSK):
-//! - No ALPS (application_settings, 17513/17613) and no
-//!   trust_anchors: BoringSSL has
-//!   `SSL_add_application_settings` /
-//!   `SSL_set1_requested_trust_anchors` but boring 5.6.1 has
-//!   no safe wrapper, and we add no unsafe FFI of our own.
 //! - Extension order is BoringSSL's current Chromium order
 //!   (permuted for shuffle parrots, as catalogued); an older
 //!   parrot's fixed order cannot be reproduced. The set
-//!   matches modulo ALPS/trust-anchors/PSK.
+//!   matches modulo PSK.
 //! - No session resumption / PSK across dials (fresh
 //!   `SslConnector` per dial; same as hand-written).
 //! - Certificate verification uses BoringSSL's default verify
@@ -230,6 +242,109 @@ cert_decompressor!(
 // (registered deviation in utls_matrix; no
 // boring-conclusion parrot catalogues zstd).
 
+/// Effective ALPN list for one dial: configured list, else
+/// the parrot catalogue list. Shared by the connector
+/// builder and the ALPS FFI seam (BoringSSL only accepts
+/// ALPS for ALPN-offered protocols).
+fn effective_alpn<'a>(tls: &'a TlsOptions, parrot: &'a Parrot) -> Vec<&'a str> {
+    if !tls.alpn.is_empty() {
+        return tls.alpn.iter().map(String::as_str).collect();
+    }
+    match parrot.extension(|ext| matches!(ext, CatalogExtension::Alpn(_))) {
+        Some(CatalogExtension::Alpn(protocols)) => protocols.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// ALPS + trust_anchors via boring-sys (batch 3 FFI seam;
+/// boring 5.6.1 has no safe wrapper for either). Called on
+/// the configured-but-not-yet-handshaking connection, so
+/// both extensions land in the ClientHello BoringSSL
+/// builds. A failed call is an explicit error, never a
+/// silent drop; the one deliberate skip is an ALPS
+/// protocol absent from the effective ALPN list, which
+/// BoringSSL cannot express (registered deviation).
+fn apply_ffi_parrot_extensions(
+    config: &mut boring::ssl::ConnectConfiguration,
+    tls: &TlsOptions,
+    parrot: &Parrot,
+) -> Result<(), CoreError> {
+    use foreign_types::ForeignTypeRef as _;
+    // SAFETY: `config` owns the SSL (ConnectConfiguration
+    // derefs to SslRef); the pointer is used only for these
+    // pre-handshake configuration calls while `config` is
+    // borrowed mutably, and no reference to it escapes.
+    // All slice arguments are read synchronously by
+    // BoringSSL, which copies what it keeps.
+    let ssl = config.as_ptr();
+    if let Some(CatalogExtension::ApplicationSettings {
+        new_codepoint,
+        protocols,
+    }) = parrot.extension(|ext| matches!(ext, CatalogExtension::ApplicationSettings { .. }))
+    {
+        let alpn = effective_alpn(tls, parrot);
+        let offered: Vec<&&str> = protocols
+            .iter()
+            .filter(|proto| alpn.contains(proto))
+            .collect();
+        if !offered.is_empty() {
+            // SAFETY: see above; codepoint select is a
+            // plain setter on the owned SSL.
+            unsafe {
+                boring_sys::SSL_set_alps_use_new_codepoint(ssl, i32::from(*new_codepoint));
+            }
+            for proto in offered {
+                // Empty ALPS settings, as catalogued (the
+                // ClientHello body is the protocol list).
+                // SAFETY: see above; proto/settings slices
+                // outlive the call.
+                let ok = unsafe {
+                    boring_sys::SSL_add_application_settings(
+                        ssl,
+                        proto.as_ptr(),
+                        proto.len(),
+                        b"".as_ptr(),
+                        0,
+                    )
+                };
+                if ok != 1 {
+                    return Err(msg(format!(
+                        "boring utls: SSL_add_application_settings({proto}) \
+                         failed for parrot {}",
+                        parrot.name
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(CatalogExtension::TrustAnchors(ids)) =
+        parrot.extension(|ext| matches!(ext, CatalogExtension::TrustAnchors(_)))
+    {
+        // Wire format: series of non-empty 8-bit
+        // length-prefixed IDs (ssl.h); BoringSSL adds the
+        // extension's outer vector length itself. This
+        // only sends the extension, matching upstream
+        // uTLS/official: it does not change certificate
+        // verification.
+        let mut wire = Vec::new();
+        for id in *ids {
+            wire.push(id.len() as u8);
+            wire.extend_from_slice(id);
+        }
+        // SAFETY: see above; wire outlives the call.
+        let ok =
+            unsafe { boring_sys::SSL_set1_requested_trust_anchors(ssl, wire.as_ptr(), wire.len()) };
+        if ok != 1 {
+            return Err(msg(format!(
+                "boring utls: SSL_set1_requested_trust_anchors failed \
+                 for parrot {}",
+                parrot.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn build_connector(
     tls: &TlsOptions,
     parrot: &Parrot,
@@ -335,16 +450,7 @@ fn build_connector(
         }
     }
     // ALPN: configured list, else the parrot catalogue list.
-    let catalogue_alpn: Vec<&str> =
-        match parrot.extension(|ext| matches!(ext, CatalogExtension::Alpn(_))) {
-            Some(CatalogExtension::Alpn(protocols)) => protocols.to_vec(),
-            _ => Vec::new(),
-        };
-    let alpn: Vec<&str> = if tls.alpn.is_empty() {
-        catalogue_alpn
-    } else {
-        tls.alpn.iter().map(String::as_str).collect()
-    };
+    let alpn = effective_alpn(tls, parrot);
     if !alpn.is_empty() {
         let mut wire = Vec::new();
         for proto in alpn {
@@ -479,6 +585,9 @@ async fn dial_boring_parrot(
         // none).
         config.set_enable_ech_grease(true);
     }
+    // ALPS/trust_anchors have no safe wrapper; wire them
+    // through the boring-sys FFI seam before the handshake.
+    apply_ffi_parrot_extensions(&mut config, tls, parrot)?;
     // Record-aligned IO under BoringSSL (see record_io):
     // reads never cross a record boundary, and the exact
     // ClientHello BoringSSL emitted is captured through the
