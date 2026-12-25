@@ -151,6 +151,7 @@ pub(crate) fn bind_tproxy_udp_in(addr: SocketAddr) -> io::Result<tokio::net::Udp
     }
     // SAFETY: fd just created.
     let socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+    apply_udp_socket_buffer(fd);
     set_tproxy_options(fd, addr.is_ipv6(), true)?;
     let (storage, len) = sockaddr_storage(addr);
     // SAFETY: storage holds a valid sockaddr.
@@ -199,6 +200,7 @@ pub(crate) fn bind_tproxy_writeback_in(addr: SocketAddr) -> io::Result<tokio::ne
     }
     // SAFETY: fd just created.
     let socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+    apply_udp_socket_buffer(fd);
     setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
     if addr.is_ipv6() {
         setsockopt_i32(fd, libc::SOL_IPV6, libc::IPV6_TRANSPARENT, 1)?;

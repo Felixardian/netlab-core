@@ -5,7 +5,7 @@ use super::*;
 
 /// Host network interface for network_type selection
 /// (libbox UpdateDefaultInterface / getInterfaces).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(unix)]
 pub(crate) fn setsockopt_i32(fd: i32, level: i32, name: i32, value: i32) -> io::Result<()> {
     if fd < 0 {
         return Ok(());
@@ -27,11 +27,11 @@ pub(crate) fn setsockopt_i32(fd: i32, level: i32, name: i32, value: i32) -> io::
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(unix))]
 pub(crate) fn setsockopt_i32(_fd: i32, _level: i32, _name: i32, _value: i32) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "dialer socket option is only supported on Linux/Android",
+        "dialer socket option is only supported on unix",
     ))
 }
 

@@ -145,7 +145,7 @@ pub fn map_nat64(address: IpAddr) -> IpAddr {
 pub fn unmap_nat64(address: IpAddr) -> IpAddr {
     if let IpAddr::V6(v6) = address {
         let octets = v6.octets();
-        if octets[..12] == [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0] {
+        if octets[..12] == [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
             return IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&octets[12..]).unwrap()));
         }
     }

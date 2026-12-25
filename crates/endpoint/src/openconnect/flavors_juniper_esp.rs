@@ -307,6 +307,9 @@ pub(super) async fn juniper_esp_probe(
             .unwrap()
     };
     let socket = tokio::net::UdpSocket::bind(bind).await.ok()?;
+    // Data-plane ESP socket bypassing the net bind factory:
+    // same best-effort 8 MiB UDP buffers as factory sockets.
+    net::apply_udp_socket_buffer_to(&socket);
     socket
         .connect(std::net::SocketAddr::new(server_ip, esp_port))
         .await

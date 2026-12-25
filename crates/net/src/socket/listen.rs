@@ -3,6 +3,170 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Requested UDP socket buffer per direction (official
+/// `constant/network.go` `UDPSocketBufferSize = 8 << 20`,
+/// applied by `common/control/socket_buffer.go`
+/// `UDPSocketBuffer` on every dialer/listener UDP socket).
+pub const UDP_SOCKET_BUFFER_SIZE: usize = 8 << 20;
+
+/// Effective UDP socket buffers read back after
+/// [`apply_udp_socket_buffer`]: what the kernel actually
+/// granted (Linux reports twice the accounting value and
+/// clamps unprivileged requests to `rmem_max`/`wmem_max`;
+/// `None` where the platform/readback is unsupported).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpSocketBuffers {
+    pub requested: usize,
+    pub recv: Option<i32>,
+    pub send: Option<i32>,
+}
+
+/// Per-platform request size. BSD/darwin follow official
+/// `common/listener/socket_buffer_bsd.go`: xnu `sbreserve()`
+/// rejects oversized requests with ENOBUFS instead of
+/// clamping, so request `kern.ipc.maxsockbuf * 2048 / 2304`.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+fn udp_socket_buffer_target() -> i32 {
+    use std::sync::OnceLock;
+    static TARGET: OnceLock<i32> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let mut max_sock_buf: u32 = 0;
+        let mut len = std::mem::size_of::<u32>();
+        // SAFETY: sysctlbyname writes at most `len` bytes into
+        // the live u32; name is a static NUL-terminated string.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.ipc.maxsockbuf".as_ptr(),
+                &mut max_sock_buf as *mut u32 as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || max_sock_buf == 0 {
+            return UDP_SOCKET_BUFFER_SIZE as i32;
+        }
+        (u64::from(max_sock_buf) * 2048 / (256 + 2048)).min(i32::MAX as u64) as i32
+    })
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+)))]
+fn udp_socket_buffer_target() -> i32 {
+    UDP_SOCKET_BUFFER_SIZE as i32
+}
+
+/// Best-effort 8 MiB `SO_RCVBUF`/`SO_SNDBUF` on a UDP fd,
+/// official `sing/common/control/socket_buffer_*.go`
+/// semantics: errors are ignored (never fail the bind/dial),
+/// Linux/Android try `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE`
+/// first (succeeds only with CAP_NET_ADMIN) and fall back
+/// to the plain options, which the kernel clamps to
+/// `net.core.rmem_max`/`wmem_max`. The granted values are
+/// read back so clamping is observable instead of silent.
+/// The size is a queue cap, not an allocation: kernel
+/// memory is only consumed by datagrams actually queued.
+#[cfg(unix)]
+pub fn apply_udp_socket_buffer(fd: i32) -> UdpSocketBuffers {
+    let requested = udp_socket_buffer_target();
+    let mut buffers = UdpSocketBuffers {
+        requested: requested as usize,
+        recv: None,
+        send: None,
+    };
+    if fd < 0 {
+        return buffers;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, requested).is_err() {
+            let _ = setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, requested);
+        }
+        if setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, requested).is_err() {
+            let _ = setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, requested);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, requested);
+        let _ = setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, requested);
+    }
+    buffers.recv = getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_RCVBUF);
+    buffers.send = getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_SNDBUF);
+    buffers
+}
+
+/// Non-unix (Windows): official sets the same options via
+/// winsock; this crate has no winsock fd path (`raw_fd` is
+/// -1 there), so the request is a registered no-op.
+#[cfg(not(unix))]
+pub fn apply_udp_socket_buffer(_fd: i32) -> UdpSocketBuffers {
+    UdpSocketBuffers {
+        requested: UDP_SOCKET_BUFFER_SIZE,
+        recv: None,
+        send: None,
+    }
+}
+
+#[cfg(unix)]
+fn getsockopt_i32(fd: i32, level: i32, name: i32) -> Option<i32> {
+    let mut value: i32 = 0;
+    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+    // SAFETY: fd is a live socket owned by the caller; the
+    // kernel writes at most `len` bytes into the live i32.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            name,
+            &mut value as *mut i32 as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(value)
+}
+
+/// Apply [`apply_udp_socket_buffer`] to an already-created
+/// tokio UDP socket (data-plane sockets that bypass the
+/// bind factory, e.g. openconnect Juniper ESP).
+pub fn apply_udp_socket_buffer_to(socket: &tokio::net::UdpSocket) -> UdpSocketBuffers {
+    apply_udp_socket_buffer(raw_fd(socket))
+}
+
+/// Read back the effective buffers of a UDP socket without
+/// changing them (observability/tests).
+pub fn udp_socket_buffers(socket: &tokio::net::UdpSocket) -> UdpSocketBuffers {
+    #[cfg(unix)]
+    {
+        let fd = raw_fd(socket);
+        UdpSocketBuffers {
+            requested: udp_socket_buffer_target() as usize,
+            recv: getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_RCVBUF),
+            send: getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_SNDBUF),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        UdpSocketBuffers {
+            requested: UDP_SOCKET_BUFFER_SIZE,
+            recv: None,
+            send: None,
+        }
+    }
+}
+
 /// UDP bind with fd protection before any send/connect, honoring
 /// the current dialer options (bind address/interface/mark/netns).
 pub async fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
@@ -16,6 +180,7 @@ pub async fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
 /// protected, but must not be moved by dialer options.
 pub fn bind_udp_exact_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let socket = std::net::UdpSocket::bind(addr)?;
+    apply_udp_socket_buffer(raw_fd(&socket));
     protect_fd(raw_fd(&socket))?;
     socket.set_nonblocking(true)?;
     Ok(socket)
@@ -56,6 +221,7 @@ pub fn bind_udp_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
         }
     }
     apply_dialer_options(raw_fd(&socket), &effective, false)?;
+    apply_udp_socket_buffer(raw_fd(&socket));
     protect_fd_for(raw_fd(&socket), Some(addr.ip()))?;
     Ok(socket)
 }
@@ -208,11 +374,15 @@ pub async fn bind_udp_listener(
     options: &DialerOptions,
 ) -> io::Result<tokio::net::UdpSocket> {
     if options.is_empty() {
-        return tokio::net::UdpSocket::bind(addr).await;
+        let std_socket = std::net::UdpSocket::bind(addr)?;
+        apply_udp_socket_buffer(raw_fd(&std_socket));
+        std_socket.set_nonblocking(true)?;
+        return tokio::net::UdpSocket::from_std(std_socket);
     }
     let make = || std::net::UdpSocket::bind(addr);
     let std_socket = with_netns(options, make)?;
     apply_dialer_options(raw_fd(&std_socket), options, false)?;
+    apply_udp_socket_buffer(raw_fd(&std_socket));
     std_socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(std_socket)
 }
