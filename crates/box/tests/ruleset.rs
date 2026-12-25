@@ -260,6 +260,55 @@ fn srs_large_domain_set_roundtrip() {
     );
 }
 
+#[test]
+fn srs_adguard_set_roundtrip_compact() {
+    // AdGuard rules stay a succinct set end to end:
+    // write encodes lines to keys, read keeps the set
+    // (no resident rule strings), match walks the trie
+    // with official || / | / ^ / * semantics, and a
+    // rewrite of the parsed rules is byte-stable.
+    let rules = vec![option::HeadlessRule::Default(Box::new(
+        option::Conditions {
+            adguard_domain: vec![
+                "||ads.example.com^".into(),
+                "|exact.example.net^".into(),
+                "tracker.example.org".into(),
+                "||ex*le.example.dev^".into(),
+            ],
+            ip_cidr: vec!["10.0.0.0/8".into(), "2001:db8::/32".into()],
+            ..Default::default()
+        },
+    ))];
+    let bytes = singbox::srs::write_srs(&rules).unwrap();
+    let parsed = singbox::srs::parse_srs(&bytes).unwrap();
+    let option::HeadlessRule::Default(c) = &parsed[0] else {
+        panic!("expected default rule");
+    };
+    assert!(c.adguard_domain.is_empty(), "{c:?}");
+    let set = c.adguard_set.as_ref().expect("adguard set");
+    assert!(set.matches("www.ads.example.com"));
+    assert!(!set.matches("notads.example.com"));
+    assert!(set.matches("exact.example.net"));
+    assert!(!set.matches("www.exact.example.net"));
+    assert!(set.matches("istracker.example.org.cn"));
+    assert!(set.matches("example.example.dev"));
+    assert!(!set.matches("example.example.dev.cn"));
+    let mut lines = c.adguard_lines();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "tracker.example.org",
+            "|exact.example.net^",
+            "||ads.example.com^",
+            "||ex*le.example.dev^",
+        ]
+    );
+    // IP ranges: 8-byte v4 + 32-byte v6 resident form.
+    assert_eq!(c.ip_ranges.memory_bytes(), 8 + 32);
+    assert_eq!(singbox::srs::write_srs(&parsed).unwrap(), bytes);
+}
+
 #[tokio::test]
 async fn route_conditions_host_environment_and_logical() {
     let echo = echo_server().await;

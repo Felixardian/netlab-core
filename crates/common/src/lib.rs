@@ -105,7 +105,7 @@ pub use dns_message::{
 pub use dns_query_ctx::{
     OwnedQueryCtx, QueryCtx, ResponseChecker, RESPONSE_REJECTED, RESPONSE_REJECTED_CACHED,
 };
-pub use domain_set::{reverse_bytes, AdguardLines, DomainSet, IpRanges};
+pub use domain_set::{reverse_bytes, AdguardSet, DomainSet, IpRanges};
 pub use packet::{
     channel_pair, BoxFuture, ConnectedPacket, DatagramTransport, PacketConn, PacketConnection,
 };

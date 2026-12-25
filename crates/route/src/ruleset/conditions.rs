@@ -301,12 +301,15 @@ impl RouteManager {
                     domain_host,
                 )
                 || (c.domain_is_ech && meta.domain_is_ech)
-                || c.adguard_domain
-                    .iter()
-                    .any(|line| adguard_match(line, domain_host))
+                || c.adguard_compiled
+                    .as_ref()
+                    .is_some_and(|set| set.matches(domain_host))
+                || (!c.precompiled
+                    && !c.adguard_domain.is_empty()
+                    && common::AdguardSet::from_lines(&c.adguard_domain).matches(domain_host))
                 || c.adguard_set
                     .as_ref()
-                    .is_some_and(|set| set.lines().any(|line| adguard_match(line, domain_host)))
+                    .is_some_and(|set| set.matches(domain_host))
                 || c.domain_set
                     .as_ref()
                     .is_some_and(|set| set.matches(domain_host))
@@ -785,32 +788,4 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
-}
-
-/// AdGuard domain line matching (adguard_matcher.go semantics,
-/// simplified to recovered lines): `||domain^` suffix, `|domain`
-/// prefix, `domain^` exact-ish end, plain substring. The host
-/// is already lowercase; the line is compared ASCII
-/// case-insensitively in place — no per-line lowercase copy
-/// or `format!` allocation per match.
-pub(crate) fn adguard_match(line: &str, host: &str) -> bool {
-    fn suffix_match(domain: &str, host: &str) -> bool {
-        host.eq_ignore_ascii_case(domain)
-            || (host.len() > domain.len()
-                && host.as_bytes()[host.len() - domain.len()..]
-                    .eq_ignore_ascii_case(domain.as_bytes())
-                && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
-    }
-    if let Some(rest) = line.strip_prefix("||") {
-        return suffix_match(rest.trim_end_matches('^'), host);
-    }
-    if let Some(rest) = line.strip_prefix('|') {
-        let prefix = rest.trim_end_matches('^');
-        return host.len() >= prefix.len()
-            && host.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes());
-    }
-    if let Some(rest) = line.strip_suffix('^') {
-        return suffix_match(rest, host);
-    }
-    contains_ignore_ascii_case(host, line)
 }

@@ -317,6 +317,7 @@ pub(crate) fn parse_conditions(
         package_name_regex_compiled: Default::default(),
         domain_suffix_lower: Default::default(),
         domain_keyword_lower: Default::default(),
+        adguard_compiled: None,
         source_port_ranges: Default::default(),
         port_ranges: Default::default(),
         interface_address_ranges: Default::default(),

@@ -1930,3 +1930,96 @@ whole-tree rewrite", "no runtime resetDB") predate
 the bbolt work and are superseded by this addendum
 and the batch-1-era cache state; they are not
 re-counted here.
+
+Addendum 2026-12-25 (detail batch 3, AdGuard succinct set +
+compact IP ranges; real-device UNVERIFIED, no speed claim
+without measurement):
+
+Audit before the change (crates/common/src/domain_set.rs +
+crates/route/src/srs.rs + ruleset/conditions.rs at b952eb6):
+- Domain matchers were already the official succinct set
+  and IP sets already merged ranges (memory-governance
+  work); the remaining string-resident matcher was
+  AdGuard: SRS read expanded the succinct set back to
+  rule lines (dump_adguard) and kept them as one blob +
+  u32 offsets, matching was a linear scan over every
+  line with simplified semantics (no '*' wildcard, '|'
+  treated as host string prefix, plain 'domain^' treated
+  as label suffix instead of substring-with-end-anchor).
+  That was both the resident-memory outlier and a
+  behaviour deviation from adguard_matcher.go.
+- IP ranges were one (bool, u128, u128) tuple per range:
+  48 bytes resident regardless of family, and
+  merged_with re-sorted the whole resident set.
+
+Reference comparison: official sing (common/domain/
+adguard_matcher.go) keeps AdGuard rules in the same
+succinct set as domain matchers ('\n' root / '\r' prefix /
+'\b' no-end-anchor / '*' any labels) and matches by
+walking the trie with label-strip retries for unanchored
+rules; SRS read/write move the set as-is. Official IPSet
+(common/srs/ip_set.go) is merged from/to address ranges.
+FlClash delegates matching to the mihomo core and honk is
+not vendored here, so that comparison is principle-level
+only (trie/range storage, no resident rule strings, no
+per-match linear scan); no code or model was taken from
+either.
+
+Change: AdguardSet wraps the succinct DomainSet; lines
+encode to keys exactly as NewAdGuardMatcher (including
+the trailing-dot trim when '^' is absent), SRS read
+keeps the set without expanding, SRS write emits the
+resident set directly (uncompacted lines merge by key),
+compact() folds adguard_domain by key merge, and
+precompile() derives the same matcher for route/DNS
+list-form rules. Matching is the official
+hasWithDepth walk (depth cap 100, '*'/'\b' consume any
+remaining suffix). One stated deviation: lines are
+lowercased on encode, preserving the case-insensitive
+matching the previous line form had (official encodes
+as-is and lowercases the host; an uppercase SRS key
+therefore dumps back lowercase, same semantics).
+Exception (@@) and $important handling is unchanged: it
+lives in the convertor's logical/invert wrapping, not
+the matcher. IpRanges splits by family — IPv4 (u32,u32)
+8 bytes/range, IPv6 (u128,u128) 32 bytes/range, each
+sorted+merged with adjacency coalescing, binary-search
+containment, linear merge_sorted for merged_with.
+Delta/varint range encoding was evaluated and rejected:
+containment needs random access for the binary search
+and an index restoring it would eat the saving at
+rule-set scale; a prefix trie was rejected because SRS
+write and decompile need exact ranges back.
+
+Benefit/cost: AdGuard resident storage drops from
+blob+offsets (sum of line lengths + 4/line) to the
+succinct set; the 60k-line test asserts the set is
+more than 2x smaller than the blob form it replaces,
+and matching no longer scans every line. IP resident
+cost drops 48 -> 8 bytes per IPv4 range and 48 -> 32
+per IPv6 range by construction. Cost: wildcard/
+unanchored matching recurses over remaining key
+suffixes (official algorithm, depth-capped; pathological
+'*'-heavy rule sets can backtrack, same exposure as
+official), dump_lines/decompile expands keys on demand
+only, and precompile duplicates list-form AdGuard rules
+into a derived set (counted in the program memory
+estimate; headless rules fold instead and keep one
+copy). No throughput improvement is claimed.
+
+Evidence: crates/common/src/domain_set.rs tests
+(adguard_match_semantics: || / | / ^ / unanchored /
+'*' / case, dump round-trip, key merge;
+adguard_large_compact: 60k lines, memory bound vs blob;
+ip_ranges_boundaries_and_compact: full-space and
+adjacency coalescing, single-address edges, :: and
+ffff:...:ffff, family isolation, merged_with seam,
+50k-range exact byte cost); crates/box/tests/ruleset.rs
+srs_adguard_set_roundtrip_compact (SRS write/read keeps
+set, semantics, byte-stable rewrite, IP byte cost);
+existing CLI convert test still covers @@ exception
+and $important end to end. Residuals: domain_keyword
+and domain_regex lists remain resident strings (official
+keeps them as lists too); interface_address prefixes
+remain strings beside their precompiled ranges;
+real-device memory/matching UNVERIFIED.

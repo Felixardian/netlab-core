@@ -6,7 +6,7 @@
 //! them and re-exports the old paths. Headless-rule
 //! parsing returns message text; callers wrap it.
 
-use crate::domain_set::{AdguardLines, DomainSet, IpRanges};
+use crate::domain_set::{AdguardSet, DomainSet, IpRanges};
 use crate::{DomainResolver, HttpClientRef, RejectMethod, RouteOptionsFields, TlsOptions};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -588,8 +588,9 @@ pub struct Conditions {
     /// addition to `domain`/`domain_suffix` lists. Not a
     /// JSON field.
     pub domain_set: Option<DomainSet>,
-    /// Compact AdGuard lines (single blob). Not a JSON field.
-    pub adguard_set: Option<AdguardLines>,
+    /// Compact AdGuard matcher (official succinct set).
+    /// Not a JSON field.
+    pub adguard_set: Option<AdguardSet>,
     /// Compact destination IP ranges (official IPSet).
     pub ip_ranges: IpRanges,
     /// Compact source IP ranges (official IPSet).
@@ -617,6 +618,10 @@ pub struct Conditions {
     pub domain_suffix_lower: Arc<[String]>,
     /// `domain_keyword` lowercased.
     pub domain_keyword_lower: Arc<[String]>,
+    /// `adguard_domain` lines compiled to the succinct
+    /// matcher (route/DNS rules keep the list form;
+    /// headless rules fold it into `adguard_set`).
+    pub adguard_compiled: Option<AdguardSet>,
     pub source_port_ranges: Arc<[(u16, u16)]>,
     pub port_ranges: Arc<[(u16, u16)]>,
     /// CIDR maps folded to ranges, key order preserved.
@@ -646,6 +651,7 @@ impl Conditions {
         self.package_name_regex_compiled = Arc::from([]);
         self.domain_suffix_lower = Arc::from([]);
         self.domain_keyword_lower = Arc::from([]);
+        self.adguard_compiled = None;
         self.source_port_ranges = Arc::from([]);
         self.port_ranges = Arc::from([]);
         self.interface_address_ranges = Arc::from([]);
@@ -720,6 +726,11 @@ impl Conditions {
                 )
             })
             .collect();
+        self.adguard_compiled = if self.adguard_domain.is_empty() {
+            None
+        } else {
+            Some(AdguardSet::from_lines(&self.adguard_domain))
+        };
         self.gateway_mac_normalized = self
             .gateway_mac_address
             .iter()
@@ -783,13 +794,11 @@ impl Conditions {
             self.domain_suffix.clear();
         }
         if !self.adguard_domain.is_empty() {
-            let mut lines = self
-                .adguard_set
-                .as_ref()
-                .map(|set| set.to_vec())
-                .unwrap_or_default();
-            lines.append(&mut self.adguard_domain);
-            self.adguard_set = Some(AdguardLines::from_lines(&lines));
+            let lines = std::mem::take(&mut self.adguard_domain);
+            self.adguard_set = Some(match self.adguard_set.take() {
+                Some(set) => set.merged_with_lines(&lines),
+                None => AdguardSet::from_lines(&lines),
+            });
         }
         if !self.ip_cidr.is_empty() {
             let ranges = IpRanges::from_cidrs(&self.ip_cidr);
@@ -840,11 +849,13 @@ impl Conditions {
         out
     }
 
+    /// AdGuard rule lines including compact set
+    /// (decompile/export only).
     pub fn adguard_lines(&self) -> Vec<String> {
         let mut out = self
             .adguard_set
             .as_ref()
-            .map(|set| set.to_vec())
+            .map(|set| set.dump_lines())
             .unwrap_or_default();
         out.extend(self.adguard_domain.iter().cloned());
         out
@@ -913,7 +924,7 @@ fn arc_ranges_map_estimate(values: &Arc<[(String, IpRanges)]>) -> usize {
 
 impl Conditions {
     /// Compact matcher storage only (official succinct
-    /// domain set + AdGuard blob + IP range sets, including
+    /// domain set + AdGuard set + IP range sets, including
     /// the precompiled interface/DNS-server range maps):
     /// the `ruleSetBytesEstimate` component for headless
     /// rules. List forms folded into these by `compact()`
@@ -992,6 +1003,10 @@ impl Conditions {
             + arc_regex_slice_estimate(&self.package_name_regex_compiled)
             + arc_string_slice_estimate(&self.domain_suffix_lower)
             + arc_string_slice_estimate(&self.domain_keyword_lower)
+            + self
+                .adguard_compiled
+                .as_ref()
+                .map_or(0, |set| set.memory_bytes())
             + arc_string_slice_estimate(&self.gateway_mac_normalized)
             + self.source_port_ranges.len() * std::mem::size_of::<(u16, u16)>()
             + self.port_ranges.len() * std::mem::size_of::<(u16, u16)>()

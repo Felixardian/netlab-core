@@ -9,17 +9,19 @@
 //! `common/domain/matcher.go` + `set.go` (succinct set: version
 //! byte 0, uvarint-counted u64be leaves/labelBitmap, byte labels;
 //! reversed-domain keys with '\\r' prefix / '\\n' root labels) and
-//! `common/domain/adguard_matcher.go` (same set, AdGuard lines).
+//! `common/domain/adguard_matcher.go` (same set, AdGuard rules).
 //! Current version is 5 (`constant/rule.go` RuleSetVersionCurrent);
 //! item version gates: adguard>=2, network_type/expensive/
 //! constrained>=3, interface address>=4, package_name_regex>=5.
 //!
-//! Domain matchers stay compact succinct sets matched by
-//! walking the trie (official matcher.go Match); IP sets stay
-//! merged ranges. Expansion happens only on decompile/export.
+//! Domain and AdGuard matchers stay compact succinct sets
+//! matched by walking the trie (official matcher.go /
+//! adguard_matcher.go Match); IP sets stay merged ranges
+//! split by family. Expansion happens only on
+//! decompile/export.
 
 use common::{msg, CoreError};
-use common::{AdguardLines, Conditions, DomainSet, HeadlessRule, IpRanges};
+use common::{AdguardSet, Conditions, DomainSet, HeadlessRule, IpRanges};
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -155,37 +157,6 @@ fn reverse_domain(domain: &[u8]) -> Vec<u8> {
     domain.iter().rev().copied().collect()
 }
 
-/// adguard_matcher.go Dump(): recover AdGuard rule lines.
-fn dump_adguard(keys: Vec<Vec<u8>>) -> Vec<String> {
-    let mut out = Vec::new();
-    for key in keys {
-        let mut key = reverse_domain(&key);
-        if key.is_empty() {
-            continue;
-        }
-        let mut prefix = "";
-        match key[0] {
-            b'\r' => {
-                key.drain(..1);
-            }
-            b'\n' => {
-                key.drain(..1);
-                prefix = "||";
-            }
-            _ => prefix = "|",
-        };
-        let mut line = format!("{prefix}{}", String::from_utf8_lossy(&key));
-        // suffixLabel '\\b' marks "no end anchor" in the matcher.
-        if line.ends_with('\u{8}') {
-            line.pop();
-        } else {
-            line.push('^');
-        }
-        out.push(line);
-    }
-    out
-}
-
 const ITEM_QUERY_TYPE: u8 = 0;
 const ITEM_NETWORK: u8 = 1;
 const ITEM_DOMAIN: u8 = 2;
@@ -270,8 +241,9 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
             ITEM_WIFI_SSID => c.wifi_ssid = r.string_list()?,
             ITEM_WIFI_BSSID => c.wifi_bssid = r.string_list()?,
             ITEM_ADGUARD => {
-                let set = read_domain_set(r)?;
-                c.adguard_set = Some(AdguardLines::from_lines(&dump_adguard(set.dump_keys())));
+                // ReadAdGuardMatcher: keep the succinct set
+                // as-is, never expand to rule lines.
+                c.adguard_set = Some(AdguardSet::from_domain_set(read_domain_set(r)?));
             }
             ITEM_NETWORK_TYPE => {
                 let len = r.uvarint()? as usize;
@@ -461,37 +433,11 @@ fn write_domain_matcher(out: &mut Vec<u8>, domains: &[String], suffixes: &[Strin
     write_succinct_set(out, &keys);
 }
 
-/// Inverse of dump_adguard (adguard_matcher.go Add).
-fn write_adguard_matcher(out: &mut Vec<u8>, lines: &[String]) {
-    let mut keys: Vec<Vec<u8>> = Vec::new();
-    for line in lines {
-        let (prefix, rest) = if let Some(rest) = line.strip_prefix("||") {
-            ("\n", rest)
-        } else if let Some(rest) = line.strip_prefix('|') {
-            ("", rest)
-        } else {
-            ("\r", line.as_str())
-        };
-        let (domain, end_anchor) = match rest.strip_suffix('^') {
-            Some(domain) => (domain, true),
-            None => (rest, false),
-        };
-        let mut plain = format!("{prefix}{domain}");
-        if !end_anchor {
-            plain.push('\u{8}');
-        }
-        keys.push(reverse_domain(plain.as_bytes()));
-    }
-    keys.sort();
-    keys.dedup();
-    write_succinct_set(out, &keys);
-}
-
 fn write_ip_set(out: &mut Vec<u8>, ranges: &IpRanges) {
     // ip_set.go writeIPSet: merged ranges.
     out.push(1);
-    out.extend_from_slice(&(ranges.ranges().len() as u64).to_be_bytes());
-    for &(is_v6, from, to) in ranges.ranges() {
+    out.extend_from_slice(&(ranges.len() as u64).to_be_bytes());
+    for (is_v6, from, to) in ranges.ranges() {
         for v in [from, to] {
             if is_v6 {
                 write_uvarint(out, 16);
@@ -602,7 +548,20 @@ fn write_rule(out: &mut Vec<u8>, rule: &HeadlessRule) -> Result<(), CoreError> {
             }
             if !c.adguard_domain.is_empty() || c.adguard_set.is_some() {
                 out.push(ITEM_ADGUARD);
-                write_adguard_matcher(out, &c.adguard_lines());
+                // Write the resident succinct set directly;
+                // uncompacted lines merge by key.
+                match &c.adguard_set {
+                    Some(set) if c.adguard_domain.is_empty() => {
+                        write_domain_set(out, set.domain_set())
+                    }
+                    Some(set) => {
+                        write_domain_set(out, set.merged_with_lines(&c.adguard_domain).domain_set())
+                    }
+                    None => write_domain_set(
+                        out,
+                        AdguardSet::from_lines(&c.adguard_domain).domain_set(),
+                    ),
+                }
             }
             if !c.network_type.is_empty() {
                 out.push(ITEM_NETWORK_TYPE);

@@ -3,9 +3,15 @@
 //! `common/domain/matcher.go` + `set.go`: LOUDS trie over
 //! reversed-domain keys, '\n' root / '\r' prefix labels) and
 //! are matched by walking the trie, never expanded back to a
-//! string list; IP sets stay merged address ranges
-//! (`common/srs/ip_set.go` IPSet), never CIDR strings.
-//! Expansion (`dump_*`) exists only for decompile/export.
+//! string list. AdGuard rule lines use the same succinct set
+//! (`common/domain/adguard_matcher.go`: '\n' root / '\r'
+//! prefix / '\b' no-end-anchor / '*' any labels), matched by
+//! the official trie walk, never kept as resident strings.
+//! IP sets stay merged address ranges
+//! (`common/srs/ip_set.go` IPSet), split by family so IPv4
+//! ranges cost 8 bytes and IPv6 ranges 32, never CIDR
+//! strings. Expansion (`dump_*`) exists only for
+//! decompile/export.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -184,6 +190,26 @@ impl DomainSet {
         Self::bit(&self.inner.leaves, node)
     }
 
+    /// Visit (label, child node) for every child of `node`,
+    /// in label order; stop early when `f` returns false.
+    fn for_each_child(&self, node: usize, mut f: impl FnMut(u8, usize) -> bool) {
+        let inner = &self.inner;
+        let mut pos = if node == 0 {
+            0
+        } else {
+            self.select_one(node - 1) + 1
+        };
+        while !Self::bit(&inner.label_bitmap, pos) {
+            let Some(&label) = inner.labels.get(pos - node) else {
+                return;
+            };
+            if !f(label, self.count_zeros(pos + 1)) {
+                return;
+            }
+            pos += 1;
+        }
+    }
+
     fn marker_leaf(&self, node: usize, label: u8) -> bool {
         self.child(node, label).is_some_and(|n| self.is_leaf(n))
     }
@@ -210,6 +236,95 @@ impl DomainSet {
             }
         }
         self.is_leaf(node) || self.marker_leaf(node, b'\n')
+    }
+
+    /// adguard_matcher.go Match: walk the reversed host;
+    /// on failure retry with the '\b' (no-end-anchor) label
+    /// prepended, stripping one host label per retry, so
+    /// unanchored rules match as substrings.
+    fn matches_adguard(&self, host: &str) -> bool {
+        if host.is_empty() || self.is_empty() {
+            return false;
+        }
+        let rev: Vec<u8> = host.bytes().rev().map(|b| b.to_ascii_lowercase()).collect();
+        if self.adguard_has(&rev, 0, 0) {
+            return true;
+        }
+        // has('\b' + key) == has(key) starting below the
+        // root '\b' child; no such child, no retry can hit.
+        let Some(suffix_node) = self.child(0, b'\x08') else {
+            return false;
+        };
+        let mut key: &[u8] = &rev;
+        loop {
+            if self.adguard_has(key, suffix_node, 0) {
+                return true;
+            }
+            match key.iter().position(|&b| b == b'.') {
+                Some(idx) => key = &key[idx + 1..],
+                None => return false,
+            }
+        }
+    }
+
+    /// adguard_matcher.go hasWithDepth (depth cap 100).
+    /// Official scans child labels in order and breaks at
+    /// the current-char label; the marker labels
+    /// ('\b'/'\n'/'\r'/'*') all sort before any domain
+    /// character, so visiting every child is equivalent.
+    fn adguard_has(&self, key: &[u8], mut node: usize, depth: usize) -> bool {
+        if depth > 100 {
+            return false;
+        }
+        for (i, &current) in key.iter().enumerate() {
+            let mut next = None;
+            let mut hit = false;
+            self.for_each_child(node, |label, child_node| {
+                match label {
+                    b'\r' => hit = true,
+                    b'\n' => {
+                        if current == b'.' && self.is_leaf(child_node) {
+                            hit = true;
+                        }
+                    }
+                    b'*' | b'\x08' => {
+                        // Any/no-anchor label consumes any
+                        // suffix of the remaining key.
+                        for j in i..=key.len() {
+                            if self.adguard_has(&key[j..], child_node, depth + 1) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if label == current {
+                    next = Some(child_node);
+                }
+                !hit
+            });
+            if hit {
+                return true;
+            }
+            match next {
+                Some(child_node) => node = child_node,
+                None => return false,
+            }
+        }
+        if self.is_leaf(node) {
+            return true;
+        }
+        let mut hit = false;
+        self.for_each_child(node, |label, child_node| {
+            match label {
+                b'\r' | b'\n' | b'\x08' => hit = true,
+                b'*' => hit = self.adguard_has(&[], child_node, depth + 1),
+                _ => {}
+            }
+            !hit
+        });
+        hit
     }
 
     /// set.go keys(): recover all keys (decompile/export only).
@@ -283,67 +398,207 @@ pub fn reverse_bytes(bytes: &[u8]) -> Vec<u8> {
     bytes.iter().rev().copied().collect()
 }
 
-/// AdGuard lines in one blob + offsets (no per-line allocation).
-#[derive(Debug, Clone, Default)]
-pub struct AdguardLines {
-    blob: Arc<str>,
-    offsets: Arc<[u32]>,
+/// AdGuard domain rules as a succinct set
+/// (adguard_matcher.go AdGuardMatcher): rule lines are
+/// encoded into reversed-domain keys ('\n' for `||`,
+/// '\r' for unanchored start, '\b' for missing `^`
+/// end anchor, '*' kept as the any label) and matched by
+/// walking the trie. No rule string stays resident;
+/// `dump_lines` recovers lines for decompile/export only.
+/// Lines are lowercased on encode (the host is matched
+/// lowercase), preserving the case-insensitive matching
+/// the previous line form had; official encodes as-is and
+/// relies on the convertor, so an uppercase SRS key dumps
+/// back lowercase here — same match semantics.
+#[derive(Debug, Clone)]
+pub struct AdguardSet {
+    set: DomainSet,
 }
 
-impl AdguardLines {
+impl AdguardSet {
     pub fn from_lines(lines: &[String]) -> Self {
-        let mut blob = String::new();
-        let mut offsets = Vec::with_capacity(lines.len() + 1);
-        for line in lines {
-            offsets.push(blob.len() as u32);
-            blob.push_str(line);
-        }
-        offsets.push(blob.len() as u32);
         Self {
-            blob: blob.into(),
-            offsets: offsets.into(),
+            set: DomainSet::from_keys(lines.iter().map(|line| encode_adguard_line(line)).collect()),
         }
     }
+
+    /// Wrap a succinct set read from SRS binary as-is
+    /// (ReadAdGuardMatcher): no dump to lines, no rebuild.
+    pub fn from_domain_set(set: DomainSet) -> Self {
+        Self { set }
+    }
+
+    pub fn domain_set(&self) -> &DomainSet {
+        &self.set
+    }
+
+    /// Union with more rule lines, merging keys (the
+    /// resident set is never expanded to strings).
+    pub fn merged_with_lines(&self, lines: &[String]) -> Self {
+        if lines.is_empty() {
+            return self.clone();
+        }
+        let mut keys = self.set.dump_keys();
+        keys.extend(lines.iter().map(|line| encode_adguard_line(line)));
+        Self {
+            set: DomainSet::from_keys(keys),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.offsets.len() <= 1
+        self.set.is_empty()
     }
-    pub fn lines(&self) -> impl Iterator<Item = &str> {
-        self.offsets
-            .windows(2)
-            .map(|w| &self.blob[w[0] as usize..w[1] as usize])
+
+    pub fn matches(&self, host: &str) -> bool {
+        self.set.matches_adguard(host)
     }
-    pub fn to_vec(&self) -> Vec<String> {
-        self.lines().map(str::to_string).collect()
-    }
+
     pub fn memory_bytes(&self) -> usize {
-        self.blob.len() + self.offsets.len() * 4
+        self.set.memory_bytes()
+    }
+
+    /// adguard_matcher.go Dump(): recover rule lines
+    /// (decompile/export only).
+    pub fn dump_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in self.set.dump_keys() {
+            let mut key = reverse_bytes(&key);
+            if key.is_empty() {
+                continue;
+            }
+            let mut prefix = "";
+            match key[0] {
+                b'\r' => {
+                    key.drain(..1);
+                }
+                b'\n' => {
+                    key.drain(..1);
+                    prefix = "||";
+                }
+                _ => prefix = "|",
+            };
+            let mut line = format!("{prefix}{}", String::from_utf8_lossy(&key));
+            if line.ends_with('\u{8}') {
+                line.pop();
+            } else {
+                line.push('^');
+            }
+            out.push(line);
+        }
+        out
     }
 }
 
-/// Merged IP address ranges (official IPSet), sorted by
-/// (family, from); containment is a binary search.
+/// adguard_matcher.go NewAdGuardMatcher line encoding.
+fn encode_adguard_line(line: &str) -> Vec<u8> {
+    let (is_suffix, has_start, rest) = if let Some(rest) = line.strip_prefix("||") {
+        (true, false, rest)
+    } else if let Some(rest) = line.strip_prefix('|') {
+        (false, true, rest)
+    } else {
+        (false, false, line)
+    };
+    let (domain, has_end) = match rest.strip_suffix('^') {
+        Some(domain) => (domain, true),
+        None => (rest, false),
+    };
+    let mut plain = String::with_capacity(domain.len() + 2);
+    if is_suffix {
+        plain.push('\n');
+    } else if !has_start {
+        plain.push('\r');
+    }
+    plain.push_str(&domain.to_ascii_lowercase());
+    if !has_end {
+        if plain.ends_with('.') {
+            plain.pop();
+        }
+        plain.push('\u{8}');
+    }
+    reverse_bytes(plain.as_bytes())
+}
+
+/// Merged IP address ranges (official IPSet), split by
+/// family: IPv4 ranges are (u32, u32) pairs (8 bytes),
+/// IPv6 ranges (u128, u128) pairs (32 bytes), each sorted
+/// and merged (adjacent ranges coalesce); containment is
+/// a binary search per family. The previous single
+/// (bool, u128, u128) tuple cost 48 bytes per range
+/// regardless of family. Delta/varint encoding was
+/// rejected: containment needs random access for the
+/// binary search, and an index to restore it would eat
+/// the saving at rule-set scale.
 #[derive(Debug, Clone, Default)]
 pub struct IpRanges {
-    ranges: Arc<[(bool, u128, u128)]>,
+    v4: Arc<[(u32, u32)]>,
+    v6: Arc<[(u128, u128)]>,
+}
+
+fn merge_ranges<T: Copy + Ord>(
+    mut ranges: Vec<(T, T)>,
+    adjacent: impl Fn(T, T) -> bool,
+) -> Vec<(T, T)> {
+    ranges.retain(|(from, to)| from <= to);
+    ranges.sort_unstable();
+    let mut merged: Vec<(T, T)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match merged.last_mut() {
+            Some((_, last_to)) if adjacent(from, *last_to) => {
+                *last_to = (*last_to).max(to);
+            }
+            _ => merged.push((from, to)),
+        }
+    }
+    merged
+}
+
+/// Merge two already sorted+merged range lists in linear
+/// time (no re-sort of the resident set).
+fn merge_sorted<T: Copy + Ord>(
+    a: &[(T, T)],
+    b: &[(T, T)],
+    adjacent: impl Fn(T, T) -> bool,
+) -> Vec<(T, T)> {
+    let mut merged: Vec<(T, T)> = Vec::with_capacity(a.len() + b.len());
+    let push = |merged: &mut Vec<(T, T)>, (from, to): (T, T)| match merged.last_mut() {
+        Some((_, last_to)) if adjacent(from, *last_to) => {
+            *last_to = (*last_to).max(to);
+        }
+        _ => merged.push((from, to)),
+    };
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].0 <= b[j].0 {
+            push(&mut merged, a[i]);
+            i += 1;
+        } else {
+            push(&mut merged, b[j]);
+            j += 1;
+        }
+    }
+    for range in &a[i..] {
+        push(&mut merged, *range);
+    }
+    for range in &b[j..] {
+        push(&mut merged, *range);
+    }
+    merged
 }
 
 impl IpRanges {
-    pub fn from_ranges(mut ranges: Vec<(bool, u128, u128)>) -> Self {
-        ranges.retain(|(_, from, to)| from <= to);
-        ranges.sort_unstable();
-        let mut merged: Vec<(bool, u128, u128)> = Vec::with_capacity(ranges.len());
+    pub fn from_ranges(ranges: Vec<(bool, u128, u128)>) -> Self {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
         for (is_v6, from, to) in ranges {
-            match merged.last_mut() {
-                Some((last_v6, _, last_to))
-                    if *last_v6 == is_v6 && from <= last_to.saturating_add(1) =>
-                {
-                    *last_to = (*last_to).max(to);
-                }
-                _ => merged.push((is_v6, from, to)),
+            if is_v6 {
+                v6.push((from, to));
+            } else {
+                v4.push((from as u32, to as u32));
             }
         }
         Self {
-            ranges: merged.into(),
+            v4: merge_ranges(v4, |from, last_to| from <= last_to.saturating_add(1)).into(),
+            v6: merge_ranges(v6, |from, last_to| from <= last_to.saturating_add(1)).into(),
         }
     }
 
@@ -358,41 +613,66 @@ impl IpRanges {
     }
 
     pub fn merged_with(&self, other: &IpRanges) -> Self {
-        let mut ranges = self.ranges.to_vec();
-        ranges.extend_from_slice(&other.ranges);
-        Self::from_ranges(ranges)
+        if other.is_empty() {
+            return self.clone();
+        }
+        if self.is_empty() {
+            return other.clone();
+        }
+        Self {
+            v4: merge_sorted(&self.v4, &other.v4, |from, last_to| {
+                from <= last_to.saturating_add(1)
+            })
+            .into(),
+            v6: merge_sorted(&self.v6, &other.v6, |from, last_to| {
+                from <= last_to.saturating_add(1)
+            })
+            .into(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
+        self.v4.is_empty() && self.v6.is_empty()
     }
 
-    pub fn ranges(&self) -> &[(bool, u128, u128)] {
-        &self.ranges
+    pub fn len(&self) -> usize {
+        self.v4.len() + self.v6.len()
+    }
+
+    /// All ranges as (is_v6, from, to), IPv4 first (SRS
+    /// ip_set.go write order is range order; readers sort
+    /// and merge, so family grouping is compatible).
+    pub fn ranges(&self) -> impl Iterator<Item = (bool, u128, u128)> + '_ {
+        self.v4
+            .iter()
+            .map(|&(from, to)| (false, from as u128, to as u128))
+            .chain(self.v6.iter().map(|&(from, to)| (true, from, to)))
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.ranges.len() * std::mem::size_of::<(bool, u128, u128)>()
+        self.v4.len() * std::mem::size_of::<(u32, u32)>()
+            + self.v6.len() * std::mem::size_of::<(u128, u128)>()
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        let (is_v6, value) = match ip {
-            IpAddr::V4(v4) => (false, u32::from(v4) as u128),
-            IpAddr::V6(v6) => (true, u128::from(v6)),
-        };
-        let idx = self
-            .ranges
-            .partition_point(|&(v6, from, _)| (v6, from) <= (is_v6, value));
-        idx > 0 && {
-            let (v6, from, to) = self.ranges[idx - 1];
-            v6 == is_v6 && from <= value && value <= to
+        match ip {
+            IpAddr::V4(v4) => {
+                let value = u32::from(v4);
+                let idx = self.v4.partition_point(|&(from, _)| from <= value);
+                idx > 0 && value <= self.v4[idx - 1].1
+            }
+            IpAddr::V6(v6) => {
+                let value = u128::from(v6);
+                let idx = self.v6.partition_point(|&(from, _)| from <= value);
+                idx > 0 && value <= self.v6[idx - 1].1
+            }
         }
     }
 
     /// Expand to CIDR strings (decompile / tun route sets only).
     pub fn to_cidrs(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for &(is_v6, from, to) in self.ranges.iter() {
+        for (is_v6, from, to) in self.ranges() {
             out.extend(range_to_cidrs(is_v6, from, to));
         }
         out
@@ -508,5 +788,152 @@ mod tests {
             ranges.to_cidrs(),
             vec!["10.0.0.0/8".to_string(), "2001:db8::/32".to_string()]
         );
+    }
+    #[test]
+    fn adguard_match_semantics() {
+        // adguard_matcher.go semantics: || suffix anchor,
+        // | start anchor, ^ end anchor, unanchored =
+        // substring, * any-label wildcard.
+        let set = AdguardSet::from_lines(&[
+            "||example.org^".into(),
+            "|example.com^".into(),
+            "example.net^".into(),
+            "||example.edu".into(),
+            "|example.gov".into(),
+            "example.arpa".into(),
+            "||ex*le.io^".into(),
+            "||*.cdn.example.dev^".into(),
+        ]);
+        for host in [
+            "example.org",
+            "www.example.org",
+            "deep.sub.example.org",
+            "example.com",
+            "example.net",
+            "isexample.net",
+            "www.example.net",
+            "example.edu",
+            "example.edu.cn",
+            "www.example.edu.cn",
+            "example.gov",
+            "example.gov.cn",
+            "example.arpa",
+            "isexample.arpa.cn",
+            "example.io",
+            "ex123le.io",
+            "www.example.io",
+            "a.cdn.example.dev",
+            "WWW.Example.ORG",
+        ] {
+            assert!(set.matches(host), "{host} should match");
+        }
+        for host in [
+            "example.org.cn",
+            "notexample.org",
+            "example.com.cn",
+            "www.example.com",
+            "example.net.cn",
+            "notexample.edu",
+            "www.example.gov",
+            "notexample.gov",
+            "example.com.evil.test",
+            "cdn.example.dev",
+            "other.test",
+            "",
+        ] {
+            assert!(!set.matches(host), "{host} should not match");
+        }
+        // Dump round-trips the rule lines (sorted).
+        let mut lines = set.dump_lines();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                "example.arpa",
+                "example.net^",
+                "|example.com^",
+                "|example.gov",
+                "||*.cdn.example.dev^",
+                "||ex*le.io^",
+                "||example.edu",
+                "||example.org^",
+            ]
+        );
+        // Merging more lines keeps existing rules.
+        let merged = set.merged_with_lines(&["||added.example^".into()]);
+        assert!(merged.matches("www.added.example"));
+        assert!(merged.matches("www.example.org"));
+        assert!(!set.matches("www.added.example"));
+    }
+
+    #[test]
+    fn adguard_large_compact() {
+        let lines: Vec<String> = (0..60_000)
+            .map(|i| format!("||ads{i}.example{}.com^", i % 997))
+            .collect();
+        let blob_bytes: usize = lines.iter().map(|line| line.len() + 4).sum();
+        let set = AdguardSet::from_lines(&lines);
+        assert!(set.matches("www.ads59999.example179.com"));
+        assert!(!set.matches("ads59999.example180.com"));
+        assert!(!set.matches("notads59999.example179.com"));
+        // Succinct set must be far below the resident
+        // string blob + offsets it replaces.
+        assert!(
+            set.memory_bytes() * 2 < blob_bytes,
+            "set {} vs blob {blob_bytes}",
+            set.memory_bytes()
+        );
+    }
+
+    #[test]
+    fn ip_ranges_boundaries_and_compact() {
+        // Full-space, adjacency coalescing, family split.
+        let ranges = IpRanges::from_cidrs(&[
+            "0.0.0.0/1".into(),
+            "128.0.0.0/1".into(),
+            "2001:db8::/32".into(),
+            "2001:db9::/32".into(),
+        ]);
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges.contains("0.0.0.0".parse().unwrap()));
+        assert!(ranges.contains("255.255.255.255".parse().unwrap()));
+        assert!(ranges.contains("2001:db8:ffff::ffff".parse().unwrap()));
+        assert!(!ranges.contains("2001:dba::1".parse().unwrap()));
+        // 8 bytes per v4 range + 32 per v6 range.
+        assert_eq!(ranges.memory_bytes(), 8 + 32);
+        assert_eq!(
+            ranges.to_cidrs(),
+            vec!["0.0.0.0/0".to_string(), "2001:db8::/31".to_string()]
+        );
+        // Single addresses and range edges.
+        let edges = IpRanges::from_ranges(vec![
+            (false, 0x0a00_0001, 0x0a00_0001),
+            (true, 0, 0),
+            (true, u128::MAX, u128::MAX),
+        ]);
+        assert!(edges.contains("10.0.0.1".parse().unwrap()));
+        assert!(!edges.contains("10.0.0.0".parse().unwrap()));
+        assert!(!edges.contains("10.0.0.2".parse().unwrap()));
+        assert!(edges.contains("::".parse().unwrap()));
+        assert!(edges.contains("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()));
+        assert!(!edges.contains("::1".parse().unwrap()));
+        // merged_with coalesces across the seam and
+        // keeps families apart.
+        let merged =
+            IpRanges::from_cidrs(&["10.0.0.0/25".into()]).merged_with(&IpRanges::from_cidrs(&[
+                "10.0.0.128/25".into(),
+                "::1/128".into(),
+            ]));
+        assert_eq!(merged.len(), 2);
+        assert!(merged.contains("10.0.0.255".parse().unwrap()));
+        assert!(!merged.contains("10.0.1.0".parse().unwrap()));
+        assert!(merged.contains("::1".parse().unwrap()));
+        // Large v4 set: 8 bytes/range, binary-search hits.
+        let many =
+            IpRanges::from_ranges((0..50_000u128).map(|i| (false, i * 4, i * 4 + 1)).collect());
+        assert_eq!(many.len(), 50_000);
+        assert_eq!(many.memory_bytes(), 50_000 * 8);
+        assert!(many.contains(std::net::Ipv4Addr::from(49_999 * 4 + 1).into()));
+        assert!(!many.contains(std::net::Ipv4Addr::from(49_999 * 4 + 2).into()));
     }
 }
