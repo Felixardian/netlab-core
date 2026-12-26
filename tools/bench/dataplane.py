@@ -169,9 +169,12 @@ def origin_tcp(port: int, host: str = HOST) -> None:
     server.bind((host, port)); server.listen(128)
     def worker(conn: socket.socket) -> None:
         try:
+          while True:
             command = bytearray()
             while not command.endswith(b"\n") and len(command) < 80:
-                command.extend(conn.recv(1))
+                chunk = conn.recv(1)
+                if not chunk: return
+                command.extend(chunk)
             text = command.decode().strip().split()
             if len(text) != 2: return
             mode, length_text = text; length = int(length_text)
@@ -355,12 +358,14 @@ def run_trial(version: str, protocol: str, workload: str, binary: Path, official
         origin_cmd = [sys.executable, str(Path(__file__).resolve()), "--role", "origin",
                       "--tcp-port", str(origin_tcp_port), "--udp-port", str(origin_udp_port)]
         processes.append(subprocess.Popen(origin_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        wait_ready(processes[-1], origin_tcp_port)
         if protocol == "direct":
             proxy_cmd = [sys.executable, str(Path(__file__).resolve()), "--role", "relay",
                          "--tcp-port", str(proxy_port), "--udp-port", str(free_port()),
                          "--target-tcp", str(origin_tcp_port), "--target-udp", str(origin_udp_port)]
             proxy_udp_port = int(proxy_cmd[proxy_cmd.index("--udp-port") + 1])
             processes.append(subprocess.Popen(proxy_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            wait_ready(processes[-1], proxy_port)
             target_tcp, target_udp = proxy_port, proxy_udp_port
         else:
             cert, key = cert_files(root)
