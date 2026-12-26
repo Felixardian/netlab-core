@@ -13,7 +13,7 @@ use crate::host::RouteHost;
 use crate::ruleset::{RuleSetState, RuleSetsState};
 use common::Options;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Rule UUID (route/rule/rule_abstract.go: uuid.NewString
@@ -157,6 +157,10 @@ pub struct RouteManager {
     /// rule sets no_drop.
     pub(crate) reject_triggers:
         Mutex<HashMap<(&'static str, usize), std::collections::VecDeque<std::time::Instant>>>,
+    /// Triggers overwritten to `drop` by the flood window
+    /// (route/rule/rule_action.go) without being recorded:
+    /// the per-rule window itself is capped at 51 entries.
+    pub(crate) reject_flood_dropped: AtomicU64,
     /// Route rule UUIDs + disabled state (route/rule/
     /// rule_abstract.go abstractRule; clash API GET
     /// /rules and PUT /rules/{uuid} toggle). One entry per
@@ -213,6 +217,7 @@ impl RouteManager {
             rule_sets_fetch_locks: Mutex::new(HashMap::new()),
             host_environment: Mutex::new(common::HostEnvironment::default()),
             reject_triggers: Mutex::new(HashMap::new()),
+            reject_flood_dropped: AtomicU64::new(0),
             rule_uuids,
             rule_disabled,
             static_find_process_level,

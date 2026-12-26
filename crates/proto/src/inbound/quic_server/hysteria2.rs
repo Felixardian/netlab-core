@@ -268,6 +268,7 @@ pub(super) async fn hy2_connection_raw(
         runtime::spawn_scoped(async move {
             while let Ok(mut recv) = conn.accept_uni().await {
                 let qpack = qpack.clone();
+                let conn = conn.clone();
                 runtime::spawn_scoped(async move {
                     let mut buf = [0u8; 4096];
                     let mut stream_type: Option<u64> = None;
@@ -286,13 +287,28 @@ pub(super) async fn hy2_connection_raw(
                             pending.drain(..1);
                             if stream_type == Some(0x02) && !pending.is_empty() {
                                 let data = std::mem::take(&mut pending);
-                                let _ = qpack.decoder.lock().await.feed_encoder(&data);
+                                if qpack.decoder.lock().await.feed_encoder(&data).is_err() {
+                                    // QPACK encoder-stream error
+                                    // is a connection error
+                                    // (RFC 9204 §4.2).
+                                    conn.close(
+                                        quinn::VarInt::from_u64(0x0201).unwrap(),
+                                        b"qpack encoder stream error",
+                                    );
+                                    return;
+                                }
                                 qpack.flush().await;
                             }
                             continue;
                         }
                         if stream_type == Some(0x02) {
-                            let _ = qpack.decoder.lock().await.feed_encoder(&buf[..n]);
+                            if qpack.decoder.lock().await.feed_encoder(&buf[..n]).is_err() {
+                                conn.close(
+                                    quinn::VarInt::from_u64(0x0201).unwrap(),
+                                    b"qpack encoder stream error",
+                                );
+                                return;
+                            }
                             qpack.flush().await;
                         }
                     }

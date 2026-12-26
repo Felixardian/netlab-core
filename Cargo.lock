@@ -5076,6 +5076,7 @@ dependencies = [
  "sing-box-quic",
  "sing-box-runtime",
  "sing-box-tls",
+ "sing-box-transport",
  "tokio",
  "tokio-rustls",
  "x25519-dalek 2.0.1",

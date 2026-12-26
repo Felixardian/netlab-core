@@ -1821,4 +1821,43 @@ mod tests {
         assert!(a.rekey_retry_at.is_some());
         assert_eq!(a.esp.spi_in, 100, "old SA kept on TEMPORARY_FAILURE");
     }
+
+    #[test]
+    fn exchange_queue_is_capped_and_deduped() {
+        let (mut a, _b, _a_addr, _b_addr) = session_pair(true);
+        let now = Instant::now();
+        let mut out = Vec::new();
+        // Occupy the pending slot; everything else queues.
+        a.enqueue(
+            Queued::ChildRekey {
+                group: None,
+                use_pfs: true,
+            },
+            now,
+            &mut out,
+        );
+        assert!(a.pending.is_some() && a.queue.is_empty());
+        // Same-class repeats coalesce (newest wins).
+        for _ in 0..10 {
+            a.enqueue(
+                Queued::ChildRekey {
+                    group: Some(DH_CURVE25519),
+                    use_pfs: false,
+                },
+                now,
+                &mut out,
+            );
+            a.enqueue(Queued::AdditionalAddresses, now, &mut out);
+            a.enqueue(Queued::DeleteChild(42), now, &mut out);
+        }
+        assert_eq!(a.queue.len(), 3);
+        assert_eq!(a.queue_deduped, 27);
+        // Distinct delete targets are distinct work, but
+        // the queue hard-caps at MAX_QUEUED_EXCHANGES.
+        for spi in 0..100u32 {
+            a.enqueue(Queued::DeleteChild(1000 + spi), now, &mut out);
+        }
+        assert_eq!(a.queue.len(), MAX_QUEUED_EXCHANGES);
+        assert!(a.queue_dropped > 0, "overflow counted");
+    }
 }

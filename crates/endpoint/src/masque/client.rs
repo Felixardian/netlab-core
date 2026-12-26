@@ -1181,12 +1181,14 @@ async fn connect_h2_tunnel(
                 put_varint(&mut payload, 0);
             }
             payload.extend_from_slice(&packet);
-            if send_stream
-                .send_data(
-                    bytes::Bytes::from(capsule(CAPSULE_DATAGRAM, &payload)),
-                    false,
-                )
-                .is_err()
+            // Wait for h2 flow-control capacity instead of
+            // queueing datagrams inside the h2 crate beyond
+            // the peer window (unbounded against a slow peer).
+            if !transport::h2_send_data(
+                &mut send_stream,
+                bytes::Bytes::from(capsule(CAPSULE_DATAGRAM, &payload)),
+            )
+            .await
             {
                 let _ = closed_out.try_send(());
                 break;
@@ -1201,7 +1203,12 @@ async fn connect_h2_tunnel(
             let Ok(chunk) = chunk else { break };
             let _ = recv_stream.flow_control().release_capacity(chunk.len());
             pending.extend_from_slice(&chunk);
-            for (capsule_type, payload) in drain_capsules(&mut pending) {
+            // Oversize capsule: close the stream (the
+            // supervisor reconnects) instead of buffering.
+            let Ok(capsules) = drain_capsules(&mut pending) else {
+                break;
+            };
+            for (capsule_type, payload) in capsules {
                 if capsule_type == CAPSULE_DATAGRAM {
                     if include_context_id {
                         if let Some((context_id, used)) = get_varint(&payload) {
@@ -1409,7 +1416,10 @@ pub(super) async fn connect_client_http1(
         let mut pending = leftover;
         let mut buf = vec![0u8; 16384];
         'read: loop {
-            for (capsule_type, payload) in drain_capsules(&mut pending) {
+            let Ok(capsules) = drain_capsules(&mut pending) else {
+                break 'read;
+            };
+            for (capsule_type, payload) in capsules {
                 if capsule_type == CAPSULE_DATAGRAM {
                     if include_context_id {
                         if let Some((context_id, used)) = get_varint(&payload) {

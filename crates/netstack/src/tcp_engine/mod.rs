@@ -1245,8 +1245,10 @@ impl TcpEngine {
                     (conn.tx_una as u64 + conn.peer_wnd).saturating_sub(conn.tx_sent as u64);
                 let app_limited = (flight_before as f64) < conn.cong.cwnd - mss as f64
                     && (unsent == 0 || wnd_room < mss as u64);
-                conn.cong
-                    .on_ack(acked, mss, now_ms, Some(rate), rtt_sample, app_limited);
+                let trimmed =
+                    conn.cong
+                        .on_ack(acked, mss, now_ms, Some(rate), rtt_sample, app_limited);
+                self.stats.bbr_samples_trimmed += trimmed;
                 if let Some(recover) = conn.recover_off {
                     if ack_off >= recover as i64 {
                         conn.recover_off = None;
@@ -1589,7 +1591,27 @@ impl TcpEngine {
         conn.ack_pending = 0;
         conn.ack_deadline_ms = None;
         conn.force_ack = false;
-        conn.sent_marks.push_back((start + len, now_ms, retransmit));
+        // RTT send-marks: pure ACKs (len 0) and retransmits
+        // of the same tail share the end offset of the mark
+        // already queued, so coalesce instead of pushing
+        // one mark per ACK while data stays unacked (a peer
+        // flooding data we ACK would otherwise grow this
+        // without bound). Hard cap as backstop, oldest
+        // trim counted like tx_segments below.
+        let end = start + len;
+        if conn
+            .sent_marks
+            .back()
+            .is_none_or(|&(last_end, _, last_retransmit)| {
+                last_end != end || last_retransmit != retransmit
+            })
+        {
+            conn.sent_marks.push_back((end, now_ms, retransmit));
+            while conn.sent_marks.len() > 16384 {
+                conn.sent_marks.pop_front();
+                self.stats.sent_marks_trimmed += 1;
+            }
+        }
         if len > 0 {
             conn.tx_segments
                 .push_back((start, start + len, now_ms, retransmit));
@@ -2328,6 +2350,45 @@ mod tests {
         assert!(!rest.is_empty());
         assert_eq!(e.output_bytes(), 0);
         assert_eq!(e.output_len(), 0);
+    }
+
+    #[test]
+    fn sent_marks_coalesce_pure_acks_and_bbr_samples_are_capped() {
+        // One unacked data segment, then a peer data flood
+        // we keep ACKing: pure-ACK marks share the tail end
+        // offset and must coalesce, not grow per ACK.
+        let (mut e, id, isn) = established();
+        assert_eq!(e.write(id, &[7u8; 1448], 20), 1448);
+        let _ = e.take_output();
+        let mut seq = 1001u32;
+        for round in 0..200u64 {
+            let data = client_packet(
+                seq,
+                isn + 1,
+                FLAG_ACK | FLAG_PSH,
+                65535,
+                &[],
+                &[9u8; 100],
+                0,
+            );
+            seq += 100;
+            e.input(&data, 30 + round * 30);
+            e.poll(55 + round * 30);
+            let _ = e.take_output();
+            let _ = e.read(id, 4096, 55 + round * 30);
+        }
+        let marks = e.conns[&id].sent_marks.len();
+        assert!(marks <= 4, "sent_marks grew to {marks}");
+        assert_eq!(e.stats().sent_marks_trimmed, 0);
+        // BBR: ACK flood inside one max-filter window caps
+        // the sample list and counts trims.
+        let mut cong = Congestion::new(CongestionControl::Bbr, 1448);
+        let mut trimmed = 0u64;
+        for now_ms in 0..5000u64 {
+            trimmed += cong.on_ack(1448, 1448, now_ms, Some(1.0), Some(10_000.0), false);
+        }
+        assert!(cong.bbr_bw_samples.len() <= MAX_BBR_BW_SAMPLES);
+        assert!(trimmed > 0, "trims counted");
     }
 
     #[test]

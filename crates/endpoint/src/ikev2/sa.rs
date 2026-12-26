@@ -901,6 +901,33 @@ pub(super) enum Queued {
     AdditionalAddresses,
 }
 
+/// Locally initiated exchanges waiting behind the pending
+/// one (window size 1). Rekey/DPD/MOBIKE timers can fire
+/// repeatedly while a peer stalls the pending exchange;
+/// without a cap the queue grows for the whole stall.
+pub(super) const MAX_QUEUED_EXCHANGES: usize = 16;
+
+impl Queued {
+    /// Same work class for queue dedup: rekeys, address
+    /// updates and additional-address requests are single
+    /// instances (the newest supersedes); deletes and
+    /// cookie probes dedup only for the same SPI/address,
+    /// distinct targets are distinct work.
+    fn same_class(&self, other: &Queued) -> bool {
+        match (self, other) {
+            (Queued::ChildRekey { .. }, Queued::ChildRekey { .. })
+            | (Queued::IkeRekey { .. }, Queued::IkeRekey { .. })
+            | (Queued::UpdateAddresses { .. }, Queued::UpdateAddresses { .. })
+            | (Queued::AdditionalAddresses, Queued::AdditionalAddresses) => true,
+            (Queued::DeleteChild(a), Queued::DeleteChild(b)) => a == b,
+            (Queued::DeleteOldIke(a), Queued::DeleteOldIke(b)) => a == b,
+            (Queued::DeleteRedundantIke(a), Queued::DeleteRedundantIke(b)) => a == b,
+            (Queued::CookieProbe(a), Queued::CookieProbe(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct RetainedIke {
     pub(super) spi_i: u64,
     pub(super) spi_r: u64,
@@ -1040,6 +1067,11 @@ pub(super) struct IkeSession {
     pub(super) iv_counter: u64,
     pub(super) pending: Option<Pending>,
     pub(super) queue: VecDeque<Queued>,
+    /// Queued exchanges dropped at
+    /// [`MAX_QUEUED_EXCHANGES`] / coalesced by same-class
+    /// dedup (observability for a stalled peer).
+    pub(super) queue_dropped: u64,
+    pub(super) queue_deduped: u64,
     pub(super) collision: Option<Collision>,
     /// MOBIKE candidate peer address awaiting COOKIE2 probe.
     pub(super) pending_peer: Option<(SocketAddr, Instant)>,
@@ -1106,6 +1138,8 @@ impl IkeSession {
             iv_counter,
             pending: None,
             queue: VecDeque::new(),
+            queue_dropped: 0,
+            queue_deduped: 0,
             collision: None,
             pending_peer: None,
             mobike_retry: None,
@@ -1244,6 +1278,21 @@ impl IkeSession {
         }
         if self.pending.is_none() && self.queue.is_empty() {
             out.extend(self.start_queued(queued, now));
+            return;
+        }
+        if let Some(existing) = self
+            .queue
+            .iter_mut()
+            .find(|existing| existing.same_class(&queued))
+        {
+            // Newest supersedes (e.g. fresher MOBIKE
+            // addresses); position in line is kept.
+            *existing = queued;
+            self.queue_deduped += 1;
+            return;
+        }
+        if self.queue.len() >= MAX_QUEUED_EXCHANGES {
+            self.queue_dropped += 1;
             return;
         }
         self.queue.push_back(queued);

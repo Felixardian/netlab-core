@@ -620,7 +620,11 @@ pub(super) async fn serve_tcp_session(
     let mut pending: Vec<u8> = Vec::new();
     'session: while let Some(chunk) = inbound.recv().await {
         pending.extend_from_slice(&chunk);
-        for (capsule_type, payload) in drain_capsules(&mut pending) {
+        // Oversize capsule aborts the session stream.
+        let Ok(capsules) = drain_capsules(&mut pending) else {
+            break 'session;
+        };
+        for (capsule_type, payload) in capsules {
             match capsule_type {
                 CAPSULE_DATAGRAM => {
                     if let Some((context_id, used)) = get_varint(&payload) {
@@ -814,10 +818,10 @@ pub(super) async fn serve_tcp_connection(
             let (capsule_out_tx, mut capsule_out_rx) = mpsc::channel::<Vec<u8>>(1024);
             runtime::spawn_scoped(async move {
                 while let Some(data) = capsule_out_rx.recv().await {
-                    if send_stream
-                        .send_data(bytes::Bytes::from(data), false)
-                        .is_err()
-                    {
+                    // Flow-control capacity wait: a slow
+                    // client backpressures capsule_out
+                    // instead of growing h2-internal queues.
+                    if !transport::h2_send_data(&mut send_stream, bytes::Bytes::from(data)).await {
                         break;
                     }
                 }

@@ -19,6 +19,7 @@
 
 use common::{msg, CoreError};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 include!("qpack_static.rs");
 include!("qpack_huffman.rs");
@@ -27,6 +28,23 @@ include!("qpack_huffman.rs");
 pub const QPACK_MAX_TABLE_CAPACITY: u64 = 4096;
 /// SETTINGS_QPACK_BLOCKED_STREAMS we advertise.
 pub const QPACK_BLOCKED_STREAMS: u64 = 16;
+/// Bound on encoder-stream bytes buffered for one partial
+/// instruction, tied to the advertised table capacity: a
+/// retained entry's name+value+32 fits the capacity, so one
+/// instruction (plus string-length prefixes) never needs
+/// more than capacity + slack. A peer declaring a string
+/// longer than that (or dribbling prefix-integer
+/// continuations forever) is a protocol error instead of
+/// an unbounded `pending` growth.
+pub const QPACK_MAX_PENDING: usize = QPACK_MAX_TABLE_CAPACITY as usize + 1024;
+
+static QPACK_PENDING_REJECTS: AtomicU64 = AtomicU64::new(0);
+
+/// Encoder streams rejected for exceeding
+/// [`QPACK_MAX_PENDING`] partial-instruction bytes.
+pub fn qpack_pending_rejects() -> u64 {
+    QPACK_PENDING_REJECTS.load(Ordering::Relaxed)
+}
 
 fn prefix_int(out: &mut Vec<u8>, prefix_bits: u32, first: u8, mut value: u64) {
     let max = (1u64 << prefix_bits) - 1;
@@ -194,6 +212,9 @@ pub struct QpackDecoder {
     decoder_out: Vec<u8>,
     /// Insert count already acknowledged via Increment.
     acked_insert_count: u64,
+    /// Partial instructions rejected over
+    /// [`QPACK_MAX_PENDING`].
+    pending_rejects: u64,
 }
 
 impl QpackDecoder {
@@ -203,6 +224,10 @@ impl QpackDecoder {
 
     pub fn insert_count(&self) -> u64 {
         self.insert_count
+    }
+
+    pub fn pending_rejects(&self) -> u64 {
+        self.pending_rejects
     }
 
     fn evict(&mut self) {
@@ -263,6 +288,18 @@ impl QpackDecoder {
                     break;
                 }
             }
+        }
+        if self.pending.len() > QPACK_MAX_PENDING {
+            // One partial instruction larger than the table
+            // it feeds: protocol error (callers close the
+            // stream/connection), never unbounded buffering.
+            let buffered = self.pending.len();
+            self.pending.clear();
+            self.pending_rejects += 1;
+            QPACK_PENDING_REJECTS.fetch_add(1, Ordering::Relaxed);
+            return Err(msg(format!(
+                "qpack: encoder instruction exceeds {QPACK_MAX_PENDING} buffered bytes ({buffered})"
+            )));
         }
         // Acknowledge new inserts so the encoder may evict.
         if self.insert_count > self.acked_insert_count {
@@ -583,5 +620,46 @@ mod tests {
         assert!(decoder.decode(&[0x05, 0x00], None).is_err());
         // Capacity above advertised rejected.
         assert!(decoder.feed_encoder(&set_capacity(8192)).is_err());
+    }
+
+    #[test]
+    fn encoder_pending_is_bounded_by_table_capacity() {
+        // Insert With Literal Name declaring a 1 MiB value,
+        // dribbled in chunks: the partial instruction must
+        // error once buffered bytes pass the cap instead of
+        // growing without bound.
+        let mut decoder = QpackDecoder::new();
+        decoder
+            .feed_encoder(&set_capacity(QPACK_MAX_TABLE_CAPACITY))
+            .unwrap();
+        let mut instruction = Vec::new();
+        write_string(&mut instruction, 5, 0x40, b"x-big");
+        prefix_int(&mut instruction, 7, 0x00, 1 << 20);
+        let before = qpack_pending_rejects();
+        let chunk = vec![b'v'; 1024];
+        let mut result = decoder.feed_encoder(&instruction);
+        for _ in 0..16 {
+            if result.is_err() {
+                break;
+            }
+            result = decoder.feed_encoder(&chunk);
+        }
+        assert!(result.is_err(), "oversize partial instruction rejected");
+        assert_eq!(decoder.pending_rejects(), 1);
+        assert_eq!(qpack_pending_rejects(), before + 1);
+        assert!(decoder.pending.is_empty(), "buffer cleared on reject");
+        // A split instruction within the cap still completes.
+        let mut decoder = QpackDecoder::new();
+        decoder
+            .feed_encoder(&set_capacity(QPACK_MAX_TABLE_CAPACITY))
+            .unwrap();
+        let mut instruction = Vec::new();
+        write_string(&mut instruction, 5, 0x40, b"x-ok");
+        write_string(&mut instruction, 7, 0x00, &vec![b'v'; 3000]);
+        let split = instruction.len() - 100;
+        decoder.feed_encoder(&instruction[..split]).unwrap();
+        decoder.feed_encoder(&instruction[split..]).unwrap();
+        assert_eq!(decoder.insert_count(), 1);
+        assert_eq!(decoder.pending_rejects(), 0);
     }
 }

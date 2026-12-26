@@ -60,6 +60,13 @@ pub struct TcpEngineStats {
     /// (RTO/RACK/SYN-ACK and FIN retransmit timers)
     /// re-emits them.
     pub out_dropped: u64,
+    /// Oldest RTT send-marks trimmed at the per-flow cap
+    /// (pure-ACK marks coalesce first; trimming only
+    /// loses an RTT sample, never data).
+    pub sent_marks_trimmed: u64,
+    /// Oldest BBR bandwidth samples trimmed at the
+    /// per-flow cap under an ACK flood.
+    pub bbr_samples_trimmed: u64,
 }
 
 /// (prior cwnd, prior ssthresh, episode start off,

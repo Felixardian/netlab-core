@@ -31,6 +31,13 @@ pub(crate) struct Congestion {
 
 pub(crate) const BBR_GAIN_CYCLE: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
+/// Per-flow cap on BBR bandwidth samples. The time-window
+/// prune alone does not bound the list: an ACK flood
+/// inside one window (10x min-RTT, at least 100 ms) pushes
+/// one sample per ACK. 1024 samples still cover the max
+/// filter densely; older ones trim (counted).
+pub(crate) const MAX_BBR_BW_SAMPLES: usize = 1024;
+
 /// Reno/CUBIC pacing headroom over `cwnd / srtt`. Pacing
 /// at exactly cwnd/srtt makes the token bucket the
 /// bottleneck whenever the srtt estimate is stale or ACKs
@@ -78,7 +85,9 @@ impl Congestion {
         delivered_rate: Option<f64>,
         rtt_ms: Option<f64>,
         app_limited: bool,
-    ) {
+    ) -> u64 {
+        // BBR samples trimmed at the cap by this ACK.
+        let mut trimmed = 0u64;
         // App-limited ACKs still refresh RTT/BBR state
         // below, but contribute no cwnd growth.
         let acked = if app_limited { 0.0 } else { acked as f64 };
@@ -123,7 +132,19 @@ impl Congestion {
             CongestionControl::Bbr => {
                 if let Some(rate) = delivered_rate.filter(|_| !app_limited) {
                     if rate > 0.0 {
-                        self.bbr_bw_samples.push_back((now_ms, rate));
+                        // Same-millisecond ACKs coalesce to
+                        // the max rate; the list is also
+                        // hard-capped (oldest trim, counted).
+                        match self.bbr_bw_samples.back_mut() {
+                            Some((stamp, last)) if *stamp == now_ms => {
+                                *last = last.max(rate);
+                            }
+                            _ => self.bbr_bw_samples.push_back((now_ms, rate)),
+                        }
+                        while self.bbr_bw_samples.len() > MAX_BBR_BW_SAMPLES {
+                            self.bbr_bw_samples.pop_front();
+                            trimmed += 1;
+                        }
                     }
                 }
                 if let Some(rtt) = rtt_ms {
@@ -203,6 +224,7 @@ impl Congestion {
             }
         }
         self.clamp(mss);
+        trimmed
     }
     pub(crate) fn pacing_gain(&self) -> f64 {
         match (self.kind, self.bbr_mode) {

@@ -891,4 +891,34 @@ mod tests {
         *state.routes.lock().unwrap() = None;
         assert!(!check("udp", None, Some("10.9.0.7".parse().unwrap())));
     }
+
+    #[test]
+    fn capsule_pending_is_bounded() {
+        // Normal + split capsules drain/retain as before.
+        let mut pending = capsule_datagram(b"packet", true);
+        let drained = drain_capsules(&mut pending).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert!(pending.is_empty());
+        let mut pending = capsule_datagram(&vec![7u8; 4096], true);
+        let tail = pending.split_off(100);
+        assert!(drain_capsules(&mut pending).unwrap().is_empty());
+        pending.extend_from_slice(&tail);
+        assert_eq!(drain_capsules(&mut pending).unwrap().len(), 1);
+        // Declared length over the cap rejects immediately,
+        // without waiting for the payload to arrive.
+        let before = capsule_oversize_rejects();
+        let mut pending = Vec::new();
+        put_varint(&mut pending, CAPSULE_DATAGRAM);
+        put_varint(&mut pending, (MAX_CAPSULE_LEN + 1) as u64);
+        assert!(drain_capsules(&mut pending).is_err());
+        assert!(pending.is_empty(), "buffer cleared on reject");
+        // Lengths that overflow usize arithmetic reject
+        // instead of panicking/wrapping.
+        let mut pending = Vec::new();
+        put_varint(&mut pending, CAPSULE_DATAGRAM);
+        put_varint(&mut pending, u64::MAX);
+        pending.extend_from_slice(&[0u8; 64]);
+        assert!(drain_capsules(&mut pending).is_err());
+        assert_eq!(capsule_oversize_rejects(), before + 2);
+    }
 }

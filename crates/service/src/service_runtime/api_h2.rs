@@ -187,10 +187,10 @@ pub(crate) async fn handle_api_h2_request(
             return;
         };
         while let Some(message) = rx.recv().await {
-            if send
-                .send_data(bytes::Bytes::from(grpc_web_frame(&message, false)), false)
-                .is_err()
-            {
+            // Capacity-waiting send (http_h2::h2_send_data):
+            // a slow gRPC client backpressures the producer
+            // channel instead of h2-internal queues.
+            if !h2_send_data(&mut send, &grpc_web_frame(&message, false)).await {
                 break;
             }
         }
@@ -238,7 +238,7 @@ pub(crate) async fn handle_api_h2_request(
         return;
     };
     if status == GRPC_OK {
-        let _ = send.send_data(bytes::Bytes::from(grpc_web_frame(&response, false)), false);
+        let _ = h2_send_data(&mut send, &grpc_web_frame(&response, false)).await;
     }
     let mut trailers = http::HeaderMap::new();
     trailers.insert("grpc-status", status.to_string().parse().unwrap());

@@ -55,13 +55,31 @@ use netstack::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP
 use netstack::tcp_engine::{CongestionControl, ConnId, TcpEngine, TcpEngineConfig, TcpState};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Per-flow bridge->engine byte cap. The bridge writer is
+/// ack-gated (see `FlowMsg::Data`), so a full buffer
+/// backpressures the writer instead of silently dropping
+/// stream bytes (the previous behaviour corrupted any
+/// flow whose writer outran the engine by 256 KiB).
+const FLOW_INBOUND_CAP: usize = 256 * 1024;
+
+/// Send one packet on a bounded packet channel, counting
+/// drops (full/closed) instead of discarding silently.
+/// UDP/ICMP replies legitimately drop under pressure;
+/// TCP engine output is drained by capacity instead and
+/// only reaches here when the channel can take it.
+fn send_packet_out(packet_out: &mpsc::Sender<Vec<u8>>, packet: Vec<u8>, drops: &AtomicU64) {
+    if packet_out.try_send(packet).is_err() {
+        drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Inner-stack device options shared by all endpoints.
 #[derive(Debug, Clone, Default)]
@@ -276,6 +294,10 @@ pub struct StackHandle {
     /// IKEv2 client Delete exchange. Taken on first close so
     /// a repeated close is a no-op.
     close_hook: Mutex<Option<CloseHook>>,
+    /// Packets dropped at bounded packet channels
+    /// (packet_out full/closed, system-device writer,
+    /// UDP registration delivery) in the stack loop.
+    packet_drops: Arc<AtomicU64>,
 }
 
 impl StackHandle {
@@ -291,6 +313,12 @@ impl StackHandle {
 
     pub fn mtu(&self) -> usize {
         self.mtu
+    }
+
+    /// Counted packet drops at the stack's bounded
+    /// channels (see `send_packet_out`).
+    pub fn packet_dropped(&self) -> u64 {
+        self.packet_drops.load(Ordering::Relaxed)
     }
 
     /// Record the DNS configuration pushed by the VPN
@@ -526,6 +554,7 @@ pub fn start_stack(
         }
         None => None,
     };
+    let packet_drops = Arc::new(AtomicU64::new(0));
     let flow_port = EndpointFlowPort::with_suspended(
         addresses.iter().map(|(ip, _)| *ip).collect(),
         mtu,
@@ -544,6 +573,7 @@ pub fn start_stack(
         dns_config: Mutex::new(None),
         preferred: Mutex::new(None),
         close_hook: Mutex::new(None),
+        packet_drops: packet_drops.clone(),
     });
     // Dedicated stack thread: carry the starting engine's
     // scope across so forwarder dials and inner-stack work
@@ -569,6 +599,7 @@ pub fn start_stack(
                 flow_port,
                 suspended,
                 system_device,
+                packet_drops,
             )),
         ));
     });
@@ -576,7 +607,11 @@ pub fn start_stack(
 }
 
 enum FlowMsg {
-    Data(ConnId, Vec<u8>),
+    /// Bridge bytes plus the ack fired once they are
+    /// admitted under `FLOW_INBOUND_CAP`; the bridge reads
+    /// no more until acked, which is the backpressure
+    /// that replaces the old silent drop at the cap.
+    Data(ConnId, Vec<u8>, oneshot::Sender<()>),
     Eof(ConnId),
     Abort(ConnId),
 }
@@ -646,6 +681,10 @@ struct TcpFlow {
     tuple: Option<TcpTuple>,
     to_bridge: mpsc::Sender<Vec<u8>>,
     inbound: VecDeque<u8>,
+    /// Bridge chunks waiting for inbound space, with
+    /// their acks. The ack-gated bridge keeps at most one
+    /// outstanding; the queue only absorbs ordering races.
+    held: VecDeque<(Vec<u8>, oneshot::Sender<()>)>,
     bridge_eof: bool,
     notified_eof: bool,
     close_write_sent: bool,
@@ -689,6 +728,7 @@ async fn run_stack(
     flow_port: Arc<EndpointFlowPort>,
     suspended: Arc<AtomicBool>,
     system_device: Option<SystemDevice>,
+    packet_drops: Arc<AtomicU64>,
 ) {
     let local_ips: Vec<IpAddr> = addresses.iter().map(|(ip, _)| *ip).collect();
     let mut engine = TcpEngine::new(TcpEngineConfig {
@@ -754,25 +794,19 @@ async fn run_stack(
                     continue;
                 }
             }
-            // Bridge -> engine (bounded by transmit profile).
-            while !flow.inbound.is_empty() {
-                let space = engine.write_space(id);
-                if space == 0 {
-                    break;
-                }
-                let chunk: Vec<u8> = flow
-                    .inbound
-                    .drain(..flow.inbound.len().min(space).min(256 * 1024))
-                    .collect();
-                let accepted = engine.write(id, &chunk, now_ms);
-                if accepted < chunk.len() {
-                    for b in chunk[accepted..].iter().rev() {
-                        flow.inbound.push_front(*b);
-                    }
-                    break;
-                }
+            // Bridge -> engine (bounded by transmit
+            // profile): admit ack-gated held chunks as
+            // inbound space frees, drain, admit again.
+            admit_held(flow);
+            drain_inbound(&mut engine, id, flow, now_ms);
+            if admit_held(flow) {
+                drain_inbound(&mut engine, id, flow, now_ms);
             }
-            if flow.bridge_eof && flow.inbound.is_empty() && !flow.close_write_sent {
+            if flow.bridge_eof
+                && flow.inbound.is_empty()
+                && flow.held.is_empty()
+                && !flow.close_write_sent
+            {
                 engine.close_write(id, now_ms);
                 flow.close_write_sent = true;
             }
@@ -829,17 +863,33 @@ async fn run_stack(
 
         engine.poll(now_ms);
         let _ = engine.take_events();
-        for packet in engine.take_output() {
-            if packet.len() <= mtu && !suspended.load(Ordering::SeqCst) {
-                let _ = packet_out.try_send(packet);
+        if !suspended.load(Ordering::SeqCst) {
+            // Drain only what the packet channel can take;
+            // the rest stays in the engine's bounded output
+            // queue (counted there on overflow) instead of
+            // being silently dropped into a full channel
+            // while counted in flight. While suspended the
+            // queue likewise holds for resume.
+            for packet in engine.take_output_up_to(packet_out.capacity()) {
+                if packet.len() <= mtu {
+                    send_packet_out(&packet_out, packet, &packet_drops);
+                } else {
+                    packet_drops.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
 
-        let delay = engine
+        let mut delay = engine
             .next_deadline_ms()
             .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)))
             .unwrap_or(Duration::from_millis(100))
             .min(Duration::from_millis(100));
+        if engine.output_len() > 0 {
+            // Egress queued behind a full packet channel:
+            // poll capacity shortly instead of sleeping
+            // until the next engine deadline.
+            delay = delay.min(Duration::from_millis(1));
+        }
         // Do not sleep while bridge/engine work is pending.
         let pending_work = flows.values().any(|flow| !flow.inbound.is_empty())
             || flows.keys().any(|id| engine.read_ready_len(*id) > 0);
@@ -862,6 +912,7 @@ async fn run_stack(
                                     tuple: Some((local, (dst.ip(), dst.port()))),
                                     to_bridge,
                                     inbound: VecDeque::new(),
+                                    held: VecDeque::new(),
                                     bridge_eof: false,
                                     notified_eof: false,
                                     close_write_sent: false,
@@ -932,7 +983,7 @@ async fn run_stack(
                                     src_ip, actual_port, dst_ip, dst.port, &payload,
                                 );
                                 if !packet.is_empty() && packet.len() <= mtu && !suspended.load(Ordering::SeqCst) {
-                                    let _ = packet_out.try_send(packet);
+                                    send_packet_out(&packet_out, packet, &packet_drops);
                                 }
                             }
                         }
@@ -960,7 +1011,7 @@ async fn run_stack(
                     if classify_inner(&packet, &local_ips, &udp_ports, &tcp_tuples)
                         == InnerRoute::System
                     {
-                        let _ = device.write_tx.try_send(packet);
+                        send_packet_out(&device.write_tx, packet, &packet_drops);
                         continue;
                     }
                 }
@@ -968,6 +1019,7 @@ async fn run_stack(
                     &tag, &local_ips, &mut engine, &mut flows, &flow_tx,
                     &mut udp_regs, &udp_port_owner, &mut udp_nat, &udp_reply_tx, &forwarder,
                     &stack_options, &packet_out, mtu, now_ms, packet, &suspended,
+                    &packet_drops,
                 );
             }
             reply = udp_reply_rx.recv() => {
@@ -989,18 +1041,21 @@ async fn run_stack(
                             src_ip, source.port, client_ip, client_port, &payload,
                         );
                         if !packet.is_empty() && packet.len() <= mtu && !suspended.load(Ordering::SeqCst) {
-                                    let _ = packet_out.try_send(packet);
-                                }
+                            send_packet_out(&packet_out, packet, &packet_drops);
+                        }
                     }
                 }
             }
             msg = flow_rx.recv() => {
                 match msg {
-                    Some(FlowMsg::Data(id, data)) => {
+                    Some(FlowMsg::Data(id, data, ack)) => {
                         if let Some(flow) = flows.get_mut(&id) {
-                            if flow.inbound.len() < 256 * 1024 {
-                                flow.inbound.extend(data);
-                            }
+                            // Never drop stream bytes at the
+                            // cap: hold the chunk (unacked,
+                            // so the bridge stops reading)
+                            // until the service pass admits it.
+                            flow.held.push_back((data, ack));
+                            admit_held(flow);
                         }
                     }
                     Some(FlowMsg::Eof(id)) => {
@@ -1053,6 +1108,7 @@ fn handle_inner(
     now_ms: u64,
     packet: Vec<u8>,
     suspended: &Arc<AtomicBool>,
+    packet_drops: &Arc<AtomicU64>,
 ) {
     let Some(parsed) = parse_ip(&packet) else {
         return;
@@ -1071,10 +1127,16 @@ fn handle_inner(
             // forwarded (sing-tun udp_nat.go allowPeer).
             if reg.allows(stack_options.filtering(), parsed.src, src_port) {
                 reg.last_seen = Instant::now();
-                let _ = reg.tx.try_send((
-                    UdpAddr::new(parsed.src.to_string(), src_port),
-                    payload[8..].to_vec(),
-                ));
+                if reg
+                    .tx
+                    .try_send((
+                        UdpAddr::new(parsed.src.to_string(), src_port),
+                        payload[8..].to_vec(),
+                    ))
+                    .is_err()
+                {
+                    packet_drops.fetch_add(1, Ordering::Relaxed);
+                }
             }
             return;
         }
@@ -1141,7 +1203,7 @@ fn handle_inner(
         if local_ips.contains(&parsed.dst) {
             let reply = common::build_icmp_unreachable(&packet, true);
             if !reply.is_empty() && reply.len() <= mtu && !suspended.load(Ordering::SeqCst) {
-                let _ = packet_out.try_send(reply);
+                send_packet_out(packet_out, reply, packet_drops);
             }
         }
         return;
@@ -1161,6 +1223,7 @@ fn handle_inner(
                             tuple: None,
                             to_bridge,
                             inbound: VecDeque::new(),
+                            held: VecDeque::new(),
                             bridge_eof: false,
                             notified_eof: false,
                             close_write_sent: false,
@@ -1230,7 +1293,7 @@ fn handle_inner(
             if local_ips.contains(&parsed.dst) {
                 let reply = common::build_icmp_echo_reply(&packet);
                 if !reply.is_empty() && reply.len() <= mtu && !suspended.load(Ordering::SeqCst) {
-                    let _ = packet_out.try_send(reply);
+                    send_packet_out(packet_out, reply, packet_drops);
                 }
             } else if let Some(forwarder) = forwarder {
                 // Server endpoint ICMP: route through the
@@ -1242,6 +1305,7 @@ fn handle_inner(
                 let engine = forwarder.engine.clone();
                 let inbound = forwarder.inbound.clone();
                 let packet_out = packet_out.clone();
+                let packet_drops = packet_drops.clone();
                 let suspended = suspended.clone();
                 let (src, dst) = (parsed.src, parsed.dst);
                 runtime::spawn_scoped(async move {
@@ -1253,7 +1317,7 @@ fn handle_inner(
                             && reply.len() <= mtu
                             && !suspended.load(Ordering::SeqCst)
                         {
-                            let _ = packet_out.try_send(reply);
+                            send_packet_out(&packet_out, reply, &packet_drops);
                         }
                     }
                 });
@@ -1265,7 +1329,7 @@ fn handle_inner(
         if local_ips.contains(&parsed.dst) {
             let reply = common::build_icmp_info_reply(&packet);
             if !reply.is_empty() && reply.len() <= mtu && !suspended.load(Ordering::SeqCst) {
-                let _ = packet_out.try_send(reply);
+                send_packet_out(packet_out, reply, packet_drops);
             }
             return;
         }
@@ -1278,7 +1342,48 @@ fn handle_inner(
     if !matches!(parsed.protocol, PROTO_TCP | PROTO_UDP) {
         let reply = common::build_icmp_protocol_unreachable(&packet);
         if !reply.is_empty() && reply.len() <= mtu && !suspended.load(Ordering::SeqCst) {
-            let _ = packet_out.try_send(reply);
+            send_packet_out(packet_out, reply, packet_drops);
+        }
+    }
+}
+
+/// Admit held bridge chunks under `FLOW_INBOUND_CAP`,
+/// acking each admitted chunk (the ack releases the
+/// bridge to read more). A chunk larger than the cap is
+/// admitted into an empty buffer so progress never
+/// depends on chunk size. Returns true if any admitted.
+fn admit_held(flow: &mut TcpFlow) -> bool {
+    let mut admitted = false;
+    while let Some((data, _)) = flow.held.front() {
+        if !flow.inbound.is_empty() && flow.inbound.len() + data.len() > FLOW_INBOUND_CAP {
+            break;
+        }
+        let (data, ack) = flow.held.pop_front().unwrap();
+        flow.inbound.extend(data);
+        let _ = ack.send(());
+        admitted = true;
+    }
+    admitted
+}
+
+/// Drain flow inbound bytes into the engine as its write
+/// space allows; unaccepted tails stay queued.
+fn drain_inbound(engine: &mut TcpEngine, id: ConnId, flow: &mut TcpFlow, now_ms: u64) {
+    while !flow.inbound.is_empty() {
+        let space = engine.write_space(id);
+        if space == 0 {
+            break;
+        }
+        let chunk: Vec<u8> = flow
+            .inbound
+            .drain(..flow.inbound.len().min(space).min(FLOW_INBOUND_CAP))
+            .collect();
+        let accepted = engine.write(id, &chunk, now_ms);
+        if accepted < chunk.len() {
+            for b in chunk[accepted..].iter().rev() {
+                flow.inbound.push_front(*b);
+            }
+            break;
         }
     }
 }
@@ -1288,49 +1393,47 @@ fn bridge_stream(
     mut from_stack: mpsc::Receiver<Vec<u8>>,
     to_stack: mpsc::Sender<FlowMsg>,
 ) -> BoxStream {
-    let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let (mut server_read, mut server_write) = tokio::io::split(server_side);
+    // Stack -> client writer.
+    let to_stack_abort = to_stack.clone();
+    runtime::spawn_scoped(async move {
+        while let Some(data) = from_stack.recv().await {
+            if data.is_empty() {
+                break;
+            }
+            if server_write.write_all(&data).await.is_err() {
+                let _ = to_stack_abort.send(FlowMsg::Abort(id)).await;
+                return;
+            }
+        }
+        let _ = server_write.shutdown().await;
+    });
+    // Client -> stack reader, ack-gated: no further reads
+    // (hence no writer progress past the duplex buffer)
+    // until the stack admits the chunk under its inbound
+    // cap. Separate task from the writer so a pending ack
+    // can never be cancelled by the other direction.
     runtime::spawn_scoped(async move {
         let mut buf = vec![0u8; 16 * 1024];
-        let mut stack_eof = false;
         loop {
-            tokio::select! {
-                chunk = from_stack.recv(), if !stack_eof => {
-                    match chunk {
-                        Some(data) if !data.is_empty() => {
-                            if server_side.write_all(&data).await.is_err() {
-                                let _ = to_stack.send(FlowMsg::Abort(id)).await;
-                                return;
-                            }
-                        }
-                        _ => {
-                            stack_eof = true;
-                            let _ = server_side.shutdown().await;
-                        }
-                    }
+            match server_read.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = to_stack.send(FlowMsg::Eof(id)).await;
+                    return;
                 }
-                read = server_side.read(&mut buf) => {
-                    match read {
-                        Ok(0) | Err(_) => {
-                            let _ = to_stack.send(FlowMsg::Eof(id)).await;
-                            if stack_eof {
-                                return;
-                            }
-                            loop {
-                                match from_stack.recv().await {
-                                    Some(data) if !data.is_empty() => {
-                                        if server_side.write_all(&data).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                    _ => return,
-                                }
-                            }
-                        }
-                        Ok(n) => {
-                            if to_stack.send(FlowMsg::Data(id, buf[..n].to_vec())).await.is_err() {
-                                return;
-                            }
-                        }
+                Ok(n) => {
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    if to_stack
+                        .send(FlowMsg::Data(id, buf[..n].to_vec(), ack_tx))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if ack_rx.await.is_err() {
+                        // Flow gone (abort/reset): stop.
+                        return;
                     }
                 }
             }
@@ -1573,5 +1676,95 @@ mod system_bridge_tests {
         .to_string();
         assert!(err.contains("system interface"), "{err}");
         assert!(err.contains("bad/name"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod bounded_queue_tests {
+    use super::*;
+
+    fn flow_with_inbound(bytes: usize) -> TcpFlow {
+        let (to_bridge, _from_stack) = mpsc::channel::<Vec<u8>>(1);
+        TcpFlow {
+            tuple: None,
+            to_bridge,
+            inbound: vec![1u8; bytes].into(),
+            held: VecDeque::new(),
+            bridge_eof: false,
+            notified_eof: false,
+            close_write_sent: false,
+            pending_read: VecDeque::new(),
+            pending: None,
+            deadline: Instant::now() + CONNECT_TIMEOUT,
+        }
+    }
+
+    #[test]
+    fn held_chunks_backpressure_instead_of_dropping() {
+        // Inbound at cap: a further chunk stays held and
+        // unacked (writer backpressured), bytes intact;
+        // once space frees it is admitted in order + acked.
+        let mut flow = flow_with_inbound(FLOW_INBOUND_CAP);
+        let (ack_tx, mut ack_rx) = oneshot::channel();
+        flow.held.push_back((vec![2u8; 100], ack_tx));
+        assert!(!admit_held(&mut flow));
+        assert_eq!(flow.held.len(), 1);
+        assert!(ack_rx.try_recv().is_err(), "not acked while held");
+        flow.inbound.drain(..100);
+        assert!(admit_held(&mut flow));
+        assert!(flow.held.is_empty());
+        assert_eq!(flow.inbound.len(), FLOW_INBOUND_CAP);
+        assert_eq!(*flow.inbound.back().unwrap(), 2);
+        assert!(ack_rx.try_recv().is_ok(), "acked on admission");
+        // Oversize single chunk into an empty buffer still
+        // progresses (no chunk-size deadlock).
+        let mut flow = flow_with_inbound(0);
+        let (ack_tx, _ack_rx) = oneshot::channel();
+        flow.held
+            .push_back((vec![3u8; FLOW_INBOUND_CAP + 1], ack_tx));
+        assert!(admit_held(&mut flow));
+        assert_eq!(flow.inbound.len(), FLOW_INBOUND_CAP + 1);
+    }
+
+    #[tokio::test]
+    async fn bridge_reader_waits_for_admission_ack() {
+        let (flow_tx, mut flow_rx) = mpsc::channel::<FlowMsg>(16);
+        let (_to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(16);
+        let mut stream = bridge_stream(7, from_stack, flow_tx);
+        stream.write_all(&vec![5u8; 32 * 1024]).await.unwrap();
+        // First chunk arrives; without its ack no second
+        // chunk may be read/sent.
+        let first = flow_rx.recv().await.unwrap();
+        let FlowMsg::Data(id, data, ack) = first else {
+            panic!("expected data");
+        };
+        assert_eq!(id, 7);
+        assert!(!data.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), flow_rx.recv())
+                .await
+                .is_err(),
+            "reader must wait for the admission ack"
+        );
+        let _ = ack.send(());
+        let second = tokio::time::timeout(Duration::from_secs(2), flow_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(second, FlowMsg::Data(7, _, _)));
+    }
+
+    #[test]
+    fn packet_out_drops_are_counted() {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1);
+        let drops = AtomicU64::new(0);
+        send_packet_out(&tx, vec![1], &drops);
+        send_packet_out(&tx, vec![2], &drops);
+        send_packet_out(&tx, vec![3], &drops);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert_eq!(rx.try_recv().unwrap(), vec![1]);
+        drop(rx);
+        send_packet_out(&tx, vec![4], &drops);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
     }
 }

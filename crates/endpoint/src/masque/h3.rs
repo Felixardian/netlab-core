@@ -71,6 +71,7 @@ pub(super) async fn open_control_streams(conn: &quinn::Connection) -> Result<Qpa
     runtime::spawn_scoped(async move {
         while let Ok(mut recv) = conn_uni.accept_uni().await {
             let peer = peer_uni.clone();
+            let conn = conn_uni.clone();
             runtime::spawn_scoped(async move {
                 let mut buf = vec![0u8; 4096];
                 let mut stream_type: Option<u64> = None;
@@ -85,13 +86,22 @@ pub(super) async fn open_control_streams(conn: &quinn::Connection) -> Result<Qpa
                         pending.drain(..used);
                         if kind == STREAM_QPACK_ENCODER && !pending.is_empty() {
                             let data = std::mem::take(&mut pending);
-                            let _ = peer.decoder.lock().await.feed_encoder(&data);
+                            if peer.decoder.lock().await.feed_encoder(&data).is_err() {
+                                // QPACK encoder-stream error is
+                                // a connection error (RFC 9204
+                                // §4.2, H3_QPACK_ENCODER_STREAM_ERROR).
+                                conn.close(0x0201u32.into(), b"qpack encoder stream error");
+                                return;
+                            }
                             peer.flush_instructions().await;
                         }
                         continue;
                     }
                     if stream_type == Some(STREAM_QPACK_ENCODER) {
-                        let _ = peer.decoder.lock().await.feed_encoder(&buf[..n]);
+                        if peer.decoder.lock().await.feed_encoder(&buf[..n]).is_err() {
+                            conn.close(0x0201u32.into(), b"qpack encoder stream error");
+                            return;
+                        }
                         peer.flush_instructions().await;
                     }
                 }

@@ -128,21 +128,67 @@ pub(super) fn capsule_datagram(packet: &[u8], include_context_id: bool) -> Vec<u
     capsule(CAPSULE_DATAGRAM, &payload)
 }
 
-/// Drain complete capsules from `pending`.
-pub(super) fn drain_capsules(pending: &mut Vec<u8>) -> Vec<(u64, Vec<u8>)> {
+/// Largest capsule payload accepted: datagram capsules
+/// carry one MTU-sized IP packet, address/route capsules
+/// are far smaller, so 128 KiB is generous headroom. A
+/// larger declared length is a protocol error (callers
+/// close the stream) instead of unbounded `pending`
+/// growth while waiting for bytes that may never come.
+pub(super) const MAX_CAPSULE_LEN: usize = 128 * 1024;
+
+static CAPSULE_OVERSIZE_REJECTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Capsule streams rejected for an over-limit length
+/// (observability accessor; asserted in tests).
+#[allow(dead_code)]
+pub(super) fn capsule_oversize_rejects() -> u64 {
+    CAPSULE_OVERSIZE_REJECTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Drain complete capsules from `pending`. `Err` on a
+/// declared length over [`MAX_CAPSULE_LEN`] (including
+/// lengths that would overflow `usize` arithmetic);
+/// `pending` is cleared so a caller that keeps the buffer
+/// cannot retain the oversize partial capsule.
+pub(super) fn drain_capsules(pending: &mut Vec<u8>) -> Result<Vec<(u64, Vec<u8>)>, CoreError> {
     let mut out = Vec::new();
     while let Some((capsule_type, used)) = get_varint(pending) {
         let Some((len, used2)) = get_varint(&pending[used..]) else {
             break;
         };
-        let total = used + used2 + len as usize;
+        let total = usize::try_from(len)
+            .ok()
+            .filter(|len| *len <= MAX_CAPSULE_LEN)
+            .and_then(|len| {
+                used.checked_add(used2)
+                    .and_then(|head| head.checked_add(len))
+            });
+        let Some(total) = total else {
+            pending.clear();
+            CAPSULE_OVERSIZE_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(msg(format!(
+                "masque: capsule length {len} exceeds {MAX_CAPSULE_LEN}"
+            )));
+        };
         if pending.len() < total {
             break;
         }
         out.push((capsule_type, pending[used + used2..total].to_vec()));
         pending.drain(..total);
     }
-    out
+    if pending.len() > MAX_CAPSULE_LEN + 16 {
+        // Residual partial capsule beyond one max capsule
+        // plus its two varint headers: same reject.
+        let buffered = pending.len();
+        pending.clear();
+        CAPSULE_OVERSIZE_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(msg(format!(
+            "masque: capsule pending {buffered} exceeds {}",
+            MAX_CAPSULE_LEN + 16
+        )));
+    }
+    Ok(out)
 }
 
 pub(super) async fn assign_client_addresses(

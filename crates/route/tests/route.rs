@@ -95,6 +95,22 @@ fn reject_flood_overwrites_to_drop_after_50() {
             .reject_effective_method("route", 0, RejectMethod::Drop, false),
         RejectMethod::Drop
     );
+    // Sustained flood: the window stays capped at 51
+    // recorded triggers; every further trigger drops
+    // unrecorded and is counted.
+    let before = engine.route_manager().reject_flood_dropped();
+    for _ in 0..1000 {
+        assert_eq!(
+            engine.route_manager().reject_effective_method(
+                "route",
+                0,
+                RejectMethod::Default,
+                false
+            ),
+            RejectMethod::Drop
+        );
+    }
+    assert_eq!(engine.route_manager().reject_flood_dropped(), before + 1000);
 }
 fn target(host: &str) -> common::Target {
     common::Target {

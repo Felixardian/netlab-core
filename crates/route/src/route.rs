@@ -461,12 +461,28 @@ impl RouteManager {
         {
             window.pop_front();
         }
+        if window.len() > 50 {
+            // Window full (51 recorded): further triggers
+            // drop without being recorded, so a sustained
+            // flood cannot grow the window past 51 entries
+            // per rule; it drains as entries age out.
+            self.reject_flood_dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return common::RejectMethod::Drop;
+        }
         window.push_back(now);
         if window.len() > 50 {
             common::RejectMethod::Drop
         } else {
             method
         }
+    }
+
+    /// Reject triggers overwritten to `drop` by the flood
+    /// window after it filled (not recorded in the window).
+    pub fn reject_flood_dropped(&self) -> u64 {
+        self.reject_flood_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn rule_matches(&self, rule: &Rule, target: &Target) -> bool {

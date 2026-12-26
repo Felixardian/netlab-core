@@ -113,7 +113,10 @@ pub(crate) async fn naive_h2_request(
                     } else {
                         buf[..n].to_vec()
                     };
-                    if send.send_data(bytes::Bytes::from(framed), false).is_err() {
+                    // Capacity-waiting send: upstream reads
+                    // backpressure instead of queueing beyond
+                    // the peer h2 window inside the h2 crate.
+                    if !transport::h2_send_data(&mut send, bytes::Bytes::from(framed)).await {
                         break;
                     }
                 }
