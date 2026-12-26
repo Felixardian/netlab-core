@@ -22,11 +22,16 @@ pub async fn serve_tuic(
     params: TuicServerParams,
 ) {
     let params = Arc::new(params);
+    let gate = quic_accept_gate();
     while let Some(incoming) = endpoint.accept().await {
+        let Some((incoming, permit)) = admit_incoming(&gate, incoming) else {
+            continue;
+        };
         let engine = engine.clone();
         let tag = tag.clone();
         let params = params.clone();
         runtime::spawn_scoped(async move {
+            let _permit = permit;
             let _ = tuic_connection(engine, incoming, &tag, &params).await;
         });
     }

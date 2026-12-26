@@ -82,7 +82,11 @@ pub async fn serve_hysteria2(
     params: Hy2ServerParams,
 ) {
     let params = Arc::new(params);
+    let gate = quic_accept_gate();
     while let Some(incoming) = endpoint.accept().await {
+        let Some((incoming, permit)) = admit_incoming(&gate, incoming) else {
+            continue;
+        };
         let engine = engine.clone();
         let tag = tag.clone();
         let params = params.clone();
@@ -122,6 +126,7 @@ pub async fn serve_hysteria2(
             }
         };
         runtime::spawn_scoped(async move {
+            let _permit = permit;
             if let Err(e) =
                 hy2_connection(engine.clone(), connecting, source, &tag, &params, handle).await
             {

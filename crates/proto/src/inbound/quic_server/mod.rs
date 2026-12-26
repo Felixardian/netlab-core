@@ -39,6 +39,31 @@ mod naive;
 #[allow(unused_imports)]
 pub use naive::*;
 
+/// Per-server QUIC connection admission (4096 per inbound +
+/// engine-global 16384, runtime::accept_permit): excess
+/// incomings are refused (CONNECTION_REFUSED) and counted
+/// on the gate instead of spawning unbounded connection
+/// tasks. Caps are far above legitimate load; official
+/// sing-box has no accept cap.
+pub(super) fn quic_accept_gate() -> Arc<runtime::AdmissionGate> {
+    Arc::new(runtime::AdmissionGate::new(
+        runtime::ACCEPT_PER_INBOUND_LIMIT,
+    ))
+}
+
+pub(super) fn admit_incoming(
+    gate: &Arc<runtime::AdmissionGate>,
+    incoming: quinn::Incoming,
+) -> Option<(quinn::Incoming, runtime::AdmissionPermit)> {
+    match runtime::accept_permit(gate) {
+        Some(permit) => Some((incoming, permit)),
+        None => {
+            incoming.refuse();
+            None
+        }
+    }
+}
+
 /// sing-quic qtls.ApplyQUICOptions (quic.go): every QUICOptions
 /// field lands on the server config; unset fields keep the
 /// protocol defaults already present.
@@ -62,10 +87,7 @@ fn server_transport_base(quic: &common::QuicOptions) -> Result<quinn::TransportC
     // (perf B3); user values below override. Bounds total
     // receive buffering across the 1024-stream limit,
     // where quinn's connection window is unbounded.
-    t.stream_receive_window(
-        quinn::VarInt::from_u64(::quic::DEFAULT_STREAM_RECEIVE_WINDOW).unwrap(),
-    );
-    t.receive_window(quinn::VarInt::from_u64(::quic::DEFAULT_CONNECTION_RECEIVE_WINDOW).unwrap());
+    ::quic::apply_bounded_windows(&mut t);
     if let Some(w) = quic.stream_receive_window.filter(|w| *w > 0) {
         if let Ok(v) = quinn::VarInt::from_u64(w) {
             t.stream_receive_window(v);
@@ -282,9 +304,14 @@ pub type QuicStreamHandler = Arc<
 >;
 
 pub async fn serve_v2ray_quic(endpoint: quinn::Endpoint, handler: QuicStreamHandler) {
+    let gate = quic_accept_gate();
     while let Some(incoming) = endpoint.accept().await {
+        let Some((incoming, permit)) = admit_incoming(&gate, incoming) else {
+            continue;
+        };
         let handler = handler.clone();
         runtime::spawn_scoped(async move {
+            let _permit = permit;
             let Ok(connection) = incoming.await else {
                 return;
             };
@@ -309,11 +336,16 @@ pub async fn serve_xhttp_h3(
     scope: String,
 ) {
     let options = Arc::new(options);
+    let gate = quic_accept_gate();
     while let Some(incoming) = endpoint.accept().await {
+        let Some((incoming, permit)) = admit_incoming(&gate, incoming) else {
+            continue;
+        };
         let options = options.clone();
         let handler = handler.clone();
         let scope = scope.clone();
         runtime::spawn_scoped(async move {
+            let _permit = permit;
             let source = incoming.remote_address();
             let Ok(conn) = incoming.await else { return };
             let handler: transport::stream::H2StreamHandler = Arc::new(move |stream, _source| {

@@ -104,7 +104,9 @@ struct EngineScopeInner {
     /// generation; replaced on restart after a close.
     tasks: RwLock<Arc<crate::tasks::TaskTracker>>,
     /// Engine-global UDP dispatch concurrency gate.
-    udp_global: Arc<crate::tasks::UdpGate>,
+    udp_global: Arc<crate::tasks::AdmissionGate>,
+    /// Engine-global connection-accept admission gate.
+    accept_global: Arc<crate::tasks::AdmissionGate>,
     /// Runtime handle captured from scoped engine work, so
     /// synchronous host callbacks (interface update ->
     /// ResetNetwork) can spawn onto the engine runtime from
@@ -151,7 +153,12 @@ impl EngineScope {
                 time: TimeOffsetState::new(),
                 cert_store: RwLock::new(None),
                 tasks: RwLock::new(Arc::new(crate::tasks::TaskTracker::new())),
-                udp_global: Arc::new(crate::tasks::UdpGate::new(1024)),
+                udp_global: Arc::new(crate::tasks::AdmissionGate::new(
+                    crate::tasks::UDP_GLOBAL_LIMIT,
+                )),
+                accept_global: Arc::new(crate::tasks::AdmissionGate::new(
+                    crate::tasks::ACCEPT_GLOBAL_LIMIT,
+                )),
                 runtime_handle: RwLock::new(None),
             }),
         }
@@ -269,8 +276,12 @@ impl EngineScope {
         }
     }
 
-    pub(crate) fn udp_global_gate(&self) -> Arc<crate::tasks::UdpGate> {
+    pub(crate) fn udp_global_gate(&self) -> Arc<crate::tasks::AdmissionGate> {
         self.inner.udp_global.clone()
+    }
+
+    pub(crate) fn accept_global_gate(&self) -> Arc<crate::tasks::AdmissionGate> {
+        self.inner.accept_global.clone()
     }
 
     /// Run a synchronous closure with this scope installed

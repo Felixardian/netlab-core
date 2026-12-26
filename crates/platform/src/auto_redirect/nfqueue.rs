@@ -4,6 +4,30 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Judge concurrency bounds: flows being judged at once
+/// (one judge thread each) and packets held per flow.
+/// Official sing-tun sets QUEUE_MAXLEN 4096 without the
+/// queue-bypass flag, so a full kernel queue drops packets;
+/// the same drop (counted) applies here instead of
+/// fail-open accept, which would leak traffic past routing.
+pub(crate) const NFQUEUE_JUDGE_MAX_FLOWS: usize = 256;
+pub(crate) const NFQUEUE_PER_FLOW_MAX_QUEUED: usize = 64;
+
+static NFQUEUE_BOUND_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn nfqueue_bound_drops() -> u64 {
+    NFQUEUE_BOUND_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Admit a packet into judging: existing flow under its
+/// per-flow queue cap, or a new flow under the judge cap.
+pub(crate) fn judge_admission(judging_flows: usize, queued_for_flow: Option<usize>) -> bool {
+    match queued_for_flow {
+        Some(queued) => queued < NFQUEUE_PER_FLOW_MAX_QUEUED,
+        None => judging_flows < NFQUEUE_JUDGE_MAX_FLOWS,
+    }
+}
+
 pub(crate) const NF_DROP: u32 = 0;
 pub(crate) const NF_ACCEPT: u32 = 1;
 pub(crate) const NF_REPEAT: u32 = 4;
@@ -272,8 +296,13 @@ pub(crate) fn nfqueue_loop(
         Ok(runtime) => Arc::new(runtime),
         Err(_) => return,
     };
+    // Bounded verdict channel: at most one verdict per
+    // judging flow, so the judge cap bounds it too; a full
+    // channel backpressures the judge thread, never grows.
     let (verdict_tx, verdict_rx) =
-        std::sync::mpsc::channel::<(FlowKey, ParsedPacket, Option<FlowAction>)>();
+        std::sync::mpsc::sync_channel::<(FlowKey, ParsedPacket, Option<FlowAction>)>(
+            NFQUEUE_JUDGE_MAX_FLOWS,
+        );
     let mut judging: HashMap<FlowKey, Vec<(u32, u32)>> = HashMap::new();
     let mut buf = vec![0u8; 65536 + 4096];
     while !stop.load(Ordering::Relaxed) {
@@ -371,6 +400,11 @@ pub(crate) fn nfqueue_loop(
                 continue;
             }
             let key: FlowKey = (packet.protocol, packet.source, packet.destination);
+            if !judge_admission(judging.len(), judging.get(&key).map(|queued| queued.len())) {
+                NFQUEUE_BOUND_DROPS.fetch_add(1, Ordering::Relaxed);
+                socket.verdict(queue, id, NF_DROP, None);
+                continue;
+            }
             if let Some(queued) = judging.get_mut(&key) {
                 queued.push((id, mark));
                 continue;
@@ -485,5 +519,22 @@ pub(crate) fn verdict_for(
                 (NF_REPEAT, Some(input_mark))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    #[test]
+    fn judge_admission_caps_flows_and_per_flow_queue() {
+        assert!(judge_admission(0, None));
+        assert!(judge_admission(NFQUEUE_JUDGE_MAX_FLOWS - 1, None));
+        assert!(!judge_admission(NFQUEUE_JUDGE_MAX_FLOWS, None));
+        assert!(judge_admission(
+            NFQUEUE_JUDGE_MAX_FLOWS,
+            Some(NFQUEUE_PER_FLOW_MAX_QUEUED - 1)
+        ));
+        assert!(!judge_admission(0, Some(NFQUEUE_PER_FLOW_MAX_QUEUED)));
     }
 }

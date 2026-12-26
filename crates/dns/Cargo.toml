@@ -15,6 +15,7 @@ platform = { path = "../platform", package = "sing-box-platform" }
 net = { path = "../net", package = "sing-box-net" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 tls = { path = "../tls", package = "sing-box-tls" }
+quic = { path = "../quic", package = "sing-box-quic" }
 tokio = { workspace = true }
 bytes = { workspace = true }
 h2 = { workspace = true }

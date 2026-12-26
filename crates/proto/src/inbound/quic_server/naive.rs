@@ -32,11 +32,16 @@ pub(super) async fn serve_connect_h3(
     padding: bool,
 ) {
     let users = Arc::new(users);
+    let gate = quic_accept_gate();
     while let Some(incoming) = endpoint.accept().await {
+        let Some((incoming, permit)) = admit_incoming(&gate, incoming) else {
+            continue;
+        };
         let engine = engine.clone();
         let tag = tag.clone();
         let users = users.clone();
         runtime::spawn_scoped(async move {
+            let _permit = permit;
             let source = incoming.remote_address();
             let Ok(conn) = incoming.await else { return };
             let Ok(mut h3_conn) =

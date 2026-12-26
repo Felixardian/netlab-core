@@ -936,8 +936,17 @@ impl Engine {
         for listener in tcp_listeners {
             let engine = self.clone();
             let tag = tag.to_string();
+            // Accept admission: 4096/inbound + global 16384;
+            // excess connections drop counted on the gate.
+            let gate = Arc::new(runtime::AdmissionGate::new(
+                runtime::ACCEPT_PER_INBOUND_LIMIT,
+            ));
             runtime::spawn_scoped(async move {
                 while let Ok((stream, source)) = listener.accept().await {
+                    let Some(permit) = runtime::accept_permit(&gate) else {
+                        drop(stream);
+                        continue;
+                    };
                     let local = stream.local_addr().unwrap_or(source);
                     // REDIRECT rewrites dst to the listener;
                     // SO_ORIGINAL_DST recovers the real target.
@@ -945,6 +954,7 @@ impl Engine {
                     let engine = engine.clone();
                     let tag = tag.clone();
                     runtime::spawn_scoped(async move {
+                        let _permit = permit;
                         let ctx: Arc<dyn DialContext> = engine.clone();
                         if let Err(error) = server::handle_direct_at(
                             ctx,
@@ -985,7 +995,7 @@ impl Engine {
         // Unified UDP dispatch gate: per-inbound + global
         // caps, excess drops counted (no unbounded per-packet
         // tasks).
-        let gate = Arc::new(runtime::UdpGate::new(256));
+        let gate = Arc::new(runtime::UdpGate::new(runtime::UDP_PER_INBOUND_LIMIT));
         runtime::spawn_scoped(async move {
             // Batch receive (recvmmsg + origdst control):
             // one syscall drains a burst, slots reused.
@@ -1093,8 +1103,19 @@ impl Engine {
         let addr = listener.local_addr()?;
         let engine = self.clone();
         let inbound = inbound.clone();
+        // Accept admission: 4096/inbound + global 16384;
+        // excess connections drop counted on the gate.
+        // Generous by design (official has no cap): only a
+        // connection flood is refused.
+        let gate = Arc::new(runtime::AdmissionGate::new(
+            runtime::ACCEPT_PER_INBOUND_LIMIT,
+        ));
         runtime::spawn_scoped(async move {
             while let Ok((stream, source)) = listener.accept().await {
+                let Some(permit) = runtime::accept_permit(&gate) else {
+                    drop(stream);
+                    continue;
+                };
                 // redirect: SO_ORIGINAL_DST; tproxy: local addr
                 // is the original destination (protocol/redirect).
                 let local = match &inbound.kind {
@@ -1115,6 +1136,7 @@ impl Engine {
                 let engine = engine.clone();
                 let inbound = inbound.clone();
                 runtime::spawn_scoped(async move {
+                    let _permit = permit;
                     let tag = inbound.tag.clone();
                     if let Err(e) = engine
                         .dispatch_conn(inbound, Box::pin(stream), source, local, Vec::new())
@@ -1155,7 +1177,7 @@ impl Engine {
         let override_address = override_address.clone();
         let override_port = *override_port;
         let udp_timeout = listen.udp_timeout_duration();
-        let gate = Arc::new(runtime::UdpGate::new(256));
+        let gate = Arc::new(runtime::UdpGate::new(runtime::UDP_PER_INBOUND_LIMIT));
         runtime::spawn_scoped(async move {
             // Batch receive (recvmmsg on Linux/Android):
             // one syscall drains a burst; slots and the

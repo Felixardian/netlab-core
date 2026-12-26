@@ -27,11 +27,16 @@ pub async fn serve_hysteria1(
     params: Hy1ServerParams,
 ) {
     let params = Arc::new(params);
+    let gate = quic_accept_gate();
     while let Some(incoming) = endpoint.accept().await {
+        let Some((incoming, permit)) = admit_incoming(&gate, incoming) else {
+            continue;
+        };
         let engine = engine.clone();
         let tag = tag.clone();
         let params = params.clone();
         runtime::spawn_scoped(async move {
+            let _permit = permit;
             if let Err(e) = hy1_connection(engine.clone(), incoming, &tag, &params).await {
                 engine.log_tagged(
                     common::LogLevel::Warn,

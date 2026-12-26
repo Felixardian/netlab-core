@@ -13,4 +13,8 @@ pub use scope::{
     unix_now_nanos, unix_now_secs, with_engine_scope, with_engine_scope_opt,
     with_engine_scope_opt_local, CertRootsProvider, EngineScope, TimeOffsetState,
 };
-pub use tasks::{udp_dispatch_permit, CancellationToken, TaskTracker, UdpGate, UdpPermit};
+pub use tasks::{
+    accept_permit, udp_dispatch_permit, AdmissionGate, AdmissionPermit, CancellationToken,
+    TaskTracker, UdpGate, UdpPermit, ACCEPT_GLOBAL_LIMIT, ACCEPT_PER_INBOUND_LIMIT,
+    UDP_GLOBAL_LIMIT, UDP_PER_INBOUND_LIMIT,
+};

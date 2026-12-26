@@ -196,6 +196,9 @@ pub struct TunStats {
     /// Half-open flows evicted/expired to admit new SYNs.
     pub tcp_evicted: u64,
     pub udp_dropped: u64,
+    /// Packets dropped at the per-inbound UDP dispatch gate
+    /// (256 in flight + engine-global 1024).
+    pub udp_gate_dropped: u64,
     pub udp_forwarded: u64,
     pub udp_rejected: u64,
     pub udp_dns_hijacked: u64,
@@ -244,6 +247,10 @@ pub(crate) struct StatsInner {
     tcp_dropped_capacity: AtomicU64,
     tcp_evicted: AtomicU64,
     udp_dropped: AtomicU64,
+    /// Per-inbound UDP dispatch gate (runtime::UdpGate):
+    /// bounds per-packet spawn concurrency for DNS hijack
+    /// and UDP forwarding on this TUN inbound.
+    udp_gate: std::sync::OnceLock<Arc<runtime::UdpGate>>,
     udp_forwarded: AtomicU64,
     udp_rejected: AtomicU64,
     udp_dns_hijacked: AtomicU64,
@@ -261,6 +268,12 @@ pub(crate) struct StatsInner {
 }
 
 impl StatsInner {
+    fn udp_gate(&self) -> Arc<runtime::UdpGate> {
+        self.udp_gate
+            .get_or_init(|| Arc::new(runtime::UdpGate::new(runtime::UDP_PER_INBOUND_LIMIT)))
+            .clone()
+    }
+
     fn snapshot(&self) -> TunStats {
         let (dispatcher, dispatcher_udp_sessions, dispatcher_udp_state_estimate) = self
             .dispatcher
@@ -285,6 +298,7 @@ impl StatsInner {
             tcp_dropped_capacity: self.tcp_dropped_capacity.load(Ordering::Relaxed),
             tcp_evicted: self.tcp_evicted.load(Ordering::Relaxed),
             udp_dropped: self.udp_dropped.load(Ordering::Relaxed),
+            udp_gate_dropped: self.udp_gate.get().map(|gate| gate.dropped()).unwrap_or(0),
             udp_forwarded: self.udp_forwarded.load(Ordering::Relaxed),
             udp_rejected: self.udp_rejected.load(Ordering::Relaxed) + dispatcher.rejected_udp,
             udp_dns_hijacked: self.udp_dns_hijacked.load(Ordering::Relaxed),
@@ -2052,6 +2066,10 @@ fn execute_outputs(
                 }
                 let src_port = u16::from_be_bytes([payload[0], payload[1]]);
                 let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+                let Some(permit) = runtime::udp_dispatch_permit(&stats.udp_gate()) else {
+                    stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
                 stats.udp_dns_hijacked.fetch_add(1, Ordering::Relaxed);
                 let engine = engine.clone();
                 let tag = tag.to_string();
@@ -2060,6 +2078,7 @@ fn execute_outputs(
                 let query = payload[8..].to_vec();
                 let (dst_ip, src_ip) = (parsed.dst, parsed.src);
                 runtime::spawn_scoped(async move {
+                    let _permit = permit;
                     let bound = engine.dns_hijack_timeout();
                     let question = dns_question_label(&query);
                     let resp = match tokio::time::timeout(
@@ -2143,7 +2162,12 @@ fn execute_outputs(
                         client: src,
                     },
                 };
+                let Some(permit) = runtime::udp_dispatch_permit(&stats.udp_gate()) else {
+                    stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
                 runtime::spawn_scoped(async move {
+                    let _permit = permit;
                     let result = engine
                         .udp_forward_accepted(
                             &tag,

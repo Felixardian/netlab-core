@@ -89,7 +89,7 @@ pub async fn handle_cns(
         // Per-packet task bound for this connection
         // (unified UDP dispatch gate: per-connection +
         // engine-global caps, counted drops on the gate).
-        let gate = Arc::new(runtime::UdpGate::new(256));
+        let gate = Arc::new(runtime::UdpGate::new(runtime::UDP_PER_INBOUND_LIMIT));
         loop {
             let (dst, payload) = packet.recv_from().await?;
             let Some(permit) = runtime::udp_dispatch_permit(&gate) else {

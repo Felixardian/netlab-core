@@ -296,7 +296,9 @@ pub struct StackHandle {
     close_hook: Mutex<Option<CloseHook>>,
     /// Packets dropped at bounded packet channels
     /// (packet_out full/closed, system-device writer,
-    /// UDP registration delivery) in the stack loop.
+    /// UDP registration delivery) and NAT/registration
+    /// entries refused or evicted at their caps, in the
+    /// stack loop.
     packet_drops: Arc<AtomicU64>,
 }
 
@@ -693,18 +695,63 @@ struct TcpFlow {
     deadline: Instant,
 }
 
+/// Per-registration sent-peer / mapping caps and the
+/// registration-table cap: one endpoint client spraying
+/// destinations must not grow NAT state without bound.
+/// Oldest entries evict first; evictions are counted on
+/// the stack packet-drop counter.
+pub(crate) const UDP_REG_SENT_MAX: usize = 1024;
+pub(crate) const UDP_REG_MAPPINGS_MAX: usize = 1024;
+pub(crate) const UDP_REGS_MAX: usize = 4096;
+
 struct UdpReg {
     tx: mpsc::Sender<(UdpAddr, Vec<u8>)>,
     last_seen: Instant,
     /// Destinations sent to, for address(-and-port)-dependent
     /// filtering (sing-tun udp_nat.go allowPeer).
     sent: HashSet<(IpAddr, u16)>,
+    sent_order: VecDeque<(IpAddr, u16)>,
     /// Mapping ports by destination key for address(-and-port)-
     /// dependent mapping; endpoint-independent uses the base port.
     mappings: HashMap<(IpAddr, u16), u16>,
+    mapping_order: VecDeque<(IpAddr, u16)>,
+    evicted: u64,
 }
 
 impl UdpReg {
+    fn record_sent(&mut self, dst: (IpAddr, u16)) {
+        if self.sent.insert(dst) {
+            self.sent_order.push_back(dst);
+            while self.sent.len() > UDP_REG_SENT_MAX {
+                let Some(oldest) = self.sent_order.pop_front() else {
+                    break;
+                };
+                if self.sent.remove(&oldest) {
+                    self.evicted += 1;
+                }
+            }
+        }
+    }
+
+    /// Insert a mapping; returns the evicted mapping port
+    /// (caller removes its port-owner entry), if any.
+    fn record_mapping(&mut self, key: (IpAddr, u16), port: u16) -> Option<u16> {
+        if self.mappings.insert(key, port).is_none() {
+            self.mapping_order.push_back(key);
+        }
+        let mut evicted_port = None;
+        while self.mappings.len() > UDP_REG_MAPPINGS_MAX {
+            let Some(oldest) = self.mapping_order.pop_front() else {
+                break;
+            };
+            if let Some(old_port) = self.mappings.remove(&oldest) {
+                self.evicted += 1;
+                evicted_port = Some(old_port);
+            }
+        }
+        evicted_port
+    }
+
     fn allows(&self, filtering: NatBehavior, src: IpAddr, src_port: u16) -> bool {
         match filtering {
             NatBehavior::EndpointIndependent => true,
@@ -745,6 +792,10 @@ async fn run_stack(
     let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpReply>(1024);
     let mut udp_nat: UdpNatMap = HashMap::new();
     let (flow_tx, mut flow_rx) = mpsc::channel::<FlowMsg>(1024);
+    // Per-endpoint UDP dispatch gate (256 in flight +
+    // engine-global 1024): bounds per-packet forwarder
+    // spawns; excess packets drop counted.
+    let udp_gate = Arc::new(runtime::UdpGate::new(runtime::UDP_PER_INBOUND_LIMIT));
     let started = Instant::now();
     let mut next_port: u16 = 49152;
     let mut alloc_port = || {
@@ -929,6 +980,20 @@ async fn run_stack(
                         }
                     }
                     Cmd::RegisterUdp { reply } => {
+                        if udp_regs.len() >= UDP_REGS_MAX {
+                            if let Some(oldest) = udp_regs
+                                .iter()
+                                .min_by_key(|(_, reg)| reg.last_seen)
+                                .map(|(port, _)| *port)
+                            {
+                                if let Some(reg) = udp_regs.remove(&oldest) {
+                                    for actual in reg.mappings.values() {
+                                        udp_port_owner.remove(actual);
+                                    }
+                                    packet_drops.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
                         let local_port = alloc_port();
                         let (tx, rx) = mpsc::channel(1024);
                         udp_regs.insert(
@@ -937,7 +1002,10 @@ async fn run_stack(
                                 tx,
                                 last_seen: Instant::now(),
                                 sent: HashSet::new(),
+                                sent_order: VecDeque::new(),
                                 mappings: HashMap::new(),
+                                mapping_order: VecDeque::new(),
+                                evicted: 0,
                             },
                         );
                         let _ = reply.send(UdpRegistration { local_port, rx });
@@ -958,7 +1026,14 @@ async fn run_stack(
                                 .collect();
                             if let Some(reg) = udp_regs.get_mut(&local_port) {
                                 reg.last_seen = Instant::now();
-                                reg.sent.insert((dst_ip, dst.port));
+                                let evicted_before = reg.evicted;
+                                reg.record_sent((dst_ip, dst.port));
+                                if reg.evicted > evicted_before {
+                                    packet_drops.fetch_add(
+                                        reg.evicted - evicted_before,
+                                        Ordering::Relaxed,
+                                    );
+                                }
                                 if mapping != NatBehavior::EndpointIndependent {
                                     let key = match mapping {
                                         NatBehavior::AddressDependent => (dst_ip, 0),
@@ -971,7 +1046,13 @@ async fn run_stack(
                                             while taken.contains(&port) {
                                                 port = alloc_port();
                                             }
-                                            reg.mappings.insert(key, port);
+                                            if let Some(evicted) =
+                                                reg.record_mapping(key, port)
+                                            {
+                                                udp_port_owner.remove(&evicted);
+                                                packet_drops
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
                                             udp_port_owner.insert(port, local_port);
                                             port
                                         }
@@ -1019,7 +1100,7 @@ async fn run_stack(
                     &tag, &local_ips, &mut engine, &mut flows, &flow_tx,
                     &mut udp_regs, &udp_port_owner, &mut udp_nat, &udp_reply_tx, &forwarder,
                     &stack_options, &packet_out, mtu, now_ms, packet, &suspended,
-                    &packet_drops,
+                    &packet_drops, &udp_gate,
                 );
             }
             reply = udp_reply_rx.recv() => {
@@ -1109,6 +1190,7 @@ fn handle_inner(
     packet: Vec<u8>,
     suspended: &Arc<AtomicBool>,
     packet_drops: &Arc<AtomicU64>,
+    udp_gate: &Arc<runtime::UdpGate>,
 ) {
     let Some(parsed) = parse_ip(&packet) else {
         return;
@@ -1143,6 +1225,23 @@ fn handle_inner(
         if let Some(forwarder) = forwarder {
             // Server-side UDP NAT through the engine router.
             let client = (parsed.src, src_port);
+            // NAT reply-channel table cap (udp_nat_max,
+            // sing-tun default 16384): new clients beyond
+            // the cap drop counted instead of minting
+            // channels/tasks without bound.
+            let nat_max = if forwarder.udp_nat_max == 0 {
+                16384
+            } else {
+                forwarder.udp_nat_max as usize
+            };
+            if !udp_nat.contains_key(&client) && udp_nat.len() >= nat_max {
+                packet_drops.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let Some(permit) = runtime::udp_dispatch_permit(udp_gate) else {
+                packet_drops.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
             let orig_dst = parsed.dst;
             let reply_tx = udp_nat.entry(client).or_insert_with(|| {
                 let (tx, mut rx) = mpsc::channel::<(UdpAddr, Vec<u8>)>(1024);
@@ -1180,6 +1279,7 @@ fn handle_inner(
             let payload = payload[8..].to_vec();
             let sink = ReplySink::Channel(reply_tx.clone());
             runtime::spawn_scoped(async move {
+                let _permit = permit;
                 let _ = engine
                     .udp_forward_with_user(
                         &inbound,
@@ -1766,5 +1866,33 @@ mod bounded_queue_tests {
         drop(rx);
         send_packet_out(&tx, vec![4], &drops);
         assert_eq!(drops.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn udp_reg_sent_and_mappings_evict_oldest_at_cap() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut reg = UdpReg {
+            tx,
+            last_seen: Instant::now(),
+            sent: HashSet::new(),
+            sent_order: VecDeque::new(),
+            mappings: HashMap::new(),
+            mapping_order: VecDeque::new(),
+            evicted: 0,
+        };
+        for i in 0..(UDP_REG_SENT_MAX + 3) {
+            reg.record_sent((IpAddr::from([10, (i / 256) as u8, (i % 256) as u8, 1]), 53));
+        }
+        assert_eq!(reg.sent.len(), UDP_REG_SENT_MAX);
+        assert!(reg.evicted >= 3);
+        let mut evicted_port = None;
+        for i in 0..(UDP_REG_MAPPINGS_MAX + 1) {
+            evicted_port = reg.record_mapping(
+                (IpAddr::from([10, (i / 256) as u8, (i % 256) as u8, 1]), 53),
+                40000 + i as u16,
+            );
+        }
+        assert_eq!(reg.mappings.len(), UDP_REG_MAPPINGS_MAX);
+        assert_eq!(evicted_port, Some(40000), "oldest mapping evicted");
     }
 }

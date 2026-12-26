@@ -177,6 +177,31 @@ pub(crate) fn grpc_web_frame(payload: &[u8], trailer: bool) -> Vec<u8> {
     out
 }
 
+/// Raw gRPC request-body cap for the service APIs (daemon
+/// api + v2ray_api): control messages are small; anything
+/// past 1 MiB is a flood/bug, the stream is closed and
+/// counted instead of buffering unboundedly.
+pub(crate) const SERVICE_BODY_CAP: usize = 1024 * 1024;
+
+static SERVICE_BODY_OVERSIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[allow(dead_code)] // observability counter, read by tests/diagnostics
+pub(crate) fn service_body_oversized_count() -> u64 {
+    SERVICE_BODY_OVERSIZED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Append `chunk` to a raw request buffer under
+/// `SERVICE_BODY_CAP`. False = over cap (counted); the
+/// caller closes the stream without dispatching.
+pub(crate) fn service_body_push(raw: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    if raw.len().saturating_add(chunk.len()) > SERVICE_BODY_CAP {
+        SERVICE_BODY_OVERSIZED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    raw.extend_from_slice(chunk);
+    true
+}
+
 pub(crate) fn grpc_web_unframe(body: &[u8]) -> Option<Vec<u8>> {
     if body.len() < 5 {
         return None;
@@ -262,4 +287,19 @@ pub(crate) fn api_request_endpoint_tag(request: &[u8]) -> String {
     proto_wire::Reader::new(request)
         .string_field(1)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod body_cap_tests {
+    use super::*;
+
+    #[test]
+    fn service_body_cap_counts_oversized() {
+        let mut raw = Vec::new();
+        assert!(service_body_push(&mut raw, &vec![0; SERVICE_BODY_CAP]));
+        let before = service_body_oversized_count();
+        assert!(!service_body_push(&mut raw, &[1]));
+        assert_eq!(raw.len(), SERVICE_BODY_CAP, "oversized chunk not appended");
+        assert_eq!(service_body_oversized_count(), before + 1);
+    }
 }

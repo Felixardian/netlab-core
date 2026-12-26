@@ -98,7 +98,12 @@ pub(crate) async fn handle_api_h2_request(
     while let Some(chunk) = body.data().await {
         let Ok(chunk) = chunk else { break };
         let _ = body.flow_control().release_capacity(chunk.len());
-        raw.extend_from_slice(&chunk);
+        if !service_body_push(&mut raw, &chunk) {
+            // Over the 1 MiB raw-body cap: close the stream,
+            // never dispatch a truncated/oversized message.
+            respond.send_reset(h2::Reason::CANCEL);
+            return;
+        }
         // Server-streaming requests are one message; do not
         // wait for a half-close bidi clients never send.
         if raw.len() >= 5 {
@@ -155,7 +160,9 @@ pub(crate) async fn handle_api_h2_request(
                     match body.data().await {
                         Some(Ok(chunk)) => {
                             let _ = body.flow_control().release_capacity(chunk.len());
-                            buffer.extend_from_slice(&chunk);
+                            if !service_body_push(&mut buffer, &chunk) {
+                                return;
+                            }
                         }
                         _ => return,
                     }

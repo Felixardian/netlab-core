@@ -243,6 +243,14 @@ pub(crate) async fn http3_dial(
         .map_err(|e| msg(format!("http3 tls: {e}")))?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport_config = quinn::TransportConfig::default();
+    // Bounded baseline; QUICOptions below override.
+    quic::apply_bounded_windows(&mut transport_config);
+    transport_config.max_concurrent_bidi_streams(
+        quinn::VarInt::from_u64(quic::DEFAULT_MAX_CONCURRENT_STREAMS).unwrap(),
+    );
+    transport_config.max_concurrent_uni_streams(
+        quinn::VarInt::from_u64(quic::DEFAULT_MAX_CONCURRENT_STREAMS).unwrap(),
+    );
     // QUICOptions (http3_transport.go NewQUICConfig).
     let (stream_window, connection_window) = h3_receive_windows(client);
     if let Some(window) = stream_window {

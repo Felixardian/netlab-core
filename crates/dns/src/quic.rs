@@ -253,7 +253,15 @@ impl DnsRouter {
             .map_err(|e| msg(format!("dns quic tls: {e}")))?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
         let mut transport = quinn::TransportConfig::default();
+        ::quic::apply_bounded_windows(&mut transport);
+        transport.max_concurrent_bidi_streams(
+            quinn::VarInt::from_u64(::quic::DEFAULT_MAX_CONCURRENT_STREAMS).unwrap(),
+        );
+        transport.max_concurrent_uni_streams(
+            quinn::VarInt::from_u64(::quic::DEFAULT_MAX_CONCURRENT_STREAMS).unwrap(),
+        );
         transport.datagram_receive_buffer_size(Some(65_536));
+        transport.datagram_send_buffer_size(65_536);
         client_config.transport_config(Arc::new(transport));
         let bind: SocketAddr = if addr.is_ipv6() {
             "[::]:0".parse().unwrap()

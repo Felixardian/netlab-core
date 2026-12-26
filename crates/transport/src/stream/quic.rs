@@ -52,9 +52,18 @@ pub async fn quic_dial_connection(
     // DisablePathMTUDiscovery = !IsLinux && !IsWindows
     // (client.go/server.go); quinn enables MTU discovery
     // by default on every platform.
-    if !cfg!(any(target_os = "linux", target_os = "windows")) {
+    {
         let mut transport_config = quinn::TransportConfig::default();
-        transport_config.mtu_discovery_config(None);
+        quic::apply_bounded_windows(&mut transport_config);
+        transport_config.max_concurrent_bidi_streams(
+            quinn::VarInt::from_u64(quic::DEFAULT_MAX_CONCURRENT_STREAMS).unwrap(),
+        );
+        transport_config.max_concurrent_uni_streams(
+            quinn::VarInt::from_u64(quic::DEFAULT_MAX_CONCURRENT_STREAMS).unwrap(),
+        );
+        if !cfg!(any(target_os = "linux", target_os = "windows")) {
+            transport_config.mtu_discovery_config(None);
+        }
         client_config.transport_config(Arc::new(transport_config));
     }
     let bind: std::net::SocketAddr = if addr.is_ipv6() {

@@ -98,7 +98,7 @@
 
 use adapter::{NatBehavior, PacketConn, ReplySink};
 use common::{CoreError, UdpAddr};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -157,19 +157,50 @@ pub fn packet_timeout(
     }
 }
 
+/// Per-session sent-peer tracking cap (filtering state).
+/// One session spraying many destinations must not grow
+/// this without bound; oldest peers evict first (their
+/// replies then fail address-dependent filtering, the
+/// bounded tradeoff) and evictions are counted.
+pub const SENT_PEERS_MAX: usize = 1024;
+
 #[derive(Default)]
 struct SentPeers {
     addrs: HashSet<(String, u16)>,
+    addr_order: VecDeque<(String, u16)>,
     ips: HashSet<IpAddr>,
+    ip_order: VecDeque<IpAddr>,
     domain: bool,
+    evicted: u64,
 }
 
 impl SentPeers {
     fn record(&mut self, dst: &UdpAddr) {
-        self.addrs.insert((dst.host.clone(), dst.port));
+        let addr = (dst.host.clone(), dst.port);
+        if self.addrs.insert(addr.clone()) {
+            self.addr_order.push_back(addr);
+            while self.addrs.len() > SENT_PEERS_MAX {
+                let Some(oldest) = self.addr_order.pop_front() else {
+                    break;
+                };
+                if self.addrs.remove(&oldest) {
+                    self.evicted += 1;
+                }
+            }
+        }
         match dst.ip() {
             Some(ip) => {
-                self.ips.insert(ip);
+                if self.ips.insert(ip) {
+                    self.ip_order.push_back(ip);
+                    while self.ips.len() > SENT_PEERS_MAX {
+                        let Some(oldest) = self.ip_order.pop_front() else {
+                            break;
+                        };
+                        if self.ips.remove(&oldest) {
+                            self.evicted += 1;
+                        }
+                    }
+                }
             }
             None => self.domain = true,
         }
@@ -253,6 +284,11 @@ pub struct UdpNatStats {
     pub evicted_per_inbound_quota: u64,
     /// Ingress packets dropped by the byte budget below.
     pub budget_dropped: u64,
+    /// Session creations refused at the in-flight dial cap.
+    pub dial_dropped: u64,
+    /// Sent-peer entries evicted at the per-session cap
+    /// (summed over live sessions at snapshot time).
+    pub sent_peers_evicted: u64,
 }
 
 /// UDP ingress byte budget: payload bytes concurrently
@@ -280,14 +316,20 @@ pub struct UdpSessions {
     last_class_sweep: Mutex<Option<Instant>>,
     inflight_global: AtomicUsize,
     budget_dropped: AtomicU64,
+    /// Session creations (dials) currently in flight.
+    dial_inflight: AtomicUsize,
+    dial_dropped: AtomicU64,
     pressure_source: Mutex<Option<Arc<AtomicU8>>>,
 }
 
 /// RAII ingress-budget reservation; dropping releases the
-/// per-session and global bytes.
+/// bytes. `session: None` is the pre-dial global
+/// reservation (taken before session creation so a flood
+/// cannot mint dials/sessions ahead of the budget);
+/// `Some` additionally holds per-session bytes.
 struct BudgetGuard {
     sessions: Arc<UdpSessions>,
-    session: Arc<UdpSession>,
+    session: Option<Arc<UdpSession>>,
     bytes: usize,
 }
 
@@ -297,9 +339,9 @@ impl BudgetGuard {
     fn shrink_to(&mut self, bytes: usize) {
         if bytes < self.bytes {
             let release = self.bytes - bytes;
-            self.session
-                .inflight_bytes
-                .fetch_sub(release, Ordering::SeqCst);
+            if let Some(session) = &self.session {
+                session.inflight_bytes.fetch_sub(release, Ordering::SeqCst);
+            }
             self.sessions
                 .inflight_global
                 .fetch_sub(release, Ordering::SeqCst);
@@ -310,14 +352,48 @@ impl BudgetGuard {
 
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
-        self.session
-            .inflight_bytes
-            .fetch_sub(self.bytes, Ordering::SeqCst);
+        if let Some(session) = &self.session {
+            session
+                .inflight_bytes
+                .fetch_sub(self.bytes, Ordering::SeqCst);
+        }
         self.sessions
             .inflight_global
             .fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
+
+/// Per-session-only reservation paired with a pre-dial
+/// global `BudgetGuard` of the same byte count.
+struct SessionBudgetGuard {
+    session: Arc<UdpSession>,
+    bytes: usize,
+}
+
+impl SessionBudgetGuard {
+    fn shrink_to(&mut self, bytes: usize) {
+        if bytes < self.bytes {
+            self.session
+                .inflight_bytes
+                .fetch_sub(self.bytes - bytes, Ordering::SeqCst);
+            self.bytes = bytes;
+        }
+    }
+}
+
+impl Drop for SessionBudgetGuard {
+    fn drop(&mut self) {
+        self.session
+            .inflight_bytes
+            .fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// In-flight session-creation (dial) cap across all
+/// inbounds: first packets for distinct keys each dial;
+/// excess creations refuse (counted) instead of spawning
+/// unbounded dials behind a slow/blackhole outbound.
+pub const UDP_DIAL_INFLIGHT_MAX: usize = 512;
 
 /// Reserve up to `want` bytes against `limit`; returns the
 /// granted amount (0..=want) without ever letting the
@@ -407,6 +483,8 @@ impl UdpSessions {
             last_class_sweep: Mutex::new(None),
             inflight_global: AtomicUsize::new(0),
             budget_dropped: AtomicU64::new(0),
+            dial_inflight: AtomicUsize::new(0),
+            dial_dropped: AtomicU64::new(0),
             pressure_source: Mutex::new(None),
         }
     }
@@ -457,6 +535,14 @@ impl UdpSessions {
             evicted_lru: self.evicted_lru.load(Relaxed),
             evicted_per_inbound_quota: self.evicted_per_inbound_quota.load(Relaxed),
             budget_dropped: self.budget_dropped.load(Relaxed),
+            dial_dropped: self.dial_dropped.load(Relaxed),
+            sent_peers_evicted: self
+                .map
+                .lock()
+                .unwrap()
+                .values()
+                .map(|session| session.sent.lock().unwrap().evicted)
+                .sum(),
         }
     }
 
@@ -488,33 +574,38 @@ impl UdpSessions {
         }
     }
 
-    /// Reserve up to `want` ingress bytes for `session`;
-    /// the guard's granted amount may be smaller (batch
-    /// callers trim to whole packets, single-packet
-    /// callers drop when short).
-    fn reserve_budget(
-        self: &Arc<Self>,
-        session: &Arc<UdpSession>,
-        want: usize,
-    ) -> Option<BudgetGuard> {
-        let (session_limit, global_limit) = self.budget_limits();
-        let granted = reserve_bytes(&session.inflight_bytes, want, session_limit);
+    /// Reserve up to `want` global ingress bytes BEFORE
+    /// session creation/dial. Granted may be partial
+    /// (batch callers trim); single-packet callers require
+    /// the full payload.
+    fn reserve_global(self: &Arc<Self>, want: usize) -> Option<BudgetGuard> {
+        let (_, global_limit) = self.budget_limits();
+        let granted = reserve_bytes(&self.inflight_global, want, global_limit);
         if granted == 0 {
-            return None;
-        }
-        let global_granted = reserve_bytes(&self.inflight_global, granted, global_limit);
-        if global_granted < granted {
-            session
-                .inflight_bytes
-                .fetch_sub(granted - global_granted, Ordering::SeqCst);
-        }
-        if global_granted == 0 {
             return None;
         }
         Some(BudgetGuard {
             sessions: self.clone(),
+            session: None,
+            bytes: granted,
+        })
+    }
+
+    /// Reserve up to `want` per-session bytes (paired with
+    /// a pre-dial global reservation).
+    fn reserve_session(
+        &self,
+        session: &Arc<UdpSession>,
+        want: usize,
+    ) -> Option<SessionBudgetGuard> {
+        let (session_limit, _) = self.budget_limits();
+        let granted = reserve_bytes(&session.inflight_bytes, want, session_limit);
+        if granted == 0 {
+            return None;
+        }
+        Some(SessionBudgetGuard {
             session: session.clone(),
-            bytes: global_granted,
+            bytes: granted,
         })
     }
 
@@ -604,6 +695,17 @@ impl UdpSessions {
             self.budget_dropped.fetch_add(1, Ordering::SeqCst);
             return Ok(());
         }
+        // Reserve the global budget BEFORE session
+        // creation: previously the reservation happened
+        // after the dial, so a first-packet flood minted
+        // sessions/dials ahead of any budget accounting.
+        let Some(_global_budget) = self
+            .reserve_global(payload.len())
+            .filter(|guard| guard.bytes >= payload.len())
+        else {
+            self.budget_dropped.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        };
         // One retry on a fresh session when the acquired
         // session was closed/expired in the acquire->send
         // window (expiry boundary race): the first packet of
@@ -627,12 +729,12 @@ impl UdpSessions {
                 self.evict(&key, &session);
                 continue;
             }
-            // Byte budget: concurrent forwards for this
-            // session (per-packet spawns at the inbounds)
-            // share the per-session/global caps; a packet
-            // that cannot reserve its full payload drops.
+            // Per-session budget (global already reserved
+            // pre-dial above): concurrent forwards for this
+            // session share the cap; a packet that cannot
+            // reserve its full payload drops.
             let Some(_budget) = self
-                .reserve_budget(&session, payload.len())
+                .reserve_session(&session, payload.len())
                 .filter(|guard| guard.bytes >= payload.len())
             else {
                 self.budget_dropped.fetch_add(1, Ordering::SeqCst);
@@ -687,6 +789,14 @@ impl UdpSessions {
                 .fetch_add(packets.len() as u64, Ordering::SeqCst);
             return Ok(());
         }
+        // Pre-dial global reservation for the whole batch
+        // (partial grant trims the batch below, as before).
+        let batch_want: usize = packets.iter().map(|(_, payload)| payload.len()).sum();
+        let Some(mut global_budget) = self.reserve_global(batch_want) else {
+            self.budget_dropped
+                .fetch_add(packets.len() as u64, Ordering::SeqCst);
+            return Ok(());
+        };
         // Same expiry-boundary retry as `forward`, but only
         // when the session was already closed before the
         // batch send started: a failed batch may have sent
@@ -712,8 +822,8 @@ impl UdpSessions {
             // Byte budget: send only the whole-packet
             // prefix that fits the granted reservation;
             // the tail drops (counted), never queues.
-            let want: usize = packets.iter().map(|(_, payload)| payload.len()).sum();
-            let Some(mut budget) = self.reserve_budget(&session, want) else {
+            let want = global_budget.bytes;
+            let Some(mut budget) = self.reserve_session(&session, want) else {
                 self.budget_dropped
                     .fetch_add(packets.len() as u64, Ordering::SeqCst);
                 return Ok(());
@@ -737,6 +847,7 @@ impl UdpSessions {
                     .fetch_add((packets.len() - admitted) as u64, Ordering::SeqCst);
             }
             budget.shrink_to(admitted_bytes);
+            global_budget.shrink_to(admitted_bytes);
             let packets = &packets[..admitted];
             {
                 let mut sent = session.sent.lock().unwrap();
@@ -916,6 +1027,24 @@ impl UdpSessions {
                         session
                     }
                     None => {
+                        // In-flight dial cap: refuse new
+                        // session creation (counted) rather
+                        // than queueing unbounded dials.
+                        if self.dial_inflight.fetch_add(1, Ordering::SeqCst)
+                            >= UDP_DIAL_INFLIGHT_MAX
+                        {
+                            self.dial_inflight.fetch_sub(1, Ordering::SeqCst);
+                            self.dial_dropped.fetch_add(1, Ordering::SeqCst);
+                            drop(guard);
+                            return Err(common::msg("udp session dial admission limit reached"));
+                        }
+                        struct DialGuard<'a>(&'a AtomicUsize);
+                        impl Drop for DialGuard<'_> {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let _dial_guard = DialGuard(&self.dial_inflight);
                         let conn = match create().await {
                             Ok(conn) => Arc::new(conn),
                             Err(e) => {
@@ -1837,5 +1966,42 @@ mod tests {
         assert_eq!(sessions.count(), 1, "no session minted at zero budget");
         assert_eq!(sessions.stats().budget_dropped, 4);
         sessions.close_all();
+    }
+
+    #[test]
+    fn sent_peers_evicts_oldest_at_cap() {
+        let mut peers = SentPeers::default();
+        for i in 0..(SENT_PEERS_MAX + 5) {
+            peers.record(&UdpAddr::new(format!("10.{}.{}.1", i / 256, i % 256), 53));
+        }
+        assert_eq!(peers.addrs.len(), SENT_PEERS_MAX);
+        assert_eq!(peers.ips.len(), SENT_PEERS_MAX);
+        assert!(peers.evicted >= 10);
+        // Oldest evicted, newest retained.
+        assert!(!peers.allow(
+            &UdpAddr::new("10.0.0.1".to_string(), 53),
+            NatBehavior::AddressAndPortDependent
+        ));
+        let last = SENT_PEERS_MAX + 4;
+        assert!(peers.allow(
+            &UdpAddr::new(format!("10.{}.{}.1", last / 256, last % 256), 53),
+            NatBehavior::AddressAndPortDependent
+        ));
+    }
+
+    #[test]
+    fn global_budget_reserved_before_dial_and_released() {
+        let sessions = Arc::new(UdpSessions::new());
+        let guard = sessions
+            .reserve_global(UDP_GLOBAL_INGRESS_BUDGET)
+            .expect("full global budget reservable pre-dial");
+        assert_eq!(guard.bytes, UDP_GLOBAL_INGRESS_BUDGET);
+        assert!(
+            sessions.reserve_global(1).is_none(),
+            "no headroom while pre-dial reservation held"
+        );
+        drop(guard);
+        assert!(sessions.reserve_global(1).is_some(), "released on drop");
+        assert_eq!(UDP_DIAL_INFLIGHT_MAX, 512);
     }
 }

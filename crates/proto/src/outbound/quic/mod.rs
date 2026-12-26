@@ -245,6 +245,7 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
     }
     // Datagrams: tuic heartbeat / future UDP relay (official
     // EnableDatagrams).
+    t.send_window(quic::DEFAULT_STREAM_RECEIVE_WINDOW);
     t.datagram_receive_buffer_size(Some(65_536));
     t.datagram_send_buffer_size(65_536);
     t.max_concurrent_uni_streams(quinn::VarInt::from_u64(100).unwrap());

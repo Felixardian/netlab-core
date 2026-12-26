@@ -3,6 +3,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::service_runtime::service_body_push;
 
 impl ServiceManager {
     pub(crate) async fn start_v2ray_api(self: &Arc<Self>) -> Result<(), CoreError> {
@@ -46,10 +47,14 @@ impl ServiceManager {
             let path = request.uri().path().to_string();
             let mut body = request.into_body();
             let mut raw = Vec::new();
+            let mut oversized = false;
             while let Some(chunk) = body.data().await {
                 let chunk = chunk.map_err(|e| msg(format!("v2ray_api body: {e}")))?;
                 let _ = body.flow_control().release_capacity(chunk.len());
-                raw.extend_from_slice(&chunk);
+                if !service_body_push(&mut raw, &chunk) {
+                    oversized = true;
+                    break;
+                }
             }
             // gRPC frame: compressed flag + length + message.
             let message: &[u8] = if raw.len() >= 5 {
@@ -58,7 +63,13 @@ impl ServiceManager {
             } else {
                 &[]
             };
-            let (status, message_text, payload) = self.v2ray_api_dispatch(&path, message);
+            let (status, message_text, payload) = if oversized {
+                // 8 = RESOURCE_EXHAUSTED; stream closed after
+                // trailers, message never dispatched.
+                (8, Some("request body too large".to_string()), None)
+            } else {
+                self.v2ray_api_dispatch(&path, message)
+            };
             let response = http::Response::builder()
                 .status(200)
                 .header("content-type", "application/grpc")

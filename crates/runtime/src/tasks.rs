@@ -212,16 +212,29 @@ impl Drop for TaskGuard {
     }
 }
 
-/// Per-inbound UDP dispatch concurrency cap. Excess packets
-/// drop (counted) instead of queueing: UDP has no sender
-/// backpressure to apply, and an unbounded queue only moves
-/// the memory growth.
-pub struct UdpGate {
+/// Per-inbound UDP dispatch concurrency (packets being
+/// forwarded concurrently for one inbound).
+pub const UDP_PER_INBOUND_LIMIT: usize = 256;
+/// Engine-global UDP dispatch concurrency.
+pub const UDP_GLOBAL_LIMIT: usize = 1024;
+/// Per-inbound accepted-connection concurrency (TCP accept
+/// loops and QUIC servers). Deliberately generous: official
+/// sing-box has no accept cap, so this only stops unbounded
+/// task/memory growth under a connection flood, it must not
+/// change behaviour at plausible legitimate loads.
+pub const ACCEPT_PER_INBOUND_LIMIT: usize = 4096;
+/// Engine-global accepted-connection concurrency.
+pub const ACCEPT_GLOBAL_LIMIT: usize = 16384;
+
+/// Concurrency admission gate (UDP dispatch, connection
+/// accept). Excess work is refused (counted) instead of
+/// queueing: queueing only moves the memory growth.
+pub struct AdmissionGate {
     semaphore: Arc<tokio::sync::Semaphore>,
     dropped: AtomicU64,
 }
 
-impl UdpGate {
+impl AdmissionGate {
     pub fn new(limit: usize) -> Self {
         Self {
             semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
@@ -244,9 +257,9 @@ impl UdpGate {
     }
 }
 
-/// Held for the duration of one packet's forwarding; dropping
+/// Held for the duration of the admitted work; dropping
 /// releases both the per-inbound and global slots.
-pub struct UdpPermit {
+pub struct AdmissionPermit {
     _local: tokio::sync::OwnedSemaphorePermit,
     _global: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -257,7 +270,19 @@ pub struct UdpPermit {
 /// never after the engine generation closed (stop rejects
 /// new work). `None` = drop the packet; the drop is counted
 /// on the gate that refused it.
-pub fn udp_dispatch_permit(local: &Arc<UdpGate>) -> Option<UdpPermit> {
+pub fn udp_dispatch_permit(local: &Arc<AdmissionGate>) -> Option<AdmissionPermit> {
+    admission_permit(local, false)
+}
+
+/// Connection-accept admission: per-inbound slot plus a slot
+/// from the engine-global accept gate. `None` = refuse the
+/// connection (drop the stream / refuse the QUIC incoming);
+/// the refusal is counted on the gate that refused it.
+pub fn accept_permit(local: &Arc<AdmissionGate>) -> Option<AdmissionPermit> {
+    admission_permit(local, true)
+}
+
+fn admission_permit(local: &Arc<AdmissionGate>, accept: bool) -> Option<AdmissionPermit> {
     let scope = crate::scope::current_engine_scope();
     if let Some(scope) = &scope {
         if scope.tasks_closed() {
@@ -267,14 +292,20 @@ pub fn udp_dispatch_permit(local: &Arc<UdpGate>) -> Option<UdpPermit> {
     }
     let local_permit = local.try_acquire()?;
     let global_permit = match &scope {
+        Some(scope) if accept => Some(scope.accept_global_gate().try_acquire()?),
         Some(scope) => Some(scope.udp_global_gate().try_acquire()?),
         None => None,
     };
-    Some(UdpPermit {
+    Some(AdmissionPermit {
         _local: local_permit,
         _global: global_permit,
     })
 }
+
+/// Former name, kept for the UDP dispatch call sites.
+pub type UdpGate = AdmissionGate;
+/// Former name, kept for the UDP dispatch call sites.
+pub type UdpPermit = AdmissionPermit;
 
 #[cfg(test)]
 mod tests {
@@ -311,5 +342,18 @@ mod tests {
         assert_eq!(local.dropped(), 1);
         drop(permit);
         assert!(udp_dispatch_permit(&local).is_some(), "slot released");
+    }
+
+    #[tokio::test]
+    async fn accept_gate_caps_and_counts_refusals() {
+        let local = Arc::new(AdmissionGate::new(2));
+        let _a = accept_permit(&local).expect("first connection admitted");
+        let _b = accept_permit(&local).expect("second connection admitted");
+        assert!(accept_permit(&local).is_none(), "third over cap refused");
+        assert_eq!(local.dropped(), 1);
+        assert_eq!(ACCEPT_PER_INBOUND_LIMIT, 4096);
+        assert_eq!(ACCEPT_GLOBAL_LIMIT, 16384);
+        assert_eq!(UDP_PER_INBOUND_LIMIT, 256);
+        assert_eq!(UDP_GLOBAL_LIMIT, 1024);
     }
 }

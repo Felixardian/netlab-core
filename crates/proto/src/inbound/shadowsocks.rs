@@ -157,7 +157,7 @@ pub async fn serve_shadowsocks_udp_destinations(
     > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     // Per-packet task bound (unified UDP dispatch gate:
     // per-inbound + engine-global caps, counted drops).
-    let gate = Arc::new(runtime::UdpGate::new(256));
+    let gate = Arc::new(runtime::UdpGate::new(runtime::UDP_PER_INBOUND_LIMIT));
     let mut buf = vec![0u8; 65_536];
     loop {
         let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -293,7 +293,7 @@ pub async fn serve_shadowsocks_udp(
     // The forward task spawned per packet is bounded by
     // the unified UDP dispatch gate, as at the dynamic
     // entrance; the pump cap alone did not bound it.
-    let gate = Arc::new(runtime::UdpGate::new(256));
+    let gate = Arc::new(runtime::UdpGate::new(runtime::UDP_PER_INBOUND_LIMIT));
     let mut buf = vec![0u8; 65_536];
     loop {
         let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -376,7 +376,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
     // Unified UDP dispatch gate (per-inbound + global caps,
     // counted drops): per-packet tasks are bounded here as
     // at the tproxy/direct entrances.
-    let gate = Arc::new(runtime::UdpGate::new(256));
+    let gate = Arc::new(runtime::UdpGate::new(runtime::UDP_PER_INBOUND_LIMIT));
     let mut sessions: std::collections::HashMap<SocketAddr, std::time::Instant> =
         std::collections::HashMap::new();
     let mut packets_since_sweep: u32 = 0;

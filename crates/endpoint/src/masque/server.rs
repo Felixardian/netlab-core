@@ -218,7 +218,14 @@ pub async fn start_server(
         let sessions_tcp = sessions.clone();
         let assigned_tcp = assigned.clone();
         runtime::spawn_scoped(async move {
+            let gate = Arc::new(runtime::AdmissionGate::new(
+                runtime::ACCEPT_PER_INBOUND_LIMIT,
+            ));
             while let Ok((tcp, _)) = listener.accept().await {
+                let Some(permit) = runtime::accept_permit(&gate) else {
+                    drop(tcp);
+                    continue;
+                };
                 let tag = tag_tcp.clone();
                 let options = options_tcp.clone();
                 let addresses = addresses_tcp.clone();
@@ -227,6 +234,7 @@ pub async fn start_server(
                 let sessions = sessions_tcp.clone();
                 let assigned = assigned_tcp.clone();
                 runtime::spawn_scoped(async move {
+                    let _permit = permit;
                     let _ = serve_tcp_connection(
                         tag, options, addresses, tls_config, tcp, inner_tx, sessions, assigned,
                     )
@@ -237,7 +245,16 @@ pub async fn start_server(
     }
     if let Some(endpoint) = quic_endpoint {
         runtime::spawn_scoped(async move {
+            // Accept admission (4096/inbound + global
+            // 16384): excess QUIC incomings refused counted.
+            let gate = Arc::new(runtime::AdmissionGate::new(
+                runtime::ACCEPT_PER_INBOUND_LIMIT,
+            ));
             while let Some(incoming) = endpoint.accept().await {
+                let Some(permit) = runtime::accept_permit(&gate) else {
+                    incoming.refuse();
+                    continue;
+                };
                 let engine = engine.clone();
                 let tag = tag.clone();
                 let options = options.clone();
@@ -246,6 +263,7 @@ pub async fn start_server(
                 let sessions = sessions.clone();
                 let assigned = assigned.clone();
                 runtime::spawn_scoped(async move {
+                    let _permit = permit;
                     if let Err(e) = serve_connection(
                         engine, &tag, &options, &addresses, incoming, inner_tx, sessions, assigned,
                     )

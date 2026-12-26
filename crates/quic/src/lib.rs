@@ -39,3 +39,33 @@ pub mod quic;
 /// 8 MiB / 20 MiB client defaults.
 pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 6 * 1024 * 1024;
 pub const DEFAULT_CONNECTION_RECEIVE_WINDOW: u64 = 15 * 1024 * 1024;
+
+/// Apply the bounded flow-control baseline to a transport
+/// config: stream receive window, connection receive
+/// window and per-stream send buffer all explicit, so no
+/// endpoint inherits quinn's unbounded connection window
+/// or 10 MiB send buffer. Callers apply user-configured
+/// windows / protocol defaults (hysteria2 8/20 MiB) after
+/// this, overriding the baseline.
+pub fn apply_bounded_windows(transport: &mut quinn::TransportConfig) {
+    transport
+        .stream_receive_window(quinn::VarInt::from_u64(DEFAULT_STREAM_RECEIVE_WINDOW).unwrap());
+    transport.receive_window(quinn::VarInt::from_u64(DEFAULT_CONNECTION_RECEIVE_WINDOW).unwrap());
+    transport.send_window(DEFAULT_STREAM_RECEIVE_WINDOW);
+}
+
+/// Concurrent-stream baseline for endpoints with no
+/// protocol-specific value (quinn's own default, explicit).
+pub const DEFAULT_MAX_CONCURRENT_STREAMS: u64 = 100;
+
+#[cfg(test)]
+mod bounded_window_tests {
+    #[test]
+    fn baseline_is_6mib_stream_15mib_connection() {
+        assert_eq!(super::DEFAULT_STREAM_RECEIVE_WINDOW, 6 * 1024 * 1024);
+        assert_eq!(super::DEFAULT_CONNECTION_RECEIVE_WINDOW, 15 * 1024 * 1024);
+        // Constructing must not panic (VarInt range).
+        let mut transport = quinn::TransportConfig::default();
+        super::apply_bounded_windows(&mut transport);
+    }
+}

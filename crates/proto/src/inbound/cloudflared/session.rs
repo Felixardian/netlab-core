@@ -551,13 +551,18 @@ pub(super) async fn serve_quic_connection(
         .map_err(|e| ConnFailure::new(format!("quic tls config: {e}")))?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
+    quic::apply_bounded_windows(&mut transport);
     transport.max_idle_timeout(Some(
         quinn::IdleTimeout::try_from(Duration::from_secs(60)).unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
     transport.datagram_receive_buffer_size(Some(1024 * 1024));
     transport.datagram_send_buffer_size(1024 * 1024);
-    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(10_000));
+    // Edge opens one stream per proxied request; 1024 is
+    // ample concurrency and bounds per-connection state
+    // (was 10000 with quinn's unbounded receive window).
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024));
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(1024));
     client_config.transport_config(Arc::new(transport));
     let bind: SocketAddr = if edge_addr.is_ipv6() {
         "[::]:0".parse().unwrap()

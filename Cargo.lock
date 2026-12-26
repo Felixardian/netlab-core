@@ -5031,6 +5031,7 @@ dependencies = [
  "sing-box-net",
  "sing-box-option",
  "sing-box-platform",
+ "sing-box-quic",
  "sing-box-route",
  "sing-box-runtime",
  "sing-box-service",

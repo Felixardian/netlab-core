@@ -209,6 +209,14 @@ pub(super) fn transport_config(
     h3_congestion_control: &str,
 ) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
+    // Bounded baseline; user QUICOptions below override.
+    quic::apply_bounded_windows(&mut transport);
+    transport.max_concurrent_bidi_streams(
+        quinn::VarInt::from_u64(quic::DEFAULT_MAX_CONCURRENT_STREAMS).unwrap(),
+    );
+    transport.max_concurrent_uni_streams(
+        quinn::VarInt::from_u64(quic::DEFAULT_MAX_CONCURRENT_STREAMS).unwrap(),
+    );
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
     let idle = quic

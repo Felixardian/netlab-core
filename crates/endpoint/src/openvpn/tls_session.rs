@@ -172,13 +172,83 @@ pub(super) fn parse_push_reply(
 
 // ---- Control plane: demultiplex by key_id ----
 
+/// Reliable-control bounds (per key): reorder window ahead
+/// of `recv_expected`, unacked retransmit store, queued
+/// acks. A peer that never acks / floods far-future message
+/// ids must not grow these without limit.
+pub(super) const REORDER_WINDOW: u32 = 64;
+pub(super) const UNACKED_MAX_ENTRIES: usize = 128;
+pub(super) const UNACKED_MAX_BYTES: usize = 256 * 1024;
+pub(super) const PENDING_ACKS_MAX: usize = 128;
+/// Key states kept (current + renegotiation overlap); older
+/// states are evicted instead of accumulating per rekey.
+pub(super) const KEY_STATES_MAX: usize = 4;
+
+static OPENVPN_BOUND_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[allow(dead_code)] // observability counter, read by tests/diagnostics
+pub(super) fn openvpn_bound_drops() -> u64 {
+    OPENVPN_BOUND_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn count_bound_drop() {
+    OPENVPN_BOUND_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(super) struct KeyState {
     pub(super) send_message_id: u32,
     pub(super) recv_expected: u32,
     pub(super) reorder: HashMap<u32, Vec<u8>>,
     pub(super) pending_acks: Vec<u32>,
     pub(super) unacked: HashMap<u32, Vec<u8>>,
+    pub(super) unacked_bytes: usize,
     pub(super) control_write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+}
+
+impl KeyState {
+    /// Store an out-of-order payload only inside the reorder
+    /// window; far-future ids drop (counted), the sender's
+    /// retransmit re-offers them once the window advances.
+    pub(super) fn admit_reorder(&mut self, message_id: u32, payload: Vec<u8>) -> bool {
+        if message_id >= self.recv_expected.saturating_add(REORDER_WINDOW)
+            || self.reorder.len() >= REORDER_WINDOW as usize
+        {
+            count_bound_drop();
+            return false;
+        }
+        self.reorder.insert(message_id, payload);
+        true
+    }
+
+    pub(super) fn queue_ack(&mut self, message_id: u32) {
+        if self.pending_acks.len() >= PENDING_ACKS_MAX {
+            count_bound_drop();
+            return;
+        }
+        self.pending_acks.push(message_id);
+    }
+
+    /// Track a sent packet for retransmit. False = store
+    /// full (entries or bytes): the caller tears the key
+    /// session down rather than queueing reliable-control
+    /// data without bound behind a peer that never acks.
+    pub(super) fn track_unacked(&mut self, message_id: u32, wire: Vec<u8>) -> bool {
+        if self.unacked.len() >= UNACKED_MAX_ENTRIES
+            || self.unacked_bytes.saturating_add(wire.len()) > UNACKED_MAX_BYTES
+        {
+            count_bound_drop();
+            return false;
+        }
+        self.unacked_bytes += wire.len();
+        self.unacked.insert(message_id, wire);
+        true
+    }
+
+    pub(super) fn ack_received(&mut self, message_id: u32) {
+        if let Some(wire) = self.unacked.remove(&message_id) {
+            self.unacked_bytes = self.unacked_bytes.saturating_sub(wire.len());
+        }
+    }
 }
 
 pub(super) enum PlaneCmd {
@@ -202,6 +272,7 @@ pub(super) struct ControlPlane {
     pub(super) replay_counter: Arc<AtomicU32>,
     pub(super) epoch: u32,
     pub(super) states: HashMap<u8, KeyState>,
+    pub(super) state_order: std::collections::VecDeque<u8>,
     pub(super) seen_first: bool,
     pub(super) event_tx: mpsc::Sender<SessionEvent>,
     pub(super) tls_out_tx: mpsc::Sender<(u8, Vec<u8>)>,
@@ -232,6 +303,17 @@ impl ControlPlane {
         });
         let first = !self.seen_first;
         self.seen_first = true;
+        // Bound key-state accumulation across renegotiations:
+        // evict the oldest state(s) beyond the overlap cap.
+        while self.states.len() >= KEY_STATES_MAX {
+            let Some(oldest) = self.state_order.pop_front() else {
+                break;
+            };
+            if self.states.remove(&oldest).is_some() {
+                count_bound_drop();
+            }
+        }
+        self.state_order.push_back(key_id);
         self.states.insert(
             key_id,
             KeyState {
@@ -240,6 +322,7 @@ impl ControlPlane {
                 reorder: HashMap::new(),
                 pending_acks: Vec::new(),
                 unacked: HashMap::new(),
+                unacked_bytes: 0,
                 control_write,
             },
         );
@@ -268,7 +351,15 @@ impl ControlPlane {
             payload,
         };
         let wire = encode_control(&packet, &self.wrap, &self.replay_counter, self.epoch);
-        state.unacked.insert(message_id, wire.clone());
+        if !state.track_unacked(message_id, wire.clone()) {
+            // Unacked store full: peer is not acking. Tear
+            // this key session down (dropping control_write
+            // closes the TLS duplex) instead of buffering
+            // reliable-control data without bound.
+            self.states.remove(&key_id);
+            self.state_order.retain(|id| *id != key_id);
+            return;
+        }
         let _ = self.io_tx.send(wire).await;
     }
 
@@ -338,11 +429,11 @@ impl ControlPlane {
                         continue;
                     };
                     for ack in &control.acks {
-                        state.unacked.remove(ack);
+                        state.ack_received(*ack);
                     }
                     let mut deliver: Vec<Vec<u8>> = Vec::new();
                     if let Some(message_id) = control.message_id {
-                        state.pending_acks.push(message_id);
+                        state.queue_ack(message_id);
                         if message_id == state.recv_expected {
                             deliver.push(control.payload.clone());
                             state.recv_expected += 1;
@@ -354,7 +445,7 @@ impl ControlPlane {
                                 state.recv_expected += 1;
                             }
                         } else if message_id > state.recv_expected {
-                            state.reorder.insert(message_id, control.payload.clone());
+                            state.admit_reorder(message_id, control.payload.clone());
                         }
                     }
                     if let Some(state) = self.states.get_mut(&key_id) {
@@ -815,6 +906,7 @@ pub(super) async fn tls_handshake(
         replay_counter: Arc::new(AtomicU32::new(replay_seed)),
         epoch,
         states: HashMap::new(),
+        state_order: std::collections::VecDeque::new(),
         seen_first: false,
         event_tx,
         tls_out_tx,
@@ -1167,4 +1259,61 @@ pub(super) fn cipher_candidates(
         ];
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    fn make_state() -> KeyState {
+        let (_a, b) = tokio::io::duplex(1024);
+        let (_read, write) = tokio::io::split(b);
+        KeyState {
+            send_message_id: 0,
+            recv_expected: 10,
+            reorder: HashMap::new(),
+            pending_acks: Vec::new(),
+            unacked: HashMap::new(),
+            unacked_bytes: 0,
+            control_write: write,
+        }
+    }
+
+    #[test]
+    fn reorder_window_drops_far_future() {
+        let mut state = make_state();
+        let before = openvpn_bound_drops();
+        assert!(state.admit_reorder(10 + REORDER_WINDOW - 1, vec![1]));
+        assert!(!state.admit_reorder(10 + REORDER_WINDOW, vec![1]));
+        assert!(!state.admit_reorder(u32::MAX, vec![1]));
+        assert_eq!(state.reorder.len(), 1);
+        assert!(openvpn_bound_drops() >= before + 2);
+    }
+
+    #[test]
+    fn unacked_caps_entries_and_bytes() {
+        let mut state = make_state();
+        for id in 0..UNACKED_MAX_ENTRIES as u32 {
+            assert!(state.track_unacked(id, vec![0; 8]));
+        }
+        assert!(!state.track_unacked(9999, vec![0; 8]), "entry cap");
+        state.ack_received(0);
+        assert!(state.track_unacked(9999, vec![0; 8]), "ack frees a slot");
+        let mut state = make_state();
+        assert!(
+            !state.track_unacked(0, vec![0; UNACKED_MAX_BYTES + 1]),
+            "byte cap"
+        );
+        assert!(state.track_unacked(0, vec![0; UNACKED_MAX_BYTES]));
+        assert!(!state.track_unacked(1, vec![0; 1]));
+    }
+
+    #[test]
+    fn pending_acks_capped() {
+        let mut state = make_state();
+        for id in 0..(PENDING_ACKS_MAX as u32 + 10) {
+            state.queue_ack(id);
+        }
+        assert_eq!(state.pending_acks.len(), PENDING_ACKS_MAX);
+    }
 }
