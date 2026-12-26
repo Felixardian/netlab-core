@@ -4,7 +4,8 @@
 //! `protocol/ikev2/{endpoint,client,server}.go` (official
 //! delegates to sagernet/sing-ikev2). Wire protocol: RFC 7296
 //! (IKEv2), RFC 5282 (AES-GCM in IKEv2), RFC 4106 (AES-GCM ESP),
-//! RFC 3948 (UDP encapsulation), RFC 4753 (P-256 DH).
+//! RFC 3948 (UDP encapsulation), RFC 4753 (P-256 DH),
+//! RFC 7383 (IKE fragmentation).
 //!
 //! Implemented: IKE_SA_INIT (cookie + INVALID_KE_PAYLOAD retry,
 //! NAT-D, RFC 7427 SIGNATURE_HASH_ALGORITHMS), IKE_AUTH with
@@ -46,9 +47,13 @@
 //! wired into endpoints; detour transports cannot probe and
 //! do not initiate MOBIKE moves).
 //!
-//! Deviations: IKE fragmentation (RFC 7383) is unimplemented
-//! (ML-KEM INTERMEDIATE messages rely on IP fragmentation /
-//! TCP); ADDKE on IKE rekey (IKE_FOLLOWUP_KE) is not
+//! IKE fragmentation (RFC 7383) is negotiated in
+//! IKE_SA_INIT (not over TCP encapsulation) and applied to
+//! SK-protected messages over the §2.5.1 thresholds
+//! (576-byte IPv4 / 1280-byte IPv6 datagrams), covering
+//! certificate IKE_AUTH and ML-KEM INTERMEDIATE; PMTU
+//! probing (§2.5.2, OPTIONAL) is not implemented.
+//! Deviations: ADDKE on IKE rekey (IKE_FOLLOWUP_KE) is not
 //! offered/selected (rekey selects NONE); additional Child
 //! SAs are refused with NO_ADDITIONAL_SAS; no additional
 //! host addresses are announced (NO_ADDITIONAL_ADDRESSES;
@@ -577,6 +582,7 @@ mod tests {
             DH_CURVE25519,
             mobike,
             false,
+            false,
             policy,
             Duration::from_secs(3600),
             2,
@@ -595,6 +601,7 @@ mod tests {
             DH_CURVE25519,
             mobike,
             false,
+            false,
             policy,
             Duration::from_secs(3600),
             0,
@@ -602,6 +609,11 @@ mod tests {
             Instant::now(),
         );
         (a, b, a_addr, b_addr)
+    }
+
+    fn tagged(to_b: bool, out: Vec<Outgoing>) -> Vec<(bool, Outgoing)> {
+        assert!(!out.is_empty(), "exchange starts");
+        out.into_iter().map(|outgoing| (to_b, outgoing)).collect()
     }
 
     /// Shuttle outgoing IKE wires between the two cores until
@@ -643,16 +655,14 @@ mod tests {
         // In-flight packet on the old SA, delivered after rekey.
         let (_, old_wire_a) = a.esp_encrypt(&packet);
         // A initiates Child rekey (PFS).
-        let outgoing = a
-            .start_queued(
-                Queued::ChildRekey {
-                    group: None,
-                    use_pfs: true,
-                },
-                now,
-            )
-            .expect("child rekey starts");
-        shuttle(&mut a, &mut b, a_addr, b_addr, vec![(true, outgoing)], now);
+        let outgoing = a.start_queued(
+            Queued::ChildRekey {
+                group: None,
+                use_pfs: true,
+            },
+            now,
+        );
+        shuttle(&mut a, &mut b, a_addr, b_addr, tagged(true, outgoing), now);
         // New SPIs both sides, old retained inbound-only.
         assert_ne!(a.esp.spi_in, 100);
         assert_ne!(b.esp.spi_in, 200);
@@ -706,15 +716,13 @@ mod tests {
     async fn local_ike_rekey_loopback_inherits_child_and_deletes_old() {
         let (mut a, mut b, a_addr, b_addr) = session_pair(true);
         let now = Instant::now();
-        let outgoing = a
-            .start_queued(
-                Queued::IkeRekey {
-                    group: DH_CURVE25519,
-                },
-                now,
-            )
-            .expect("ike rekey starts");
-        shuttle(&mut a, &mut b, a_addr, b_addr, vec![(true, outgoing)], now);
+        let outgoing = a.start_queued(
+            Queued::IkeRekey {
+                group: DH_CURVE25519,
+            },
+            now,
+        );
+        shuttle(&mut a, &mut b, a_addr, b_addr, tagged(true, outgoing), now);
         assert_ne!((a.spi_i, a.spi_r), (111, 222));
         assert_eq!((a.spi_i, a.spi_r), (b.spi_i, b.spi_r));
         assert!(a.is_initiator && !b.is_initiator);
@@ -745,15 +753,13 @@ mod tests {
         );
         assert!(b.handle_ike(&stale, a_addr, now).is_empty());
         // Server-initiated IKE rekey flips roles back.
-        let outgoing = b
-            .start_queued(
-                Queued::IkeRekey {
-                    group: DH_CURVE25519,
-                },
-                now,
-            )
-            .expect("server ike rekey starts");
-        shuttle(&mut a, &mut b, a_addr, b_addr, vec![(false, outgoing)], now);
+        let outgoing = b.start_queued(
+            Queued::IkeRekey {
+                group: DH_CURVE25519,
+            },
+            now,
+        );
+        shuttle(&mut a, &mut b, a_addr, b_addr, tagged(false, outgoing), now);
         assert!(b.is_initiator && !a.is_initiator);
         assert_eq!((a.spi_i, a.spi_r), (b.spi_i, b.spi_r));
         let (_, wire) = b.esp_encrypt(&packet);
@@ -766,15 +772,13 @@ mod tests {
         let now = Instant::now();
         // Peer-initiated IKE rekey (strongSwan lifecycle
         // case): roles flip, current SA is the rekeyed one.
-        let outgoing = b
-            .start_queued(
-                Queued::IkeRekey {
-                    group: DH_CURVE25519,
-                },
-                now,
-            )
-            .expect("peer ike rekey starts");
-        shuttle(&mut a, &mut b, a_addr, b_addr, vec![(false, outgoing)], now);
+        let outgoing = b.start_queued(
+            Queued::IkeRekey {
+                group: DH_CURVE25519,
+            },
+            now,
+        );
+        shuttle(&mut a, &mut b, a_addr, b_addr, tagged(false, outgoing), now);
         assert!(b.is_initiator && !a.is_initiator);
         assert_ne!((a.spi_i, a.spi_r), (111, 222));
         assert!(!a.closed && !b.closed);
@@ -828,15 +832,13 @@ mod tests {
         let (mut a, mut b, a_addr, b_addr) = session_pair(true);
         let now = Instant::now();
         // No response: retransmissions exhaust, old SA kept.
-        let outgoing = a
-            .start_queued(
-                Queued::ChildRekey {
-                    group: None,
-                    use_pfs: true,
-                },
-                now,
-            )
-            .unwrap();
+        let outgoing = a.start_queued(
+            Queued::ChildRekey {
+                group: None,
+                use_pfs: true,
+            },
+            now,
+        );
         drop(outgoing);
         let mut at = now;
         for _ in 0..(MAX_RETRANSMITS + 2) {
@@ -851,16 +853,14 @@ mod tests {
         assert_eq!(b.esp_decrypt(&wire, a_addr).await.unwrap(), packet);
         // TEMPORARY_FAILURE response: same recovery.
         a.rekey_retry_at = None;
-        let outgoing = a
-            .start_queued(
-                Queued::ChildRekey {
-                    group: None,
-                    use_pfs: false,
-                },
-                now,
-            )
-            .unwrap();
-        let request = parse_message(&outgoing.wire[4..]).unwrap();
+        let outgoing = a.start_queued(
+            Queued::ChildRekey {
+                group: None,
+                use_pfs: false,
+            },
+            now,
+        );
+        let request = parse_message(&outgoing[0].wire[4..]).unwrap();
         let keys = derive_ike_keys(b"shared", b"nonce-i", b"nonce-r", 111, 222);
         let response = build_sk_message(
             111,
@@ -878,15 +878,13 @@ mod tests {
         assert!(a.rekey_retry_at.is_some());
         // INVALID_KE_PAYLOAD: immediate retry with named group.
         a.rekey_retry_at = None;
-        let outgoing = a
-            .start_queued(
-                Queued::IkeRekey {
-                    group: DH_CURVE25519,
-                },
-                now,
-            )
-            .unwrap();
-        let request = parse_message(&outgoing.wire[4..]).unwrap();
+        let outgoing = a.start_queued(
+            Queued::IkeRekey {
+                group: DH_CURVE25519,
+            },
+            now,
+        );
+        let request = parse_message(&outgoing[0].wire[4..]).unwrap();
         let response = build_sk_message(
             111,
             222,
@@ -919,24 +917,20 @@ mod tests {
     async fn simultaneous_child_rekey_collision_converges() {
         let (mut a, mut b, a_addr, b_addr) = session_pair(true);
         let now = Instant::now();
-        let out_a = a
-            .start_queued(
-                Queued::ChildRekey {
-                    group: None,
-                    use_pfs: false,
-                },
-                now,
-            )
-            .unwrap();
-        let out_b = b
-            .start_queued(
-                Queued::ChildRekey {
-                    group: None,
-                    use_pfs: false,
-                },
-                now,
-            )
-            .unwrap();
+        let out_a = a.start_queued(
+            Queued::ChildRekey {
+                group: None,
+                use_pfs: false,
+            },
+            now,
+        );
+        let out_b = b.start_queued(
+            Queued::ChildRekey {
+                group: None,
+                use_pfs: false,
+            },
+            now,
+        );
         // Cross in flight: each answers the other's rekey,
         // then nonce comparison deletes the redundant SA.
         shuttle(
@@ -944,7 +938,11 @@ mod tests {
             &mut b,
             a_addr,
             b_addr,
-            vec![(true, out_a), (false, out_b)],
+            {
+                let mut queue = tagged(true, out_a);
+                queue.extend(tagged(false, out_b));
+                queue
+            },
             now,
         );
         assert!(a.pending.is_none() && b.pending.is_none());
@@ -970,28 +968,24 @@ mod tests {
         // A rekeys IKE while B rekeys Child: B's request gets
         // TEMPORARY_FAILURE from A; A's IKE rekey completes;
         // B retries Child rekey on the new IKE SA.
-        let out_a = a
-            .start_queued(
-                Queued::IkeRekey {
-                    group: DH_CURVE25519,
-                },
-                now,
-            )
-            .unwrap();
-        let out_b = b
-            .start_queued(
-                Queued::ChildRekey {
-                    group: None,
-                    use_pfs: false,
-                },
-                now,
-            )
-            .unwrap();
+        let out_a = a.start_queued(
+            Queued::IkeRekey {
+                group: DH_CURVE25519,
+            },
+            now,
+        );
+        let out_b = b.start_queued(
+            Queued::ChildRekey {
+                group: None,
+                use_pfs: false,
+            },
+            now,
+        );
         // Requests cross before either response is delivered:
         // each side answers TEMPORARY_FAILURE (§2.25), both
         // keep their old SA and reschedule.
-        let replies_b = b.handle_ike(&out_a.wire[4..], a_addr, now);
-        let replies_a = a.handle_ike(&out_b.wire[4..], b_addr, now);
+        let replies_b = b.handle_ike(&out_a[0].wire[4..], a_addr, now);
+        let replies_a = a.handle_ike(&out_b[0].wire[4..], b_addr, now);
         for reply in replies_b {
             a.handle_ike(&reply.wire[4..], b_addr, now);
         }
@@ -1039,28 +1033,28 @@ mod tests {
     async fn simultaneous_ike_rekey_collision_converges() {
         let (mut a, mut b, a_addr, b_addr) = session_pair(true);
         let now = Instant::now();
-        let out_a = a
-            .start_queued(
-                Queued::IkeRekey {
-                    group: DH_CURVE25519,
-                },
-                now,
-            )
-            .unwrap();
-        let out_b = b
-            .start_queued(
-                Queued::IkeRekey {
-                    group: DH_CURVE25519,
-                },
-                now,
-            )
-            .unwrap();
+        let out_a = a.start_queued(
+            Queued::IkeRekey {
+                group: DH_CURVE25519,
+            },
+            now,
+        );
+        let out_b = b.start_queued(
+            Queued::IkeRekey {
+                group: DH_CURVE25519,
+            },
+            now,
+        );
         shuttle(
             &mut a,
             &mut b,
             a_addr,
             b_addr,
-            vec![(true, out_a), (false, out_b)],
+            {
+                let mut queue = tagged(true, out_a);
+                queue.extend(tagged(false, out_b));
+                queue
+            },
             now,
         );
         assert!(a.pending.is_none() && b.pending.is_none());
@@ -1516,5 +1510,315 @@ mod tests {
         let (n, _) = transport.recv(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"esp-bytes");
         server.await.unwrap();
+    }
+    // ---- IKE fragmentation (RFC 7383) ----
+
+    fn large_inner() -> Vec<IkePayload> {
+        vec![
+            IkePayload {
+                payload_type: PL_CERT,
+                body: (0..3000u32).map(|i| (i % 251) as u8).collect(),
+            },
+            notify_payload(NOTIFY_INITIAL_CONTACT, &[]),
+        ]
+    }
+
+    fn feed_wire(
+        reassembler: &mut FragmentReassembler,
+        wire: &[u8],
+        keys: &SkKeys,
+        now: Instant,
+    ) -> Option<Vec<IkePayload>> {
+        let message = parse_message(wire).unwrap();
+        let (number, total) = message_fragment(&message).unwrap();
+        let (first_inner, chunk) = decrypt_sk_content(&message, keys, PL_SKF).unwrap();
+        reassembler.feed(
+            FragKey::of(&message),
+            number,
+            total,
+            first_inner,
+            chunk,
+            now,
+        )
+    }
+
+    #[test]
+    fn fragmentation_roundtrip_gcm_and_cbc() {
+        assert_eq!(PL_SKF, 53);
+        assert_eq!(NOTIFY_FRAGMENTATION_SUPPORTED, 16430);
+        assert_eq!(fragment_max_message_len("192.0.2.1".parse().unwrap()), 544);
+        assert_eq!(
+            fragment_max_message_len("2001:db8::1".parse().unwrap()),
+            1228
+        );
+        for encr in [Encr::AesGcm256, Encr::AesCbc128, Encr::AesCbc256] {
+            let keys = derive_ike_keys_suite(b"shared", b"ni", b"nr", 111, 222, encr);
+            let inner = large_inner();
+            let mut iv = 100u64;
+            let wires = build_sk_messages(
+                111,
+                222,
+                EX_AUTH,
+                0x08,
+                1,
+                &keys.sk_ei,
+                &inner,
+                &mut iv,
+                Some(544),
+            );
+            assert!(wires.len() > 4, "{encr:?} fragments: {}", wires.len());
+            assert_eq!(iv, 100 + wires.len() as u64, "one IV per fragment");
+            for (index, wire) in wires.iter().enumerate() {
+                assert!(wire.len() <= 544, "{encr:?} fragment size {}", wire.len());
+                let message = parse_message(wire).unwrap();
+                assert_eq!(
+                    (
+                        message.spi_i,
+                        message.spi_r,
+                        message.exchange,
+                        message.message_id
+                    ),
+                    (111, 222, EX_AUTH, 1)
+                );
+                assert_eq!(wire[16], PL_SKF);
+                assert_eq!(
+                    message_fragment(&message),
+                    Some((index as u16 + 1, wires.len() as u16))
+                );
+                // Generic-header Next Payload: first inner
+                // type in fragment 1, zero afterwards.
+                assert_eq!(wire[28], if index == 0 { PL_CERT } else { 0 });
+            }
+            // Out-of-order delivery with a duplicate: only
+            // the completing fragment yields the inner set.
+            let now = Instant::now();
+            let mut reassembler = FragmentReassembler::default();
+            assert!(feed_wire(&mut reassembler, &wires[0], &keys.sk_ei, now).is_none());
+            assert!(feed_wire(&mut reassembler, &wires[0], &keys.sk_ei, now).is_none());
+            let mut completed = None;
+            for wire in wires[1..].iter().rev() {
+                completed = feed_wire(&mut reassembler, wire, &keys.sk_ei, now).or(completed);
+            }
+            let completed = completed.expect("reassembly completes");
+            assert_eq!(completed.len(), inner.len());
+            assert_eq!(completed[0].body, inner[0].body);
+            assert_eq!(completed[1].body, inner[1].body);
+            // Tampered ciphertext and tampered fragment
+            // counters both fail authentication (GCM AAD /
+            // CBC ICV cover the counters).
+            let mut tampered = wires[1].clone();
+            let last = tampered.len() - 20;
+            tampered[last] ^= 1;
+            let message = parse_message(&tampered).unwrap();
+            assert!(decrypt_sk_content(&message, &keys.sk_ei, PL_SKF).is_err());
+            let mut renumbered = wires[1].clone();
+            renumbered[33] = 9; // Fragment Number low byte
+            let message = parse_message(&renumbered).unwrap();
+            assert!(decrypt_sk_content(&message, &keys.sk_ei, PL_SKF).is_err());
+            // Small message stays a single SK payload even
+            // when fragmentation is available; a large one
+            // stays single when it is not negotiated.
+            let mut iv = 7u64;
+            let small = build_sk_messages(
+                111,
+                222,
+                EX_INFORMATIONAL,
+                0x08,
+                2,
+                &keys.sk_ei,
+                &[],
+                &mut iv,
+                Some(544),
+            );
+            assert_eq!(small.len(), 1);
+            assert_eq!(small[0][16], PL_SK);
+            let mut iv = 7u64;
+            let unfragmented = build_sk_messages(
+                111,
+                222,
+                EX_AUTH,
+                0x08,
+                1,
+                &keys.sk_ei,
+                &inner,
+                &mut iv,
+                None,
+            );
+            assert_eq!(unfragmented.len(), 1);
+            assert_eq!(unfragmented[0][16], PL_SK);
+        }
+    }
+
+    #[test]
+    fn fragmentation_reassembler_rules() {
+        let keys = derive_ike_keys(b"shared", b"ni", b"nr", 111, 222);
+        let inner = large_inner();
+        let now = Instant::now();
+        let key = FragKey {
+            spi_i: 111,
+            spi_r: 222,
+            exchange: EX_AUTH,
+            response: false,
+            message_id: 1,
+        };
+        let mut reassembler = FragmentReassembler::default();
+        // Invalid counters are silently discarded (§2.6).
+        for (number, total) in [(0, 3), (1, 0), (4, 3), (1, MAX_FRAGMENTS + 1)] {
+            assert!(reassembler
+                .feed(key, number, total, PL_CERT, vec![1], now)
+                .is_none());
+        }
+        // Non-zero Next Payload after fragment 1 is invalid.
+        assert!(reassembler.feed(key, 2, 3, PL_CERT, vec![1], now).is_none());
+        // A larger Total Fragments (newer PMTU probe set)
+        // restarts reassembly; a smaller one is discarded
+        // and the stored set survives.
+        let mut iv = 0u64;
+        let coarse = build_sk_messages(
+            111,
+            222,
+            EX_AUTH,
+            0x08,
+            1,
+            &keys.sk_ei,
+            &inner,
+            &mut iv,
+            Some(1228),
+        );
+        let mut iv = 100u64;
+        let fine = build_sk_messages(
+            111,
+            222,
+            EX_AUTH,
+            0x08,
+            1,
+            &keys.sk_ei,
+            &inner,
+            &mut iv,
+            Some(544),
+        );
+        assert!(fine.len() > coarse.len());
+        assert!(feed_wire(&mut reassembler, &coarse[0], &keys.sk_ei, now).is_none());
+        let mut completed = None;
+        for wire in &fine {
+            completed = feed_wire(&mut reassembler, wire, &keys.sk_ei, now).or(completed);
+        }
+        assert_eq!(completed.unwrap()[0].body, inner[0].body);
+        // Incomplete sets expire.
+        assert!(feed_wire(&mut reassembler, &fine[0], &keys.sk_ei, now).is_none());
+        let later = now + FRAGMENT_TIMEOUT + Duration::from_secs(1);
+        let mut completed = None;
+        for wire in &fine[1..] {
+            completed = feed_wire(&mut reassembler, wire, &keys.sk_ei, later).or(completed);
+        }
+        assert!(completed.is_none(), "expired set must not complete");
+        // Buffered-content cap drops the set (§5).
+        let mut reassembler = FragmentReassembler::default();
+        for number in 1..=66u16 {
+            assert!(reassembler
+                .feed(key, number, 256, 0, vec![0u8; 1000], now)
+                .is_none());
+        }
+        assert!(reassembler.is_empty(), "over-limit set dropped");
+    }
+
+    #[test]
+    fn fragmented_create_child_request_and_retransmission() {
+        let (mut a, mut b, a_addr, b_addr) = session_pair(true);
+        a.fragmentation = true;
+        b.fragmentation = true;
+        let now = Instant::now();
+        let keys = derive_ike_keys(b"shared", b"nonce-i", b"nonce-r", 111, 222);
+        let mut inner = child_rekey_request(300, None);
+        // REKEY_SA names the initiator's inbound SPI (100),
+        // which is the responder's outbound SPI.
+        inner[0] = notify_with_spi(3, NOTIFY_REKEY_SA, &100u32.to_be_bytes());
+        inner.push(IkePayload {
+            payload_type: PL_CERT,
+            body: vec![7u8; 2000],
+        });
+        let mut iv = 500u64;
+        let wires = build_sk_messages(
+            111,
+            222,
+            EX_CREATE_CHILD,
+            0x08,
+            7,
+            &keys.sk_ei,
+            &inner,
+            &mut iv,
+            Some(544),
+        );
+        assert!(wires.len() > 2);
+        // No response (and no SA change) until the set is
+        // complete; duplicates are ignored.
+        for wire in &wires[..wires.len() - 1] {
+            assert!(b.handle_ike(wire, a_addr, now).is_empty());
+        }
+        assert!(b.handle_ike(&wires[0], a_addr, now).is_empty());
+        assert_eq!(b.esp.spi_in, 200);
+        let response = b.handle_ike(wires.last().unwrap(), a_addr, now);
+        assert_eq!(response.len(), 1);
+        assert_ne!(b.esp.spi_in, 200);
+        assert_eq!(b.esp.spi_out, 300);
+        // Retransmitted fragment 1 resends the cached
+        // response; other fragments are ignored (§2.6.1).
+        assert!(b.handle_ike(&wires[1], a_addr, now).is_empty());
+        let resent = b.handle_ike(&wires[0], a_addr, now);
+        assert_eq!(resent.len(), 1);
+        assert_eq!(resent[0].wire, response[0].wire);
+        // Without negotiation the same fragments are dropped.
+        let (_a2, mut b2, _a2_addr, _b2_addr) = session_pair(true);
+        assert!(!b2.fragmentation);
+        for wire in &wires {
+            assert!(b2.handle_ike(wire, a_addr, now).is_empty());
+        }
+        assert_eq!(b2.esp.spi_in, 200);
+        let _ = (a, b_addr);
+    }
+
+    #[test]
+    fn fragmented_response_completes_pending() {
+        let (mut a, _b, _a_addr, b_addr) = session_pair(true);
+        a.fragmentation = true;
+        let now = Instant::now();
+        let outgoing = a.start_queued(
+            Queued::ChildRekey {
+                group: None,
+                use_pfs: false,
+            },
+            now,
+        );
+        assert_eq!(outgoing.len(), 1);
+        let message_id = a.pending.as_ref().unwrap().message_id;
+        let keys = derive_ike_keys(b"shared", b"nonce-i", b"nonce-r", 111, 222);
+        let inner = vec![
+            notify_payload(NOTIFY_TEMPORARY_FAILURE, &[]),
+            IkePayload {
+                payload_type: PL_CERT,
+                body: vec![9u8; 2000],
+            },
+        ];
+        let mut iv = 900u64;
+        let wires = build_sk_messages(
+            111,
+            222,
+            EX_CREATE_CHILD,
+            0x20,
+            message_id,
+            &keys.sk_er,
+            &inner,
+            &mut iv,
+            Some(544),
+        );
+        assert!(wires.len() > 2);
+        for wire in &wires[..wires.len() - 1] {
+            a.handle_ike(wire, b_addr, now);
+            assert!(a.pending.is_some(), "pending until reassembly completes");
+        }
+        a.handle_ike(wires.last().unwrap(), b_addr, now);
+        assert!(a.pending.is_none());
+        assert!(a.rekey_retry_at.is_some());
+        assert_eq!(a.esp.spi_in, 100, "old SA kept on TEMPORARY_FAILURE");
     }
 }

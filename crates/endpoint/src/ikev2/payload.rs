@@ -18,6 +18,7 @@ pub(super) const PL_TSR: u8 = 45;
 pub(super) const PL_SK: u8 = 46;
 pub(super) const PL_CP: u8 = 47;
 pub(super) const PL_EAP: u8 = 48;
+pub(super) const PL_SKF: u8 = 53; // RFC 7383 Encrypted Fragment
 
 pub(super) const EX_SA_INIT: u8 = 34;
 pub(super) const EX_AUTH: u8 = 35;
@@ -49,6 +50,7 @@ pub(super) const NOTIFY_COOKIE2: u16 = 16401;
 pub(super) const NOTIFY_UNACCEPTABLE_ADDRESSES: u16 = 16403;
 pub(super) const NOTIFY_USE_TRANSPORT_MODE: u16 = 16391;
 pub(super) const NOTIFY_INTERMEDIATE_SUPPORTED: u16 = 16438; // RFC 9242
+pub(super) const NOTIFY_FRAGMENTATION_SUPPORTED: u16 = 16430; // RFC 7383
 
 pub(super) const DH_CURVE25519: u16 = 31;
 pub(super) const DH_P256: u16 = 19;
@@ -166,9 +168,11 @@ pub(super) fn parse_message(data: &[u8]) -> Result<Message, CoreError> {
             body: data[offset + 4..offset + payload_length].to_vec(),
         });
         offset += payload_length;
-        if next == PL_SK {
-            // SK generic header next-payload names the first
-            // inner payload; SK itself is always last.
+        if next == PL_SK || next == PL_SKF {
+            // SK/SKF generic header next-payload names the
+            // first inner payload (SKF: fragment 1 only, 0 in
+            // later fragments, RFC 7383 §2.5); SK/SKF itself
+            // is always last.
             break;
         }
         next = following;

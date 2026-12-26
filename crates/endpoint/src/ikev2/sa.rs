@@ -220,169 +220,10 @@ pub(super) fn serialize_inner(inner: &[IkePayload]) -> Vec<u8> {
     plain
 }
 
-pub(super) fn sk_encrypt(
-    keys: &SkKeys,
-    header_prefix: &[u8],
-    inner: &[IkePayload],
-    iv_counter: u64,
-) -> IkePayload {
-    let mut plain = serialize_inner(inner);
-    match keys.encr {
-        Encr::AesGcm256 => {
-            plain.push(0); // pad length
-            let iv = iv_counter.to_be_bytes();
-            let mut nonce = [0u8; 12];
-            nonce[..4].copy_from_slice(&keys.key[32..36]);
-            nonce[4..].copy_from_slice(&iv);
-            let cipher = Aes256Gcm::new_from_slice(&keys.key[..32]).unwrap();
-            let sk_length = 4 + 8 + plain.len() + 16;
-            let mut aad = header_prefix.to_vec();
-            aad.push(inner.first().map(|p| p.payload_type).unwrap_or(0));
-            aad.push(0);
-            aad.extend_from_slice(&(sk_length as u16).to_be_bytes());
-            let ciphertext = cipher
-                .encrypt(
-                    Nonce::from_slice(&nonce),
-                    AeadPayload {
-                        msg: &plain,
-                        aad: &aad,
-                    },
-                )
-                .expect("aes-gcm encrypt");
-            let mut body = iv.to_vec();
-            body.extend_from_slice(&ciphertext);
-            IkePayload {
-                payload_type: PL_SK,
-                body,
-            }
-        }
-        Encr::AesCbc128 | Encr::AesCbc256 => {
-            // RFC 7296 §3.14: padding to a block multiple,
-            // last byte is the pad length (padding bytes
-            // themselves are arbitrary; zeros here).
-            let pad = (16 - ((plain.len() + 1) % 16)) % 16;
-            plain.extend(std::iter::repeat_n(0u8, pad));
-            plain.push(pad as u8);
-            let mut iv = [0u8; 16];
-            iv[8..].copy_from_slice(&iv_counter.to_be_bytes());
-            iv[..8].copy_from_slice(&(iv_counter ^ 0x9e37_79b9_7f4a_7c15).to_be_bytes());
-            let ciphertext = aes_cbc_encrypt(&keys.key, &iv, &plain);
-            let sk_length = 4 + 16 + ciphertext.len() + 16;
-            let mut signed = header_prefix.to_vec();
-            signed.push(inner.first().map(|p| p.payload_type).unwrap_or(0));
-            signed.push(0);
-            signed.extend_from_slice(&(sk_length as u16).to_be_bytes());
-            signed.extend_from_slice(&iv);
-            signed.extend_from_slice(&ciphertext);
-            let icv = hmac_sha256_128(&keys.auth, &[&signed]);
-            let mut body = iv.to_vec();
-            body.extend_from_slice(&ciphertext);
-            body.extend_from_slice(&icv);
-            IkePayload {
-                payload_type: PL_SK,
-                body,
-            }
-        }
-        Encr::None => unreachable!("AH suite has no IKE SK encryption"),
-    }
-}
-
-/// Build a full SK-protected message. `preceding` payloads before
-/// SK are not used by the subset (SK is the only payload).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_sk_message(
-    spi_i: u64,
-    spi_r: u64,
-    exchange: u8,
-    flags: u8,
-    message_id: u32,
-    keys: &SkKeys,
-    inner: &[IkePayload],
-    iv_counter: u64,
-) -> Vec<u8> {
-    let inner_len: usize = inner.iter().map(|p| p.body.len() + 4).sum();
-    let total = match keys.encr {
-        Encr::AesGcm256 => 28 + 4 + 8 + (inner_len + 1) + 16,
-        _ => {
-            let plain = inner_len + 1;
-            let padded = plain + ((16 - (plain % 16)) % 16);
-            28 + 4 + 16 + padded + 16
-        }
-    };
-    let mut header = Vec::new();
-    header.extend_from_slice(&spi_i.to_be_bytes());
-    header.extend_from_slice(&spi_r.to_be_bytes());
-    header.push(PL_SK);
-    header.push(0x20);
-    header.push(exchange);
-    header.push(flags);
-    header.extend_from_slice(&message_id.to_be_bytes());
-    header.extend_from_slice(&(total as u32).to_be_bytes());
-    let sk = sk_encrypt(keys, &header, inner, iv_counter);
-    let mut out = header;
-    out.push(inner.first().map(|p| p.payload_type).unwrap_or(0));
-    out.push(0);
-    out.extend_from_slice(&((sk.body.len() + 4) as u16).to_be_bytes());
-    out.extend_from_slice(&sk.body);
-    out
-}
-
-pub(super) fn sk_decrypt(message: &Message, keys: &SkKeys) -> Result<Vec<IkePayload>, CoreError> {
-    let sk_index = message
-        .payloads
-        .iter()
-        .position(|p| p.payload_type == PL_SK)
-        .ok_or_else(|| msg("ikev2: missing SK payload"))?;
-    let sk = &message.payloads[sk_index];
-    let mut offset = 28;
-    for payload in &message.payloads[..sk_index] {
-        offset += 4 + payload.body.len();
-    }
-    let first_inner = message.raw[offset];
-    let plain = match keys.encr {
-        Encr::AesGcm256 => {
-            if sk.body.len() < 8 + 16 + 1 {
-                return Err(msg("ikev2: SK payload too short"));
-            }
-            let aad = &message.raw[..offset + 4];
-            let iv = &sk.body[..8];
-            let mut nonce = [0u8; 12];
-            nonce[..4].copy_from_slice(&keys.key[32..36]);
-            nonce[4..].copy_from_slice(iv);
-            let cipher = Aes256Gcm::new_from_slice(&keys.key[..32]).unwrap();
-            cipher
-                .decrypt(
-                    Nonce::from_slice(&nonce),
-                    AeadPayload {
-                        msg: &sk.body[8..],
-                        aad,
-                    },
-                )
-                .map_err(|_| msg("ikev2: SK decryption failed"))?
-        }
-        Encr::AesCbc128 | Encr::AesCbc256 => {
-            if sk.body.len() < 16 + 16 + 16 {
-                return Err(msg("ikev2: SK payload too short"));
-            }
-            let (signed, icv) = message.raw.split_at(message.raw.len() - 16);
-            let expected = hmac_sha256_128(&keys.auth, &[signed]);
-            if expected != icv {
-                return Err(msg("ikev2: SK integrity check failed"));
-            }
-            let iv: [u8; 16] = sk.body[..16].try_into().unwrap();
-            aes_cbc_decrypt(&keys.key, &iv, &sk.body[16..sk.body.len() - 16])
-                .ok_or_else(|| msg("ikev2: SK decryption failed"))?
-        }
-        Encr::None => return Err(msg("ikev2: AH suite has no IKE SK encryption")),
-    };
-    if plain.is_empty() {
-        return Err(msg("ikev2: empty SK plaintext"));
-    }
-    let pad_length = *plain.last().unwrap() as usize;
-    if pad_length + 1 > plain.len() {
-        return Err(msg("ikev2: invalid SK padding"));
-    }
-    let inner_bytes = &plain[..plain.len() - pad_length - 1];
+pub(super) fn parse_inner_payloads(
+    first_inner: u8,
+    inner_bytes: &[u8],
+) -> Result<Vec<IkePayload>, CoreError> {
     let mut payloads = Vec::new();
     let mut next = first_inner;
     let mut inner_offset = 0;
@@ -407,6 +248,451 @@ pub(super) fn sk_decrypt(message: &Message, keys: &SkKeys) -> Result<Vec<IkePayl
         next = following;
     }
     Ok(payloads)
+}
+
+/// Encrypt one SK/SKF content chunk. `prefix` is every byte
+/// before the IV (IKE header + generic payload header, plus
+/// the SKF Fragment Number/Total Fragments fields for a
+/// fragment): it is the AES-GCM associated data (RFC 5282
+/// §5.1; for SKF the payload header ends after Total
+/// Fragments, matching strongSwan/libreswan, so the fragment
+/// counters are authenticated) and the head of the AES-CBC
+/// ICV input (RFC 7296 §3.14, whole message but the ICV).
+/// Returns IV || ciphertext || tag/ICV. Padding (with its
+/// Pad Length byte) is per chunk, as RFC 7383 §2.5 requires
+/// each fragment to be protected exactly like an SK payload.
+pub(super) fn encrypt_sk_chunk(
+    keys: &SkKeys,
+    prefix: &[u8],
+    chunk: &[u8],
+    iv_counter: u64,
+) -> Vec<u8> {
+    match keys.encr {
+        Encr::AesGcm256 => {
+            let mut plain = chunk.to_vec();
+            plain.push(0); // pad length
+            let iv = iv_counter.to_be_bytes();
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&keys.key[32..36]);
+            nonce[4..].copy_from_slice(&iv);
+            let cipher = Aes256Gcm::new_from_slice(&keys.key[..32]).unwrap();
+            let ciphertext = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    AeadPayload {
+                        msg: &plain,
+                        aad: prefix,
+                    },
+                )
+                .expect("aes-gcm encrypt");
+            let mut body = iv.to_vec();
+            body.extend_from_slice(&ciphertext);
+            body
+        }
+        Encr::AesCbc128 | Encr::AesCbc256 => {
+            // RFC 7296 §3.14: padding to a block multiple,
+            // last byte is the pad length (padding bytes
+            // themselves are arbitrary; zeros here).
+            let mut plain = chunk.to_vec();
+            let pad = (16 - ((plain.len() + 1) % 16)) % 16;
+            plain.extend(std::iter::repeat_n(0u8, pad));
+            plain.push(pad as u8);
+            let mut iv = [0u8; 16];
+            iv[8..].copy_from_slice(&iv_counter.to_be_bytes());
+            iv[..8].copy_from_slice(&(iv_counter ^ 0x9e37_79b9_7f4a_7c15).to_be_bytes());
+            let ciphertext = aes_cbc_encrypt(&keys.key, &iv, &plain);
+            let mut signed = prefix.to_vec();
+            signed.extend_from_slice(&iv);
+            signed.extend_from_slice(&ciphertext);
+            let icv = hmac_sha256_128(&keys.auth, &[&signed]);
+            let mut body = iv.to_vec();
+            body.extend_from_slice(&ciphertext);
+            body.extend_from_slice(&icv);
+            body
+        }
+        Encr::None => unreachable!("AH suite has no IKE SK encryption"),
+    }
+}
+
+/// Length of `encrypt_sk_chunk` output for a chunk.
+pub(super) fn sk_chunk_wire_len(encr: Encr, chunk_len: usize) -> usize {
+    match encr {
+        Encr::AesGcm256 => 8 + chunk_len + 1 + 16,
+        _ => {
+            let plain = chunk_len + 1;
+            16 + plain + ((16 - (plain % 16)) % 16) + 16
+        }
+    }
+}
+
+pub(super) fn sk_encrypt(
+    keys: &SkKeys,
+    header_prefix: &[u8],
+    inner: &[IkePayload],
+    iv_counter: u64,
+) -> IkePayload {
+    let plain = serialize_inner(inner);
+    let sk_length = 4 + sk_chunk_wire_len(keys.encr, plain.len());
+    let mut prefix = header_prefix.to_vec();
+    prefix.push(inner.first().map(|p| p.payload_type).unwrap_or(0));
+    prefix.push(0);
+    prefix.extend_from_slice(&(sk_length as u16).to_be_bytes());
+    IkePayload {
+        payload_type: PL_SK,
+        body: encrypt_sk_chunk(keys, &prefix, &plain, iv_counter),
+    }
+}
+
+/// Build a full SK-protected message. `preceding` payloads before
+/// SK are not used by the subset (SK is the only payload).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_sk_message(
+    spi_i: u64,
+    spi_r: u64,
+    exchange: u8,
+    flags: u8,
+    message_id: u32,
+    keys: &SkKeys,
+    inner: &[IkePayload],
+    iv_counter: u64,
+) -> Vec<u8> {
+    let inner_len: usize = inner.iter().map(|p| p.body.len() + 4).sum();
+    let total = 28 + 4 + sk_chunk_wire_len(keys.encr, inner_len);
+    let mut header = Vec::new();
+    header.extend_from_slice(&spi_i.to_be_bytes());
+    header.extend_from_slice(&spi_r.to_be_bytes());
+    header.push(PL_SK);
+    header.push(0x20);
+    header.push(exchange);
+    header.push(flags);
+    header.extend_from_slice(&message_id.to_be_bytes());
+    header.extend_from_slice(&(total as u32).to_be_bytes());
+    let sk = sk_encrypt(keys, &header, inner, iv_counter);
+    let mut out = header;
+    out.push(inner.first().map(|p| p.payload_type).unwrap_or(0));
+    out.push(0);
+    out.extend_from_slice(&((sk.body.len() + 4) as u16).to_be_bytes());
+    out.extend_from_slice(&sk.body);
+    out
+}
+
+// ---- IKE fragmentation (RFC 7383) ----
+//
+// Negotiation: IKEV2_FRAGMENTATION_SUPPORTED (16430) in the
+// IKE_SA_INIT request, echoed by the responder (§2.3);
+// fragmentation is used only when both sides signalled it
+// (§2.4) and only for SK-protected messages (IKE_SA_INIT
+// itself can never be fragmented, §2.2). The serialized
+// inner payloads are split as a binary blob regardless of
+// payload boundaries; each chunk travels in an SKF payload
+// (type 53) with its own IV/padding/ICV (§2.5). No
+// unprotected payloads precede SK in this subset, so the
+// §2.5.3 first-fragment rule is vacuous on send; on receive,
+// payloads preceding SKF are skipped like payloads preceding
+// SK. PMTU probing (§2.5.2, OPTIONAL) is not implemented:
+// the §2.5.1 recommended thresholds are used directly, and
+// a larger Total Fragments still restarts reassembly so a
+// probing peer interoperates.
+
+/// Largest IKE message (excluding the 4-byte non-ESP marker)
+/// sent unfragmented / per fragment, from the RFC 7383
+/// §2.5.1 recommended maximum IP datagram sizes (576 IPv4 /
+/// 1280 IPv6) minus IP + UDP + marker overhead.
+pub(super) fn fragment_max_message_len(peer: IpAddr) -> usize {
+    if peer.is_ipv6() {
+        1280 - 40 - 8 - 4
+    } else {
+        576 - 20 - 8 - 4
+    }
+}
+
+/// Inner-content bytes that fit in one SKF fragment message
+/// of at most `max_len` bytes.
+pub(super) fn fragment_chunk_capacity(encr: Encr, max_len: usize) -> usize {
+    // IKE header + SKF generic header + fragment fields.
+    let fixed = 28 + 4 + 4;
+    match encr {
+        Encr::AesGcm256 => max_len.saturating_sub(fixed + 8 + 1 + 16),
+        _ => {
+            // IV + ICV, then whole CBC blocks incl. Pad Length.
+            let blocks = max_len.saturating_sub(fixed + 16 + 16) / 16;
+            (blocks * 16).saturating_sub(1)
+        }
+    }
+}
+
+/// Build an SK-protected message, fragmenting it into SKF
+/// messages of at most `max_len` bytes when `max_len` is set
+/// (fragmentation negotiated) and the unfragmented message
+/// would exceed it. Each fragment consumes one IV counter
+/// value, so IVs never repeat under a key.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_sk_messages(
+    spi_i: u64,
+    spi_r: u64,
+    exchange: u8,
+    flags: u8,
+    message_id: u32,
+    keys: &SkKeys,
+    inner: &[IkePayload],
+    iv_counter: &mut u64,
+    max_len: Option<usize>,
+) -> Vec<Vec<u8>> {
+    let plain = serialize_inner(inner);
+    let unfragmented_len = 28 + 4 + sk_chunk_wire_len(keys.encr, plain.len());
+    let Some(max_len) = max_len.filter(|max| unfragmented_len > *max) else {
+        let wire = build_sk_message(
+            spi_i,
+            spi_r,
+            exchange,
+            flags,
+            message_id,
+            keys,
+            inner,
+            *iv_counter,
+        );
+        *iv_counter += 1;
+        return vec![wire];
+    };
+    let capacity = fragment_chunk_capacity(keys.encr, max_len).max(1);
+    let chunks: Vec<&[u8]> = plain.chunks(capacity).collect();
+    let total = chunks.len() as u16;
+    let first_inner = inner.first().map(|p| p.payload_type).unwrap_or(0);
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let number = index as u16 + 1;
+            let payload_len = 4 + 4 + sk_chunk_wire_len(keys.encr, chunk.len());
+            let mut prefix = Vec::new();
+            prefix.extend_from_slice(&spi_i.to_be_bytes());
+            prefix.extend_from_slice(&spi_r.to_be_bytes());
+            prefix.push(PL_SKF);
+            prefix.push(0x20);
+            prefix.push(exchange);
+            prefix.push(flags);
+            prefix.extend_from_slice(&message_id.to_be_bytes());
+            prefix.extend_from_slice(&((28 + payload_len) as u32).to_be_bytes());
+            // Generic header: Next Payload names the first
+            // inner payload in fragment 1, zero afterwards.
+            prefix.push(if number == 1 { first_inner } else { 0 });
+            prefix.push(0);
+            prefix.extend_from_slice(&(payload_len as u16).to_be_bytes());
+            prefix.extend_from_slice(&number.to_be_bytes());
+            prefix.extend_from_slice(&total.to_be_bytes());
+            let body = encrypt_sk_chunk(keys, &prefix, chunk, *iv_counter);
+            *iv_counter += 1;
+            prefix.extend_from_slice(&body);
+            prefix
+        })
+        .collect()
+}
+
+/// Decrypt the SK or SKF payload of a message, returning the
+/// generic-header Next Payload value and the content chunk
+/// with padding stripped. For SKF the caller reads the
+/// fragment counters via `message_fragment` first.
+pub(super) fn decrypt_sk_content(
+    message: &Message,
+    keys: &SkKeys,
+    payload_type: u8,
+) -> Result<(u8, Vec<u8>), CoreError> {
+    let index = message
+        .payloads
+        .iter()
+        .position(|p| p.payload_type == payload_type)
+        .ok_or_else(|| msg("ikev2: missing SK payload"))?;
+    let payload = &message.payloads[index];
+    let mut offset = 28;
+    for preceding in &message.payloads[..index] {
+        offset += 4 + preceding.body.len();
+    }
+    if offset + 4 + payload.body.len() != message.raw.len() {
+        return Err(msg("ikev2: trailing bytes after SK payload"));
+    }
+    let first_inner = message.raw[offset];
+    // SKF body starts with Fragment Number + Total Fragments,
+    // which are part of the authenticated prefix.
+    let prefix_len = if payload_type == PL_SKF { 8 } else { 4 };
+    if payload.body.len() < prefix_len - 4 {
+        return Err(msg("ikev2: SK payload too short"));
+    }
+    let body = &payload.body[prefix_len - 4..];
+    let plain = match keys.encr {
+        Encr::AesGcm256 => {
+            if body.len() < 8 + 16 + 1 {
+                return Err(msg("ikev2: SK payload too short"));
+            }
+            let aad = &message.raw[..offset + prefix_len];
+            let iv = &body[..8];
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&keys.key[32..36]);
+            nonce[4..].copy_from_slice(iv);
+            let cipher = Aes256Gcm::new_from_slice(&keys.key[..32]).unwrap();
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    AeadPayload {
+                        msg: &body[8..],
+                        aad,
+                    },
+                )
+                .map_err(|_| msg("ikev2: SK decryption failed"))?
+        }
+        Encr::AesCbc128 | Encr::AesCbc256 => {
+            if body.len() < 16 + 16 + 16 {
+                return Err(msg("ikev2: SK payload too short"));
+            }
+            let (signed, icv) = message.raw.split_at(message.raw.len() - 16);
+            let expected = hmac_sha256_128(&keys.auth, &[signed]);
+            if expected != icv {
+                return Err(msg("ikev2: SK integrity check failed"));
+            }
+            let iv: [u8; 16] = body[..16].try_into().unwrap();
+            aes_cbc_decrypt(&keys.key, &iv, &body[16..body.len() - 16])
+                .ok_or_else(|| msg("ikev2: SK decryption failed"))?
+        }
+        Encr::None => return Err(msg("ikev2: AH suite has no IKE SK encryption")),
+    };
+    if plain.is_empty() {
+        return Err(msg("ikev2: empty SK plaintext"));
+    }
+    let pad_length = *plain.last().unwrap() as usize;
+    if pad_length + 1 > plain.len() {
+        return Err(msg("ikev2: invalid SK padding"));
+    }
+    Ok((first_inner, plain[..plain.len() - pad_length - 1].to_vec()))
+}
+
+pub(super) fn sk_decrypt(message: &Message, keys: &SkKeys) -> Result<Vec<IkePayload>, CoreError> {
+    let (first_inner, inner_bytes) = decrypt_sk_content(message, keys, PL_SK)?;
+    parse_inner_payloads(first_inner, &inner_bytes)
+}
+
+/// (Fragment Number, Total Fragments) when the message
+/// carries an SKF payload, without decrypting it.
+pub(super) fn message_fragment(message: &Message) -> Option<(u16, u16)> {
+    let skf = message.payloads.iter().find(|p| p.payload_type == PL_SKF)?;
+    if skf.body.len() < 4 {
+        return Some((0, 0));
+    }
+    Some((
+        u16::from_be_bytes([skf.body[0], skf.body[1]]),
+        u16::from_be_bytes([skf.body[2], skf.body[3]]),
+    ))
+}
+
+/// Reassembly limits (RFC 7383 §5: buffered fragment content
+/// should stay below 64 KB; the fragment count cap also
+/// bounds per-set bookkeeping for tiny fragments).
+pub(super) const MAX_FRAGMENTS: u16 = 256;
+pub(super) const MAX_REASSEMBLED_LEN: usize = 64 * 1024;
+pub(super) const FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct FragKey {
+    pub(super) spi_i: u64,
+    pub(super) spi_r: u64,
+    pub(super) exchange: u8,
+    pub(super) response: bool,
+    pub(super) message_id: u32,
+}
+
+impl FragKey {
+    pub(super) fn of(message: &Message) -> Self {
+        Self {
+            spi_i: message.spi_i,
+            spi_r: message.spi_r,
+            exchange: message.exchange,
+            response: message.flags & 0x20 != 0,
+            message_id: message.message_id,
+        }
+    }
+}
+
+pub(super) struct FragSet {
+    total: u16,
+    first_inner: u8,
+    chunks: HashMap<u16, Vec<u8>>,
+    bytes: usize,
+    expires: Instant,
+}
+
+/// Collects authenticated SKF chunks (callers verify/decrypt
+/// each fragment before feeding it, RFC 7383 §2.6) and
+/// yields the reassembled inner payloads once a set is
+/// complete. Invalid, replayed, or over-limit fragments are
+/// silently discarded by returning `None`.
+#[derive(Default)]
+pub(super) struct FragmentReassembler {
+    sets: HashMap<FragKey, FragSet>,
+}
+
+impl FragmentReassembler {
+    pub(super) fn is_empty(&self) -> bool {
+        self.sets.is_empty()
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        self.sets.retain(|_, set| set.expires > now);
+    }
+
+    pub(super) fn feed(
+        &mut self,
+        key: FragKey,
+        number: u16,
+        total: u16,
+        first_inner: u8,
+        chunk: Vec<u8>,
+        now: Instant,
+    ) -> Option<Vec<IkePayload>> {
+        self.expire(now);
+        if number == 0 || total == 0 || number > total || total > MAX_FRAGMENTS {
+            return None;
+        }
+        // Next Payload is the first inner type in fragment 1
+        // and zero in every later fragment (§2.5).
+        if number > 1 && first_inner != 0 {
+            return None;
+        }
+        if let Some(set) = self.sets.get(&key) {
+            if total < set.total {
+                // Stale set from an earlier PMTU probe (§2.6).
+                return None;
+            }
+            if total > set.total {
+                // Newer probe set: restart reassembly (§2.6).
+                self.sets.remove(&key);
+            } else if set.chunks.contains_key(&number) {
+                return None; // replay (§2.6.1)
+            }
+        }
+        let set = self.sets.entry(key).or_insert_with(|| FragSet {
+            total,
+            first_inner: 0,
+            chunks: HashMap::new(),
+            bytes: 0,
+            expires: now + FRAGMENT_TIMEOUT,
+        });
+        if number == 1 {
+            set.first_inner = first_inner;
+        }
+        set.bytes += chunk.len();
+        if set.bytes > MAX_REASSEMBLED_LEN {
+            self.sets.remove(&key);
+            return None;
+        }
+        set.chunks.insert(number, chunk);
+        if set.chunks.len() < total as usize {
+            return None;
+        }
+        let set = self.sets.remove(&key).unwrap();
+        let mut inner_bytes = Vec::with_capacity(set.bytes);
+        for number in 1..=total {
+            inner_bytes.extend_from_slice(set.chunks.get(&number)?);
+        }
+        parse_inner_payloads(set.first_inner, &inner_bytes).ok()
+    }
 }
 
 // ---- Local rekey initiation + MOBIKE session core ----
@@ -515,6 +801,25 @@ pub(super) struct Outgoing {
     pub(super) wire: Vec<u8>,
 }
 
+/// Prefix each IKE message with the 4-byte non-ESP marker.
+pub(super) fn marker_wires(messages: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    messages
+        .into_iter()
+        .map(|message| {
+            let mut wire = vec![0, 0, 0, 0];
+            wire.extend_from_slice(&message);
+            wire
+        })
+        .collect()
+}
+
+pub(super) fn outgoings(dest: SocketAddr, wires: Vec<Vec<u8>>) -> Vec<Outgoing> {
+    wires
+        .into_iter()
+        .map(|wire| Outgoing { dest, wire })
+        .collect()
+}
+
 pub(super) enum PendingKind {
     ChildRekey {
         nonce_i: Vec<u8>,
@@ -568,7 +873,10 @@ pub(super) struct Pending {
     pub(super) spi_i: u64,
     pub(super) spi_r: u64,
     pub(super) dest: SocketAddr,
-    pub(super) wire: Vec<u8>,
+    /// Request datagrams (one, or every SKF fragment);
+    /// retransmission resends all of them (RFC 7383 §2.6.1:
+    /// fragments are not individually acknowledged).
+    pub(super) wires: Vec<Vec<u8>>,
     pub(super) retries: u8,
     pub(super) next_retry: Instant,
 }
@@ -714,6 +1022,11 @@ pub(super) struct IkeSession {
     pub(super) retained_ike: Vec<RetainedIke>,
     pub(super) dh_group: u16,
     pub(super) mobike: bool,
+    /// RFC 7383 fragmentation negotiated in IKE_SA_INIT and
+    /// usable on this transport (never over TCP encapsulation,
+    /// where the stream already carries large messages).
+    pub(super) fragmentation: bool,
+    pub(super) reassembler: FragmentReassembler,
     pub(super) nat_detected: bool,
     pub(super) peer_additional: Vec<IpAddr>,
     pub(super) policy: RekeyPolicy,
@@ -734,8 +1047,9 @@ pub(super) struct IkeSession {
     pub(super) mobike_retry: Option<(Instant, Option<SocketAddr>, Option<SocketAddr>)>,
     pub(super) observed_local: Option<SocketAddr>,
     pub(super) last_nat_dst_hash: Option<Vec<u8>>,
-    pub(super) last_create_child: Option<(u64, u64, u32, Vec<u8>)>,
-    pub(super) last_informational: Option<(u64, u64, u32, SocketAddr, Vec<u8>)>,
+    pub(super) last_create_child: Option<(u64, u64, u32, Vec<Vec<u8>>)>,
+    #[allow(clippy::type_complexity)]
+    pub(super) last_informational: Option<(u64, u64, u32, SocketAddr, Vec<Vec<u8>>)>,
     /// Shutdown Delete sent (or being sent): no new locally
     /// initiated exchanges; peer requests are still answered
     /// until the Delete ack closes the session.
@@ -756,6 +1070,7 @@ impl IkeSession {
         esp: Arc<EspSa>,
         dh_group: u16,
         mobike: bool,
+        fragmentation: bool,
         nat_detected: bool,
         policy: RekeyPolicy,
         dpd_interval: Duration,
@@ -776,6 +1091,8 @@ impl IkeSession {
             retained_ike: Vec::new(),
             dh_group,
             mobike,
+            fragmentation,
+            reassembler: FragmentReassembler::default(),
             nat_detected,
             peer_additional: Vec::new(),
             ike_deadline: jittered_deadline(now, policy.ike_lifetime),
@@ -824,6 +1141,11 @@ impl IkeSession {
         }
     }
 
+    /// Marker-prefixed datagrams for one request: a single
+    /// SK message, or every SKF fragment when fragmentation
+    /// was negotiated and the message exceeds the threshold
+    /// for the destination family.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn request_wire(
         &mut self,
         exchange: u8,
@@ -832,8 +1154,18 @@ impl IkeSession {
         spi_r: u64,
         keys: &IkeKeys,
         is_initiator: bool,
-    ) -> (u32, Vec<u8>) {
-        self.request_wire_with_id(exchange, inner, spi_i, spi_r, keys, is_initiator, None)
+        dest: SocketAddr,
+    ) -> (u32, Vec<Vec<u8>>) {
+        self.request_wire_with_id(
+            exchange,
+            inner,
+            spi_i,
+            spi_r,
+            keys,
+            is_initiator,
+            dest,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -845,8 +1177,9 @@ impl IkeSession {
         spi_r: u64,
         keys: &IkeKeys,
         is_initiator: bool,
+        dest: SocketAddr,
         explicit_message_id: Option<u32>,
-    ) -> (u32, Vec<u8>) {
+    ) -> (u32, Vec<Vec<u8>>) {
         let message_id = match explicit_message_id {
             Some(message_id) => message_id,
             None => {
@@ -856,20 +1189,22 @@ impl IkeSession {
             }
         };
         let flags = if is_initiator { 0x08 } else { 0 };
-        let message = build_sk_message(
+        let max_len = self
+            .fragmentation
+            .then(|| fragment_max_message_len(dest.ip()));
+        let send_key = self.send_key(keys, is_initiator).clone();
+        let messages = build_sk_messages(
             spi_i,
             spi_r,
             exchange,
             flags,
             message_id,
-            self.send_key(keys, is_initiator),
+            &send_key,
             inner,
-            self.iv_counter,
+            &mut self.iv_counter,
+            max_len,
         );
-        self.iv_counter += 1;
-        let mut wire = vec![0, 0, 0, 0];
-        wire.extend_from_slice(&message);
-        (message_id, wire)
+        (message_id, marker_wires(messages))
     }
 
     pub(super) fn response_wire(
@@ -878,22 +1213,25 @@ impl IkeSession {
         inner: &[IkePayload],
         keys: &IkeKeys,
         is_initiator: bool,
-    ) -> Vec<u8> {
+        dest: SocketAddr,
+    ) -> Vec<Vec<u8>> {
         let flags = 0x20 | if is_initiator { 0x08 } else { 0 };
-        let message = build_sk_message(
+        let max_len = self
+            .fragmentation
+            .then(|| fragment_max_message_len(dest.ip()));
+        let send_key = self.send_key(keys, is_initiator).clone();
+        let messages = build_sk_messages(
             request.spi_i,
             request.spi_r,
             request.exchange,
             flags,
             request.message_id,
-            self.send_key(keys, is_initiator),
+            &send_key,
             inner,
-            self.iv_counter,
+            &mut self.iv_counter,
+            max_len,
         );
-        self.iv_counter += 1;
-        let mut wire = vec![0, 0, 0, 0];
-        wire.extend_from_slice(&message);
-        wire
+        marker_wires(messages)
     }
 
     pub(super) fn enqueue(&mut self, queued: Queued, now: Instant, out: &mut Vec<Outgoing>) {
@@ -904,9 +1242,7 @@ impl IkeSession {
             return;
         }
         if self.pending.is_none() && self.queue.is_empty() {
-            if let Some(outgoing) = self.start_queued(queued, now) {
-                out.push(outgoing);
-            }
+            out.extend(self.start_queued(queued, now));
             return;
         }
         self.queue.push_back(queued);
@@ -934,13 +1270,15 @@ impl IkeSession {
         self.pending = None;
         let inner = vec![delete_payload(1, &[])];
         let keys = self.keys.clone();
-        let (message_id, wire) = self.request_wire(
+        let dest = self.peer;
+        let (message_id, wires) = self.request_wire(
             EX_INFORMATIONAL,
             &inner,
             self.spi_i,
             self.spi_r,
             &keys,
             self.is_initiator,
+            dest,
         );
         self.pending = Some(Pending {
             kind: PendingKind::DeleteCurrentIke,
@@ -949,17 +1287,14 @@ impl IkeSession {
             spi_i: self.spi_i,
             spi_r: self.spi_r,
             dest: self.peer,
-            wire: wire.clone(),
+            wires: wires.clone(),
             retries: 0,
             // Faster than the normal 1s first retransmit:
             // shutdown budgets are seconds, and a lost
             // Delete otherwise leaves the SA to DPD.
             next_retry: now + Duration::from_millis(500),
         });
-        vec![Outgoing {
-            dest: self.peer,
-            wire,
-        }]
+        outgoings(self.peer, wires)
     }
 
     pub(super) fn start_next(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
@@ -970,26 +1305,25 @@ impl IkeSession {
             let Some(queued) = self.queue.pop_front() else {
                 break;
             };
-            if let Some(outgoing) = self.start_queued(queued, now) {
-                out.push(outgoing);
-            }
+            out.extend(self.start_queued(queued, now));
         }
     }
 
-    pub(super) fn start_queued(&mut self, queued: Queued, now: Instant) -> Option<Outgoing> {
+    pub(super) fn start_queued(&mut self, queued: Queued, now: Instant) -> Vec<Outgoing> {
         match queued {
             Queued::ChildRekey { group, use_pfs } => self.start_child_rekey(now, group, use_pfs),
             Queued::IkeRekey { group } => self.start_ike_rekey(now, group),
             Queued::DeleteChild(spi_in) => {
                 let inner = vec![delete_payload(self.esp.protocol, &[spi_in])];
                 let keys = self.keys.clone();
-                let (message_id, wire) = self.request_wire(
+                let (message_id, wires) = self.request_wire(
                     EX_INFORMATIONAL,
                     &inner,
                     self.spi_i,
                     self.spi_r,
                     &keys,
                     self.is_initiator,
+                    self.peer,
                 );
                 self.pending = Some(Pending {
                     kind: PendingKind::DeleteChild,
@@ -998,25 +1332,23 @@ impl IkeSession {
                     spi_i: self.spi_i,
                     spi_r: self.spi_r,
                     dest: self.peer,
-                    wire: wire.clone(),
+                    wires: wires.clone(),
                     retries: 0,
                     next_retry: now + retry_delay(0),
                 });
-                Some(Outgoing {
-                    dest: self.peer,
-                    wire,
-                })
+                outgoings(self.peer, wires)
             }
             Queued::DeleteOldIke(retained_spi_i) => {
                 let inner = vec![delete_payload(1, &[])];
                 let keys = self.keys.clone();
-                let (message_id, wire) = self.request_wire(
+                let (message_id, wires) = self.request_wire(
                     EX_INFORMATIONAL,
                     &inner,
                     self.spi_i,
                     self.spi_r,
                     &keys,
                     self.is_initiator,
+                    self.peer,
                 );
                 self.pending = Some(Pending {
                     kind: PendingKind::DeleteOldIke { retained_spi_i },
@@ -1025,29 +1357,29 @@ impl IkeSession {
                     spi_i: self.spi_i,
                     spi_r: self.spi_r,
                     dest: self.peer,
-                    wire: wire.clone(),
+                    wires: wires.clone(),
                     retries: 0,
                     next_retry: now + retry_delay(0),
                 });
-                Some(Outgoing {
-                    dest: self.peer,
-                    wire,
-                })
+                outgoings(self.peer, wires)
             }
             Queued::DeleteRedundantIke(spi_i) => {
-                let retained = self.retained_ike.iter().find(|r| r.spi_i == spi_i)?;
+                let Some(retained) = self.retained_ike.iter().find(|r| r.spi_i == spi_i) else {
+                    return Vec::new();
+                };
                 let (spi_r, keys, is_initiator) =
                     (retained.spi_r, retained.keys.clone(), retained.is_initiator);
                 let inner = vec![delete_payload(1, &[])];
                 // First request on the redundant SA: its own
                 // message-id space starts at 0.
-                let (message_id, wire) = self.request_wire_with_id(
+                let (message_id, wires) = self.request_wire_with_id(
                     EX_INFORMATIONAL,
                     &inner,
                     spi_i,
                     spi_r,
                     &keys,
                     is_initiator,
+                    self.peer,
                     Some(0),
                 );
                 self.pending = Some(Pending {
@@ -1057,21 +1389,18 @@ impl IkeSession {
                     spi_i,
                     spi_r,
                     dest: self.peer,
-                    wire: wire.clone(),
+                    wires: wires.clone(),
                     retries: 0,
                     next_retry: now + retry_delay(0),
                 });
-                Some(Outgoing {
-                    dest: self.peer,
-                    wire,
-                })
+                outgoings(self.peer, wires)
             }
             Queued::UpdateAddresses {
                 new_peer,
                 new_local,
             } => {
                 if !self.mobike {
-                    return None;
+                    return Vec::new();
                 }
                 let dest = new_peer.unwrap_or(self.peer);
                 let local = new_local.unwrap_or(self.local_addr);
@@ -1084,13 +1413,14 @@ impl IkeSession {
                     notify_payload(NOTIFY_COOKIE2, &cookie2),
                 ];
                 let keys = self.keys.clone();
-                let (message_id, wire) = self.request_wire(
+                let (message_id, wires) = self.request_wire(
                     EX_INFORMATIONAL,
                     &inner,
                     self.spi_i,
                     self.spi_r,
                     &keys,
                     self.is_initiator,
+                    dest,
                 );
                 self.pending = Some(Pending {
                     kind: PendingKind::UpdateAddresses {
@@ -1103,11 +1433,11 @@ impl IkeSession {
                     spi_i: self.spi_i,
                     spi_r: self.spi_r,
                     dest,
-                    wire: wire.clone(),
+                    wires: wires.clone(),
                     retries: 0,
                     next_retry: now + retry_delay(0),
                 });
-                Some(Outgoing { dest, wire })
+                outgoings(dest, wires)
             }
             Queued::CookieProbe(candidate) => {
                 let cookie2 = random_bytes(16);
@@ -1117,13 +1447,14 @@ impl IkeSession {
                     nat_d_payload(NOTIFY_NAT_D_DST, self.spi_i, self.spi_r, candidate),
                 ];
                 let keys = self.keys.clone();
-                let (message_id, wire) = self.request_wire(
+                let (message_id, wires) = self.request_wire(
                     EX_INFORMATIONAL,
                     &inner,
                     self.spi_i,
                     self.spi_r,
                     &keys,
                     self.is_initiator,
+                    candidate,
                 );
                 self.pending = Some(Pending {
                     kind: PendingKind::CookieProbe { cookie2, candidate },
@@ -1132,18 +1463,15 @@ impl IkeSession {
                     spi_i: self.spi_i,
                     spi_r: self.spi_r,
                     dest: candidate,
-                    wire: wire.clone(),
+                    wires: wires.clone(),
                     retries: 0,
                     next_retry: now + retry_delay(0),
                 });
-                Some(Outgoing {
-                    dest: candidate,
-                    wire,
-                })
+                outgoings(candidate, wires)
             }
             Queued::AdditionalAddresses => {
                 if !self.mobike {
-                    return None;
+                    return Vec::new();
                 }
                 let cookie2 = random_bytes(16);
                 let inner = vec![
@@ -1151,13 +1479,14 @@ impl IkeSession {
                     notify_payload(NOTIFY_COOKIE2, &cookie2),
                 ];
                 let keys = self.keys.clone();
-                let (message_id, wire) = self.request_wire(
+                let (message_id, wires) = self.request_wire(
                     EX_INFORMATIONAL,
                     &inner,
                     self.spi_i,
                     self.spi_r,
                     &keys,
                     self.is_initiator,
+                    self.peer,
                 );
                 self.pending = Some(Pending {
                     kind: PendingKind::AdditionalAddresses { cookie2 },
@@ -1166,14 +1495,11 @@ impl IkeSession {
                     spi_i: self.spi_i,
                     spi_r: self.spi_r,
                     dest: self.peer,
-                    wire: wire.clone(),
+                    wires: wires.clone(),
                     retries: 0,
                     next_retry: now + retry_delay(0),
                 });
-                Some(Outgoing {
-                    dest: self.peer,
-                    wire,
-                })
+                outgoings(self.peer, wires)
             }
         }
     }
@@ -1183,14 +1509,17 @@ impl IkeSession {
         now: Instant,
         group: Option<u16>,
         use_pfs: bool,
-    ) -> Option<Outgoing> {
+    ) -> Vec<Outgoing> {
         let group = if use_pfs {
             Some(group.unwrap_or(self.dh_group))
         } else {
             None
         };
         let dh = match group {
-            Some(group) => Some(dh_generate(group).ok()?),
+            Some(group) => match dh_generate(group) {
+                Ok(dh) => Some(dh),
+                Err(_) => return Vec::new(),
+            },
             None => None,
         };
         let mut new_spi_in = random_u32();
@@ -1239,13 +1568,14 @@ impl IkeSession {
         inner.push(ts_payload(PL_TSI, &wildcard));
         inner.push(ts_payload(PL_TSR, &wildcard));
         let keys = self.keys.clone();
-        let (message_id, wire) = self.request_wire(
+        let (message_id, wires) = self.request_wire(
             EX_CREATE_CHILD,
             &inner,
             self.spi_i,
             self.spi_r,
             &keys,
             self.is_initiator,
+            self.peer,
         );
         self.pending = Some(Pending {
             kind: PendingKind::ChildRekey {
@@ -1260,18 +1590,17 @@ impl IkeSession {
             spi_i: self.spi_i,
             spi_r: self.spi_r,
             dest: self.peer,
-            wire: wire.clone(),
+            wires: wires.clone(),
             retries: 0,
             next_retry: now + retry_delay(0),
         });
-        Some(Outgoing {
-            dest: self.peer,
-            wire,
-        })
+        outgoings(self.peer, wires)
     }
 
-    pub(super) fn start_ike_rekey(&mut self, now: Instant, group: u16) -> Option<Outgoing> {
-        let dh = dh_generate(group).ok()?;
+    pub(super) fn start_ike_rekey(&mut self, now: Instant, group: u16) -> Vec<Outgoing> {
+        let Ok(dh) = dh_generate(group) else {
+            return Vec::new();
+        };
         let mut new_spi_i = random_u64();
         while new_spi_i == self.spi_i || self.retained_ike.iter().any(|r| r.spi_i == new_spi_i) {
             new_spi_i = random_u64();
@@ -1296,13 +1625,14 @@ impl IkeSession {
         ];
         let keys = self.keys.clone();
         let old_sk_d = keys.sk_d.clone();
-        let (message_id, wire) = self.request_wire(
+        let (message_id, wires) = self.request_wire(
             EX_CREATE_CHILD,
             &inner,
             self.spi_i,
             self.spi_r,
             &keys,
             self.is_initiator,
+            self.peer,
         );
         self.pending = Some(Pending {
             kind: PendingKind::IkeRekey {
@@ -1317,14 +1647,11 @@ impl IkeSession {
             spi_i: self.spi_i,
             spi_r: self.spi_r,
             dest: self.peer,
-            wire: wire.clone(),
+            wires: wires.clone(),
             retries: 0,
             next_retry: now + retry_delay(0),
         });
-        Some(Outgoing {
-            dest: self.peer,
-            wire,
-        })
+        outgoings(self.peer, wires)
     }
 
     /// Periodic work: retransmission, SA expiry, lifetime /
@@ -1336,6 +1663,7 @@ impl IkeSession {
         }
         self.old_esps.retain(|(_, expires)| *expires > now);
         self.retained_ike.retain(|r| r.expires > now);
+        self.reassembler.expire(now);
         if let Some((_, expires)) = self.pending_peer {
             if expires <= now {
                 self.pending_peer = None;
@@ -1346,10 +1674,7 @@ impl IkeSession {
                 if pending.retries < MAX_RETRANSMITS {
                     pending.retries += 1;
                     pending.next_retry = now + retry_delay(pending.retries);
-                    out.push(Outgoing {
-                        dest: pending.dest,
-                        wire: pending.wire.clone(),
-                    });
+                    out.extend(outgoings(pending.dest, pending.wires.clone()));
                     return out;
                 }
                 let pending = self.pending.take().unwrap();
@@ -1428,13 +1753,14 @@ impl IkeSession {
                 }
             }
             let keys = self.keys.clone();
-            let (message_id, wire) = self.request_wire(
+            let (message_id, wires) = self.request_wire(
                 EX_INFORMATIONAL,
                 &inner,
                 self.spi_i,
                 self.spi_r,
                 &keys,
                 self.is_initiator,
+                self.peer,
             );
             self.pending = Some(Pending {
                 kind: PendingKind::Dpd { cookie2 },
@@ -1443,14 +1769,11 @@ impl IkeSession {
                 spi_i: self.spi_i,
                 spi_r: self.spi_r,
                 dest: self.peer,
-                wire: wire.clone(),
+                wires: wires.clone(),
                 retries: 0,
                 next_retry: now + retry_delay(0),
             });
-            out.push(Outgoing {
-                dest: self.peer,
-                wire,
-            });
+            out.extend(outgoings(self.peer, wires));
         }
         out
     }
@@ -1565,7 +1888,41 @@ impl IkeSession {
         spi == self.esp.spi_in || self.old_esps.iter().any(|(esp, _)| esp.spi_in == spi)
     }
 
-    /// Handle one IKE message (marker already stripped).
+    /// Cached response datagrams for a retransmitted request
+    /// (same SA pair + message ID), if one was already sent.
+    pub(super) fn cached_response(
+        &self,
+        message: &Message,
+        src: SocketAddr,
+    ) -> Option<Vec<Vec<u8>>> {
+        match message.exchange {
+            EX_CREATE_CHILD => match &self.last_create_child {
+                Some((ci, cr, mid, cached))
+                    if (*ci, *cr, *mid) == (message.spi_i, message.spi_r, message.message_id) =>
+                {
+                    Some(cached.clone())
+                }
+                _ => None,
+            },
+            EX_INFORMATIONAL => match &self.last_informational {
+                Some((ci, cr, mid, cached_src, cached))
+                    if (*ci, *cr, *mid, *cached_src)
+                        == (message.spi_i, message.spi_r, message.message_id, src) =>
+                {
+                    Some(cached.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Handle one IKE message (marker already stripped). An
+    /// SKF fragment (RFC 7383) is authenticated/decrypted
+    /// individually and fed to the reassembler; only a
+    /// complete set is dispatched, exactly like the
+    /// unfragmented message. Incomplete sets produce no
+    /// response (fragments are not acknowledged).
     pub(super) fn handle_ike(
         &mut self,
         data: &[u8],
@@ -1579,11 +1936,24 @@ impl IkeSession {
         let Ok(message) = parse_message(data) else {
             return out;
         };
-        if message.flags & 0x20 != 0 {
-            self.handle_response(&message, src, now, &mut out);
+        if !matches!(message.exchange, EX_CREATE_CHILD | EX_INFORMATIONAL) {
             return out;
         }
-        // Request: current SA or a retained replaced SA.
+        let is_response = message.flags & 0x20 != 0;
+        if is_response {
+            // Only fragments of the outstanding request are
+            // worth reassembling; anything else is a replay
+            // or stray.
+            let matches_pending = self.pending.as_ref().is_some_and(|pending| {
+                pending.exchange == message.exchange
+                    && pending.message_id == message.message_id
+                    && (pending.spi_i, pending.spi_r) == (message.spi_i, message.spi_r)
+            });
+            if !matches_pending {
+                return out;
+            }
+        }
+        // Current SA or a retained replaced SA.
         let context = if (message.spi_i, message.spi_r) == (self.spi_i, self.spi_r) {
             Some((self.keys.clone(), self.is_initiator, true))
         } else {
@@ -1595,57 +1965,85 @@ impl IkeSession {
         let Some((keys, is_initiator, is_current)) = context else {
             return out;
         };
+        let inner = if let Some((number, total)) = message_fragment(&message) {
+            if !self.fragmentation {
+                // Fragmentation was not negotiated (§2.4):
+                // silently discard.
+                return out;
+            }
+            if number == 0 || total == 0 || number > total {
+                return out;
+            }
+            let Ok((first_inner, chunk)) =
+                decrypt_sk_content(&message, self.recv_key(&keys, is_initiator), PL_SKF)
+            else {
+                return out;
+            };
+            if !is_response {
+                if let Some(cached) = self.cached_response(&message, src) {
+                    // Retransmitted fragment of an already
+                    // processed request: only fragment 1
+                    // triggers response retransmission
+                    // (§2.6.1).
+                    if number == 1 {
+                        out.extend(outgoings(src, cached));
+                    }
+                    return out;
+                }
+            }
+            let Some(inner) = self.reassembler.feed(
+                FragKey::of(&message),
+                number,
+                total,
+                first_inner,
+                chunk,
+                now,
+            ) else {
+                return out;
+            };
+            inner
+        } else {
+            if !is_response {
+                if let Some(cached) = self.cached_response(&message, src) {
+                    out.extend(outgoings(src, cached));
+                    return out;
+                }
+            }
+            let Ok(inner) = sk_decrypt(&message, self.recv_key(&keys, is_initiator)) else {
+                return out;
+            };
+            inner
+        };
+        if is_response {
+            self.handle_response(&message, &inner, src, now, &mut out);
+            return out;
+        }
         match message.exchange {
             EX_CREATE_CHILD => {
-                if let Some((ci, cr, mid, cached)) = &self.last_create_child {
-                    if (*ci, *cr, *mid) == (message.spi_i, message.spi_r, message.message_id) {
-                        out.push(Outgoing {
-                            dest: src,
-                            wire: cached.clone(),
-                        });
-                        return out;
-                    }
-                }
-                let Ok(inner) = sk_decrypt(&message, self.recv_key(&keys, is_initiator)) else {
-                    return out;
-                };
                 if !is_current {
                     // Rekey request on an already-replaced IKE
                     // SA (lost-packet collision variant): ask
                     // the peer to retry on the surviving SA.
-                    let wire = self.response_wire(
+                    let wires = self.response_wire(
                         &message,
                         &[notify_payload(NOTIFY_TEMPORARY_FAILURE, &[])],
                         &keys,
                         is_initiator,
+                        src,
                     );
-                    out.push(Outgoing { dest: src, wire });
+                    out.extend(outgoings(src, wires));
                     return out;
                 }
                 self.handle_create_child_request(&message, &inner, src, now, &mut out);
             }
             EX_INFORMATIONAL => {
-                if let Some((ci, cr, mid, cached_src, cached)) = &self.last_informational {
-                    if (*ci, *cr, *mid, *cached_src)
-                        == (message.spi_i, message.spi_r, message.message_id, src)
-                    {
-                        out.push(Outgoing {
-                            dest: src,
-                            wire: cached.clone(),
-                        });
-                        return out;
-                    }
-                }
-                let Ok(inner) = sk_decrypt(&message, self.recv_key(&keys, is_initiator)) else {
-                    return out;
-                };
                 let deletes_retained = !is_current
                     && parse_deletes(&inner)
                         .iter()
                         .any(|(protocol, _)| *protocol == 1);
                 let response_inner =
                     self.handle_informational_request(&inner, src, is_current, now, &mut out);
-                let wire = self.response_wire(&message, &response_inner, &keys, is_initiator);
+                let wires = self.response_wire(&message, &response_inner, &keys, is_initiator, src);
                 if deletes_retained {
                     self.retained_ike
                         .retain(|r| (r.spi_i, r.spi_r) != (message.spi_i, message.spi_r));
@@ -1656,10 +2054,10 @@ impl IkeSession {
                         message.spi_r,
                         message.message_id,
                         src,
-                        wire.clone(),
+                        wires.clone(),
                     ));
                 }
-                out.push(Outgoing { dest: src, wire });
+                out.extend(outgoings(src, wires));
                 self.start_next(now, &mut out);
             }
             _ => {}
@@ -1711,13 +2109,14 @@ impl IkeSession {
         // by nonce comparison when our response arrives (§2.8).
         if let (Some(pending), Some(request)) = (pending_kind, request_kind) {
             if pending != request {
-                let wire = self.response_wire(
+                let wires = self.response_wire(
                     message,
                     &[notify_payload(NOTIFY_TEMPORARY_FAILURE, &[])],
                     &keys,
                     is_initiator,
+                    src,
                 );
-                out.push(Outgoing { dest: src, wire });
+                out.extend(outgoings(src, wires));
                 return;
             }
         }
@@ -1731,13 +2130,14 @@ impl IkeSession {
                     if old_spi != self.esp.spi_out
                         && self.old_esps.iter().any(|(esp, _)| esp.spi_out == old_spi)
                     {
-                        let wire = self.response_wire(
+                        let wires = self.response_wire(
                             message,
                             &[notify_payload(NOTIFY_TEMPORARY_FAILURE, &[])],
                             &keys,
                             is_initiator,
+                            src,
                         );
-                        out.push(Outgoing { dest: src, wire });
+                        out.extend(outgoings(src, wires));
                         return;
                     }
                 }
@@ -1769,14 +2169,14 @@ impl IkeSession {
             .find(|p| p.payload_type == PL_NONCE)
             .map(|p| p.body.clone())
             .unwrap_or_default();
-        let wire = self.response_wire(message, &response_inner, &keys, is_initiator);
+        let wires = self.response_wire(message, &response_inner, &keys, is_initiator, src);
         self.last_create_child = Some((
             message.spi_i,
             message.spi_r,
             message.message_id,
-            wire.clone(),
+            wires.clone(),
         ));
-        out.push(Outgoing { dest: src, wire });
+        out.extend(outgoings(src, wires));
         match apply {
             Some(CreateChildApply::Child(new_esp)) => {
                 let original = self.esp.clone();
@@ -1964,6 +2364,7 @@ impl IkeSession {
     pub(super) fn handle_response(
         &mut self,
         message: &Message,
+        inner: &[IkePayload],
         src: SocketAddr,
         now: Instant,
         out: &mut Vec<Outgoing>,
@@ -1977,23 +2378,6 @@ impl IkeSession {
         {
             return;
         }
-        // Decrypt with the SA the request was sent on (current
-        // or retained, e.g. IKE rekey response after a peer
-        // rekey swapped the current SA).
-        let context = if (message.spi_i, message.spi_r) == (self.spi_i, self.spi_r) {
-            Some((self.keys.clone(), self.is_initiator))
-        } else {
-            self.retained_ike
-                .iter()
-                .find(|r| (r.spi_i, r.spi_r) == (message.spi_i, message.spi_r))
-                .map(|r| (r.keys.clone(), r.is_initiator))
-        };
-        let Some((keys, is_initiator)) = context else {
-            return;
-        };
-        let Ok(inner) = sk_decrypt(message, self.recv_key(&keys, is_initiator)) else {
-            return;
-        };
         let pending = self.pending.take().unwrap();
         let _ = src;
         match pending.kind {
@@ -2004,14 +2388,14 @@ impl IkeSession {
                 dh,
                 group,
             } => self
-                .complete_child_rekey(&inner, nonce_i, new_spi_in, old_spi_in, dh, group, now, out),
+                .complete_child_rekey(inner, nonce_i, new_spi_in, old_spi_in, dh, group, now, out),
             PendingKind::IkeRekey {
                 nonce_i,
                 new_spi_i,
                 dh,
                 group,
                 old_sk_d,
-            } => self.complete_ike_rekey(&inner, nonce_i, new_spi_i, dh, group, old_sk_d, now, out),
+            } => self.complete_ike_rekey(inner, nonce_i, new_spi_i, dh, group, old_sk_d, now, out),
             PendingKind::DeleteChild => {
                 self.start_next(now, out);
             }
@@ -2033,9 +2417,9 @@ impl IkeSession {
                 new_peer,
                 new_local,
             } => {
-                let echoed = notify_data(&inner, NOTIFY_COOKIE2);
-                if error_notify(&inner).is_some()
-                    || has_notify(&inner, NOTIFY_UNACCEPTABLE_ADDRESSES)
+                let echoed = notify_data(inner, NOTIFY_COOKIE2);
+                if error_notify(inner).is_some()
+                    || has_notify(inner, NOTIFY_UNACCEPTABLE_ADDRESSES)
                     || echoed.as_deref() != Some(cookie2.as_slice())
                 {
                     // Unconfirmed: keep old addresses/session,
@@ -2053,7 +2437,7 @@ impl IkeSession {
                         self.local_addr = local;
                         self.observed_local = None;
                     }
-                    if let Some(hash) = notify_data(&inner, NOTIFY_NAT_D_DST) {
+                    if let Some(hash) = notify_data(inner, NOTIFY_NAT_D_DST) {
                         let expected = nat_d_payload(
                             NOTIFY_NAT_D_DST,
                             self.spi_i,
@@ -2065,14 +2449,14 @@ impl IkeSession {
                         self.nat_detected = hash != expected;
                         self.last_nat_dst_hash = Some(hash);
                     }
-                    if let Some(addresses) = parse_additional_addresses(&inner) {
+                    if let Some(addresses) = parse_additional_addresses(inner) {
                         self.peer_additional = addresses;
                     }
                 }
                 self.start_next(now, out);
             }
             PendingKind::CookieProbe { cookie2, candidate } => {
-                if notify_data(&inner, NOTIFY_COOKIE2).as_deref() == Some(cookie2.as_slice()) {
+                if notify_data(inner, NOTIFY_COOKIE2).as_deref() == Some(cookie2.as_slice()) {
                     // Return routability proven: move IKE+ESP.
                     self.peer = candidate;
                     if self.pending_peer.map(|(addr, _)| addr) == Some(candidate) {
@@ -2084,7 +2468,7 @@ impl IkeSession {
                 self.start_next(now, out);
             }
             PendingKind::AdditionalAddresses { cookie2 } => {
-                if notify_data(&inner, NOTIFY_COOKIE2).as_deref() != Some(cookie2.as_slice()) {
+                if notify_data(inner, NOTIFY_COOKIE2).as_deref() != Some(cookie2.as_slice()) {
                     self.start_next(now, out);
                     return;
                 }
@@ -2096,7 +2480,7 @@ impl IkeSession {
             }
             PendingKind::Dpd { cookie2 } => {
                 if let Some(cookie2) = cookie2 {
-                    if notify_data(&inner, NOTIFY_COOKIE2).as_deref() != Some(cookie2.as_slice()) {
+                    if notify_data(inner, NOTIFY_COOKIE2).as_deref() != Some(cookie2.as_slice()) {
                         self.start_next(now, out);
                         return;
                     }
@@ -2104,7 +2488,7 @@ impl IkeSession {
                 // NAT mapping change (RFC 4555 §3.8): the hash
                 // of our address as seen by the peer changed.
                 if self.mobike && self.original_initiator {
-                    if let Some(hash) = notify_data(&inner, NOTIFY_NAT_D_DST) {
+                    if let Some(hash) = notify_data(inner, NOTIFY_NAT_D_DST) {
                         let changed = self
                             .last_nat_dst_hash
                             .as_ref()
