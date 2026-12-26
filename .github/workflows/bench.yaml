@@ -1,5 +1,7 @@
 name: Bench
 on:
+  push:
+    branches: [merge/batches6-8-bench]
   workflow_dispatch:
     inputs:
       rounds:
@@ -56,13 +58,13 @@ jobs:
           mkdir -p bench-out
           python3 tools/bench/dataplane.py --ours target/release/sing-box \
             --official "$OFFICIAL_BIN" --output bench-out \
-            --rounds "${{ inputs.rounds }}" | tee bench-out/dataplane.log
+            --rounds "${{ inputs.rounds || 6 }}" | tee bench-out/dataplane.log
           cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: TUN direct comparison
         run: |
           sudo python3 tools/bench/tun.py --ours "$PWD/target/release/sing-box" \
             --official "$OFFICIAL_BIN" --output bench-out \
-            --rounds "${{ inputs.rounds }}" | tee bench-out/tun.log
+            --rounds "${{ inputs.rounds || 6 }}" | tee bench-out/tun.log
           echo "" >> "$GITHUB_STEP_SUMMARY"
           cat bench-out/tun-summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
