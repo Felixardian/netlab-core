@@ -271,13 +271,34 @@ pub(crate) const ROUTE_ACTION_KEYS: &[&str] = &[
     "route_only",
 ];
 
-fn parse_action(
-    obj: &serde_json::Map<String, Value>,
-    nested: bool,
-) -> Result<RuleAction, ConfigError> {
-    let action_name = get_str(obj, "action");
-    if nested && action_name.is_some() {
-        return Err(invalid("nested rule must not carry an action"));
+fn parse_action(obj: &serde_json::Map<String, Value>) -> Result<RuleAction, ConfigError> {
+    let action_name = get_str(obj, "action").filter(|s| !s.is_empty());
+    // option/rule_action.go decodes only the fields of the chosen
+    // variant. Reject mismatches even for false/zero field values.
+    let action = action_name.as_deref().unwrap_or("route");
+    for &key in ROUTE_ACTION_KEYS {
+        if key == "action" || !obj.contains_key(key) {
+            continue;
+        }
+        let allowed = match key {
+            "outbound" => matches!(action, "route" | "bypass"),
+            "method" | "no_drop" => action == "reject",
+            "sniffer" => action == "sniff",
+            "timeout" => matches!(action, "sniff" | "resolve"),
+            "server"
+            | "strategy"
+            | "disable_cache"
+            | "disable_optimistic_cache"
+            | "rewrite_ttl"
+            | "client_subnet"
+            | "route_only" => action == "resolve",
+            _ => matches!(action, "route" | "route-options" | "bypass"),
+        };
+        if !allowed {
+            return Err(invalid(format!(
+                "route rule action {action}: unknown field {key}"
+            )));
+        }
     }
     // RawRouteOptionsActionOptions (option/rule_action.go):
     // parsed for route/route-options/bypass, tls_spoof
@@ -482,6 +503,9 @@ fn parse_action(
 
 pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
     let obj = obj_of(v, "route rule")?;
+    if nested && ROUTE_ACTION_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return Err(invalid("rule action is not supported in nested rules"));
+    }
     let ty = get_str(obj, "type").unwrap_or_else(|| "default".into());
     match ty.as_str() {
         "logical" => {
@@ -545,7 +569,7 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
                 action: if nested {
                     RuleAction::default()
                 } else {
-                    parse_action(obj, nested)?
+                    parse_action(obj)?
                 },
             })
         }
@@ -558,7 +582,7 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
             let action = if nested {
                 RuleAction::default()
             } else {
-                parse_action(obj, nested)?
+                parse_action(obj)?
             };
             // Official DefaultRule.IsValid compares the whole
             // rule incl. action: action-only rules (sniff,

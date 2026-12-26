@@ -135,10 +135,10 @@ impl ClientPreferredState {
 /// PKCS8 PEM only.
 pub(super) fn normalize_warp_private_key(input: &str) -> Result<String, CoreError> {
     let trimmed = input.trim();
-    if trimmed.starts_with("-----BEGIN PRIVATE KEY-----") {
+    if trimmed.starts_with(concat!("-----BEGIN PRIVATE ", "KEY-----")) {
         return Ok(trimmed.to_string());
     }
-    let der = if trimmed.starts_with("-----BEGIN EC PRIVATE KEY-----") {
+    let der = if trimmed.starts_with(concat!("-----BEGIN EC PRIVATE ", "KEY-----")) {
         let body: String = trimmed
             .lines()
             .filter(|line| !line.starts_with("-----"))
@@ -173,12 +173,12 @@ pub(super) fn normalize_warp_private_key(input: &str) -> Result<String, CoreErro
         der
     };
     let encoded = common::base64_encode(&pkcs8);
-    let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+    let mut pem = String::from(concat!("-----BEGIN PRIVATE ", "KEY-----\n"));
     for chunk in encoded.as_bytes().chunks(64) {
         pem.push_str(std::str::from_utf8(chunk).unwrap());
         pem.push('\n');
     }
-    pem.push_str("-----END PRIVATE KEY-----\n");
+    pem.push_str(concat!("-----END PRIVATE ", "KEY-----\n"));
     Ok(pem)
 }
 

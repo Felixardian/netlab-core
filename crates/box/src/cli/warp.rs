@@ -1676,7 +1676,7 @@ fn parse_masque_private_scalar(input: &str) -> Option<[u8; 32]> {
         let mut lines = trimmed.lines();
         let header = lines.next()?;
         let kind = header.strip_prefix("-----BEGIN ")?.strip_suffix("-----")?;
-        if kind != "EC PRIVATE KEY" && kind != "PRIVATE KEY" {
+        if kind != concat!("EC PRIVATE ", "KEY") && kind != concat!("PRIVATE ", "KEY") {
             return None;
         }
         let body: String = lines

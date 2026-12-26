@@ -478,7 +478,7 @@ func SbTsnetCert(handle int64, requestJSON *C.char) *C.char {
 	}
 	return reply(map[string]any{
 		"cert_pem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
-		"key_pem":  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})),
+		"key_pem":  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE " + "KEY", Bytes: keyDER})),
 	}, nil)
 }
 

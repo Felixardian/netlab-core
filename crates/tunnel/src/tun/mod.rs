@@ -764,7 +764,7 @@ async fn dial_upstream(
             let tag2 = tag.to_string();
             runtime::spawn_scoped(async move {
                 if let Err(error) = engine2
-                    .handle_hijack_dns(Box::pin(server_side), &tag2)
+                    .handle_hijack_dns_for_flow(Box::pin(server_side), &target)
                     .await
                 {
                     engine2.log_tagged(
@@ -976,6 +976,9 @@ async fn system_accept_loop(
             let fd = stream.as_raw_fd();
             for (opt, value) in [
                 (libc::SO_KEEPALIVE, 1),
+                #[cfg(target_vendor = "apple")]
+                (libc::TCP_KEEPALIVE, 2 * 3600),
+                #[cfg(not(target_vendor = "apple"))]
                 (libc::TCP_KEEPIDLE, 2 * 3600),
                 (libc::TCP_KEEPINTVL, 75),
                 (libc::TCP_KEEPCNT, 9),
@@ -2081,9 +2084,21 @@ fn execute_outputs(
                     let _permit = permit;
                     let bound = engine.dns_hijack_timeout();
                     let question = dns_question_label(&query);
+                    let flow = Target {
+                        host: dst_ip.to_string(),
+                        port: dst_port,
+                        network: "udp".into(),
+                        inbound: tag.clone(),
+                        meta: common::TargetMeta {
+                            source_ip: Some(src_ip),
+                            source_port: Some(src_port),
+                            protocol: Some("dns".into()),
+                            ..Default::default()
+                        },
+                    };
                     let resp = match tokio::time::timeout(
                         bound,
-                        engine.dns_exchange_raw(&query, &tag),
+                        engine.dns_exchange_for_flow(&query, &flow),
                     )
                     .await
                     {

@@ -220,6 +220,16 @@ impl RouteManager {
     /// Match a target against a loaded rule-set
     /// (route/rule/rule_item_rule_set.go).
     pub fn rule_set_matches(&self, tag: &str, target: &Target, match_source: bool) -> bool {
+        self.rule_set_matches_groups(tag, target, match_source, Groups::default())
+    }
+
+    pub(super) fn rule_set_matches_groups(
+        &self,
+        tag: &str,
+        target: &Target,
+        match_source: bool,
+        groups: Groups,
+    ) -> bool {
         // P0 recursion guard: a headless rule may reference
         // another rule-set, and a cycle (A -> B -> A, or a
         // self-reference) recursed until stack overflow
@@ -264,9 +274,17 @@ impl RouteManager {
         let Some(rules) = rules else {
             return false;
         };
-        rules
-            .iter()
-            .any(|rule| self.headless_matches(rule, target, match_source))
+        // Only a single positive, non-nested default rule participates
+        // in group merging. Never combine disjoint alternatives.
+        if let [HeadlessRule::Default(c)] = rules.as_ref() {
+            if !c.invert && c.rule_set.is_empty() {
+                return self.match_with_groups(c, target, match_source, groups);
+            }
+        }
+        groups.done()
+            && rules
+                .iter()
+                .any(|rule| self.headless_matches(rule, target, match_source))
     }
 }
 

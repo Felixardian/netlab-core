@@ -1106,7 +1106,7 @@ fn ui_runtime_service_surface() {
           "outbounds": [{"type": "direct", "tag": "direct"}],
           "route": {"rules": [
             {"domain_suffix": ["example.com"], "action": "route", "outbound": "direct"}
-          ], "final": "direct"}
+          ], "final": "direct", "default_domain_resolver": "hosts"}
         }"#,
     );
     unsafe {

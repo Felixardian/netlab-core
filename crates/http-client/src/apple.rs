@@ -176,6 +176,14 @@ pub(crate) async fn apple_round_trip(
     target_os = "tvos",
     target_os = "visionos"
 ))]
+pub(crate) use darwin::apple_round_trip;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos"
+))]
 mod darwin {
     use super::*;
     use std::collections::HashMap;

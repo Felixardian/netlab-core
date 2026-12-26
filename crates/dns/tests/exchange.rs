@@ -1139,6 +1139,7 @@ async fn legacy_rdrc_intercepts_repeat_rejection() {
             "dns":{{"servers":[{},{}],"final":"final",
                     "rules":[{{"ip_cidr":["10.0.0.0/8"],"server":"x"}}]}},
             "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"default_domain_resolver":"final"}},
             "experimental":{{"cache_file":{{"enabled":true,"path":"{}",
                             "store_rdrc":true,"rdrc_timeout":"1h"}}}}}}"#,
         udp_server("x", x.port),

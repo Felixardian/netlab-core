@@ -225,6 +225,7 @@ pub struct ArmedDnsRule {
 /// Rule-walk state (dns/router.go dnsRuleWalkState).
 #[derive(Default)]
 pub struct DnsWalkState {
+    pub flow: Option<Arc<Target>>,
     pub entries: Vec<EvalEntry>,
     pub anon_id: Option<usize>,
     pub named_ids: HashMap<String, usize>,

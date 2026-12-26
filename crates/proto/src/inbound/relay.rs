@@ -318,7 +318,7 @@ where
             None => stream,
         };
         return engine
-            .handle_hijack_dns(prefixed(prefix, stream), &target.inbound)
+            .handle_hijack_dns_for_flow(prefixed(prefix, stream), &target)
             .await;
     }
     if decision.is_reject() {
@@ -327,10 +327,9 @@ where
         }
         return Err(msg("connection rejected by route rule"));
     }
-    plan.apply_override(&mut target);
     // Dial first, then protocol success reply (official: dial
     // result decides the reply).
-    let mut upstream = match engine.dial(&target).await {
+    let mut upstream = match engine.dial_planned(&target, plan).await {
         Ok(upstream) => upstream,
         Err(error) => {
             if let Some(reply) = reply_err.take() {
@@ -691,7 +690,7 @@ pub async fn forward_udp(
         // Hijack semantics: answer from the DNS layer or
         // SERVFAIL; never fall back to forwarding the query
         // upstream (that would leak past the hijack rule).
-        match engine.dns_exchange_raw(payload, inbound).await {
+        match engine.dns_exchange_for_flow(payload, &target).await {
             Ok(response) => sink.deliver(dst, &response).await,
             Err(error) => {
                 adapter::record_dns_hijack_failed();

@@ -21,6 +21,8 @@ pub struct Target {
 /// search yields nothing).
 #[derive(Debug, Clone, Default)]
 pub struct TargetMeta {
+    /// Family captured before route actions rewrite the destination.
+    pub original_ip_version: Option<u8>,
     pub source_ip: Option<IpAddr>,
     pub source_port: Option<u16>,
     pub auth_user: Option<String>,
@@ -156,6 +158,29 @@ pub struct HostEnvironment {
     pub host_interfaces: Vec<(String, String, Vec<IpAddr>)>,
     pub dns_servers: Vec<IpAddr>,
     pub dns_search_domains: Vec<String>,
+}
+
+impl Target {
+    /// route/route.go matchRule records IPVersion once, even when
+    /// subsequent actions replace an IP destination with a domain.
+    pub fn remember_ip_version(&mut self) {
+        if self.meta.original_ip_version.is_none() {
+            self.meta.original_ip_version = Some(match self.host.parse::<std::net::IpAddr>() {
+                Ok(ip) if ip.is_ipv4() => 4,
+                Ok(_) => 6,
+                Err(_) => 0,
+            });
+        }
+    }
+
+    pub fn override_host(&mut self, address: &str) {
+        self.remember_ip_version();
+        self.host.clear();
+        self.host.push_str(address);
+        self.meta.response_ips.clear();
+        self.meta.destination_ips.clear();
+        self.meta.route_only_destination_ips.clear();
+    }
 }
 
 impl TargetMeta {

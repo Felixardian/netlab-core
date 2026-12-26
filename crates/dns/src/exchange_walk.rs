@@ -80,7 +80,10 @@ impl DnsRouter {
         // rule drains pending race rules first (speculative
         // route/evaluate launches ahead of that drain), and
         // route-options accumulates query options.
-        let mut state = DnsWalkState::default();
+        let mut state = DnsWalkState {
+            flow: ctx.flow.clone(),
+            ..Default::default()
+        };
         let mut pending = OwnedQueryCtx::from_ctx(ctx);
         pending.strategy = strategy_override;
         let rules = &self.options.dns.rules;
@@ -350,7 +353,10 @@ impl DnsRouter {
                 idx += 1;
                 continue;
             }
-            let state = DnsWalkState::default();
+            let state = DnsWalkState {
+                flow: ctx.flow.clone(),
+                ..Default::default()
+            };
             if !self.dns_rule_matches_mode(
                 rule,
                 question,
@@ -391,8 +397,12 @@ impl DnsRouter {
                         let rule = rule.clone();
                         let question = question.clone();
                         let inbound = ctx.inbound.to_string();
+                        let flow = ctx.flow.clone();
                         sub.response_checker = Some(Arc::new(move |response: &Message| {
-                            let state = DnsWalkState::default();
+                            let state = DnsWalkState {
+                                flow: flow.clone(),
+                                ..Default::default()
+                            };
                             engine.dns_rule_matches_mode(
                                 &rule,
                                 &question,

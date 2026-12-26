@@ -359,6 +359,7 @@ impl ServiceManager {
         }
         let query = Message::query(0, &domain, qtype);
         let ctx = QueryCtx {
+            flow: None,
             inbound: "sbr-dashboard",
             server: (!server_tag.is_empty()).then_some(server_tag.as_str()),
             disable_cache: req_bool(&request, "disableCache"),

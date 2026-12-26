@@ -554,7 +554,7 @@ pub async fn hysteria1_listen_packet(
         packet_id: AtomicU32::new(0),
         udp_stream: false,
         rx: tokio::sync::Mutex::new(rx),
-        defrag: Mutex::new(HashMap::new()),
+        defrag: Mutex::default(),
         sessions: cache.udp_sessions.clone(),
     }))
 }

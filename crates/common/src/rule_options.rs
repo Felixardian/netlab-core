@@ -611,13 +611,9 @@ pub struct Conditions {
     pub domain_regex_compiled: Arc<[Option<regex::Regex>]>,
     pub process_path_regex_compiled: Arc<[Option<regex::Regex>]>,
     pub package_name_regex_compiled: Arc<[Option<regex::Regex>]>,
-    /// `domain_suffix` trimmed of leading dots and
-    /// lowercased (empty entries dropped: they never
-    /// matched). Cleared by `compact()` when the suffixes
-    /// fold into `domain_set`.
-    pub domain_suffix_lower: Arc<[String]>,
-    /// `domain_keyword` lowercased.
-    pub domain_keyword_lower: Arc<[String]>,
+    /// Route/DNS list matcher. Preserve the configured case and leading
+    /// dots. The original lists remain available for export and inspection.
+    pub domain_matcher: Option<DomainSet>,
     /// `adguard_domain` lines compiled to the succinct
     /// matcher (route/DNS rules keep the list form;
     /// headless rules fold it into `adguard_set`).
@@ -649,8 +645,7 @@ impl Conditions {
         self.domain_regex_compiled = Arc::from([]);
         self.process_path_regex_compiled = Arc::from([]);
         self.package_name_regex_compiled = Arc::from([]);
-        self.domain_suffix_lower = Arc::from([]);
-        self.domain_keyword_lower = Arc::from([]);
+        self.domain_matcher = None;
         self.adguard_compiled = None;
         self.source_port_ranges = Arc::from([]);
         self.port_ranges = Arc::from([]);
@@ -685,17 +680,8 @@ impl Conditions {
         self.domain_regex_compiled = compile(&self.domain_regex);
         self.process_path_regex_compiled = compile(&self.process_path_regex);
         self.package_name_regex_compiled = compile(&self.package_name_regex);
-        self.domain_suffix_lower = self
-            .domain_suffix
-            .iter()
-            .map(|suffix| suffix.trim_start_matches('.').to_ascii_lowercase())
-            .filter(|suffix| !suffix.is_empty())
-            .collect();
-        self.domain_keyword_lower = self
-            .domain_keyword
-            .iter()
-            .map(|keyword| keyword.to_ascii_lowercase())
-            .collect();
+        self.domain_matcher = (!self.domain.is_empty() || !self.domain_suffix.is_empty())
+            .then(|| DomainSet::from_domains(&self.domain, &self.domain_suffix));
         self.source_port_ranges = self
             .source_port_range
             .iter()
@@ -759,6 +745,19 @@ impl Conditions {
         format!("{probe:?}") != format!("{:?}", Conditions::default())
     }
     pub fn is_empty(&self) -> bool {
+        // Avoid cloning large configured lists and rendering their Debug
+        // representation merely to tell whether a condition is present.
+        if !self.domain.is_empty()
+            || !self.domain_suffix.is_empty()
+            || !self.domain_keyword.is_empty()
+            || !self.domain_regex.is_empty()
+            || !self.ip_cidr.is_empty()
+            || !self.source_ip_cidr.is_empty()
+            || self.domain_set.is_some()
+            || self.adguard_set.is_some()
+        {
+            return false;
+        }
         let mut empty = self.clone();
         empty.invert = false;
         empty.clear_precompiled();
@@ -1069,7 +1068,7 @@ impl Conditions {
 
     /// Everything except the compact storage above: the
     /// struct itself, condition list heap and the derived
-    /// precompiled forms (lowercased lists, port ranges,
+    /// precompiled forms (domain matchers, port ranges,
     /// canonical search domains, regex patterns). With
     /// `include_compact`, the compact storage is added
     /// (route/DNS rules, whose compact forms are not
@@ -1125,8 +1124,10 @@ impl Conditions {
             + arc_regex_slice_estimate(&self.domain_regex_compiled)
             + arc_regex_slice_estimate(&self.process_path_regex_compiled)
             + arc_regex_slice_estimate(&self.package_name_regex_compiled)
-            + arc_string_slice_estimate(&self.domain_suffix_lower)
-            + arc_string_slice_estimate(&self.domain_keyword_lower)
+            + self
+                .domain_matcher
+                .as_ref()
+                .map_or(0, DomainSet::memory_bytes)
             + self
                 .adguard_compiled
                 .as_ref()
@@ -1593,8 +1594,10 @@ mod precompile_tests {
         };
         c.precompile();
         assert!(c.precompiled);
-        assert_eq!(&*c.domain_suffix_lower, ["example.com"]);
-        assert_eq!(&*c.domain_keyword_lower, ["ads"]);
+        let matcher = c.domain_matcher.as_ref().unwrap();
+        // Only the input host is case-folded upstream.
+        assert!(!matcher.matches("www.example.com"));
+        assert_eq!(c.domain_keyword, ["Ads"]);
         assert!(c.domain_regex_compiled[0]
             .as_ref()
             .is_some_and(|re| re.is_match("www.example.com")));
@@ -1631,13 +1634,13 @@ mod precompile_tests {
             ..Default::default()
         };
         c.precompile();
-        assert_eq!(c.domain_suffix_lower.len(), 1);
+        assert!(c.domain_matcher.is_some());
         c.compact();
         // Suffix folded into the domain set (subdomains
         // only); the list-form lower cache must not keep
         // matching the root.
         assert!(c.domain_suffix.is_empty());
-        assert!(c.domain_suffix_lower.is_empty());
+        assert!(c.domain_matcher.is_none());
         let set = c.domain_set.as_ref().unwrap();
         assert!(set.matches("www.example.com"));
         assert!(!set.matches("example.com"));

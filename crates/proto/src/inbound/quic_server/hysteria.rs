@@ -11,7 +11,7 @@ use super::*;
 // UDP sessions, datagram UDP sessions with hold stream),
 // hysteria/protocol.go, hysteria/packet.go. Deviations: Brutal
 // congestion not ported (rates exchanged only, as client);
-// fragmented client UDP datagrams dropped (as hy2 server).
+// Session-scoped reassembly and MTU-aware replies are shared with hy2.
 
 pub struct Hy1ServerParams {
     pub users: Vec<common::NamedUser>,
@@ -139,6 +139,8 @@ pub(super) async fn hy1_connection(
         let auth_user = auth_user.clone();
         let udp_timeout = params.udp_timeout;
         runtime::spawn_scoped(async move {
+            let mut fragments = crate::outbound::quic::UdpReassembly::default();
+            let reply_id = Arc::new(std::sync::atomic::AtomicU16::new(1));
             while let Ok(datagram) = conn.read_datagram().await {
                 let Ok((session_id, message)) = crate::outbound::quic::hy1_udp_unpack(&datagram)
                 else {
@@ -147,23 +149,26 @@ pub(super) async fn hy1_connection(
                 if !sessions.lock().unwrap().contains(&session_id) {
                     continue;
                 }
-                if message.fragment_total > 1 {
-                    continue; // fragmented client UDP dropped (deviation)
-                }
+                let Some(message) = fragments.feed(session_id, message) else {
+                    continue;
+                };
+                let reply_id = reply_id.clone();
                 let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(16);
                 {
                     let conn = conn.clone();
                     runtime::spawn_scoped(async move {
                         while let Some((src, data)) = reply_rx.recv().await {
-                            let packet = crate::outbound::quic::hy1_udp_pack(
-                                session_id,
-                                message.packet_id,
-                                0,
-                                1,
-                                &src,
-                                &data,
-                            );
-                            let _ = conn.send_datagram(bytes::Bytes::from(packet));
+                            let packet_id =
+                                reply_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if send_udp_reply(&conn, &data, |id, total, part| {
+                                crate::outbound::quic::hy1_udp_pack(
+                                    session_id, packet_id, id, total, &src, part,
+                                )
+                            })
+                            .is_err()
+                            {
+                                break;
+                            }
                         }
                     });
                 }

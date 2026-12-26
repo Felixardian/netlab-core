@@ -384,7 +384,7 @@ async fn network_type_route_and_dns_split_wifi_cellular() {
       "route": {"rules": [
         {"network_type":"wifi","outbound":"direct"},
         {"network_type":"cellular","outbound":"block"}
-      ], "final": "block"}
+      ], "final": "block", "default_domain_resolver": "wifi-dns"}
     }"#;
     let engine = Engine::new(option::parse(json).unwrap());
     let addrs = engine.start_inbounds().await.unwrap();

@@ -62,7 +62,9 @@ impl RouteManager {
         // destination for later rules (route/route.go matchRule
         // metadata), not just the final dial.
         let mut target = self.host().with_host_environment(target);
+        target.remember_ip_version();
         let mut plan = RoutePlan {
+            groups: Vec::new(),
             decision: None,
             override_address: None,
             override_port: 0,
@@ -84,12 +86,7 @@ impl RouteManager {
             plan.options.merge(options);
             if let Some(address) = &options.override_address {
                 plan.override_address = Some(address.clone());
-                target.host = address.clone();
-                // applyRouteOptionsOverride: an override
-                // address drops resolved destination
-                // addresses (and the route-only flag).
-                target.meta.destination_ips.clear();
-                target.meta.route_only_destination_ips.clear();
+                target.override_host(address);
             }
             if options.override_port != 0 {
                 plan.override_port = options.override_port;

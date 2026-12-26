@@ -8,19 +8,27 @@ impl Engine {
     /// Dial `target` through the routed outbound. `via` forces a leaf tag
     /// (used for detour chains).
     pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
-        self.scoped(Box::pin(self.dial_entry(target))).await
+        self.scoped(Box::pin(self.dial_entry(target, None))).await
     }
 
-    async fn dial_entry(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
+    pub(crate) async fn dial_entry(
+        self: &Arc<Self>,
+        target: &Target,
+        mut planned: Option<adapter::RoutePlan>,
+    ) -> Result<BoxStream, CoreError> {
         // Routed inbound connection: external for interrupt
         // purposes (route/route.go). Nested dials inside an
         // existing scope keep that scope's classification.
         if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
-            return self.dial_routed(target).await;
+            return self.dial_routed(target, planned).await;
         }
-        let chain = Arc::new(Mutex::new((Vec::new(), true)));
+        let groups = planned
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.groups))
+            .unwrap_or_default();
+        let chain = Arc::new(Mutex::new((groups, true)));
         let stream = adapter::GROUP_CHAIN
-            .scope(chain.clone(), self.dial_routed(target))
+            .scope(chain.clone(), self.dial_routed(target, planned))
             .await?;
         let groups = chain.lock().unwrap().0.clone();
         Ok(self.wrap_group_stream(stream, &groups, true))
@@ -136,9 +144,10 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) async fn dial_routed(
+    async fn dial_routed(
         self: &Arc<Self>,
         target: &Target,
+        planned: Option<adapter::RoutePlan>,
     ) -> Result<BoxStream, CoreError> {
         // FakeIP reverse mapping: route/dial by domain (dns/router.go).
         // Batch 2 ownership: hold the durable lease for
@@ -170,8 +179,15 @@ impl Engine {
             target
         };
         let mut owned_target = target.clone();
-        let plan = self.route_async(&mut owned_target).await?;
-        plan.apply_override(&mut owned_target);
+        // The inbound already applied each action in order. Re-routing
+        // the new address/port here could select a different outbound.
+        let plan = if let Some(plan) = planned {
+            self.route
+                .promote_route_only_addresses(&mut owned_target, &plan);
+            plan
+        } else {
+            self.route_async(&mut owned_target).await?
+        };
         let target = &owned_target;
         match plan
             .decision

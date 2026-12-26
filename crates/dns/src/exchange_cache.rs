@@ -190,6 +190,7 @@ impl DnsRouter {
                     return;
                 };
                 let refresh_ctx = QueryCtx {
+                    flow: None,
                     inbound: &inbound,
                     server: None,
                     disable_cache: false,

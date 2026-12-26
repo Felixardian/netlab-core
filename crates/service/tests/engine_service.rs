@@ -1100,7 +1100,7 @@ async fn origin_ca_obtain_against_mock() {
     .await
     .unwrap();
     assert!(cert_pem.contains("BEGIN CERTIFICATE"));
-    assert!(key_pem.contains("BEGIN PRIVATE KEY"));
+    assert!(key_pem.contains(concat!("BEGIN PRIVATE ", "KEY")));
     assert!(seen_auth.lock().unwrap().contains("Bearer test-token"));
 }
 

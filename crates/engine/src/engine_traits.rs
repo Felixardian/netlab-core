@@ -137,6 +137,16 @@ impl DialContext for Engine {
             engine.dial(target).await
         })
     }
+    fn dial_planned<'a>(
+        &'a self,
+        target: &'a Target,
+        plan: adapter::RoutePlan,
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        self.scoped_box(async move {
+            let engine = self.arc_self()?;
+            engine.dial_entry(target, Some(plan)).await
+        })
+    }
     fn dial_detour<'a>(
         &'a self,
         detour: Option<&'a str>,
@@ -295,7 +305,17 @@ impl DialContext for Engine {
         from_index: usize,
         allow_sniff: bool,
     ) -> Result<adapter::RoutePlan, CoreError> {
-        Engine::route_plan(self, target, from_index, allow_sniff)
+        // Preserve group selection and interrupt tracking across inbound
+        // sniff/resolve and the final dial without selecting a second leaf.
+        if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
+            return Engine::route_plan(self, target, from_index, allow_sniff);
+        }
+        let chain = Arc::new(std::sync::Mutex::new((Vec::new(), true)));
+        let mut plan = adapter::GROUP_CHAIN.sync_scope(chain.clone(), || {
+            Engine::route_plan(self, target, from_index, allow_sniff)
+        })?;
+        plan.groups = std::mem::take(&mut chain.lock().unwrap().0);
+        Ok(plan)
     }
     fn resolve_group_network(
         &self,
@@ -449,6 +469,18 @@ impl DialContext for Engine {
             Ok(resp.encode())
         })
     }
+    fn dns_exchange_for_flow<'a>(
+        &'a self,
+        query: &'a [u8],
+        flow: &'a Target,
+    ) -> adapter::BoxFuture<'a, Result<Vec<u8>, CoreError>> {
+        self.scoped_box(async move {
+            let engine = self.arc_self()?;
+            let query = dns::Message::decode(query)?;
+            let ctx = common::QueryCtx::for_flow(flow);
+            Ok(engine.dns_exchange_ctx(&query, &ctx).await?.encode())
+        })
+    }
     fn dns_hijack_timeout(&self) -> std::time::Duration {
         match self.arc_self() {
             Ok(engine) => engine.dns_hijack_timeout(),
@@ -463,10 +495,28 @@ impl DialContext for Engine {
     }
     fn handle_hijack_dns<'a>(
         &'a self,
-        mut stream: BoxStream,
+        stream: BoxStream,
         inbound: &'a str,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let flow = Target {
+                host: String::new(),
+                port: 0,
+                inbound: inbound.to_owned(),
+                network: "tcp".into(),
+                meta: Default::default(),
+            };
+            self.handle_hijack_dns_for_flow(stream, &flow).await
+        })
+    }
+    fn handle_hijack_dns_for_flow<'a>(
+        &'a self,
+        mut stream: BoxStream,
+        flow: &'a Target,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         self.scoped_box(async move {
+            let inbound = &flow.inbound;
+            let ctx = common::QueryCtx::for_flow(flow);
             // hijack-dns over TCP: length-framed DNS queries into
             // the DNS router (route/route.go HijackDNS).
             let engine = self.arc_self()?;
@@ -483,7 +533,7 @@ impl DialContext for Engine {
                 // so it cannot bypass the DNS cache, and
                 // answer with keepalive = DNSTimeout (10s).
                 let tcp_keepalive = dns::strip_tcp_keepalive(&mut query);
-                let payload = match engine.dns_exchange(&query, inbound).await {
+                let payload = match engine.dns_exchange_ctx(&query, &ctx).await {
                     Ok(mut resp) => {
                         if tcp_keepalive {
                             dns::set_tcp_keepalive(&mut resp, std::time::Duration::from_secs(10));

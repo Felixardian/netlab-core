@@ -325,15 +325,21 @@ impl DomainSet {
         if host.is_empty() || self.is_empty() {
             return false;
         }
-        let rev: Vec<u8> = host.bytes().rev().map(|b| b.to_ascii_lowercase()).collect();
         let mut node = 0usize;
-        for (i, &ch) in rev.iter().enumerate() {
+        let mut previous_dot = false;
+        for (i, ch) in host
+            .bytes()
+            .rev()
+            .map(|b| b.to_ascii_lowercase())
+            .enumerate()
+        {
             if i > 0 && ch == b'.' && self.marker_leaf(node, b'\n') {
                 return true;
             }
-            if i > 0 && rev[i - 1] == b'.' && self.marker_leaf(node, b'\r') {
+            if previous_dot && self.marker_leaf(node, b'\r') {
                 return true;
             }
+            previous_dot = ch == b'.';
             match self.child(node, ch) {
                 Some(next) => node = next,
                 None => return false,

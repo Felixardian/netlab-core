@@ -60,40 +60,43 @@ impl CacheFile {
         qname: &str,
         qtype: u16,
     ) -> Option<(Vec<u8>, u64)> {
-        let key = (transport.to_string(), qname.to_string(), qtype);
+        let decode = |value: &[u8]| {
+            if value.len() < 8 {
+                return None;
+            }
+            let expire = u64::from_be_bytes(value[..8].try_into().ok()?);
+            Some((value[8..].to_vec(), expire))
+        };
         let mut state = self.state.lock().unwrap();
-        let pending_value = state
-            .pending
-            .dns_cache
-            .get(&key)
-            .or_else(|| {
+        // A committed-only read needs neither an owned map key nor an
+        // Arc copy of the bucket value. Keep all three lookups under
+        // the same lock so a flush cannot change their precedence.
+        if !state.pending.dns_cache.is_empty() || state.writing.is_some() {
+            let key = (transport.to_string(), qname.to_string(), qtype);
+            if let Some(value) = state.pending.dns_cache.get(&key).or_else(|| {
                 state
                     .writing
                     .as_ref()
                     .and_then(|writing| writing.dns_cache.get(&key))
-            })
-            .cloned();
-        let value: std::sync::Arc<[u8]> = match pending_value {
-            Some(value) => value,
-            None => {
-                let mut path = self.bucket_path(BUCKET_DNS_CACHE);
-                path.push(transport.as_bytes().to_vec());
-                let refs = Self::path_refs(&path);
-                match state.db.get_path(&refs, &dns_cache_key_bytes(qname, qtype)) {
-                    Ok(Some(value)) => std::sync::Arc::from(value),
-                    Ok(None) => return None,
-                    Err(error) => {
-                        self.note_read_error(&mut state, error);
-                        return None;
-                    }
-                }
+            }) {
+                return decode(value);
             }
-        };
-        if value.len() < 8 {
-            return None;
         }
-        let expire = u64::from_be_bytes(value[..8].try_into().ok()?);
-        Some((value[8..].to_vec(), expire))
+
+        let key = dns_cache_key_bytes(qname, qtype);
+        let transport = transport.as_bytes();
+        let result = match self.namespace_key() {
+            Some(ns) => state.db.get_path(&[&ns, BUCKET_DNS_CACHE, transport], &key),
+            None => state.db.get_path(&[BUCKET_DNS_CACHE, transport], &key),
+        };
+        match result {
+            Ok(Some(value)) => decode(&value),
+            Ok(None) => None,
+            Err(error) => {
+                self.note_read_error(&mut state, error);
+                None
+            }
+        }
     }
 
     /// ClearDNSCache (clash_api /cache/dns/flush reaches this
