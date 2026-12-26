@@ -629,10 +629,6 @@ pub(super) struct FragmentReassembler {
 }
 
 impl FragmentReassembler {
-    pub(super) fn is_empty(&self) -> bool {
-        self.sets.is_empty()
-    }
-
     pub(super) fn expire(&mut self, now: Instant) {
         self.sets.retain(|_, set| set.expires > now);
     }
