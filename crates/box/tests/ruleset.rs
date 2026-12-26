@@ -304,8 +304,10 @@ fn srs_adguard_set_roundtrip_compact() {
             "||ex*le.example.dev^",
         ]
     );
-    // IP ranges: 8-byte v4 + 32-byte v6 resident form.
-    assert_eq!(c.ip_ranges.memory_bytes(), 8 + 32);
+    // IP ranges: 8-byte v4 + 32-byte v6 resident form
+    // plus the two Arc allocation headers (batch 3
+    // estimate calibration).
+    assert_eq!(c.ip_ranges.memory_bytes(), 8 + 32 + 32);
     assert_eq!(singbox::srs::write_srs(&parsed).unwrap(), bytes);
 }
 
