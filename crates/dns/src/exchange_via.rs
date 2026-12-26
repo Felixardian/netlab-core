@@ -281,7 +281,10 @@ impl DnsRouter {
         let flight_key: FlightKey = key.clone();
         enum Flight {
             Leader(tokio::sync::broadcast::Sender<FlightResult>),
-            Follower(tokio::sync::broadcast::Receiver<FlightResult>),
+            Follower(
+                tokio::sync::broadcast::Receiver<FlightResult>,
+                tokio::sync::broadcast::Sender<FlightResult>,
+            ),
             Solo,
         }
         // Follower retry, mirroring the official cacheLock
@@ -294,24 +297,73 @@ impl DnsRouter {
         // follower retry upstream instead of inheriting the
         // failure, bounded by its own deadline. A cacheable
         // success is shared directly.
+        //
+        // Boundedness batch 2 caps the official loop: at
+        // most DNS_SINGLEFLIGHT_FOLLOWER_LIMIT waiters share
+        // one leader (excess queries exchange solo, still
+        // exchange-gate bounded), and a follower loops back
+        // at most DNS_SINGLEFLIGHT_FOLLOWER_RETRIES times
+        // with a small backoff before surfacing the leader
+        // result — a fast-failing server otherwise turns N
+        // waiters into N serial upstream exchanges.
+        let mut follower_retries = 0usize;
         loop {
             let flight = if dedup {
                 let mut inflight = self.dns_state.inflight.lock().unwrap();
-                match inflight.get(&flight_key) {
-                    Some(sender) => Flight::Follower(sender.subscribe()),
+                match inflight.get_mut(&flight_key) {
+                    Some(entry) if entry.followers < DNS_SINGLEFLIGHT_FOLLOWER_LIMIT => {
+                        entry.followers += 1;
+                        Flight::Follower(entry.sender.subscribe(), entry.sender.clone())
+                    }
+                    Some(_) => {
+                        self.dns_state.bounded.note_follower_overflow();
+                        Flight::Solo
+                    }
                     None => {
                         let (sender, _) = tokio::sync::broadcast::channel(1);
-                        inflight.insert(flight_key.clone(), sender.clone());
+                        inflight.insert(
+                            flight_key.clone(),
+                            FlightEntry {
+                                sender: sender.clone(),
+                                followers: 0,
+                            },
+                        );
                         Flight::Leader(sender)
                     }
                 }
             } else {
                 Flight::Solo
             };
-            if let Flight::Follower(mut receiver) = flight {
+            if let Flight::Follower(mut receiver, leader_sender) = flight {
                 // Share the leader's upstream exchange; our own
                 // deadline still bounds the wait.
-                match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                let outcome = tokio::time::timeout_at(deadline, receiver.recv()).await;
+                {
+                    // Leave the waiter count; only decrement
+                    // the entry we actually waited on (a new
+                    // leader may already own the key).
+                    let mut inflight = self.dns_state.inflight.lock().unwrap();
+                    if let Some(entry) = inflight.get_mut(&flight_key) {
+                        if entry.sender.same_channel(&leader_sender) {
+                            entry.followers = entry.followers.saturating_sub(1);
+                        }
+                    }
+                }
+                // Retry upstream ourselves unless our deadline
+                // passed or the retry budget is spent, in
+                // which case surface the leader result as-is.
+                let retry = |router: &Self, retries: &mut usize| -> bool {
+                    if tokio::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    if *retries >= DNS_SINGLEFLIGHT_FOLLOWER_RETRIES {
+                        router.dns_state.bounded.note_follower_retry_exhausted();
+                        return false;
+                    }
+                    *retries += 1;
+                    true
+                };
+                match outcome {
                     Ok(Ok(Ok(mut resp))) if matches!(resp.rcode(), 0 | 3) => {
                         resp.id = query.id;
                         if let Some(checker) = &ctx.response_checker {
@@ -321,27 +373,36 @@ impl DnsRouter {
                         }
                         return Ok(resp);
                     }
-                    // Non-cacheable rcode: retry upstream
-                    // ourselves unless our deadline already
-                    // passed, in which case surface it as-is.
+                    // Non-cacheable rcode (incl. gate SERVFAIL).
                     Ok(Ok(Ok(mut resp))) => {
-                        if tokio::time::Instant::now() >= deadline {
+                        if !retry(self, &mut follower_retries) {
                             resp.id = query.id;
                             return Ok(resp);
                         }
-                        continue;
                     }
                     Ok(Ok(Err(error))) => {
-                        if tokio::time::Instant::now() >= deadline {
+                        if !retry(self, &mut follower_retries) {
                             return Err(msg(error));
                         }
-                        continue;
                     }
                     // Leader cancelled: loop and retry as / behind
                     // a fresh leader (guard removed its entry).
-                    Ok(Err(_)) => continue,
+                    Ok(Err(_)) => {
+                        if !retry(self, &mut follower_retries) {
+                            return Err(msg(format!("dns: exchange via {tag} leader dropped")));
+                        }
+                    }
                     Err(_) => return Err(msg(format!("dns: exchange via {tag} timeout"))),
                 }
+                // Small backoff before re-entering, bounded
+                // by the deadline, so a fast-failing leader
+                // does not spin its waiters.
+                let backoff = Duration::from_millis(10u64 << follower_retries.min(4));
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(backoff.min(remaining)).await;
+                }
+                continue;
             }
             let _flight_guard = match &flight {
                 Flight::Leader(sender) => Some(FlightGuard {
@@ -378,6 +439,24 @@ impl DnsRouter {
         cacheable: bool,
         deadline: tokio::time::Instant,
     ) -> Result<Message, CoreError> {
+        // Boundedness batch 2: two-level exchange gate
+        // (global 256 / per-server 64, bounded.rs) at the
+        // single upstream entry every transport passes —
+        // group members take their own permits inside the
+        // race and the fakeip lease commit runs under the
+        // permit, so neither bypasses the bound. Try-fail
+        // is an immediate SERVFAIL, never a queue. With a
+        // response checker the legacy walk must continue
+        // to the next rule instead, exactly like a checker
+        // rejection — but without recording RDRC, since
+        // overload is transient, not a rejected answer.
+        let _exchange_permit = match self.dns_state.bounded.try_acquire_exchange(tag) {
+            Some(permit) => permit,
+            None if ctx.response_checker.is_some() => {
+                return Err(msg(RESPONSE_REJECTED));
+            }
+            None => return Ok(query.response_to(2)),
+        };
         // client_subnet EDNS ECS injection (option/dns.go
         // DNSClientOptions.client_subnet; action-level wins,
         // remove_client_subnet strips).

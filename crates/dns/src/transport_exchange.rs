@@ -195,6 +195,16 @@ impl DnsRouter {
                 // scans, and scan order must not rewrite which
                 // one finished first.
                 let mut first_err: Option<(CompletionKey, String)> = None;
+                // Boundedness batch 2: a member SERVFAIL —
+                // the exchange gate's fail-fast answer, or
+                // an upstream SERVFAIL — does not win the
+                // race while another member is pending; it
+                // is only returned when nothing better
+                // completes. (Official group.go treats any
+                // response as success; with a gate, the
+                // fastest member would otherwise be the
+                // overloaded one.)
+                let mut first_servfail: Option<(CompletionKey, String, Message)> = None;
                 let mut logged_failures: Vec<usize> = Vec::new();
                 loop {
                     poll_exchanges_once(members.iter_mut().map(|(_, exchange)| exchange)).await;
@@ -202,6 +212,23 @@ impl DnsRouter {
                     let mut best_success: Option<(CompletionKey, &String, &Message)> = None;
                     for (index, (tag, exchange)) in members.iter().enumerate() {
                         match &exchange.result {
+                            Some(Ok(resp)) if resp.rcode() == 2 => {
+                                if !logged_failures.contains(&index) {
+                                    logged_failures.push(index);
+                                    self.log_tagged_lazy(
+                                        common::LogLevel::Debug,
+                                        ctx.server_log_tag(),
+                                        || format!("group member {tag} SERVFAIL"),
+                                    );
+                                }
+                                let key = exchange.completion_key();
+                                if first_servfail
+                                    .as_ref()
+                                    .is_none_or(|(best_key, _, _)| key < *best_key)
+                                {
+                                    first_servfail = Some((key, tag.clone(), resp.clone()));
+                                }
+                            }
                             Some(Ok(resp)) => {
                                 let key = exchange.completion_key();
                                 if best_success
@@ -247,7 +274,15 @@ impl DnsRouter {
                     if !pending {
                         break;
                     }
+                    // A SERVFAIL alone does not end the race
+                    // while members are still pending.
                     wait_any_exchange(members.iter_mut().map(|(_, exchange)| exchange)).await;
+                }
+                if let Some((_, tag, resp)) = first_servfail {
+                    if let Some(slot) = &ctx.used_server {
+                        *slot.lock().unwrap() = Some(tag);
+                    }
+                    return Ok(resp);
                 }
                 Err(msg(first_err
                     .map(|(_, error)| error)

@@ -340,6 +340,38 @@ pub(crate) unsafe fn impl_memory_stats(
                 "connectionRecordsEstimate": stats.connection_records_estimate,
                 "dnsCacheBytesEstimate": stats.dns_cache_bytes_estimate,
                 "ruleProgramBytesEstimate": stats.rule_program_bytes_estimate,
+                // Boundedness batch 2: DNS gate drops,
+                // permit-lease depths, singleflight
+                // inflight/followers, pool pending.
+                "dnsBounded": {
+                    "exchangeInFlight": stats.dns_bounded.exchange_in_flight,
+                    "exchangeGlobalLimit": stats.dns_bounded.exchange_global_limit,
+                    "exchangePerServerLimit": stats.dns_bounded.exchange_per_server_limit,
+                    "exchangePerServerTracked": stats.dns_bounded.exchange_per_server_tracked,
+                    "exchangePerServerMaxInFlight": stats.dns_bounded.exchange_per_server_max_in_flight,
+                    "gateDroppedGlobal": stats.dns_bounded.gate_dropped_global,
+                    "gateDroppedPerServer": stats.dns_bounded.gate_dropped_per_server,
+                    "refreshInFlight": stats.dns_bounded.refresh_in_flight,
+                    "refreshLimit": stats.dns_bounded.refresh_limit,
+                    "refreshDropped": stats.dns_bounded.refresh_dropped,
+                    "refreshSkippedInflight": stats.dns_bounded.refresh_skipped_inflight,
+                    "singleflightInflight": stats.dns_bounded.singleflight_inflight,
+                    "singleflightFollowers": stats.dns_bounded.singleflight_followers,
+                    "followerOverflow": stats.dns_bounded.follower_overflow,
+                    "followerRetryExhausted": stats.dns_bounded.follower_retry_exhausted,
+                    "refreshing": stats.dns_bounded.refreshing,
+                    "localPlatformInFlight": stats.dns_bounded.local_platform_in_flight,
+                    "localPlatformLimit": stats.dns_bounded.local_platform_limit,
+                    "localPlatformDropped": stats.dns_bounded.local_platform_dropped,
+                    "dohGates": stats.dns_bounded.doh_gates,
+                    "connGates": stats.dns_bounded.conn_gates,
+                    "dohPoolKeys": stats.dns_bounded.doh_pool_keys,
+                    "dohIdleConnections": stats.dns_bounded.doh_idle_connections,
+                    "dohH2Sessions": stats.dns_bounded.doh_h2_sessions,
+                    "dohH2InFlight": stats.dns_bounded.doh_h2_in_flight,
+                    "muxPoolKeys": stats.dns_bounded.mux_pool_keys,
+                    "muxPending": stats.dns_bounded.mux_pending,
+                },
             });
             let mut udp_state_estimate = stats.udp_state_estimate as u64;
             if !inner.tun_handles.is_empty() {

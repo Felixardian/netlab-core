@@ -221,9 +221,29 @@ impl DnsRouter {
                     if reusable {
                         if let DohAcquired::H1 { stream, .. } = acquired {
                             let mut pool = self.dns_state.doh_pool.lock().unwrap();
-                            let idle = pool.entry(pool_key).or_default();
-                            if idle.len() < 4 {
-                                idle.push((Instant::now(), stream));
+                            // Capped keys (batch 2): at the
+                            // cap the oldest idle key is
+                            // evicted; idle streams are
+                            // always evictable.
+                            if !pool.contains_key(&pool_key) && pool.len() >= DNS_DOH_POOL_CAP {
+                                insert_capped(
+                                    &mut pool,
+                                    pool_key.clone(),
+                                    Vec::new(),
+                                    DNS_DOH_POOL_CAP,
+                                    |_| true,
+                                    |idle: &DohH1Idle| {
+                                        idle.iter()
+                                            .map(|(since, _)| *since)
+                                            .max()
+                                            .unwrap_or_else(Instant::now)
+                                    },
+                                );
+                            }
+                            if let Some(idle) = pool.get_mut(&pool_key) {
+                                if idle.len() < 4 {
+                                    idle.push((Instant::now(), stream));
+                                }
                             }
                         }
                         // H2: already pooled at establishment.
@@ -302,14 +322,8 @@ impl DnsRouter {
                 });
             }
         }
-        let gate = self
-            .dns_state
-            .doh_gates
-            .lock()
-            .unwrap()
-            .entry(pool_key.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
+        // Capped + idle-pruned gate map (batch 2).
+        let gate = gate_for(&self.dns_state.doh_gates, pool_key);
         let _guard = tokio::time::timeout(self.ctx_remaining(ctx), gate.lock())
             .await
             .map_err(|_| msg("dns: https timeout"))?;
@@ -356,12 +370,20 @@ impl DnsRouter {
             .abort_handle();
             let session = DohH2Session::new(send, task);
             // Insert before releasing the gate so followers
-            // multiplex over this session.
-            self.dns_state
-                .doh_h2_pool
-                .lock()
-                .unwrap()
-                .insert(pool_key.to_string(), session.clone());
+            // multiplex over this session. Capped keys
+            // (batch 2): at the cap the oldest idle session
+            // is evicted; when every session is in flight
+            // this one stays unpooled (still used below).
+            insert_capped(
+                &mut self.dns_state.doh_h2_pool.lock().unwrap(),
+                pool_key.to_string(),
+                session.clone(),
+                DNS_DOH_POOL_CAP,
+                |session: &Arc<DohH2Session>| {
+                    session.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+                },
+                |session: &Arc<DohH2Session>| *session.last_used.lock().unwrap(),
+            );
             Ok(DohAcquired::H2 {
                 session: DohInFlight::new(session),
                 from_pool: false,
@@ -394,14 +416,20 @@ impl DnsRouter {
 
     fn doh_h1_checkout(&self, pool_key: &str) -> Option<Box<DohStream>> {
         let mut pool = self.dns_state.doh_pool.lock().unwrap();
-        pool.get_mut(pool_key).and_then(|idle| {
+        let found = pool.get_mut(pool_key).and_then(|idle| {
             while let Some((since, stream)) = idle.pop() {
                 if since.elapsed() < Duration::from_secs(60) {
                     return Some(stream);
                 }
             }
             None
-        })
+        });
+        // Empty/expired entries do not linger as keys
+        // (batch 2 pool-map bound).
+        if pool.get(pool_key).is_some_and(|idle| idle.is_empty()) {
+            pool.remove(pool_key);
+        }
+        found
     }
 
     fn evict_doh_h2(&self, pool_key: &str, id: u64) {

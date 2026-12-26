@@ -35,6 +35,9 @@ pub struct MemoryStats {
     pub udp_state_estimate: usize,
     pub dns_cache_bytes_estimate: usize,
     pub rule_program_bytes_estimate: usize,
+    /// DNS boundedness gates/depths (batch 2): gate
+    /// drops, permit depths, singleflight/pending.
+    pub dns_bounded: dns::DnsBoundedStats,
 }
 
 /// What `Engine::clear_memory_caches` dropped. Idle
@@ -131,6 +134,7 @@ impl Engine {
             udp_state_estimate: self.tunnel.udp_state_estimate(),
             dns_cache_bytes_estimate: dns.cache_bytes_estimate,
             rule_program_bytes_estimate: rule_program,
+            dns_bounded: dns.bounded,
         }
     }
 

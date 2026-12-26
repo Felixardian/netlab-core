@@ -1999,3 +1999,161 @@ async fn route_resolve_disable_cache_bypasses_dns_cache() {
     }
     assert_eq!(upstream.count(), 2);
 }
+
+// ---- resource boundedness batch 2 (DNS concurrency) ----
+
+async fn concurrent_exchanges(
+    engine: &Arc<Engine>,
+    names: Vec<String>,
+) -> Vec<Result<Message, String>> {
+    let mut handles = Vec::new();
+    for (index, name) in names.into_iter().enumerate() {
+        let engine = engine.clone();
+        handles.push(tokio::spawn(async move {
+            engine
+                .dns_exchange(&Message::query(index as u16, &name, TYPE_A), "test")
+                .await
+                .map_err(|error| error.to_string())
+        }));
+    }
+    let mut results = Vec::new();
+    for handle in handles {
+        results.push(handle.await.unwrap());
+    }
+    results
+}
+
+#[tokio::test]
+async fn per_server_gate_servfails_instead_of_queueing() {
+    // Batch 2 item 1: 70 concurrent distinct queries at
+    // one slow server: 64 take per-server permits, the
+    // rest SERVFAIL immediately (no queue), upstream sees
+    // exactly the permitted count, and the drop is counted
+    // in the stats snapshot (item 6).
+    let upstream = fake_dns(2000, 2000, 0, Some("192.0.2.1"), false).await;
+    let engine = dns_engine(&[udp_server("up", upstream.port)], "up", "[]", "");
+    let names: Vec<String> = (0..70).map(|i| format!("n{i}.test")).collect();
+    let started = Instant::now();
+    let results = concurrent_exchanges(&engine, names).await;
+    let servfail = results
+        .iter()
+        .filter(|r| r.as_ref().is_ok_and(|resp| resp.rcode() == 2))
+        .count();
+    let ok = results
+        .iter()
+        .filter(|r| r.as_ref().is_ok_and(|resp| resp.rcode() == 0))
+        .count();
+    assert_eq!(ok, DNS_EXCHANGE_PER_SERVER_LIMIT, "results: {results:?}");
+    assert_eq!(servfail, 70 - DNS_EXCHANGE_PER_SERVER_LIMIT);
+    assert_eq!(upstream.count(), DNS_EXCHANGE_PER_SERVER_LIMIT);
+    assert!(
+        started.elapsed() < Duration::from_millis(3500),
+        "gate-full queries queued instead of failing fast: {:?}",
+        started.elapsed()
+    );
+    let bounded = engine.memory_stats().dns_bounded;
+    assert_eq!(
+        bounded.gate_dropped_per_server as usize,
+        70 - DNS_EXCHANGE_PER_SERVER_LIMIT
+    );
+    assert_eq!(bounded.exchange_in_flight, 0);
+}
+
+#[tokio::test]
+async fn group_servfail_member_does_not_win_race() {
+    // Batch 2 item 1 (group): a fast SERVFAIL member
+    // (e.g. gate-dropped) must not beat a slower member
+    // that answers; all-SERVFAIL still returns SERVFAIL.
+    let bad = fake_dns(0, 0, 2, None, false).await;
+    let good = fake_dns(150, 150, 0, Some("192.0.2.9"), false).await;
+    let engine = dns_engine(
+        &[
+            udp_server("bad", bad.port),
+            udp_server("good", good.port),
+            r#"{"type":"group","tag":"g","servers":["bad","good"]}"#.into(),
+        ],
+        "g",
+        "[]",
+        "",
+    );
+    let resp = engine
+        .dns_exchange(&Message::query(1, "race.test", TYPE_A), "test")
+        .await
+        .unwrap();
+    assert_eq!(resp.rcode(), 0);
+    assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+
+    let engine = dns_engine(
+        &[
+            udp_server("bad", bad.port),
+            r#"{"type":"group","tag":"g","servers":["bad"]}"#.into(),
+        ],
+        "g",
+        "[]",
+        "",
+    );
+    let resp = engine
+        .dns_exchange(&Message::query(2, "race.test", TYPE_A), "test")
+        .await
+        .unwrap();
+    assert_eq!(resp.rcode(), 2);
+}
+
+fn cache_engine(servers: &[String], final_tag: &str) -> Arc<Engine> {
+    let config = format!(
+        r#"{{"dns":{{"servers":[{}],"final":"{final_tag}"}}}}"#,
+        servers.join(",")
+    );
+    Engine::new(option::parse(&config).unwrap())
+}
+
+#[tokio::test]
+async fn singleflight_follower_retries_capped() {
+    // Batch 2 item 5: 10 waiters on a fast-SERVFAIL
+    // server must not rotate into 10 serial upstream
+    // exchanges; follower retries are capped (3) with
+    // backoff, so upstream sees only a few rounds.
+    let upstream = fake_dns(30, 30, 2, None, false).await;
+    let engine = cache_engine(&[udp_server("up", upstream.port)], "up");
+    let names = vec!["same.test".to_string(); 10];
+    let results = concurrent_exchanges(&engine, names).await;
+    assert!(
+        results
+            .iter()
+            .all(|r| r.as_ref().is_ok_and(|resp| resp.rcode() == 2)),
+        "results: {results:?}"
+    );
+    assert!(
+        upstream.count() < 10,
+        "followers rotated through {} upstream exchanges",
+        upstream.count()
+    );
+    assert!(
+        engine.memory_stats().dns_bounded.follower_retry_exhausted > 0,
+        "retry cap never engaged"
+    );
+}
+
+#[tokio::test]
+async fn singleflight_follower_overflow_exchanges_solo() {
+    // Batch 2 item 5: waiters past the follower cap
+    // exchange solo (gate-bounded) instead of piling onto
+    // the leader; everyone still gets the answer and the
+    // overflow is counted.
+    let upstream = fake_dns(1500, 1500, 0, Some("192.0.2.7"), false).await;
+    let engine = cache_engine(&[udp_server("up", upstream.port)], "up");
+    let total = DNS_SINGLEFLIGHT_FOLLOWER_LIMIT + 6;
+    let names = vec!["same.test".to_string(); total];
+    let results = concurrent_exchanges(&engine, names).await;
+    assert!(
+        results
+            .iter()
+            .all(|r| r.as_ref().is_ok_and(|resp| resp.rcode() == 0)),
+        "results: {results:?}"
+    );
+    // 1 leader + solo overflow exchanges; far below one
+    // upstream exchange per query.
+    assert!(upstream.count() >= 2, "count {}", upstream.count());
+    assert!(upstream.count() <= 8, "count {}", upstream.count());
+    assert!(engine.memory_stats().dns_bounded.follower_overflow > 0);
+}

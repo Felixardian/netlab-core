@@ -91,7 +91,16 @@
 //! keeps exclusive checkout (`dns/transport/https.go`
 //! http.Transport pooling); DNS server
 //! given as domain requires a domain_resolver or detour; EDNS
-//! subset is OPT + ECS only. dhcp/mdns interface enumeration
+//! subset is OPT + ECS only. Resource boundedness batch 2
+//! (bounded.rs): upstream exchanges are capped globally
+//! (256) and per server tag (64) with fail-fast SERVFAIL
+//! instead of queueing, optimistic refreshes at 16,
+//! singleflight followers at 64 per leader with at most 3
+//! follower retries (small backoff), and gate/pool maps
+//! are capped with idle pruning — internal robustness
+//! constants, not official semantics (official has no
+//! exchange cap); a group member SERVFAIL does not win
+//! the race while another member is still pending. dhcp/mdns interface enumeration
 //! reads /sys/class/net + /proc/net/if_inet6 (Linux/Android);
 //! other platforms need an explicit `interface` (mdns) or error
 //! explicitly (dhcp, which needs the interface MAC). dhcp
@@ -115,6 +124,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // Split into submodules below (move-only refactor); the
 // glob re-exports keep every internal path unchanged.
+mod bounded;
 mod cache;
 mod conn_pool;
 mod dhcp;
@@ -145,6 +155,7 @@ mod transport_exchange;
 mod validate;
 
 #[allow(unused_imports)]
+pub use bounded::*;
 pub use cache::*;
 #[allow(unused_imports)]
 pub use conn_pool::*;

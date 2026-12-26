@@ -138,12 +138,26 @@ impl DnsRouter {
         query: Message,
         ctx: &QueryCtx<'_>,
     ) {
+        // Boundedness batch 2: a leader already exchanging
+        // this key upstream will store the fresh response,
+        // so a parallel refresh is a duplicate exchange.
+        if self.dns_state.inflight.lock().unwrap().contains_key(&key) {
+            self.dns_state.bounded.note_refresh_skipped_inflight();
+            return;
+        }
         {
             let mut refreshing = self.dns_state.refreshing.lock().unwrap();
             if !refreshing.insert(key.clone()) {
                 return;
             }
         }
+        // Global refresh cap (each refresh owns a thread +
+        // runtime): try-fail abandons this refresh, the
+        // stale entry stays for a later hit to retry.
+        let Some(refresh_permit) = self.dns_state.bounded.try_acquire_refresh() else {
+            self.dns_state.refreshing.lock().unwrap().remove(&key);
+            return;
+        };
         let router = self.clone();
         // Detached thread: hold the host context strong, as
         // the former Arc<Engine> capture kept the engine
@@ -160,6 +174,7 @@ impl DnsRouter {
         let spawned = std::thread::Builder::new()
             .name("dns-optimistic-refresh".into())
             .spawn(move || {
+                let _refresh_permit = refresh_permit;
                 let _host = host;
                 let _guard = RefreshGuard {
                     router: router.clone(),
@@ -192,6 +207,18 @@ impl DnsRouter {
                     response_checker,
                     server_log_tag: None,
                 };
+                // Recheck before exchanging: a leader may
+                // have started after the spawn-time check.
+                if router
+                    .dns_state
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .contains_key(&refresh_key)
+                {
+                    router.dns_state.bounded.note_refresh_skipped_inflight();
+                    return;
+                }
                 let deadline = tokio::time::Instant::now() + timeout;
                 if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()

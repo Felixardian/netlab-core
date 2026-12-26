@@ -107,6 +107,7 @@ impl DnsState {
             cache: Mutex::new(LruCache::new(1024)),
             refreshing: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
+            bounded: DnsBounded::default(),
             fakeip: Mutex::new(FakeIpState::default()),
             hosts: Mutex::new(HashMap::new()),
             resolv: Mutex::new(None),
@@ -274,6 +275,13 @@ impl DnsState {
         // that the mode switch just invalidated.
         self.doh_pool.lock().unwrap().clear();
         self.doh_h2_pool.lock().unwrap().clear();
+        // Establishment gates belong to the pooled
+        // connections just dropped; keeping them leaked
+        // one entry per distinct pool key forever (batch
+        // 2). A gate locked mid-dial is only unmapped:
+        // its dial still completes and pools, followers
+        // already holding the gate still single-flight.
+        self.doh_gates.lock().unwrap().clear();
         self.conn_pools.clear();
     }
 
@@ -283,6 +291,7 @@ impl DnsState {
     pub fn reset_network(&self) {
         self.doh_pool.lock().unwrap().clear();
         self.doh_h2_pool.lock().unwrap().clear();
+        self.doh_gates.lock().unwrap().clear();
         self.conn_pools.clear();
         *self.network_env.lock().unwrap() = None;
     }
@@ -403,6 +412,8 @@ pub struct DnsMemoryStats {
     pub cache_bytes_estimate: usize,
     pub fakeip_v4_used: usize,
     pub fakeip_bytes_estimate: usize,
+    /// Boundedness gates/depths snapshot (batch 2).
+    pub bounded: DnsBoundedStats,
 }
 
 /// What `DnsState::clear_memory_caches` dropped.
@@ -487,6 +498,42 @@ fn reverse_estimate(reverse: &LruCache<IpAddr, ReverseEntry>) -> usize {
 }
 
 impl DnsState {
+    /// Boundedness snapshot (batch 2 item 6): gate drops
+    /// and permit depths from `bounded`, plus live
+    /// singleflight/refreshing/gate-map/pool-pending
+    /// depths read from the tables themselves.
+    pub fn bounded_stats(&self) -> DnsBoundedStats {
+        let mut stats = self.bounded.gate_stats();
+        {
+            let inflight = self.inflight.lock().unwrap();
+            stats.singleflight_inflight = inflight.len();
+            stats.singleflight_followers = inflight.values().map(|entry| entry.followers).sum();
+        }
+        stats.refreshing = self.refreshing.lock().unwrap().len();
+        stats.local_platform_in_flight = local_platform_in_flight();
+        stats.local_platform_limit = DNS_LOCAL_PLATFORM_LIMIT;
+        stats.local_platform_dropped = local_platform_dropped();
+        stats.doh_gates = self.doh_gates.lock().unwrap().len();
+        {
+            let pool = self.doh_pool.lock().unwrap();
+            stats.doh_pool_keys = pool.len();
+            stats.doh_idle_connections = pool.values().map(Vec::len).sum();
+        }
+        {
+            let pool = self.doh_h2_pool.lock().unwrap();
+            stats.doh_h2_sessions = pool.len();
+            stats.doh_h2_in_flight = pool
+                .values()
+                .map(|session| session.in_flight.load(std::sync::atomic::Ordering::SeqCst))
+                .sum();
+        }
+        let (conn_gates, mux_pool_keys, mux_pending) = self.conn_pools.stats();
+        stats.conn_gates = conn_gates;
+        stats.mux_pool_keys = mux_pool_keys;
+        stats.mux_pending = mux_pending;
+        stats
+    }
+
     pub fn memory_stats(&self) -> DnsMemoryStats {
         let (cache_entries, cache_capacity, cache_bytes) = {
             let cache = self.cache.lock().unwrap();
@@ -519,6 +566,7 @@ impl DnsState {
             cache_bytes_estimate: cache_bytes + reverse_bytes,
             fakeip_v4_used,
             fakeip_bytes_estimate,
+            bounded: self.bounded_stats(),
         }
     }
 
@@ -577,6 +625,9 @@ impl DnsState {
             pool.shrink_to_fit();
         }
         report.mux_idle_connections = self.conn_pools.clear_idle();
+        // Idle establishment gates are releasable too
+        // (locked mid-dial gates stay, batch 2).
+        prune_idle_gates(&mut self.doh_gates.lock().unwrap());
         report
     }
 }

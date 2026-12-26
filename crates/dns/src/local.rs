@@ -52,15 +52,14 @@ impl DnsRouter {
         // timeout below (dropping the JoinHandle leaves the
         // host callback running), so cap in-flight local
         // exchanges: a query flood against a hung platform
-        // resolver must not exhaust the blocking pool.
-        static IN_FLIGHT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
-            std::sync::OnceLock::new();
-        let semaphore = IN_FLIGHT
-            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(32)))
-            .clone();
-        let _permit = semaphore
-            .try_acquire_owned()
-            .map_err(|_| msg("local dns: too many in-flight platform exchanges"))?;
+        // resolver must not exhaust the blocking pool. The
+        // permit moves into the blocking closure (batch 2):
+        // a caller timeout must not free the slot while the
+        // host callback still runs, or the 32 cap counts
+        // only un-timed-out callers and a hung resolver
+        // accumulates unbounded callbacks.
+        let permit = local_platform_try_acquire()
+            .ok_or_else(|| msg("local dns: too many in-flight platform exchanges"))?;
         let timeout = self.ctx_remaining(ctx);
         if transport.raw {
             let exchange = transport.exchange.clone().ok_or_else(|| {
@@ -69,7 +68,7 @@ impl DnsRouter {
             let wire = query.encode();
             let result = tokio::time::timeout(
                 timeout,
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking_holding_permit(permit, move || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exchange(&wire)))
                         .unwrap_or_else(|_| Err("LocalDNSTransport exchange panicked".to_string()))
                 }),
@@ -115,7 +114,7 @@ impl DnsRouter {
         let domain = question.name.clone();
         let result = tokio::time::timeout(
             timeout,
-            tokio::task::spawn_blocking(move || {
+            spawn_blocking_holding_permit(permit, move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lookup(network, &domain)))
                     .unwrap_or_else(|_| Err("LocalDNSTransport lookup panicked".to_string()))
             }),

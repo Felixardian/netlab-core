@@ -448,8 +448,9 @@ impl DnsConnPools {
     /// Drop pooled connections with no pending query
     /// (`service.clearMemoryCaches`); connections serving
     /// in-flight queries stay pooled. Returns how many
-    /// were dropped. Establishment gates stay: clearing
-    /// one mid-dial would split single-flight.
+    /// were dropped. Idle establishment gates are pruned
+    /// too (batch 2); a gate locked mid-dial stays, so
+    /// single-flight is not split.
     pub fn clear_idle(&self) -> usize {
         let mut dropped = 0;
         {
@@ -466,16 +467,40 @@ impl DnsConnPools {
             dropped += before - pool.len();
             pool.shrink_to_fit();
         }
+        prune_idle_gates(&mut self.gates.lock().unwrap());
         dropped
     }
 
     fn gate(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.gates
-            .lock()
-            .unwrap()
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        // Capped + idle-pruned (batch 2): distinct pool
+        // keys (rotating resolved addresses / selector
+        // leaves) must not grow the gate map forever.
+        gate_for(&self.gates, key)
+    }
+
+    /// (gate keys, pooled connections, pending queries)
+    /// for the boundedness snapshot.
+    pub fn stats(&self) -> (usize, usize, usize) {
+        let gates = self.gates.lock().unwrap().len();
+        let (udp_keys, udp_pending) = {
+            let pool = self.udp.lock().unwrap();
+            (
+                pool.len(),
+                pool.values()
+                    .map(|mux| mux.inner.pending.lock().unwrap().len())
+                    .sum::<usize>(),
+            )
+        };
+        let (stream_keys, stream_pending) = {
+            let pool = self.stream.lock().unwrap();
+            (
+                pool.len(),
+                pool.values()
+                    .map(|mux| mux.inner.pending.lock().unwrap().len())
+                    .sum::<usize>(),
+            )
+        };
+        (gates, udp_keys + stream_keys, udp_pending + stream_pending)
     }
 
     pub fn get_udp(&self, key: &str) -> Option<Arc<UdpMux>> {

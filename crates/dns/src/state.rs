@@ -23,7 +23,7 @@ impl Drop for FlightGuard {
         let mut inflight = self.router.dns_state.inflight.lock().unwrap();
         if inflight
             .get(&self.key)
-            .is_some_and(|current| current.same_channel(&self.sender))
+            .is_some_and(|current| current.sender.same_channel(&self.sender))
         {
             inflight.remove(&self.key);
         }
@@ -47,6 +47,14 @@ impl Drop for RefreshGuard {
             .unwrap()
             .remove(&self.key);
     }
+}
+
+/// One singleflight leader: the result broadcast plus
+/// the current waiter count (bounded per leader, see
+/// DNS_SINGLEFLIGHT_FOLLOWER_LIMIT).
+pub struct FlightEntry {
+    pub sender: tokio::sync::broadcast::Sender<FlightResult>,
+    pub followers: usize,
 }
 
 /// One resolved-service link (service/resolved
@@ -79,7 +87,10 @@ pub struct DnsState {
     pub refreshing: Mutex<HashSet<CacheKey>>,
     /// In-flight remote exchanges: concurrent identical queries
     /// share one upstream exchange (singleflight).
-    pub inflight: Mutex<HashMap<FlightKey, tokio::sync::broadcast::Sender<FlightResult>>>,
+    pub inflight: Mutex<HashMap<FlightKey, FlightEntry>>,
+    /// Resource boundedness batch 2: exchange/refresh
+    /// gates and overflow counters (bounded.rs).
+    pub bounded: DnsBounded,
     pub fakeip: Mutex<FakeIpState>,
     /// Hosts files by expanded path (dns/transport/hosts
     /// File: 5s cache, mtime+size hot reload).

@@ -1202,3 +1202,140 @@ fn fakeip_flush_epoch_blocks_resurrection_and_restore_keeps_leased() {
         Some(&IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3)))
     );
 }
+
+// ---- resource boundedness batch 2 (DNS concurrency) ----
+
+fn bounded_test_key(name: &str) -> CacheKey {
+    CacheKey {
+        transport: "fake".into(),
+        name: name.into(),
+        qtype: TYPE_A,
+        qclass: 1,
+        client_subnet: None,
+        environment: 0,
+    }
+}
+
+#[test]
+fn clear_cache_and_reset_network_drop_doh_gates() {
+    // Batch 2 item 4: doh_gates used to survive both, one
+    // leaked entry per distinct pool key.
+    let state = DnsState::new();
+    gate_for(&state.doh_gates, "k1");
+    assert_eq!(state.bounded_stats().doh_gates, 1);
+    state.clear_cache();
+    assert_eq!(state.bounded_stats().doh_gates, 0);
+    gate_for(&state.doh_gates, "k2");
+    state.reset_network();
+    assert_eq!(state.bounded_stats().doh_gates, 0);
+}
+
+#[test]
+fn bounded_stats_reports_depths_and_drops() {
+    // Batch 2 item 6: gate dropped / lease depth /
+    // inflight / pending are observable in one snapshot.
+    let state = DnsState::new();
+    let _permit = state.bounded.try_acquire_exchange("a").unwrap();
+    let (sender, _rx) = tokio::sync::broadcast::channel(1);
+    state.inflight.lock().unwrap().insert(
+        bounded_test_key("x.test"),
+        FlightEntry {
+            sender,
+            followers: 3,
+        },
+    );
+    gate_for(&state.doh_gates, "doh-key");
+    let stats = state.bounded_stats();
+    assert_eq!(stats.exchange_in_flight, 1);
+    assert_eq!(stats.exchange_global_limit, DNS_EXCHANGE_GLOBAL_LIMIT);
+    assert_eq!(
+        stats.exchange_per_server_limit,
+        DNS_EXCHANGE_PER_SERVER_LIMIT
+    );
+    assert_eq!(stats.singleflight_inflight, 1);
+    assert_eq!(stats.singleflight_followers, 3);
+    assert_eq!(stats.doh_gates, 1);
+    assert_eq!(stats.mux_pending, 0);
+    assert_eq!(stats.local_platform_limit, DNS_LOCAL_PLATFORM_LIMIT);
+    // memory_stats carries the same snapshot.
+    assert_eq!(state.memory_stats().bounded.exchange_in_flight, 1);
+}
+
+#[tokio::test]
+async fn fakeip_commit_does_not_bypass_exchange_gate() {
+    // Batch 2 item 1: with the fakeip server's per-server
+    // permits exhausted, the exchange SERVFAILs at the
+    // gate and no mapping is allocated/committed.
+    let options = option::parse(
+        r#"{"dns":{"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}],"final":"fake"}}"#,
+    )
+    .unwrap();
+    let router = DnsRouter::new(Arc::new(options), Vec::new(), Vec::new(), Vec::new());
+    let _held: Vec<_> = (0..DNS_EXCHANGE_PER_SERVER_LIMIT)
+        .map(|_| {
+            router
+                .dns_state
+                .bounded
+                .try_acquire_exchange("fake")
+                .unwrap()
+        })
+        .collect();
+    let server = router.options.dns.servers[0].clone();
+    let query = Message::query(1, "x.test", TYPE_A);
+    let ctx = QueryCtx::basic("test");
+    let resp = router
+        .exchange_via_upstream(
+            &query,
+            "fake",
+            &server,
+            &ctx,
+            &bounded_test_key("x.test"),
+            false,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.rcode(), 2, "gate-full fakeip must SERVFAIL");
+    assert!(
+        router.dns_state.fakeip.lock().unwrap().by_domain.is_empty(),
+        "no fakeip mapping may be committed past the gate"
+    );
+    assert_eq!(router.dns_state.bounded_stats().gate_dropped_per_server, 1);
+}
+
+#[test]
+fn optimistic_refresh_skips_inflight_and_caps() {
+    // Batch 2 item 3: refresh for a key a leader is
+    // already exchanging is skipped; refreshes past the
+    // global cap are abandoned without dedup residue.
+    let options = option::parse(
+        r#"{"dns":{"servers":[{"type":"udp","tag":"up","server":"127.0.0.1"}],"final":"up"}}"#,
+    )
+    .unwrap();
+    let router = DnsRouter::new(Arc::new(options), Vec::new(), Vec::new(), Vec::new());
+    let ctx = QueryCtx::basic("test");
+    let query = Message::query(1, "x.test", TYPE_A);
+    // Leader in flight for the same key: skip.
+    let (sender, _rx) = tokio::sync::broadcast::channel(1);
+    router.dns_state.inflight.lock().unwrap().insert(
+        bounded_test_key("x.test"),
+        FlightEntry {
+            sender,
+            followers: 0,
+        },
+    );
+    router.spawn_optimistic_refresh(bounded_test_key("x.test"), "up".into(), query.clone(), &ctx);
+    assert!(router.dns_state.refreshing.lock().unwrap().is_empty());
+    assert_eq!(router.dns_state.bounded_stats().refresh_skipped_inflight, 1);
+    router.dns_state.inflight.lock().unwrap().clear();
+    // Saturate the refresh cap: next refresh abandoned.
+    let _held: Vec<_> = (0..DNS_OPTIMISTIC_REFRESH_LIMIT)
+        .map(|_| router.dns_state.bounded.try_acquire_refresh().unwrap())
+        .collect();
+    router.spawn_optimistic_refresh(bounded_test_key("y.test"), "up".into(), query, &ctx);
+    assert!(
+        router.dns_state.refreshing.lock().unwrap().is_empty(),
+        "abandoned refresh must not leave a dedup entry"
+    );
+    assert_eq!(router.dns_state.bounded_stats().refresh_dropped, 1);
+}
