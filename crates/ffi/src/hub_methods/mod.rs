@@ -53,16 +53,21 @@ use service::destroy_service;
 use service::{create_callbacks, resolve_service};
 use tun::{tun_adopt_fd, tun_release_fd};
 
-/// Every method `dispatch` accepts, for `core.hello` and
-/// the smoke tests.
+/// Methods advertised by `core.hello` (and used by the
+/// smoke tests). `dispatch` additionally accepts the
+/// removed-processing stubs in
+/// `UNADVERTISED_REMOVED_METHODS` so the deprecated C shim
+/// keeps linking and old hosts get the explicit REMOVED /
+/// inert behaviour instead of `method_not_found`; they are
+/// not advertised because the MitM/http_rewrite/scripts/
+/// modules extension was removed (2026-12-20) and no client
+/// consumes them. `ui.removeRetiredCaptureOptions` stays
+/// advertised: it is a working config-migration transform,
+/// not a stub.
 pub(crate) const METHODS: &[&str] = &[
     "config.check",
-    "config.describeModule",
     "config.format",
     "config.hasTunInbound",
-    "config.modulePanels",
-    "config.modules",
-    "config.needsMitmCa",
     "core.abiVersion",
     "core.freeString",
     "core.hello",
@@ -91,10 +96,7 @@ pub(crate) const METHODS: &[&str] = &[
     "service.groups",
     "service.logs",
     "service.memoryStats",
-    "service.mitmGenerateCa",
-    "service.notifyScriptEvent",
     "service.outbounds",
-    "service.processingStatus",
     "service.providerHealthCheck",
     "service.providers",
     "service.refreshPlatformState",
@@ -102,18 +104,16 @@ pub(crate) const METHODS: &[&str] = &[
     "service.refreshRuleSet",
     "service.reload",
     "service.ruleSets",
-    "service.runScriptTask",
     "service.selectOutbound",
     "service.sendNotification",
     "service.setClashMode",
-    "service.setMitmCa",
-    "service.setProcessingDirectory",
     "service.setVpnLifecycle",
     "service.setWorkingDirectory",
     "service.start",
     "service.startedAt",
     "service.status",
     "service.stop",
+    "service.stunTest",
     "service.tailscaleStatus",
     "service.trimMemory",
     "service.updateDefaultInterface",
@@ -128,9 +128,6 @@ pub(crate) const METHODS: &[&str] = &[
     "ui.clearDnsCache",
     "ui.decodeProfileContent",
     "ui.defaultConfig",
-    "ui.describeProfileModule",
-    "ui.describeProfileModulePanels",
-    "ui.generateCaptureCa",
     "ui.listConfigProviders",
     "ui.listDnsTransports",
     "ui.listProviders",
@@ -138,7 +135,6 @@ pub(crate) const METHODS: &[&str] = &[
     "ui.preserveConfigNodes",
     "ui.probeEndpoint",
     "ui.queryDns",
-    "ui.readCaptureStatus",
     "ui.readLanProxyListeners",
     "ui.removeConfigNodes",
     "ui.removeProviderSubscription",
@@ -148,8 +144,6 @@ pub(crate) const METHODS: &[&str] = &[
     "ui.serviceWarpTaskCreate",
     "ui.setConfigNode",
     "ui.setLanProxyEnabled",
-    "ui.setScriptNotificationHandler",
-    "ui.stopCapture",
     "ui.testRouteMatch",
     "ui.updateProvider",
     "warpTask.close",
@@ -157,6 +151,38 @@ pub(crate) const METHODS: &[&str] = &[
     "warpTask.destroy",
     "warpTask.register",
     "warpTask.registerWireGuard",
+];
+
+/// Removed-processing methods `dispatch` still accepts but
+/// `core.hello` no longer advertises (see `METHODS`).
+/// REMOVED-error stubs: config.describeModule,
+/// config.modulePanels, service.mitmGenerateCa,
+/// service.runScriptTask, ui.describeProfileModule,
+/// ui.describeProfileModulePanels, ui.generateCaptureCa.
+/// Inert no-ops: service.notifyScriptEvent,
+/// service.setMitmCa, service.setProcessingDirectory,
+/// ui.setScriptNotificationHandler, ui.stopCapture.
+/// Inactive status shape: service.processingStatus,
+/// ui.readCaptureStatus. Constant answers:
+/// config.modules (`[]`), config.needsMitmCa (`false`).
+#[cfg(test)]
+pub(crate) const UNADVERTISED_REMOVED_METHODS: &[&str] = &[
+    "config.describeModule",
+    "config.modulePanels",
+    "config.modules",
+    "config.needsMitmCa",
+    "service.mitmGenerateCa",
+    "service.notifyScriptEvent",
+    "service.processingStatus",
+    "service.runScriptTask",
+    "service.setMitmCa",
+    "service.setProcessingDirectory",
+    "ui.describeProfileModule",
+    "ui.describeProfileModulePanels",
+    "ui.generateCaptureCa",
+    "ui.readCaptureStatus",
+    "ui.setScriptNotificationHandler",
+    "ui.stopCapture",
 ];
 
 /// The single dispatch entry for hub sessions, the C shim,
@@ -246,6 +272,7 @@ fn dispatch_inner(method: &str, params: &Value, ctx: &CallCtx) -> HubResult {
         "service.startedAt" => service::service_started_at(params, ctx),
         "service.status" => state::service_status(params, ctx),
         "service.stop" => service::service_stop(params, ctx),
+        "service.stunTest" => service::service_stun_test(params, ctx),
         "service.tailscaleStatus" => state::service_tailscale_status(params, ctx),
         "service.trimMemory" => state::service_trim_memory(params, ctx),
         "service.updateDefaultInterface" => service::service_update_default_interface(params, ctx),

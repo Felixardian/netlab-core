@@ -207,6 +207,23 @@ Params are snake_case; `service`/`task` are handle ids.
 Byte payloads travel base64 (`data_base64`,
 `public_key_der_base64`).
 
+The removed-processing rows below (`config.describeModule`,
+`config.modulePanels`, `config.modules`,
+`config.needsMitmCa`, `service.mitmGenerateCa`,
+`service.notifyScriptEvent`, `service.processingStatus`,
+`service.runScriptTask`, `service.setMitmCa`,
+`service.setProcessingDirectory`,
+`ui.describeProfileModule`,
+`ui.describeProfileModulePanels`, `ui.generateCaptureCa`,
+`ui.readCaptureStatus`, `ui.setScriptNotificationHandler`,
+`ui.stopCapture`) are kept in this table only as the shim
+ABI mapping: `core.hello` no longer advertises them.
+Dispatch still accepts them with their REMOVED-error /
+inert / inactive-shape behaviour so old hosts fail
+explicitly instead of `method_not_found`.
+`ui.removeRetiredCaptureOptions` is not in that set; it is
+a working migration transform and stays advertised.
+
 | Method | Params | Result | Former C function |
 | --- | --- | --- | --- |
 | `config.check` | `config` | {} | `sbffi_check_config` |
@@ -263,6 +280,7 @@ Byte payloads travel base64 (`data_base64`,
 | `service.start` | `service` | {} | `sbffi_service_start` |
 | `service.startedAt` | `service` | {started_at} | `sbffi_service_started_at` |
 | `service.status` | `service` | string (JSON text) | `sbffi_status` |
+| `service.stunTest` | `service, server?, outbound?` | string (JSON text) | (hub-native) |
 | `service.tailscaleStatus` | `service` | string (JSON text) | (hub-native) |
 | `service.trimMemory` | `service, level` (Android TRIM_MEMORY_* integer) | {} | (hub-native) |
 | `service.stop` | `service` | {} | `sbffi_service_stop` |
@@ -342,6 +360,22 @@ caches/records only; idle stream buffers unmeasurable).
 `process_path`/`package_name`/`user`/`user_id` (null/empty
 when unknown) for host owner resolution.
 
+`service.stunTest` runs the official `common/stun` test
+(binding + RFC 5780 NAT mapping/filtering detection)
+through the named outbound's packet conn and returns JSON
+text `{server, outbound, external_addr, latency_ms,
+nat_mapping, nat_mapping_name, nat_filtering,
+nat_filtering_name, nat_type_supported}`. `server` is
+`host`, `host:port` or `[ipv6]:port` (missing/empty =
+`stun.voipgate.com:3478`, bare host = port 3478);
+`outbound` missing/empty = default outbound. The call
+blocks until the final result like `service.urlTest`
+(progress phases are not streamed) and requires a running
+service; unknown outbound, socket failure, timeout and
+STUN error responses are explicit errors. When the server
+returns no OTHER-ADDRESS, `nat_type_supported` is false
+and the NAT fields are 0/`Unknown`.
+
 Migration status: all 89 former functions mapped (above),
 SBR client on the hub, JNI reduced to hub entries, shim
 deprecated and forwarding. Not yet: Flutter host itself
@@ -411,7 +445,8 @@ yet and must not be assumed:
   `power_report.go`), `TriggerGoCrash/NativeCrash/OOMReport`.
 - System proxy (`Get/SetSystemProxyStatus/Enabled`), deprecated
   notes, group expand persistence, API version negotiation.
-- Network quality test, STUN test (`networkquality.go`, `stun.go`).
+- Network quality test (`networkquality.go`); the STUN test
+  (`stun.go`) is exposed as hub-native `service.stunTest`.
 - Tailscale ping/SSH/taildrop (status snapshot is exposed as
   hub-native `service.tailscaleStatus`), USB/IP status, OpenConnect/OpenVPN/IKEv2 status+auth
   subscriptions (the endpoint types themselves are implemented

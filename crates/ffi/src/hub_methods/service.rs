@@ -202,6 +202,84 @@ pub(super) fn service_url_test(params: &Value, ctx: &CallCtx) -> HubResult {
     finish_string(code, out, err)
 }
 
+/// `service.stunTest` (hub-native): params
+/// `{service, server?, outbound?}`; missing/null/empty
+/// `server` = api default STUN server, missing/null/empty
+/// `outbound` = default outbound. Result is the JSON text
+/// documented on `impl_stun_test`. Params are validated
+/// before the service handle resolves so a malformed
+/// server is `invalid_params` even with no service.
+pub(super) fn service_stun_test(params: &Value, ctx: &CallCtx) -> HubResult {
+    let server = p_cstring_or_empty(params, "server")?;
+    validate_stun_server(server.to_str().unwrap_or_default())?;
+    let outbound = p_cstring_or_empty(params, "outbound")?;
+    let (service, _guard) = resolve_service(params, ctx)?;
+    let mut out: *mut c_char = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: args converted above; out/err are local slots.
+    let code = unsafe {
+        impl_stun_test(
+            service,
+            server.as_ptr(),
+            outbound.as_ptr(),
+            &mut out,
+            &mut err,
+        )
+    };
+    finish_string(code, out, err)
+}
+
+/// Explicit `server` shape check: `host`, `host:port`, or
+/// bracketed IPv6 `[addr]` / `[addr]:port`. The api layer
+/// parses leniently (an out-of-range port silently fell
+/// back to 3478, a bare IPv6 address was mis-split into
+/// host/port); reject those here instead of mutating the
+/// request (E14). Empty is the documented default.
+fn validate_stun_server(server: &str) -> Result<(), HubError> {
+    if server.is_empty() {
+        return Ok(());
+    }
+    let invalid = |reason: &str| {
+        HubError::invalid_params(format!(
+            "param server must be host, host:port or [ipv6]:port ({reason}): {server}"
+        ))
+    };
+    if server.chars().any(char::is_whitespace) || server.contains("://") {
+        return Err(invalid("no whitespace or scheme"));
+    }
+    let check_port = |port: &str| -> Result<(), HubError> {
+        match port.parse::<u32>() {
+            Ok(1..=65535) if port.bytes().all(|b| b.is_ascii_digit()) => Ok(()),
+            _ => Err(invalid("port must be 1-65535")),
+        }
+    };
+    if let Some(rest) = server.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return Err(invalid("missing closing bracket"));
+        };
+        if addr.is_empty() {
+            return Err(invalid("empty host"));
+        }
+        return match tail.strip_prefix(':') {
+            Some(port) => check_port(port),
+            None if tail.is_empty() => Ok(()),
+            None => Err(invalid("unexpected text after bracket")),
+        };
+    }
+    match server.split_once(':') {
+        None => Ok(()),
+        Some((host, port)) => {
+            if host.is_empty() {
+                return Err(invalid("empty host"));
+            }
+            if port.contains(':') {
+                return Err(invalid("IPv6 addresses need brackets"));
+            }
+            check_port(port)
+        }
+    }
+}
+
 pub(super) fn service_fetch_via_outbound(params: &Value, ctx: &CallCtx) -> HubResult {
     let (service, _guard) = resolve_service(params, ctx)?;
     let outbound = p_cstring(params, "outbound")?;

@@ -66,6 +66,7 @@ pub(super) fn allowed_params(method: &str) -> Option<&'static [&'static str]> {
         "service.start" => &["service"],
         "service.startedAt" => &["service"],
         "service.status" => &["service"],
+        "service.stunTest" => &["service", "server", "outbound"],
         "service.tailscaleStatus" => &["service"],
         "service.stop" => &["service"],
         "service.trimMemory" => &["service", "level"],
@@ -738,5 +739,138 @@ mod log_surface_tests {
         );
         dispatch("service.destroy", &json!({"service": service_id}), &ctx)
             .expect("service.destroy");
+    }
+}
+
+#[cfg(test)]
+mod stun_test_tests {
+    use super::*;
+
+    /// `service.stunTest` is advertised in `core.hello`
+    /// and its params are validated explicitly: unknown
+    /// keys, wrong types and malformed servers are
+    /// `invalid_params` before any service lookup, while
+    /// well-formed params reach handle resolution (an
+    /// unknown service is `invalid_argument`, never a
+    /// silent default run).
+    #[test]
+    fn stun_test_registered_and_params_validated() {
+        let ctx = CallCtx::default();
+        let hello = dispatch("core.hello", &json!({}), &ctx).expect("core.hello");
+        let methods = hello["methods"].as_array().expect("methods array");
+        assert!(
+            methods.iter().any(|m| m == "service.stunTest"),
+            "core.hello must advertise service.stunTest: {hello}"
+        );
+        // Unknown param key.
+        let error = dispatch(
+            "service.stunTest",
+            &json!({"service": 0, "sever": "stun.example.com"}),
+            &ctx,
+        )
+        .expect_err("unknown param must error");
+        assert_eq!(error.kind, "invalid_params");
+        // Wrong-typed server/outbound.
+        for params in [
+            json!({"service": 0, "server": 3478}),
+            json!({"service": 0, "outbound": true}),
+        ] {
+            let error = dispatch("service.stunTest", &params, &ctx)
+                .expect_err("wrong-typed param must error");
+            assert_eq!(error.kind, "invalid_params", "{params}");
+        }
+        // Malformed servers: scheme, whitespace, empty
+        // host, out-of-range/non-numeric port, bare IPv6,
+        // unclosed bracket.
+        for server in [
+            "stun://stun.example.com:3478",
+            "stun.example.com :3478",
+            ":3478",
+            "stun.example.com:0",
+            "stun.example.com:65536",
+            "stun.example.com:abc",
+            "::1",
+            "[::1",
+            "[::1]x",
+        ] {
+            let error = dispatch(
+                "service.stunTest",
+                &json!({"service": 0, "server": server}),
+                &ctx,
+            )
+            .expect_err("malformed server must error");
+            assert_eq!(error.kind, "invalid_params", "{server}: {}", error.message);
+        }
+        // Well-formed shapes (incl. omitted/null/empty =
+        // defaults) pass validation and fail only at the
+        // unknown service handle.
+        for params in [
+            json!({"service": 999_999}),
+            json!({"service": 999_999, "server": null, "outbound": null}),
+            json!({"service": 999_999, "server": "", "outbound": ""}),
+            json!({"service": 999_999, "server": "stun.example.com"}),
+            json!({"service": 999_999, "server": "stun.example.com:3478", "outbound": "direct"}),
+            json!({"service": 999_999, "server": "[2001:db8::1]:3478"}),
+            json!({"service": 999_999, "server": "[2001:db8::1]"}),
+        ] {
+            let error = dispatch("service.stunTest", &params, &ctx)
+                .expect_err("unknown service must error");
+            assert_eq!(
+                error.kind, "invalid_argument",
+                "{params}: {}",
+                error.message
+            );
+        }
+        // No service at all: explicit error, not a run
+        // against some implicit engine.
+        assert!(
+            dispatch("service.stunTest", &json!({}), &ctx).is_err(),
+            "stunTest without a service must error"
+        );
+    }
+}
+
+#[cfg(test)]
+mod removed_advertisement_tests {
+    use super::*;
+
+    /// The removed-processing stubs are no longer
+    /// advertised in `core.hello`, but `dispatch` still
+    /// accepts them (shim ABI / explicit REMOVED errors,
+    /// not `method_not_found`). The working migration
+    /// transform `ui.removeRetiredCaptureOptions` stays
+    /// advertised.
+    #[test]
+    fn removed_processing_methods_not_advertised_but_still_dispatch() {
+        let ctx = CallCtx::default();
+        let hello = dispatch("core.hello", &json!({}), &ctx).expect("core.hello");
+        let methods: Vec<&str> = hello["methods"]
+            .as_array()
+            .expect("methods array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for method in UNADVERTISED_REMOVED_METHODS {
+            assert!(
+                !methods.contains(method),
+                "{method} must not be advertised: {methods:?}"
+            );
+        }
+        assert!(
+            methods.contains(&"ui.removeRetiredCaptureOptions"),
+            "working migration transform stays advertised"
+        );
+        // Still dispatched with the explicit removal error.
+        let error = dispatch("config.describeModule", &json!({}), &ctx)
+            .expect_err("removed stub must error");
+        assert_ne!(error.kind, "method_not_found");
+        assert!(error.message.contains("removed"), "{}", error.message);
+        // Inactive status shape still answers.
+        let status = dispatch("service.processingStatus", &json!({"service": 0}), &ctx)
+            .expect("processingStatus inactive shape");
+        assert!(
+            status.as_str().unwrap().contains("\"active\":false"),
+            "{status}"
+        );
     }
 }

@@ -60,6 +60,77 @@ pub(crate) fn with_running_engine(
     })
 }
 
+/// STUN test JSON (hub-native `service.stunTest`; official
+/// `common/stun` Run, also `tools stun`): binding request
+/// through the named outbound's packet conn (empty tag =
+/// default outbound), then RFC 5780 NAT mapping/filtering
+/// detection when the server returns OTHER-ADDRESS. Empty
+/// `server` selects the api layer's default
+/// (`stun.voipgate.com:3478`); a bare host takes port 3478.
+/// Blocking like `service.urlTest`: the call returns only
+/// the final result (progress phases are not streamed), and
+/// every failure (unknown outbound, socket, timeout, STUN
+/// error response) is an explicit error, never a partial
+/// success shape. Requires a running service.
+pub(crate) unsafe fn impl_stun_test(
+    service: *mut SbService,
+    server: *const c_char,
+    outbound: *const c_char,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let (server, outbound) = match (cstr_to_string(server), cstr_to_string(outbound)) {
+        (Ok(server), Ok(outbound)) => (server, outbound),
+        (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    // Echo the effective server; the api layer applies the
+    // same default when the field is empty.
+    let effective_server = if server.is_empty() {
+        "stun.voipgate.com:3478".to_string()
+    } else {
+        server.clone()
+    };
+    with_running_engine(service, err_out, out, |engine, handle| {
+        let result = handle.block_on(engine.stun_test(&server, &outbound, &mut |_, _, _| {}))?;
+        Ok(Some(
+            json!({
+                "server": effective_server,
+                "outbound": outbound,
+                "external_addr": result.external_addr,
+                "latency_ms": result.latency_ms,
+                "nat_mapping": result.nat_mapping,
+                "nat_mapping_name": stun_nat_mapping_name(result.nat_mapping),
+                "nat_filtering": result.nat_filtering,
+                "nat_filtering_name": stun_nat_filtering_name(result.nat_filtering),
+                "nat_type_supported": result.nat_type_supported,
+            })
+            .to_string(),
+        ))
+    })
+}
+
+/// `common/stun` NATMapping.String (2/3/4; 0 = not
+/// detected, 1 reserved).
+fn stun_nat_mapping_name(value: i32) -> &'static str {
+    match value {
+        2 => "Endpoint Independent",
+        3 => "Address Dependent",
+        4 => "Address and Port Dependent",
+        _ => "Unknown",
+    }
+}
+
+/// `common/stun` NATFiltering.String (1/2/3; 0 = not
+/// detected).
+fn stun_nat_filtering_name(value: i32) -> &'static str {
+    match value {
+        1 => "Endpoint Independent",
+        2 => "Address Dependent",
+        3 => "Address and Port Dependent",
+        _ => "Unknown",
+    }
+}
+
 /// libbox `ListUIProviders`: out JSON
 /// `{"providers":[{tag,type,nodeCount,nodes:[{tag,type}],
 /// updatedAt,canUpdate,upload?,download?,total?,expire?,
