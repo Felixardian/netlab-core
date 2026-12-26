@@ -312,17 +312,17 @@ pub struct GroPacket {
     pub coalesced: usize,
 }
 
-struct Parsed<'a> {
+struct Parsed {
     version: u8,
     protocol: u8,
     ip_hdr_len: usize,
     transport_hdr_len: usize,
-    payload: &'a [u8],
+    payload_len: usize,
     seq: u32,
     flags: u8,
 }
 
-fn parse_gro_candidate(packet: &[u8]) -> Option<Parsed<'_>> {
+fn parse_gro_candidate(packet: &[u8]) -> Option<Parsed> {
     let version = packet.first()? >> 4;
     let (protocol, ip_hdr_len) = match version {
         4 => {
@@ -370,7 +370,7 @@ fn parse_gro_candidate(packet: &[u8]) -> Option<Parsed<'_>> {
                 protocol,
                 ip_hdr_len,
                 transport_hdr_len: data_offset,
-                payload,
+                payload_len: payload.len(),
                 seq: u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]),
                 flags,
             })
@@ -392,7 +392,7 @@ fn parse_gro_candidate(packet: &[u8]) -> Option<Parsed<'_>> {
                 protocol,
                 ip_hdr_len,
                 transport_hdr_len: 8,
-                payload,
+                payload_len: payload.len(),
                 seq: 0,
                 flags: 0,
             })
@@ -421,11 +421,11 @@ fn can_coalesce(
         return false;
     }
     // Segment size uniform except a short final segment.
-    if next_parsed.payload.len() > gso_size {
+    if next_parsed.payload_len > gso_size {
         return false;
     }
     let hdr_len = first_parsed.ip_hdr_len + first_parsed.transport_hdr_len;
-    if hdr_len + aggregate_payload + next_parsed.payload.len() > GSO_MAX_SIZE {
+    if hdr_len + aggregate_payload + next_parsed.payload_len > GSO_MAX_SIZE {
         return false;
     }
     // IP header: identical except total/payload length, ID
@@ -495,9 +495,11 @@ pub fn gro_coalesce(packets: Vec<Vec<u8>>) -> Vec<GroPacket> {
             });
             continue;
         };
-        let gso_size = first_parsed.payload.len();
+        let gso_size = first_parsed.payload_len;
         let hdr_len = first_parsed.ip_hdr_len + first_parsed.transport_hdr_len;
-        let mut aggregate = first.clone();
+        // Keep the original header intact until the run ends. Only payload
+        // bytes are appended, so the owned head can also serve as the buffer.
+        let mut aggregate = first;
         let mut payload_total = gso_size;
         let mut count = 1usize;
         let mut last_flags = first_parsed.flags;
@@ -511,7 +513,7 @@ pub fn gro_coalesce(packets: Vec<Vec<u8>>) -> Vec<GroPacket> {
                 break;
             };
             if !can_coalesce(
-                &first,
+                &aggregate[..hdr_len],
                 &first_parsed,
                 next,
                 &next_parsed,
@@ -520,18 +522,16 @@ pub fn gro_coalesce(packets: Vec<Vec<u8>>) -> Vec<GroPacket> {
             ) {
                 break;
             }
-            let payload_len = next_parsed.payload.len();
-            let next_flags = next_parsed.flags;
-            let next = iter.next().unwrap();
-            let next_parsed = parse_gro_candidate(&next).unwrap();
-            aggregate.extend_from_slice(next_parsed.payload);
-            payload_total += payload_len;
-            last_flags = next_flags;
+            // can_coalesce checked that the two header lengths match.
+            aggregate.extend_from_slice(&next[hdr_len..]);
+            payload_total += next_parsed.payload_len;
+            last_flags = next_parsed.flags;
+            iter.next();
             count += 1;
         }
         if count == 1 {
             out.push(GroPacket {
-                packet: first,
+                packet: aggregate,
                 hdr: None,
                 coalesced: 1,
             });
@@ -965,5 +965,52 @@ mod tests {
         assert_eq!(pool.pooled(), 2);
         pool.trim_idle(true);
         assert_eq!(pool.pooled(), 0);
+    }
+
+    #[test]
+    fn gro_reuses_reserved_head_across_sequence_wrap() {
+        let mut head = tcp4(1234, u32::MAX - 3, 0x10, b"abcd");
+        head.reserve(6);
+        let storage = head.as_ptr();
+        let gro = gro_coalesce(vec![
+            head,
+            tcp4(1234, 0, 0x10, b"efgh"),
+            tcp4(1234, 4, 0x18, b"ij"),
+        ]);
+        assert_eq!(gro.len(), 1);
+        assert_eq!(gro[0].coalesced, 3);
+        assert_eq!(gro[0].packet.as_ptr(), storage);
+        assert_eq!(&gro[0].packet[40..], b"abcdefghij");
+        let parts = gso_split(&gro[0].packet, &gro[0].hdr.unwrap());
+        assert_eq!(parts.len(), 3);
+        for (i, seq) in [u32::MAX - 3, 0, 4].into_iter().enumerate() {
+            assert_eq!(&parts[i][24..28], &seq.to_be_bytes());
+            assert_eq!(parts[i][33] & 0x08 != 0, i == 2);
+            assert!(transport_checksum_valid(&parts[i]));
+        }
+    }
+
+    #[test]
+    fn gro_preserves_unmatched_head_and_restarts_after_short_tail() {
+        let first = udp4(1000, b"one");
+        let expected = first.clone();
+        let storage = first.as_ptr();
+        let gro = gro_coalesce(vec![
+            first,
+            udp4(1001, b"abcd"),
+            udp4(1001, b"ef"),
+            udp4(1001, b"ghij"),
+            udp4(1001, b"klmn"),
+        ]);
+        assert_eq!(gro.len(), 3);
+        assert_eq!(gro[0].packet, expected);
+        assert_eq!(gro[0].packet.as_ptr(), storage);
+        assert_eq!(gro[0].coalesced, 1);
+        assert!(gro[0].hdr.is_none());
+        for (frame, payload) in gro[1..].iter().zip([&b"abcdef"[..], &b"ghijklmn"[..]]) {
+            assert_eq!(frame.coalesced, 2);
+            assert_eq!(frame.hdr.unwrap().gso_size, 4);
+            assert_eq!(&frame.packet[28..], payload);
+        }
     }
 }
