@@ -76,6 +76,7 @@ jobs:
           cargo nextest run -p sing-box-box --test dns --profile ci --run-ignored only -E "test(udp_dns_real_loopback)"
           cargo nextest run -p sing-box-box --test protocol4 --profile ci --run-ignored only
           cargo nextest run -p sing-box-box --test udp --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test bounded_stress --profile ci --run-ignored only
           cargo nextest run -p sing-box-box --test protocol5 --profile ci --run-ignored only
           cargo nextest run -p sing-box-box --test wireguard --profile ci --run-ignored only
           cargo nextest run -p sing-box-box --test services --profile ci --run-ignored only -E "test(ntp_sync_real_udp)"

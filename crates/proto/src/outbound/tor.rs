@@ -82,7 +82,7 @@
 //! first received byte, up to 3 rebuilds; after the first
 //! byte, errors surface unchanged.
 
-use common::{msg, BoxStream, CoreError, Target};
+use common::{msg, BoxStream, CoreError, LogLevel, Logger, Target};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -342,21 +342,67 @@ pub fn validate(params: &TorParams) -> Result<TorBackend, CoreError> {
 
 pub type ArtiClient = arti_client::TorClient<tor_rtcompat::PreferredRuntime>;
 
+/// Tor diagnostics sink (boundedness batch 4): every tor
+/// diagnostic goes through the engine logger (tag
+/// `outbound/tor[<tag>]`), inheriting its level filter,
+/// warn limiter, 16KiB entry cap and ring bounds, instead
+/// of bypassing all of them with `eprintln!`. A `None`
+/// logger (unit tests) drops diagnostics.
+#[derive(Clone, Default)]
+pub struct TorLog {
+    logger: Option<Arc<Logger>>,
+    tag: String,
+}
+
+impl TorLog {
+    pub fn new(logger: Option<Arc<Logger>>, tag: String) -> TorLog {
+        TorLog { logger, tag }
+    }
+
+    fn emit(&self, level: LogLevel, message: String) {
+        if let Some(logger) = &self.logger {
+            logger.log_tagged(level, &self.tag, message);
+        }
+    }
+
+    fn debug(&self, message: String) {
+        self.emit(LogLevel::Debug, message);
+    }
+
+    fn info(&self, message: String) {
+        self.emit(LogLevel::Info, message);
+    }
+
+    fn warn(&self, message: String) {
+        self.emit(LogLevel::Warn, message);
+    }
+
+    fn error(&self, message: String) {
+        self.emit(LogLevel::Error, message);
+    }
+}
+
 /// A running tor backend for one outbound tag.
-pub enum TorClient {
+pub struct TorClient {
+    backend: TorClientBackend,
+    log: TorLog,
+}
+
+enum TorClientBackend {
     Arti(Arc<ArtiClient>),
     External(Arc<ExternalTor>),
 }
 
 /// Spawn/bootstrap the selected backend. Network/process
 /// work happens here; the first dial pays it.
-pub async fn start(backend: &TorBackend) -> Result<Arc<TorClient>, CoreError> {
-    match backend {
-        TorBackend::Arti(config) => Ok(Arc::new(TorClient::Arti(bootstrap_arti(config).await?))),
-        TorBackend::External(config) => Ok(Arc::new(TorClient::External(Arc::new(
-            ExternalTor::spawn(config).await?,
-        )))),
-    }
+pub async fn start(backend: &TorBackend, log: TorLog) -> Result<Arc<TorClient>, CoreError> {
+    let backend = match backend {
+        TorBackend::Arti(config) => TorClientBackend::Arti(bootstrap_arti(config, &log).await?),
+        TorBackend::External(config) => {
+            TorClientBackend::External(Arc::new(ExternalTor::spawn(config).await?))
+        }
+    };
+    Ok(Arc::new(TorClient { backend, log }))
 }
 
 /// Diagnostic layer a tor dial failure belongs to, so a
@@ -500,6 +546,7 @@ pub async fn dial_with_retry<T, F, Fut, S, SFut>(
     mut attempt: F,
     mut sleep: S,
     jitter_ms: impl Fn() -> u64,
+    log: &TorLog,
 ) -> Result<T, TorDialFailure>
 where
     F: FnMut(u32) -> Fut,
@@ -516,13 +563,13 @@ where
                     return Err(failure);
                 }
                 let delay = tor_retry_backoff(attempt_no, jitter_ms());
-                eprintln!(
-                    "tor outbound: layer={} kind={} attempt={} transient failure, retrying in {}ms",
+                log.warn(format!(
+                    "layer={} kind={} attempt={} transient failure, retrying in {}ms",
                     failure.layer.as_str(),
                     failure.kind,
                     attempt_no,
                     delay.as_millis()
-                );
+                ));
                 sleep(delay).await;
                 attempt_no += 1;
             }
@@ -530,7 +577,7 @@ where
     }
 }
 
-async fn bootstrap_arti(config: &TorConfig) -> Result<Arc<ArtiClient>, CoreError> {
+async fn bootstrap_arti(config: &TorConfig, log: &TorLog) -> Result<Arc<ArtiClient>, CoreError> {
     let mut builder = if config.data_directory.is_empty() {
         arti_client::TorClientConfig::builder()
     } else {
@@ -554,18 +601,18 @@ async fn bootstrap_arti(config: &TorConfig) -> Result<Arc<ArtiClient>, CoreError
     let config = builder
         .build()
         .map_err(|error| msg(format!("tor outbound: arti config: {error}")))?;
-    eprintln!("tor outbound: layer=bootstrap arti bootstrap starting");
+    log.info("layer=bootstrap arti bootstrap starting".to_string());
     let client = arti_client::TorClient::create_bootstrapped(config)
         .await
         .map_err(|error| {
             let (layer, retryable) =
                 classify_arti_error(arti_client::HasKind::kind(&error), &error.to_string());
-            eprintln!(
-                "tor outbound: layer={} kind={:?} retryable={} arti bootstrap failed",
+            log.error(format!(
+                "layer={} kind={:?} retryable={} arti bootstrap failed",
                 layer.as_str(),
                 arti_client::HasKind::kind(&error),
                 retryable
-            );
+            ));
             msg(format!("tor outbound: arti bootstrap failed: {error}"))
         })?;
     // create_bootstrapped can return before the client is
@@ -573,7 +620,13 @@ async fn bootstrap_arti(config: &TorConfig) -> Result<Arc<ArtiClient>, CoreError
     // with ready_for_traffic=false, first circuit then
     // collapsed in the data phase). Gate first use on
     // ready_for_traffic.
-    wait_arti_ready(&client, std::time::Duration::from_secs(180), "bootstrap").await?;
+    wait_arti_ready(
+        &client,
+        std::time::Duration::from_secs(180),
+        "bootstrap",
+        log,
+    )
+    .await?;
     Ok(client)
 }
 
@@ -585,33 +638,34 @@ pub async fn wait_arti_ready(
     client: &ArtiClient,
     timeout: std::time::Duration,
     phase: &str,
+    log: &TorLog,
 ) -> Result<(), CoreError> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_log = tokio::time::Instant::now() - std::time::Duration::from_secs(10);
     loop {
         let status = client.bootstrap_status();
         if status.ready_for_traffic() {
-            eprintln!(
-                "tor outbound: layer=bootstrap phase={} ready frac={:.2} ready_for_traffic=true blocked={}",
+            log.info(format!(
+                "layer=bootstrap phase={} ready frac={:.2} ready_for_traffic=true blocked={}",
                 phase,
                 status.as_frac(),
                 status
                     .blocked()
                     .map(|b| format!("{:?}", b.kind()))
                     .unwrap_or_else(|| "none".to_string())
-            );
+            ));
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
-            eprintln!(
-                "tor outbound: layer=bootstrap phase={} ready timeout frac={:.2} ready_for_traffic=false blocked={}",
+            log.error(format!(
+                "layer=bootstrap phase={} ready timeout frac={:.2} ready_for_traffic=false blocked={}",
                 phase,
                 status.as_frac(),
                 status
                     .blocked()
                     .map(|b| format!("{:?}", b.kind()))
                     .unwrap_or_else(|| "none".to_string())
-            );
+            ));
             return Err(msg(format!(
                 "tor outbound: arti not ready_for_traffic within {}s (frac={:.2})",
                 timeout.as_secs(),
@@ -620,15 +674,15 @@ pub async fn wait_arti_ready(
         }
         if last_log.elapsed() >= std::time::Duration::from_secs(5) {
             last_log = tokio::time::Instant::now();
-            eprintln!(
-                "tor outbound: layer=bootstrap phase={} waiting frac={:.2} ready_for_traffic=false blocked={}",
+            log.debug(format!(
+                "layer=bootstrap phase={} waiting frac={:.2} ready_for_traffic=false blocked={}",
                 phase,
                 status.as_frac(),
                 status
                     .blocked()
                     .map(|b| format!("{:?}", b.kind()))
                     .unwrap_or_else(|| "none".to_string())
-            );
+            ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -941,6 +995,7 @@ pub async fn arti_connect_retry(
     client: &Arc<ArtiClient>,
     host: &str,
     port: u16,
+    log: &TorLog,
 ) -> Result<BoxStream, TorDialFailure> {
     dial_with_retry(
         |_attempt| async {
@@ -964,6 +1019,7 @@ pub async fn arti_connect_retry(
         },
         |delay| tokio::time::sleep(delay),
         retry_jitter_ms,
+        log,
     )
     .await
 }
@@ -1004,16 +1060,18 @@ where
     rebuilds_left: u32,
     rebuild_no: u32,
     pending: Option<RedialFuture>,
+    log: TorLog,
 }
 
 impl<F> ArtiRetryStream<F>
 where
     F: FnMut() -> RedialFuture + Send + Unpin,
 {
-    pub fn new(inner: BoxStream, redial: F) -> Self {
+    pub fn new(inner: BoxStream, redial: F, log: TorLog) -> Self {
         Self {
             inner,
             redial,
+            log,
             replay: Vec::new(),
             replay_pos: 0,
             replaying: false,
@@ -1031,12 +1089,12 @@ where
     fn start_rebuild(&mut self, cx: &mut std::task::Context<'_>, phase: &str) {
         self.rebuilds_left -= 1;
         self.rebuild_no += 1;
-        eprintln!(
-            "tor outbound: layer=circuit kind=CircuitClosed phase={} received_any=false rebuild={} replay_bytes={} rebuilding connection",
+        self.log.warn(format!(
+            "layer=circuit kind=CircuitClosed phase={} received_any=false rebuild={} replay_bytes={} rebuilding connection",
             phase,
             self.rebuild_no,
             self.replay.len()
-        );
+        ));
         self.pending = Some((self.redial)());
         cx.waker().wake_by_ref();
     }
@@ -1056,20 +1114,20 @@ where
                     self.pending = None;
                     self.replaying = true;
                     self.replay_pos = 0;
-                    eprintln!(
-                        "tor outbound: layer=stream kind=Rebuilt phase=data-first-byte rebuild={} replaying {} bytes",
+                    self.log.info(format!(
+                        "layer=stream kind=Rebuilt phase=data-first-byte rebuild={} replaying {} bytes",
                         self.rebuild_no,
                         self.replay.len()
-                    );
+                    ));
                 }
                 Poll::Ready(Err(failure)) => {
                     self.pending = None;
-                    eprintln!(
-                        "tor outbound: layer={} kind={} phase=data-first-byte rebuild={} redial failed",
+                    self.log.warn(format!(
+                        "layer={} kind={} phase=data-first-byte rebuild={} redial failed",
                         failure.layer.as_str(),
                         failure.kind,
                         self.rebuild_no
-                    );
+                    ));
                     return Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::ConnectionReset,
                         failure.error.to_string(),
@@ -1126,8 +1184,8 @@ where
             // replay safely; disable rebuild.
             self.received_any = true;
             self.replay.clear();
-            eprintln!(
-                "tor outbound: layer=stream kind=ReplayCap phase=data-first-byte rebuild disabled"
+            self.log.warn(
+                "layer=stream kind=ReplayCap phase=data-first-byte rebuild disabled".to_string(),
             );
             return;
         }
@@ -1156,10 +1214,10 @@ where
                 if buf.filled().len() > before && !self.received_any {
                     self.received_any = true;
                     self.replay.clear();
-                    eprintln!(
-                        "tor outbound: layer=stream kind=FirstByte phase=data rebuilds_used={}",
+                    self.log.debug(format!(
+                        "layer=stream kind=FirstByte phase=data rebuilds_used={}",
                         self.rebuild_no
-                    );
+                    ));
                 }
                 Poll::Ready(Ok(()))
             }
@@ -1168,10 +1226,10 @@ where
                     self.start_rebuild(cx, "data-first-byte-read");
                     Poll::Pending
                 } else {
-                    eprintln!(
-                        "tor outbound: layer=stream kind=IoError phase=data received_any={} error={}",
+                    self.log.warn(format!(
+                        "layer=stream kind=IoError phase=data received_any={} error={}",
                         self.received_any, error
-                    );
+                    ));
                     Poll::Ready(Err(error))
                 }
             }
@@ -1214,10 +1272,10 @@ where
                     self.start_rebuild(cx, "data-first-byte-write");
                     Poll::Ready(Ok(buf.len()))
                 } else {
-                    eprintln!(
-                        "tor outbound: layer=stream kind=IoError phase=data-write received_any={} error={}",
+                    self.log.warn(format!(
+                        "layer=stream kind=IoError phase=data-write received_any={} error={}",
                         self.received_any, error
-                    );
+                    ));
                     Poll::Ready(Err(error))
                 }
             }
@@ -1257,57 +1315,72 @@ where
 }
 
 pub async fn dial(client: &TorClient, target: &Target) -> Result<BoxStream, CoreError> {
-    let result = match client {
-        TorClient::Arti(client) => {
+    let log = &client.log;
+    let result = match &client.backend {
+        TorClientBackend::Arti(client) => {
             // Gate on ready_for_traffic (bootstrap already
             // waited; status can regress if directory
             // expires). Bounded wait, explicit error.
             if !client.bootstrap_status().ready_for_traffic() {
-                wait_arti_ready(client, std::time::Duration::from_secs(60), "dial").await?;
+                wait_arti_ready(client, std::time::Duration::from_secs(60), "dial", log).await?;
             }
-            arti_connect_retry(client, &target.host, target.port).await
+            arti_connect_retry(client, &target.host, target.port, log).await
         }
-        TorClient::External(tor) => {
+        TorClientBackend::External(tor) => {
             dial_with_retry(
                 |_attempt| tor.dial_once(target),
                 |delay| tokio::time::sleep(delay),
                 retry_jitter_ms,
+                log,
             )
             .await
         }
     };
     match result {
-        Ok(stream) => match client {
-            TorClient::Arti(client) => {
+        Ok(stream) => match &client.backend {
+            TorClientBackend::Arti(client) => {
                 let redial_client = client.clone();
                 let host = target.host.clone();
                 let port = target.port;
-                Ok(Box::pin(ArtiRetryStream::new(stream, move || {
-                    let client = redial_client.clone();
-                    let host = host.clone();
-                    Box::pin(async move {
-                        if !client.bootstrap_status().ready_for_traffic() {
-                            wait_arti_ready(&client, std::time::Duration::from_secs(60), "rebuild")
+                let redial_log = log.clone();
+                Ok(Box::pin(ArtiRetryStream::new(
+                    stream,
+                    move || {
+                        let client = redial_client.clone();
+                        let host = host.clone();
+                        let log = redial_log.clone();
+                        Box::pin(async move {
+                            if !client.bootstrap_status().ready_for_traffic() {
+                                wait_arti_ready(
+                                    &client,
+                                    std::time::Duration::from_secs(60),
+                                    "rebuild",
+                                    &log,
+                                )
                                 .await
-                                .map_err(|error| TorDialFailure {
-                                    error,
-                                    layer: TorLayer::Bootstrap,
-                                    retryable: false,
-                                    kind: "not-ready".to_string(),
+                                .map_err(|error| {
+                                    TorDialFailure {
+                                        error,
+                                        layer: TorLayer::Bootstrap,
+                                        retryable: false,
+                                        kind: "not-ready".to_string(),
+                                    }
                                 })?;
-                        }
-                        arti_connect_retry(&client, &host, port).await
-                    }) as RedialFuture
-                })) as BoxStream)
+                            }
+                            arti_connect_retry(&client, &host, port, &log).await
+                        }) as RedialFuture
+                    },
+                    log.clone(),
+                )) as BoxStream)
             }
-            TorClient::External(_) => Ok(stream),
+            TorClientBackend::External(_) => Ok(stream),
         },
         Err(failure) => {
             // Final failure: layer/kind diagnostics (target
             // stays only in the error itself, as before);
             // Arti bootstrap state shows if it stuck there.
-            let bootstrap = match client {
-                TorClient::Arti(client) => {
+            let bootstrap = match &client.backend {
+                TorClientBackend::Arti(client) => {
                     let status = client.bootstrap_status();
                     format!(
                         " bootstrap_frac={:.2} ready_for_traffic={} blocked={}",
@@ -1319,15 +1392,15 @@ pub async fn dial(client: &TorClient, target: &Target) -> Result<BoxStream, Core
                             .unwrap_or_else(|| "none".to_string())
                     )
                 }
-                TorClient::External(_) => String::new(),
+                TorClientBackend::External(_) => String::new(),
             };
-            eprintln!(
-                "tor outbound: layer={} kind={} retryable={} dial failed{}",
+            log.error(format!(
+                "layer={} kind={} retryable={} dial failed{}",
                 failure.layer.as_str(),
                 failure.kind,
                 failure.retryable,
                 bootstrap
-            );
+            ));
             Err(failure.error)
         }
     }
@@ -1553,7 +1626,7 @@ while True:
         p.data_directory = data_dir.to_string_lossy().into_owned();
         p.torrc = vec![("UseBridges".into(), "0".into())];
         let backend = validate(&p).unwrap();
-        let client = start(&backend).await.unwrap();
+        let client = start(&backend, TorLog::default()).await.unwrap();
         let target = Target {
             host: "example.onion".into(),
             port: 80,
@@ -1588,7 +1661,7 @@ while True:
         let mut p = params();
         p.executable_path = "/nonexistent/tor-binary".into();
         let backend = validate(&p).unwrap();
-        let error = match start(&backend).await {
+        let error = match start(&backend, TorLog::default()).await {
             Ok(_) => panic!("spawn should fail"),
             Err(e) => e.to_string(),
         };
@@ -1663,6 +1736,10 @@ while True:
         // schedule observed via injected sleep.
         let attempts = Arc::new(AtomicU32::new(0));
         let delays = Arc::new(Mutex::new(Vec::new()));
+        // Batch 4: retry diagnostics land in the logger
+        // ring (tagged), not on stderr via eprintln.
+        let logger = Arc::new(Logger::capture(LogLevel::Trace));
+        let log = TorLog::new(Some(logger.clone()), "outbound/tor[tor]".to_string());
         let a = attempts.clone();
         let d = delays.clone();
         let ok: Result<u32, TorDialFailure> = dial_with_retry(
@@ -1687,9 +1764,16 @@ while True:
                 async move { d.lock().unwrap().push(delay.as_millis()) }
             },
             || 0,
+            &log,
         )
         .await;
         assert_eq!(ok.unwrap(), 3);
+        let entries = logger.entries();
+        assert_eq!(entries.len(), 2, "one warn per retry: {entries:?}");
+        assert!(entries
+            .iter()
+            .all(|e| e.level == LogLevel::Warn && e.tag == "outbound/tor[tor]"));
+        assert!(entries[0].message.contains("layer=circuit"), "{entries:?}");
         assert_eq!(*delays.lock().unwrap(), vec![500, 1000]);
 
         // Transient forever: first attempt + 3 retries, then
@@ -1711,6 +1795,7 @@ while True:
             },
             |_delay| async {},
             || 0,
+            &TorLog::default(),
         )
         .await;
         assert_eq!(attempts.load(Ordering::SeqCst), 1 + TOR_DIAL_MAX_RETRIES);
@@ -1734,6 +1819,7 @@ while True:
             },
             |_delay| async { panic!("permanent error must not sleep/retry") },
             || 0,
+            &TorLog::default(),
         )
         .await;
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
@@ -1785,15 +1871,20 @@ while True:
         let counter = redials.clone();
         let (mut peer, rebuilt) = tokio::io::duplex(64 * 1024);
         let rebuilt = Arc::new(Mutex::new(Some(rebuilt)));
-        let mut stream =
-            ArtiRetryStream::new(Box::pin(CircuitClosedStream) as BoxStream, move || {
+        let logger = Arc::new(Logger::capture(LogLevel::Trace));
+        let log = TorLog::new(Some(logger.clone()), "outbound/tor[tor]".to_string());
+        let mut stream = ArtiRetryStream::new(
+            Box::pin(CircuitClosedStream) as BoxStream,
+            move || {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let rebuilt = rebuilt.clone();
                 Box::pin(async move {
                     let stream = rebuilt.lock().unwrap().take().unwrap();
                     Ok(Box::pin(stream) as BoxStream)
                 }) as RedialFuture
-            });
+            },
+            log,
+        );
         stream.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
         stream.flush().await.unwrap();
         // Read triggers rebuild; replayed request reaches
@@ -1810,6 +1901,14 @@ while True:
         let (mut stream, buf) = read_task.await.unwrap();
         assert_eq!(&buf, b"hello");
         assert_eq!(redials.load(Ordering::SeqCst), 1);
+        // Rebuild diagnostics went to the logger ring.
+        let entries = logger.entries();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.level == LogLevel::Warn && e.message.contains("rebuilding connection")),
+            "{entries:?}"
+        );
 
         // After first byte: peer drops, error/EOF surfaces
         // without another rebuild.

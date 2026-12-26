@@ -70,7 +70,11 @@ pub(crate) async fn api_stream_produce(
                         pw::boolean(&mut out, 2, false);
                         send!(out);
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        // Batch 4: lag is counted, not logged.
+                        engine.logger().record_broadcast_lagged(skipped);
+                        continue;
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         return (GRPC_OK, String::new());
                     }

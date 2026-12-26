@@ -85,7 +85,11 @@ pub use headers::sanitize_h2_headers;
 pub use http_client_options::{HttpClient, HttpClientRef};
 pub use listen_options::{socket_addr_of, InboundTlsConfig, ListenOptions};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
-pub use log::{instance_log_tag, Level as LogLevel, LogEntry, LogSink, Logger};
+pub use log::{
+    instance_log_tag, Level as LogLevel, LogEntry, LogSink, LogStats, Logger,
+    LOG_BROADCAST_CAPACITY, LOG_ENTRY_MAX_BYTES, LOG_PENDING_MAX_BYTES, LOG_PENDING_MAX_ENTRIES,
+    LOG_RING_MAX_BYTES, LOG_RING_MAX_ENTRIES, LOG_RING_RESERVED_BYTES, LOG_RING_RESERVED_ENTRIES,
+};
 pub use memory_trim::{
     allocator_collect, next_deadline, trim_gate_decide, MemoryTrimLevel, TrimGate, WakeBackoff,
 };

@@ -15,6 +15,30 @@
 //!
 //! The observable subscription is a push channel (capacity 128,
 //! observable.go) plus a bounded ring for saved-lines readers.
+//!
+//! Resource boundedness (batch 4, explicit deviation from
+//! official, which bounds none of this): one entry (tag +
+//! message, truncation marker included) is capped at 16KiB
+//! at the `log_entry` entrance, before the warn limiter, so
+//! a flood of huge distinct messages cannot grow the warn
+//! key map, the ring, a file, or a host callback payload
+//! without limit. The ring keeps at most 8192 entries /
+//! 4MiB (dual ledger: count and accounted bytes), of which
+//! 1024 entries / 1MiB are reserved for warn-and-above:
+//! low levels (info/debug/trace) may only evict low levels
+//! and may never encroach on the reserve, while
+//! warn/error/fatal/panic may use the whole ring and evict
+//! the oldest low entry first, then the oldest high entry.
+//! Pre-start pending is capped at 1024 entries / 512KiB
+//! with the same low/high eviction rule (no reserve).
+//! File output rotates at 4MiB keeping 3 files total
+//! (`path`, `path.1`, `path.2`; 12MiB), including a
+//! pre-existing oversize file at `start()`. Every drop /
+//! truncation / suppression / file error / broadcast lag
+//! is counted in `LogStats` (never reported through the
+//! log itself, which would recurse); `clear()` empties
+//! the queues but never the counters. All caps are
+//! internal constants, not configuration keys.
 //! Internal call sites carry the upstream logger tag: a
 //! per-instance tag (`inbound/<type>[<tag>]` and friends, see
 //! `instance_log_tag`) for instance-owned loggers, the
@@ -25,7 +49,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -139,6 +163,315 @@ fn color_for_id(value: u32) -> u8 {
     (color + 16) as u8
 }
 
+/// Hard cap on one entry's tag + message bytes, truncation
+/// marker included (batch 4).
+pub const LOG_ENTRY_MAX_BYTES: usize = 16 * 1024;
+/// Ring dual-ledger caps: entry count and accounted bytes.
+pub const LOG_RING_MAX_ENTRIES: usize = 8192;
+pub const LOG_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Ring partition reserved for warn-and-above (dual ledger).
+pub const LOG_RING_RESERVED_ENTRIES: usize = 1024;
+pub const LOG_RING_RESERVED_BYTES: usize = 1024 * 1024;
+/// Pre-start pending dual-ledger caps.
+pub const LOG_PENDING_MAX_ENTRIES: usize = 1024;
+pub const LOG_PENDING_MAX_BYTES: usize = 512 * 1024;
+/// Observable broadcast capacity (observable.go), unchanged.
+pub const LOG_BROADCAST_CAPACITY: usize = 128;
+/// File rotation: one file, files kept in total (current
+/// plus `.1`/`.2`), so the on-disk bound is 12MiB.
+const LOG_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const LOG_FILE_KEEP: usize = 3;
+const TRUNCATED_MARKER: &str = "[truncated]";
+/// Per-entry accounted overhead in the byte ledger (queue
+/// node, `LogEntry` struct, allocation slack): the ledger
+/// is an upper-bound estimate, not payload bytes alone.
+const LOG_ENTRY_OVERHEAD_BYTES: usize = 64;
+
+/// Boundedness counters + live queue depths (`service.logs`
+/// metadata / `service.memoryStats` `logBounded`). Counters
+/// are monotonic for the logger's lifetime: `clear()` does
+/// not reset them, so a host can diff two snapshots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogStats {
+    /// Entries truncated to `LOG_ENTRY_MAX_BYTES`.
+    pub truncated: u64,
+    /// Ring entries evicted (or low entries dropped because
+    /// only reserved/high space remained).
+    pub ring_evicted: u64,
+    /// Pending entries evicted/dropped before `start()`.
+    pub pending_evicted: u64,
+    /// Identical warnings suppressed by the warn limiter.
+    pub warn_suppressed_total: u64,
+    /// Log-file open/rotate/write/flush failures.
+    pub file_write_errors: u64,
+    /// Broadcast entries skipped by lagging subscribers,
+    /// accumulated from `RecvError::Lagged(n)` reports.
+    pub broadcast_lagged: u64,
+    pub ring_entries: usize,
+    pub ring_bytes: usize,
+    pub pending_entries: usize,
+    pub pending_bytes: usize,
+}
+
+#[derive(Default)]
+struct LogCounters {
+    truncated: AtomicU64,
+    ring_evicted: AtomicU64,
+    pending_evicted: AtomicU64,
+    warn_suppressed_total: AtomicU64,
+    file_write_errors: AtomicU64,
+    broadcast_lagged: AtomicU64,
+}
+
+fn entry_accounted_bytes(entry: &LogEntry) -> usize {
+    LOG_ENTRY_OVERHEAD_BYTES + entry.tag.len() + entry.message.len()
+}
+
+/// Warn-and-above lives in the protected partition.
+fn is_high_level(level: Level) -> bool {
+    level <= Level::Warn
+}
+
+struct QueuedEntry {
+    seq: u64,
+    bytes: usize,
+    entry: LogEntry,
+}
+
+/// Dual-ledger (count + bytes) bounded queue split into
+/// low (info/debug/trace) and high (warn-and-above)
+/// partitions, merged back in insertion order on read.
+/// Keeping the partitions separate makes eviction O(1)
+/// instead of scanning past protected entries on every
+/// insert during a low-level flood.
+struct LogQueue {
+    low: VecDeque<QueuedEntry>,
+    high: VecDeque<QueuedEntry>,
+    low_bytes: usize,
+    high_bytes: usize,
+    next_seq: u64,
+    max_entries: usize,
+    max_bytes: usize,
+    reserved_entries: usize,
+    reserved_bytes: usize,
+}
+
+impl LogQueue {
+    fn new(
+        max_entries: usize,
+        max_bytes: usize,
+        reserved_entries: usize,
+        reserved_bytes: usize,
+    ) -> LogQueue {
+        LogQueue {
+            low: VecDeque::new(),
+            high: VecDeque::new(),
+            low_bytes: 0,
+            high_bytes: 0,
+            next_seq: 0,
+            max_entries,
+            max_bytes,
+            reserved_entries,
+            reserved_bytes,
+        }
+    }
+
+    fn ring() -> LogQueue {
+        LogQueue::new(
+            LOG_RING_MAX_ENTRIES,
+            LOG_RING_MAX_BYTES,
+            LOG_RING_RESERVED_ENTRIES,
+            LOG_RING_RESERVED_BYTES,
+        )
+    }
+
+    fn pending() -> LogQueue {
+        LogQueue::new(LOG_PENDING_MAX_ENTRIES, LOG_PENDING_MAX_BYTES, 0, 0)
+    }
+
+    fn len(&self) -> usize {
+        self.low.len() + self.high.len()
+    }
+
+    fn bytes(&self) -> usize {
+        self.low_bytes + self.high_bytes
+    }
+
+    fn evict_oldest_low(&mut self) -> bool {
+        match self.low.pop_front() {
+            Some(evicted) => {
+                self.low_bytes -= evicted.bytes;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn evict_oldest_high(&mut self) -> bool {
+        match self.high.pop_front() {
+            Some(evicted) => {
+                self.high_bytes -= evicted.bytes;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Insert, evicting per the partition rules; returns
+    /// how many entries were lost (evicted plus the
+    /// incoming entry itself when it may not displace
+    /// protected entries).
+    fn push(&mut self, entry: LogEntry) -> u64 {
+        let bytes = entry_accounted_bytes(&entry);
+        if bytes > self.max_bytes {
+            return 1;
+        }
+        let mut lost = 0u64;
+        if is_high_level(entry.level) {
+            // High may use the whole queue; sacrifice the
+            // oldest low entry first so warn/error history
+            // survives a debug flood, then oldest high.
+            while self.len() >= self.max_entries || self.bytes() + bytes > self.max_bytes {
+                if self.evict_oldest_low() || self.evict_oldest_high() {
+                    lost += 1;
+                } else {
+                    return lost + 1;
+                }
+            }
+        } else {
+            // Low is confined to the unreserved partition
+            // on both ledgers and to the overall caps, and
+            // may only evict low entries. With no low entry
+            // to evict the incoming entry is dropped rather
+            // than encroaching on the reserve.
+            let low_max_entries = self.max_entries - self.reserved_entries;
+            let low_max_bytes = self.max_bytes - self.reserved_bytes;
+            while self.low.len() >= low_max_entries
+                || self.low_bytes + bytes > low_max_bytes
+                || self.len() >= self.max_entries
+                || self.bytes() + bytes > self.max_bytes
+            {
+                if self.evict_oldest_low() {
+                    lost += 1;
+                } else {
+                    return lost + 1;
+                }
+            }
+        }
+        let queued = QueuedEntry {
+            seq: self.next_seq,
+            bytes,
+            entry,
+        };
+        self.next_seq += 1;
+        if is_high_level(queued.entry.level) {
+            self.high_bytes += bytes;
+            self.high.push_back(queued);
+        } else {
+            self.low_bytes += bytes;
+            self.low.push_back(queued);
+        }
+        lost
+    }
+
+    fn entries(&self) -> Vec<LogEntry> {
+        let mut out = Vec::with_capacity(self.len());
+        let mut low = self.low.iter().peekable();
+        let mut high = self.high.iter().peekable();
+        loop {
+            match (low.peek(), high.peek()) {
+                (Some(l), Some(h)) => {
+                    if l.seq < h.seq {
+                        out.push(low.next().unwrap().entry.clone());
+                    } else {
+                        out.push(high.next().unwrap().entry.clone());
+                    }
+                }
+                (Some(_), None) => out.push(low.next().unwrap().entry.clone()),
+                (None, Some(_)) => out.push(high.next().unwrap().entry.clone()),
+                (None, None) => break,
+            }
+        }
+        out
+    }
+
+    fn drain_entries(&mut self) -> Vec<LogEntry> {
+        let entries = self.entries();
+        self.clear();
+        entries
+    }
+
+    fn clear(&mut self) {
+        self.low.clear();
+        self.high.clear();
+        self.low_bytes = 0;
+        self.high_bytes = 0;
+        self.next_seq = 0;
+    }
+}
+
+/// Truncate `text` to at most `max_bytes` on a char
+/// boundary (never splits a UTF-8 sequence).
+fn truncate_to_bytes(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+/// Cap tag + message at `LOG_ENTRY_MAX_BYTES`, marker
+/// included in the budget. The tag counts against the
+/// budget; a tag that alone fills it is itself truncated
+/// and the message becomes just the marker.
+fn truncate_entry(tag: &str, mut message: String) -> (String, String, bool) {
+    if tag.len() + message.len() <= LOG_ENTRY_MAX_BYTES {
+        return (tag.to_string(), message, false);
+    }
+    if tag.len() + TRUNCATED_MARKER.len() + 1 > LOG_ENTRY_MAX_BYTES {
+        let mut tag = tag.to_string();
+        truncate_to_bytes(&mut tag, LOG_ENTRY_MAX_BYTES - TRUNCATED_MARKER.len());
+        return (tag, TRUNCATED_MARKER.to_string(), true);
+    }
+    let budget = LOG_ENTRY_MAX_BYTES - tag.len() - TRUNCATED_MARKER.len() - 1;
+    truncate_to_bytes(&mut message, budget);
+    message.push(' ');
+    message.push_str(TRUNCATED_MARKER);
+    (tag.to_string(), message, true)
+}
+
+/// Append the warn-limiter suffix, re-capping the entry
+/// while keeping the suffix (and its suppressed count)
+/// intact at the end. Returns whether this stage
+/// truncated.
+fn append_warn_suffix(tag: &mut String, message: &mut String, suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    if tag.len() + message.len() + suffix.len() <= LOG_ENTRY_MAX_BYTES {
+        message.push_str(suffix);
+        return false;
+    }
+    if let Some(stripped) = message.strip_suffix(TRUNCATED_MARKER) {
+        *message = stripped.trim_end().to_string();
+    }
+    // A tag that alone filled the budget (message was just
+    // the marker) must shrink further to keep the suffix
+    // inside the cap.
+    let tag_budget = LOG_ENTRY_MAX_BYTES.saturating_sub(suffix.len() + TRUNCATED_MARKER.len() + 1);
+    truncate_to_bytes(tag, tag_budget);
+    let budget =
+        LOG_ENTRY_MAX_BYTES.saturating_sub(tag.len() + suffix.len() + TRUNCATED_MARKER.len() + 1);
+    truncate_to_bytes(message, budget);
+    message.push(' ');
+    message.push_str(TRUNCATED_MARKER);
+    message.push_str(suffix);
+    true
+}
+
 enum Sink {
     /// `output` unset: stderr, unless a platform (host) writer is
     /// attached, in which case upstream's DefaultWriter is
@@ -149,11 +482,83 @@ enum Sink {
     /// File output, opened at `start()` (observable.go Start),
     /// not at construction.
     FilePath(String),
-    File(std::fs::File),
+    File(FileSink),
     /// Open failed at start: upstream keeps io.Discard.
     Discard,
     /// Test/host capture: entries only land in the ring buffer.
     Capture,
+}
+
+/// Open log file with its tracked size for rotation.
+/// External appends to the same path are not tracked
+/// (residual: the bound assumes this process owns it).
+struct FileSink {
+    path: String,
+    file: std::fs::File,
+    size: u64,
+}
+
+fn rotated_path(path: &str, index: usize) -> String {
+    format!("{path}.{index}")
+}
+
+/// Shift `path` -> `path.1` -> `path.2`, dropping the
+/// oldest. An oversize backup (pre-existing, from before
+/// rotation existed or external writes) is removed
+/// instead of renamed, so the 12MiB total holds. The
+/// current file must be closed before calling.
+fn rotate_log_files(path: &str) -> std::io::Result<()> {
+    let oldest = rotated_path(path, LOG_FILE_KEEP - 1);
+    match std::fs::remove_file(&oldest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    for index in (1..LOG_FILE_KEEP - 1).rev() {
+        let from = rotated_path(path, index);
+        let to = rotated_path(path, index + 1);
+        match std::fs::metadata(&from) {
+            Ok(meta) if meta.len() > LOG_FILE_MAX_BYTES => std::fs::remove_file(&from)?,
+            Ok(_) => std::fs::rename(&from, &to)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match std::fs::rename(path, rotated_path(path, 1)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Open (append/create) the log file at `start()`,
+/// rotating first when a pre-existing file is already at
+/// or over the cap, and dropping oversize backups so the
+/// total bound holds from startup.
+fn open_log_file(path: &str) -> std::io::Result<FileSink> {
+    for index in 1..LOG_FILE_KEEP {
+        let backup = rotated_path(path, index);
+        if let Ok(meta) = std::fs::metadata(&backup) {
+            if meta.len() > LOG_FILE_MAX_BYTES {
+                std::fs::remove_file(&backup)?;
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() && meta.len() >= LOG_FILE_MAX_BYTES {
+            rotate_log_files(path)?;
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    Ok(FileSink {
+        path: path.to_string(),
+        file,
+        size,
+    })
 }
 
 pub struct Logger {
@@ -162,7 +567,7 @@ pub struct Logger {
     timestamp: bool,
     to_file: bool,
     sink: Mutex<Sink>,
-    ring: Mutex<VecDeque<LogEntry>>,
+    ring: Mutex<LogQueue>,
     /// Host log callback (libbox CommandClientHandler.WriteLogs);
     /// invoked synchronously on the logging thread.
     host_sink: Mutex<Option<LogSink>>,
@@ -178,10 +583,10 @@ pub struct Logger {
     /// (observable.go), flushed in order at start. Panic/fatal
     /// bypass the queue.
     started: Mutex<bool>,
-    /// Bounded like the ring (E23): a logger that is never
-    /// started must not accumulate entries without limit;
-    /// oldest drop first.
-    pending: Mutex<VecDeque<LogEntry>>,
+    /// Bounded (E23, batch 4 dual ledger): a logger that
+    /// is never started must not accumulate entries
+    /// without limit.
+    pending: Mutex<LogQueue>,
     /// observable.go subscriber channel (capacity 128); slow
     /// subscribers lag and drop, matching the non-blocking
     /// upstream send.
@@ -192,6 +597,9 @@ pub struct Logger {
     /// the ring/console/host sink with the identical line
     /// per connection attempt, evicting every other entry).
     warn_limiter: Mutex<WarnLimiter>,
+    /// Monotonic boundedness counters (batch 4); see
+    /// `LogStats`. Never reset by `clear()`.
+    counters: LogCounters,
 }
 
 /// Identical (tag, message) warnings allowed per window
@@ -269,8 +677,6 @@ impl WarnLimiter {
     }
 }
 
-const RING_CAPACITY: usize = 1024;
-
 impl Logger {
     /// Build from parsed `log` options (official `log/log.go` New).
     /// `disabled` returns the NOP factory: level/output are not
@@ -293,14 +699,15 @@ impl Logger {
                 timestamp: false,
                 to_file: false,
                 sink: Mutex::new(Sink::Capture),
-                ring: Mutex::new(VecDeque::new()),
+                ring: Mutex::new(LogQueue::ring()),
                 host_sink: Mutex::new(None),
                 observable: AtomicBool::new(false),
                 base: Instant::now(),
                 started: Mutex::new(true),
-                pending: Mutex::new(VecDeque::new()),
-                subscribers: tokio::sync::broadcast::channel(128).0,
+                pending: Mutex::new(LogQueue::pending()),
+                subscribers: tokio::sync::broadcast::channel(LOG_BROADCAST_CAPACITY).0,
                 warn_limiter: Mutex::new(WarnLimiter::default()),
+                counters: LogCounters::default(),
             });
         }
         let level = match level {
@@ -320,14 +727,15 @@ impl Logger {
             timestamp,
             to_file,
             sink: Mutex::new(sink),
-            ring: Mutex::new(VecDeque::new()),
+            ring: Mutex::new(LogQueue::ring()),
             host_sink: Mutex::new(None),
             observable: AtomicBool::new(observable),
             base: Instant::now(),
             started: Mutex::new(false),
-            pending: Mutex::new(VecDeque::new()),
-            subscribers: tokio::sync::broadcast::channel(128).0,
+            pending: Mutex::new(LogQueue::pending()),
+            subscribers: tokio::sync::broadcast::channel(LOG_BROADCAST_CAPACITY).0,
             warn_limiter: Mutex::new(WarnLimiter::default()),
+            counters: LogCounters::default(),
         })
     }
 
@@ -341,13 +749,15 @@ impl Logger {
             let mut sink = self.sink.lock().unwrap();
             if let Sink::FilePath(path) = &*sink {
                 let path = path.clone();
-                match std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                {
+                // Batch 4: a pre-existing oversize file (or
+                // backup) rotates/drops here, before the
+                // first append, so the 12MiB total holds.
+                match open_log_file(&path) {
                     Ok(file) => *sink = Sink::File(file),
                     Err(e) => {
+                        self.counters
+                            .file_write_errors
+                            .fetch_add(1, Ordering::Relaxed);
                         *sink = Sink::Discard;
                         error = Some(format!("open log output {path}: {e}"));
                     }
@@ -363,7 +773,7 @@ impl Logger {
                 };
             }
             *started = true;
-            std::mem::take(&mut *self.pending.lock().unwrap())
+            self.pending.lock().unwrap().drain_entries()
         };
         for entry in pending {
             self.output(&entry);
@@ -383,14 +793,15 @@ impl Logger {
             timestamp: false,
             to_file: false,
             sink: Mutex::new(Sink::Capture),
-            ring: Mutex::new(VecDeque::new()),
+            ring: Mutex::new(LogQueue::ring()),
             host_sink: Mutex::new(None),
             observable: AtomicBool::new(true),
             base: Instant::now(),
             started: Mutex::new(true),
-            pending: Mutex::new(VecDeque::new()),
-            subscribers: tokio::sync::broadcast::channel(128).0,
+            pending: Mutex::new(LogQueue::pending()),
+            subscribers: tokio::sync::broadcast::channel(LOG_BROADCAST_CAPACITY).0,
             warn_limiter: Mutex::new(WarnLimiter::default()),
+            counters: LogCounters::default(),
         }
     }
 
@@ -461,23 +872,40 @@ impl Logger {
         self.log_entry(level, tag, Some((id, created)), message.into());
     }
 
-    fn log_entry(&self, level: Level, tag: &str, id: Option<(u32, Instant)>, mut message: String) {
+    fn log_entry(&self, level: Level, tag: &str, id: Option<(u32, Instant)>, message: String) {
         // observableLogger.Log: entries above the configured level
         // still reach platform writers and observable subscribers;
         // only the console/file writer is level-filtered (output).
         if !self.would_log(level) {
             return;
         }
+        // Batch 4: cap the entry at the entrance, before
+        // the warn limiter keys on it, so huge messages
+        // cannot grow the limiter map or any queue/file/
+        // host payload. Panic/fatal take the same path.
+        let (mut tag, mut message, mut truncated) = truncate_entry(tag, message);
         if level == Level::Warn {
             match self
                 .warn_limiter
                 .lock()
                 .unwrap()
-                .admit(tag, &message, Instant::now())
+                .admit(&tag, &message, Instant::now())
             {
-                Some(suffix) => message.push_str(&suffix),
-                None => return,
+                Some(suffix) => {
+                    if append_warn_suffix(&mut tag, &mut message, &suffix) {
+                        truncated = true;
+                    }
+                }
+                None => {
+                    self.counters
+                        .warn_suppressed_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
             }
+        }
+        if truncated {
+            self.counters.truncated.fetch_add(1, Ordering::Relaxed);
         }
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -487,18 +915,55 @@ impl Logger {
             level,
             message,
             at,
-            tag: tag.to_string(),
+            tag,
             id,
         };
         if level != Level::Fatal && level != Level::Panic && !*self.started.lock().unwrap() {
-            let mut pending = self.pending.lock().unwrap();
-            if pending.len() >= RING_CAPACITY {
-                pending.pop_front();
+            let lost = self.pending.lock().unwrap().push(entry);
+            if lost > 0 {
+                self.counters
+                    .pending_evicted
+                    .fetch_add(lost, Ordering::Relaxed);
             }
-            pending.push_back(entry);
             return;
         }
         self.output(&entry);
+    }
+
+    /// Append one line to the file sink, rotating first
+    /// when the line would cross the 4MiB cap (batch 4).
+    /// Rotation/open/write failures are counted and the
+    /// sink degrades to Discard on rotation failure, so a
+    /// broken path can never grow the file without bound;
+    /// plain write failures keep the sink for the next
+    /// line. Never logs the failure (recursion).
+    fn write_file_line(&self, sink: Sink, line: &str) -> Sink {
+        let Sink::File(mut file_sink) = sink else {
+            return sink;
+        };
+        let line_len = line.len() as u64 + 1;
+        if file_sink.size > 0 && file_sink.size + line_len > LOG_FILE_MAX_BYTES {
+            let path = file_sink.path.clone();
+            drop(file_sink);
+            match rotate_log_files(&path).and_then(|()| open_log_file(&path)) {
+                Ok(new_sink) => file_sink = new_sink,
+                Err(_) => {
+                    self.counters
+                        .file_write_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Sink::Discard;
+                }
+            }
+        }
+        match writeln!(file_sink.file, "{line}").and_then(|()| file_sink.file.flush()) {
+            Ok(()) => file_sink.size += line_len,
+            Err(_) => {
+                self.counters
+                    .file_write_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Sink::File(file_sink)
     }
 
     /// observable.go output(): console/file first (panic panics,
@@ -512,8 +977,9 @@ impl Logger {
         if level <= self.level {
             let line = self.format(entry);
             formatted = Some(line.clone());
-            let mut sink = self.sink.lock().unwrap();
-            match &mut *sink {
+            let mut sink_guard = self.sink.lock().unwrap();
+            let mut sink = std::mem::replace(&mut *sink_guard, Sink::Discard);
+            match &mut sink {
                 Sink::DefaultStderr => {
                     // Platform writer attached: DefaultWriter is
                     // io.Discard upstream, no stderr double-write.
@@ -527,13 +993,13 @@ impl Logger {
                 Sink::Stdout => {
                     let _ = writeln!(std::io::stdout(), "{line}");
                 }
-                Sink::File(file) => {
-                    let _ = writeln!(file, "{line}");
-                    let _ = file.flush();
+                Sink::File(_) => {
+                    sink = self.write_file_line(sink, &line);
                 }
                 Sink::FilePath(_) | Sink::Discard | Sink::Capture => {}
             }
-            drop(sink);
+            *sink_guard = sink;
+            drop(sink_guard);
             if level == Level::Panic {
                 panic!("{line}");
             }
@@ -542,12 +1008,15 @@ impl Logger {
             }
         }
         if self.observable.load(Ordering::SeqCst) {
-            let mut ring = self.ring.lock().unwrap();
-            if ring.len() >= RING_CAPACITY {
-                ring.pop_front();
+            let lost = self.ring.lock().unwrap().push(entry.clone());
+            if lost > 0 {
+                self.counters
+                    .ring_evicted
+                    .fetch_add(lost, Ordering::Relaxed);
             }
-            ring.push_back(entry.clone());
-            drop(ring);
+            // No receivers is not lag; lagging receivers
+            // report `Lagged(n)` via
+            // `record_broadcast_lagged`.
             let _ = self.subscribers.send(entry.clone());
         }
         if let Some(sink) = self.host_sink.lock().unwrap().clone() {
@@ -612,9 +1081,9 @@ impl Logger {
         self.ring
             .lock()
             .unwrap()
-            .iter()
+            .entries()
+            .into_iter()
             .filter(|e| e.level <= max_level && e.at >= since)
-            .cloned()
             .collect()
     }
 
@@ -631,13 +1100,43 @@ impl Logger {
     /// to leave pending behind, so cleared logs reappeared
     /// at start).
     pub fn clear(&self) {
+        // Queues and warn windows only: boundedness
+        // counters are monotonic and survive clear
+        // (batch 4), so hosts can diff snapshots.
         self.ring.lock().unwrap().clear();
         self.pending.lock().unwrap().clear();
         self.warn_limiter.lock().unwrap().windows.clear();
     }
 
     pub fn entries(&self) -> Vec<LogEntry> {
-        self.ring.lock().unwrap().iter().cloned().collect()
+        self.ring.lock().unwrap().entries()
+    }
+
+    /// Boundedness counters + live queue depths (batch 4).
+    pub fn stats(&self) -> LogStats {
+        let ring = self.ring.lock().unwrap();
+        let pending = self.pending.lock().unwrap();
+        LogStats {
+            truncated: self.counters.truncated.load(Ordering::Relaxed),
+            ring_evicted: self.counters.ring_evicted.load(Ordering::Relaxed),
+            pending_evicted: self.counters.pending_evicted.load(Ordering::Relaxed),
+            warn_suppressed_total: self.counters.warn_suppressed_total.load(Ordering::Relaxed),
+            file_write_errors: self.counters.file_write_errors.load(Ordering::Relaxed),
+            broadcast_lagged: self.counters.broadcast_lagged.load(Ordering::Relaxed),
+            ring_entries: ring.len(),
+            ring_bytes: ring.bytes(),
+            pending_entries: pending.len(),
+            pending_bytes: pending.bytes(),
+        }
+    }
+
+    /// Accumulate broadcast entries a subscriber skipped
+    /// (`RecvError::Lagged(n)`); the sender cannot observe
+    /// lag, so subscribers report it here (batch 4).
+    pub fn record_broadcast_lagged(&self, skipped: u64) {
+        self.counters
+            .broadcast_lagged
+            .fetch_add(skipped, Ordering::Relaxed);
     }
 }
 
@@ -841,12 +1340,16 @@ mod tests {
             std::process::id()
         ));
         let logger = Logger::new(false, None, Some(path.to_str().unwrap()), false, true).unwrap();
-        for i in 0..(RING_CAPACITY + 76) {
+        for i in 0..(LOG_PENDING_MAX_ENTRIES + 76) {
             logger.log(Level::Info, format!("msg-{i}"));
         }
+        let stats = logger.stats();
+        assert_eq!(stats.pending_entries, LOG_PENDING_MAX_ENTRIES);
+        assert!(stats.pending_bytes <= LOG_PENDING_MAX_BYTES);
+        assert_eq!(stats.pending_evicted, 76);
         logger.start().unwrap();
         let entries = logger.entries();
-        assert_eq!(entries.len(), RING_CAPACITY);
+        assert_eq!(entries.len(), LOG_PENDING_MAX_ENTRIES);
         assert_eq!(entries[0].message, "msg-76", "oldest pending drops first");
 
         let logger = Logger::new(false, None, Some(path.to_str().unwrap()), false, true).unwrap();
@@ -854,6 +1357,21 @@ mod tests {
         logger.clear();
         logger.start().unwrap();
         assert!(logger.entries().is_empty(), "clear must drop pending too");
+        // Counters survive clear (batch 4).
+        let logger = Logger::capture(Level::Trace);
+        logger.log(Level::Info, "x".repeat(LOG_ENTRY_MAX_BYTES * 2));
+        for _ in 0..(WARN_BURST + 3) {
+            logger.log(Level::Warn, "same warning");
+        }
+        let before = logger.stats();
+        assert_eq!(before.truncated, 1);
+        assert_eq!(before.warn_suppressed_total, 3);
+        logger.clear();
+        assert!(logger.entries().is_empty());
+        let after = logger.stats();
+        assert_eq!(after.truncated, before.truncated);
+        assert_eq!(after.warn_suppressed_total, before.warn_suppressed_total);
+        assert_eq!(after.ring_entries, 0);
         let _ = std::fs::remove_file(path);
     }
 
@@ -916,5 +1434,383 @@ mod tests {
         let text = format_timestamp(1_797_379_200);
         assert_eq!(text.len(), 25, "{text}");
         assert!(text.as_bytes()[0] == b'+' || text.as_bytes()[0] == b'-');
+    }
+    #[test]
+    fn entry_truncation_caps_tag_plus_message_with_marker() {
+        let logger = Logger::capture(Level::Trace);
+        // ASCII flood: tag counts against the 16KiB budget.
+        logger.log_tagged(Level::Info, "dns", "x".repeat(100_000));
+        // Multi-byte flood: truncation lands on a char
+        // boundary (a valid String by construction) and
+        // the marker is inside the budget.
+        logger.log_tagged(Level::Info, "dns", "界".repeat(10_000));
+        // A tag that alone fills the budget is truncated
+        // itself; the message becomes just the marker.
+        logger.log_tagged(Level::Info, &"t".repeat(20_000), "hello");
+        // Exactly at the cap: untouched, no marker.
+        logger.log_tagged(Level::Info, "dns", "y".repeat(LOG_ENTRY_MAX_BYTES - 3));
+        let entries = logger.entries();
+        assert_eq!(entries.len(), 4);
+        for entry in &entries[..3] {
+            assert!(
+                entry.tag.len() + entry.message.len() <= LOG_ENTRY_MAX_BYTES,
+                "tag {} + message {} over cap",
+                entry.tag.len(),
+                entry.message.len()
+            );
+            assert!(
+                entry.message.ends_with(TRUNCATED_MARKER),
+                "{}",
+                entry.message
+            );
+        }
+        assert!(entries[1].message.starts_with('界'));
+        assert_eq!(entries[2].message, TRUNCATED_MARKER);
+        assert!(!entries[3].message.contains(TRUNCATED_MARKER));
+        assert_eq!(logger.stats().truncated, 3);
+    }
+
+    #[test]
+    fn truncation_runs_before_warn_limiter() {
+        // Warnings differing only past the truncation
+        // point are identical after truncation, so the
+        // limiter suppresses the flood instead of keying
+        // on unbounded distinct messages.
+        let logger = Logger::capture(Level::Trace);
+        for i in 0..10 {
+            logger.log(Level::Warn, format!("{}{i}", "x".repeat(20_000)));
+        }
+        let entries = logger.entries();
+        assert_eq!(entries.len(), WARN_BURST as usize);
+        assert!(entries.iter().all(
+            |e| e.message.len() <= LOG_ENTRY_MAX_BYTES && e.message.ends_with(TRUNCATED_MARKER)
+        ));
+        let stats = logger.stats();
+        assert_eq!(stats.truncated, WARN_BURST as u64);
+        assert_eq!(stats.warn_suppressed_total, 10 - WARN_BURST as u64);
+        // The suppressed-count suffix is preserved inside
+        // the cap when it is appended to a truncated entry.
+        let (mut tag, mut message, truncated) = truncate_entry("dns", "x".repeat(50_000));
+        assert!(truncated);
+        let suffix = " (suppressed 42 identical warnings in the last 60s)";
+        assert!(append_warn_suffix(&mut tag, &mut message, suffix));
+        assert!(tag.len() + message.len() <= LOG_ENTRY_MAX_BYTES);
+        assert!(message.ends_with(suffix), "{message}");
+        assert_eq!(message.matches(TRUNCATED_MARKER).count(), 1);
+        // Huge tag + suffix still fits the cap.
+        let (mut tag, mut message, _) = truncate_entry(&"t".repeat(20_000), "hello".into());
+        assert!(append_warn_suffix(&mut tag, &mut message, suffix));
+        assert!(tag.len() + message.len() <= LOG_ENTRY_MAX_BYTES);
+        assert!(message.ends_with(suffix), "{message}");
+    }
+
+    #[test]
+    fn panic_entry_is_truncated_before_panicking() {
+        // Fatal takes the same log_entry path (process
+        // exit cannot be exercised in-process).
+        let logger = Logger::capture(Level::Trace);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            logger.log_tagged(Level::Panic, "dns", "x".repeat(100_000));
+        }));
+        let payload = result.expect_err("panic level must panic");
+        let text = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(text.contains(TRUNCATED_MARKER), "panic payload truncated");
+        assert!(text.len() < LOG_ENTRY_MAX_BYTES + 128, "{}", text.len());
+        assert_eq!(logger.stats().truncated, 1);
+    }
+
+    fn sized(label: &str) -> String {
+        format!("{label:<36}")
+    }
+
+    fn queued(level: Level, message: &str) -> LogEntry {
+        LogEntry {
+            level,
+            message: message.to_string(),
+            at: 0,
+            tag: String::new(),
+            id: None,
+        }
+    }
+
+    #[test]
+    fn queue_dual_ledger_and_reserved_partition() {
+        // 10 entries / 1000 bytes, 3 / 300 reserved for
+        // high: low is confined to 7 / 700. Each entry
+        // accounts 64 overhead + 36 message = 100 bytes.
+        let mut queue = LogQueue::new(10, 1000, 3, 300);
+        for i in 0..7 {
+            assert_eq!(
+                queue.push(queued(Level::Info, &sized(&format!("low-{i:02}")))),
+                0
+            );
+        }
+        assert_eq!(queue.len(), 7);
+        assert_eq!(queue.bytes(), 700);
+        // Low byte/count partition full: oldest low goes,
+        // reserve untouched.
+        assert_eq!(queue.push(queued(Level::Debug, &sized("low-07"))), 1);
+        assert_eq!(queue.len(), 7);
+        assert!(!queue
+            .entries()
+            .iter()
+            .any(|e| e.message.starts_with("low-00")));
+        // High entries use the reserve up to the full caps.
+        for i in 0..3 {
+            assert_eq!(
+                queue.push(queued(Level::Warn, &sized(&format!("hi-{i:02}")))),
+                0
+            );
+        }
+        assert_eq!(queue.len(), 10);
+        assert_eq!(queue.bytes(), 1000);
+        // Low flood still only evicts low.
+        assert_eq!(queue.push(queued(Level::Info, &sized("low-08"))), 1);
+        assert_eq!(
+            queue
+                .entries()
+                .iter()
+                .filter(|e| is_high_level(e.level))
+                .count(),
+            3
+        );
+        // High overflow evicts oldest low first, then high.
+        assert_eq!(queue.push(queued(Level::Error, &sized("hi-03"))), 1);
+        assert_eq!(
+            queue
+                .entries()
+                .iter()
+                .filter(|e| is_high_level(e.level))
+                .count(),
+            4
+        );
+        assert_eq!(queue.len(), 10);
+        assert!(queue.bytes() <= 1000);
+        // Insertion order is preserved across partitions.
+        let messages: Vec<String> = queue.entries().into_iter().map(|e| e.message).collect();
+        assert!(messages[0].starts_with("low-03"), "{messages:?}");
+        assert!(
+            messages.last().unwrap().starts_with("hi-03"),
+            "{messages:?}"
+        );
+
+        // All-high queue: an incoming low entry is dropped
+        // rather than displacing protected entries.
+        let mut queue = LogQueue::new(3, 300, 1, 100);
+        for i in 0..3 {
+            queue.push(queued(Level::Error, &sized(&format!("hi-{i:02}"))));
+        }
+        assert_eq!(queue.push(queued(Level::Info, &sized("low-00"))), 1);
+        assert_eq!(queue.len(), 3);
+        assert!(queue.entries().iter().all(|e| is_high_level(e.level)));
+        // Byte ledger alone binds even under the count cap.
+        let mut queue = LogQueue::new(100, 1000, 0, 0);
+        for _ in 0..20 {
+            queue.push(queued(Level::Info, &"x".repeat(136)));
+        }
+        assert_eq!(queue.len(), 5);
+        assert_eq!(queue.bytes(), 1000);
+    }
+
+    #[test]
+    fn ring_count_and_byte_caps_with_level_protection() {
+        let logger = Logger::capture(Level::Trace);
+        let low_cap = LOG_RING_MAX_ENTRIES - LOG_RING_RESERVED_ENTRIES;
+        for i in 0..(low_cap + 500) {
+            logger.log(Level::Info, format!("info-{i}"));
+        }
+        let stats = logger.stats();
+        assert_eq!(
+            stats.ring_entries, low_cap,
+            "low confined to unreserved partition"
+        );
+        assert_eq!(stats.ring_evicted, 500);
+        // Warn entries fill the reserve without evicting low.
+        for i in 0..LOG_RING_RESERVED_ENTRIES {
+            logger.log(Level::Warn, format!("warn-{i}"));
+        }
+        let stats = logger.stats();
+        assert_eq!(stats.ring_entries, LOG_RING_MAX_ENTRIES);
+        assert_eq!(stats.ring_evicted, 500);
+        // Debug flood evicts only low; every warn survives.
+        for i in 0..1000 {
+            logger.log(Level::Debug, format!("debug-{i}"));
+        }
+        let entries = logger.entries();
+        assert_eq!(entries.len(), LOG_RING_MAX_ENTRIES);
+        assert_eq!(
+            entries.iter().filter(|e| e.level == Level::Warn).count(),
+            LOG_RING_RESERVED_ENTRIES
+        );
+        // Byte ledger: 16KiB-class low entries bind on
+        // bytes long before the count cap.
+        let logger = Logger::capture(Level::Trace);
+        for _ in 0..300 {
+            logger.log(Level::Info, "x".repeat(16_000));
+        }
+        let stats = logger.stats();
+        assert!(stats.ring_bytes <= LOG_RING_MAX_BYTES - LOG_RING_RESERVED_BYTES);
+        assert!(stats.ring_entries < 300);
+        assert!(stats.ring_evicted > 0);
+        // High entries may spend the reserved bytes too.
+        for i in 0..100 {
+            logger.log(Level::Error, format!("{}{i}", "e".repeat(16_000)));
+        }
+        let stats = logger.stats();
+        assert!(stats.ring_bytes <= LOG_RING_MAX_BYTES);
+        assert!(stats.ring_bytes > LOG_RING_MAX_BYTES - LOG_RING_RESERVED_BYTES);
+    }
+
+    #[test]
+    fn pending_byte_cap_binds_before_start() {
+        let path = std::env::temp_dir().join(format!(
+            "sing-box-log-pending-bytes-test-{}.log",
+            std::process::id()
+        ));
+        let logger = Logger::new(false, None, Some(path.to_str().unwrap()), false, true).unwrap();
+        for _ in 0..100 {
+            logger.log(Level::Info, "x".repeat(16_000));
+        }
+        let stats = logger.stats();
+        assert!(stats.pending_bytes <= LOG_PENDING_MAX_BYTES, "{stats:?}");
+        assert!(stats.pending_entries < 100);
+        assert!(stats.pending_evicted > 0);
+        logger.start().unwrap();
+        assert_eq!(logger.entries().len(), stats.pending_entries);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn broadcast_lagged_accumulates_from_subscriber_reports() {
+        assert_eq!(LOG_BROADCAST_CAPACITY, 128);
+        let logger = Logger::capture(Level::Trace);
+        let mut subscription = logger.subscribe();
+        for i in 0..200 {
+            logger.log(Level::Info, format!("msg-{i}"));
+        }
+        let lagged = match subscription.try_recv() {
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => n,
+            other => panic!("expected Lagged, got {other:?}"),
+        };
+        assert_eq!(lagged, 200 - LOG_BROADCAST_CAPACITY as u64);
+        logger.record_broadcast_lagged(lagged);
+        logger.record_broadcast_lagged(3);
+        assert_eq!(logger.stats().broadcast_lagged, lagged + 3);
+        logger.clear();
+        assert_eq!(logger.stats().broadcast_lagged, lagged + 3);
+    }
+
+    fn log_test_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sing-box-log-{name}-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn file_rotation_keeps_three_files_within_total_cap() {
+        let dir = log_test_dir("rotate");
+        let path = dir.join("app.log");
+        std::fs::write(&path, vec![b'a'; (LOG_FILE_MAX_BYTES - 10) as usize]).unwrap();
+        std::fs::write(rotated_path(path.to_str().unwrap(), 1), "old-one").unwrap();
+        std::fs::write(rotated_path(path.to_str().unwrap(), 2), "old-two").unwrap();
+        let logger = Logger::new(false, None, Some(path.to_str().unwrap()), false, true).unwrap();
+        logger.start().unwrap();
+        // This line crosses the cap: rotate, then write.
+        logger.log(Level::Info, "rotate-me-please");
+        let main = std::fs::read_to_string(&path).unwrap();
+        assert!(main.contains("rotate-me-please"), "{main}");
+        assert_eq!(
+            std::fs::metadata(rotated_path(path.to_str().unwrap(), 1))
+                .unwrap()
+                .len(),
+            LOG_FILE_MAX_BYTES - 10
+        );
+        assert_eq!(
+            std::fs::read_to_string(rotated_path(path.to_str().unwrap(), 2)).unwrap(),
+            "old-one",
+            "oldest backup dropped, .1 shifted to .2"
+        );
+        assert!(!std::path::Path::new(&rotated_path(path.to_str().unwrap(), 3)).exists());
+        let total: u64 = [0, 1, 2]
+            .iter()
+            .map(|i| {
+                let p = if *i == 0 {
+                    path.clone()
+                } else {
+                    std::path::PathBuf::from(rotated_path(path.to_str().unwrap(), *i))
+                };
+                std::fs::metadata(p).unwrap().len()
+            })
+            .sum();
+        assert!(total <= 3 * LOG_FILE_MAX_BYTES, "{total}");
+        assert_eq!(logger.stats().file_write_errors, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversize_preexisting_file_rotates_at_start() {
+        let dir = log_test_dir("oversize");
+        let path = dir.join("app.log");
+        std::fs::write(&path, vec![b'b'; (LOG_FILE_MAX_BYTES + 100) as usize]).unwrap();
+        // Oversize backup is dropped, not shifted, so the
+        // total bound holds from startup.
+        std::fs::write(
+            rotated_path(path.to_str().unwrap(), 1),
+            vec![b'c'; (LOG_FILE_MAX_BYTES + 100) as usize],
+        )
+        .unwrap();
+        std::fs::write(rotated_path(path.to_str().unwrap(), 2), "old-two").unwrap();
+        let logger = Logger::new(false, None, Some(path.to_str().unwrap()), false, true).unwrap();
+        logger.start().unwrap();
+        logger.log(Level::Info, "after-rotate");
+        let main = std::fs::read_to_string(&path).unwrap();
+        assert!(main.contains("after-rotate"), "{main}");
+        assert_eq!(
+            std::fs::metadata(rotated_path(path.to_str().unwrap(), 1))
+                .unwrap()
+                .len(),
+            LOG_FILE_MAX_BYTES + 100,
+            "pre-existing main preserved as .1"
+        );
+        assert!(
+            !std::path::Path::new(&rotated_path(path.to_str().unwrap(), 2)).exists(),
+            "oversize backup dropped instead of shifted"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_write_and_open_failures_are_counted() {
+        // Open failure: counted, Discard sink, error
+        // returned (upstream shape), no log recursion.
+        let logger = Logger::new(
+            false,
+            None,
+            Some("/nonexistent-dir-xyz/app.log"),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(logger.start().is_err());
+        assert_eq!(logger.stats().file_write_errors, 1);
+        logger.log(Level::Error, "still observable");
+        assert_eq!(logger.entries().len(), 1);
+        // Write failure on a full device.
+        #[cfg(unix)]
+        {
+            let logger = Logger::new(false, None, Some("/dev/full"), false, true).unwrap();
+            logger.start().unwrap();
+            logger.log(Level::Info, "boom");
+            assert!(
+                logger.stats().file_write_errors >= 1,
+                "{:?}",
+                logger.stats()
+            );
+        }
     }
 }

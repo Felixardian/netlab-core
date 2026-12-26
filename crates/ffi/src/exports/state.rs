@@ -373,6 +373,21 @@ pub(crate) unsafe fn impl_memory_stats(
                     "muxPoolKeys": stats.dns_bounded.mux_pool_keys,
                     "muxPending": stats.dns_bounded.mux_pending,
                 },
+                // Boundedness batch 4: log ring/pending
+                // depths and monotonic drop counters
+                // (clearLogs does not reset them).
+                "logBounded": {
+                    "ringEntries": stats.log.ring_entries,
+                    "ringBytes": stats.log.ring_bytes,
+                    "pendingEntries": stats.log.pending_entries,
+                    "pendingBytes": stats.log.pending_bytes,
+                    "truncated": stats.log.truncated,
+                    "ringEvicted": stats.log.ring_evicted,
+                    "pendingEvicted": stats.log.pending_evicted,
+                    "warnSuppressedTotal": stats.log.warn_suppressed_total,
+                    "fileWriteErrors": stats.log.file_write_errors,
+                    "broadcastLagged": stats.log.broadcast_lagged,
+                },
             });
             let mut udp_state_estimate = stats.udp_state_estimate as u64;
             if !inner.tun_handles.is_empty() {

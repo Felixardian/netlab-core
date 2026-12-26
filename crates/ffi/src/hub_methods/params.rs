@@ -729,6 +729,15 @@ mod log_surface_tests {
             dispatch("service.logs", &json!({"service": service_id}), &ctx).expect("service.logs");
         let text = logs.as_str().expect("logs result is JSON text");
         assert!(text.contains("e23-marker"), "logs: {text}");
+        // Batch 4: boundedness metadata rides along.
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert!(parsed["logs"].is_array(), "{parsed}");
+        assert!(parsed["metadata"]["ringEntries"].is_number(), "{parsed}");
+        assert!(parsed["metadata"]["truncated"].is_number(), "{parsed}");
+        assert!(
+            parsed["metadata"]["broadcastLagged"].is_number(),
+            "{parsed}"
+        );
         dispatch("service.clearLogs", &json!({"service": service_id}), &ctx)
             .expect("service.clearLogs");
         let logs = dispatch("service.logs", &json!({"service": service_id}), &ctx)

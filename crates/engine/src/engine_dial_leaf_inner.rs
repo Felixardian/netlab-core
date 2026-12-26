@@ -902,8 +902,12 @@ impl Engine {
                         .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
                         .clone()
                 };
+                let tor_log = proto::outbound::tor::TorLog::new(
+                    Some(self.logger.clone()),
+                    common::instance_log_tag("outbound", "tor", tag),
+                );
                 let client = cell
-                    .get_or_try_init(|| proto::outbound::tor::start(&tor_backend))
+                    .get_or_try_init(|| proto::outbound::tor::start(&tor_backend, tor_log))
                     .await?
                     .clone();
                 proto::outbound::tor::dial(&client, target).await

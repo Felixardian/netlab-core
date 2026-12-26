@@ -67,11 +67,14 @@ pub(crate) unsafe fn impl_clear_logs(service: *mut SbService, err_out: *mut *mut
 }
 
 /// Buffered log entries as JSON
-/// `{"logs":[{"level","message","at","tag"}]}`, oldest
-/// first (hub `service.logs`, E23). The ring is enabled
-/// for ffi services at engine build; entries logged
-/// before that (none: build precedes any log) or while
-/// log.disabled are absent.
+/// `{"logs":[{"level","message","at","tag"}],
+/// "metadata":{...}}`, oldest first (hub `service.logs`,
+/// E23). `metadata` carries the batch-4 boundedness
+/// counters/depths (same shape as `service.memoryStats`
+/// `logBounded`); drops are counted there, never logged.
+/// The ring is enabled for ffi services at engine build;
+/// entries logged before that (none: build precedes any
+/// log) or while log.disabled are absent.
 pub(crate) unsafe fn impl_logs(
     service: *mut SbService,
     out: *mut *mut c_char,
@@ -82,6 +85,7 @@ pub(crate) unsafe fn impl_logs(
         err_out,
         |inner| {
             let engine = inner.ensure_engine()?;
+            let stats = engine.logger().stats();
             let logs: Vec<Value> = engine
                 .logger()
                 .entries()
@@ -95,7 +99,24 @@ pub(crate) unsafe fn impl_logs(
                     })
                 })
                 .collect();
-            Ok(Some(json!({"logs": logs}).to_string()))
+            Ok(Some(
+                json!({
+                    "logs": logs,
+                    "metadata": {
+                        "ringEntries": stats.ring_entries,
+                        "ringBytes": stats.ring_bytes,
+                        "pendingEntries": stats.pending_entries,
+                        "pendingBytes": stats.pending_bytes,
+                        "truncated": stats.truncated,
+                        "ringEvicted": stats.ring_evicted,
+                        "pendingEvicted": stats.pending_evicted,
+                        "warnSuppressedTotal": stats.warn_suppressed_total,
+                        "fileWriteErrors": stats.file_write_errors,
+                        "broadcastLagged": stats.broadcast_lagged,
+                    },
+                })
+                .to_string(),
+            ))
         },
         out,
     )

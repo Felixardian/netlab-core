@@ -365,6 +365,12 @@ fn hub_service_lifecycle_and_events() {
         memory["dnsCacheCapacity"].as_u64().unwrap() >= 1024,
         "{memory}"
     );
+    assert!(memory["logBounded"]["ringEntries"].is_number(), "{memory}");
+    assert!(memory["logBounded"]["ringEvicted"].is_number(), "{memory}");
+    assert!(
+        memory["logBounded"]["fileWriteErrors"].is_number(),
+        "{memory}"
+    );
     assert!(memory.get("udpFlows").is_none(), "{memory}");
     assert!(memory.get("fakeIpV4Used").is_none(), "{memory}");
     assert!(memory.get("sharedIdleBufferBytes").is_none(), "{memory}");

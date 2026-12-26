@@ -41,6 +41,10 @@ pub struct MemoryStats {
     /// DNS boundedness gates/depths (batch 2): gate
     /// drops, permit depths, singleflight/pending.
     pub dns_bounded: dns::DnsBoundedStats,
+    /// Log ring/pending depths + drop/truncation/
+    /// suppression/file-error/broadcast-lag counters
+    /// (batch 4).
+    pub log: common::LogStats,
 }
 
 /// What `Engine::clear_memory_caches` dropped. Idle
@@ -152,6 +156,7 @@ impl Engine {
             dns_cache_bytes_estimate: dns.cache_bytes_estimate,
             rule_program_bytes_estimate: rule_program,
             dns_bounded: dns.bounded,
+            log: self.logger.stats(),
         }
     }
 
