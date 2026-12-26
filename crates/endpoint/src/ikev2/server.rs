@@ -20,6 +20,10 @@ pub(super) struct ServerSession {
     /// DPD); built once IKE_AUTH completes.
     pub(super) core: Option<IkeSession>,
     pub(super) mobike_offered: bool,
+    /// RFC 7383 fragmentation negotiated in IKE_SA_INIT
+    /// (never over TCP encapsulation).
+    pub(super) fragmentation: bool,
+    pub(super) reassembler: FragmentReassembler,
     pub(super) peer_additional: Vec<IpAddr>,
     pub(super) dh_group: u16,
     pub(super) client_ips: Vec<IpAddr>,
@@ -37,7 +41,7 @@ pub(super) struct ServerSession {
     pub(super) tcp_tx: Option<mpsc::Sender<Vec<u8>>>,
     pub(super) stage: AuthStage,
     /// (message_id, response) retransmission cache.
-    pub(super) last_response: Option<(u32, Vec<u8>)>,
+    pub(super) last_response: Option<(u32, Vec<Vec<u8>>)>,
 }
 
 pub(super) enum AuthStage {
@@ -439,71 +443,94 @@ pub(super) async fn server_datagram(
                     out.push((peer, wire));
                 }
             }
-            EX_INTERMEDIATE => {
-                if let Ok(response) = handle_intermediate(&message, &ctx.sessions).await {
-                    let mut wire = vec![0, 0, 0, 0];
-                    wire.extend_from_slice(&response);
-                    out.push((peer, wire));
+            EX_INTERMEDIATE => match resolve_fragment(&message, &ctx.sessions).await {
+                FragmentInput::Drop => {}
+                FragmentInput::Cached(responses) => {
+                    for wire in marker_wires(responses) {
+                        out.push((peer, wire));
+                    }
                 }
-            }
+                FragmentInput::Ready(inner) => {
+                    if let Ok(responses) = handle_intermediate(&message, inner, &ctx.sessions).await
+                    {
+                        for wire in marker_wires(responses) {
+                            out.push((peer, wire));
+                        }
+                    }
+                }
+            },
             EX_AUTH => {
-                if let Ok(response) = handle_auth(
-                    &message,
-                    peer,
-                    &ctx.tag,
-                    &ctx.options,
-                    &ctx.server_auth,
-                    &ctx.addresses,
-                    &ctx.sessions,
-                    &ctx.assigned,
-                )
-                .await
-                {
-                    let mut wire = vec![0, 0, 0, 0];
-                    wire.extend_from_slice(&response);
-                    out.push((peer, wire));
-                    // Build the session core once AUTH has
-                    // installed the Child SA.
-                    let session_arc = ctx.sessions.lock().await.get(&message.spi_i).cloned();
-                    if let Some(session_arc) = session_arc {
-                        let mut session = session_arc.lock().await;
-                        if session.core.is_none() && matches!(session.stage, AuthStage::Done) {
-                            if let Some(esp) = session.esp.take() {
-                                // Baseline the core's local
-                                // address on the route-selected
-                                // source IP when listening on
-                                // the wildcard address, so the
-                                // MOBIKE probe scan does not
-                                // report a spurious move (and
-                                // announce additional
-                                // addresses) at its first tick.
-                                let core_local = if ctx.local_addr.ip().is_unspecified() {
-                                    probe_local_ip(session.peer)
-                                        .map(|ip| SocketAddr::new(ip, ctx.local_addr.port()))
-                                        .unwrap_or(ctx.local_addr)
-                                } else {
-                                    ctx.local_addr
-                                };
-                                let mut core = IkeSession::new(
-                                    session.peer,
-                                    core_local,
-                                    false,
-                                    false,
-                                    session.spi_i,
-                                    session.spi_r,
-                                    session.keys.clone(),
-                                    esp,
-                                    session.dh_group,
-                                    session.mobike_offered && session.tcp_tx.is_none(),
-                                    false,
-                                    ctx.policy,
-                                    ctx.dpd_interval,
-                                    0,
-                                    session.iv_counter.load(Ordering::SeqCst),
-                                    Instant::now(),
-                                );
-                                core.peer_additional = session.peer_additional.clone();
-                                session.core = Some(core);
+                let inner = match resolve_fragment(&message, &ctx.sessions).await {
+                    FragmentInput::Drop => None,
+                    FragmentInput::Cached(responses) => {
+                        for wire in marker_wires(responses) {
+                            out.push((peer, wire));
+                        }
+                        None
+                    }
+                    FragmentInput::Ready(inner) => Some(inner),
+                };
+                if let Some(inner) = inner {
+                    if let Ok(responses) = handle_auth(
+                        &message,
+                        inner,
+                        peer,
+                        &ctx.tag,
+                        &ctx.options,
+                        &ctx.server_auth,
+                        &ctx.addresses,
+                        &ctx.sessions,
+                        &ctx.assigned,
+                    )
+                    .await
+                    {
+                        for wire in marker_wires(responses) {
+                            out.push((peer, wire));
+                        }
+                        // Build the session core once AUTH has
+                        // installed the Child SA.
+                        let session_arc = ctx.sessions.lock().await.get(&message.spi_i).cloned();
+                        if let Some(session_arc) = session_arc {
+                            let mut session = session_arc.lock().await;
+                            if session.core.is_none() && matches!(session.stage, AuthStage::Done) {
+                                if let Some(esp) = session.esp.take() {
+                                    // Baseline the core's local
+                                    // address on the route-selected
+                                    // source IP when listening on
+                                    // the wildcard address, so the
+                                    // MOBIKE probe scan does not
+                                    // report a spurious move (and
+                                    // announce additional
+                                    // addresses) at its first tick.
+                                    let core_local = if ctx.local_addr.ip().is_unspecified() {
+                                        probe_local_ip(session.peer)
+                                            .map(|ip| SocketAddr::new(ip, ctx.local_addr.port()))
+                                            .unwrap_or(ctx.local_addr)
+                                    } else {
+                                        ctx.local_addr
+                                    };
+                                    let mut core = IkeSession::new(
+                                        session.peer,
+                                        core_local,
+                                        false,
+                                        false,
+                                        session.spi_i,
+                                        session.spi_r,
+                                        session.keys.clone(),
+                                        esp,
+                                        session.dh_group,
+                                        session.mobike_offered && session.tcp_tx.is_none(),
+                                        session.fragmentation,
+                                        false,
+                                        ctx.policy,
+                                        ctx.dpd_interval,
+                                        0,
+                                        session.iv_counter.load(Ordering::SeqCst),
+                                        Instant::now(),
+                                    );
+                                    core.peer_additional = session.peer_additional.clone();
+                                    session.core = Some(core);
+                                }
                             }
                         }
                     }
@@ -595,6 +622,61 @@ pub(super) async fn sync_session_map(
         for spi_i in valid {
             sessions.insert(spi_i, session_arc.clone());
         }
+    }
+}
+
+/// Inbound SKF handling for the pre-AUTH exchanges
+/// (IKE_INTERMEDIATE / IKE_AUTH), where no session core
+/// exists yet to reassemble in `IkeSession::handle_ike`.
+pub(super) enum FragmentInput {
+    /// Incomplete fragment set, invalid/unnegotiated
+    /// fragment, or retransmitted fragment other than the
+    /// first: send nothing (RFC 7383 §2.6/§2.6.1).
+    Drop,
+    /// Retransmitted fragment 1 of an already-processed
+    /// request: resend the cached response datagrams.
+    Cached(Vec<Vec<u8>>),
+    /// Unfragmented message (`None`: handler decrypts SK),
+    /// or a completed fragment set with its inner payloads.
+    Ready(Option<Vec<IkePayload>>),
+}
+
+pub(super) async fn resolve_fragment(message: &Message, sessions: &IkeSessions) -> FragmentInput {
+    let Some((number, total)) = message_fragment(message) else {
+        return FragmentInput::Ready(None);
+    };
+    if number == 0 || total == 0 || number > total {
+        return FragmentInput::Drop;
+    }
+    let Some(session_arc) = sessions.lock().await.get(&message.spi_i).cloned() else {
+        return FragmentInput::Drop;
+    };
+    let mut session = session_arc.lock().await;
+    if !session.fragmentation {
+        return FragmentInput::Drop;
+    }
+    let Ok((first_inner, chunk)) = decrypt_sk_content(message, &session.keys.sk_ei, PL_SKF) else {
+        return FragmentInput::Drop;
+    };
+    if let Some((message_id, cached)) = &session.last_response {
+        if *message_id == message.message_id {
+            return if number == 1 {
+                FragmentInput::Cached(cached.clone())
+            } else {
+                FragmentInput::Drop
+            };
+        }
+    }
+    match session.reassembler.feed(
+        FragKey::of(message),
+        number,
+        total,
+        first_inner,
+        chunk,
+        Instant::now(),
+    ) {
+        Some(inner) => FragmentInput::Ready(Some(inner)),
+        None => FragmentInput::Drop,
     }
 }
 
@@ -715,6 +797,17 @@ pub(super) async fn handle_sa_init(
     if addke_selected {
         payloads.push(notify_payload(NOTIFY_INTERMEDIATE_SUPPORTED, &[]));
     }
+    // RFC 7383 §2.3: echo IKE fragmentation support only
+    // when the initiator offered it, and never over TCP
+    // encapsulation.
+    let fragmentation = tcp_tx.is_none()
+        && message
+            .notifies()
+            .iter()
+            .any(|(t, _)| *t == NOTIFY_FRAGMENTATION_SUPPORTED);
+    if fragmentation {
+        payloads.push(notify_payload(NOTIFY_FRAGMENTATION_SUPPORTED, &[]));
+    }
     if let Some(body) = crate::ikev2::auth::certreq_body(&server_auth.client_roots) {
         payloads.push(IkePayload {
             payload_type: PL_CERTREQ,
@@ -734,6 +827,8 @@ pub(super) async fn handle_sa_init(
         esp: None,
         core: None,
         mobike_offered: false,
+        fragmentation,
+        reassembler: FragmentReassembler::default(),
         peer_additional: Vec::new(),
         dh_group: ke_group,
         client_ips: Vec::new(),
@@ -757,8 +852,9 @@ pub(super) async fn handle_sa_init(
 /// initiator's ML-KEM-768 key and re-derive IKE keys.
 pub(super) async fn handle_intermediate(
     message: &Message,
+    inner: Option<Vec<IkePayload>>,
     sessions: &IkeSessions,
-) -> Result<Vec<u8>, CoreError> {
+) -> Result<Vec<Vec<u8>>, CoreError> {
     let session = sessions
         .lock()
         .await
@@ -776,7 +872,10 @@ pub(super) async fn handle_intermediate(
             "ikev2-server: IKE_INTERMEDIATE without negotiated ADDKE1",
         ));
     }
-    let inner = sk_decrypt(message, &session.keys.sk_ei)?;
+    let inner = match inner {
+        Some(inner) => inner,
+        None => sk_decrypt(message, &session.keys.sk_ei)?,
+    };
     let ke = inner
         .iter()
         .find(|p| p.payload_type == PL_KE && p.body.len() >= 4)
@@ -788,7 +887,8 @@ pub(super) async fn handle_intermediate(
     }
     let (ct, shared) = mlkem768_encapsulate(&ke.body[4..])?;
     let response_inner = vec![ke_payload(KE_MLKEM768, &ct)];
-    let response = build_sk_message(
+    let mut iv_counter = session.iv_counter.load(Ordering::SeqCst);
+    let response = build_sk_messages(
         session.spi_i,
         session.spi_r,
         EX_INTERMEDIATE,
@@ -796,8 +896,12 @@ pub(super) async fn handle_intermediate(
         message.message_id,
         &session.keys.sk_er,
         &response_inner,
-        session.iv_counter.fetch_add(1, Ordering::SeqCst),
+        &mut iv_counter,
+        session
+            .fragmentation
+            .then(|| fragment_max_message_len(session.peer.ip())),
     );
+    session.iv_counter.store(iv_counter, Ordering::SeqCst);
     session.keys = addke_derive_keys(
         &session.keys,
         &shared,
@@ -814,6 +918,7 @@ pub(super) async fn handle_intermediate(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_auth(
     message: &Message,
+    inner: Option<Vec<IkePayload>>,
     peer: SocketAddr,
     _tag: &str,
     options: &IkeV2ServerOptions,
@@ -821,7 +926,7 @@ pub(super) async fn handle_auth(
     addresses: &[(IpAddr, u8)],
     sessions: &IkeSessions,
     assigned: &Arc<Mutex<HashSet<IpAddr>>>,
-) -> Result<Vec<u8>, CoreError> {
+) -> Result<Vec<Vec<u8>>, CoreError> {
     let session = sessions
         .lock()
         .await
@@ -840,7 +945,10 @@ pub(super) async fn handle_auth(
             "ikev2-server: IKE_AUTH before IKE_INTERMEDIATE ADDKE completed",
         ));
     }
-    let inner = sk_decrypt(message, &session.keys.sk_ei)?;
+    let inner = match inner {
+        Some(inner) => inner,
+        None => sk_decrypt(message, &session.keys.sk_ei)?,
+    };
     if has_notify(&inner, NOTIFY_MOBIKE_SUPPORTED) {
         session.mobike_offered = true;
     }
@@ -1082,7 +1190,8 @@ pub(super) async fn handle_auth(
                 }
             }
         };
-    let response = build_sk_message(
+    let mut iv_counter = session.iv_counter.load(Ordering::SeqCst);
+    let response = build_sk_messages(
         session.spi_i,
         session.spi_r,
         EX_AUTH,
@@ -1090,8 +1199,12 @@ pub(super) async fn handle_auth(
         message.message_id,
         &session.keys.sk_er,
         &response_inner,
-        session.iv_counter.fetch_add(1, Ordering::SeqCst),
+        &mut iv_counter,
+        session
+            .fragmentation
+            .then(|| fragment_max_message_len(session.peer.ip())),
     );
+    session.iv_counter.store(iv_counter, Ordering::SeqCst);
     session.last_response = Some((message.message_id, response.clone()));
     Ok(response)
 }

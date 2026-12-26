@@ -344,6 +344,7 @@ pub async fn start_client(
         peer_schemes,
         nat_dst_hash,
         addke_selected,
+        fragmentation_supported,
     ) = loop {
         let keypair = dh_generate(dh_group)?;
         let nonce_i = random_bytes(32);
@@ -398,6 +399,13 @@ pub async fn start_client(
         payloads.push(nat_d_src_payload(spi_i, 0, local_addr));
         payloads.push(nat_d_payload(NOTIFY_NAT_D_DST, spi_i, 0, peer));
         payloads.push(sig_hash_notify());
+        if !socket.is_tcp() {
+            // RFC 7383 §2.3: offer IKE fragmentation; only
+            // used when the responder echoes it. Not offered
+            // over TCP encapsulation, whose stream already
+            // carries large messages unfragmented.
+            payloads.push(notify_payload(NOTIFY_FRAGMENTATION_SUPPORTED, &[]));
+        }
         if !options.post_quantum.is_empty() {
             payloads.push(notify_payload(NOTIFY_INTERMEDIATE_SUPPORTED, &[]));
         }
@@ -519,6 +527,10 @@ pub async fn start_client(
                 .find(|(t, _)| *t == NOTIFY_NAT_D_DST)
                 .map(|(_, data)| data.clone()),
             addke_selected,
+            !socket.is_tcp()
+                && notifies
+                    .iter()
+                    .any(|(t, _)| *t == NOTIFY_FRAGMENTATION_SUPPORTED),
         );
     };
     if nat_detected && peer.port() == 500 && !socket.is_tcp() {
@@ -532,7 +544,9 @@ pub async fn start_client(
     if addke_selected {
         let (dk, ek) = mlkem768_keypair();
         let inner = vec![ke_payload(KE_MLKEM768, &ek)];
-        let request = build_sk_message(
+        // ML-KEM-768 encapsulation key (1184 bytes) is the
+        // canonical large message fragmentation exists for.
+        let requests = build_sk_messages(
             spi_i,
             spi_r,
             EX_INTERMEDIATE,
@@ -540,17 +554,22 @@ pub async fn start_client(
             1,
             &keys.sk_ei,
             &inner,
-            auth_iv_counter,
+            &mut auth_iv_counter,
+            fragmentation_supported.then(|| fragment_max_message_len(peer.ip())),
         );
-        auth_iv_counter += 1;
-        let response = exchange(&socket, peer, &request, true).await?;
-        let message = parse_message(&response)?;
+        let (message, resp_inner) = exchange_sk(
+            &socket,
+            peer,
+            requests,
+            &keys.sk_er,
+            fragmentation_supported,
+        )
+        .await?;
         if message.exchange != EX_INTERMEDIATE {
             return Err(msg(
                 "ikev2-client: unexpected exchange in INTERMEDIATE response",
             ));
         }
-        let resp_inner = sk_decrypt(&message, &keys.sk_er)?;
         let ke = resp_inner
             .iter()
             .find(|p| p.payload_type == PL_KE && p.body.len() >= 4)
@@ -680,7 +699,7 @@ pub async fn start_client(
     let mut message_id = auth_message_id;
     let mut iv_counter = auth_iv_counter;
     let inner = loop {
-        let request = build_sk_message(
+        let requests = build_sk_messages(
             spi_i,
             spi_r,
             EX_AUTH,
@@ -688,15 +707,20 @@ pub async fn start_client(
             message_id,
             &keys.sk_ei,
             &inner,
-            iv_counter,
+            &mut iv_counter,
+            fragmentation_supported.then(|| fragment_max_message_len(peer.ip())),
         );
-        iv_counter += 1;
-        let response = exchange(&socket, peer, &request, true).await?;
-        let message = parse_message(&response)?;
+        let (message, resp_inner) = exchange_sk(
+            &socket,
+            peer,
+            requests,
+            &keys.sk_er,
+            fragmentation_supported,
+        )
+        .await?;
         if message.exchange != EX_AUTH {
             return Err(msg("ikev2-client: unexpected exchange in AUTH response"));
         }
-        let resp_inner = sk_decrypt(&message, &keys.sk_er)?;
         if has_notify(&resp_inner, NOTIFY_MOBIKE_SUPPORTED) {
             mobike_supported = true;
         }
@@ -1082,6 +1106,7 @@ pub async fn start_client(
         esp,
         dh_group,
         mobike_supported,
+        fragmentation_supported,
         nat_detected,
         policy,
         dpd_interval,
@@ -1150,6 +1175,87 @@ pub(super) async fn exchange(
                         return Ok(data[4..].to_vec());
                     }
                     return Ok(data.to_vec());
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    timeout *= 2;
+                    break;
+                }
+            }
+        }
+    }
+    Err(msg("ikev2: exchange timed out"))
+}
+
+/// SK-protected exchange during IKE_INTERMEDIATE/IKE_AUTH:
+/// sends every request datagram (one SK message or all SKF
+/// fragments), retransmits them all on timeout (fragments
+/// are not individually acknowledged, RFC 7383 §2.6.1), and
+/// returns the response message with its decrypted inner
+/// payloads, reassembling a fragmented response. Stray or
+/// replayed datagrams that do not match the outstanding
+/// exchange are ignored.
+pub(super) async fn exchange_sk(
+    socket: &IkeTransport,
+    peer: SocketAddr,
+    requests: Vec<Vec<u8>>,
+    recv_keys: &SkKeys,
+    fragmentation: bool,
+) -> Result<(Message, Vec<IkePayload>), CoreError> {
+    let request = parse_message(&requests[0])?;
+    let wires = marker_wires(requests);
+    let mut reassembler = FragmentReassembler::default();
+    let mut timeout = Duration::from_secs(2);
+    for _ in 0..5 {
+        for wire in &wires {
+            socket.send(peer, wire).await?;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut buf = vec![0u8; 65536];
+            match tokio::time::timeout_at(deadline, socket.recv(&mut buf)).await {
+                Ok(Ok((0, _))) => continue, // TCP keepalive frame
+                Ok(Ok((n, _))) => {
+                    let data = &buf[..n];
+                    let data = if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
+                        &data[4..]
+                    } else {
+                        data
+                    };
+                    let Ok(message) = parse_message(data) else {
+                        continue;
+                    };
+                    if message.exchange != request.exchange
+                        || message.message_id != request.message_id
+                        || (message.spi_i, message.spi_r) != (request.spi_i, request.spi_r)
+                        || message.flags & 0x20 == 0
+                    {
+                        continue;
+                    }
+                    if let Some((number, total)) = message_fragment(&message) {
+                        if !fragmentation || number == 0 || total == 0 || number > total {
+                            continue;
+                        }
+                        let Ok((first_inner, chunk)) =
+                            decrypt_sk_content(&message, recv_keys, PL_SKF)
+                        else {
+                            continue;
+                        };
+                        if let Some(inner) = reassembler.feed(
+                            FragKey::of(&message),
+                            number,
+                            total,
+                            first_inner,
+                            chunk,
+                            Instant::now(),
+                        ) {
+                            return Ok((message, inner));
+                        }
+                        continue;
+                    }
+                    if let Ok(inner) = sk_decrypt(&message, recv_keys) {
+                        return Ok((message, inner));
+                    }
                 }
                 Ok(Err(e)) => return Err(e),
                 Err(_) => {
