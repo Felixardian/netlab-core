@@ -470,6 +470,66 @@ pub async fn shadowsocks_dial(
     ))
 }
 
+// Classic SS client streams only. Keep the existing frame boundaries,
+// little-endian per-direction counters and empty associated data. The
+// existing ring dependency selects its AES-GCM implementation at runtime.
+// UDP, server streams and SIP022 still use Cipher directly.
+enum ClassicClientCipher {
+    Gcm(Box<ring::aead::LessSafeKey>),
+    Other(Box<Cipher>),
+}
+
+impl ClassicClientCipher {
+    fn new(method: &str, subkey: &[u8]) -> Self {
+        use ring::aead;
+        let algorithm = match method {
+            "aes-128-gcm" => &aead::AES_128_GCM,
+            "aes-256-gcm" => &aead::AES_256_GCM,
+            _ => return Self::Other(Box::new(ss_cipher(method, subkey))),
+        };
+        let key = aead::UnboundKey::new(algorithm, subkey)
+            .expect("ss_subkey uses the validated method key length");
+        Self::Gcm(Box::new(aead::LessSafeKey::new(key)))
+    }
+
+    fn nonce_len(&self) -> usize {
+        match self {
+            Self::Gcm(_) => ring::aead::NONCE_LEN,
+            Self::Other(cipher) => cipher.nonce_len(),
+        }
+    }
+
+    fn encrypt(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        use ring::aead;
+        let key = match self {
+            Self::Gcm(key) => key,
+            Self::Other(cipher) => return cipher.encrypt(nonce, plaintext),
+        };
+        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).expect("SS GCM nonce length");
+        let mut out = Vec::with_capacity(plaintext.len() + key.algorithm().tag_len());
+        out.extend_from_slice(plaintext);
+        key.seal_in_place_append_tag(nonce, aead::Aad::empty(), &mut out)
+            .expect("bounded SS GCM record");
+        out
+    }
+
+    fn decrypt(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, CoreError> {
+        use ring::aead;
+        let key = match self {
+            Self::Gcm(key) => key,
+            Self::Other(cipher) => return cipher.decrypt(nonce, ciphertext),
+        };
+        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).expect("SS GCM nonce length");
+        let mut out = ciphertext.to_vec();
+        let len = key
+            .open_in_place(nonce, aead::Aad::empty(), &mut out)
+            .map_err(|_| msg("shadowsocks: AEAD decrypt failed"))?
+            .len();
+        out.truncate(len);
+        Ok(out)
+    }
+}
+
 async fn shadowsocks_dial_inner(
     mut stream: BoxStream,
     method: &str,
@@ -492,7 +552,7 @@ async fn shadowsocks_dial_inner(
     };
     let master = evp_bytes_to_key(password, key_len);
     let salt = random_bytes(key_len);
-    let enc = ss_cipher(method, &ss_subkey(&master, &salt, key_len));
+    let enc = ClassicClientCipher::new(method, &ss_subkey(&master, &salt, key_len));
     stream.write_all(&salt).await?;
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
@@ -539,7 +599,7 @@ async fn shadowsocks_dial_inner(
         if rd.read_exact(&mut salt).await.is_err() {
             return;
         }
-        let dec = ss_cipher(&method_w, &ss_subkey(&master, &salt, key_len));
+        let dec = ClassicClientCipher::new(&method_w, &ss_subkey(&master, &salt, key_len));
         let mut counter = 0u64;
         loop {
             let mut len_ct = [0u8; 18];
@@ -1243,4 +1303,76 @@ pub(crate) async fn shadowsocks2022_accept_timeout(
         let _ = wr.shutdown().await;
     });
     Ok((Box::pin(app), dst, index))
+}
+
+#[cfg(test)]
+mod classic_client_tests {
+    use super::*;
+
+    #[test]
+    fn client_records_match_existing_cipher() {
+        for method in [
+            "aes-128-gcm",
+            "aes-192-gcm",
+            "aes-256-gcm",
+            "chacha20-ietf-poly1305",
+            "xchacha20-ietf-poly1305",
+        ] {
+            let key = random_bytes(ss_key_len(method).unwrap());
+            let old = ss_cipher(method, &key);
+            let new = ClassicClientCipher::new(method, &key);
+            assert_eq!(new.nonce_len(), old.nonce_len());
+            assert_eq!(
+                matches!(new, ClassicClientCipher::Gcm(_)),
+                matches!(method, "aes-128-gcm" | "aes-256-gcm")
+            );
+            for (index, size) in [0, 1, 2, 15, 16, 17, 512, 4096, 0x3ffe, 0x3fff]
+                .into_iter()
+                .enumerate()
+            {
+                let body: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+                let length = (size as u16).to_be_bytes();
+                let start = [
+                    0,
+                    2,
+                    254,
+                    256,
+                    65534,
+                    65536,
+                    1 << 32,
+                    1 << 40,
+                    1 << 56,
+                    u64::MAX - 1,
+                ][index];
+                for (counter, plain) in [(start, &length[..]), (start + 1, &body[..])] {
+                    let iv = nonce(counter, old.nonce_len());
+                    let expected = old.encrypt(&iv, plain);
+                    let actual = new.encrypt(&iv, plain);
+                    assert_eq!(actual, expected, "{method} record {index}");
+                    assert_eq!(new.decrypt(&iv, &expected).unwrap(), plain);
+                    assert_eq!(old.decrypt(&iv, &actual).unwrap(), plain);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn client_gcm_rejects_incomplete_or_invalid_records() {
+        for method in ["aes-128-gcm", "aes-256-gcm"] {
+            let key = random_bytes(ss_key_len(method).unwrap());
+            let old = ss_cipher(method, &key);
+            let new = ClassicClientCipher::new(method, &key);
+            for (i, n) in [2, 16383].into_iter().enumerate() {
+                let iv = nonce(i as u64, old.nonce_len());
+                let mut record = old.encrypt(&iv, &vec![17; n]);
+                for end in [0, 15, record.len() - 1] {
+                    let err = new.decrypt(&iv, &record[..end]).unwrap_err();
+                    assert_eq!(err.to_string(), "shadowsocks: AEAD decrypt failed");
+                }
+                *record.last_mut().unwrap() ^= 1;
+                assert!(old.decrypt(&iv, &record).is_err());
+                assert!(new.decrypt(&iv, &record).is_err());
+            }
+        }
+    }
 }
