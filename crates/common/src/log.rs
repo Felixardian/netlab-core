@@ -503,10 +503,11 @@ fn rotated_path(path: &str, index: usize) -> String {
 }
 
 /// Shift `path` -> `path.1` -> `path.2`, dropping the
-/// oldest. An oversize backup (pre-existing, from before
+/// oldest. An oversize file (pre-existing, from before
 /// rotation existed or external writes) is removed
-/// instead of renamed, so the 12MiB total holds. The
-/// current file must be closed before calling.
+/// instead of renamed, so the 12MiB total holds even
+/// when the pre-existing main file alone exceeds it.
+/// The current file must be closed before calling.
 fn rotate_log_files(path: &str) -> std::io::Result<()> {
     let oldest = rotated_path(path, LOG_FILE_KEEP - 1);
     match std::fs::remove_file(&oldest) {
@@ -524,8 +525,9 @@ fn rotate_log_files(path: &str) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    match std::fs::rename(path, rotated_path(path, 1)) {
-        Ok(()) => Ok(()),
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > LOG_FILE_MAX_BYTES => std::fs::remove_file(path),
+        Ok(_) => std::fs::rename(path, rotated_path(path, 1)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
@@ -1770,12 +1772,9 @@ mod tests {
         logger.log(Level::Info, "after-rotate");
         let main = std::fs::read_to_string(&path).unwrap();
         assert!(main.contains("after-rotate"), "{main}");
-        assert_eq!(
-            std::fs::metadata(rotated_path(path.to_str().unwrap(), 1))
-                .unwrap()
-                .len(),
-            LOG_FILE_MAX_BYTES + 100,
-            "pre-existing main preserved as .1"
+        assert!(
+            !std::path::Path::new(&rotated_path(path.to_str().unwrap(), 1)).exists(),
+            "oversize pre-existing main dropped, not rotated, so the 12MiB total holds"
         );
         assert!(
             !std::path::Path::new(&rotated_path(path.to_str().unwrap(), 2)).exists(),
