@@ -327,7 +327,7 @@ async fn route_conditions_host_environment_and_logical() {
            {"domain_regex":"^app\\..*\\.com$"},
            {"clash_mode":"Rule","network_type":"wifi","wifi_ssid":"HomeNet","process_name":"curl"}
         ],"outbound":"direct"}
-      ], "final": "block", "default_domain_resolver": "cell-dns"}
+      ], "final": "block"}
     }"#;
     let engine = Engine::new(option::parse(json).unwrap());
     let addrs = engine.start_inbounds().await.unwrap();
@@ -384,7 +384,7 @@ async fn network_type_route_and_dns_split_wifi_cellular() {
       "route": {"rules": [
         {"network_type":"wifi","outbound":"direct"},
         {"network_type":"cellular","outbound":"block"}
-      ], "final": "block"}
+      ], "final": "block", "default_domain_resolver": "wifi-dns"}
     }"#;
     let engine = Engine::new(option::parse(json).unwrap());
     let addrs = engine.start_inbounds().await.unwrap();
