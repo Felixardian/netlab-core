@@ -77,7 +77,48 @@ impl Engine {
     }
 
     pub fn validate_dns_startup(&self) -> Result<(), CoreError> {
-        self.dns.validate_dns_startup()
+        self.dns.validate_dns_startup()?;
+        self.validate_dialer_resolvers()
+    }
+
+    /// common/dialer/dialer.go NewDNSQueryOptions: a direct dialer
+    /// resolves request names, proxy dialers resolve their server host.
+    fn validate_dialer_resolvers(&self) -> Result<(), CoreError> {
+        use common::OutboundKind::*;
+        if self.options.dns.servers.len() < 2
+            || self.options.route.default_domain_resolver.as_ref().and_then(|r| r.server_tag()).is_some()
+            || std::env::var("ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER").is_ok_and(|value| value == "true")
+        {
+            return Ok(());
+        }
+        let missing = |tag: &str| msg(format!("outbound[{tag}]: missing route.default_domain_resolver or domain_resolver with multiple DNS servers"));
+        if self.options.outbounds.is_empty() {
+            return Err(missing("direct"));
+        }
+        for outbound in &self.options.outbounds {
+            let resolver = match &outbound.kind {
+                Direct { domain_resolver, detour: None, .. } => domain_resolver,
+                Socks { server, domain_resolver, detour: None, .. }
+                | Shadowsocks { server, domain_resolver, detour: None, .. }
+                | Vless { server, domain_resolver, detour: None, .. }
+                | Vmess { server, domain_resolver, detour: None, .. }
+                | Trojan { server, domain_resolver, detour: None, .. }
+                | AnyTls { server, domain_resolver, detour: None, .. }
+                | ShadowTls { server, domain_resolver, detour: None, .. }
+                | Hysteria2 { server, domain_resolver, detour: None, .. }
+                | Tuic { server, domain_resolver, detour: None, .. }
+                | Ssh { server, domain_resolver, detour: None, .. }
+                | Http { server, domain_resolver, detour: None, .. }
+                | Naive { server, domain_resolver, detour: None, .. }
+                | Hysteria { server, domain_resolver, detour: None, .. }
+                    if server.parse::<std::net::IpAddr>().is_err() => domain_resolver,
+                _ => continue,
+            };
+            if resolver.as_ref().and_then(|r| r.server_tag()).is_none() {
+                return Err(missing(&outbound.tag));
+            }
+        }
+        Ok(())
     }
 
     pub fn finalize_dns_legacy_mode(&self) -> Result<(), CoreError> {

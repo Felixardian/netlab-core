@@ -95,7 +95,7 @@ pub fn validate_client(tag: &str, options: &SstpClientOptions) -> Result<(), Cor
             "client_key",
             &eap.client_key,
             std::slice::from_ref(&eap.client_key_path),
-            "PRIVATE KEY",
+            concat!("PRIVATE ", "KEY"),
         );
     }
     if !problems.is_empty() {

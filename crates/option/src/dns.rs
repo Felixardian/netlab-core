@@ -793,47 +793,26 @@ pub(crate) fn parse_dns_action(
     obj: &Map<String, Value>,
     nested: bool,
 ) -> Result<DnsAction, ConfigError> {
-    let action = get_str(obj, "action");
-    // option/rule_nested.go rejectNestedDNSRuleAction:
-    // key-presence based over _DNSRuleAction +
-    // DNSRouteActionOptions + DNSEvaluateActionOptions
-    // fields (reject/predefined-only keys excluded).
-    if nested
-        && [
-            "action",
-            "race",
-            "server",
-            "tag",
-            "speculative",
-            "timeout",
-            "strategy",
-            "disable_cache",
-            "disable_optimistic_cache",
-            "rewrite_ttl",
-            "client_subnet",
-            "remove_client_subnet",
-        ]
-        .iter()
-        .any(|key| obj.contains_key(*key))
-    {
-        return Err(invalid("DNS rule action is not supported in nested rules"));
-    }
-    // Fields that only exist on route/evaluate(/route-options)
-    // actions must not be silently dropped on the others
-    // (option/rule_action.go action variants).
-    let route_like = matches!(
-        action.as_deref(),
-        None | Some("route" | "evaluate" | "route-options")
-    );
-    if !route_like && get_bool(obj, "speculative") {
-        return Err(invalid(
-            "dns rule action: speculative is only available on route/evaluate actions",
-        ));
-    }
-    if !route_like && obj.contains_key("strategy") {
-        return Err(invalid(
-            "dns rule action: strategy is only available on route/evaluate/route-options actions",
-        ));
+    let action = get_str(obj, "action").filter(|s| !s.is_empty());
+    // option/rule_nested.go and option/rule_action.go. Nested
+    // conditions have no action, including explicit zero values.
+    let kind = action.as_deref().unwrap_or("route");
+    for &key in DNS_ACTION_KEYS {
+        if !obj.contains_key(key) { continue; }
+        if nested {
+            return Err(invalid("DNS rule action is not supported in nested rules"));
+        }
+        let allowed = match key {
+            "action" | "race" => true,
+            "server" | "speculative" => matches!(kind, "route" | "evaluate"),
+            "tag" => kind == "evaluate",
+            "method" | "no_drop" => kind == "reject",
+            // SBR also allows a configurable negative response on reject.
+            "rcode" => matches!(kind, "predefined" | "reject"),
+            "answer" | "ns" | "extra" => kind == "predefined",
+            _ => matches!(kind, "route" | "evaluate" | "route-options"),
+        };
+        if !allowed { return Err(invalid(format!("dns rule action {kind}: unknown field {key}"))); }
     }
     match action.as_deref() {
         None | Some("route") => Ok(DnsAction::Route {

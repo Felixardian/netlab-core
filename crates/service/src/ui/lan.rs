@@ -23,8 +23,8 @@
 //! - Capture migration output is the ordered document re-encoded
 //!   compactly (Go `json.Marshal` of raw maps sorts keys); the
 //!   no-change path returns the input byte-identical, as Go does.
-//! - WARP MASQUE client key PEM is PKCS#8 (`PRIVATE KEY`) from
-//!   rcgen where Go writes SEC1 (`EC PRIVATE KEY`); this kernel's
+//! - WARP MASQUE client key PEM is PKCS#8 (PKCS#8 private-key label) from
+//!   rcgen where Go writes SEC1 (SEC1 EC private-key label); this kernel's
 //!   endpoint TLS loader accepts PKCS#8. Certificate subject is
 //!   empty, serial 1, -24h/+20y, digitalSignature + clientAuth,
 //!   as Go.

@@ -504,3 +504,25 @@ mod qpack_tests {
         assert_eq!(hy2_server_cc_rx(0), 0);
     }
 }
+
+/// sing-quic packet.go: segment replies using the current QUIC
+/// datagram limit. TUIC only includes the address on fragment zero.
+fn send_udp_reply(
+    conn: &quinn::Connection,
+    data: &[u8],
+    pack: impl Fn(u8, u8, &[u8]) -> Vec<u8>,
+) -> Result<(), CoreError> {
+    let max = conn.max_datagram_size().ok_or_else(|| msg("QUIC datagrams unavailable"))?;
+    let size = max.checked_sub(pack(0, 1, &[]).len()).filter(|n| *n > 0)
+        .ok_or_else(|| msg("QUIC datagram header too large"))?;
+    let total = u8::try_from(data.len().div_ceil(size).max(1))
+        .map_err(|_| msg("too many QUIC datagram fragments"))?;
+    for id in 0..total {
+        let start = usize::from(id) * size;
+        let end = (start + size).min(data.len());
+        let payload = pack(id, total, &data[start..end]);
+        conn.send_datagram(bytes::Bytes::from(payload))
+            .map_err(|err| msg(format!("QUIC datagram reply: {err}")))?;
+    }
+    Ok(())
+}

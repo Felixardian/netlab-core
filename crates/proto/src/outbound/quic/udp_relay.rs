@@ -282,6 +282,69 @@ pub(super) const DEFRAG_TTL: Duration = Duration::from_secs(5);
 pub(super) const DEFRAG_MAX_ENTRIES: usize = 128;
 pub(super) const DEFRAG_MAX_BYTES: usize = 65535;
 
+/// sing-quic {hysteria,hysteria2,tuic}/packet.go udpDefragger.
+/// Inbound associations share one QUIC connection, so a packet ID
+/// alone is insufficient. Limit pending data across all associations.
+#[derive(Default)]
+pub(crate) struct UdpReassembly {
+    pending: HashMap<(u32, u16), FragItem>,
+}
+
+impl UdpReassembly {
+    pub(crate) fn feed(&mut self, session: u32, message: QuicUdpMessage) -> Option<QuicUdpMessage> {
+        let key = (session, message.packet_id);
+        if message.fragment_total <= 1 {
+            self.pending.remove(&key);
+            return (message.fragment_id == 0).then_some(message);
+        }
+        if message.fragment_id >= message.fragment_total {
+            return None;
+        }
+        self.pending.retain(|_, f| f.created.elapsed() < DEFRAG_TTL);
+        if !self.pending.contains_key(&key) && self.pending.len() >= DEFRAG_MAX_ENTRIES {
+            return None;
+        }
+        let total = usize::from(message.fragment_total);
+        let index = usize::from(message.fragment_id);
+        let fresh = || FragItem {
+            fragments: vec![None; total],
+            destination: message.destination.clone(),
+            count: 0,
+            bytes: 0,
+            created: std::time::Instant::now(),
+        };
+        let item = self.pending.entry(key).or_insert_with(fresh);
+        if item.fragments.len() != total {
+            *item = fresh();
+        }
+        if item.fragments[index].is_some() {
+            return None;
+        }
+        if index == 0 {
+            item.destination = message.destination;
+        }
+        item.bytes += message.data.len();
+        if item.bytes > DEFRAG_MAX_BYTES {
+            self.pending.remove(&key);
+            return None;
+        }
+        item.fragments[index] = Some(message.data);
+        item.count += 1;
+        if item.count != total {
+            return None;
+        }
+        let item = self.pending.remove(&key)?;
+        let mut data = Vec::with_capacity(item.bytes);
+        for fragment in item.fragments {
+            data.extend(fragment?);
+        }
+        Some(QuicUdpMessage {
+            packet_id: message.packet_id, fragment_id: 0, fragment_total: 1,
+            destination: item.destination, data,
+        })
+    }
+}
+
 /// One hy2/tuic UDP session (sing-quic udpPacketConn).
 pub struct QuicUdpSession {
     pub(super) conn: quinn::Connection,
@@ -290,7 +353,7 @@ pub struct QuicUdpSession {
     pub(super) packet_id: AtomicU32,
     pub(super) udp_stream: bool,
     pub(super) rx: tokio::sync::Mutex<mpsc::Receiver<QuicUdpMessage>>,
-    pub(super) defrag: Mutex<HashMap<u16, FragItem>>,
+    pub(super) defrag: Mutex<UdpReassembly>,
     pub(super) sessions: UdpSessionMap,
 }
 
@@ -334,7 +397,7 @@ impl QuicUdpSession {
             packet_id: AtomicU32::new(0),
             udp_stream,
             rx: tokio::sync::Mutex::new(rx),
-            defrag: Mutex::new(HashMap::new()),
+            defrag: Mutex::default(),
             sessions: cache.udp_sessions.clone(),
         })
     }
@@ -469,50 +532,8 @@ impl QuicUdpSession {
                 .recv()
                 .await
                 .ok_or_else(|| msg("quic udp session closed"))?;
-            if message.fragment_total <= 1 {
+            if let Some(message) = self.defrag.lock().unwrap().feed(self.session_id, message) {
                 return Ok((message.destination, message.data));
-            }
-            if message.fragment_id >= message.fragment_total {
-                continue;
-            }
-            let mut defrag = self.defrag.lock().unwrap();
-            defrag.retain(|_, item| item.created.elapsed() < DEFRAG_TTL);
-            if !defrag.contains_key(&message.packet_id) && defrag.len() >= DEFRAG_MAX_ENTRIES {
-                continue;
-            }
-            let item = defrag.entry(message.packet_id).or_insert_with(|| FragItem {
-                fragments: vec![None; message.fragment_total as usize],
-                destination: message.destination.clone(),
-                count: 0,
-                bytes: 0,
-                created: std::time::Instant::now(),
-            });
-            if item.fragments.len() != message.fragment_total as usize {
-                item.fragments = vec![None; message.fragment_total as usize];
-                item.destination = message.destination.clone();
-                item.count = 0;
-                item.bytes = 0;
-                item.created = std::time::Instant::now();
-            }
-            if message.fragment_id == 0 {
-                item.destination = message.destination.clone();
-            }
-            if item.fragments[message.fragment_id as usize].is_none() {
-                item.bytes += message.data.len();
-                if item.bytes > DEFRAG_MAX_BYTES {
-                    defrag.remove(&message.packet_id);
-                    continue;
-                }
-                item.fragments[message.fragment_id as usize] = Some(message.data);
-                item.count += 1;
-            }
-            if item.count == item.fragments.len() {
-                let item = defrag.remove(&message.packet_id).unwrap();
-                let mut data = Vec::new();
-                for fragment in item.fragments {
-                    data.extend_from_slice(&fragment.unwrap_or_default());
-                }
-                return Ok((item.destination, data));
             }
         }
     }
@@ -569,4 +590,46 @@ pub async fn tuic_udp_over_stream(
     let magic = crate::outbound::udp::uot_magic_target(2, inbound);
     let stream = tuic_dial(engine, cache, params, &magic).await?;
     Ok(crate::outbound::udp::uot_packet_conn(stream, dst))
+}
+
+#[cfg(test)]
+mod reassembly_tests {
+    use super::*;
+
+    fn packet(index: u8, data: &[u8]) -> QuicUdpMessage {
+        QuicUdpMessage {
+            packet_id: 42, fragment_id: index, fragment_total: 2,
+            destination: if index == 0 { UdpAddr::new("demo.test", 53) } else { UdpAddr::new("", 0) },
+            data: data.to_vec(),
+        }
+    }
+
+    #[test]
+    fn reassembly_separates_sessions_and_accepts_out_of_order() {
+        let mut buffer = UdpReassembly::default();
+        assert!(buffer.feed(1, packet(1,b"b")).is_none());
+        assert!(buffer.feed(2, packet(0,b"x")).is_none());
+        assert!(buffer.feed(1, packet(1,b"duplicate")).is_none());
+        let first = buffer.feed(1,packet(0,b"a")).unwrap();
+        assert_eq!(first.destination, UdpAddr::new("demo.test",53));
+        assert_eq!(first.data,b"ab");
+        assert_eq!(buffer.feed(2,packet(1,b"y")).unwrap().data,b"xy");
+        assert!(buffer.pending.is_empty());
+    }
+
+    #[test]
+    fn reassembly_bounds_and_expiry() {
+        let mut buffer = UdpReassembly::default();
+        assert!(buffer.feed(1,packet(2,b"")).is_none());
+        buffer.feed(1,packet(0,&vec![1;65535]));
+        assert!(buffer.feed(1,packet(1,b"b")).is_none());
+        assert!(buffer.pending.is_empty());
+        buffer.feed(1,packet(0,b"old"));
+        buffer.pending.get_mut(&(1,42)).unwrap().created -= DEFRAG_TTL;
+        assert!(buffer.feed(1,packet(1,b"new")).is_none());
+        for session in 2..=200 {
+            buffer.feed(session,packet(0,b"x"));
+        }
+        assert_eq!(buffer.pending.len(),DEFRAG_MAX_ENTRIES);
+    }
 }

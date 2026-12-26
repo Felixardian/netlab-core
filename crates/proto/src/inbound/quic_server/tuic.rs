@@ -47,7 +47,9 @@ pub(super) async fn tuic_connection(
     let conn = incoming
         .await
         .map_err(|e| msg(format!("tuic accept: {e}")))?;
-    let auth = Arc::new(tokio::sync::Mutex::new(None::<Option<String>>));
+    // service_packet.go waits for authDone. A datagram may
+    // arrive before the authentication stream is scheduled.
+    let (authenticated, auth) = tokio::sync::watch::channel(None::<Option<String>>);
     // handleAuthTimeout: close when authenticate never arrives.
     {
         let conn = conn.clone();
@@ -55,7 +57,7 @@ pub(super) async fn tuic_connection(
         let auth_timeout = params.auth_timeout;
         runtime::spawn_scoped(async move {
             tokio::time::sleep(auth_timeout).await;
-            if auth.lock().await.is_none() {
+            if auth.borrow().is_none() {
                 conn.close(
                     quinn::VarInt::from_u64(0).unwrap(),
                     b"authentication timeout",
@@ -90,37 +92,35 @@ pub(super) async fn tuic_connection(
         let engine = engine.clone();
         let conn = conn.clone();
         let tag = tag.to_string();
-        let auth = auth.clone();
+        let mut auth = auth.clone();
         let udp_timeout = params.udp_timeout;
         runtime::spawn_scoped(async move {
+            let mut fragments = crate::outbound::quic::UdpReassembly::default();
+            let reply_id = Arc::new(std::sync::atomic::AtomicU16::new(1));
             while let Ok(datagram) = conn.read_datagram().await {
                 if datagram.len() >= 2 && datagram[0] == 5 && datagram[1] == 4 {
                     continue; // heartbeat
                 }
-                let Some(auth_user) = auth.lock().await.clone() else {
-                    continue;
-                };
+                let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else { return; };
                 let Ok((session_id, message)) = crate::outbound::quic::tuic_udp_unpack(&datagram)
                 else {
                     continue;
                 };
-                if message.fragment_total > 1 {
-                    continue; // fragmented client UDP dropped (deviation)
-                }
+                let Some(message) = fragments.feed(u32::from(session_id), message) else {
+                    continue;
+                };
+                let reply_id = reply_id.clone();
                 let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(16);
                 {
                     let conn = conn.clone();
                     runtime::spawn_scoped(async move {
                         while let Some((src, data)) = reply_rx.recv().await {
-                            let packet = crate::outbound::quic::tuic_udp_pack(
-                                session_id,
-                                message.packet_id,
-                                1,
-                                0,
-                                Some(&src),
-                                &data,
-                            );
-                            let _ = conn.send_datagram(bytes::Bytes::from(packet));
+                            let packet_id = reply_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if send_udp_reply(&conn, &data, |id,total,part| {
+                                crate::outbound::quic::tuic_udp_pack(session_id, packet_id, total, id, (id == 0).then_some(&src), part)
+                            }).is_err() {
+                                break;
+                            }
                         }
                     });
                 }
@@ -152,7 +152,8 @@ pub(super) async fn tuic_connection(
                 let engine = engine.clone();
                 let conn = conn.clone();
                 let tag = tag.clone();
-                let auth = auth.clone();
+                let mut auth = auth.clone();
+                let authenticated = authenticated.clone();
                 let users = users.clone();
                 runtime::spawn_scoped(async move {
                     let mut buf = Vec::new();
@@ -197,11 +198,15 @@ pub(super) async fn tuic_connection(
                                 );
                                 return;
                             }
-                            *auth.lock().await =
-                                Some((!user.name.is_empty()).then(|| user.name.clone()));
+                            if authenticated.send_if_modified(|current| {
+                                if current.is_some() { return false; }
+                                *current = Some((!user.name.is_empty()).then(|| user.name.clone()));
+                                true
+                            }) { return; }
+                            conn.close(quinn::VarInt::from_u32(0), b"duplicate authentication");
                         }
                         2 => {
-                            let Some(auth_user) = auth.lock().await.clone() else {
+                            let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else {
                                 return;
                             };
                             if let Ok((session_id, message)) =
@@ -258,8 +263,8 @@ pub(super) async fn tuic_connection(
             .map_err(|e| msg(format!("tuic accept stream: {e}")))?;
         let engine = engine.clone();
         let tag = tag.to_string();
-        let auth = auth.clone();
-        let auth_timeout = params.auth_timeout;
+        let mut auth = auth.clone();
+        let conn = conn.clone();
         runtime::spawn_scoped(async move {
             let mut header = [0u8; 2];
             if recv.read_exact(&mut header).await.is_err() {
@@ -274,23 +279,7 @@ pub(super) async fn tuic_connection(
             // handleAuthTimeout closes the connection when it
             // never arrives: an unauthenticated connect stream
             // must never relay (F-Q1).
-            let mut auth_user = None;
-            let mut authenticated = false;
-            let deadline = tokio::time::Instant::now() + auth_timeout;
-            while tokio::time::Instant::now() < deadline {
-                {
-                    let guard = auth.lock().await;
-                    if let Some(user) = &*guard {
-                        auth_user = user.clone();
-                        authenticated = true;
-                        break;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            if !authenticated {
-                return;
-            }
+            let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else { return; };
             let Ok(dst) = read_tuic_addr(&mut recv).await else {
                 return;
             };
@@ -343,4 +332,14 @@ pub(super) async fn read_tuic_addr(recv: &mut quinn::RecvStream) -> Result<UdpAd
         host,
         port: u16::from_be_bytes(port),
     })
+}
+
+async fn wait_for_auth(
+    auth: &mut tokio::sync::watch::Receiver<Option<Option<String>>>,
+    conn: &quinn::Connection,
+) -> Option<Option<String>> {
+    tokio::select! {
+        result = auth.wait_for(Option::is_some) => result.ok()?.clone(),
+        _ = conn.closed() => None,
+    }
 }

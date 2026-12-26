@@ -109,7 +109,6 @@ pub async fn handle_trojan(
                 Box::pin(app),
                 tag,
                 source,
-                dst,
                 udp_timeout,
                 reply_tx,
                 auth_user,
@@ -126,12 +125,15 @@ async fn trojan_udp_loop(
     mut stream: BoxStream,
     tag: &str,
     source: SocketAddr,
-    mut dst: UdpAddr,
     timeout: std::time::Duration,
     reply_tx: tokio::sync::mpsc::Sender<(UdpAddr, Vec<u8>)>,
     auth_user: Option<String>,
 ) -> Result<(), CoreError> {
     loop {
+        // transport/trojan/protocol.go ClientHandshakePacket writes
+        // the request address and then a complete WritePacket frame,
+        // including its own address, even for the very first packet.
+        let dst = read_socksaddr(&mut stream).await?;
         let mut len = [0u8; 2];
         stream.read_exact(&mut len).await?;
         let mut crlf = [0u8; 2];
@@ -160,6 +162,5 @@ async fn trojan_udp_loop(
                 format!("trojan udp packet forward failed in {tag}: {error}"),
             );
         }
-        dst = read_socksaddr(&mut stream).await?;
     }
 }

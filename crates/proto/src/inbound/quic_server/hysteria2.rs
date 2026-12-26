@@ -184,6 +184,8 @@ pub(super) async fn hy2_connection_raw(
         let auth = auth.clone();
         let udp_timeout = params.udp_timeout;
         runtime::spawn_scoped(async move {
+            let mut fragments = crate::outbound::quic::UdpReassembly::default();
+            let reply_id = Arc::new(std::sync::atomic::AtomicU16::new(1));
             while let Ok(datagram) = conn.read_datagram().await {
                 let Some(auth_user) = auth.lock().await.clone() else {
                     continue;
@@ -192,27 +194,21 @@ pub(super) async fn hy2_connection_raw(
                 else {
                     continue;
                 };
-                if message.fragment_total > 1 {
-                    // Fragment reassembly is a client-side
-                    // concern for large packets; server forwards
-                    // single-fragment packets only (deviation:
-                    // fragmented client UDP is dropped).
+                let Some(message) = fragments.feed(session_id, message) else {
                     continue;
-                }
+                };
+                let reply_id = reply_id.clone();
                 let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(16);
                 {
                     let conn = conn.clone();
                     runtime::spawn_scoped(async move {
                         while let Some((src, data)) = reply_rx.recv().await {
-                            let packet = crate::outbound::quic::hy2_udp_pack(
-                                session_id,
-                                message.packet_id,
-                                0,
-                                1,
-                                &src,
-                                &data,
-                            );
-                            let _ = conn.send_datagram(bytes::Bytes::from(packet));
+                            let packet_id = reply_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if send_udp_reply(&conn, &data, |id,total,part| {
+                                crate::outbound::quic::hy2_udp_pack(session_id, packet_id, id, total, &src, part)
+                            }).is_err() {
+                                break;
+                            }
                         }
                     });
                 }

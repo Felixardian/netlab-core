@@ -51,20 +51,36 @@ impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.map.remove(key).map(|(value, _)| value)
     }
-    pub fn touch(&mut self, key: &K) {
+    // Update recency and borrow the value with the same hash table probe.
+    #[inline]
+    fn promote(&mut self, key: &K) -> Option<&mut V> {
+        let (value, stamp) = self.map.get_mut(key)?;
         self.seq += 1;
-        let seq = self.seq;
-        if let Some(entry) = self.map.get_mut(key) {
-            entry.1 = seq;
-            self.order.push_back((key.clone(), seq));
+        match self.order.back_mut() {
+            // Sequence numbers are unique. On consecutive hits the last
+            // record already belongs to this key, so reuse its owned copy.
+            Some((_, last)) if *last == *stamp => *last = self.seq,
+            _ => self.order.push_back((key.clone(), self.seq)),
+        }
+        *stamp = self.seq;
+        Some(value)
+    }
+    pub fn touch(&mut self, key: &K) {
+        if self.promote(key).is_none() {
+            // Explicit touches advance the sequence even on a miss.
+            self.seq += 1;
         }
         self.compact();
     }
+    #[inline]
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if !self.map.contains_key(key) {
-            return None;
+        // A hit appends at most one record. Only the boundary case needs
+        // to release the borrow for compaction and look up the value again.
+        if self.order.len() < self.compaction_limit() {
+            return self.promote(key);
         }
-        self.touch(key);
+        self.promote(key)?;
+        self.compact();
         self.map.get_mut(key).map(|(value, _)| value)
     }
     pub fn set_capacity(&mut self, capacity: usize) {
@@ -83,20 +99,24 @@ impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
         while self.map.len() > self.capacity {
             match self.order.pop_front() {
                 Some((key, seq)) => {
-                    if self
-                        .map
-                        .get(&key)
-                        .is_some_and(|(_, current)| *current == seq)
+                    // Consume the queued key to check the stamp and
+                    // remove a live victim with a single map lookup.
+                    if let std::collections::hash_map::Entry::Occupied(entry) = self.map.entry(key)
                     {
-                        self.map.remove(&key);
+                        if entry.get().1 == seq {
+                            entry.remove();
+                        }
                     }
                 }
                 None => break,
             }
         }
     }
+    fn compaction_limit(&self) -> usize {
+        self.map.len() * 4 + 1024
+    }
     pub fn compact(&mut self) {
-        if self.order.len() > self.map.len() * 4 + 1024 {
+        if self.order.len() > self.compaction_limit() {
             let mut entries: Vec<(K, u64)> = self
                 .map
                 .iter()
