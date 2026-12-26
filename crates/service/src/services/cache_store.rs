@@ -104,6 +104,12 @@ impl CacheFile {
     }
 
     pub(crate) fn save_branch_binary(&self, kind: &[u8], tag: &str, value: &SavedBinary) {
+        // Boundedness batch 3: never persist an oversize
+        // record (it would be rejected on load anyway;
+        // keeping the previous record is strictly better).
+        if !value.within_caps() {
+            return;
+        }
         let data = marshal_branch_binary(value);
         let mut path = self.bucket_path(BUCKET_BRANCH);
         path.push(kind.to_vec());
@@ -120,6 +126,42 @@ impl CacheFile {
 
     pub fn save_rule_set(&self, tag: &str, value: &SavedBinary) {
         self.save_branch_binary(BUCKET_RULE_SET, tag, value);
+    }
+
+    /// 304 revalidation touch: patch last-updated + URL
+    /// hash in the stored record without unmarshaling or
+    /// re-marshaling its content. The KV layer still
+    /// copies the raw value in/out (bbolt value
+    /// semantics); no content copy happens above it.
+    /// Legacy (pre-branch) records fall back to
+    /// load+save, migrating them to the branch format.
+    pub fn touch_rule_set(&self, tag: &str, last_updated_unix: i64, url_hash: &[u8]) -> bool {
+        let mut branch_path = self.bucket_path(BUCKET_BRANCH);
+        branch_path.push(BUCKET_RULE_SET.to_vec());
+        let branch_refs = Self::path_refs(&branch_path);
+        if let Some(mut data) = self
+            .with_db(|db| db.get_path(&branch_refs, tag.as_bytes()))
+            .flatten()
+        {
+            if !patch_branch_binary_metadata(&mut data, last_updated_unix, url_hash) {
+                return false;
+            }
+            let tag = tag.to_string();
+            self.mutate(|tx| {
+                let refs = Self::path_refs(&branch_path);
+                tx.put_path(&refs, tag.as_bytes(), &data)
+            });
+            return true;
+        }
+        match self.load_rule_set(tag) {
+            Some(mut saved) => {
+                saved.last_updated_unix = last_updated_unix;
+                saved.url_hash = url_hash.to_vec();
+                self.save_rule_set(tag, &saved);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn load_subscription(&self, tag: &str) -> Option<SavedBinary> {
@@ -143,6 +185,9 @@ impl CacheFile {
     }
 
     pub fn save_external_ui(&self, tag: &str, value: &SavedBinary) {
+        if !value.within_caps() {
+            return;
+        }
         let data = value.marshal();
         let path = self.bucket_path(BUCKET_EXTERNAL_UI);
         let tag = tag.to_string();

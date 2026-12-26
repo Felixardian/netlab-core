@@ -13,8 +13,42 @@
 //! strings. Expansion (`dump_*`) exists only for
 //! decompile/export.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// Boundedness batch 3: identical compact sets built by
+/// different rule-sets (same SRS content under two tags, a
+/// refresh that returns unchanged content, inline + remote
+/// copies of one list) share one resident allocation via a
+/// content-hash intern pool. The pool holds only `Weak`
+/// handles, so it never keeps a set alive past its last
+/// rule-set, and it is capped: past the cap new sets are
+/// simply not interned (sharing is an optimization, never
+/// a correctness requirement). Hash hits are verified by
+/// full content comparison, so a hash collision can only
+/// cost a missed share, never a wrong set.
+const INTERN_POOL_CAP: usize = 8192;
+
+/// Content-hash -> weak handles of interned allocations.
+type InternPool<T> = OnceLock<Mutex<HashMap<u64, Vec<Weak<T>>>>>;
+
+fn fnv1a(bytes: impl Iterator<Item = u8>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn hash_u64s(hash: u64, values: &[u64]) -> u64 {
+    let mut hash = hash ^ (values.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for value in values {
+        hash = fnv1a(hash.to_le_bytes().into_iter().chain(value.to_le_bytes()));
+    }
+    hash
+}
 
 #[derive(Debug, Clone)]
 struct SuccinctInner {
@@ -31,11 +65,53 @@ pub struct DomainSet {
     inner: Arc<SuccinctInner>,
 }
 
+fn succinct_hash(inner: &SuccinctInner) -> u64 {
+    let hash = hash_u64s(0x6473_6574, &inner.leaves);
+    let hash = hash_u64s(hash, &inner.label_bitmap);
+    fnv1a(
+        hash.to_le_bytes()
+            .into_iter()
+            .chain((inner.labels.len() as u64).to_le_bytes())
+            .chain(inner.labels.iter().copied()),
+    )
+}
+
+fn intern_succinct(inner: SuccinctInner) -> Arc<SuccinctInner> {
+    static POOL: InternPool<SuccinctInner> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let hash = succinct_hash(&inner);
+    let mut pool = pool.lock().unwrap();
+    if let Some(bucket) = pool.get_mut(&hash) {
+        bucket.retain(|weak| weak.strong_count() > 0);
+        for weak in bucket.iter() {
+            if let Some(existing) = weak.upgrade() {
+                if existing.leaves == inner.leaves
+                    && existing.label_bitmap == inner.label_bitmap
+                    && existing.labels == inner.labels
+                {
+                    return existing;
+                }
+            }
+        }
+    }
+    let arc = Arc::new(inner);
+    if pool.len() >= INTERN_POOL_CAP {
+        pool.retain(|_, bucket| {
+            bucket.retain(|weak| weak.strong_count() > 0);
+            !bucket.is_empty()
+        });
+    }
+    if pool.len() < INTERN_POOL_CAP {
+        pool.entry(hash).or_default().push(Arc::downgrade(&arc));
+    }
+    arc
+}
+
 impl DomainSet {
     pub fn from_parts(
-        leaves: Vec<u64>,
-        label_bitmap: Vec<u64>,
-        labels: Vec<u8>,
+        mut leaves: Vec<u64>,
+        mut label_bitmap: Vec<u64>,
+        mut labels: Vec<u8>,
     ) -> Result<Self, String> {
         let ones: usize = label_bitmap.iter().map(|w| w.count_ones() as usize).sum();
         let last_one = label_bitmap
@@ -51,14 +127,38 @@ impl DomainSet {
         for word in &label_bitmap {
             prefix_ones.push(prefix_ones.last().unwrap() + word.count_ones());
         }
+        // Resident sets are immutable: return growth slack
+        // (push-built bitmaps can sit at ~2x) before the
+        // set becomes long-lived.
+        leaves.shrink_to_fit();
+        label_bitmap.shrink_to_fit();
+        labels.shrink_to_fit();
+        prefix_ones.shrink_to_fit();
         Ok(Self {
-            inner: Arc::new(SuccinctInner {
+            inner: intern_succinct(SuccinctInner {
                 leaves,
                 label_bitmap,
                 labels,
                 prefix_ones,
             }),
         })
+    }
+
+    /// Content hash of the succinct parts (intern key;
+    /// also the dedup identity for memory estimates).
+    pub fn content_hash(&self) -> u64 {
+        succinct_hash(&self.inner)
+    }
+
+    /// True when both sets share the one resident
+    /// allocation (interned or cloned).
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Allocation identity for estimate dedup.
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 
     /// Build from exact domains + suffixes (matcher.go
@@ -123,12 +223,16 @@ impl DomainSet {
         self.inner.labels.is_empty()
     }
 
-    /// Approximate resident bytes (bitmaps + labels + rank index).
+    /// Approximate resident bytes: heap capacities (not
+    /// lengths) of the bitmaps/labels/rank index plus the
+    /// Arc allocation header and inline struct.
     pub fn memory_bytes(&self) -> usize {
         let inner = &self.inner;
-        (inner.leaves.len() + inner.label_bitmap.len()) * 8
-            + inner.labels.len()
-            + inner.prefix_ones.len() * 4
+        (inner.leaves.capacity() + inner.label_bitmap.capacity()) * 8
+            + inner.labels.capacity()
+            + inner.prefix_ones.capacity() * 4
+            + std::mem::size_of::<SuccinctInner>()
+            + 16
     }
 
     pub fn parts(&self) -> (&[u64], &[u64], &[u8]) {
@@ -457,6 +561,14 @@ impl AdguardSet {
         self.set.memory_bytes()
     }
 
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        self.set.ptr_eq(&other.set)
+    }
+
+    pub fn allocation_id(&self) -> usize {
+        self.set.allocation_id()
+    }
+
     /// adguard_matcher.go Dump(): recover rule lines
     /// (decompile/export only).
     pub fn dump_lines(&self) -> Vec<String> {
@@ -528,10 +640,24 @@ fn encode_adguard_line(line: &str) -> Vec<u8> {
 /// rejected: containment needs random access for the
 /// binary search, and an index to restore it would eat
 /// the saving at rule-set scale.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct IpRanges {
     v4: Arc<[(u32, u32)]>,
     v6: Arc<[(u128, u128)]>,
+}
+
+impl Default for IpRanges {
+    /// Every empty set shares the two empty slice
+    /// allocations (a `Conditions::default()` otherwise
+    /// allocated four empty Arc headers).
+    fn default() -> Self {
+        static EMPTY_V4: OnceLock<Arc<[(u32, u32)]>> = OnceLock::new();
+        static EMPTY_V6: OnceLock<Arc<[(u128, u128)]>> = OnceLock::new();
+        Self {
+            v4: EMPTY_V4.get_or_init(|| Arc::from([])).clone(),
+            v6: EMPTY_V6.get_or_init(|| Arc::from([])).clone(),
+        }
+    }
 }
 
 fn merge_ranges<T: Copy + Ord>(
@@ -585,10 +711,77 @@ fn merge_sorted<T: Copy + Ord>(
     merged
 }
 
+fn intern_ranges<T: Copy + Eq>(
+    pool: &'static InternPool<[T]>,
+    ranges: Vec<T>,
+    hash_of: impl Fn(&[T]) -> u64,
+) -> Arc<[T]> {
+    let pool = pool.get_or_init(|| Mutex::new(HashMap::new()));
+    let hash = hash_of(&ranges);
+    let mut pool = pool.lock().unwrap();
+    if let Some(bucket) = pool.get_mut(&hash) {
+        bucket.retain(|weak| weak.strong_count() > 0);
+        for weak in bucket.iter() {
+            if let Some(existing) = weak.upgrade() {
+                if existing.as_ref() == ranges.as_slice() {
+                    return existing;
+                }
+            }
+        }
+    }
+    let arc: Arc<[T]> = ranges.into();
+    if pool.len() >= INTERN_POOL_CAP {
+        pool.retain(|_, bucket| {
+            bucket.retain(|weak| weak.strong_count() > 0);
+            !bucket.is_empty()
+        });
+    }
+    if pool.len() < INTERN_POOL_CAP {
+        pool.entry(hash).or_default().push(Arc::downgrade(&arc));
+    }
+    arc
+}
+
+fn intern_v4(ranges: Vec<(u32, u32)>) -> Arc<[(u32, u32)]> {
+    if ranges.is_empty() {
+        return IpRanges::default().v4;
+    }
+    static POOL: InternPool<[(u32, u32)]> = OnceLock::new();
+    intern_ranges(&POOL, ranges, |ranges| {
+        fnv1a(
+            (ranges.len() as u64).to_le_bytes().into_iter().chain(
+                ranges
+                    .iter()
+                    .flat_map(|(from, to)| from.to_le_bytes().into_iter().chain(to.to_le_bytes())),
+            ),
+        )
+    })
+}
+
+fn intern_v6(ranges: Vec<(u128, u128)>) -> Arc<[(u128, u128)]> {
+    if ranges.is_empty() {
+        return IpRanges::default().v6;
+    }
+    static POOL: InternPool<[(u128, u128)]> = OnceLock::new();
+    intern_ranges(&POOL, ranges, |ranges| {
+        fnv1a(
+            (ranges.len() as u64).to_le_bytes().into_iter().chain(
+                ranges
+                    .iter()
+                    .flat_map(|(from, to)| from.to_le_bytes().into_iter().chain(to.to_le_bytes())),
+            ),
+        )
+    })
+}
+
 impl IpRanges {
     pub fn from_ranges(ranges: Vec<(bool, u128, u128)>) -> Self {
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
+        // Split in one pass with exact upper-bound
+        // capacity (the old push-from-empty doubled
+        // through several reallocations at SRS scale).
+        let v6_count = ranges.iter().filter(|(is_v6, ..)| *is_v6).count();
+        let mut v4 = Vec::with_capacity(ranges.len() - v6_count);
+        let mut v6 = Vec::with_capacity(v6_count);
         for (is_v6, from, to) in ranges {
             if is_v6 {
                 v6.push((from, to));
@@ -597,13 +790,33 @@ impl IpRanges {
             }
         }
         Self {
-            v4: merge_ranges(v4, |from, last_to| from <= last_to.saturating_add(1)).into(),
-            v6: merge_ranges(v6, |from, last_to| from <= last_to.saturating_add(1)).into(),
+            v4: intern_v4(merge_ranges(v4, |from, last_to| {
+                from <= last_to.saturating_add(1)
+            })),
+            v6: intern_v6(merge_ranges(v6, |from, last_to| {
+                from <= last_to.saturating_add(1)
+            })),
         }
     }
 
+    /// True when both family slices share their resident
+    /// allocations (interned or cloned).
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.v4, &other.v4) && Arc::ptr_eq(&self.v6, &other.v6)
+    }
+
+    /// Per-family allocation identities for estimate
+    /// dedup (empty slices still allocate an Arc header
+    /// unless interned to the shared empty).
+    pub fn allocation_ids(&self) -> (usize, usize) {
+        (
+            Arc::as_ptr(&self.v4) as *const (u32, u32) as usize,
+            Arc::as_ptr(&self.v6) as *const (u128, u128) as usize,
+        )
+    }
+
     pub fn from_cidrs(cidrs: &[String]) -> Self {
-        let mut ranges = Vec::new();
+        let mut ranges = Vec::with_capacity(cidrs.len());
         for cidr in cidrs {
             if let Some(range) = cidr_to_range(cidr) {
                 ranges.push(range);
@@ -619,15 +832,28 @@ impl IpRanges {
         if self.is_empty() {
             return other.clone();
         }
+        // Per family: an empty side shares the other
+        // side's allocation instead of copying it through
+        // the merge; a real merge interns its result.
         Self {
-            v4: merge_sorted(&self.v4, &other.v4, |from, last_to| {
-                from <= last_to.saturating_add(1)
-            })
-            .into(),
-            v6: merge_sorted(&self.v6, &other.v6, |from, last_to| {
-                from <= last_to.saturating_add(1)
-            })
-            .into(),
+            v4: if self.v4.is_empty() {
+                other.v4.clone()
+            } else if other.v4.is_empty() {
+                self.v4.clone()
+            } else {
+                intern_v4(merge_sorted(&self.v4, &other.v4, |from, last_to| {
+                    from <= last_to.saturating_add(1)
+                }))
+            },
+            v6: if self.v6.is_empty() {
+                other.v6.clone()
+            } else if other.v6.is_empty() {
+                self.v6.clone()
+            } else {
+                intern_v6(merge_sorted(&self.v6, &other.v6, |from, last_to| {
+                    from <= last_to.saturating_add(1)
+                }))
+            },
         }
     }
 
@@ -650,8 +876,17 @@ impl IpRanges {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.v4.len() * std::mem::size_of::<(u32, u32)>()
-            + self.v6.len() * std::mem::size_of::<(u128, u128)>()
+        self.v4_memory_bytes() + self.v6_memory_bytes()
+    }
+
+    /// Per-family resident bytes (exact-length Arc slice
+    /// payload + Arc header), for estimate dedup.
+    pub fn v4_memory_bytes(&self) -> usize {
+        self.v4.len() * std::mem::size_of::<(u32, u32)>() + 16
+    }
+
+    pub fn v6_memory_bytes(&self) -> usize {
+        self.v6.len() * std::mem::size_of::<(u128, u128)>() + 16
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -899,8 +1134,8 @@ mod tests {
         assert!(ranges.contains("255.255.255.255".parse().unwrap()));
         assert!(ranges.contains("2001:db8:ffff::ffff".parse().unwrap()));
         assert!(!ranges.contains("2001:dba::1".parse().unwrap()));
-        // 8 bytes per v4 range + 32 per v6 range.
-        assert_eq!(ranges.memory_bytes(), 8 + 32);
+        // 8 bytes per v4 range + 32 per v6 range + Arc headers.
+        assert_eq!(ranges.memory_bytes(), 8 + 32 + 32);
         assert_eq!(
             ranges.to_cidrs(),
             vec!["0.0.0.0/0".to_string(), "2001:db8::/31".to_string()]
@@ -928,12 +1163,44 @@ mod tests {
         assert!(merged.contains("10.0.0.255".parse().unwrap()));
         assert!(!merged.contains("10.0.1.0".parse().unwrap()));
         assert!(merged.contains("::1".parse().unwrap()));
-        // Large v4 set: 8 bytes/range, binary-search hits.
+        // Large v4 set: 8 bytes/range + Arc headers, binary-search hits.
         let many =
             IpRanges::from_ranges((0..50_000u128).map(|i| (false, i * 4, i * 4 + 1)).collect());
         assert_eq!(many.len(), 50_000);
-        assert_eq!(many.memory_bytes(), 50_000 * 8);
+        assert_eq!(many.memory_bytes(), 50_000 * 8 + 32);
         assert!(many.contains(std::net::Ipv4Addr::from(49_999 * 4 + 1).into()));
         assert!(!many.contains(std::net::Ipv4Addr::from(49_999 * 4 + 2).into()));
+    }
+
+    #[test]
+    fn identical_content_shares_one_allocation() {
+        // Boundedness batch 3: same content built twice
+        // (two tags / unchanged refresh) interns to one
+        // Arc; different content does not.
+        let domains = vec!["intern.example".to_string()];
+        let suffixes = vec!["intern-suffix.example".to_string()];
+        let a = DomainSet::from_domains(&domains, &suffixes);
+        let b = DomainSet::from_domains(&domains, &suffixes);
+        assert!(a.ptr_eq(&b), "identical DomainSet must share");
+        assert_eq!(a.content_hash(), b.content_hash());
+        let c = DomainSet::from_domains(&["other.example".into()], &[]);
+        assert!(!a.ptr_eq(&c));
+
+        let lines = vec!["||intern-ad.example^".to_string()];
+        let a = AdguardSet::from_lines(&lines);
+        let b = AdguardSet::from_lines(&lines);
+        assert!(a.ptr_eq(&b), "identical AdguardSet must share");
+
+        let cidrs = vec!["198.51.100.0/24".to_string(), "2001:db8:1234::/48".into()];
+        let a = IpRanges::from_cidrs(&cidrs);
+        let b = IpRanges::from_cidrs(&cidrs);
+        assert!(a.ptr_eq(&b), "identical IpRanges must share");
+        let c = IpRanges::from_cidrs(&["203.0.113.0/24".into()]);
+        assert!(!a.ptr_eq(&c));
+        // Merge with an empty side shares, never copies.
+        let merged = a.merged_with(&IpRanges::default());
+        assert!(merged.ptr_eq(&a));
+        // Empty ranges intern to the shared empty slices.
+        assert!(IpRanges::from_cidrs(&[]).ptr_eq(&IpRanges::from_ranges(vec![])));
     }
 }

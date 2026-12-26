@@ -294,6 +294,11 @@ impl adapter::RouteContext for Engine {
         }
     }
 
+    fn cache_touch_rule_set(&self, tag: &str, last_updated_unix: i64, url_hash: &[u8]) -> bool {
+        self.cache_file()
+            .is_some_and(|cache| cache.touch_rule_set(tag, last_updated_unix, url_hash))
+    }
+
     fn running_endpoints(
         &self,
         tags: &[String],

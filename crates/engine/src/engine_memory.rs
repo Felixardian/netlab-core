@@ -26,6 +26,9 @@ pub struct MemoryStats {
     pub route_rules: usize,
     pub rule_sets: usize,
     pub rule_set_bytes_estimate: usize,
+    /// Oversize rule-set inputs rejected (batch 3 caps);
+    /// previous rules stayed installed.
+    pub rule_set_oversize_rejected: u64,
     pub fakeip_v4_used: usize,
     pub fakeip_v4_capacity: Option<u64>,
     pub fakeip_bytes_estimate: usize,
@@ -86,10 +89,10 @@ impl Engine {
             self.route.rule_sets_memory_estimate();
         // Rule program: main route rules + DNS rules (both
         // live in the options snapshot) + loaded headless
-        // rules' non-compact part + inline rule-set
-        // definitions retained in the snapshot (their
-        // compact forms may share Arcs with the installed
-        // copy, so only the program part is counted).
+        // rules' non-compact part. Inline definitions
+        // share their compact Arc with the installed copy
+        // (batch 3), so they are counted once below only
+        // when not installed yet.
         let mut rule_program = rule_set_program
             + self
                 .options
@@ -107,10 +110,23 @@ impl Engine {
                 .sum::<usize>();
         for set in &self.options.route.rule_sets {
             if let common::RuleSetKind::Inline { rules } = &set.kind {
-                rule_program += rules
-                    .iter()
-                    .map(|rule| rule.program_memory_bytes_estimate())
-                    .sum::<usize>();
+                // The snapshot Arc and the installed Arc
+                // are the same copy (batch 3): count the
+                // program part once, from whichever side
+                // holds it. Installed sets already counted
+                // it in `rule_set_program` above.
+                let shared_with_installed = set.tags.iter().any(|tag| {
+                    self.route.rule_set_rules_allocation_id(tag)
+                        == Some(
+                            std::sync::Arc::as_ptr(rules) as *const common::HeadlessRule as usize
+                        )
+                });
+                if !shared_with_installed {
+                    rule_program += rules
+                        .iter()
+                        .map(|rule| rule.program_memory_bytes_estimate())
+                        .sum::<usize>();
+                }
             }
         }
         MemoryStats {
@@ -127,6 +143,7 @@ impl Engine {
                 .map(|set| set.tags.len())
                 .sum(),
             rule_set_bytes_estimate: rule_set_bytes,
+            rule_set_oversize_rejected: self.route.rule_set_oversize_rejected(),
             fakeip_v4_used: dns.fakeip_v4_used,
             fakeip_v4_capacity: self.fakeip_v4_capacity(),
             fakeip_bytes_estimate: dns.fakeip_bytes_estimate,

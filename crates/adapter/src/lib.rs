@@ -27,7 +27,7 @@ pub use dns::{
     EXCHANGE_DIAL_DEPTH, EXCHANGE_DIAL_MAX_DEPTH, FAKEIP_LEASE_RENEW_AFTER_MS, FAKEIP_LEASE_TTL_MS,
 };
 pub use endpoint::{Endpoint, EndpointDnsConfig, EndpointDnsResolver};
-pub use experimental::SavedBinary;
+pub use experimental::{SavedBinary, MAX_SAVED_BINARY_CONTENT};
 pub use flow::{
     FakeIpHold, FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn,
     FlowTracker, FlowVerdict,

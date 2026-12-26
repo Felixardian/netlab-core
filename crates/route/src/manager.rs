@@ -149,6 +149,17 @@ pub struct RouteManager {
     /// Per-tag fetch gate (official rule_set_remote.go
     /// fetchGate): concurrent refreshes queue, not reject.
     pub(crate) rule_sets_fetch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Boundedness batch 3: aggregate load concurrency
+    /// cap. Initial loads and refreshes each hold a body
+    /// plus its parsed compact form at peak; without a
+    /// cap, N sets refreshing together multiply that
+    /// peak by N. Two lanes keep startup parallelism
+    /// while bounding the transient.
+    pub(crate) rule_set_load_permits: Arc<tokio::sync::Semaphore>,
+    /// Oversize rule-set inputs rejected (file/body/SRS
+    /// plain/SavedBinary caps); previous rules stayed
+    /// installed in every case.
+    pub(crate) rule_set_oversize_rejected: AtomicU64,
     pub(crate) host_environment: Mutex<common::HostEnvironment>,
     /// Reject flood protection (route/rule/
     /// rule_action.go): trigger times per rule, keyed
@@ -215,6 +226,10 @@ impl RouteManager {
             rule_set_loops: Mutex::new(HashMap::new()),
             rule_sets_cancel: Mutex::new(Arc::new(tokio::sync::Notify::new())),
             rule_sets_fetch_locks: Mutex::new(HashMap::new()),
+            rule_set_load_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::ruleset::RULE_SET_LOAD_CONCURRENCY,
+            )),
+            rule_set_oversize_rejected: AtomicU64::new(0),
             host_environment: Mutex::new(common::HostEnvironment::default()),
             reject_triggers: Mutex::new(HashMap::new()),
             reject_flood_dropped: AtomicU64::new(0),
@@ -358,7 +373,10 @@ impl RouteManager {
                     if let Err(error) = self.install_rule_set(
                         tag,
                         RuleSetState {
-                            rules: rules.clone().into(),
+                            // Shared compact Arc from the
+                            // options snapshot: no second
+                            // copy of the inline rules.
+                            rules: rules.clone(),
                             loaded: true,
                             last_updated: Some(std::time::SystemTime::now()),
                             ..Default::default()

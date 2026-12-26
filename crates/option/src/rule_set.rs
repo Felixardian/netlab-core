@@ -447,7 +447,18 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                 }
                 Some(_) => return Err(invalid("inline rule_set: rules must be an array")),
             }
-            RuleSetKind::Inline { rules }
+            // Boundedness batch 3: compact once at parse
+            // time and share one Arc between the options
+            // snapshot and the installed state, instead of
+            // retaining raw lists in the snapshot plus a
+            // compact clone in the router.
+            for rule in &mut rules {
+                rule.compact();
+            }
+            rules.shrink_to_fit();
+            RuleSetKind::Inline {
+                rules: rules.into(),
+            }
         }
         "local" => {
             check_keys(obj, &["type", "tag", "format", "path"], "local rule_set")?;

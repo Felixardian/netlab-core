@@ -8,7 +8,7 @@
 
 use crate::domain_set::{AdguardSet, DomainSet, IpRanges};
 use crate::{DomainResolver, HttpClientRef, RejectMethod, RouteOptionsFields, TlsOptions};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
@@ -768,13 +768,32 @@ impl Conditions {
     /// Fold list forms into compact storage (official:
     /// domain Matcher succinct set, IPSet ranges). Headless
     /// rules only; route/DNS rules keep list semantics.
+    ///
+    /// Boundedness batch 3: folded lists are replaced with
+    /// empty vecs (`mem::take`), not `clear()`ed — a cleared
+    /// inline domain list kept its whole slot allocation
+    /// resident next to the succinct set it folded into.
+    /// Remaining lists shrink to fit, and an already-compact
+    /// precompiled rule (inline sets now compact at parse
+    /// time and share one Arc with the installed copy)
+    /// skips the derived-form rebuild entirely.
     pub fn compact(&mut self) {
+        let foldable = !self.domain.is_empty()
+            || !self.domain_suffix.is_empty()
+            || !self.adguard_domain.is_empty()
+            || !self.ip_cidr.is_empty()
+            || !self.source_ip_cidr.is_empty();
+        if !foldable && self.precompiled {
+            self.shrink_lists();
+            return;
+        }
         if !self.domain.is_empty() || !self.domain_suffix.is_empty() {
             let mut keys = self
                 .domain_set
                 .as_ref()
                 .map(|set| set.dump_keys())
                 .unwrap_or_default();
+            keys.reserve(self.domain.len() + self.domain_suffix.len());
             for suffix in &self.domain_suffix {
                 if suffix.starts_with('.') {
                     keys.push(crate::domain_set::reverse_bytes(
@@ -790,8 +809,8 @@ impl Conditions {
                 keys.push(crate::domain_set::reverse_bytes(domain.as_bytes()));
             }
             self.domain_set = Some(DomainSet::from_keys(keys));
-            self.domain.clear();
-            self.domain_suffix.clear();
+            drop(std::mem::take(&mut self.domain));
+            drop(std::mem::take(&mut self.domain_suffix));
         }
         if !self.adguard_domain.is_empty() {
             let lines = std::mem::take(&mut self.adguard_domain);
@@ -801,19 +820,82 @@ impl Conditions {
             });
         }
         if !self.ip_cidr.is_empty() {
-            let ranges = IpRanges::from_cidrs(&self.ip_cidr);
+            let cidrs = std::mem::take(&mut self.ip_cidr);
+            let ranges = IpRanges::from_cidrs(&cidrs);
             self.ip_ranges = self.ip_ranges.merged_with(&ranges);
-            self.ip_cidr.clear();
         }
         if !self.source_ip_cidr.is_empty() {
-            let ranges = IpRanges::from_cidrs(&self.source_ip_cidr);
+            let cidrs = std::mem::take(&mut self.source_ip_cidr);
+            let ranges = IpRanges::from_cidrs(&cidrs);
             self.source_ip_ranges = self.source_ip_ranges.merged_with(&ranges);
-            self.source_ip_cidr.clear();
         }
         // Rebuild derived forms from what remains (folded
         // lists are empty now, so no stale suffix/regex
         // form survives the fold).
         self.precompile();
+        self.shrink_lists();
+    }
+
+    /// Return list growth slack on a resident rule
+    /// (push-built SRS/JSON lists sit at up to ~2x).
+    fn shrink_lists(&mut self) {
+        for values in [
+            &mut self.inbound,
+            &mut self.network,
+            &mut self.auth_user,
+            &mut self.protocol,
+            &mut self.client,
+            &mut self.domain,
+            &mut self.domain_suffix,
+            &mut self.domain_keyword,
+            &mut self.domain_regex,
+            &mut self.source_ip_cidr,
+            &mut self.ip_cidr,
+            &mut self.source_port_range,
+            &mut self.port_range,
+            &mut self.process_name,
+            &mut self.process_path,
+            &mut self.process_path_regex,
+            &mut self.package_name,
+            &mut self.package_name_regex,
+            &mut self.user,
+            &mut self.clash_mode,
+            &mut self.network_type,
+            &mut self.wifi_ssid,
+            &mut self.wifi_bssid,
+            &mut self.gateway_mac_address,
+            &mut self.source_mac_address,
+            &mut self.source_hostname,
+            &mut self.rule_set,
+            &mut self.adguard_domain,
+            &mut self.default_interface_address,
+            &mut self.preferred_by,
+            &mut self.geoip,
+            &mut self.geosite,
+            &mut self.source_geoip,
+        ] {
+            values.shrink_to_fit();
+            for value in values.iter_mut() {
+                value.shrink_to_fit();
+            }
+        }
+        self.source_port.shrink_to_fit();
+        self.port.shrink_to_fit();
+        self.user_id.shrink_to_fit();
+        self.query_type.shrink_to_fit();
+    }
+
+    /// True when `compact()` would change anything (a
+    /// foldable list remains, or derived forms are not
+    /// built yet). Lets install share an already-compact
+    /// Arc instead of cloning it to compact the copy.
+    pub fn needs_compact(&self) -> bool {
+        !self.precompiled
+            || !self.domain.is_empty()
+            || !self.domain_suffix.is_empty()
+            || !self.adguard_domain.is_empty()
+            || !self.ip_cidr.is_empty()
+            || !self.source_ip_cidr.is_empty()
     }
 
     /// (domain, domain_suffix) including compact set
@@ -866,13 +948,18 @@ impl Conditions {
 //
 // Methodology, shared by every `*Estimate` figure the
 // kernel reports: heap payload capacities (string/vec
-// capacities, compact-set bitmaps/ranges) plus inline
-// struct and vec-slot sizes. Allocator rounding, hash/BTree
-// node overhead and compiled-regex program size (only the
-// pattern text is counted) are excluded, so the figures
-// are lower-bound estimates of the named structures, not
-// process RSS. They are computed from the live structures
-// on each call; no counters are maintained.
+// capacities, compact-set bitmap capacities, Arc slice
+// payloads + headers) plus inline struct and vec-slot
+// sizes. Compiled-regex programs are estimated by the
+// calibrated per-pattern allowance in
+// `regex_program_estimate` (the regex crate exposes no
+// program size). Allocator rounding and hash/BTree node
+// overhead are excluded, so the figures are lower-bound
+// estimates of the named structures, not process RSS.
+// They are computed from the live structures on each
+// call; no counters are maintained. Compact sets shared
+// between rule-sets (interned Arcs) are counted once via
+// the dedup estimate entry points.
 
 fn string_heap(value: &String) -> usize {
     value.capacity()
@@ -902,15 +989,30 @@ fn string_map_estimate(map: &BTreeMap<String, Vec<String>>) -> usize {
 }
 
 fn arc_string_slice_estimate(values: &Arc<[String]>) -> usize {
-    values.len() * std::mem::size_of::<String>() + values.iter().map(string_heap).sum::<usize>()
+    // Arc header + exact-length slice payload + strings.
+    16 + values.len() * std::mem::size_of::<String>()
+        + values.iter().map(string_heap).sum::<usize>()
+}
+
+/// Calibrated compiled-regex allowance: the regex crate
+/// does not expose its program size, and counting only
+/// the pattern text understated a compiled pattern by an
+/// order of magnitude. A compiled `Regex` holds the
+/// pattern copy plus Thompson NFA / lazy DFA structures
+/// that grow with pattern complexity; 512 bytes base +
+/// 16 bytes per pattern byte tracks typical rule-set
+/// patterns (short anchored domain regexes compile to
+/// roughly 0.5-2KiB) as a lower-bound allowance.
+fn regex_program_estimate(pattern_len: usize) -> usize {
+    512 + pattern_len * 16
 }
 
 fn arc_regex_slice_estimate(values: &Arc<[Option<regex::Regex>]>) -> usize {
-    values.len() * std::mem::size_of::<Option<regex::Regex>>()
+    16 + values.len() * std::mem::size_of::<Option<regex::Regex>>()
         + values
             .iter()
             .flatten()
-            .map(|regex| regex.as_str().len())
+            .map(|regex| regex_program_estimate(regex.as_str().len()))
             .sum::<usize>()
 }
 
@@ -930,16 +1032,38 @@ impl Conditions {
     /// rules. List forms folded into these by `compact()`
     /// are empty and counted in the program estimate.
     pub fn compact_memory_bytes_estimate(&self) -> usize {
-        self.domain_set.as_ref().map_or(0, |set| set.memory_bytes())
+        self.compact_memory_bytes_estimate_dedup(&mut HashSet::new())
+    }
+
+    /// Compact estimate counting each shared (interned)
+    /// allocation once across a whole rule-set table:
+    /// `seen` carries allocation identities between
+    /// calls, so identical sets under several tags report
+    /// their one resident copy, not one per tag.
+    pub fn compact_memory_bytes_estimate_dedup(&self, seen: &mut HashSet<usize>) -> usize {
+        fn once(seen: &mut HashSet<usize>, id: usize, bytes: usize) -> usize {
+            if seen.insert(id) {
+                bytes
+            } else {
+                0
+            }
+        }
+        fn ranges_once(seen: &mut HashSet<usize>, ranges: &IpRanges) -> usize {
+            let (v4, v6) = ranges.allocation_ids();
+            once(seen, v4, ranges.v4_memory_bytes()) + once(seen, v6, ranges.v6_memory_bytes())
+        }
+        self.domain_set
+            .as_ref()
+            .map_or(0, |set| once(seen, set.allocation_id(), set.memory_bytes()))
             + self
                 .adguard_set
                 .as_ref()
-                .map_or(0, |set| set.memory_bytes())
-            + self.ip_ranges.memory_bytes()
-            + self.source_ip_ranges.memory_bytes()
+                .map_or(0, |set| once(seen, set.allocation_id(), set.memory_bytes()))
+            + ranges_once(seen, &self.ip_ranges)
+            + ranges_once(seen, &self.source_ip_ranges)
             + arc_ranges_map_estimate(&self.interface_address_ranges)
             + arc_ranges_map_estimate(&self.network_interface_address_ranges)
-            + self.default_interface_address_ranges.memory_bytes()
+            + ranges_once(seen, &self.default_interface_address_ranges)
             + arc_ranges_map_estimate(&self.dns_server_address_ranges)
     }
 
@@ -1158,11 +1282,17 @@ impl HeadlessRule {
     /// Compact matcher storage of this headless rule tree
     /// (the `ruleSetBytesEstimate` component).
     pub fn compact_memory_bytes_estimate(&self) -> usize {
+        self.compact_memory_bytes_estimate_dedup(&mut HashSet::new())
+    }
+
+    pub fn compact_memory_bytes_estimate_dedup(&self, seen: &mut HashSet<usize>) -> usize {
         match self {
-            HeadlessRule::Default(conditions) => conditions.compact_memory_bytes_estimate(),
+            HeadlessRule::Default(conditions) => {
+                conditions.compact_memory_bytes_estimate_dedup(seen)
+            }
             HeadlessRule::Logical { rules, .. } => rules
                 .iter()
-                .map(HeadlessRule::compact_memory_bytes_estimate)
+                .map(|rule| rule.compact_memory_bytes_estimate_dedup(seen))
                 .sum(),
         }
     }
@@ -1368,6 +1498,28 @@ pub enum HeadlessRule {
 }
 
 impl HeadlessRule {
+    /// Compact every default rule in the tree (inline
+    /// sets compact once at parse time; install then
+    /// shares the Arc instead of cloning raw lists).
+    pub fn compact(&mut self) {
+        match self {
+            HeadlessRule::Default(conditions) => conditions.compact(),
+            HeadlessRule::Logical { rules, .. } => {
+                for rule in rules.iter_mut() {
+                    rule.compact();
+                }
+                rules.shrink_to_fit();
+            }
+        }
+    }
+
+    pub fn needs_compact(&self) -> bool {
+        match self {
+            HeadlessRule::Default(conditions) => conditions.needs_compact(),
+            HeadlessRule::Logical { rules, .. } => rules.iter().any(HeadlessRule::needs_compact),
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         match self {
             HeadlessRule::Default(c) => !c.is_empty(),
@@ -1381,7 +1533,12 @@ impl HeadlessRule {
 #[derive(Debug, Clone)]
 pub enum RuleSetKind {
     Inline {
-        rules: Vec<HeadlessRule>,
+        /// Compacted at parse time and shared as one Arc
+        /// with the installed rule-set state: the options
+        /// snapshot no longer retains a second raw-list
+        /// copy next to the resident compact form
+        /// (boundedness batch 3).
+        rules: Arc<[HeadlessRule]>,
     },
     Local {
         path: String,
@@ -1484,5 +1641,77 @@ mod precompile_tests {
         let set = c.domain_set.as_ref().unwrap();
         assert!(set.matches("www.example.com"));
         assert!(!set.matches("example.com"));
+    }
+
+    #[test]
+    fn compact_releases_folded_list_capacity() {
+        // Boundedness batch 3: folded inline lists must
+        // not keep their slot allocations resident.
+        let mut domain: Vec<String> = (0..1000).map(|i| format!("d{i}.example")).collect();
+        domain.reserve(4000);
+        let mut c = Conditions {
+            domain,
+            domain_suffix: vec!["suffix.example".into()],
+            ip_cidr: vec!["10.0.0.0/8".into()],
+            source_ip_cidr: vec!["192.168.0.0/16".into()],
+            adguard_domain: vec!["||ads.example^".into()],
+            ..Default::default()
+        };
+        c.compact();
+        assert_eq!(c.domain.capacity(), 0);
+        assert_eq!(c.domain_suffix.capacity(), 0);
+        assert_eq!(c.ip_cidr.capacity(), 0);
+        assert_eq!(c.source_ip_cidr.capacity(), 0);
+        assert_eq!(c.adguard_domain.capacity(), 0);
+        assert!(!c.needs_compact());
+        // Second compact is a no-op rebuild-wise and
+        // keeps matching.
+        c.compact();
+        assert!(c.domain_set.as_ref().unwrap().matches("d42.example"));
+        assert!(c.ip_ranges.contains("10.1.2.3".parse().unwrap()));
+    }
+
+    #[test]
+    fn estimate_counts_regex_program_and_dedups_shared_sets() {
+        let mut c = Conditions {
+            domain: vec!["estimate.example".into()],
+            domain_regex: vec![r"^www\.estimate\.example$".into()],
+            ip_cidr: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        };
+        c.compact();
+        // Compiled-regex allowance exceeds the pattern
+        // text alone and grows with pattern length.
+        assert!(regex_program_estimate(24) > 512);
+        assert!(regex_program_estimate(48) > regex_program_estimate(24));
+        let program = c.program_memory_bytes_estimate(false);
+        assert!(
+            program > regex_program_estimate(24),
+            "program estimate {program} must include the regex program"
+        );
+        // Same content compacted twice shares allocations;
+        // the dedup estimate counts them once.
+        let mut other = Conditions {
+            domain: vec!["estimate.example".into()],
+            ip_cidr: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        };
+        other.compact();
+        assert!(c
+            .domain_set
+            .as_ref()
+            .unwrap()
+            .ptr_eq(other.domain_set.as_ref().unwrap()));
+        assert!(c.ip_ranges.ptr_eq(&other.ip_ranges));
+        let mut seen = HashSet::new();
+        let first = c.compact_memory_bytes_estimate_dedup(&mut seen);
+        let second = other.compact_memory_bytes_estimate_dedup(&mut seen);
+        assert!(first > 0);
+        // Only the non-shared range-map allowances (empty
+        // Arc headers counted per rule) may remain.
+        assert!(
+            second < first,
+            "shared compact sets counted twice: {first} then {second}"
+        );
     }
 }

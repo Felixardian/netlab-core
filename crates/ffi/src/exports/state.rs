@@ -336,6 +336,7 @@ pub(crate) unsafe fn impl_memory_stats(
                 "routeRules": stats.route_rules,
                 "ruleSets": stats.rule_sets,
                 "ruleSetBytesEstimate": stats.rule_set_bytes_estimate,
+                "ruleSetOversizeRejected": stats.rule_set_oversize_rejected,
                 "fakeIpBytesEstimate": stats.fakeip_bytes_estimate,
                 "connectionRecordsEstimate": stats.connection_records_estimate,
                 "dnsCacheBytesEstimate": stats.dns_cache_bytes_estimate,

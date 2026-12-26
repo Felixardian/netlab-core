@@ -3,6 +3,71 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Boundedness batch 3: aggregate rule-set load
+/// concurrency (initial + refresh lanes).
+pub const RULE_SET_LOAD_CONCURRENCY: usize = 2;
+
+/// Cap on a rule-set file read from disk (local set,
+/// remote `path` cache, `initial_path` seed) and on a
+/// parsed content body generally. Matches the SRS
+/// plain-text cap; remote HTTP bodies are already
+/// capped tighter (32MiB) by the HTTP client.
+pub const MAX_RULE_SET_CONTENT_BYTES: usize = 128 << 20;
+
+/// Marker prefix for oversize rejections, so callers
+/// can count them without a new error type.
+pub(crate) const OVERSIZE_MARKER: &str = "rule-set content too large";
+
+pub(crate) fn is_oversize(error: &CoreError) -> bool {
+    error.to_string().contains(OVERSIZE_MARKER)
+}
+
+/// Read a rule-set file with a metadata pre-check plus a
+/// streaming take(cap+1): an oversize file is rejected
+/// from its metadata (or as soon as the stream crosses
+/// the cap if it grows under us), never read whole
+/// first.
+pub(crate) fn read_rule_set_file(path: &str) -> Result<Vec<u8>, CoreError> {
+    read_rule_set_file_capped(path, MAX_RULE_SET_CONTENT_BYTES)
+}
+
+fn read_rule_set_file_capped(path: &str, cap: usize) -> Result<Vec<u8>, CoreError> {
+    use std::io::Read;
+    let metadata =
+        std::fs::metadata(path).map_err(|e| msg(format!("load rule-set from {path}: {e}")))?;
+    if metadata.len() > cap as u64 {
+        return Err(msg(format!(
+            "{OVERSIZE_MARKER}: {path} is {} bytes (cap {cap})",
+            metadata.len()
+        )));
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| msg(format!("load rule-set from {path}: {e}")))?;
+    let mut content = Vec::with_capacity((metadata.len() as usize).min(cap));
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut content)
+        .map_err(|e| msg(format!("load rule-set from {path}: {e}")))?;
+    if content.len() > cap {
+        return Err(msg(format!(
+            "{OVERSIZE_MARKER}: {path} exceeds {cap} bytes"
+        )));
+    }
+    Ok(content)
+}
+
+/// Read a small sidecar text file (`.etag`) bounded.
+fn read_small_text_file(path: &str, cap: usize) -> String {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if file.take(cap as u64).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 impl RouteManager {
     /// Load inline/local rule-sets and fetch remote ones
     /// (rule_set_remote.go Start; unseeded initial remote
@@ -66,8 +131,7 @@ impl RouteManager {
                 RuleSetKind::Local { path, format } => {
                     for tag in &set.tags {
                         let path = path.replace("{tag}", tag);
-                        let content = std::fs::read(&path)
-                            .map_err(|e| msg(format!("load rule-set {tag} from {path}: {e}")))?;
+                        let content = self.read_rule_set_file_counted(&path)?;
                         self.parse_rule_set_content(format, &content)?;
                     }
                 }
@@ -87,7 +151,7 @@ impl RouteManager {
                         self.install_rule_set(
                             tag,
                             RuleSetState {
-                                rules: rules.clone().into(),
+                                rules: rules.clone(),
                                 loaded: true,
                                 last_updated: Some(std::time::SystemTime::now()),
                                 ..Default::default()
@@ -97,7 +161,7 @@ impl RouteManager {
                 }
                 RuleSetKind::Local { .. } => {
                     for tag in &set.tags {
-                        self.load_local_rule_set(tag)?;
+                        self.load_local_rule_set(tag).await?;
                         self.spawn_local_rule_set_watcher(tag.clone());
                     }
                 }
@@ -151,13 +215,45 @@ impl RouteManager {
         format: &str,
         content: &[u8],
     ) -> Result<Vec<HeadlessRule>, CoreError> {
-        match format {
+        if content.len() > MAX_RULE_SET_CONTENT_BYTES {
+            self.note_rule_set_oversize();
+            return Err(msg(format!(
+                "{OVERSIZE_MARKER}: {} bytes (cap {MAX_RULE_SET_CONTENT_BYTES})",
+                content.len()
+            )));
+        }
+        let result = match format {
             "binary" => srs::parse_srs(content),
             _ => self.host().parse_plain_rule_set(content).map_err(msg),
+        };
+        if let Err(error) = &result {
+            if is_oversize(error) {
+                // SRS plain-text cap (zlib bomb): count the
+                // rejection; caller keeps previous rules.
+                self.note_rule_set_oversize();
+            }
         }
+        result
     }
 
-    pub(crate) fn load_local_rule_set(&self, tag: &str) -> Result<(), CoreError> {
+    pub(crate) fn read_rule_set_file_counted(&self, path: &str) -> Result<Vec<u8>, CoreError> {
+        let result = read_rule_set_file(path);
+        if let Err(error) = &result {
+            if is_oversize(error) {
+                self.note_rule_set_oversize();
+            }
+        }
+        result
+    }
+
+    pub(crate) async fn load_local_rule_set(&self, tag: &str) -> Result<(), CoreError> {
+        // Aggregate load lane (batch 3): local reloads
+        // share the 2-lane cap with remote loads.
+        let _permit = self
+            .rule_set_load_permits
+            .acquire()
+            .await
+            .map_err(|_| msg("rule-set load semaphore closed"))?;
         let (_, kind) = self
             .rule_set_def(tag)
             .ok_or_else(|| msg(format!("unknown rule-set: {tag}")))?;
@@ -165,8 +261,7 @@ impl RouteManager {
             return Err(msg(format!("rule-set {tag} is not local")));
         };
         let path = path.replace("{tag}", tag);
-        let content = std::fs::read(&path)
-            .map_err(|e| msg(format!("load rule-set {tag} from {path}: {e}")))?;
+        let content = self.read_rule_set_file_counted(&path)?;
         let rules = self.parse_rule_set_content(&format, &content)?;
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         self.install_rule_set(
@@ -239,7 +334,7 @@ impl RouteManager {
                     if last.is_some() {
                         // Reload failure keeps previous rules
                         // (rule_set_local.go reloadFile error log).
-                        if let Err(error) = manager.load_local_rule_set(&tag) {
+                        if let Err(error) = manager.load_local_rule_set(&tag).await {
                             manager.log_tagged(
                                 common::LogLevel::Warn,
                                 "router",
@@ -276,6 +371,16 @@ impl RouteManager {
         if initial_path.is_some() && !self.host().cache_file_exists() {
             return Err(msg("rule-set initial_path requires cache_file"));
         }
+        // Aggregate load lane (batch 3): seed parsing
+        // (cache record / cache file / initial_path) is
+        // one of at most RULE_SET_LOAD_CONCURRENCY
+        // concurrent loads. Released before the unseeded
+        // refresh below, which takes its own lane.
+        let seed_permit = self
+            .rule_set_load_permits
+            .acquire()
+            .await
+            .map_err(|_| msg("rule-set load semaphore closed"))?;
         // rule_set_remote.go loadCacheFile.
         let url = url.replace("{tag}", tag);
         let url_hash = common::sha256_hash(url.as_bytes());
@@ -293,7 +398,7 @@ impl RouteManager {
             }
         });
         if let Some(path) = path.as_ref().map(|p| p.replace("{tag}", tag)) {
-            if let Ok(content) = std::fs::read(&path) {
+            if let Ok(content) = self.read_rule_set_file_counted(&path) {
                 let valid = match &saved {
                     Some(saved) => common::md5_hash(&content) == saved.hash,
                     None => true,
@@ -309,9 +414,7 @@ impl RouteManager {
                         .as_ref()
                         .map(|saved| saved.last_etag.clone())
                         .filter(|etag| !etag.is_empty())
-                        .unwrap_or_else(|| {
-                            std::fs::read_to_string(format!("{path}.etag")).unwrap_or_default()
-                        });
+                        .unwrap_or_else(|| read_small_text_file(&format!("{path}.etag"), 64 << 10));
                     let last_updated = saved
                         .as_ref()
                         .map(|saved| saved.last_updated_unix)
@@ -353,7 +456,8 @@ impl RouteManager {
         }
         if !seeded {
             if let Some(seed) = initial_path.as_ref().map(|p| p.replace("{tag}", tag)) {
-                match std::fs::read(&seed)
+                match self
+                    .read_rule_set_file_counted(&seed)
                     .map_err(|e| e.to_string())
                     .and_then(|content| {
                         self.parse_rule_set_content(format, &content)
@@ -398,6 +502,7 @@ impl RouteManager {
             // cache, initial_path seed), as loopUpdate does.
             return Ok(());
         }
+        drop(seed_permit);
         // Unseeded initial fetch: fail-closed (module note).
         // No artificial startup bound either — a slow fetch
         // that would succeed must not fail the start; the
@@ -524,6 +629,23 @@ impl RouteManager {
                     "rule-set {tag} update timed out waiting for fetch gate"
                 ))
             })?;
+        // Aggregate load lane (batch 3): at most
+        // RULE_SET_LOAD_CONCURRENCY initial/refresh loads
+        // hold a body + parsed form at once. The lane
+        // wait gets its own bound (several sets may queue
+        // ahead at startup); the fetch bound below starts
+        // only once a lane is held.
+        let _permit = tokio::time::timeout(
+            bound * 4 + std::time::Duration::from_secs(5),
+            self.rule_set_load_permits.acquire(),
+        )
+        .await
+        .map_err(|_| {
+            msg(format!(
+                "rule-set {tag} update timed out waiting for load lane"
+            ))
+        })?
+        .map_err(|_| msg("rule-set load semaphore closed"))?;
         tokio::time::timeout(bound, self.refresh_rule_set_inner(tag))
             .await
             .map_err(|_| msg(format!("rule-set {tag} update timed out after {bound:?}")))?
@@ -559,32 +681,39 @@ impl RouteManager {
             .map(|s| s.etag.clone())
             .unwrap_or_default();
         let response = self.host().http_get(&url, None, &etag, &client).await?;
-        if response.status == 304 {
-            // fetch: refresh lastUpdated and re-save the
-            // cache record, keeping content/hash.
+        // Destructure by move: headers/location/subscription
+        // drop here, and the body moves into the cache
+        // record below instead of being cloned (batch 3
+        // hot-load peak: body + parsed form, not body x2 +
+        // parsed form).
+        let http_client::HttpResponse {
+            status,
+            reason,
+            etag: response_etag,
+            body,
+            ..
+        } = response;
+        if status == 304 {
+            // fetch: refresh lastUpdated, keeping
+            // content/hash. Metadata-only touch: the
+            // cached body is neither read nor rewritten
+            // above the KV layer (batch 3).
             let now = std::time::SystemTime::now();
-            {
-                if let Some(mut saved) = self.host().cache_load_rule_set(tag) {
-                    saved.last_updated_unix = now
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    saved.url_hash = common::sha256_hash(url.as_bytes()).to_vec();
-                    self.host().cache_save_rule_set(tag, &saved);
-                }
-            }
+            let now_unix = now
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            self.host()
+                .cache_touch_rule_set(tag, now_unix, &common::sha256_hash(url.as_bytes()));
             if let Some(state) = self.rule_sets_state.lock().unwrap().get_mut(tag) {
                 state.last_updated = Some(now);
             }
             return Ok(());
         }
-        if response.status != 200 {
-            return Err(msg(format!(
-                "fetch rule-set {tag}: {} {}",
-                response.status, response.reason
-            )));
+        if status != 200 {
+            return Err(msg(format!("fetch rule-set {tag}: {status} {reason}")));
         }
-        let rules = self.parse_rule_set_content(&format, &response.body)?;
+        let rules = self.parse_rule_set_content(&format, &body)?;
         // Reject metadata that would flip DNS legacy mode
         // before persisting or installing it
         // (ValidateRuleSetMetadataUpdate).
@@ -606,14 +735,14 @@ impl RouteManager {
                 std::fs::write(&tmp, bytes)?;
                 std::fs::rename(&tmp, target)
             };
-            if let Err(error) = write_atomic(&cache, &response.body) {
+            if let Err(error) = write_atomic(&cache, &body) {
                 self.log_tagged(
                     common::LogLevel::Warn,
                     "router",
                     format!("rule-set {tag} cache write failed: {error}"),
                 );
-            } else if !response.etag.is_empty() {
-                if let Err(error) = write_atomic(&format!("{cache}.etag"), response.etag.as_bytes())
+            } else if !response_etag.is_empty() {
+                if let Err(error) = write_atomic(&format!("{cache}.etag"), response_etag.as_bytes())
                 {
                     self.log_tagged(
                         common::LogLevel::Warn,
@@ -628,35 +757,108 @@ impl RouteManager {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
+            // Body moves into the record (no clone); with
+            // a cache `path` only its hash is kept and the
+            // body drops here.
+            let (hash, content) = if path.is_some() {
+                let hash = common::md5_hash(&body);
+                drop(body);
+                (hash, Vec::new())
+            } else {
+                ([0; 16], body)
+            };
             self.host().cache_save_rule_set(
                 tag,
                 &adapter::SavedBinary {
-                    hash: if path.is_some() {
-                        common::md5_hash(&response.body)
-                    } else {
-                        [0; 16]
-                    },
-                    content: if path.is_some() {
-                        Vec::new()
-                    } else {
-                        response.body.clone()
-                    },
+                    hash,
+                    content,
                     last_updated_unix: now,
-                    last_etag: response.etag.clone(),
+                    last_etag: response_etag.clone(),
                     url_hash: common::sha256_hash(url.as_bytes()).to_vec(),
                 },
             );
+        } else {
+            // No cache record to move into: drop the body
+            // before the install/compact peak.
+            drop(body);
         }
         self.install_rule_set(
             tag,
             RuleSetState {
                 rules: rules.into(),
-                etag: response.etag,
+                etag: response_etag,
                 loaded: true,
                 last_updated: Some(std::time::SystemTime::now()),
             },
         )?;
         self.update_rule_set_find_process_level();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    #[test]
+    fn oversize_local_file_rejected_from_metadata() {
+        let dir = std::env::temp_dir().join(format!("sbr-ruleset-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.srs");
+        // Sparse file past the test cap: rejected from
+        // metadata without reading it whole.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(1 << 20).unwrap();
+        drop(file);
+        let path_str = path.to_string_lossy().into_owned();
+        let err = read_rule_set_file_capped(&path_str, 64 << 10).unwrap_err();
+        assert!(is_oversize(&err), "unexpected error: {err}");
+        // Under the cap reads fine.
+        let small = dir.join("small.srs");
+        std::fs::write(&small, b"SRS\x05").unwrap();
+        assert_eq!(
+            read_rule_set_file_capped(&small.to_string_lossy(), 64 << 10).unwrap(),
+            b"SRS\x05"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversize_rejection_counts_and_keeps_old_rules() {
+        let manager = RouteManager::new_hostless();
+        manager.rule_sets_state.lock().unwrap().insert(
+            "set".to_string(),
+            RuleSetState {
+                rules: vec![HeadlessRule::Default(Box::default())].into(),
+                loaded: true,
+                ..Default::default()
+            },
+        );
+        let dir = std::env::temp_dir().join(format!("sbr-ruleset-oversize-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge.srs");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_RULE_SET_CONTENT_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let err = manager
+            .read_rule_set_file_counted(&path.to_string_lossy())
+            .unwrap_err();
+        assert!(is_oversize(&err), "unexpected error: {err}");
+        assert_eq!(manager.rule_set_oversize_rejected(), 1);
+        // Previous rules stay installed and loaded.
+        assert_eq!(manager.rule_set_rule_count("set"), 1);
+        assert!(manager.rule_set_loaded("set"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn load_lanes_cap_concurrency_at_two() {
+        assert_eq!(RULE_SET_LOAD_CONCURRENCY, 2);
+        let permits = Arc::new(tokio::sync::Semaphore::new(RULE_SET_LOAD_CONCURRENCY));
+        let _a = permits.acquire().await.unwrap();
+        let _b = permits.acquire().await.unwrap();
+        // Third lane waits: no permit available.
+        assert!(permits.try_acquire().is_err());
+        assert_eq!(permits.available_permits(), 0);
     }
 }

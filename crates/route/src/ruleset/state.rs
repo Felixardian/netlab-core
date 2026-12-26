@@ -131,16 +131,22 @@ impl RouteManager {
                 }
             }
         }
-        // Fresh states own their rules uniquely; the
-        // clone fallback only fires if a caller shared
-        // the Arc before installing.
+        // Fresh states own their rules uniquely. A shared
+        // Arc that is already compact (inline sets share
+        // the options snapshot's compact form) installs
+        // as-is — cloning it would recreate the double
+        // copy batch 3 removed. Only a shared-but-raw Arc
+        // takes the clone fallback.
+        let shared_raw = Arc::get_mut(&mut state.rules).is_none()
+            && state.rules.iter().any(HeadlessRule::needs_compact);
         match Arc::get_mut(&mut state.rules) {
             Some(rules) => compact(rules),
-            None => {
+            None if shared_raw => {
                 let mut rules: Vec<HeadlessRule> = state.rules.iter().cloned().collect();
                 compact(&mut rules);
                 state.rules = rules.into();
             }
+            None => {}
         }
         self.host()
             .validate_rule_set_metadata_update(tag, rule_set_metadata_of_rules(&state.rules))?;
@@ -164,16 +170,42 @@ impl RouteManager {
         let state = self.rule_sets_state.lock().unwrap();
         let mut compact = 0usize;
         let mut program = state.capacity() * (std::mem::size_of::<(String, RuleSetState)>() + 1);
+        // Interned compact allocations shared between
+        // sets count once (batch 3 dedup estimate).
+        let mut seen = std::collections::HashSet::new();
         for (tag, set) in state.iter() {
             program += tag.capacity()
                 + set.etag.capacity()
                 + set.rules.len() * std::mem::size_of::<HeadlessRule>();
             for rule in set.rules.iter() {
-                compact += rule.compact_memory_bytes_estimate();
+                compact += rule.compact_memory_bytes_estimate_dedup(&mut seen);
                 program += rule.program_memory_bytes_estimate();
             }
         }
         (state.len(), compact, program)
+    }
+
+    /// Oversize rule-set inputs rejected so far
+    /// (boundedness batch 3 counter).
+    pub fn rule_set_oversize_rejected(&self) -> u64 {
+        self.rule_set_oversize_rejected
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_rule_set_oversize(&self) {
+        self.rule_set_oversize_rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Allocation identity of a set's installed rules,
+    /// so the memory estimate can tell the inline
+    /// snapshot Arc and the installed Arc are one copy.
+    pub fn rule_set_rules_allocation_id(&self, tag: &str) -> Option<usize> {
+        self.rule_sets_state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .map(|state| Arc::as_ptr(&state.rules) as *const HeadlessRule as usize)
     }
 
     pub fn rule_set_rule_count(&self, tag: &str) -> usize {

@@ -450,6 +450,24 @@ pub trait RouteContext: Send + Sync {
     /// Store the cache_file rule_set record
     /// (rule_set_remote.go saveCacheFile).
     fn cache_save_rule_set(&self, tag: &str, value: &crate::experimental::SavedBinary);
+    /// 304 revalidation: refresh only the cached record's
+    /// last-updated + URL hash, without reading or
+    /// rewriting its content (boundedness batch 3: the
+    /// old load+save copied the whole rule-set body twice
+    /// per 304). Returns false when no record exists.
+    /// The default falls back to load+save; the engine
+    /// overrides with an in-place metadata patch.
+    fn cache_touch_rule_set(&self, tag: &str, last_updated_unix: i64, url_hash: &[u8]) -> bool {
+        match self.cache_load_rule_set(tag) {
+            Some(mut saved) => {
+                saved.last_updated_unix = last_updated_unix;
+                saved.url_hash = url_hash.to_vec();
+                self.cache_save_rule_set(tag, &saved);
+                true
+            }
+            None => false,
+        }
+    }
     /// Snapshot the running endpoint nodes for `tags`
     /// (reference keep-idle apply). `None` when the
     /// endpoint table is locked by an in-flight start:

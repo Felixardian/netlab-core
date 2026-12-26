@@ -28,6 +28,20 @@ use std::io::Read;
 const MAGIC: &[u8; 3] = b"SRS";
 pub const SRS_VERSION_CURRENT: u8 = 5;
 
+/// Boundedness batch 3: cap on decompressed SRS plain
+/// text. A small zlib bomb must not expand unbounded
+/// into memory; real rule-sets (even country-scale
+/// domain/IP lists) sit far below 128MiB of plain text.
+/// Oversize input is rejected and the caller keeps the
+/// previously installed rules.
+pub const MAX_SRS_PLAIN_BYTES: usize = 128 << 20;
+
+/// Preallocation ceiling for count-headed lists: counts
+/// are validated against the remaining input, but a
+/// forged-but-plausible count must still not force a
+/// huge up-front allocation; growth stays amortized.
+const MAX_PREALLOC: usize = 1 << 16;
+
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -42,19 +56,40 @@ impl<'a> Reader<'a> {
         self.pos += 1;
         Ok(b)
     }
+    fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], CoreError> {
-        if self.pos + n > self.data.len() {
-            return Err(msg("srs: unexpected EOF"));
-        }
-        let out = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|end| *end <= self.data.len())
+            .ok_or_else(|| msg("srs: unexpected EOF"))?;
+        let out = &self.data[self.pos..end];
+        self.pos = end;
         Ok(out)
+    }
+    /// Validate a count header against the bytes that
+    /// must follow it (`min_each` encoded bytes per
+    /// entry) before allocating for it: a forged count
+    /// in a tiny file is rejected here instead of
+    /// forcing a giant preallocation.
+    fn check_count(&self, count: usize, min_each: usize, what: &str) -> Result<(), CoreError> {
+        if count > self.remaining() / min_each.max(1) {
+            return Err(msg(format!(
+                "srs: {what} count {count} exceeds remaining input"
+            )));
+        }
+        Ok(())
     }
     fn uvarint(&mut self) -> Result<u64, CoreError> {
         let mut result: u64 = 0;
         let mut shift = 0;
         loop {
             let b = self.byte()?;
+            if shift == 63 && b > 1 {
+                return Err(msg("srs: varint overflow"));
+            }
             result |= ((b & 0x7f) as u64) << shift;
             if b & 0x80 == 0 {
                 return Ok(result);
@@ -65,9 +100,16 @@ impl<'a> Reader<'a> {
             }
         }
     }
+    fn count(&mut self, min_each: usize, what: &str) -> Result<usize, CoreError> {
+        let count = usize::try_from(self.uvarint()?)
+            .map_err(|_| msg(format!("srs: {what} count overflow")))?;
+        self.check_count(count, min_each, what)?;
+        Ok(count)
+    }
     fn string_list(&mut self) -> Result<Vec<String>, CoreError> {
-        let len = self.uvarint()? as usize;
-        let mut out = Vec::with_capacity(len.min(1 << 20));
+        // Each entry carries at least a length varint.
+        let len = self.count(1, "string list")?;
+        let mut out = Vec::with_capacity(len.min(MAX_PREALLOC));
         for _ in 0..len {
             let n = self.uvarint()? as usize;
             out.push(String::from_utf8_lossy(self.bytes(n)?).into_owned());
@@ -75,8 +117,8 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
     fn u16_list(&mut self) -> Result<Vec<u16>, CoreError> {
-        let len = self.uvarint()? as usize;
-        let mut out = Vec::with_capacity(len.min(1 << 20));
+        let len = self.count(2, "u16 list")?;
+        let mut out = Vec::with_capacity(len.min(MAX_PREALLOC));
         for _ in 0..len {
             let b = self.bytes(2)?;
             out.push(u16::from_be_bytes([b[0], b[1]]));
@@ -90,6 +132,9 @@ impl<'a> Reader<'a> {
         }
         let addr = self.bytes(len)?;
         let bits = self.byte()?;
+        if u32::from(bits) > if len == 4 { 32 } else { 128 } {
+            return Err(msg("srs: invalid prefix bits"));
+        }
         let ip: std::net::IpAddr = if len == 4 {
             std::net::Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]).into()
         } else {
@@ -106,29 +151,33 @@ impl<'a> Reader<'a> {
             return Err(msg("srs: invalid ip set version"));
         }
         let count = u64::from_be_bytes(self.bytes(8)?.try_into().unwrap());
-        let mut ranges = Vec::new();
+        // Each range encodes two length-prefixed
+        // addresses: at least 2*(1+4) bytes.
+        let count = usize::try_from(count).map_err(|_| msg("srs: ip set count overflow"))?;
+        self.check_count(count, 10, "ip set")?;
+        let mut ranges = Vec::with_capacity(count.min(MAX_PREALLOC));
         for _ in 0..count {
-            let from = self.ip_set_addr()?;
-            let to = self.ip_set_addr()?;
-            if from.len() != to.len() {
+            let (from_len, from) = self.ip_set_addr()?;
+            let (to_len, to) = self.ip_set_addr()?;
+            if from_len != to_len {
                 return Err(msg("srs: ip set range family mismatch"));
             }
-            let is_v6 = from.len() == 16;
-            let value = |bytes: &[u8]| bytes.iter().fold(0u128, |a, b| (a << 8) | *b as u128);
-            let (from, to) = (value(&from), value(&to));
             if from > to {
                 return Err(msg("srs: ip set range inverted"));
             }
-            ranges.push((is_v6, from, to));
+            ranges.push((from_len == 16, from, to));
         }
         Ok(IpRanges::from_ranges(ranges))
     }
-    fn ip_set_addr(&mut self) -> Result<Vec<u8>, CoreError> {
+    /// (address length, value) read in place: no
+    /// per-address Vec allocation at IP-set scale.
+    fn ip_set_addr(&mut self) -> Result<(usize, u128), CoreError> {
         let len = self.uvarint()? as usize;
         if len != 4 && len != 16 {
             return Err(msg("srs: invalid ip set address length"));
         }
-        Ok(self.bytes(len)?.to_vec())
+        let bytes = self.bytes(len)?;
+        Ok((len, bytes.iter().fold(0u128, |a, b| (a << 8) | *b as u128)))
     }
 }
 
@@ -137,8 +186,8 @@ impl<'a> Reader<'a> {
 fn read_domain_set(r: &mut Reader) -> Result<DomainSet, CoreError> {
     let _version = r.byte()?;
     let read_u64s = |r: &mut Reader| -> Result<Vec<u64>, CoreError> {
-        let len = r.uvarint()? as usize;
-        let mut out = Vec::with_capacity(len.min(1 << 22));
+        let len = r.count(8, "succinct set bitmap")?;
+        let mut out = Vec::with_capacity(len.min(MAX_PREALLOC));
         for _ in 0..len {
             out.push(u64::from_be_bytes(r.bytes(8)?.try_into().unwrap()));
         }
@@ -146,7 +195,7 @@ fn read_domain_set(r: &mut Reader) -> Result<DomainSet, CoreError> {
     };
     let leaves = read_u64s(r)?;
     let label_bitmap = read_u64s(r)?;
-    let label_len = r.uvarint()? as usize;
+    let label_len = usize::try_from(r.uvarint()?).map_err(|_| msg("srs: label count overflow"))?;
     let labels = r.bytes(label_len)?.to_vec();
     DomainSet::from_parts(leaves, label_bitmap, labels).map_err(msg)
 }
@@ -195,8 +244,9 @@ fn read_rule(r: &mut Reader, depth: usize) -> Result<HeadlessRule, CoreError> {
                 1 => "or",
                 other => return Err(msg(format!("unknown logical mode: {other}"))),
             };
-            let len = r.uvarint()? as usize;
-            let mut rules = Vec::new();
+            // Each sub-rule encodes at least type+final+invert.
+            let len = r.count(3, "logical rule")?;
+            let mut rules = Vec::with_capacity(len.min(MAX_PREALLOC));
             for _ in 0..len {
                 rules.push(read_rule(r, depth + 1)?);
             }
@@ -246,7 +296,7 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
                 c.adguard_set = Some(AdguardSet::from_domain_set(read_domain_set(r)?));
             }
             ITEM_NETWORK_TYPE => {
-                let len = r.uvarint()? as usize;
+                let len = r.count(1, "network type")?;
                 for _ in 0..len {
                     let name = match r.byte()? {
                         0 => "wifi",
@@ -261,7 +311,8 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
             ITEM_NETWORK_EXPENSIVE => c.network_is_expensive = true,
             ITEM_NETWORK_CONSTRAINED => c.network_is_constrained = true,
             ITEM_NETWORK_INTERFACE_ADDRESS => {
-                let size = r.uvarint()? as usize;
+                // Each entry: type byte + count varint.
+                let size = r.count(2, "interface address")?;
                 let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
                 for _ in 0..size {
                     let key = match r.byte()? {
@@ -271,8 +322,9 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
                         3 => "other",
                         other => return Err(msg(format!("srs: unknown interface type: {other}"))),
                     };
-                    let count = r.uvarint()? as usize;
-                    let mut prefixes = Vec::new();
+                    // Each prefix: len varint + 4 addr + bits.
+                    let count = r.count(6, "interface prefix")?;
+                    let mut prefixes = Vec::with_capacity(count.min(MAX_PREALLOC));
                     for _ in 0..count {
                         prefixes.push(r.prefix()?);
                     }
@@ -281,8 +333,8 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
                 c.interface_address = map;
             }
             ITEM_DEFAULT_INTERFACE_ADDRESS => {
-                let count = r.uvarint()? as usize;
-                let mut prefixes = Vec::new();
+                let count = r.count(6, "interface prefix")?;
+                let mut prefixes = Vec::with_capacity(count.min(MAX_PREALLOC));
                 for _ in 0..count {
                     prefixes.push(r.prefix()?);
                 }
@@ -304,6 +356,10 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
 
 /// Parse an SRS binary rule-set (common/srs/binary.go Read).
 pub fn parse_srs(bytes: &[u8]) -> Result<Vec<HeadlessRule>, CoreError> {
+    parse_srs_capped(bytes, MAX_SRS_PLAIN_BYTES)
+}
+
+fn parse_srs_capped(bytes: &[u8], plain_cap: usize) -> Result<Vec<HeadlessRule>, CoreError> {
     if bytes.len() < 4 || &bytes[..3] != MAGIC {
         return Err(msg("invalid sing-box rule-set file"));
     }
@@ -311,17 +367,27 @@ pub fn parse_srs(bytes: &[u8]) -> Result<Vec<HeadlessRule>, CoreError> {
     if version > SRS_VERSION_CURRENT {
         return Err(msg(format!("unsupported version: {version}")));
     }
-    let mut decoder = flate2::read::ZlibDecoder::new(&bytes[4..]);
+    // Streaming take(cap+1): a zlib bomb is rejected as
+    // soon as it crosses the cap instead of expanding
+    // unbounded first (boundedness batch 3).
+    let decoder = flate2::read::ZlibDecoder::new(&bytes[4..]);
     let mut plain = Vec::new();
     decoder
+        .take(plain_cap as u64 + 1)
         .read_to_end(&mut plain)
         .map_err(|e| msg(format!("srs: zlib: {e}")))?;
+    if plain.len() > plain_cap {
+        return Err(msg(format!(
+            "rule-set content too large: srs plain text exceeds {plain_cap} bytes"
+        )));
+    }
     let mut r = Reader {
         data: &plain,
         pos: 0,
     };
-    let len = r.uvarint()? as usize;
-    let mut rules = Vec::new();
+    // Each rule encodes at least type+final+invert.
+    let len = r.count(3, "rule")?;
+    let mut rules = Vec::with_capacity(len.min(MAX_PREALLOC));
     for i in 0..len {
         rules.push(read_rule(&mut r, 0).map_err(|e| msg(format!("read rule[{i}]: {e}")))?);
     }
@@ -622,4 +688,79 @@ pub fn write_srs_version(rules: &[HeadlessRule], version: u8) -> Result<Vec<u8>,
         .finish()
         .map_err(|e| msg(format!("srs: zlib: {e}")))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn zlib_srs(plain: &[u8]) -> Vec<u8> {
+        let mut out = b"SRS".to_vec();
+        out.push(SRS_VERSION_CURRENT);
+        let mut encoder = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::best());
+        encoder.write_all(plain).unwrap();
+        encoder.finish().unwrap();
+        out
+    }
+
+    #[test]
+    fn zlib_bomb_rejected_at_plain_cap() {
+        // 1MiB of zeros compresses to ~1KiB; with a 64KiB
+        // test cap the stream is cut and rejected.
+        let bomb = zlib_srs(&vec![0u8; 1 << 20]);
+        assert!(bomb.len() < 8192, "fixture must be a bomb: {}", bomb.len());
+        let err = parse_srs_capped(&bomb, 64 << 10).unwrap_err();
+        assert!(
+            err.to_string().contains("too large"),
+            "unexpected error: {err}"
+        );
+        // Under the cap the same shape parses (rule count
+        // 0 + padding is not valid SRS, so use a real
+        // empty rule-set through the writer).
+        let empty = write_srs(&[]).unwrap();
+        assert_eq!(parse_srs(&empty).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn forged_count_headers_rejected_without_prealloc() {
+        // Rule count claiming a billion rules in a tiny file.
+        let mut plain = Vec::new();
+        write_uvarint(&mut plain, 1_000_000_000);
+        plain.extend_from_slice(&[0, 0xFF, 0]);
+        let err = parse_srs(&zlib_srs(&plain)).unwrap_err();
+        assert!(err.to_string().contains("exceeds remaining"), "{err}");
+
+        // String list count forged inside one rule.
+        let mut plain = Vec::new();
+        write_uvarint(&mut plain, 1);
+        plain.push(0); // default rule
+        plain.push(ITEM_DOMAIN_KEYWORD);
+        write_uvarint(&mut plain, 1_000_000_000);
+        plain.extend_from_slice(&[1, b'a', 0xFF, 0]);
+        let err = parse_srs(&zlib_srs(&plain)).unwrap_err();
+        assert!(err.to_string().contains("exceeds remaining"), "{err}");
+
+        // IP-set range count forged (u64be header).
+        let mut plain = Vec::new();
+        write_uvarint(&mut plain, 1);
+        plain.push(0);
+        plain.push(ITEM_IP_CIDR);
+        plain.push(1); // ip set version
+        plain.extend_from_slice(&1_000_000_000u64.to_be_bytes());
+        plain.extend_from_slice(&[0xFF, 0]);
+        let err = parse_srs(&zlib_srs(&plain)).unwrap_err();
+        assert!(err.to_string().contains("exceeds remaining"), "{err}");
+
+        // Succinct-set bitmap count forged.
+        let mut plain = Vec::new();
+        write_uvarint(&mut plain, 1);
+        plain.push(0);
+        plain.push(ITEM_DOMAIN);
+        plain.push(0); // set version
+        write_uvarint(&mut plain, 1_000_000_000);
+        plain.extend_from_slice(&[0xFF, 0]);
+        let err = parse_srs(&zlib_srs(&plain)).unwrap_err();
+        assert!(err.to_string().contains("exceeds remaining"), "{err}");
+    }
 }
