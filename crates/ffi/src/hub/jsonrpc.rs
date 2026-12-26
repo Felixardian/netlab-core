@@ -165,9 +165,10 @@ pub(super) fn handle_one(
         ));
         return;
     };
-    let raw_id = object.get("id").cloned();
-    let id = match &raw_id {
-        Some(id) if valid_id(id) => Some(id.clone()),
+    // Dispatch is synchronous within this message. Borrow the parsed fields
+    // here; the in-flight keys and queued response still own their data.
+    let id = match object.get("id") {
+        Some(id) if valid_id(id) => Some(id),
         Some(_) => {
             responses.push(error_response(
                 &Value::Null,
@@ -177,11 +178,11 @@ pub(super) fn handle_one(
         }
         None => None,
     };
-    let reply_id = id.clone().unwrap_or(Value::Null);
+    let reply_id = id.unwrap_or(&Value::Null);
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         if id.is_some() {
             responses.push(error_response(
-                &reply_id,
+                reply_id,
                 &invalid_request("jsonrpc must be \"2.0\""),
             ));
         }
@@ -191,7 +192,7 @@ pub(super) fn handle_one(
         if !matches!(key.as_str(), "jsonrpc" | "id" | "method" | "params") {
             if id.is_some() {
                 responses.push(error_response(
-                    &reply_id,
+                    reply_id,
                     &invalid_request(format!("unknown request field: {key}")),
                 ));
             }
@@ -202,21 +203,21 @@ pub(super) fn handle_one(
         .get("method")
         .and_then(Value::as_str)
         .filter(|method| !method.is_empty())
-        .map(str::to_string)
     else {
         if id.is_some() {
             responses.push(error_response(
-                &reply_id,
+                reply_id,
                 &invalid_request("message has no method"),
             ));
         }
         return;
     };
-    let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
+    let empty = json!({});
+    let params = object.get("params").unwrap_or(&empty);
     if !params.is_object() && !params.is_null() {
         if id.is_some() {
             responses.push(error_response(
-                &reply_id,
+                reply_id,
                 &HubError::invalid_params("params must be an object (named parameters)"),
             ));
         }
@@ -248,7 +249,7 @@ pub(super) fn handle_one(
             None => {
                 if id.is_some() {
                     responses.push(error_response(
-                        &reply_id,
+                        reply_id,
                         &HubError::invalid_params("$/cancel params must hold a valid id"),
                     ));
                 }
@@ -259,7 +260,7 @@ pub(super) fn handle_one(
     if method.starts_with("rpc.") {
         if id.is_some() {
             responses.push(error_response(
-                &reply_id,
+                reply_id,
                 &HubError::new(
                     "method_not_found",
                     format!("unknown method: {method}"),
@@ -275,7 +276,7 @@ pub(super) fn handle_one(
     // past MAX_INFLIGHT the request is answered unavailable
     // under its own id and never runs.
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Some(id) = &id {
+    if let Some(id) = id {
         let mut inflight = session.inflight.lock().unwrap_or_else(|e| e.into_inner());
         let key = id_key(id);
         if inflight.contains_key(&key) {
@@ -305,7 +306,7 @@ pub(super) fn handle_one(
     // released on every exit path, including a panic in
     // dispatch or in responding, so a panicking request can
     // neither leak its id nor eat into MAX_INFLIGHT forever.
-    let mut inflight_guard = id.as_ref().map(|id| InflightGuard {
+    let mut inflight_guard = id.map(|id| InflightGuard {
         session: session.clone(),
         key: Some(id_key(id)),
     });
@@ -318,13 +319,13 @@ pub(super) fn handle_one(
     // an id always gets exactly one response — holds even
     // if that guard is ever bypassed.
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch(&method, &params, &ctx)
+        dispatch(method, params, &ctx)
     })) {
         Ok(result) => result,
-        Err(payload) => Err(HubError::internal_panic(&method, &*payload)),
+        Err(payload) => Err(HubError::internal_panic(method, &*payload)),
     };
 
-    if let Some(id) = &id {
+    if let Some(id) = id {
         if let Some(guard) = &mut inflight_guard {
             guard.release();
         }

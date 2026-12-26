@@ -133,24 +133,20 @@ impl TaskTracker {
     /// already finished (guard dropped) this is a no-op; if
     /// the tracker closed meanwhile, abort immediately.
     pub(crate) fn attach(&self, id: u64, handle: tokio::task::AbortHandle) {
-        let abort = {
-            let mut state = self.state.lock().unwrap();
-            let closed = state.closed;
-            match state.handles.get_mut(&id) {
-                Some(slot) => {
-                    if closed {
-                        true
-                    } else {
-                        *slot = Some(handle.clone());
-                        false
-                    }
-                }
-                None => false,
-            }
+        let mut state = self.state.lock().unwrap();
+        let closed = state.closed;
+        let Some(slot) = state.handles.get_mut(&id) else {
+            return;
         };
-        if abort {
-            handle.abort();
+        if !closed {
+            // The caller already gave us an owned handle.
+            *slot = Some(handle);
+            return;
         }
+
+        // Aborting may wake the task that drops its guard.
+        drop(state);
+        handle.abort();
     }
 
     fn finish(&self, id: u64) {
