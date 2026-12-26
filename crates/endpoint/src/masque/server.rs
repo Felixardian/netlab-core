@@ -275,10 +275,51 @@ pub(super) async fn serve_connection(
         .await
         .map_err(|e| msg(format!("masque-server accept: {e}")))?;
     let qpack = open_control_streams(&conn).await?;
-    let (send, recv) = conn
-        .accept_bi()
-        .await
-        .map_err(|e| msg(format!("masque-server accept stream: {e}")))?;
+    // One connection carries many CONNECT-IP streams over
+    // its lifetime (client connection pooling reconnects
+    // on the same QUIC connection): QPACK state and the
+    // datagram router are per-connection, sessions are
+    // per-stream.
+    let router = DatagramRouter::new();
+    let _router_task = spawn_datagram_router(conn.clone(), router.clone());
+    loop {
+        let (send, recv) = match conn.accept_bi().await {
+            Ok(pair) => pair,
+            Err(_) => return Ok(()),
+        };
+        runtime::spawn_scoped(serve_h3_stream(
+            tag.to_string(),
+            options.clone(),
+            addresses.to_vec(),
+            conn.clone(),
+            qpack.clone(),
+            router.clone(),
+            send,
+            recv,
+            inner_tx.clone(),
+            sessions.clone(),
+            assigned.clone(),
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_h3_stream(
+    tag: String,
+    options: MasqueServerOptions,
+    addresses: Vec<(IpAddr, u8)>,
+    conn: quinn::Connection,
+    qpack: QpackPeer,
+    router: Arc<DatagramRouter>,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    inner_tx: mpsc::Sender<Vec<u8>>,
+    sessions: SessionRegistry,
+    assigned: Arc<Mutex<HashSet<IpAddr>>>,
+) -> Result<(), CoreError> {
+    let options = &options;
+    let addresses = &addresses;
+    let tag = tag.as_str();
     let stream_id = send.id().index() * 4;
     let mut reader = FrameReader {
         recv,
@@ -379,7 +420,7 @@ pub(super) async fn serve_connection(
     let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     drop(packet_out_tx);
     let (capsule_tx, mut capsule_rx) = mpsc::channel::<CapsuleEvent>(64);
-    let (closed_tx, _closed_rx) = mpsc::channel::<()>(4);
+    let (closed_tx, mut closed_rx) = mpsc::channel::<()>(4);
     // Inbound enforcement intercept: source/destination route
     // checks with synthesized ICMP errors back to the client.
     let (intercept_tx, mut intercept_rx) = mpsc::channel::<Vec<u8>>(1024);
@@ -428,6 +469,7 @@ pub(super) async fn serve_connection(
     }
     let pump_tasks = spawn_session_pumps(
         session.clone(),
+        router.clone(),
         reader,
         intercept_tx,
         packet_out_rx,
@@ -438,7 +480,7 @@ pub(super) async fn serve_connection(
     // (superseding sets; malformed aborts the session).
     let allowed_routes = allowed_route_ranges(options, &username);
     let session_capsule = session.clone();
-    let capsule_task = runtime::spawn_scoped(async move {
+    let mut capsule_task = runtime::spawn_scoped(async move {
         while let Some(event) = capsule_rx.recv().await {
             match event {
                 CapsuleEvent::AddressRequest(requested) => {
@@ -466,20 +508,32 @@ pub(super) async fn serve_connection(
                         Some(intersect_route_ranges(&routes, &allowed_routes));
                 }
                 CapsuleEvent::Routes(Err(_)) => {
-                    session_capsule
-                        .conn
-                        .close(0u32.into(), b"malformed route advertisement");
+                    // Abort only this request stream (RFC
+                    // 9484 §4.7.3); other tunnels pooled on
+                    // the same connection stay up.
+                    let _ = session_capsule.send.lock().await.reset(0u32.into());
                     break;
                 }
                 CapsuleEvent::AddressAssign(_) => {}
             }
         }
     });
-    let _ = conn.closed().await;
+    // Session ends when its stream closes or the whole
+    // connection dies, whichever first; cleanup releases
+    // the datagram route, registry entry and addresses so
+    // a pooled reconnect can reclaim them.
+    tokio::select! {
+        _ = closed_rx.recv() => {}
+        _ = conn.closed() => {}
+        // Capsule handler exited (malformed advertisement
+        // reset the stream above).
+        _ = &mut capsule_task => {}
+    }
     capsule_task.abort();
     for task in pump_tasks {
         task.abort();
     }
+    router.unregister(session.stream_id / 4);
     sessions
         .lock()
         .unwrap()
