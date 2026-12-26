@@ -1,0 +1,72 @@
+name: Bench
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: rounds per group
+        default: "6"
+permissions:
+  contents: read
+env:
+  OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.6"
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  dataplane:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench
+      - uses: rui314/setup-mold@v1
+      - name: Build ours release
+        run: cargo build -p sing-box-box --bin sing-box --release
+      - name: Restore official sing-box cache
+        id: official-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: official-singbox
+          key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
+      - name: Download official sing-box beta.6
+        if: steps.official-cache.outputs.cache-hit != 'true'
+        run: |
+          version="${OFFICIAL_SINGBOX_VERSION}"
+          archive="sing-box-${version}-linux-amd64.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/SagerNet/sing-box/releases/download/v${version}/${archive}"
+          mkdir -p official-singbox
+          tar -xzf "$archive" -C official-singbox
+      - name: Save official sing-box cache
+        if: steps.official-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: official-singbox
+          key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
+      - name: Locate official
+        run: |
+          bin="$(find official-singbox -maxdepth 2 -type f -name sing-box | head -n 1)"
+          test -n "$bin"; chmod +x "$bin"
+          echo "OFFICIAL_BIN=$PWD/$bin" >> "$GITHUB_ENV"
+          "$bin" version; ./target/release/sing-box version || true
+      - name: SOCKS5 data-plane comparison
+        run: |
+          mkdir -p bench-out
+          python3 tools/bench/dataplane.py --ours target/release/sing-box \
+            --official "$OFFICIAL_BIN" --output bench-out \
+            --rounds "${{ inputs.rounds }}" | tee bench-out/dataplane.log
+          cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: TUN direct comparison
+        run: |
+          sudo python3 tools/bench/tun.py --ours "$PWD/target/release/sing-box" \
+            --official "$OFFICIAL_BIN" --output bench-out \
+            --rounds "${{ inputs.rounds }}" | tee bench-out/tun.log
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          cat bench-out/tun-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-results
+          path: bench-out

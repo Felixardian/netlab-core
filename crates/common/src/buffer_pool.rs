@@ -68,15 +68,19 @@ impl Pool {
         let mut released = 0;
         for class in 0..CLASSES.len() {
             let low = self.low_water(class);
-            while self.entries[class].len() > low {
-                let expired = self.entries[class]
-                    .first()
-                    .is_some_and(|(_, at)| now.duration_since(*at) >= IDLE_EXPIRY);
-                if !expired {
-                    break;
-                }
-                self.entries[class].remove(0);
-                released += 1;
+            let entries = &mut self.entries[class];
+            if entries.len() <= low {
+                continue;
+            }
+            // Stop at the first fresh entry. Drain the expired prefix
+            // together so the newer buffers only move once under the lock.
+            let expired = entries[..entries.len() - low]
+                .iter()
+                .take_while(|(_, at)| now.duration_since(*at) >= IDLE_EXPIRY)
+                .count();
+            if expired != 0 {
+                entries.drain(..expired);
+                released += expired;
             }
         }
         released
@@ -127,9 +131,11 @@ impl Pool {
                 MemoryTrimLevel::Moderate => self.low_water(class),
                 MemoryTrimLevel::Low | MemoryTrimLevel::Critical => 0,
             };
-            while self.entries[class].len() > keep {
-                self.entries[class].remove(0);
-                released += 1;
+            let entries = &mut self.entries[class];
+            if entries.len() > keep {
+                let count = entries.len() - keep;
+                entries.drain(..count);
+                released += count;
             }
         }
         released
