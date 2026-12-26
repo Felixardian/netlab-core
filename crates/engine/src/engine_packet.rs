@@ -59,7 +59,6 @@ impl Engine {
         let mut udp_target = target.clone();
         udp_target.network = "udp".into();
         let plan = self.route_async(&mut udp_target).await?;
-        plan.apply_override(&mut udp_target);
         if udp_target.meta.tls_spoof.is_some() {
             return Err(msg(
                 "route tls_spoof: TCP ClientHello injection only, not applicable to UDP",

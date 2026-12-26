@@ -1035,45 +1035,49 @@ impl Logger {
     /// bracket by default, full local timestamp when configured,
     /// no prefix timestamp for file output without `timestamp`.
     fn format(&self, entry: &LogEntry) -> String {
-        let (level, message, at) = (entry.level, entry.message.as_str(), entry.at);
-        let label = level.name().to_ascii_uppercase();
-        let label = if self.to_file {
-            label
-        } else {
-            let code = match level {
-                Level::Debug | Level::Trace => 37,
-                Level::Info => 36,
-                Level::Warn => 33,
-                Level::Error | Level::Fatal | Level::Panic => 31,
-            };
-            format!("\x1b[{code}m{label}\x1b[0m")
+        use std::fmt::Write as _;
+
+        // Like log/format.go, reserve space for the prefix once and append
+        // directly to the line. The hint is not a limit on message length.
+        let (label, color) = match entry.level {
+            Level::Panic => ("PANIC", "\x1b[31m"),
+            Level::Fatal => ("FATAL", "\x1b[31m"),
+            Level::Error => ("ERROR", "\x1b[31m"),
+            Level::Warn => ("WARN", "\x1b[33m"),
+            Level::Info => ("INFO", "\x1b[36m"),
+            Level::Debug => ("DEBUG", "\x1b[37m"),
+            Level::Trace => ("TRACE", "\x1b[37m"),
         };
-        let prefix = if self.timestamp {
-            format!("{} {} ", format_timestamp(at), label)
-        } else if self.to_file {
-            format!("{} ", label)
+        let mut out = String::with_capacity(entry.tag.len() + entry.message.len() + 64);
+        if self.timestamp {
+            out.push_str(&format_timestamp(entry.at));
+            out.push(' ');
+        }
+        if self.to_file {
+            out.push_str(label);
         } else {
-            format!("{}[{:04}] ", label, self.base.elapsed().as_secs())
-        };
-        // format.go Format: id prefix (colored on console),
-        // then "tag: ".
-        let mut out = prefix;
+            out.push_str(color);
+            out.push_str(label);
+            out.push_str("\x1b[0m");
+            if !self.timestamp {
+                write!(out, "[{:04}]", self.base.elapsed().as_secs()).unwrap();
+            }
+        }
+        out.push(' ');
         if let Some((id, created)) = entry.id {
             if self.to_file {
-                out.push_str(&format!("[{id} {}] ", format_duration(created.elapsed())));
+                write!(out, "[{id} ").unwrap();
             } else {
-                out.push_str(&format!(
-                    "[\x1b[38;5;{}m{id}\x1b[0m {}] ",
-                    color_for_id(id),
-                    format_duration(created.elapsed())
-                ));
+                write!(out, "[\x1b[38;5;{}m{id}\x1b[0m ", color_for_id(id)).unwrap();
             }
+            out.push_str(&format_duration(created.elapsed()));
+            out.push_str("] ");
         }
         if !entry.tag.is_empty() {
             out.push_str(&entry.tag);
             out.push_str(": ");
         }
-        out.push_str(message);
+        out.push_str(&entry.message);
         out
     }
 

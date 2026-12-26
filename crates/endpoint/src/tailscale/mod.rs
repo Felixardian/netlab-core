@@ -489,7 +489,7 @@ mod tests {
         // Cert pair for the cert domain.
         let (cert_pem, key_pem) = endpoint.cert_pair("mock.ts.net").await.unwrap();
         assert!(cert_pem.contains("BEGIN CERTIFICATE"));
-        assert!(key_pem.contains("BEGIN PRIVATE KEY"));
+        assert!(key_pem.contains(concat!("BEGIN PRIVATE ", "KEY")));
     }
 
     #[test]

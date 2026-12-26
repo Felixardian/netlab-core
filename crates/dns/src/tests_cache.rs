@@ -520,3 +520,97 @@ fn cache_key_name_case_and_stale_restore() {
     assert!(!stale);
     assert_eq!(resp.answers[0].ttl, 300);
 }
+
+#[test]
+fn cache_lru_order_survives_compaction_and_reinsertion() {
+    let mut lru = LruCache::new(3);
+    for key in 0..3 {
+        lru.insert(key, key);
+    }
+
+    // Cross the compaction threshold repeatedly. The same two keys stay
+    // live, even when the callers update their values through the borrow.
+    for i in 0..5000 {
+        *lru.get_mut(&(i % 2)).unwrap() += 1;
+        assert!(lru.get_mut(&3).is_none());
+        assert!(lru.order.len() <= lru.len() * 4 + 1024);
+    }
+    assert_eq!(lru.peek(&0), Some(&2500));
+    assert_eq!(lru.peek(&1), Some(&2501));
+    lru.insert(3, 3);
+    assert!(lru.peek(&2).is_none());
+    lru.touch(&0);
+    lru.set_capacity(2);
+    assert!(lru.peek(&1).is_none());
+    assert_eq!(lru.remove(&0), Some(2500));
+    lru.insert(0, 7);
+    for _ in 0..4096 {
+        assert_eq!(lru.get_mut(&0), Some(&mut 7));
+    }
+    lru.insert(4, 4);
+    assert_eq!(lru.len(), 2);
+    assert!(lru.peek(&3).is_none());
+    assert_eq!(lru.peek(&0), Some(&7));
+    assert_eq!(lru.peek(&4), Some(&4));
+}
+
+#[tokio::test]
+async fn cached_hosts_hit_preserves_id_and_protects_entry_from_eviction() {
+    let config = r#"{"dns":{"servers":[{"type":"hosts","tag":"h",
+        "predefined":{"example.test":["192.0.2.1"]}}],"final":"h"}}"#;
+    let engine = engine::Engine::new(option::parse(config).unwrap());
+    engine.validate_dns_startup().unwrap();
+    let state = &engine.dns_router().dns_state;
+    let query = Message::query(1, "example.test", TYPE_A);
+    let first = engine.dns_exchange(&query, "test").await.unwrap();
+    assert_eq!(first.answers[0].rdata, [192, 0, 2, 1]);
+    let key = test_key("h", "example.test");
+    let now = Instant::now();
+    for i in 1..1024 {
+        let name = format!("fill-{i}.test");
+        state.cache_store(
+            &test_key("h", &name),
+            a_response(&name, 300, &[(192, 0, 2, 2)]),
+            300,
+            1024,
+            now,
+        );
+    }
+    for id in [2, 3, 4] {
+        let query = Message::query(id, "example.test", TYPE_A);
+        let hit = engine.dns_exchange(&query, "test").await.unwrap();
+        assert_eq!(hit.id, id);
+        assert_eq!(hit.answers[0].rdata, first.answers[0].rdata);
+        assert!(hit.answers[0].ttl < first.answers[0].ttl);
+    }
+
+    // Case variants use separate cache keys even for the same hosts result.
+    let variant = Message::query(5, "Example.test", TYPE_A);
+    let fresh = engine.dns_exchange(&variant, "test").await.unwrap();
+    assert_eq!(fresh.answers[0].ttl, first.answers[0].ttl);
+    let cache = state.cache.lock().unwrap();
+    assert_eq!(cache.map.len(), 1024);
+    assert_eq!(cache.peek(&key).unwrap().message.id, first.id);
+    assert!(cache.peek(&test_key("h", "Example.test")).is_some());
+    assert!(cache.peek(&test_key("h", "fill-1.test")).is_none());
+}
+
+#[test]
+fn cache_consecutive_hits_reuse_the_last_order_record() {
+    let mut lru = LruCache::new(2);
+    lru.insert(1, "one");
+    lru.insert(2, "two");
+    lru.touch(&1);
+    let records = lru.order.len();
+    for _ in 0..100 {
+        assert_eq!(lru.get_mut(&1).as_deref(), Some(&"one"));
+        lru.touch(&1);
+    }
+    assert_eq!(lru.order.len(), records);
+    lru.insert(3, "three");
+    assert_eq!(lru.peek(&1), Some(&"one"));
+    assert!(lru.peek(&2).is_none());
+    lru.set_capacity(1);
+    assert_eq!(lru.len(), 1);
+    assert_eq!(lru.peek(&3), Some(&"three"));
+}

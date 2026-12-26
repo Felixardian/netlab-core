@@ -3,6 +3,32 @@
 #[allow(unused_imports)]
 use super::*;
 
+// route/rule/match_state.go. Alternatives within an address/port
+// group are ORed, including items supplied by a mergeable rule-set.
+// Different groups and the remaining metadata conditions are ANDed.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Groups {
+    required: u8,
+    satisfied: u8,
+}
+
+impl Groups {
+    const SOURCE: u8 = 1;
+    const SOURCE_PORT: u8 = 2;
+    const DESTINATION: u8 = 4;
+    const DESTINATION_PORT: u8 = 8;
+
+    fn add(&mut self, bit: u8, matched: bool) {
+        self.required |= bit;
+        if matched {
+            self.satisfied |= bit;
+        }
+    }
+    pub(super) fn done(self) -> bool {
+        self.required & !self.satisfied == 0
+    }
+}
+
 impl RouteManager {
     pub fn geo_conditions_match(&self, c: &Conditions, target: &Target, host: &str) -> bool {
         // Clone the database handle and drop the lock
@@ -79,18 +105,21 @@ impl RouteManager {
     /// Local/DHCP/resolved read the host environment;
     /// endpoint transports read the negotiated resolvers
     /// when the engine has them, else the host values.
-    pub(crate) fn dns_transport_configuration(
+    pub(crate) fn dns_transport_configuration<'a>(
         &self,
         tag: &str,
-        meta: &common::TargetMeta,
-    ) -> Option<(Vec<IpAddr>, Vec<String>)> {
+        meta: &'a common::TargetMeta,
+    ) -> Option<(&'a [IpAddr], &'a [String])> {
         let server = self.options.dns.servers.iter().find(|s| s.tag == tag)?;
         match &server.kind {
             common::DnsServerKind::Local { .. }
             | common::DnsServerKind::Dhcp { .. }
             | common::DnsServerKind::Resolved { .. }
             | common::DnsServerKind::Endpoint { .. } => {
-                Some((meta.dns_servers.clone(), meta.dns_search_domains.clone()))
+                // Matching only needs read-only views. Cloning both
+                // vectors here made every DNS address/search rule
+                // allocate on the hot path.
+                Some((&meta.dns_servers, &meta.dns_search_domains))
             }
             _ => None,
         }
@@ -151,7 +180,7 @@ impl RouteManager {
                 // Negotiated-route endpoints (MASQUE
                 // client/server): the running node decides;
                 // not started / not ready reads false.
-                let domain = if host.parse::<IpAddr>().is_ok() {
+                let domain = if !meta.preferred_by_dns_context && host.parse::<IpAddr>().is_ok() {
                     ""
                 } else {
                     host
@@ -161,7 +190,7 @@ impl RouteManager {
                 });
             }
             self.host_opt().is_some_and(|ctx| {
-                let domain = if host.parse::<IpAddr>().is_ok() {
+                let domain = if !meta.preferred_by_dns_context && host.parse::<IpAddr>().is_ok() {
                     ""
                 } else {
                     host
@@ -177,8 +206,22 @@ impl RouteManager {
     }
 
     pub fn conditions_match(&self, c: &Conditions, target: &Target, match_source: bool) -> bool {
+        self.match_with_groups(c, target, match_source, Groups::default())
+    }
+
+    pub(super) fn match_with_groups(
+        &self,
+        c: &Conditions,
+        target: &Target,
+        match_source: bool,
+        mut groups: Groups,
+    ) -> bool {
         let meta = &target.meta;
-        let dest_ip: Option<IpAddr> = target.host.parse().ok();
+        let dest_ip: Option<IpAddr> = if meta.preferred_by_dns_context {
+            None
+        } else {
+            target.host.parse().ok()
+        };
         // All present conditions must match (AND); the
         // first failing term decides the whole rule
         // (`matched` false, negated by `invert`), so
@@ -197,13 +240,16 @@ impl RouteManager {
             check!(c.inbound.contains(&target.inbound));
         }
         if let Some(version) = c.ip_version {
-            check!(dest_ip.is_some_and(|ip| {
-                if version == 4 {
-                    ip.is_ipv4()
-                } else {
-                    ip.is_ipv6()
-                }
-            }));
+            check!(
+                meta.original_ip_version == Some(version)
+                    || dest_ip.is_some_and(|ip| {
+                        if version == 4 {
+                            ip.is_ipv4()
+                        } else {
+                            ip.is_ipv6()
+                        }
+                    })
+            );
         }
         if !c.network.is_empty() {
             check!(c.network.contains(&target.network));
@@ -230,7 +276,6 @@ impl RouteManager {
         // allocated when it actually contains uppercase.
         let domain_present = !c.domain.is_empty()
             || !c.domain_suffix.is_empty()
-            || !c.domain_suffix_lower.is_empty()
             || !c.domain_keyword.is_empty()
             || !c.domain_regex.is_empty()
             || c.domain_is_ech
@@ -282,7 +327,8 @@ impl RouteManager {
         // destination without a sniffed domain has no
         // domain host, so e.g. domain_keyword [""] or
         // domain_regex ["^$"] cannot match it.
-        let domain_host: &str = if host.parse::<IpAddr>().is_ok() {
+        let domain_host: &str = if !meta.preferred_by_dns_context && host.parse::<IpAddr>().is_ok()
+        {
             ""
         } else {
             &host
@@ -291,9 +337,10 @@ impl RouteManager {
             if domain_host.is_empty() {
                 return c.domain_is_ech && meta.domain_is_ech;
             }
-            (!c.domain.is_empty() && c.domain.iter().any(|d| d.eq_ignore_ascii_case(domain_host)))
-                || domain_suffix_matches(c, domain_host)
-                || domain_keyword_matches(c, domain_host)
+            domain_list_matches(c, domain_host)
+                || c.domain_keyword
+                    .iter()
+                    .any(|keyword| domain_host.contains(keyword))
                 || regex_any(
                     &c.domain_regex_compiled,
                     &c.domain_regex,
@@ -352,10 +399,13 @@ impl RouteManager {
                         && meta.response_ips.is_empty();
                     accept_empty
                         || ip.is_some_and(|ip| ip_cidr_matches(c, ip))
-                        || meta.response_ips.iter().any(|ip| ip_cidr_matches(c, *ip))
+                        || (!match_source
+                            && dest_ip.is_none()
+                            && meta.response_ips.iter().any(|ip| ip_cidr_matches(c, *ip)))
                 }) || (private_present
                     && (dest_ip.is_some_and(is_private_ip)
-                        || meta.response_ips.iter().any(|ip| is_private_ip(*ip)))),
+                        || (dest_ip.is_none()
+                            && meta.response_ips.iter().any(|ip| is_private_ip(*ip))))),
             )
         } else {
             None
@@ -371,7 +421,7 @@ impl RouteManager {
         // destination group is the domain items alone.
         if match_source {
             if let Some(domain) = domain_ok {
-                check!(domain);
+                groups.add(Groups::DESTINATION, domain);
             }
         } else {
             let mut ip_ok = ip_ok;
@@ -379,9 +429,9 @@ impl RouteManager {
                 ip_ok = Some(ip_ok.unwrap_or(false) || !meta.response_ips.is_empty());
             }
             match (domain_ok, ip_ok) {
-                (Some(domain), Some(ip)) => check!(domain || ip),
-                (Some(domain), None) => check!(domain),
-                (None, Some(ip)) => check!(ip),
+                (Some(domain), Some(ip)) => groups.add(Groups::DESTINATION, domain || ip),
+                (Some(domain), None) => groups.add(Groups::DESTINATION, domain),
+                (None, Some(ip)) => groups.add(Groups::DESTINATION, ip),
                 (None, None) => {}
             }
         }
@@ -390,26 +440,34 @@ impl RouteManager {
             || c.source_ip_is_private
             || (match_source && ip_ok.is_some());
         if source_present {
-            check!(
+            groups.add(
+                Groups::SOURCE,
                 ((!c.source_ip_cidr.is_empty() || !c.source_ip_ranges.is_empty())
                     && meta
                         .source_ip
                         .is_some_and(|ip| source_ip_cidr_matches(c, ip)))
                     || (c.source_ip_is_private && meta.source_ip.is_none_or(is_private_ip))
-                    || (match_source && ip_ok == Some(true))
+                    || (match_source && ip_ok == Some(true)),
             );
         }
         if !c.source_port.is_empty() || !c.source_port_range.is_empty() {
-            check!(meta.source_port.is_some_and(|p| {
-                c.source_port.contains(&p)
-                    || port_range_matches(&c.source_port_ranges, &c.source_port_range, c, p)
-            }));
+            groups.add(
+                Groups::SOURCE_PORT,
+                meta.source_port.is_some_and(|p| {
+                    c.source_port.contains(&p)
+                        || port_range_matches(&c.source_port_ranges, &c.source_port_range, c, p)
+                }),
+            );
         }
         if !c.port.is_empty() || !c.port_range.is_empty() {
-            check!(
+            groups.add(
+                Groups::DESTINATION_PORT,
                 c.port.contains(&target.port)
-                    || port_range_matches(&c.port_ranges, &c.port_range, c, target.port)
+                    || port_range_matches(&c.port_ranges, &c.port_range, c, target.port),
             );
+        }
+        if c.rule_set.is_empty() {
+            check!(groups.done());
         }
         if !c.process_name.is_empty() {
             check!(meta
@@ -616,7 +674,12 @@ impl RouteManager {
                 target
             };
             check!(c.rule_set.iter().any(|tag| {
-                self.rule_set_matches(tag, nested_target, c.rule_set_ip_cidr_match_source)
+                self.rule_set_matches_groups(
+                    tag,
+                    nested_target,
+                    c.rule_set_ip_cidr_match_source,
+                    groups,
+                )
             }));
         }
         !c.invert
@@ -666,37 +729,24 @@ fn port_range_matches(ranges: &[(u16, u16)], list: &[String], c: &Conditions, po
     }
 }
 
-fn domain_suffix_matches(c: &Conditions, host: &str) -> bool {
-    if c.precompiled {
-        c.domain_suffix_lower.iter().any(|suffix| {
+fn domain_list_matches(c: &Conditions, host: &str) -> bool {
+    if let Some(matcher) = &c.domain_matcher {
+        return matcher.matches(host);
+    }
+    // For hand-built conditions without precompiled indexes.
+    c.domain.iter().any(|d| d == host)
+        || c.domain_suffix.iter().any(|suffix| {
+            if suffix.is_empty() {
+                return false;
+            }
+            if suffix.starts_with('.') {
+                return host.len() > suffix.len() && host.ends_with(suffix.as_str());
+            }
             host == suffix
-                || (host.len() > suffix.len()
-                    && host.ends_with(suffix.as_str())
-                    && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+                || host
+                    .strip_suffix(suffix.as_str())
+                    .is_some_and(|s| s.ends_with('.'))
         })
-    } else {
-        c.domain_suffix.iter().any(|suffix| {
-            let suffix = suffix.trim_start_matches('.');
-            !suffix.is_empty()
-                && (host.eq_ignore_ascii_case(suffix)
-                    || (host.len() > suffix.len()
-                        && host.as_bytes()[host.len() - suffix.len()..]
-                            .eq_ignore_ascii_case(suffix.as_bytes())
-                        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'))
-        })
-    }
-}
-
-fn domain_keyword_matches(c: &Conditions, host: &str) -> bool {
-    if c.precompiled {
-        c.domain_keyword_lower
-            .iter()
-            .any(|keyword| host.contains(keyword.as_str()))
-    } else {
-        c.domain_keyword
-            .iter()
-            .any(|keyword| contains_ignore_ascii_case(host, keyword))
-    }
 }
 
 /// `interface_address` (by name) / `network_interface_
@@ -745,22 +795,6 @@ fn interface_address_matches(c: &Conditions, meta: &common::TargetMeta, by_type:
                 .any(|ip| cidr_match(prefixes, *ip))
         })
     }
-}
-
-/// ASCII case-insensitive substring search without
-/// allocating a lowercased copy of either side. The
-/// haystack (a domain host) is already lowercase.
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if !needle.bytes().any(|b| b.is_ascii_uppercase()) {
-        return haystack.contains(needle);
-    }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 pub(crate) use common::cidr_match;

@@ -388,6 +388,8 @@ async fn handle_socks5_udp_associate(
                         network: "udp".into(),
                         inbound: inbound_tag.clone(),
                         meta: common::TargetMeta {
+                            source_ip: Some(src.ip()),
+                            source_port: Some(src.port()),
                             user: auth_user.clone(),
                             auth_user: auth_user.clone(),
                             ..Default::default()
@@ -395,7 +397,7 @@ async fn handle_socks5_udp_associate(
                     };
                     // hijack-dns over UDP: answer from the DNS layer.
                     if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
-                        match engine.dns_exchange_raw(&payload, &inbound_tag).await {
+                        match engine.dns_exchange_for_flow(&payload, &target).await {
                             Ok(response) => {
                                 let packet = socks_udp_encode(&dst, &response);
                                 let _ = socket.send_to(&packet, src).await;

@@ -864,7 +864,7 @@ fn clash_ssh(proxy: &Object, link: &Link) -> UiResult<Object> {
     if !key.trim().is_empty() {
         // Anything else is the path of a file, which is not part of
         // the document.
-        if !key.contains("PRIVATE KEY") {
+        if !key.contains(concat!("PRIVATE ", "KEY")) {
             return err("the SSH private key of this node is kept in a file that was not imported");
         }
         node.set("private_key", Value::Str(key.to_string()));

@@ -22,6 +22,9 @@ pub const RESPONSE_REJECTED_CACHED: &str = "dns: response rejected (cached)";
 
 pub struct QueryCtx<'a> {
     pub inbound: &'a str,
+    /// Original flow of a hijacked DNS query (route/dns.go). Internal
+    /// lookups have no incoming socket and must not fabricate one.
+    pub flow: Option<Arc<crate::Target>>,
     /// Force a specific server tag (domain_resolver / route action).
     pub server: Option<&'a str>,
     pub disable_cache: bool,
@@ -72,9 +75,17 @@ impl<'a> QueryCtx<'a> {
     pub fn server_log_tag(&self) -> &str {
         self.server_log_tag.as_deref().unwrap_or("dns")
     }
+    pub fn for_flow(flow: &'a crate::Target) -> Self {
+        Self {
+            flow: Some(Arc::new(flow.clone())),
+            ..Self::basic(&flow.inbound)
+        }
+    }
+
     pub fn basic(inbound: &'a str) -> Self {
         Self {
             inbound,
+            flow: None,
             server: None,
             disable_cache: false,
             rewrite_ttl: None,
@@ -95,6 +106,7 @@ impl<'a> QueryCtx<'a> {
     pub fn with_deadline(&self, deadline: tokio::time::Instant) -> Self {
         Self {
             inbound: self.inbound,
+            flow: self.flow.clone(),
             server: self.server,
             disable_cache: self.disable_cache,
             rewrite_ttl: self.rewrite_ttl,
@@ -125,6 +137,7 @@ impl<'a> QueryCtx<'a> {
 #[derive(Clone)]
 pub struct OwnedQueryCtx {
     pub inbound: String,
+    pub flow: Option<Arc<crate::Target>>,
     pub server: Option<String>,
     pub disable_cache: bool,
     pub rewrite_ttl: Option<u32>,
@@ -149,6 +162,7 @@ impl OwnedQueryCtx {
     pub fn from_ctx(ctx: &QueryCtx<'_>) -> Self {
         Self {
             inbound: ctx.inbound.to_string(),
+            flow: ctx.flow.clone(),
             server: ctx.server.map(str::to_string),
             disable_cache: ctx.disable_cache,
             rewrite_ttl: ctx.rewrite_ttl,
@@ -169,6 +183,7 @@ impl OwnedQueryCtx {
     pub fn with_options(&self, options: &crate::DnsActionOptions) -> Self {
         Self {
             inbound: self.inbound.clone(),
+            flow: self.flow.clone(),
             server: self.server.clone(),
             disable_cache: self.disable_cache || options.disable_cache,
             rewrite_ttl: options.rewrite_ttl.or(self.rewrite_ttl),
@@ -213,6 +228,7 @@ impl OwnedQueryCtx {
     pub fn query_ctx(&self) -> QueryCtx<'_> {
         QueryCtx {
             inbound: &self.inbound,
+            flow: self.flow.clone(),
             server: self.server.as_deref(),
             disable_cache: self.disable_cache,
             rewrite_ttl: self.rewrite_ttl,

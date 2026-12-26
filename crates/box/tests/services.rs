@@ -399,7 +399,7 @@ async fn cache_file_persistence_across_restart() {
             {{"type": "block", "tag": "block"}},
             {{"type": "selector", "tag": "sel", "outbounds": ["direct", "block"]}}
           ],
-          "route": {{"rules": [{{"clash_mode": "Global", "action": "route", "outbound": "block"}}], "final": "sel"}},
+          "route": {{"rules": [{{"clash_mode": "Global", "action": "route", "outbound": "block"}}], "final": "sel", "default_domain_resolver": "local"}},
           "experimental": {{
             "cache_file": {{"enabled": true, "path": "{}", "cache_id": "test", "store_fakeip": true, "store_dns": true}},
             "clash_api": {{"default_mode": "Rule"}}
@@ -1303,6 +1303,7 @@ async fn fakeip_mappings_survive_concurrent_queries_and_restart() {
             "final": "local"
           }},
           "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "route": {{"default_domain_resolver": "local"}},
           "experimental": {{
             "cache_file": {{"enabled": true, "path": "{}", "cache_id": "test", "store_fakeip": true}}
           }}
@@ -1357,6 +1358,7 @@ async fn fakeip_lease_pool_exhaustion_is_servfail_without_reuse() {
             "final": "local"
           }},
           "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "route": {{"default_domain_resolver": "local"}},
           "experimental": {{
             "cache_file": {{"enabled": true, "path": "{}", "cache_id": "test", "store_fakeip": true}}
           }}

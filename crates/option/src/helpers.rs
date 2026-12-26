@@ -247,7 +247,9 @@ pub(crate) fn get_str_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
 pub(crate) fn tag_of(obj: &Map<String, Value>, index: usize) -> String {
     // Official sing-box defaults an empty tag to the index
     // (`option/options.go` checkInbounds/checkOutbounds).
-    get_str(obj, "tag").unwrap_or_else(|| index.to_string())
+    get_str(obj, "tag")
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or_else(|| index.to_string())
 }
 
 /// badoption.HTTPHeader: object of name -> string or list of strings.

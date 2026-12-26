@@ -56,8 +56,8 @@ fn get_u16_list(obj: &Map<String, Value>, key: &str) -> Result<Vec<u16>, ConfigE
                 );
             }
         }
+        None | Some(Value::Null) => {}
         Some(_) => return Err(invalid(format!("{key} must be a number or array"))),
-        None => {}
     }
     Ok(out)
 }
@@ -79,30 +79,48 @@ fn get_i32_list(obj: &Map<String, Value>, key: &str) -> Result<Vec<i32>, ConfigE
                 );
             }
         }
+        None | Some(Value::Null) => {}
         Some(_) => return Err(invalid(format!("{key} must be a number or array"))),
-        None => {}
     }
     Ok(out)
 }
 
-/// Port range "start:end" (route/rule/rule_item_port_range.go: empty
-/// start = 0, empty end = 65535; start > end is an error).
-fn parse_typed_map(obj: &Map<String, Value>, key: &str) -> BTreeMap<String, Vec<String>> {
-    let mut out = BTreeMap::new();
-    if let Some(map) = obj.get(key).and_then(Value::as_object) {
-        for (name, value) in map {
-            let values = match value {
-                Value::Array(items) => items
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect(),
-                Value::String(text) => vec![text.clone()],
-                _ => Vec::new(),
-            };
-            out.insert(name.clone(), values);
+// option/rule.go uses Listable[Prefixable] for address items.
+// An invalid prefix must never silently disappear from the matcher.
+fn check_prefixes(key: &str, items: &[String]) -> Result<(), ConfigError> {
+    for value in items {
+        if value.parse::<std::net::IpAddr>().is_err() && parse_cidr(value).is_none() {
+            return Err(invalid(format!(
+                "{key}: invalid IP address or prefix: {value}"
+            )));
         }
     }
-    out
+    Ok(())
+}
+
+fn parse_typed_map(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
+    let mut out = BTreeMap::new();
+    let map = match obj.get(key) {
+        None | Some(Value::Null) => return Ok(out),
+        Some(Value::Object(map)) => map,
+        _ => return Err(invalid(format!("{key}: expected object"))),
+    };
+    for name in map.keys() {
+        if key == "network_interface_address"
+            && !matches!(name.as_str(), "wifi" | "cellular" | "ethernet" | "other")
+        {
+            return Err(invalid(format!("{key}: unknown interface type: {name}")));
+        }
+        let values = get_str_list(map, name);
+        if key != "dns_search_domain" {
+            check_prefixes(&format!("{key}.{name}"), &values)?;
+        }
+        out.insert(name.clone(), values);
+    }
+    Ok(out)
 }
 
 pub(crate) fn parse_conditions(
@@ -297,12 +315,16 @@ pub(crate) fn parse_conditions(
         query_type,
         invert: get_bool(obj, "invert"),
         adguard_domain: Vec::new(),
-        interface_address: parse_typed_map(obj, "interface_address"),
-        network_interface_address: parse_typed_map(obj, "network_interface_address"),
-        default_interface_address: get_str_list(obj, "default_interface_address"),
+        interface_address: parse_typed_map(obj, "interface_address")?,
+        network_interface_address: parse_typed_map(obj, "network_interface_address")?,
+        default_interface_address: {
+            let values = get_str_list(obj, "default_interface_address");
+            check_prefixes("default_interface_address", &values)?;
+            values
+        },
         preferred_by: get_str_list(obj, "preferred_by"),
-        dns_server_address: parse_typed_map(obj, "dns_server_address"),
-        dns_search_domain: parse_typed_map(obj, "dns_search_domain"),
+        dns_server_address: parse_typed_map(obj, "dns_server_address")?,
+        dns_search_domain: parse_typed_map(obj, "dns_search_domain")?,
         domain_match_strategy,
         geoip: get_str_list(obj, "geoip"),
         geosite: get_str_list(obj, "geosite"),
@@ -315,8 +337,7 @@ pub(crate) fn parse_conditions(
         domain_regex_compiled: Default::default(),
         process_path_regex_compiled: Default::default(),
         package_name_regex_compiled: Default::default(),
-        domain_suffix_lower: Default::default(),
-        domain_keyword_lower: Default::default(),
+        domain_matcher: Default::default(),
         adguard_compiled: None,
         source_port_ranges: Default::default(),
         port_ranges: Default::default(),

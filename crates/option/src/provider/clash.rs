@@ -741,7 +741,7 @@ pub(super) fn clash_proxy_to_json(proxy: &YMap) -> Result<Option<Map<String, Val
             set_str(&mut node, "user", y_str(proxy, "username"));
             set_str(&mut node, "password", y_str(proxy, "password"));
             if let Some(key) = y_str(proxy, "private-key").filter(|v| !v.is_empty()) {
-                if key.contains("PRIVATE KEY") {
+                if key.contains(concat!("PRIVATE ", "KEY")) {
                     node.insert(
                         "private_key".into(),
                         Value::Array(

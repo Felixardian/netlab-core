@@ -51,24 +51,30 @@ fn type_name(v: &Value) -> &'static str {
     }
 }
 
+const DEFAULT_CONFIG: &str = "config.json";
+
+fn read_config(path: &str) -> Result<String, String> {
+    if path == "stdin" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("read config at stdin: {e}"))?;
+        Ok(buf)
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("read config at {path}: {e}"))
+    }
+}
+
 fn read_entries(global: &Global) -> Result<Vec<Entry>, String> {
     let mut paths: Vec<String> = global.configs.clone();
     if paths.is_empty() && global.directories.is_empty() {
-        paths.push("config.json".to_string());
+        paths.push(DEFAULT_CONFIG.to_string());
     }
     let mut entries = Vec::new();
     for path in &paths {
-        let content = if path == "stdin" {
-            let mut buf = String::new();
-            std::io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| format!("read config at stdin: {e}"))?;
-            buf
-        } else {
-            std::fs::read_to_string(path).map_err(|e| format!("read config at {path}: {e}"))?
-        };
+        let content = read_config(path)?;
         // Official decodes each entry before merging.
-        option::parse(&content).map_err(|e| format!("decode config at {path}: {e}"))?;
+        option::check_fragment(&content).map_err(|e| format!("decode config at {path}: {e}"))?;
         entries.push(Entry {
             path: path.clone(),
             content,
@@ -87,7 +93,8 @@ fn read_entries(global: &Global) -> Result<Vec<Entry>, String> {
             let path_str = path.to_string_lossy().into_owned();
             let content = std::fs::read_to_string(&path)
                 .map_err(|e| format!("read config at {path_str}: {e}"))?;
-            option::parse(&content).map_err(|e| format!("decode config at {path_str}: {e}"))?;
+            option::check_fragment(&content)
+                .map_err(|e| format!("decode config at {path_str}: {e}"))?;
             entries.push(Entry {
                 path: path_str,
                 content,
@@ -122,6 +129,22 @@ pub(super) fn read_merged_options(global: &Global) -> Result<option::Options, St
 pub(super) fn read_merged_options_with_stdin(
     global: &Global,
 ) -> Result<(option::Options, Option<String>), String> {
+    // Only a known single input can skip the separate fragment pass.
+    // Directories must keep the original read/decode order even on errors.
+    if global.directories.is_empty() && global.configs.len() <= 1 {
+        let path = global
+            .configs
+            .first()
+            .map_or(DEFAULT_CONFIG, String::as_str);
+        let content = read_config(path)?;
+        let options = option::parse(&content).map_err(|error| {
+            // Full validation can append reference errors. Preserve the
+            // original fragment diagnostic when both stages would fail.
+            let error = option::check_fragment(&content).err().unwrap_or(error);
+            format!("decode config at {path}: {error}")
+        })?;
+        return Ok((options, (path == "stdin").then_some(content)));
+    }
     let entries = read_entries(global)?;
     let stdin = entries
         .iter()

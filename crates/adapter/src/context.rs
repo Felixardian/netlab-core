@@ -118,6 +118,15 @@ pub trait DialContext: Send + Sync {
         tcp: bool,
     ) -> BoxFuture<'a, Result<Vec<IpAddr>, CoreError>>;
     fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BoxStream, CoreError>>;
+    /// Consume the terminal plan for an already rewritten target.
+    /// Detour and test contexts can continue using their own dialer.
+    fn dial_planned<'a>(
+        &'a self,
+        target: &'a Target,
+        _plan: RoutePlan,
+    ) -> BoxFuture<'a, Result<BoxStream, CoreError>> {
+        self.dial(target)
+    }
     /// Dial through a named detour outbound/endpoint (official
     /// `DialerOptions.Detour`); `None` dials directly.
     fn dial_detour<'a>(
@@ -344,6 +353,13 @@ pub trait DialContext: Send + Sync {
         query: &'a [u8],
         inbound: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, CoreError>>;
+    fn dns_exchange_for_flow<'a>(
+        &'a self,
+        query: &'a [u8],
+        flow: &'a Target,
+    ) -> BoxFuture<'a, Result<Vec<u8>, CoreError>> {
+        self.dns_exchange_raw(query, &flow.inbound)
+    }
     /// Worst-case bound for one hijacked DNS exchange, derived
     /// from the configured DNS timeout / rule action timeouts.
     /// The tun hijack outer timeout must be at least this (it
@@ -357,6 +373,13 @@ pub trait DialContext: Send + Sync {
     fn reverse_domain(&self, ip: std::net::IpAddr) -> Option<String> {
         let _ = ip;
         None
+    }
+    fn handle_hijack_dns_for_flow<'a>(
+        &'a self,
+        stream: BoxStream,
+        flow: &'a Target,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        self.handle_hijack_dns(stream, &flow.inbound)
     }
     /// hijack-dns over TCP: length-framed queries on `stream`
     /// (official: `route/route.go` HijackDNS).

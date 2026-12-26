@@ -24,6 +24,7 @@ pub use scope::{
 };
 mod udp_batch;
 #[allow(unused_imports)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use udp_batch::sendmmsg_batch;
 #[allow(unused_imports)]
 use udp_batch::*;
@@ -42,10 +43,12 @@ mod dial;
 use dial::*;
 #[allow(unused_imports)]
 pub(crate) use dial::{
-    connect_mptcp, connect_tcp_network_types, connect_tcp_with, race_connect,
-    sockaddr_from_storage, sockaddr_storage, HAPPY_EYEBALLS_DELAY,
+    connect_mptcp, connect_tcp_network_types, connect_tcp_with, race_connect, HAPPY_EYEBALLS_DELAY,
 };
 pub use dial::{connect_tcp, connect_tcp_any, connect_tcp_resolved, connect_tcp_std};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(unused_imports)]
+pub(crate) use dial::{sockaddr_from_storage, sockaddr_storage};
 mod listen;
 #[allow(unused_imports)]
 use listen::*;
@@ -62,6 +65,7 @@ pub use tproxy::{
     bind_tproxy_tcp, bind_tproxy_udp, bind_tproxy_writeback, original_destination, recv_tproxy_udp,
 };
 #[allow(unused_imports)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use tproxy::{
     bind_tproxy_tcp_in, bind_tproxy_udp_in, bind_tproxy_writeback_in, set_tproxy_options,
 };

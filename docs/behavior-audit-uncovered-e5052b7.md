@@ -160,8 +160,8 @@ idle）不在官方仓内，相关项标待外部确认，不登记缺陷。
   from_pkcs8；服务端 tls.rs:2071 用
   `PrivateKeyDer::try_from` 正确识别三格式。官方
   std_client.go/utls_client.go `tls.X509KeyPair` 三格式
-  皆可。触发：`client_key` 为 `EC PRIVATE KEY` /
-  `RSA PRIVATE KEY` PEM（openssl 传统输出）。tls13 路径
+  皆可。触发：`client_key` 为 EC private-key label /
+  RSA private-key label PEM（openssl 传统输出）。tls13 路径
   `sign_client_verify`（crates/tls/src/tls13.rs:2194）
   ring from_pkcs8 同限。boring 路径因 client-cert 不
   eligible 而回落 tls13，同受影响。

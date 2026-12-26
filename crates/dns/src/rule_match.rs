@@ -87,31 +87,26 @@ impl DnsRouter {
                     }
                     _ => Vec::new(),
                 };
-                // ip_version matches the query family
-                // (metadata IPVersion from the qtype), not a
-                // destination IP the DNS target does not have.
-                let ip_version_ok = match conditions.ip_version {
-                    Some(4) => question.qtype == TYPE_A,
-                    Some(6) => question.qtype == TYPE_AAAA,
-                    Some(_) => false,
-                    None => true,
-                };
-                let mut effective = (**conditions).clone();
-                effective.ip_version = None;
-                // Response fields are rule items too: invert
-                // negates the whole conjunction, so evaluate
-                // the query conditions without it here.
-                effective.invert = false;
+                // dns/router.go Exchange: discard the original destination,
+                // keep the inbound transport and source, and replace the
+                // sniffed name and address family with those of the question.
+                let flow = state.flow.as_deref();
                 let mut target = Target {
                     host: question.name.trim_end_matches('.').to_string(),
-                    port: 53,
-                    network: "udp".into(),
+                    port: 0,
+                    network: flow.map(|f| f.network.clone()).unwrap_or_default(),
                     inbound: inbound.to_string(),
-                    meta: Default::default(),
+                    meta: flow.map(|f| f.meta.clone()).unwrap_or_default(),
+                };
+                target.meta.sniffed_domain = None;
+                target.meta.original_ip_version = match question.qtype {
+                    TYPE_A => Some(4),
+                    TYPE_AAAA => Some(6),
+                    _ => None,
                 };
                 target.meta.query_type = Some(question.qtype);
                 target.meta.preferred_by_dns_context = true;
-                target.meta.response_ips = response_ips.clone();
+                target.meta.response_ips = response_ips;
                 match match_mode {
                     DnsMatchMode::LegacyPreMatch => {
                         target.meta.ignore_destination_ip_cidr = true;
@@ -123,11 +118,14 @@ impl DnsRouter {
                     DnsMatchMode::Normal => {}
                 }
                 let target = self.ctx().with_host_environment(&target);
+                // The shared matcher already applies invert. Undo it before
+                // combining response predicates, then invert the whole rule.
+                // This keeps even large inverted lists borrowed.
                 let mut matched =
-                    ip_version_ok && self.conditions_match(&effective, &target, false);
+                    self.conditions_match(conditions, &target, false) ^ conditions.invert;
                 if let Some(resp) = bound {
                     if response.ip_accept_any {
-                        matched &= !response_ips.is_empty();
+                        matched &= !target.meta.response_ips.is_empty();
                     }
                     if let Some(rcode) = response.response_rcode {
                         matched &= i64::from(resp.rcode()) == rcode;

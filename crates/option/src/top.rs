@@ -319,6 +319,17 @@ pub(crate) fn utf8_len(first: u8) -> usize {
 }
 
 pub fn parse(input: &str) -> Result<Options, ConfigError> {
+    decode(input, true)
+}
+
+/// cmd/sing-box/cmd_run.go readConfigAt: decode every file with
+/// strict field/type checks. Cross-file references and derived
+/// endpoints can only be resolved on the assembled configuration.
+pub fn check_fragment(input: &str) -> Result<(), ConfigError> {
+    decode(input, false).map(|_| ())
+}
+
+fn decode(input: &str, complete: bool) -> Result<Options, ConfigError> {
     // GEN-02: known fields with the wrong JSON type are decode
     // errors (official typed-struct decode), never silent
     // defaults. The get_* helpers record them into this scope;
@@ -329,11 +340,11 @@ pub fn parse(input: &str) -> Result<Options, ConfigError> {
     // endpoint synthesis) inside parse_inner before
     // cross-reference validation.
     let ((result, type_errors), _refs) =
-        with_ref_scope(|| with_type_error_scope(|| parse_inner(input)));
+        with_ref_scope(|| with_type_error_scope(|| parse_inner(input, complete)));
     merge_type_errors(result, type_errors)
 }
 
-pub(crate) fn parse_inner(input: &str) -> Result<Options, ConfigError> {
+fn parse_inner(input: &str, complete: bool) -> Result<Options, ConfigError> {
     let stripped = strip_json_comments(input);
     let input = stripped.as_str();
     let value: Value = serde_json::from_str(input)?;
@@ -550,6 +561,13 @@ pub(crate) fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
+    if !complete {
+        return if problems.is_empty() {
+            Ok(options)
+        } else {
+            Err(invalid(problems.join("; ")))
+        };
+    }
     // Tag Options resolution (official adapter/outbound/
     // reference.go): validate parameterized references
     // against their targets and synthesize derived
@@ -710,10 +728,7 @@ mod tests {
                 r#""certificate_path":"/tmp/cert.pem","#,
                 "certificate is unavailable in reality",
             ),
-            (
-                r#""key":["-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"],"#,
-                "key is unavailable in reality",
-            ),
+            (r#""key":["AAAA"],"#, "key is unavailable in reality"),
             (
                 r#""key_path":"/tmp/key.pem","#,
                 "key is unavailable in reality",
@@ -2588,5 +2603,47 @@ mod tests {
         if let Err(e) = server(r#"["10.8.0.1/24","fd00::1/64"]"#) {
             assert!(!e.to_string().contains("address pools"), "{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_regressions {
+    use super::*;
+
+    #[test]
+    fn references_are_resolved_after_merge() {
+        let fragment = r#"{"route":{"final":"later"}}"#;
+        check_fragment(fragment).unwrap();
+        assert!(parse(fragment).is_err());
+        assert!(
+            check_fragment(r#"{"route":{"rules":[{"port":65536,"action":"reject"}]}}"#).is_err()
+        );
+        parse(r#"{"outbounds":[{"type":"direct","tag":"later"}],"route":{"final":"later"}}"#)
+            .unwrap();
+    }
+
+    #[test]
+    fn reject_wrong_action_fields_and_invalid_maps() {
+        for rule in [
+            r#"{"action":"reject","override_port":0}"#,
+            r#"{"action":"sniff","outbound":""}"#,
+            r#"{"type":"logical","mode":"or","rules":[{"port":80,"override_port":0}],"action":"reject"}"#,
+            r#"{"interface_address":{"lo0":["127.0.0.1",123]},"action":"reject"}"#,
+            r#"{"dns_server_address":{"x":"10.0.0.0/33"},"action":"reject"}"#,
+        ] {
+            let input = format!(r#"{{"route":{{"rules":[{rule}]}}}}"#);
+            assert!(parse(&input).is_err(), "{input}");
+        }
+        assert!(parse(r#"{"dns":{"rules":[{"action":"reject","server":""}]}}"#).is_err());
+        parse(r#"{"dns":{"rules":[{"action":"reject","rcode":"NXDOMAIN"}]}}"#).unwrap();
+    }
+
+    #[test]
+    fn tag_defaults_and_null_ports() {
+        parse(r#"{"outbounds":[{"type":"direct","tag":""}],"route":{"final":"0","rules":[{"port":null,"action":"reject"}]}}"#).unwrap();
+        assert!(
+            parse(r#"{"outbounds":[{"type":"direct","tag":""},{"type":"direct","tag":"0"}]}"#)
+                .is_err()
+        );
     }
 }

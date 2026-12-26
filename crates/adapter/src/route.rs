@@ -89,6 +89,8 @@ pub struct ResolveRequest {
 /// pending sniff action.
 #[derive(Debug, Clone)]
 pub struct RoutePlan {
+    /// Groups picked while routing before the inbound hands off the stream.
+    pub groups: Vec<String>,
     pub decision: Option<RouteDecision>,
     pub override_address: Option<String>,
     pub override_port: u16,
@@ -118,6 +120,7 @@ pub struct RoutePlan {
 impl RoutePlan {
     pub fn terminal(decision: RouteDecision) -> Self {
         Self {
+            groups: Vec::new(),
             decision: Some(decision),
             override_address: None,
             override_port: 0,
@@ -134,7 +137,7 @@ impl RoutePlan {
     /// route action override_address/override_port).
     pub fn apply_override(&self, target: &mut common::Target) {
         if let Some(address) = &self.override_address {
-            target.host = address.clone();
+            target.override_host(address);
         }
         if self.override_port != 0 {
             target.port = self.override_port;
