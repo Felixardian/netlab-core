@@ -1415,10 +1415,8 @@ pub(super) async fn connect_client_http1(
     let inbound_task = runtime::spawn_scoped(async move {
         let mut pending = leftover;
         let mut buf = vec![0u8; 16384];
-        'read: loop {
-            let Ok(capsules) = drain_capsules(&mut pending) else {
-                break 'read;
-            };
+        // Oversize capsule exits the loop (stream close).
+        while let Ok(capsules) = drain_capsules(&mut pending) {
             for (capsule_type, payload) in capsules {
                 if capsule_type == CAPSULE_DATAGRAM {
                     if include_context_id {
@@ -1435,7 +1433,7 @@ pub(super) async fn connect_client_http1(
                 }
             }
             match read_half.read(&mut buf).await {
-                Ok(0) | Err(_) => break 'read,
+                Ok(0) | Err(_) => break,
                 Ok(n) => pending.extend_from_slice(&buf[..n]),
             }
         }
