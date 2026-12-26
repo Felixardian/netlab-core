@@ -11,14 +11,21 @@ impl Engine {
         self.scoped(Box::pin(self.dial_entry(target, None))).await
     }
 
-    pub(crate) async fn dial_entry(self: &Arc<Self>, target: &Target, mut planned: Option<adapter::RoutePlan>) -> Result<BoxStream, CoreError> {
+    pub(crate) async fn dial_entry(
+        self: &Arc<Self>,
+        target: &Target,
+        mut planned: Option<adapter::RoutePlan>,
+    ) -> Result<BoxStream, CoreError> {
         // Routed inbound connection: external for interrupt
         // purposes (route/route.go). Nested dials inside an
         // existing scope keep that scope's classification.
         if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
             return self.dial_routed(target, planned).await;
         }
-        let groups = planned.as_mut().map(|p| std::mem::take(&mut p.groups)).unwrap_or_default();
+        let groups = planned
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.groups))
+            .unwrap_or_default();
         let chain = Arc::new(Mutex::new((groups, true)));
         let stream = adapter::GROUP_CHAIN
             .scope(chain.clone(), self.dial_routed(target, planned))
@@ -175,7 +182,8 @@ impl Engine {
         // The inbound already applied each action in order. Re-routing
         // the new address/port here could select a different outbound.
         let plan = if let Some(plan) = planned {
-            self.route.promote_route_only_addresses(&mut owned_target, &plan);
+            self.route
+                .promote_route_only_addresses(&mut owned_target, &plan);
             plan
         } else {
             self.route_async(&mut owned_target).await?

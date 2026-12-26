@@ -101,7 +101,9 @@ pub(super) async fn tuic_connection(
                 if datagram.len() >= 2 && datagram[0] == 5 && datagram[1] == 4 {
                     continue; // heartbeat
                 }
-                let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else { return; };
+                let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else {
+                    return;
+                };
                 let Ok((session_id, message)) = crate::outbound::quic::tuic_udp_unpack(&datagram)
                 else {
                     continue;
@@ -115,10 +117,20 @@ pub(super) async fn tuic_connection(
                     let conn = conn.clone();
                     runtime::spawn_scoped(async move {
                         while let Some((src, data)) = reply_rx.recv().await {
-                            let packet_id = reply_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if send_udp_reply(&conn, &data, |id,total,part| {
-                                crate::outbound::quic::tuic_udp_pack(session_id, packet_id, total, id, (id == 0).then_some(&src), part)
-                            }).is_err() {
+                            let packet_id =
+                                reply_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if send_udp_reply(&conn, &data, |id, total, part| {
+                                crate::outbound::quic::tuic_udp_pack(
+                                    session_id,
+                                    packet_id,
+                                    total,
+                                    id,
+                                    (id == 0).then_some(&src),
+                                    part,
+                                )
+                            })
+                            .is_err()
+                            {
                                 break;
                             }
                         }
@@ -199,10 +211,14 @@ pub(super) async fn tuic_connection(
                                 return;
                             }
                             if authenticated.send_if_modified(|current| {
-                                if current.is_some() { return false; }
+                                if current.is_some() {
+                                    return false;
+                                }
                                 *current = Some((!user.name.is_empty()).then(|| user.name.clone()));
                                 true
-                            }) { return; }
+                            }) {
+                                return;
+                            }
                             conn.close(quinn::VarInt::from_u32(0), b"duplicate authentication");
                         }
                         2 => {
@@ -279,7 +295,9 @@ pub(super) async fn tuic_connection(
             // handleAuthTimeout closes the connection when it
             // never arrives: an unauthenticated connect stream
             // must never relay (F-Q1).
-            let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else { return; };
+            let Some(auth_user) = wait_for_auth(&mut auth, &conn).await else {
+                return;
+            };
             let Ok(dst) = read_tuic_addr(&mut recv).await else {
                 return;
             };

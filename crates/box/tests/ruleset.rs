@@ -327,7 +327,7 @@ async fn route_conditions_host_environment_and_logical() {
            {"domain_regex":"^app\\..*\\.com$"},
            {"clash_mode":"Rule","network_type":"wifi","wifi_ssid":"HomeNet","process_name":"curl"}
         ],"outbound":"direct"}
-      ], "final": "block"}
+      ], "final": "block", "default_domain_resolver": "cell-dns"}
     }"#;
     let engine = Engine::new(option::parse(json).unwrap());
     let addrs = engine.start_inbounds().await.unwrap();

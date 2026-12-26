@@ -798,7 +798,9 @@ pub(crate) fn parse_dns_action(
     // conditions have no action, including explicit zero values.
     let kind = action.as_deref().unwrap_or("route");
     for &key in DNS_ACTION_KEYS {
-        if !obj.contains_key(key) { continue; }
+        if !obj.contains_key(key) {
+            continue;
+        }
         if nested {
             return Err(invalid("DNS rule action is not supported in nested rules"));
         }
@@ -812,7 +814,11 @@ pub(crate) fn parse_dns_action(
             "answer" | "ns" | "extra" => kind == "predefined",
             _ => matches!(kind, "route" | "evaluate" | "route-options"),
         };
-        if !allowed { return Err(invalid(format!("dns rule action {kind}: unknown field {key}"))); }
+        if !allowed {
+            return Err(invalid(format!(
+                "dns rule action {kind}: unknown field {key}"
+            )));
+        }
     }
     match action.as_deref() {
         None | Some("route") => Ok(DnsAction::Route {

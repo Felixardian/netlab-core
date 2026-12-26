@@ -728,10 +728,7 @@ mod tests {
                 r#""certificate_path":"/tmp/cert.pem","#,
                 "certificate is unavailable in reality",
             ),
-            (
-                r#""key":["AAAA"],"#,
-                "key is unavailable in reality",
-            ),
+            (r#""key":["AAAA"],"#, "key is unavailable in reality"),
             (
                 r#""key_path":"/tmp/key.pem","#,
                 "key is unavailable in reality",
@@ -2618,8 +2615,11 @@ mod parity_regressions {
         let fragment = r#"{"route":{"final":"later"}}"#;
         check_fragment(fragment).unwrap();
         assert!(parse(fragment).is_err());
-        assert!(check_fragment(r#"{"route":{"rules":[{"port":65536,"action":"reject"}]}}"#).is_err());
-        parse(r#"{"outbounds":[{"type":"direct","tag":"later"}],"route":{"final":"later"}}"#).unwrap();
+        assert!(
+            check_fragment(r#"{"route":{"rules":[{"port":65536,"action":"reject"}]}}"#).is_err()
+        );
+        parse(r#"{"outbounds":[{"type":"direct","tag":"later"}],"route":{"final":"later"}}"#)
+            .unwrap();
     }
 
     #[test]
@@ -2632,7 +2632,7 @@ mod parity_regressions {
             r#"{"dns_server_address":{"x":"10.0.0.0/33"},"action":"reject"}"#,
         ] {
             let input = format!(r#"{{"route":{{"rules":[{rule}]}}}}"#);
-            assert!(parse(&input).is_err(),"{input}");
+            assert!(parse(&input).is_err(), "{input}");
         }
         assert!(parse(r#"{"dns":{"rules":[{"action":"reject","server":""}]}}"#).is_err());
         parse(r#"{"dns":{"rules":[{"action":"reject","rcode":"NXDOMAIN"}]}}"#).unwrap();
@@ -2641,6 +2641,9 @@ mod parity_regressions {
     #[test]
     fn tag_defaults_and_null_ports() {
         parse(r#"{"outbounds":[{"type":"direct","tag":""}],"route":{"final":"0","rules":[{"port":null,"action":"reject"}]}}"#).unwrap();
-        assert!(parse(r#"{"outbounds":[{"type":"direct","tag":""},{"type":"direct","tag":"0"}]}"#).is_err());
+        assert!(
+            parse(r#"{"outbounds":[{"type":"direct","tag":""},{"type":"direct","tag":"0"}]}"#)
+                .is_err()
+        );
     }
 }

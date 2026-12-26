@@ -43,13 +43,12 @@ mod dial;
 use dial::*;
 #[allow(unused_imports)]
 pub(crate) use dial::{
-    connect_mptcp, connect_tcp_network_types, connect_tcp_with, race_connect,
-    HAPPY_EYEBALLS_DELAY,
+    connect_mptcp, connect_tcp_network_types, connect_tcp_with, race_connect, HAPPY_EYEBALLS_DELAY,
 };
+pub use dial::{connect_tcp, connect_tcp_any, connect_tcp_resolved, connect_tcp_std};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use dial::{sockaddr_from_storage, sockaddr_storage};
-pub use dial::{connect_tcp, connect_tcp_any, connect_tcp_resolved, connect_tcp_std};
 mod listen;
 #[allow(unused_imports)]
 use listen::*;

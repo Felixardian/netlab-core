@@ -327,7 +327,12 @@ impl DomainSet {
         }
         let mut node = 0usize;
         let mut previous_dot = false;
-        for (i, ch) in host.bytes().rev().map(|b| b.to_ascii_lowercase()).enumerate() {
+        for (i, ch) in host
+            .bytes()
+            .rev()
+            .map(|b| b.to_ascii_lowercase())
+            .enumerate()
+        {
             if i > 0 && ch == b'.' && self.marker_leaf(node, b'\n') {
                 return true;
             }

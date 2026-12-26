@@ -747,11 +747,17 @@ impl Conditions {
     pub fn is_empty(&self) -> bool {
         // Avoid cloning large configured lists and rendering their Debug
         // representation merely to tell whether a condition is present.
-        if !self.domain.is_empty() || !self.domain_suffix.is_empty()
-            || !self.domain_keyword.is_empty() || !self.domain_regex.is_empty()
-            || !self.ip_cidr.is_empty() || !self.source_ip_cidr.is_empty()
-            || self.domain_set.is_some() || self.adguard_set.is_some()
-        { return false; }
+        if !self.domain.is_empty()
+            || !self.domain_suffix.is_empty()
+            || !self.domain_keyword.is_empty()
+            || !self.domain_regex.is_empty()
+            || !self.ip_cidr.is_empty()
+            || !self.source_ip_cidr.is_empty()
+            || self.domain_set.is_some()
+            || self.adguard_set.is_some()
+        {
+            return false;
+        }
         let mut empty = self.clone();
         empty.invert = false;
         empty.clear_precompiled();
@@ -1118,7 +1124,10 @@ impl Conditions {
             + arc_regex_slice_estimate(&self.domain_regex_compiled)
             + arc_regex_slice_estimate(&self.process_path_regex_compiled)
             + arc_regex_slice_estimate(&self.package_name_regex_compiled)
-            + self.domain_matcher.as_ref().map_or(0, DomainSet::memory_bytes)
+            + self
+                .domain_matcher
+                .as_ref()
+                .map_or(0, DomainSet::memory_bytes)
             + self
                 .adguard_compiled
                 .as_ref()

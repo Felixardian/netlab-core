@@ -76,7 +76,10 @@ impl<'a> QueryCtx<'a> {
         self.server_log_tag.as_deref().unwrap_or("dns")
     }
     pub fn for_flow(flow: &'a crate::Target) -> Self {
-        Self { flow: Some(Arc::new(flow.clone())), ..Self::basic(&flow.inbound) }
+        Self {
+            flow: Some(Arc::new(flow.clone())),
+            ..Self::basic(&flow.inbound)
+        }
     }
 
     pub fn basic(inbound: &'a str) -> Self {

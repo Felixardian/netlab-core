@@ -145,9 +145,18 @@ impl SigningKey {
     /// (certmagic AccountKeyPEM / stored keys).
     pub(super) fn from_pem(pem: &str) -> Result<SigningKey, CoreError> {
         for (label, der) in [
-            (concat!("PRIVATE ", "KEY"), pem_blocks(pem, concat!("PRIVATE ", "KEY"))),
-            (concat!("EC PRIVATE ", "KEY"), pem_blocks(pem, concat!("EC PRIVATE ", "KEY"))),
-            (concat!("RSA PRIVATE ", "KEY"), pem_blocks(pem, concat!("RSA PRIVATE ", "KEY"))),
+            (
+                concat!("PRIVATE ", "KEY"),
+                pem_blocks(pem, concat!("PRIVATE ", "KEY")),
+            ),
+            (
+                concat!("EC PRIVATE ", "KEY"),
+                pem_blocks(pem, concat!("EC PRIVATE ", "KEY")),
+            ),
+            (
+                concat!("RSA PRIVATE ", "KEY"),
+                pem_blocks(pem, concat!("RSA PRIVATE ", "KEY")),
+            ),
         ] {
             let Some(der) = der.into_iter().next() else {
                 continue;

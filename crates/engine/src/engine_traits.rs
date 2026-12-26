@@ -470,7 +470,9 @@ impl DialContext for Engine {
         })
     }
     fn dns_exchange_for_flow<'a>(
-        &'a self, query: &'a [u8], flow: &'a Target,
+        &'a self,
+        query: &'a [u8],
+        flow: &'a Target,
     ) -> adapter::BoxFuture<'a, Result<Vec<u8>, CoreError>> {
         self.scoped_box(async move {
             let engine = self.arc_self()?;
@@ -497,13 +499,20 @@ impl DialContext for Engine {
         inbound: &'a str,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
-            let flow = Target { host: String::new(), port: 0, inbound: inbound.to_owned(),
-                network: "tcp".into(), meta: Default::default() };
+            let flow = Target {
+                host: String::new(),
+                port: 0,
+                inbound: inbound.to_owned(),
+                network: "tcp".into(),
+                meta: Default::default(),
+            };
             self.handle_hijack_dns_for_flow(stream, &flow).await
         })
     }
     fn handle_hijack_dns_for_flow<'a>(
-        &'a self, mut stream: BoxStream, flow: &'a Target,
+        &'a self,
+        mut stream: BoxStream,
+        flow: &'a Target,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
         self.scoped_box(async move {
             let inbound = &flow.inbound;

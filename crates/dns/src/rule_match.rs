@@ -121,7 +121,8 @@ impl DnsRouter {
                 // The shared matcher already applies invert. Undo it before
                 // combining response predicates, then invert the whole rule.
                 // This keeps even large inverted lists borrowed.
-                let mut matched = self.conditions_match(conditions, &target, false) ^ conditions.invert;
+                let mut matched =
+                    self.conditions_match(conditions, &target, false) ^ conditions.invert;
                 if let Some(resp) = bound {
                     if response.ip_accept_any {
                         matched &= !target.meta.response_ips.is_empty();

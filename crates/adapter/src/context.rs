@@ -354,7 +354,9 @@ pub trait DialContext: Send + Sync {
         inbound: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, CoreError>>;
     fn dns_exchange_for_flow<'a>(
-        &'a self, query: &'a [u8], flow: &'a Target,
+        &'a self,
+        query: &'a [u8],
+        flow: &'a Target,
     ) -> BoxFuture<'a, Result<Vec<u8>, CoreError>> {
         self.dns_exchange_raw(query, &flow.inbound)
     }
@@ -373,7 +375,9 @@ pub trait DialContext: Send + Sync {
         None
     }
     fn handle_hijack_dns_for_flow<'a>(
-        &'a self, stream: BoxStream, flow: &'a Target,
+        &'a self,
+        stream: BoxStream,
+        flow: &'a Target,
     ) -> BoxFuture<'a, Result<(), CoreError>> {
         self.handle_hijack_dns(stream, &flow.inbound)
     }

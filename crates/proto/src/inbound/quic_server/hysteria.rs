@@ -158,10 +158,15 @@ pub(super) async fn hy1_connection(
                     let conn = conn.clone();
                     runtime::spawn_scoped(async move {
                         while let Some((src, data)) = reply_rx.recv().await {
-                            let packet_id = reply_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if send_udp_reply(&conn, &data, |id,total,part| {
-                                crate::outbound::quic::hy1_udp_pack(session_id, packet_id, id, total, &src, part)
-                            }).is_err() {
+                            let packet_id =
+                                reply_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if send_udp_reply(&conn, &data, |id, total, part| {
+                                crate::outbound::quic::hy1_udp_pack(
+                                    session_id, packet_id, id, total, &src, part,
+                                )
+                            })
+                            .is_err()
+                            {
                                 break;
                             }
                         }

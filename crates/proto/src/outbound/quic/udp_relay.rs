@@ -339,8 +339,11 @@ impl UdpReassembly {
             data.extend(fragment?);
         }
         Some(QuicUdpMessage {
-            packet_id: message.packet_id, fragment_id: 0, fragment_total: 1,
-            destination: item.destination, data,
+            packet_id: message.packet_id,
+            fragment_id: 0,
+            fragment_total: 1,
+            destination: item.destination,
+            data,
         })
     }
 }
@@ -598,8 +601,14 @@ mod reassembly_tests {
 
     fn packet(index: u8, data: &[u8]) -> QuicUdpMessage {
         QuicUdpMessage {
-            packet_id: 42, fragment_id: index, fragment_total: 2,
-            destination: if index == 0 { UdpAddr::new("demo.test", 53) } else { UdpAddr::new("", 0) },
+            packet_id: 42,
+            fragment_id: index,
+            fragment_total: 2,
+            destination: if index == 0 {
+                UdpAddr::new("demo.test", 53)
+            } else {
+                UdpAddr::new("", 0)
+            },
             data: data.to_vec(),
         }
     }
@@ -607,29 +616,29 @@ mod reassembly_tests {
     #[test]
     fn reassembly_separates_sessions_and_accepts_out_of_order() {
         let mut buffer = UdpReassembly::default();
-        assert!(buffer.feed(1, packet(1,b"b")).is_none());
-        assert!(buffer.feed(2, packet(0,b"x")).is_none());
-        assert!(buffer.feed(1, packet(1,b"duplicate")).is_none());
-        let first = buffer.feed(1,packet(0,b"a")).unwrap();
-        assert_eq!(first.destination, UdpAddr::new("demo.test",53));
-        assert_eq!(first.data,b"ab");
-        assert_eq!(buffer.feed(2,packet(1,b"y")).unwrap().data,b"xy");
+        assert!(buffer.feed(1, packet(1, b"b")).is_none());
+        assert!(buffer.feed(2, packet(0, b"x")).is_none());
+        assert!(buffer.feed(1, packet(1, b"duplicate")).is_none());
+        let first = buffer.feed(1, packet(0, b"a")).unwrap();
+        assert_eq!(first.destination, UdpAddr::new("demo.test", 53));
+        assert_eq!(first.data, b"ab");
+        assert_eq!(buffer.feed(2, packet(1, b"y")).unwrap().data, b"xy");
         assert!(buffer.pending.is_empty());
     }
 
     #[test]
     fn reassembly_bounds_and_expiry() {
         let mut buffer = UdpReassembly::default();
-        assert!(buffer.feed(1,packet(2,b"")).is_none());
-        buffer.feed(1,packet(0,&vec![1;65535]));
-        assert!(buffer.feed(1,packet(1,b"b")).is_none());
+        assert!(buffer.feed(1, packet(2, b"")).is_none());
+        buffer.feed(1, packet(0, &vec![1; 65535]));
+        assert!(buffer.feed(1, packet(1, b"b")).is_none());
         assert!(buffer.pending.is_empty());
-        buffer.feed(1,packet(0,b"old"));
-        buffer.pending.get_mut(&(1,42)).unwrap().created -= DEFRAG_TTL;
-        assert!(buffer.feed(1,packet(1,b"new")).is_none());
+        buffer.feed(1, packet(0, b"old"));
+        buffer.pending.get_mut(&(1, 42)).unwrap().created -= DEFRAG_TTL;
+        assert!(buffer.feed(1, packet(1, b"new")).is_none());
         for session in 2..=200 {
-            buffer.feed(session,packet(0,b"x"));
+            buffer.feed(session, packet(0, b"x"));
         }
-        assert_eq!(buffer.pending.len(),DEFRAG_MAX_ENTRIES);
+        assert_eq!(buffer.pending.len(), DEFRAG_MAX_ENTRIES);
     }
 }

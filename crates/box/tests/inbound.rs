@@ -681,7 +681,8 @@ async fn dns_evaluate_respond_route_options_ecs() {
                 {{"action":"route-options","client_subnet":"203.0.113.0/24"}},
                 {{"action":"evaluate","server":"fake1"}},
                 {{"match_response":true,"ip_cidr":"1.2.3.0/24","action":"respond"}}],
-              "final":"fake2"}}}}"#,
+              "final":"fake2"}},
+            "route":{{"default_domain_resolver":"fake2"}}}}"#,
         fake1.port(),
         fake2.port()
     ))

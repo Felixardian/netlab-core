@@ -90,13 +90,18 @@ fn get_i32_list(obj: &Map<String, Value>, key: &str) -> Result<Vec<i32>, ConfigE
 fn check_prefixes(key: &str, items: &[String]) -> Result<(), ConfigError> {
     for value in items {
         if value.parse::<std::net::IpAddr>().is_err() && parse_cidr(value).is_none() {
-            return Err(invalid(format!("{key}: invalid IP address or prefix: {value}")));
+            return Err(invalid(format!(
+                "{key}: invalid IP address or prefix: {value}"
+            )));
         }
     }
     Ok(())
 }
 
-fn parse_typed_map(obj: &Map<String, Value>, key: &str) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
+fn parse_typed_map(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
     let mut out = BTreeMap::new();
     let map = match obj.get(key) {
         None | Some(Value::Null) => return Ok(out),
@@ -104,7 +109,9 @@ fn parse_typed_map(obj: &Map<String, Value>, key: &str) -> Result<BTreeMap<Strin
         _ => return Err(invalid(format!("{key}: expected object"))),
     };
     for name in map.keys() {
-        if key == "network_interface_address" && !matches!(name.as_str(), "wifi" | "cellular" | "ethernet" | "other") {
+        if key == "network_interface_address"
+            && !matches!(name.as_str(), "wifi" | "cellular" | "ethernet" | "other")
+        {
             return Err(invalid(format!("{key}: unknown interface type: {name}")));
         }
         let values = get_str_list(map, name);

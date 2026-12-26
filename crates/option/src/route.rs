@@ -271,25 +271,34 @@ pub(crate) const ROUTE_ACTION_KEYS: &[&str] = &[
     "route_only",
 ];
 
-fn parse_action(
-    obj: &serde_json::Map<String, Value>,
- ) -> Result<RuleAction, ConfigError> {
+fn parse_action(obj: &serde_json::Map<String, Value>) -> Result<RuleAction, ConfigError> {
     let action_name = get_str(obj, "action").filter(|s| !s.is_empty());
     // option/rule_action.go decodes only the fields of the chosen
     // variant. Reject mismatches even for false/zero field values.
     let action = action_name.as_deref().unwrap_or("route");
     for &key in ROUTE_ACTION_KEYS {
-        if key == "action" || !obj.contains_key(key) { continue; }
+        if key == "action" || !obj.contains_key(key) {
+            continue;
+        }
         let allowed = match key {
             "outbound" => matches!(action, "route" | "bypass"),
             "method" | "no_drop" => action == "reject",
             "sniffer" => action == "sniff",
             "timeout" => matches!(action, "sniff" | "resolve"),
-            "server" | "strategy" | "disable_cache" | "disable_optimistic_cache"
-                | "rewrite_ttl" | "client_subnet" | "route_only" => action == "resolve",
+            "server"
+            | "strategy"
+            | "disable_cache"
+            | "disable_optimistic_cache"
+            | "rewrite_ttl"
+            | "client_subnet"
+            | "route_only" => action == "resolve",
             _ => matches!(action, "route" | "route-options" | "bypass"),
         };
-        if !allowed { return Err(invalid(format!("route rule action {action}: unknown field {key}"))); }
+        if !allowed {
+            return Err(invalid(format!(
+                "route rule action {action}: unknown field {key}"
+            )));
+        }
     }
     // RawRouteOptionsActionOptions (option/rule_action.go):
     // parsed for route/route-options/bypass, tls_spoof
