@@ -20,8 +20,15 @@
 //! (PSK-NEGOTIATE, exporter PSK, X-DTLS-App-ID; `dtls`
 //! module) with CSTP fallback; XML aggregate-auth
 //! (config-auth init/auth-request/auth-reply/complete with
-//! opaque echo, generic form filling, unknown required
-//! fields error explicitly); `webvpn` cookie direct mode
+//! opaque echo, generic form filling, hidden fields echoed,
+//! select value/selected honoured, secondary_password and
+//! challenge-round password answered from the software
+//! token, unknown required fields error explicitly);
+//! software token totp/hotp (Base32, `base32:` prefix,
+//! otpauth:// URI with SHA1/SHA256/SHA512, 6/8 digits,
+//! period/counter; HOTP counter increments in-process) and
+//! oidc (RFC 6750 Bearer retry after a 401 Bearer challenge,
+//! all flavors, once per request); `webvpn` cookie direct mode
 //! with credential fallback; CSTP tunnel over TLS
 //! (CONNECT /CSCOSSLC/tunnel, STF frames, DPD/keepalive,
 //! DISCONNECT on close); assigned addresses/MTU/DNS from
@@ -35,8 +42,19 @@
 //! EAP-TTLS and TNCC host checker unimplemented; NC TNCC
 //! wrapper execution unimplemented; Juniper ESP LZO
 //! compression unimplemented (TLS data plane used);
-//! mobile/CSD/HIP/TNCC fields, token_password /
-//! token_device_id, form_entries[].form_id,
+//! mobile/CSD/HIP/TNCC fields, token.mode=stoken (RSA
+//! SecurID CTF v1-v4: sing-openconnect token_stoken.go is
+//! derived from libstoken and neither repository ships test
+//! vectors to verify a reimplementation, so it errors at
+//! start validation; token.pin/password/device_id belong to
+//! that mode and error explicitly for other modes),
+//! TOTP second-attempt next-period advance (a repeated
+//! challenge inside one period regenerates the same code;
+//! sing-openconnect advances one period on the second
+//! attempt and caps attempts at two), AnyConnect SSO v2
+//! browser auth, client-cert-request and
+//! host-scan/CSD demands (named explicitly when the gateway
+//! asks), form_entries[].form_id,
 //! compression_mode, GP/Fortinet/NC SAML/SSO (F5 SAML is
 //! implemented; official sing-openconnect implements
 //! GP/Fortinet browser SAML but has no F5 SAML path, so
@@ -133,6 +151,7 @@ async fn connect_tls(
     Ok(HttpConn {
         stream,
         buffer: Vec::new(),
+        oidc_token: oidc_bearer_token(options)?,
         dtls_psk,
     })
 }
@@ -169,9 +188,8 @@ fn client_problems(options: &OpenConnectOptions) -> Vec<String> {
     let mut problems = options.common.start_problems("openconnect");
     // Stored-but-unused fields error explicitly instead of being
     // silently ignored (option/openconnect.go).
+    problems.extend(token_problems(options));
     for (key, set) in [
-        ("token_password", !options.token_password.is_empty()),
-        ("token_device_id", !options.token_device_id.is_empty()),
         (
             "mobile_platform_version",
             !options.mobile_platform_version.is_empty(),

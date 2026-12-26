@@ -333,7 +333,7 @@ pub(super) async fn pulse_authenticate(
                     match inner[4] {
                         6 => {
                             // GTC: token/password response.
-                            let secret = if !options.token_mode.is_empty() {
+                            let secret = if has_form_token(options) {
                                 openconnect_token_code(options)?
                             } else {
                                 options.password.clone()
@@ -361,7 +361,7 @@ pub(super) async fn pulse_authenticate(
                                             ));
                                             let secret =
                                                 if code == 0x81
-                                                    && !options.token_mode.is_empty()
+                                                    && has_form_token(options)
                                                 {
                                                     openconnect_token_code(options)?
                                                 } else {
