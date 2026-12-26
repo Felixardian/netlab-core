@@ -266,7 +266,7 @@ pub(super) fn fill_html_form(
                     out.push((field.name.clone(), options.password.clone()));
                 } else {
                     // Second password / token prompt.
-                    let code = if !options.token_mode.is_empty() {
+                    let code = if has_form_token(options) {
                         openconnect_token_code(options)?
                     } else {
                         options.password.clone()
@@ -297,7 +297,7 @@ pub(super) fn fill_html_form(
                     || name_lower.contains("passcode")
                     || name_lower.contains("code")
                 {
-                    let code = if !options.token_mode.is_empty() {
+                    let code = if has_form_token(options) {
                         openconnect_token_code(options)?
                     } else if !has_username_field {
                         options.password.clone()

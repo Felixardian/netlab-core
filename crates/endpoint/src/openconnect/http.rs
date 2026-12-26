@@ -121,6 +121,10 @@ impl HttpResponse {
 pub(super) struct HttpConn {
     pub(super) stream: BoxStream,
     pub(super) buffer: Vec<u8>,
+    /// OIDC access token (token.mode=oidc): sent as RFC 6750
+    /// Bearer only after a 401 Bearer challenge, retrying the
+    /// request once (sing-openconnect oidc.go).
+    pub(super) oidc_token: Option<String>,
     /// DTLS PSK from the CSTP TLS exporter
     /// (EXPORTER-openconnect-psk), when DTLS is enabled.
     pub(super) dtls_psk: Option<Vec<u8>>,
@@ -171,6 +175,41 @@ impl HttpConn {
         request: &str,
         read_body: bool,
     ) -> Result<HttpResponse, CoreError> {
+        let response = self.request_once(request, read_body).await?;
+        let Some(token) = self.oidc_token.clone() else {
+            return Ok(response);
+        };
+        if response.status != 401
+            || request_has_authorization(request)
+            || !has_bearer_challenge(&response.headers_all("www-authenticate"))
+        {
+            return Ok(response);
+        }
+        // Discard the challenge body (already read when
+        // read_body, still on the wire for CONNECT) and retry
+        // the identical request with the Bearer token, once.
+        if !read_body {
+            self.discard_body(&response).await?;
+        }
+        let retry = insert_authorization_header(request, &token);
+        self.request_once(&retry, read_body).await
+    }
+
+    /// Consume a response body that request_once left unread
+    /// (read_body=false), so the connection can be reused.
+    async fn discard_body(&mut self, response: &HttpResponse) -> Result<(), CoreError> {
+        let mut buffered = response.rest.clone();
+        buffered.extend_from_slice(&self.buffer);
+        self.buffer = buffered;
+        let _ = self.read_response_body(&response.headers).await?;
+        Ok(())
+    }
+
+    async fn request_once(
+        &mut self,
+        request: &str,
+        read_body: bool,
+    ) -> Result<HttpResponse, CoreError> {
         self.stream
             .write_all(request.as_bytes())
             .await
@@ -200,8 +239,22 @@ impl HttpConn {
             response.rest = std::mem::take(&mut self.buffer);
             return Ok(response);
         }
-        if response
-            .header("transfer-encoding")
+        response.body = self.read_response_body(&response.headers).await?;
+        Ok(response)
+    }
+
+    async fn read_response_body(
+        &mut self,
+        headers: &[(String, String)],
+    ) -> Result<Vec<u8>, CoreError> {
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        let mut body = Vec::new();
+        if header("transfer-encoding")
             .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
         {
             loop {
@@ -215,40 +268,155 @@ impl HttpConn {
                     let _ = self.read_until(b"\r\n").await;
                     break;
                 }
-                if response.body.len() + size > MAX_HTTP_BODY {
+                if body.len() + size > MAX_HTTP_BODY {
                     return Err(msg("openconnect: response body too large"));
                 }
                 let chunk = self.read_exact(size).await?;
-                response.body.extend_from_slice(&chunk);
+                body.extend_from_slice(&chunk);
                 let _ = self.read_exact(2).await?; // CRLF
             }
-        } else if let Some(length) = response
-            .header("content-length")
-            .and_then(|value| value.parse::<usize>().ok())
+        } else if let Some(length) =
+            header("content-length").and_then(|value| value.parse::<usize>().ok())
         {
             if length > MAX_HTTP_BODY {
                 return Err(msg("openconnect: response body too large"));
             }
-            response.body = self.read_exact(length).await?;
-        } else if response
-            .header("connection")
-            .is_some_and(|value| value.eq_ignore_ascii_case("close"))
-        {
-            response.body = std::mem::take(&mut self.buffer);
+            body = self.read_exact(length).await?;
+        } else if header("connection").is_some_and(|value| value.eq_ignore_ascii_case("close")) {
+            body = std::mem::take(&mut self.buffer);
             let mut chunk = [0u8; 16384];
             loop {
                 match self.stream.read(&mut chunk).await {
                     Ok(0) => break,
                     Ok(n) => {
-                        if response.body.len() + n > MAX_HTTP_BODY {
+                        if body.len() + n > MAX_HTTP_BODY {
                             return Err(msg("openconnect: response body too large"));
                         }
-                        response.body.extend_from_slice(&chunk[..n])
+                        body.extend_from_slice(&chunk[..n])
                     }
                     Err(_) => break,
                 }
             }
         }
-        Ok(response)
+        Ok(body)
+    }
+}
+
+fn request_has_authorization(request: &str) -> bool {
+    request
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or(request)
+        .lines()
+        .skip(1)
+        .any(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+        })
+}
+
+fn insert_authorization_header(request: &str, token: &str) -> String {
+    match request.find("\r\n\r\n") {
+        Some(index) => format!(
+            "{}\r\nAuthorization: Bearer {token}{}",
+            &request[..index],
+            &request[index..]
+        ),
+        None => format!("{request}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+    }
+}
+
+/// Whether any WWW-Authenticate value carries a Bearer
+/// challenge (RFC 7235: comma-separated challenges, auth
+/// params are token "=" value and quoted strings may contain
+/// commas). A scheme token is a token at the start or after
+/// a comma that is not followed by "=".
+pub(super) fn has_bearer_challenge(values: &[&str]) -> bool {
+    for value in values {
+        let bytes = value.as_bytes();
+        let mut index = 0;
+        let mut at_challenge_start = true;
+        while index < bytes.len() {
+            // Skip separators.
+            while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b',') {
+                if bytes[index] == b',' {
+                    at_challenge_start = true;
+                }
+                index += 1;
+            }
+            if index >= bytes.len() {
+                break;
+            }
+            if bytes[index] == b'"' {
+                // Quoted string (auth-param value).
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'"' {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                index = (index + 1).min(bytes.len());
+                at_challenge_start = false;
+                continue;
+            }
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric()
+                    || b"!#$%&'*+-.^_`|~".contains(&bytes[index]))
+            {
+                index += 1;
+            }
+            if index == start {
+                index += 1;
+                continue;
+            }
+            let token = &value[start..index];
+            // Look ahead past whitespace for "=" (auth-param).
+            let mut lookahead = index;
+            while lookahead < bytes.len() && matches!(bytes[lookahead], b' ' | b'\t') {
+                lookahead += 1;
+            }
+            let is_param = lookahead < bytes.len() && bytes[lookahead] == b'=';
+            if at_challenge_start && !is_param && token.eq_ignore_ascii_case("bearer") {
+                return true;
+            }
+            at_challenge_start = false;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod bearer_tests {
+    use super::*;
+
+    #[test]
+    fn bearer_challenge_detection() {
+        assert!(has_bearer_challenge(&["Bearer"]));
+        assert!(has_bearer_challenge(&["Bearer realm=\"vpn\""]));
+        assert!(has_bearer_challenge(&["Basic realm=\"x\", Bearer"]));
+        assert!(has_bearer_challenge(&[
+            "Digest username=\"a,b\", qop=auth, Bearer realm=\"y\""
+        ]));
+        assert!(has_bearer_challenge(&[
+            "Basic",
+            "bearer error=\"invalid_token\""
+        ]));
+        assert!(!has_bearer_challenge(&["Basic realm=\"Bearer\""]));
+        assert!(!has_bearer_challenge(&["BearerXYZ realm=\"x\""]));
+        assert!(!has_bearer_challenge(&[]));
+    }
+
+    #[test]
+    fn authorization_insertion() {
+        let request = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nab";
+        let retry = insert_authorization_header(request, "tok");
+        assert_eq!(
+            retry,
+            "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nAuthorization: Bearer tok\r\n\r\nab"
+        );
+        assert!(!request_has_authorization(request));
+        assert!(request_has_authorization(&retry));
     }
 }

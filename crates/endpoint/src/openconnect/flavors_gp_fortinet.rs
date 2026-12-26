@@ -391,7 +391,7 @@ pub(super) async fn gp_authenticate(
             // Challenge-response: echo inputStr, answer with
             // the configured token code as the password field.
             input_str = xml_text(&xml, "inputStr").unwrap_or_default();
-            if options.token_mode.is_empty() {
+            if !has_form_token(options) {
                 let prompt = xml_text(&xml, "challenge").unwrap_or_default();
                 return Err(msg(format!(
                     "openconnect gp: authentication challenge requires a token: {prompt}"
@@ -913,7 +913,7 @@ pub(super) async fn fortinet_authenticate(
         })
         .filter(|v| !v.is_empty());
     if reqid.is_some() || text.contains("tokeninfo") || text.contains("challenge") {
-        if options.token_mode.is_empty() {
+        if !has_form_token(options) {
             return Err(msg(
                 "openconnect fortinet: token challenge requires a configured token",
             ));

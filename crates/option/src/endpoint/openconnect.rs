@@ -185,6 +185,9 @@ pub(crate) fn parse_openconnect(
             "openconnect.token",
         )?;
         out.token_mode = get_str(token, "mode").unwrap_or_default();
+        if out.token_mode.is_empty() {
+            problems.push("openconnect token: mode is required".to_string());
+        }
         if !matches!(
             out.token_mode.as_str(),
             "" | "totp" | "hotp" | "stoken" | "oidc"
