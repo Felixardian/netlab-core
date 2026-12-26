@@ -961,7 +961,8 @@ async fn dns_quic_h3_mock_chains() {
               "rules":[
                 {{"domain_suffix":"doq.test","action":"route","server":"doq"}},
                 {{"domain_suffix":"doh3.test","action":"route","server":"doh3"}}],
-              "final":"doq"}}}}"#
+              "final":"doq"}},
+            "route":{{"default_domain_resolver":"doq"}}}}"#
     ))
     .await;
     let resp = engine
