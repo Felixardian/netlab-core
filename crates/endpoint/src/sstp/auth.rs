@@ -11,6 +11,7 @@ pub(super) enum AuthMethod {
     Chap,
     Pap,
     EapMd5,
+    EapTls,
 }
 
 impl AuthMethod {
@@ -22,8 +23,9 @@ impl AuthMethod {
             "chap" => Some(Self::Chap),
             "pap" => Some(Self::Pap),
             "eap-md5" => Some(Self::EapMd5),
-            // peap / eap-tls: parsed in option, unimplemented
-            // here (explicit start error when nothing else
+            "eap-tls" => Some(Self::EapTls),
+            // peap: parsed in option, unimplemented here
+            // (explicit start error when nothing else
             // remains, see validate_client/validate_server).
             _ => None,
         }
@@ -36,6 +38,7 @@ impl AuthMethod {
             Self::Chap => "chap",
             Self::Pap => "pap",
             Self::EapMd5 => "eap-md5",
+            Self::EapTls => "eap-tls",
         }
     }
     /// LCP Auth-Protocol option value (RFC 1661 §6.2):
@@ -43,7 +46,7 @@ impl AuthMethod {
     /// MS-CHAPv2, 0x80 = MS-CHAPv1, 5 = MD5; PAP 0xc023.
     pub(super) fn lcp_value(self) -> Vec<u8> {
         match self {
-            Self::EapMsChapV2 | Self::EapMd5 => vec![0xc2, 0x27],
+            Self::EapMsChapV2 | Self::EapMd5 | Self::EapTls => vec![0xc2, 0x27],
             Self::MsChapV2 => vec![0xc2, 0x23, 0x81],
             Self::MsChap => vec![0xc2, 0x23, 0x80],
             Self::Chap => vec![0xc2, 0x23, 0x05],
@@ -62,7 +65,7 @@ impl AuthMethod {
             [0xc2, 0x27] => configured
                 .iter()
                 .copied()
-                .find(|m| matches!(m, Self::EapMsChapV2 | Self::EapMd5)),
+                .find(|m| matches!(m, Self::EapMsChapV2 | Self::EapMd5 | Self::EapTls)),
             [0xc2, 0x23, 0x81] => pick(Self::MsChapV2),
             [0xc2, 0x23, 0x80] => pick(Self::MsChap),
             [0xc2, 0x23, 0x05] => pick(Self::Chap).or_else(|| pick(Self::MsChapV2)),
@@ -75,6 +78,7 @@ impl AuthMethod {
         match self {
             Self::EapMsChapV2 => Some(26),
             Self::EapMd5 => Some(4),
+            Self::EapTls => Some(13),
             _ => None,
         }
     }
@@ -95,12 +99,12 @@ pub(super) fn auth_methods(configured: &[String]) -> Vec<AuthMethod> {
 }
 
 /// Start-time check shared by client/server: a configured
-/// list with only unimplemented methods (peap/eap-tls) is
-/// an explicit error, never a silent fallback.
+/// list with only unimplemented methods (peap) is an
+/// explicit error, never a silent fallback.
 pub(super) fn auth_problems(configured: &[String]) -> Vec<String> {
     if !configured.is_empty() && auth_methods(configured).is_empty() {
         vec![format!(
-            "auth_methods [{}] unimplemented (peap/eap-tls are not supported)",
+            "auth_methods [{}] unimplemented (peap is not supported)",
             configured.join(", ")
         )]
     } else {
@@ -357,13 +361,20 @@ impl Negotiator {
 
     /// EAP challenge request for the negotiated EAP method
     /// (server side, after Identity or a Nak switch).
-    pub(super) fn eap_challenge_request(&self, id: u8) -> Vec<u8> {
-        match self.auth_method {
+    pub(super) fn eap_challenge_request(&mut self, id: u8) -> Result<Vec<u8>, CoreError> {
+        Ok(match self.auth_method {
             Some(AuthMethod::EapMd5) => {
                 let mut request = vec![16u8];
                 request.extend_from_slice(&self.challenge);
                 request.extend_from_slice(b"sstp-server");
                 self.frame(PPP_EAP, &eap_packet(1, id, Some(4), &request))
+            }
+            Some(AuthMethod::EapTls) => {
+                // RFC 5216 Start: flags byte with S set, no
+                // TLS data; the client answers with its
+                // ClientHello flight.
+                self.ensure_eap_tls_peer()?;
+                self.frame(PPP_EAP, &eap_packet(1, id, Some(13), &[0x20]))
             }
             _ => {
                 let mut request = vec![1u8, 16];
@@ -371,7 +382,57 @@ impl Negotiator {
                 request.extend_from_slice(b"sstp-server");
                 self.frame(PPP_EAP, &eap_packet(1, id, Some(26), &request))
             }
+        })
+    }
+
+    /// Lazily build the EAP-TLS peer from the configured
+    /// certificate material (explicit error when `eap-tls`
+    /// was negotiated without an `eap_tls` block).
+    pub(super) fn ensure_eap_tls_peer(&mut self) -> Result<&mut EapTlsPeer, CoreError> {
+        if self.eap_tls_peer.is_none() {
+            let material = self.config.eap_tls.as_ref().ok_or_else(|| {
+                msg("sstp: eap-tls negotiated but eap_tls certificate material is not configured")
+            })?;
+            // Keep EAP packets inside the peer MRU (PPP +
+            // EAP + flags/length overhead).
+            let fragment = self.peer_mru.saturating_sub(32).clamp(128, 1024);
+            self.eap_tls_peer = Some(EapTlsPeer::new(material, fragment)?);
         }
+        Ok(self.eap_tls_peer.as_mut().unwrap())
+    }
+
+    /// Derive HLAK + MPPE master keys from the EAP-TLS MSK
+    /// once the TLS handshake completes. HLAK is the first
+    /// 32 MSK bytes (MS-SSTP EAP binding, as EAP-MSCHAPv2);
+    /// MPPE master keys are the first 16 bytes of each MSK
+    /// half (MS-MPPE-Recv-Key = MSK[0..32] is the
+    /// client->server direction, MS-MPPE-Send-Key =
+    /// MSK[32..64] server->client, RFC 5216 / RFC 2548).
+    pub(super) fn store_eap_tls_keys(&mut self) -> Result<(), CoreError> {
+        if self.eap_tls_keys_stored {
+            return Ok(());
+        }
+        let msk = self
+            .eap_tls_peer
+            .as_ref()
+            .ok_or_else(|| msg("sstp eap-tls: no peer"))?
+            .msk()?;
+        self.hlak = Some(msk[..32].try_into().unwrap());
+        let client_send: [u8; 16] = msk[..16].try_into().unwrap();
+        let server_send: [u8; 16] = msk[32..48].try_into().unwrap();
+        match self.config.role {
+            Role::Client => {
+                self.mppe_master_send = Some(client_send);
+                self.mppe_master_recv = Some(server_send);
+            }
+            Role::Server => {
+                self.mppe_master_send = Some(server_send);
+                self.mppe_master_recv = Some(client_send);
+            }
+        }
+        self.auth_method = Some(AuthMethod::EapTls);
+        self.eap_tls_keys_stored = true;
+        Ok(())
     }
 
     pub(super) fn handle_eap(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, CoreError> {
@@ -393,7 +454,7 @@ impl Negotiator {
                         &eap_packet(2, id, Some(1), identity.as_bytes()),
                     )])
                 }
-                (1, Some(26)) => {
+                (1, Some(26)) if self.config.auth.contains(&AuthMethod::EapMsChapV2) => {
                     // EAP-MSCHAPv2 request: opcode, value-size,
                     // value, name.
                     if data.len() < 2 {
@@ -470,7 +531,30 @@ impl Negotiator {
                         self.frame(PPP_EAP, &eap_packet(2, id, Some(4), &response))
                     ])
                 }
-                (1, Some(13)) => Err(msg("sstp: EAP-TLS authentication unimplemented")),
+                (1, Some(13)) if self.config.auth.contains(&AuthMethod::EapTls) => {
+                    // EAP-TLS (RFC 5216): feed the server
+                    // flight / fragment ACK / Start, answer
+                    // with our next fragment or a bare ACK.
+                    // Keys are derived as soon as the TLS
+                    // handshake completes; auth_done waits
+                    // for the EAP Success packet (code 3).
+                    let complete_flight = self.ensure_eap_tls_peer()?.feed(data)?;
+                    let response = if complete_flight {
+                        self.ensure_eap_tls_peer()?.next_outbound()
+                    } else {
+                        vec![0]
+                    };
+                    if self
+                        .eap_tls_peer
+                        .as_ref()
+                        .is_some_and(|peer| peer.handshake_complete())
+                    {
+                        self.store_eap_tls_keys()?;
+                    }
+                    Ok(vec![
+                        self.frame(PPP_EAP, &eap_packet(2, id, Some(13), &response))
+                    ])
+                }
                 (1, Some(25)) => Err(msg("sstp: PEAP authentication unimplemented")),
                 (1, Some(other)) => {
                     // Nak with the preferred configured EAP
@@ -501,7 +585,35 @@ impl Negotiator {
                     self.authenticated_user = String::from_utf8_lossy(data).into_owned();
                     self.challenge = random_bytes()?;
                     let id = self.id();
-                    Ok(vec![self.eap_challenge_request(id)])
+                    Ok(vec![self.eap_challenge_request(id)?])
+                }
+                (2, Some(13)) if self.config.auth.contains(&AuthMethod::EapTls) => {
+                    // EAP-TLS response: client flight,
+                    // fragment, or ACK of our flight. Reply
+                    // with a bare ACK (more fragments coming),
+                    // our next flight fragment, or EAP Success
+                    // once the handshake is complete and our
+                    // final flight has been ACKed.
+                    let complete_flight = self.ensure_eap_tls_peer()?.feed(data)?;
+                    let next_id = self.id();
+                    if !complete_flight {
+                        return Ok(vec![
+                            self.frame(PPP_EAP, &eap_packet(1, next_id, Some(13), &[0]))
+                        ]);
+                    }
+                    let peer = self.ensure_eap_tls_peer()?;
+                    if peer.handshake_complete() && !peer.outbound_pending() {
+                        self.store_eap_tls_keys()?;
+                        let username = self.authenticated_user.clone();
+                        self.auth_succeeded(username);
+                        Ok(vec![self.frame(PPP_EAP, &eap_packet(3, next_id, None, b""))])
+                    } else {
+                        let request = self.ensure_eap_tls_peer()?.next_outbound();
+                        Ok(vec![self.frame(
+                            PPP_EAP,
+                            &eap_packet(1, next_id, Some(13), &request),
+                        )])
+                    }
                 }
                 (2, Some(26)) => {
                     if data.is_empty() {
@@ -603,10 +715,10 @@ impl Negotiator {
                             self.auth_method = Some(method);
                             self.challenge = random_bytes()?;
                             let id = self.id();
-                            Ok(vec![self.eap_challenge_request(id)])
+                            Ok(vec![self.eap_challenge_request(id)?])
                         }
                         _ => Err(msg(
-                            "sstp: peer rejected the offered EAP method (peap/eap-tls unimplemented)",
+                            "sstp: peer rejected the offered EAP method (peap unimplemented)",
                         )),
                     }
                 }

@@ -19,6 +19,25 @@ pub fn validate_server(tag: &str, options: &SstpServerOptions) -> Result<(), Cor
         _ => {}
     }
     problems.extend(auth_problems(&options.auth_methods));
+    let methods = auth_methods(&options.auth_methods);
+    if methods.contains(&AuthMethod::EapTls) && options.eap_tls.is_none() {
+        problems.push("eap_tls (client_certificate required for eap-tls)".into());
+    }
+    if options.mppe
+        && !options.auth_methods.is_empty()
+        && !methods.iter().any(|m| {
+            matches!(
+                m,
+                AuthMethod::MsChapV2
+                    | AuthMethod::EapMsChapV2
+                    | AuthMethod::MsChap
+                    | AuthMethod::EapTls
+            )
+        })
+    {
+        problems
+            .push("mppe (requires mschapv2/eap-mschapv2/mschap/eap-tls keying material)".into());
+    }
     if !options.search_domains.is_empty() {
         // Parsed/validated in option; the DHCP-Inform push
         // is not implemented, so refuse explicitly instead
@@ -70,6 +89,7 @@ pub async fn start_server(
     options: SstpServerOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
     validate_server(&tag, &options)?;
+    let eap_tls = server_eap_tls_material(&options)?;
     let cert_der = server_cert_der(&options)?;
     let tls = options.tls.clone().unwrap();
     let tls_config = tls::tls::tls_server_config(&tls, &["http/1.1"])?;
@@ -147,6 +167,7 @@ pub async fn start_server(
             let addresses = addresses.clone();
             let tls_config = tls_config.clone();
             let cert_der = cert_der.clone();
+            let eap_tls = eap_tls.clone();
             let inner_tx = inner_tx.clone();
             let sessions = sessions.clone();
             let pool = pool.clone();
@@ -157,6 +178,7 @@ pub async fn start_server(
                     addresses,
                     tls_config,
                     cert_der,
+                    eap_tls,
                     Box::pin(tcp),
                     inner_tx,
                     sessions,
@@ -176,6 +198,7 @@ pub(super) async fn serve_connection(
     addresses: Vec<(IpAddr, u8)>,
     tls_config: Arc<rustls::ServerConfig>,
     cert_der: Vec<u8>,
+    eap_tls: Option<EapTlsMaterial>,
     tcp: BoxStream,
     inner_tx: mpsc::Sender<Vec<u8>>,
     sessions: ServerSessions,
@@ -234,6 +257,7 @@ pub(super) async fn serve_connection(
         dns_push,
         wins_push,
         pool: Some(pool.clone()),
+        eap_tls,
     })?;
     let result = run_handshake(
         &mut conn,

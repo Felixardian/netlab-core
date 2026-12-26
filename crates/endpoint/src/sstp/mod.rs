@@ -17,14 +17,19 @@
 //! LCP/IPCP/IPv6CP (RFC 1661/1332/5072), PAP (RFC 1334),
 //! MS-CHAPv2 (RFC 2759, reusing `ikev2::auth::mschapv2`),
 //! EAP (RFC 3748) with EAP-MSCHAPv2 (RFC 2759 §5 / draft
-//! EAP-MSCHAPv2), MPPE (RFC 3078/3079, stateless 128-bit
+//! EAP-MSCHAPv2) and EAP-TLS (RFC 5216, type 13, TLS 1.2
+//! forced — see `eap_tls.rs`), MPPE (RFC 3078/3079,
+//! stateless 128-bit
 //! RC4 with per-packet rekey) negotiated in CCP.
 //!
 //! Implemented: client (detour dial, TLS with peer
 //! certificate capture for crypto binding, `host` Host
 //! header override, `identity` EAP identity, LCP auth
 //! selection over the beta.4 `auth_methods` enum —
-//! eap-mschapv2/mschapv2/mschap/chap/pap/eap-md5, CCP MPPE
+//! eap-mschapv2/mschapv2/mschap/chap/pap/eap-md5/eap-tls
+//! (`eap_tls` client certificate/key, server CA from
+//! `certificate` or the system roots, `insecure` waives
+//! chain/name checks only), CCP MPPE
 //! when `mppe: true` (official default off), IPCP address
 //! and DNS and WINS, IPv6CP when a v6 address is set,
 //! Call Connected crypto binding SHA-1/SHA-256, echo,
@@ -39,12 +44,14 @@
 //! key is a compatibility alias of `auth_methods`, and
 //! client `address` is a retained non-official superset.
 //!
-//! Deviations (explicit, never silent): EAP-TLS and PEAP
-//! authentication are unimplemented — `eap_tls` options
-//! are parsed and their certificates validated, but a
-//! config whose `auth_methods` has no implemented method
-//! fails at start naming them, and a peer proposing
-//! EAP-TLS/PEAP fails the handshake naming it; server
+//! Deviations (explicit, never silent): PEAP
+//! authentication is unimplemented — a config whose
+//! `auth_methods` has no implemented method fails at start
+//! naming it, and a peer proposing PEAP fails the
+//! handshake naming it; EAP-TLS forces TLS 1.2 (RFC 9190
+//! TLS 1.3 EAP-TLS is not negotiated) and the server
+//! identity is the EAP identity, not a certificate
+//! subject mapping; server
 //! `search_domains` is parsed/validated but the
 //! DHCP-Inform push is unimplemented (explicit start
 //! error), and the client does not send DHCP Inform, so
@@ -95,6 +102,9 @@ pub use negotiator::*;
 mod auth;
 #[allow(unused_imports)]
 pub use auth::*;
+mod eap_tls;
+#[allow(unused_imports)]
+pub use eap_tls::*;
 mod client;
 #[allow(unused_imports)]
 pub use client::*;
@@ -195,6 +205,7 @@ mod tests {
             dns_push: Vec::new(),
             wins_push: Vec::new(),
             pool: None,
+            eap_tls: None,
         })
         .unwrap();
         let server = Negotiator::new(SessionConfig {
@@ -215,6 +226,7 @@ mod tests {
             dns_push: vec!["10.8.0.53".parse().unwrap()],
             wins_push: vec!["10.8.0.54".parse().unwrap()],
             pool: Some(pool),
+            eap_tls: None,
         })
         .unwrap();
         (client, server)
@@ -330,6 +342,158 @@ mod tests {
         }
     }
 
+    /// CA + server/client leaf DER material for EAP-TLS.
+    fn eap_tls_test_materials() -> (EapTlsMaterial, EapTlsMaterial) {
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "SSTP EAP-TLS Test CA");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_der = ca_cert.der().to_vec();
+        let make_leaf = |name: &str, usage: rcgen::ExtendedKeyUsagePurpose| {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            params.extended_key_usages = vec![usage];
+            let cert = params.signed_by(&key, &ca_cert, &ca_key).unwrap();
+            (cert.der().to_vec(), key.serialize_der())
+        };
+        let (server_chain, server_key) = make_leaf(
+            "vpn.example.com",
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        );
+        let (client_chain, client_key) = make_leaf(
+            "alice.example.com",
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        );
+        (
+            EapTlsMaterial::Client {
+                roots_der: Some(vec![ca_der.clone()]),
+                chain_der: vec![client_chain],
+                key_der: client_key,
+                server_name: "vpn.example.com".into(),
+            },
+            EapTlsMaterial::Server {
+                client_roots_der: vec![ca_der],
+                chain_der: vec![server_chain],
+                key_der: server_key,
+            },
+        )
+    }
+
+    fn negotiator_pair_eap_tls(mppe: bool) -> (Negotiator, Negotiator) {
+        let (client_material, server_material) = eap_tls_test_materials();
+        let pool = Arc::new(Mutex::new(AddressPool {
+            prefixes: vec![("10.8.0.1".parse().unwrap(), 24)],
+            assigned: HashSet::new(),
+        }));
+        let client = Negotiator::new(SessionConfig {
+            role: Role::Client,
+            username: "alice".into(),
+            identity: String::new(),
+            password: String::new(),
+            users: Vec::new(),
+            auth: auth_methods(&["eap-tls".to_string()]),
+            mppe,
+            mtu: DEFAULT_MTU,
+            addresses: Vec::new(),
+            dns_push: Vec::new(),
+            wins_push: Vec::new(),
+            pool: None,
+            eap_tls: Some(client_material),
+        })
+        .unwrap();
+        let server = Negotiator::new(SessionConfig {
+            role: Role::Server,
+            username: String::new(),
+            identity: String::new(),
+            password: String::new(),
+            users: Vec::new(),
+            auth: auth_methods(&["eap-tls".to_string()]),
+            mppe,
+            mtu: DEFAULT_MTU,
+            addresses: vec![("10.8.0.1".parse().unwrap(), 24)],
+            dns_push: vec!["10.8.0.53".parse().unwrap()],
+            wins_push: Vec::new(),
+            pool: Some(pool),
+            eap_tls: Some(server_material),
+        })
+        .unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn ppp_negotiation_eap_tls_mppe() {
+        // drive() asserts the HLAKs match before binding.
+        let (mut client, mut server) = negotiator_pair_eap_tls(true);
+        drive(&mut client, &mut server);
+        let client_done = client.established().unwrap();
+        assert_eq!(client_done.addresses.len(), 1);
+        assert_eq!(client_done.dns.len(), 1);
+        assert!(client_done.mppe_send.is_some());
+        let server_done = server.established().unwrap();
+        assert_eq!(server_done.username, "alice");
+        // MPPE keys derived from the MSK cross-check.
+        let mut send = client_done.mppe_send.unwrap();
+        let mut recv = server_done.mppe_recv.unwrap();
+        let encrypted = send.encrypt(b"\x00\x21hello");
+        assert_eq!(recv.decrypt(&encrypted).unwrap(), b"\x00\x21hello");
+        let mut server_send = server_done.mppe_send.unwrap();
+        let mut client_recv = client_done.mppe_recv.unwrap();
+        let encrypted = server_send.encrypt(b"\x00\x21world");
+        assert_eq!(client_recv.decrypt(&encrypted).unwrap(), b"\x00\x21world");
+    }
+
+    #[test]
+    fn ppp_negotiation_eap_tls_no_mppe() {
+        let (mut client, mut server) = negotiator_pair_eap_tls(false);
+        drive(&mut client, &mut server);
+        let done = client.established().unwrap();
+        assert!(done.mppe_send.is_none());
+        assert_eq!(done.addresses.len(), 1);
+    }
+
+    #[test]
+    fn eap_tls_untrusted_client_certificate_rejected() {
+        // Client leaf from a different CA: the server TLS
+        // handshake must fail explicitly, not fall back.
+        let (mut client, mut server) = negotiator_pair_eap_tls(false);
+        let (foreign_client, _) = eap_tls_test_materials();
+        client.config.eap_tls = Some(foreign_client);
+        let mut to_server: Vec<Vec<u8>> = client.start();
+        let mut to_client: Vec<Vec<u8>> = server.start();
+        let mut error = None;
+        for _ in 0..100 {
+            if error.is_some() {
+                break;
+            }
+            for frame in std::mem::take(&mut to_server) {
+                let (protocol, payload) = parse_ppp_frame(&frame).unwrap();
+                match server.handle(protocol, payload) {
+                    Ok(frames) => to_client.extend(frames),
+                    Err(e) => error = Some(e.to_string()),
+                }
+            }
+            for frame in std::mem::take(&mut to_client) {
+                let (protocol, payload) = parse_ppp_frame(&frame).unwrap();
+                match client.handle(protocol, payload) {
+                    Ok(frames) => to_server.extend(frames),
+                    Err(e) => error = Some(e.to_string()),
+                }
+            }
+            if to_server.is_empty() && to_client.is_empty() {
+                break;
+            }
+        }
+        let error = error.expect("untrusted client certificate must fail");
+        assert!(error.contains("eap-tls"), "{error}");
+        assert!(!server.auth_done);
+    }
+
     #[test]
     fn auth_methods_lcp_values_and_legacy_chap5() {
         let all = auth_methods(&[
@@ -359,8 +523,11 @@ mod tests {
             AuthMethod::from_lcp_value(&[0xc2, 0x23, 0x05], &legacy),
             Some(AuthMethod::MsChapV2)
         );
-        // peap/eap-tls only: explicit start problem.
+        // peap only: explicit start problem; eap-tls is
+        // implemented (material checked in validate_*).
         assert_eq!(auth_problems(&["peap".into()]).len(), 1);
+        assert!(auth_problems(&["eap-tls".into()]).is_empty());
+        assert_eq!(auth_methods(&["eap-tls".into()]), vec![AuthMethod::EapTls]);
         assert!(auth_problems(&["peap".into(), "pap".into()]).is_empty());
         assert!(auth_problems(&[]).is_empty());
     }
@@ -437,8 +604,9 @@ mod tests {
             r#"{"endpoints":[{"type":"sstp-client","tag":"c","server":"x","auth_methods":"chap","authentication":"pap"}]}"#
         )
         .is_err());
-        // peap/eap-tls parse (official enum) but fail at
-        // start when no implemented method remains.
+        // peap parses (official enum) but fails at start
+        // when no implemented method remains; eap-tls
+        // without eap_tls material also fails at start.
         let eap_only = option::parse(
             r#"{"endpoints":[{"type":"sstp-client","tag":"c","server":"x","username":"u","auth_methods":"eap-tls"}]}"#,
         )

@@ -7,9 +7,7 @@ use super::*;
 
 /// Validate eap_tls certificate material the way
 /// protocol/sstp/tls.go builds it at construction: PEM
-/// blocks must parse and referenced files must read, even
-/// though EAP-TLS/PEAP authentication itself is
-/// unimplemented.
+/// blocks must parse and referenced files must read.
 pub(super) fn eap_tls_pem_problems(
     problems: &mut Vec<String>,
     field: &str,
@@ -34,8 +32,27 @@ pub(super) fn eap_tls_pem_problems(
 
 pub fn validate_client(tag: &str, options: &SstpClientOptions) -> Result<(), CoreError> {
     let mut problems = options.common.start_problems("sstp-client");
-    if options.username.is_empty() {
+    let methods = auth_methods(&options.auth_methods);
+    if options.username.is_empty() && !methods.contains(&AuthMethod::EapTls) {
+        // EAP-TLS authenticates by certificate; the EAP
+        // identity then comes from `identity` (possibly
+        // empty, server uses the certificate).
         problems.push("username (required for PPP authentication)".into());
+    }
+    if methods.contains(&AuthMethod::EapTls) {
+        match &options.eap_tls {
+            None => {
+                problems.push("eap_tls (client_certificate/client_key required for eap-tls)".into())
+            }
+            Some(eap)
+                if (eap.client_certificate.is_empty()
+                    && eap.client_certificate_path.is_empty())
+                    || (eap.client_key.is_empty() && eap.client_key_path.is_empty()) =>
+            {
+                problems.push("eap_tls.client_certificate/client_key (required for eap-tls)".into())
+            }
+            _ => {}
+        }
     }
     if let Some(tls) = &options.tls {
         if !tls.enabled {
@@ -45,14 +62,18 @@ pub fn validate_client(tag: &str, options: &SstpClientOptions) -> Result<(), Cor
     problems.extend(auth_problems(&options.auth_methods));
     if options.mppe
         && !options.auth_methods.is_empty()
-        && !auth_methods(&options.auth_methods).iter().any(|m| {
+        && !methods.iter().any(|m| {
             matches!(
                 m,
-                AuthMethod::MsChapV2 | AuthMethod::EapMsChapV2 | AuthMethod::MsChap
+                AuthMethod::MsChapV2
+                    | AuthMethod::EapMsChapV2
+                    | AuthMethod::MsChap
+                    | AuthMethod::EapTls
             )
         })
     {
-        problems.push("mppe (requires mschapv2/eap-mschapv2/mschap keying material)".into());
+        problems
+            .push("mppe (requires mschapv2/eap-mschapv2/mschap/eap-tls keying material)".into());
     }
     if let Some(eap) = &options.eap_tls {
         eap_tls_pem_problems(
@@ -92,6 +113,9 @@ pub async fn start_client(
     options: SstpClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
     validate_client(&tag, &options)?;
+    // Resolve EAP-TLS material before dialing so PEM/config
+    // errors are explicit start failures.
+    let eap_tls = client_eap_tls_material(&options)?;
     let port = if options.server_port == 0 {
         DEFAULT_PORT
     } else {
@@ -187,6 +211,7 @@ pub async fn start_client(
         dns_push: Vec::new(),
         wins_push: Vec::new(),
         pool: None,
+        eap_tls,
     })?;
     let result = run_handshake(
         &mut conn,

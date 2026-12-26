@@ -971,9 +971,10 @@ pub struct SstpServerEapTlsOptions {
 /// methods accepted from the server; empty defaults to
 /// eap-mschapv2, mschapv2, pap (strongest first). Official
 /// enum: mschapv2, eap-mschapv2, peap, mschap, chap, pap,
-/// eap-tls, eap-md5 — peap/eap-tls are parsed but
-/// unimplemented (explicit start error if no implemented
-/// method remains). `host` overrides the HTTPS Host header,
+/// eap-tls, eap-md5 — peap is parsed but unimplemented
+/// (explicit start error if no implemented method
+/// remains); eap-tls is implemented (RFC 5216, TLS 1.2)
+/// and requires the `eap_tls` client certificate/key. `host` overrides the HTTPS Host header,
 /// `identity` is the EAP identity (defaults to username).
 /// `address` is a non-official superset retained for
 /// compatibility: it optionally requests static IPv4/IPv6
@@ -1008,8 +1009,10 @@ pub struct SstpClientOptions {
 /// `search_domains` is parsed and validated but its
 /// DHCP-Inform push is unimplemented (explicit start
 /// error). The first implemented `auth_methods` entry is
-/// offered in LCP (default eap-mschapv2); peap/eap-tls are
-/// parsed but unimplemented.
+/// offered in LCP (default eap-mschapv2); peap is parsed
+/// but unimplemented; eap-tls is implemented and requires
+/// `eap_tls.client_certificate` (client CA) plus the
+/// endpoint `tls` identity.
 #[derive(Debug, Clone, Default)]
 pub struct SstpServerOptions {
     pub common: VpnCommon,

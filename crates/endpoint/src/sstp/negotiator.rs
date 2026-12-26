@@ -136,6 +136,9 @@ pub(super) struct SessionConfig {
     pub(super) dns_push: Vec<Ipv4Addr>,
     pub(super) wins_push: Vec<Ipv4Addr>,
     pub(super) pool: Option<Arc<Mutex<AddressPool>>>,
+    /// EAP-TLS certificate material (`eap_tls` options),
+    /// resolved at endpoint start.
+    pub(super) eap_tls: Option<EapTlsMaterial>,
 }
 
 pub(super) struct Established {
@@ -174,6 +177,8 @@ pub(super) struct Negotiator {
     pub(super) mppe_master_recv: Option<[u8; 16]>,
     pub(super) binding_ready: bool,
     pub(super) binding_done: bool,
+    pub(super) eap_tls_peer: Option<EapTlsPeer>,
+    pub(super) eap_tls_keys_stored: bool,
     // NCPs
     pub(super) ncp_started: bool,
     pub(super) ccp_options: Vec<PppOption>,
@@ -199,7 +204,7 @@ impl Negotiator {
     pub(super) fn new(config: SessionConfig) -> Result<Self, CoreError> {
         if config.auth.is_empty() {
             return Err(msg(
-                "sstp: no implemented auth_methods (peap/eap-tls are not supported)",
+                "sstp: no implemented auth_methods (peap is not supported)",
             ));
         }
         let mtu = config.mtu;
@@ -234,6 +239,8 @@ impl Negotiator {
             mppe_master_recv: None,
             binding_ready: false,
             binding_done: false,
+            eap_tls_peer: None,
+            eap_tls_keys_stored: false,
             ncp_started: false,
             ccp_options: Vec::new(),
             ccp_our_acked: false,
@@ -409,7 +416,7 @@ impl Negotiator {
             // eap-md5) cannot be honored; fail explicitly
             // instead of silently running unencrypted CCP.
             return Err(msg(format!(
-                "sstp: mppe requires MS-CHAP keying material, negotiated {}",
+                "sstp: mppe requires MS-CHAP/EAP-TLS keying material, negotiated {}",
                 self.auth_method.map(AuthMethod::name).unwrap_or("none")
             )));
         }
@@ -527,7 +534,7 @@ impl Negotiator {
                 let id = self.id();
                 vec![self.frame(PPP_CHAP, &control_packet(1, id, &data))]
             }
-            (Role::Server, AuthMethod::EapMsChapV2 | AuthMethod::EapMd5) => {
+            (Role::Server, AuthMethod::EapMsChapV2 | AuthMethod::EapMd5 | AuthMethod::EapTls) => {
                 let id = self.id();
                 vec![self.frame(PPP_EAP, &eap_packet(1, id, Some(1), b""))]
             }
@@ -944,6 +951,7 @@ pub(super) async fn run_handshake(
             dns_push: Vec::new(),
             wins_push: Vec::new(),
             pool: None,
+            eap_tls: None,
         },
     );
     let mut placeholder = Negotiator::new(config)?;

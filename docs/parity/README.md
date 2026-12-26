@@ -3194,3 +3194,33 @@ unused. Batch 1-3 residuals otherwise closed:
 ownership/recycling, startup barrier/corruption,
 eviction window, second-engine stale table,
 multi-range silent loss, grace wall-clock.
+
+### Addendum 2026-12-26 (corner batch 1: SSTP EAP-TLS)
+
+- SSTP EAP-TLS (auth_methods `eap-tls`, EAP type 13)
+  implemented client + server in
+  `crates/endpoint/src/sstp/eap_tls.rs` (RFC 5216 flags/
+  fragmentation/ACK over in-memory rustls, same pattern as
+  the IKEv2 EAP-TLS peer). Client material from `eap_tls`
+  (client_certificate/client_key required at start,
+  certificate = server CA roots else system roots,
+  insecure waives chain/name only, server_name defaults to
+  `server`); server client-CA from
+  `eap_tls.client_certificate`, EAP server identity is the
+  endpoint `tls` certificate/key (static only, as crypto
+  binding already required). HLAK = first 32 MSK bytes;
+  MPPE master keys from the MSK halves (RFC 5216/RFC 2548
+  MS-MPPE-Recv/Send-Key), so `mppe: true` now also works
+  with eap-tls. Evidence: in-process PPP negotiator pair
+  (CA-issued certs, MPPE cross-check, HLAK equality) +
+  untrusted-client-cert rejection test; loopback
+  client/server and real Windows/RRAS peer UNVERIFIED.
+- Residuals: TLS 1.2 forced — RFC 9190 TLS 1.3 EAP-TLS
+  (different exporter, protected success indication) not
+  negotiated, matching the IKEv2 line; PEAP still
+  unimplemented (explicit start/handshake error); server
+  authenticated user is the EAP identity (no certificate
+  subject/CN mapping to `users[]`, so per-user reserved
+  addresses key off the identity string); TLS alert on
+  auth failure is not sent as an EAP flight before
+  disconnect (handshake aborts with the rustls error).

@@ -60,7 +60,7 @@ option; tests run on GitHub per repo convention.
 | ikev2 | `protocol/ikev2/*` | `crates/endpoint/src/ikev2.rs` + `ikev2_auth.rs` | P2: IKE fragmentation unimplemented, ADDKE on rekey not offered, additional Child SAs refused, ESP/AH channel-carried (no raw IP proto 50/51). Real server: CI strongSwan job, device unverified |
 | openconnect | `protocol/openconnect/*` | `crates/endpoint/src/openconnect.rs` + `dtls.rs` | P2: legacy AnyConnect DTLS, Fortinet/F5 cert DTLS, Pulse EAP-TTLS/TNCC, NC TNCC wrapper, Juniper ESP LZO unimplemented (explicit/warn+fallback); mobile/csd/hip/tncc/token/compression/rekey/reconnect explicit start errors; `tls.peer_fingerprint` explicit error |
 | openvpn | `protocol/openvpn/*` | `crates/endpoint/src/openvpn.rs` | P2: compression framing, fragment, epoch data format, auth-token, P_CONTROL_V2/AUX unimplemented (explicit where configurable); `tls.peer_fingerprint` explicit error. Real server: CI ocserv job |
-| sstp | `protocol/sstp/*`, `option/sstp.go` | `crates/endpoint/src/sstp.rs` | P2: EAP-TLS/PEAP unimplemented (explicit), server `search_domains` DHCP-Inform push explicit start error, MPPE stateless-128 only, PAP zero HLAK, server TLS from cert provider/ACME unimplemented. P3: client `address` superset |
+| sstp | `protocol/sstp/*`, `option/sstp.go` | `crates/endpoint/src/sstp.rs` | P2: PEAP unimplemented (explicit); EAP-TLS implemented client+server (RFC 5216, TLS 1.2 forced — RFC 9190 TLS 1.3 not negotiated, real Windows/RRAS peer unverified), server `search_domains` DHCP-Inform push explicit start error, MPPE stateless-128 only, PAP zero HLAK, server TLS from cert provider/ACME unimplemented. P3: client `address` superset |
 
 ### Service
 
