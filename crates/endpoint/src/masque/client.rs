@@ -209,7 +209,8 @@ pub async fn start_client(
             problems.join(", ")
         )));
     }
-    let first = connect_client_with_fallback(engine.clone(), &tag, &options).await?;
+    let pool = ClientPool::new(options.connection_rotation_interval.as_deref());
+    let first = connect_client_with_fallback(engine.clone(), &tag, &options, pool.clone()).await?;
     let addresses = first.addresses.clone();
     let mtu = if options.common.mtu == 0 {
         DEFAULT_MTU
@@ -232,6 +233,7 @@ pub async fn start_client(
         engine,
         tag,
         options,
+        pool,
         first,
         addresses,
         mtu,
@@ -251,6 +253,7 @@ pub(super) async fn connect_client_with_fallback(
     engine: Arc<dyn DialContext>,
     tag: &str,
     options: &MasqueClientOptions,
+    pool: SharedPool,
 ) -> Result<ClientConnection, CoreError> {
     let resolved = if options.version == 0 {
         3
@@ -270,7 +273,7 @@ pub(super) async fn connect_client_with_fallback(
         attempt.version = version;
         let attempt = tokio::time::timeout(
             Duration::from_secs(30),
-            connect_client_attempt(engine.clone(), tag.to_string(), attempt),
+            connect_client_attempt(engine.clone(), tag.to_string(), attempt, pool.clone()),
         )
         .await;
         match attempt {
@@ -307,15 +310,15 @@ pub(super) async fn connect_client_with_fallback(
 }
 
 /// connection_rotation_interval (option/http.go, embedded
-/// in the masque client): upstream the pooled HTTP/2/3
-/// connection stops taking new tunnels once the interval
-/// old (http2client rotateAt / client_h3.go acquire); the
-/// live tunnel stream is never rotated mid-session. Here
-/// every (re)connect already dials a fresh HTTP connection
-/// for its single tunnel, so a new tunnel never lands on a
-/// rotated-out connection; version 1 rejects the field at
-/// parse, and a fallback HTTP/1 session ignores it, as
-/// upstream.
+/// in the masque client): the pooled HTTP/2/3 connection
+/// stops taking new tunnels once the interval old
+/// (http2client rotateAt / client_h3.go acquire); the
+/// live tunnel stream is never rotated mid-session. The
+/// pool (pool.rs) is per endpoint supervisor: reconnects
+/// reuse a live pooled connection, a transport failure
+/// on a reused connection evicts it and redials once
+/// within the same attempt, and version 1 is never
+/// pooled (parse rejects the field there).
 ///
 /// Reconnect supervisor (transport/masque pool.go): owns the
 /// stack packet channels across sessions, enforces route
@@ -330,6 +333,7 @@ pub(super) async fn run_client_supervisor(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: MasqueClientOptions,
+    pool: SharedPool,
     first: ClientConnection,
     local_addresses: Vec<(IpAddr, u8)>,
     mtu: usize,
@@ -357,7 +361,14 @@ pub(super) async fn run_client_supervisor(
         let connection = match pending.take() {
             Some(connection) => connection,
             None => {
-                match connect_client_with_fallback(engine.clone(), &tag, &reconnect_options).await {
+                match connect_client_with_fallback(
+                    engine.clone(),
+                    &tag,
+                    &reconnect_options,
+                    pool.clone(),
+                )
+                .await
+                {
                     Ok(connection) => {
                         let assigned: HashSet<IpAddr> =
                             connection.addresses.iter().map(|(ip, _)| *ip).collect();
@@ -590,6 +601,7 @@ pub(super) async fn connect_client_attempt(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: MasqueClientOptions,
+    pool: SharedPool,
 ) -> Result<ClientConnection, CoreError> {
     let mut options = options;
     let warp_enabled = options.warp.as_ref().is_some_and(|w| w.enabled);
@@ -660,18 +672,57 @@ pub(super) async fn connect_client_attempt(
         options.tls = Some(tls);
     }
     if options.version == 2 {
-        return connect_client_http2(engine, tag, options).await;
+        return connect_client_http2(engine, tag, options, pool).await;
     }
     if options.version == 1 {
         return connect_client_http1(engine, tag, options).await;
     }
+    // Pooled connection first; a transport failure on a
+    // reused connection evicts it and redials once inside
+    // the same attempt, so a half-dead pooled connection
+    // costs no extra backoff round.
+    let mut pooled = pool.lock().await.take_h3();
+    loop {
+        let was_pooled = pooled.is_some();
+        let entry = match pooled.take() {
+            Some(entry) => entry,
+            None => dial_h3(engine.clone(), &tag, &options).await?,
+        };
+        match connect_h3_tunnel(entry, &tag, &options).await {
+            Ok((connection, entry)) => {
+                pool.lock().await.put_h3(entry);
+                return Ok(connection);
+            }
+            Err((_e, entry, true)) if was_pooled => {
+                drop(entry);
+                continue;
+            }
+            Err((e, entry, transport)) => {
+                if !transport {
+                    pool.lock().await.put_h3(entry);
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Dial a fresh HTTP/3 connection for the pool: QUIC +
+/// control streams + datagram router. Tunnel streams are
+/// opened on it by `connect_h3_tunnel`, possibly several
+/// times across reconnects.
+async fn dial_h3(
+    engine: Arc<dyn DialContext>,
+    tag: &str,
+    options: &MasqueClientOptions,
+) -> Result<PooledH3, CoreError> {
     let resolver = options.common.domain_resolver.as_ref();
     let ips = engine
         .resolve_domain(
             &options.server,
             resolver.and_then(|r| r.server_tag()),
             resolver.and_then(|r| r.strategy.as_deref()),
-            &tag,
+            tag,
             false,
         )
         .await?;
@@ -705,7 +756,7 @@ pub(super) async fn connect_client_attempt(
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(detour) = &options.common.detour {
         let leaf = engine.resolve_group_network(detour, 0, "udp")?;
         let dst = common::UdpAddr::new(options.server.clone(), options.server_port);
-        let conn = Box::pin(engine.listen_packet_leaf(&leaf, &dst, &tag, 0)).await?;
+        let conn = Box::pin(engine.listen_packet_leaf(&leaf, &dst, tag, 0)).await?;
         Arc::new(quic::quic::PacketConnSocket::new(conn, bind))
     } else {
         Arc::new(quic::quic::UdpSocketWrapper::new(Arc::new(
@@ -730,10 +781,32 @@ pub(super) async fn connect_client_attempt(
         .await
         .map_err(|e| msg(format!("masque-client connect: {e}")))?;
     let qpack = open_control_streams(&conn).await?;
-    let (send, recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| msg(format!("masque-client open stream: {e}")))?;
+    Ok(PooledH3::new(conn, qpack, endpoint))
+}
+
+/// Open one CONNECT-IP tunnel stream on a pooled HTTP/3
+/// connection. On failure the entry is handed back with a
+/// flag telling whether the failure was transport-level
+/// (connection suspect: evict) or tunnel-level (refused /
+/// no address: connection healthy, keep pooled).
+#[allow(clippy::result_large_err)] // cold path; the pooled entry moves back to the caller
+async fn connect_h3_tunnel(
+    entry: PooledH3,
+    tag: &str,
+    options: &MasqueClientOptions,
+) -> Result<(ClientConnection, PooledH3), (CoreError, PooledH3, bool)> {
+    let conn = entry.conn.clone();
+    let qpack = entry.qpack.clone();
+    let warp_enabled = options.warp.as_ref().is_some_and(|w| w.enabled);
+    let server_name = options
+        .tls
+        .as_ref()
+        .and_then(|tls| tls.server_name.clone())
+        .unwrap_or_else(|| options.server.clone());
+    let (send, recv) = match conn.open_bi().await {
+        Ok(pair) => pair,
+        Err(e) => return Err((msg(format!("masque-client open stream: {e}")), entry, true)),
+    };
     let stream_id = send.id().index() * 4;
     let mut headers: Vec<(String, String)> = vec![
         (":method".into(), "CONNECT".into()),
@@ -771,31 +844,47 @@ pub(super) async fn connect_client_attempt(
         send: Arc::new(Mutex::new(send)),
         include_context_id: options.include_context_id(),
     });
-    session
+    if let Err(e) = session
         .send
         .lock()
         .await
         .write_all(&h3_frame(FRAME_HEADERS, &qpack_encode(&headers)))
         .await
-        .map_err(|e| msg(format!("masque-client write request: {e}")))?;
+    {
+        return Err((
+            msg(format!("masque-client write request: {e}")),
+            entry,
+            true,
+        ));
+    }
     let mut reader = FrameReader {
         recv,
         buf: Vec::new(),
         qpack,
         stream_id,
     };
-    let response = tokio::time::timeout(Duration::from_secs(15), reader.read_headers())
-        .await
-        .map_err(|_| msg("masque-client: response timeout"))??;
+    let response = match tokio::time::timeout(Duration::from_secs(15), reader.read_headers()).await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => return Err((e, entry, true)),
+        Err(_) => return Err((msg("masque-client: response timeout"), entry, true)),
+    };
     let status = response
         .iter()
         .find(|(name, _)| name == ":status")
         .map(|(_, value)| value.clone())
         .unwrap_or_default();
     if status != "200" {
-        return Err(msg(format!(
-            "masque-client endpoint {tag}: unexpected status {status}"
-        )));
+        // The connection is healthy; only this tunnel was
+        // refused, so the entry returns to the pool.
+        let _ = session.send.lock().await.reset(0u32.into());
+        return Err((
+            msg(format!(
+                "masque-client endpoint {tag}: unexpected status {status}"
+            )),
+            entry,
+            false,
+        ));
     }
     // Request configured addresses (or let the server assign).
     let requested = parse_addresses(&options.address);
@@ -805,14 +894,17 @@ pub(super) async fn connect_client_attempt(
             .enumerate()
             .map(|(i, (ip, bits))| (i as u64, *ip, *bits))
             .collect();
-        session
+        if let Err(e) = session
             .write_capsules(&address_capsule(CAPSULE_ADDRESS_REQUEST, &addresses))
-            .await?;
+            .await
+        {
+            return Err((e, entry, true));
+        }
     }
     if let Some(routes) = advertised_route_ranges(&options.advertise_routes) {
-        session
-            .write_capsules(&route_capsule_ranges(&routes))
-            .await?;
+        if let Err(e) = session.write_capsules(&route_capsule_ranges(&routes)).await {
+            return Err((e, entry, true));
+        }
     }
     // Wait briefly for ADDRESS_ASSIGN when no address configured,
     // collecting any route advertisement sent alongside it.
@@ -820,8 +912,9 @@ pub(super) async fn connect_client_attempt(
     let (capsule_tx, mut capsule_rx) = mpsc::channel::<CapsuleEvent>(64);
     let (closed_tx, closed_rx) = mpsc::channel::<()>(4);
     let (inner_buffer_tx, inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let mut tasks = spawn_session_pumps(
+    let tasks = spawn_session_pumps(
         session.clone(),
+        entry.router.clone(),
         reader,
         inner_buffer_tx,
         packet_out_rx,
@@ -837,41 +930,59 @@ pub(super) async fn connect_client_attempt(
                 Ok(Some(CapsuleEvent::AddressAssign(assigned))) => {
                     addresses.extend(assigned);
                 }
-                Ok(Some(CapsuleEvent::Routes(routes))) => {
-                    initial_peer_routes = Some(routes?);
-                }
+                Ok(Some(CapsuleEvent::Routes(routes))) => match routes {
+                    Ok(routes) => initial_peer_routes = Some(routes),
+                    Err(e) => {
+                        entry.router.unregister(stream_id / 4);
+                        let _ = session.send.lock().await.reset(0u32.into());
+                        for task in tasks {
+                            task.abort();
+                        }
+                        return Err((e, entry, false));
+                    }
+                },
                 Ok(Some(_)) => {}
                 _ => break,
             }
         }
     }
     if addresses.is_empty() {
-        conn.close(0u32.into(), b"no address assigned");
+        entry.router.unregister(stream_id / 4);
+        let _ = session.send.lock().await.reset(0u32.into());
         for task in tasks {
             task.abort();
         }
-        return Err(msg(format!(
-            "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
-        )));
+        return Err((
+            msg(format!(
+                "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
+            )),
+            entry,
+            false,
+        ));
     }
-    // Keep endpoint alive with the connection.
-    tasks.push(runtime::spawn_scoped(async move {
-        let _ = conn.closed().await;
-        drop(endpoint);
-    }));
-    let close_conn = session.conn.clone();
-    Ok(ClientConnection {
-        addresses,
-        packet_tx: packet_out_tx,
-        inbound_rx: inner_buffer_rx,
-        event_rx: capsule_rx,
-        closed_rx,
-        initial_peer_routes,
-        tasks,
-        close: Some(Box::new(move || {
-            close_conn.close(0u32.into(), b"session closed");
-        })),
-    })
+    // Session teardown resets only this tunnel stream and
+    // unregisters its datagram route; the pooled connection
+    // stays up for the next reconnect.
+    let close_router = entry.router.clone();
+    let close_send = session.send.clone();
+    Ok((
+        ClientConnection {
+            addresses,
+            packet_tx: packet_out_tx,
+            inbound_rx: inner_buffer_rx,
+            event_rx: capsule_rx,
+            closed_rx,
+            initial_peer_routes,
+            tasks,
+            close: Some(Box::new(move || {
+                close_router.unregister(stream_id / 4);
+                runtime::spawn_scoped(async move {
+                    let _ = close_send.lock().await.reset(0u32.into());
+                });
+            })),
+        },
+        entry,
+    ))
 }
 
 /// HTTP/2 CONNECT-IP client (version 2; http2_connect_mode plain
@@ -881,7 +992,45 @@ pub(super) async fn connect_client_http2(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: MasqueClientOptions,
+    pool: SharedPool,
 ) -> Result<ClientConnection, CoreError> {
+    // Pooled connection first, one evict-and-redial on a
+    // transport failure (same contract as HTTP/3).
+    let mut pooled = pool.lock().await.take_h2();
+    loop {
+        let was_pooled = pooled.is_some();
+        let entry = match pooled.take() {
+            Some(entry) => entry,
+            None => dial_h2(engine.clone(), &tag, &options).await?,
+        };
+        match connect_h2_tunnel(entry, &tag, &options).await {
+            Ok((connection, entry)) => {
+                pool.lock().await.put_h2(entry);
+                return Ok(connection);
+            }
+            Err((_e, entry, true)) if was_pooled => {
+                drop(entry);
+                continue;
+            }
+            Err((e, entry, transport)) => {
+                if !transport {
+                    pool.lock().await.put_h2(entry);
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Dial a fresh HTTP/2 connection for the pool (TLS +
+/// h2 handshake); tunnel streams are opened on it by
+/// `connect_h2_tunnel`, possibly several times across
+/// reconnects.
+async fn dial_h2(
+    engine: Arc<dyn DialContext>,
+    tag: &str,
+    options: &MasqueClientOptions,
+) -> Result<PooledH2, CoreError> {
     // HTTP/2 requires TLS (official); without it the attempt
     // fails and version fallback may try HTTP/1.1 plain.
     let mut tls = options
@@ -896,7 +1045,7 @@ pub(super) async fn connect_client_http2(
         host: options.server.clone(),
         port: options.server_port,
         network: "tcp".into(),
-        inbound: tag.clone(),
+        inbound: tag.to_string(),
         meta: Default::default(),
     };
     let stream = engine
@@ -905,13 +1054,25 @@ pub(super) async fn connect_client_http2(
     let tls_stream = tls::tls::tls_wrap(stream, &tls, &options.server).await?;
     let mut builder = h2::client::Builder::new();
     apply_h2_tuning_client(&mut builder, &options.quic);
-    let (mut send_request, connection) = builder
+    let (send_request, connection) = builder
         .handshake(tls_stream)
         .await
         .map_err(|e| msg(format!("masque-client h2: {e}")))?;
     let connection_task = runtime::spawn_scoped(async move {
         let _ = connection.await;
     });
+    Ok(PooledH2::new(send_request, connection_task))
+}
+
+/// Open one CONNECT-IP tunnel stream on a pooled HTTP/2
+/// connection; failure classification matches
+/// `connect_h3_tunnel` (transport = evict, tunnel-level =
+/// keep pooled).
+async fn connect_h2_tunnel(
+    entry: PooledH2,
+    tag: &str,
+    options: &MasqueClientOptions,
+) -> Result<(ClientConnection, PooledH2), (CoreError, PooledH2, bool)> {
     let plain = options.http2_connect_mode == "plain"
         || options.protocol == "cf-connect-ip"
         || options.warp.as_ref().is_some_and(|w| w.enabled);
@@ -953,21 +1114,36 @@ pub(super) async fn connect_client_http2(
             ),
         );
     }
-    let request = request
-        .body(())
-        .map_err(|e| msg(format!("masque-client request: {e}")))?;
-    let (response, mut send_stream) = send_request
-        .send_request(request, false)
-        .map_err(|e| msg(format!("masque-client h2 send: {e}")))?;
-    let response = tokio::time::timeout(Duration::from_secs(15), response)
-        .await
-        .map_err(|_| msg("masque-client: response timeout"))?
-        .map_err(|e| msg(format!("masque-client h2 response: {e}")))?;
+    let request = match request.body(()) {
+        Ok(request) => request,
+        Err(e) => return Err((msg(format!("masque-client request: {e}")), entry, false)),
+    };
+    // A pooled connection may have died or taken GOAWAY
+    // since the last tunnel; poll_ready surfaces that
+    // before the request is written.
+    let mut send_request = entry.send_request.clone();
+    if let Err(e) = std::future::poll_fn(|cx| send_request.poll_ready(cx)).await {
+        return Err((msg(format!("masque-client h2 ready: {e}")), entry, true));
+    }
+    let (response, mut send_stream) = match send_request.send_request(request, false) {
+        Ok(pair) => pair,
+        Err(e) => return Err((msg(format!("masque-client h2 send: {e}")), entry, true)),
+    };
+    let response = match tokio::time::timeout(Duration::from_secs(15), response).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => return Err((msg(format!("masque-client h2 response: {e}")), entry, true)),
+        Err(_) => return Err((msg("masque-client: response timeout"), entry, true)),
+    };
     if response.status() != http::StatusCode::OK {
-        return Err(msg(format!(
-            "masque-client endpoint {tag}: unexpected status {}",
-            response.status()
-        )));
+        send_stream.send_reset(h2::Reason::CANCEL);
+        return Err((
+            msg(format!(
+                "masque-client endpoint {tag}: unexpected status {}",
+                response.status()
+            )),
+            entry,
+            false,
+        ));
     }
     let mut recv_stream = response.into_body();
     let include_context_id = options.include_context_id();
@@ -978,17 +1154,19 @@ pub(super) async fn connect_client_http2(
             .enumerate()
             .map(|(i, (ip, bits))| (i as u64, *ip, *bits))
             .collect();
-        send_stream
-            .send_data(
-                bytes::Bytes::from(address_capsule(CAPSULE_ADDRESS_REQUEST, &addresses)),
-                false,
-            )
-            .map_err(|e| msg(format!("masque-client capsule: {e}")))?;
+        if let Err(e) = send_stream.send_data(
+            bytes::Bytes::from(address_capsule(CAPSULE_ADDRESS_REQUEST, &addresses)),
+            false,
+        ) {
+            return Err((msg(format!("masque-client capsule: {e}")), entry, true));
+        }
     }
     if let Some(routes) = advertised_route_ranges(&options.advertise_routes) {
-        send_stream
-            .send_data(bytes::Bytes::from(route_capsule_ranges(&routes)), false)
-            .map_err(|e| msg(format!("masque-client capsule: {e}")))?;
+        if let Err(e) =
+            send_stream.send_data(bytes::Bytes::from(route_capsule_ranges(&routes)), false)
+        {
+            return Err((msg(format!("masque-client capsule: {e}")), entry, true));
+        }
     }
     let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (inner_buffer_tx, inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
@@ -1050,9 +1228,14 @@ pub(super) async fn connect_client_http2(
                 Ok(Some(CapsuleEvent::AddressAssign(assigned))) => {
                     addresses.extend(assigned);
                 }
-                Ok(Some(CapsuleEvent::Routes(routes))) => {
-                    initial_peer_routes = Some(routes?);
-                }
+                Ok(Some(CapsuleEvent::Routes(routes))) => match routes {
+                    Ok(routes) => initial_peer_routes = Some(routes),
+                    Err(e) => {
+                        outbound_task.abort();
+                        inbound_task.abort();
+                        return Err((e, entry, false));
+                    }
+                },
                 Ok(Some(_)) => {}
                 _ => break,
             }
@@ -1061,21 +1244,31 @@ pub(super) async fn connect_client_http2(
     if addresses.is_empty() {
         outbound_task.abort();
         inbound_task.abort();
-        connection_task.abort();
-        return Err(msg(format!(
-            "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
-        )));
+        return Err((
+            msg(format!(
+                "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
+            )),
+            entry,
+            false,
+        ));
     }
-    Ok(ClientConnection {
-        addresses,
-        packet_tx: packet_out_tx,
-        inbound_rx: inner_buffer_rx,
-        event_rx,
-        closed_rx,
-        initial_peer_routes,
-        tasks: vec![connection_task, outbound_task, inbound_task],
-        close: None,
-    })
+    // The connection driver task lives in the pooled
+    // entry, not in the session tasks: aborting the
+    // session pumps resets this stream and leaves the
+    // pooled connection up for the next reconnect.
+    Ok((
+        ClientConnection {
+            addresses,
+            packet_tx: packet_out_tx,
+            inbound_rx: inner_buffer_rx,
+            event_rx,
+            closed_rx,
+            initial_peer_routes,
+            tasks: vec![outbound_task, inbound_task],
+            close: None,
+        },
+        entry,
+    ))
 }
 
 /// HTTP/1.1 CONNECT-IP client (version 1): CONNECT upgrade,

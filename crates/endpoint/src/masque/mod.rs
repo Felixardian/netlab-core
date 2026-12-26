@@ -26,7 +26,13 @@
 //! is HTTP/3 above. The client keeps one inner stack across
 //! sessions: a dropped session reconnects with exponential
 //! backoff (official transport/masque pool.go) and must retain
-//! its assigned addresses. Route advertisements are enforced
+//! its assigned addresses. The HTTP/2/3 connection itself is
+//! pooled per endpoint (masque/pool.rs): a reconnect on a
+//! still-live connection opens a new CONNECT stream instead
+//! of redialing, until `connection_rotation_interval` retires
+//! it for new tunnels; HTTP datagrams are demultiplexed by
+//! quarter-stream-id so sequential tunnels never steal each
+//! other's packets. Route advertisements are enforced
 //! in both directions once received/configured (a peer that
 //! never advertises stays unrestricted, so WARP-style servers
 //! keep working), and packets dropped by that enforcement, by
@@ -70,6 +76,9 @@ pub use capsule::*;
 mod route;
 #[allow(unused_imports)]
 pub use route::*;
+mod pool;
+#[allow(unused_imports)]
+pub use pool::*;
 mod client;
 #[allow(unused_imports)]
 pub use client::*;
@@ -148,6 +157,7 @@ impl Session {
 
 fn spawn_session_pumps(
     session: Arc<Session>,
+    router: Arc<DatagramRouter>,
     mut reader: FrameReader,
     inner_in: mpsc::Sender<Vec<u8>>,
     mut packet_out: mpsc::Receiver<Vec<u8>>,
@@ -166,23 +176,20 @@ fn spawn_session_pumps(
             session_out.send_packet(&packet);
         }
     });
-    // Inbound datagrams -> inner.
-    let conn = session.conn.clone();
-    let session_capsule = session.clone();
-    let session = session.clone();
+    // Inbound datagrams -> inner, via the connection's
+    // datagram router (quarter-stream-id demux; pooled
+    // connections carry one tunnel at a time per client,
+    // but a torn-down tunnel's late datagrams must not
+    // leak into its successor).
+    let (datagram_tx, mut datagram_rx) = mpsc::channel::<Vec<u8>>(1024);
+    router.register(session.stream_id / 4, datagram_tx);
+    let session_datagram = session.clone();
     let inner_datagram = inner_in.clone();
     let closed_datagram = closed.clone();
     let datagrams = runtime::spawn_scoped(async move {
-        while let Ok(datagram) = conn.read_datagram().await {
-            let Some((quarter_stream_id, used)) = get_varint(&datagram) else {
-                continue;
-            };
-            if quarter_stream_id != session.stream_id / 4 {
-                continue;
-            }
-            let rest = &datagram[used..];
-            if session.include_context_id {
-                let Some((context_id, used)) = get_varint(rest) else {
+        while let Some(rest) = datagram_rx.recv().await {
+            if session_datagram.include_context_id {
+                let Some((context_id, used)) = get_varint(&rest) else {
                     continue;
                 };
                 if context_id != 0 {
@@ -190,12 +197,13 @@ fn spawn_session_pumps(
                 }
                 let _ = inner_datagram.send(rest[used..].to_vec()).await;
             } else {
-                let _ = inner_datagram.send(rest.to_vec()).await;
+                let _ = inner_datagram.send(rest).await;
             }
         }
         let _ = closed_datagram.try_send(());
     });
     // Capsule stream.
+    let session_capsule = session.clone();
     let capsules = runtime::spawn_scoped(async move {
         let mut pending: Vec<u8> = Vec::new();
         loop {
@@ -760,6 +768,90 @@ mod tests {
         // Next window allows again.
         assert!(limiter.allow(start + Duration::from_secs(1)));
     }
+    #[test]
+    fn pool_rotation_and_liveness_gate_reuse() {
+        let created = Instant::now();
+        // No rotation configured: reuse while alive, at
+        // any age; dead never reuses.
+        assert!(pool_reusable(
+            created,
+            created + Duration::from_secs(3600),
+            None,
+            true
+        ));
+        assert!(!pool_reusable(created, created, None, false));
+        // Zero interval means no rotation (upstream).
+        assert!(pool_reusable(
+            created,
+            created + Duration::from_secs(3600),
+            Some(Duration::ZERO),
+            true
+        ));
+        // Rotation: younger than the interval reuses, at
+        // or past it the connection takes no new tunnels.
+        let rotation = Some(Duration::from_secs(60));
+        assert!(pool_reusable(
+            created,
+            created + Duration::from_secs(59),
+            rotation,
+            true
+        ));
+        assert!(!pool_reusable(
+            created,
+            created + Duration::from_secs(60),
+            rotation,
+            true
+        ));
+        assert!(!pool_reusable(
+            created,
+            created + Duration::from_secs(61),
+            rotation,
+            true
+        ));
+    }
+
+    #[test]
+    fn datagram_router_demuxes_by_quarter_stream_id() {
+        let router = DatagramRouter::new();
+        let (tx_a, mut rx_a) = mpsc::channel::<Vec<u8>>(4);
+        let (tx_b, mut rx_b) = mpsc::channel::<Vec<u8>>(4);
+        router.register(0, tx_a);
+        router.register(1, tx_b);
+        assert_eq!(router.route_count(), 2);
+        // Quarter-stream-id varint is stripped; payload
+        // (context-id + packet) goes to the owning session
+        // only, so a successor tunnel never receives its
+        // predecessor's datagrams.
+        assert!(router.dispatch(&[1, 0, 0x45, 0x00]));
+        assert_eq!(rx_b.try_recv().unwrap(), vec![0, 0x45, 0x00]);
+        assert!(rx_a.try_recv().is_err());
+        assert!(router.dispatch(&[0, 0, 0x60]));
+        assert_eq!(rx_a.try_recv().unwrap(), vec![0, 0x60]);
+        // Unknown / torn-down stream and malformed varint
+        // are dropped, not misrouted.
+        assert!(!router.dispatch(&[7, 0, 0x45]));
+        assert!(!router.dispatch(&[]));
+        router.unregister(0);
+        assert_eq!(router.route_count(), 1);
+        assert!(!router.dispatch(&[0, 0, 0x45]));
+        // Multi-byte quarter-stream-id (stream 256 -> 64).
+        let (tx_c, mut rx_c) = mpsc::channel::<Vec<u8>>(4);
+        router.register(64, tx_c);
+        let mut datagram = Vec::new();
+        put_varint(&mut datagram, 64);
+        datagram.extend_from_slice(&[0, 0x45]);
+        assert!(router.dispatch(&datagram));
+        assert_eq!(rx_c.try_recv().unwrap(), vec![0, 0x45]);
+    }
+
+    #[tokio::test]
+    async fn empty_pool_is_a_miss() {
+        let pool = ClientPool::new(Some("1m"));
+        let mut pool = pool.lock().await;
+        assert!(pool.take_h3().is_none());
+        assert!(pool.take_h2().is_none());
+    }
+
     #[test]
     fn preferred_by_client_protocol_filter() {
         // reF1nd 347b973 preferred_by edge cases: nil/unknown
