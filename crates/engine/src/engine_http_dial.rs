@@ -139,7 +139,8 @@ impl Engine {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send>>
     {
         let (client, parts) = self.http_client(tag, kind);
-        let connect = self.http_connect_fn(&parts, target.clone(), depth);
+        let http1 = matches!(kind, OutboundKind::Http { version: 1, .. });
+        let connect = self.http_connect_fn(&parts, target.clone(), depth, http1);
         let http3 = self.http3_fn(tag, &parts, target.inbound.clone());
         let target = target.clone();
         Box::pin(async move { client.dial_tcp(&target, connect, http3).await })
@@ -162,7 +163,7 @@ impl Engine {
             inbound: inbound.to_string(),
             meta: Default::default(),
         };
-        let connect = self.http_connect_fn(&parts, target, depth);
+        let connect = self.http_connect_fn(&parts, target, depth, false);
         let http3 = self.http3_fn(tag, &parts, inbound.to_string());
         let dst = dst.clone();
         Box::pin(async move {
@@ -183,6 +184,7 @@ impl Engine {
         parts: &HttpParts,
         target: Target,
         depth: usize,
+        http1_tcp: bool,
     ) -> impl Fn(
         protocol::HttpAlpn,
     ) -> std::pin::Pin<
@@ -197,8 +199,8 @@ impl Engine {
             let fut: std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send>,
             > = Box::pin(async move {
-                let stream = engine
-                    .connect_server(
+                let connect = || {
+                    engine.connect_server(
                         &parts.server,
                         parts.server_port,
                         parts.detour.as_deref(),
@@ -206,7 +208,8 @@ impl Engine {
                         &target,
                         depth,
                     )
-                    .await?;
+                };
+                let stream = connect().await?;
                 match parts.tls.as_ref().filter(|t| t.enabled) {
                     Some(tls) => {
                         let mut tls = tls.clone();
@@ -221,6 +224,17 @@ impl Engine {
                                     tls.alpn = vec!["http/1.1".into()];
                                 }
                             }
+                        }
+                        // transport/http/client.go: only the underlying TLS dial can
+                        // be repeated. CONNECT is sent by the caller after success.
+                        if http1_tcp && alpn == protocol::HttpAlpn::H1Only {
+                            return tls::client::tls_wrap_http1(
+                                stream,
+                                &tls,
+                                &parts.server,
+                                connect,
+                            )
+                            .await;
                         }
                         tls::tls::tls_wrap(stream, &tls, &parts.server).await
                     }

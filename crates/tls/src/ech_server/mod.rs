@@ -511,6 +511,67 @@ mod tests {
         server.await.unwrap()
     }
 
+    #[cfg(feature = "boring-utls")]
+    #[tokio::test]
+    async fn chrome_ech_unusable_list_never_writes_a_plain_hello() {
+        let (key, config, mut list) = ech_key_material();
+        // Keep the valid list structure but advertise an unsupported KEM.
+        list[7..9].copy_from_slice(&0xffff_u16.to_be_bytes());
+        let mut client = ech_client_tls(config);
+        client.insecure = false;
+        client.certificate = ech_server_tls(key).certificate;
+        client.alpn = vec!["h2".into()];
+        client.utls = Some(common::UtlsOptions {
+            enabled: true,
+            fingerprint: "chrome".into(),
+        });
+        client.ech.as_mut().unwrap().config = vec![common::base64_encode(&list)];
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::tls::tls_wrap(Box::pin(io), &client, "localhost"),
+        )
+        .await
+        .expect("unsupported ECH must fail without waiting for the peer")
+        .err()
+        .expect("unsupported ECH must not downgrade");
+        assert!(
+            err.to_string().contains("UNUSABLE_ECH_CONFIG_LIST"),
+            "{err}"
+        );
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[cfg(feature = "boring-utls")]
+    #[tokio::test]
+    async fn chrome_ech_verified_round_trip_and_rejection() {
+        let (key, config, _) = ech_key_material();
+        let server = ech_server_tls(key);
+        let mut client = ech_client_tls(config);
+        client.insecure = false;
+        client.certificate = server.certificate.clone();
+        client.alpn = vec!["h2".into()];
+        client.utls = Some(common::UtlsOptions {
+            enabled: true,
+            fingerprint: "chrome".into(),
+        });
+        echo_round_trip(server.clone(), client.clone())
+            .await
+            .unwrap();
+
+        let mut wrong = client.clone();
+        wrong.server_name = Some("mismatch.test".into());
+        let err = echo_round_trip(server.clone(), wrong).await.unwrap_err();
+        assert!(err.contains("CERTIFICATE_VERIFY_FAILED"), "{err}");
+
+        let (_, stale, _) = ech_key_material();
+        client.ech.as_mut().unwrap().config = vec![stale];
+        let err = echo_round_trip(server, client).await.unwrap_err();
+        assert!(err.contains("ECH_REJECTED"), "{err}");
+        assert!(err.contains("retry_config_bytes="), "{err}");
+        assert!(!err.contains("retry_config_bytes=0"), "{err}");
+    }
+
     #[tokio::test]
     async fn ech_rejected_sends_retry_configs() {
         // Client offers ECH for a different key than the

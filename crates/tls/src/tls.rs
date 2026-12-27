@@ -9,12 +9,13 @@
 //! (chrome/edge, feature `boring-utls`), or hand-written
 //! TLS 1.3 (REALITY/Vision/other fingerprints) — and errors
 //! pre-handshake
-//! on any combination that backend cannot honor (ECH+uTLS,
+//! on any combination that backend cannot honor (ECH+Vision,
 //! max_version 1.2 on the TLS-1.3-only path, min > max, ...).
 //! There is no failure fallback, downgrade retry or backend
 //! swap; the negotiated version/ALPN/cipher are checked
 //! against the resolved config after the handshake.
-//! ECH handshake runs through rustls with our HPKE suites
+//! Verified TCP Chrome + explicit ALPN and ECH config uses boring-utls
+//! when available. Standalone ECH runs through rustls with our HPKE suites
 //! (hpke.rs, DHKEM-X25519); query-only ECH (no config/config_path)
 //! fetches the ECHConfigList from a DNS HTTPS record through the
 //! handler installed by the engine (`with_ech_config_query`,

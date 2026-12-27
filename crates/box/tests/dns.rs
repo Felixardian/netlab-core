@@ -1243,3 +1243,148 @@ async fn dns_group_https_member_recovers_from_dead_pooled_connection() {
         started.elapsed()
     );
 }
+
+// Hold one real HTTP CONNECT open while another DoH exchange queues
+// for the same pool key. Distinct names bypass DNS cache coalescing.
+async fn doh_gate_fixture() -> (Arc<Engine>, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let json = serde_json::json!({
+        "dns": {
+            "servers": [{"type":"https", "tag":"doh", "server":"127.0.0.1", "detour":"proxy"}],
+            "final":"doh", "timeout":"3s"
+        },
+        "outbounds": [
+            {"type":"direct", "tag":"direct"},
+            {"type":"http", "tag":"proxy", "server":"127.0.0.1",
+             "server_port":listener.local_addr().unwrap().port()}
+        ],
+        "route":{"final":"direct"}
+    });
+    let engine = Engine::new(option::parse(&json.to_string()).unwrap());
+    (engine, listener)
+}
+
+async fn doh_gate_query(engine: &Arc<Engine>, name: &str) -> String {
+    engine
+        .dns_exchange(&Message::query(1, name, TYPE_A), "in")
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+async fn doh_gate_connect(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        assert!(request.len() < 4096);
+        request.push(stream.read_u8().await.unwrap());
+    }
+    assert!(request.starts_with(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n"));
+    stream
+}
+
+#[tokio::test]
+async fn dns_doh_cancelled_leader_releases_queued_exchange() {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let (engine, listener) = doh_gate_fixture().await;
+        let mut leader = Box::pin(doh_gate_query(&engine, "leader.test"));
+        let mut first = tokio::select! {
+            stream = doh_gate_connect(&listener) => stream,
+            err = &mut leader => panic!("leader ended early: {err}"),
+        };
+        let mut follower = Box::pin(doh_gate_query(&engine, "next.test"));
+        // Poll to Pending before dropping the leader, without a timer race.
+        tokio::select! {
+            biased;
+            err = &mut follower => panic!("follower ended early: {err}"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(leader);
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+        let (error, ()) = tokio::join!(follower, async {
+            let mut second = doh_gate_connect(&listener).await;
+            second
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(error.contains("502"), "{error}");
+    })
+    .await
+    .expect("cancelling the leader must wake a queued request");
+}
+
+#[tokio::test]
+async fn dns_doh_cancelled_waiter_preserves_leader_and_next_waiter() {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let (engine, listener) = doh_gate_fixture().await;
+        let mut leader = Box::pin(doh_gate_query(&engine, "leader.test"));
+        let mut first = tokio::select! {
+            stream = doh_gate_connect(&listener) => stream,
+            err = &mut leader => panic!("leader ended early: {err}"),
+        };
+        let mut cancelled = Box::pin(doh_gate_query(&engine, "cancel.test"));
+        let mut survivor = Box::pin(doh_gate_query(&engine, "survive.test"));
+        tokio::select! {
+            biased;
+            err = &mut cancelled => panic!("waiter ended early: {err}"),
+            err = &mut survivor => panic!("survivor ended early: {err}"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(cancelled);
+        first
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            .await
+            .unwrap();
+        let (error, next, ()) = tokio::join!(leader, survivor, async {
+            let mut second = doh_gate_connect(&listener).await;
+            second
+                .write_all(b"HTTP/1.1 503 Unavailable\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(error.contains("502"), "{error}");
+        assert!(next.contains("503"), "{next}");
+    })
+    .await
+    .expect("a dropped waiter must not strand the next one");
+}
+
+#[tokio::test]
+async fn dns_doh_expired_waiter_does_not_start_another_dial() {
+    use std::time::Duration;
+    use tokio::time::{sleep_until, timeout, Instant};
+
+    timeout(Duration::from_secs(2), async {
+        let (engine, listener) = doh_gate_fixture().await;
+        let mut leader = Box::pin(doh_gate_query(&engine, "leader.test"));
+        let mut first = tokio::select! {
+            stream = doh_gate_connect(&listener) => stream,
+            err = &mut leader => panic!("leader ended early: {err}"),
+        };
+
+        let query = Message::query(2, "expired.test", TYPE_A);
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let ctx = singbox::dns::QueryCtx::basic("in").with_deadline(deadline);
+        let mut waiter = Box::pin(engine.dns_exchange_ctx(&query, &ctx));
+        tokio::select! {
+            biased;
+            result = &mut waiter => panic!("waiter ended early: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        // Withhold the next poll until both the timer and gate are ready.
+        sleep_until(deadline).await;
+        drop(leader);
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+        let err = waiter.await.unwrap_err().to_string();
+        assert!(err.contains("timeout"), "{err}");
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "expired waiter opened a connection"
+        );
+    })
+    .await
+    .expect("expired waiter stalled");
+}
