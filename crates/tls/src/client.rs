@@ -192,7 +192,7 @@ fn can_retry_static_ech(tls: &TlsOptions) -> bool {
         && tls
             .ech
             .as_ref()
-            .is_some_and(|e| !e.config.is_empty() || !e.config_path.is_empty())
+            .is_some_and(crate::ech_query::has_static_ech_config)
 }
 
 fn can_retry_ech(tls: &TlsOptions) -> bool {
@@ -1213,6 +1213,9 @@ mod config_cache_tests {
         assert!(!can_retry_static_ech(&tls));
         tls.ech.as_mut().unwrap().config_path = "unused".into();
         assert!(can_retry_static_ech(&tls));
+        tls.ech.as_mut().unwrap().config = vec![String::new()];
+        assert!(!can_retry_static_ech(&tls));
+        tls.ech.as_mut().unwrap().config.clear();
         tls.insecure = true;
         assert!(!can_retry_static_ech(&tls));
         tls.insecure = false;

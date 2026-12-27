@@ -670,7 +670,7 @@ pub fn resolve(
         let explicit_config = tls
             .ech
             .as_ref()
-            .is_some_and(|e| !e.config.is_empty() || !e.config_path.is_empty());
+            .is_some_and(crate::ech_query::has_static_ech_config);
         if backend != TlsBackend::BoringUtls
             || fingerprint.as_deref() != Some("chrome")
             || !explicit_config
@@ -1205,6 +1205,7 @@ mod tests {
             |t: &mut TlsOptions| t.server_name = Some("127.0.0.1".into()),
             |t: &mut TlsOptions| t.max_version = "1.2".into(),
             |t: &mut TlsOptions| t.utls.as_mut().unwrap().fingerprint = "edge".into(),
+            |t: &mut TlsOptions| t.ech.as_mut().unwrap().config = vec![String::new()],
             |t: &mut TlsOptions| t.ech.as_mut().unwrap().config_path.clear(),
             |t: &mut TlsOptions| t.certificate_sha256.push("pin".into()),
             |t: &mut TlsOptions| t.kernel_tx = true,
