@@ -656,6 +656,7 @@ async fn completed_leader_after_clear_preserves_replacement_flight() {
             .values()
             .next()
             .unwrap()
+            .sender
             .clone();
 
         upstream
@@ -669,7 +670,7 @@ async fn completed_leader_after_clear_preserves_replacement_flight() {
             .lock()
             .unwrap()
             .values()
-            .any(|s| s.same_channel(&channel)));
+            .any(|s| s.sender.same_channel(&channel)));
 
         let follower = start(13);
         tokio::select! {
