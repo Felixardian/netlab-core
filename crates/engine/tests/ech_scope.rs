@@ -39,6 +39,32 @@ fn static_ech_rejected_during_construction_for_all_declared_clients() {
     assert_eq!(error.matches("initialize outbound[").count(), 2, "{error}");
 }
 
+#[test]
+fn query_only_legacy_fields_fail_at_construction_even_when_unselected() {
+    let http = |tag: &str, ech: serde_json::Value| {
+        json!({
+            "type":"http","tag":tag,"server":"127.0.0.1","server_port":443,
+            "tls":{"enabled":true,"ech":ech}
+        })
+    };
+    let config = json!({"outbounds":[
+        {"type":"direct","tag":"default"},
+        http("implicit", json!({"enabled":true,"pq_signature_schemes_enabled":true})),
+        http("named", json!({"enabled":true,"query_server_name":NAME,"config":[],
+                             "dynamic_record_sizing_disabled":true})),
+        http("valid", json!({"enabled":true,"query_server_name":NAME,
+                             "pq_signature_schemes_enabled":false})),
+        http("disabled", json!({"enabled":false,"dynamic_record_sizing_disabled":true}))
+    ]});
+    let options = option::parse(&config.to_string()).unwrap();
+    let error = Engine::new(options).construction_error().unwrap();
+    for (index, tag) in [(1, "implicit"), (2, "named")] {
+        let expected = format!("initialize outbound[{index}] http[{tag}]: legacy ECH options");
+        assert!(error.contains(&expected), "{error}");
+    }
+    assert_eq!(error.matches("initialize outbound[").count(), 2, "{error}");
+}
+
 struct Lab {
     servers: [UdpSocket; 2],
     engine: Arc<Engine>,
