@@ -1166,6 +1166,123 @@ where
 }
 
 #[cfg(test)]
+mod h23_tests {
+    use super::*;
+    use crate::ech_query::{with_ech_config_query, EchConfigQuery};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{duplex, AsyncReadExt};
+    use tokio::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Entry {
+        Alpn,
+        Exporter,
+        Peer,
+    }
+
+    const ENTRIES: [Entry; 3] = [Entry::Alpn, Entry::Exporter, Entry::Peer];
+
+    async fn failure(entry: Entry, tls: &TlsOptions, stream: BoxStream) -> String {
+        let server = "h23.test";
+        let err = match entry {
+            Entry::Alpn => tls_wrap_alpn(stream, tls, server).await.err(),
+            Entry::Exporter => tls_wrap_exporter(stream, tls, server, b"EXPORTER-h23", 32)
+                .await
+                .err(),
+            Entry::Peer => tls_wrap_peer_certificate(stream, tls, server).await.err(),
+        };
+        err.expect("negative case must fail").to_string()
+    }
+
+    fn query_options() -> TlsOptions {
+        TlsOptions {
+            enabled: true,
+            ech: Some(common::EchOptions {
+                enabled: true,
+                ..Default::default()
+            }),
+            handshake_timeout: "20ms".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn version_errors_precede_lookup_and_handshake() {
+        let handler: EchConfigQuery = Arc::new(|_| panic!("invalid options reached DNS"));
+        for entry in ENTRIES {
+            let mut tls = query_options();
+            tls.min_version = "1.3".into();
+            tls.max_version = "1.2".into();
+            tls.engine = "apple".into();
+            tls.handshake_timeout = "bad".into();
+            let (stream, mut peer) = duplex(8192);
+            let err = with_ech_config_query(
+                handler.clone(),
+                Box::pin(failure(entry, &tls, Box::pin(stream))),
+            )
+            .await;
+            assert_eq!(
+                err, "tls: min_version 1.3 greater than max_version 1.2",
+                "{entry:?}"
+            );
+            assert_eq!(
+                peer.read_u8().await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookup_error_outlives_handshake_budget_without_writing() {
+        for entry in ENTRIES {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let handler: EchConfigQuery = Arc::new(move |name| {
+                assert_eq!(name, "h23.test");
+                count.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Err(msg("h23 lookup failed"))
+                })
+            });
+            let tls = query_options();
+            let (stream, mut peer) = duplex(8192);
+            let start = Instant::now();
+            let err =
+                with_ech_config_query(handler, Box::pin(failure(entry, &tls, Box::pin(stream))))
+                    .await;
+            assert_eq!(err, "h23 lookup failed", "{entry:?}");
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert!(start.elapsed() >= Duration::from_millis(80));
+            assert_eq!(
+                peer.read_u8().await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_peer_times_out_after_client_hello() {
+        for entry in ENTRIES {
+            for (raw, ms) in [("", 15000), ("0s", 15000), ("20ms", 20)] {
+                let tls = TlsOptions {
+                    enabled: true,
+                    handshake_timeout: raw.into(),
+                    ..Default::default()
+                };
+                let (stream, mut peer) = duplex(65536);
+                let start = Instant::now();
+                let err = failure(entry, &tls, Box::pin(stream)).await;
+                assert_eq!(err, "tls: handshake timeout", "{entry:?}");
+                assert!((Duration::from_millis(ms)..=Duration::from_millis(ms + 1))
+                    .contains(&start.elapsed()));
+                assert_eq!(peer.read_u8().await.unwrap(), 22);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod config_cache_tests {
     use super::*;
 
