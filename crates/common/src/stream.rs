@@ -533,16 +533,12 @@ fn clear_prefixes(stream: &mut BoxStream) {
 ///   completely bare pairs spliced, which real counted/
 ///   sniffed traffic never is).
 /// - Everything else (any protocol wrapper on either
-///   end, other platforms): pooled-buffer copy at 64KiB
-///   per direction (global buffer pool, bounded; instead
-///   of tokio's 8KiB default and its per-connection
-///   allocation). Each drained chunk is flushed to the
-///   destination: buffered writers (Arti's DataWriter
-///   packs partial Tor cells and only guarantees delivery
-///   after poll_flush) otherwise hold small requests
-///   indefinitely -- the tor-bootstrap Circuit-closed
-///   failure (GET never left the client, circuit timed
-///   out ~15s after a successful dial).
+///   end, other platforms): start with a pooled 64 KiB
+///   buffer per direction. Grow busy directions only.
+///   Batch ready chunks, but flush on stalls and before
+///   half-close: buffered writers (e.g. Arti's partial
+///   cells) must deliver small requests even if the
+///   sender stays open waiting for a reply.
 pub async fn relay_bidirectional(
     a: &mut BoxStream,
     b: &mut BoxStream,
@@ -565,8 +561,16 @@ pub async fn relay_bidirectional(
 /// path). Manual poll loop over the borrowed streams —
 /// same half-close/error semantics as
 /// copy_bidirectional, streams stay usable afterwards,
-/// buffers come from the bounded global pool.
+/// oversized buffers are released rather than pooled.
 async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u64, u64)> {
+    // sing/common/bufio/copy.go uses 512,000 transferred bytes
+    // as the growth threshold and a batch size of eight. Bound
+    // the Rust writer's outstanding batch by bytes as well.
+    const INITIAL: usize = 64 * 1024;
+    const GROW_AFTER: u64 = 512_000;
+    const BATCH_CHUNKS: usize = 8;
+    const BATCH_BYTES: usize = INITIAL * BATCH_CHUNKS;
+
     struct Direction {
         buf: crate::buffer_pool::PooledBuffer,
         pos: usize,
@@ -574,12 +578,15 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
         src_eof: bool,
         dst_shutdown: bool,
         needs_flush: bool,
+        unflushed: usize,
+        chunks: usize,
+        read_error: Option<std::io::Error>,
         total: u64,
     }
     impl Direction {
         fn new() -> Self {
-            let mut buf = crate::buffer_pool::acquire_buffer(64 * 1024);
-            buf.resize(64 * 1024, 0);
+            let mut buf = crate::buffer_pool::acquire_buffer(INITIAL);
+            buf.resize(INITIAL, 0);
             Direction {
                 buf,
                 pos: 0,
@@ -587,11 +594,39 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
                 src_eof: false,
                 dst_shutdown: false,
                 needs_flush: false,
+                unflushed: 0,
+                chunks: 0,
+                read_error: None,
                 total: 0,
             }
         }
         fn done(&self) -> bool {
             self.src_eof && self.pos == self.len && !self.needs_flush && self.dst_shutdown
+        }
+        // Once a flush has started, don't read or write again in
+        // this direction until the sink is ready.
+        fn flush(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+            dst: &mut BoxStream,
+        ) -> std::io::Result<bool> {
+            use std::task::Poll;
+            match dst.as_mut().poll_flush(cx) {
+                Poll::Pending => {
+                    self.needs_flush = true;
+                    Ok(false)
+                }
+                Poll::Ready(result) => {
+                    result?;
+                    self.needs_flush = false;
+                    self.unflushed = 0;
+                    self.chunks = 0;
+                    if let Some(error) = self.read_error.take() {
+                        return Err(error);
+                    }
+                    Ok(true)
+                }
+            }
         }
         /// One poll step src -> dst; Ok(true) = progress.
         fn step(
@@ -601,33 +636,49 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
             dst: &mut BoxStream,
         ) -> std::io::Result<bool> {
             use std::task::Poll;
-            // Flush before reading more: a drained chunk
-            // must reach buffered destinations (Arti cell
-            // packing) even when the source then idles.
             if self.needs_flush {
-                match dst.as_mut().poll_flush(cx) {
-                    Poll::Ready(Ok(())) => {
-                        self.needs_flush = false;
-                        return Ok(true);
-                    }
-                    Poll::Ready(Err(error)) => return Err(error),
-                    Poll::Pending => return Ok(false),
-                }
+                return self.flush(cx, dst);
             }
             if self.pos == self.len && !self.src_eof {
+                // Require a burst as well as sustained traffic. A slow
+                // source that stalls after each read keeps the small slab.
+                if self.buf.len() == INITIAL
+                    && self.len == INITIAL
+                    && self.chunks >= 2
+                    && self.total >= GROW_AFTER
+                {
+                    self.buf = crate::buffer_pool::acquire_buffer(BATCH_BYTES);
+                    self.buf.resize(BATCH_BYTES, 0);
+                }
                 self.pos = 0;
                 self.len = 0;
-                let mut read_buf = tokio::io::ReadBuf::new(&mut self.buf);
+                let limit = self.buf.len().min(BATCH_BYTES - self.unflushed);
+                let mut read_buf = tokio::io::ReadBuf::new(&mut self.buf[..limit]);
                 match src.as_mut().poll_read(cx, &mut read_buf) {
                     Poll::Ready(Ok(())) => {
                         self.len = read_buf.filled().len();
                         if self.len == 0 {
                             self.src_eof = true;
+                            self.needs_flush = self.unflushed != 0;
                         }
                         return Ok(true);
                     }
+                    Poll::Ready(Err(error)) if self.unflushed != 0 => {
+                        // Deliver previously accepted bytes before reporting
+                        // the next read's failure, as with per-chunk flush.
+                        self.read_error = Some(error);
+                        self.needs_flush = true;
+                        return Ok(true);
+                    }
                     Poll::Ready(Err(error)) => return Err(error),
-                    Poll::Pending => return Ok(false),
+                    Poll::Pending => {
+                        // The source registered our waker. A successful
+                        // flush doesn't require another immediate read.
+                        if self.unflushed != 0 {
+                            self.flush(cx, dst)?;
+                        }
+                        return Ok(false);
+                    }
                 }
             }
             if self.pos < self.len {
@@ -641,13 +692,24 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
                     Poll::Ready(Ok(n)) => {
                         self.pos += n;
                         self.total += n as u64;
+                        self.unflushed += n;
                         if self.pos == self.len {
-                            self.needs_flush = true;
+                            self.chunks += 1;
+                            self.needs_flush =
+                                self.chunks == BATCH_CHUNKS || self.unflushed == BATCH_BYTES;
                         }
                         return Ok(true);
                     }
                     Poll::Ready(Err(error)) => return Err(error),
-                    Poll::Pending => return Ok(false),
+                    Poll::Pending => {
+                        // Retain the unwritten suffix. A buffered sink may
+                        // need a flush before it can accept another write.
+                        return if self.unflushed != 0 {
+                            self.flush(cx, dst)
+                        } else {
+                            Ok(false)
+                        };
+                    }
                 }
             }
             if self.src_eof && !self.dst_shutdown {
