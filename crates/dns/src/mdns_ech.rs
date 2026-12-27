@@ -194,7 +194,7 @@ impl DnsRouter {
         resolver: Option<&common::DomainResolver>,
         inbound: &str,
     ) -> Result<Vec<u8>, CoreError> {
-        self.fetch_scoped_ech(query_name, resolver, inbound, EchOwner::Direct)
+        self.fetch_scoped_ech(query_name, resolver, inbound, EchOwner::Direct, None)
             .await
     }
 
@@ -204,6 +204,7 @@ impl DnsRouter {
         resolver: Option<&common::DomainResolver>,
         inbound: &str,
         owner: EchOwner,
+        retry: Option<tls::ech_query::EchRetrySender>,
     ) -> Result<Vec<u8>, CoreError> {
         let name = query_name.trim_end_matches('.');
         let default_resolver = self.ctx().default_domain_resolver();
@@ -259,11 +260,28 @@ impl DnsRouter {
                 .or(self.options.dns.client_subnet.as_deref())
                 .and_then(normalize_client_subnet),
         };
+        // Capture the effective E2 key under the same lock as the read.
+        // No resolver reconstruction or second lookup on rejection.
+        let bind_retry = |cache: &EchCache, expiry: Option<Instant>, seen: &[u8]| {
+            if let Some(tx) = retry {
+                let router = Arc::downgrade(self);
+                let key = key.clone();
+                let generation = cache.generation;
+                let original = seen.to_vec();
+                let _ = tx.send(Box::new(move |list| {
+                    if let Some(router) = router.upgrade() {
+                        let mut cache = router.dns_state.ech.lock().unwrap();
+                        cache.replace_rejected_ech(key, generation, expiry, &original, list);
+                    }
+                }));
+            }
+        };
         let generation = {
             let mut cache = self.dns_state.ech.lock().unwrap();
             let now = Instant::now();
             if let Some((expiry, cached)) = cache.entries.get(&key) {
                 if *expiry > now {
+                    bind_retry(&cache, Some(*expiry), cached);
                     return Ok(cached.clone());
                 }
                 cache.entries.remove(&key);
@@ -295,17 +313,17 @@ impl DnsRouter {
                     // of another same-scope miss while DNS was in flight.
                     if let Some((expiry, current)) = cache.entries.get(&key) {
                         if *expiry > now {
+                            bind_retry(&cache, Some(*expiry), current);
                             return Ok(current.clone());
                         }
                     }
                     if record.ttl > 0 {
-                        // Reap expired names of replaced configurations too.
-                        if cache.next_sweep.is_none_or(|deadline| now >= deadline) {
-                            cache.entries.retain(|_, (expiry, _)| *expiry > now);
-                            cache.next_sweep = Some(now + Duration::from_secs(60));
-                        }
+                        cache.sweep_ech(now);
                         let expiry = now + Duration::from_secs(u64::from(record.ttl));
+                        bind_retry(&cache, Some(expiry), &ech);
                         cache.entries.insert(key, (expiry, ech.clone()));
+                    } else {
+                        bind_retry(&cache, None, &ech);
                     }
                     return Ok(ech);
                 }
@@ -336,15 +354,53 @@ impl DnsRouter {
             let owner = tls::ech_query::current_ech_query_scope()
                 .map(EchOwner::Client)
                 .unwrap_or_else(|| owner.clone());
+            let retry = tls::ech_query::take_ech_retry_sender();
             let _host = host.clone();
             let resolver = resolver.clone();
             Box::pin(async move {
                 let _host = _host;
                 router
-                    .fetch_scoped_ech(&query_name, resolver.as_ref(), "", owner)
+                    .fetch_scoped_ech(&query_name, resolver.as_ref(), "", owner, retry)
                     .await
             })
         })
+    }
+}
+
+impl EchCache {
+    // Reap expired names of replaced configurations on both insertion paths.
+    fn sweep_ech(&mut self, now: Instant) {
+        if self.next_sweep.is_none_or(|deadline| now >= deadline) {
+            self.entries.retain(|_, (expiry, _)| *expiry > now);
+            self.next_sweep = Some(now + Duration::from_secs(60));
+        }
+    }
+
+    // common/tls/ech.go SetECHConfigList, constant/dns.go DefaultDNSTTL.
+    // Keep the E2 clear fence and refuse stale concurrent handshakes.
+    fn replace_rejected_ech(
+        &mut self,
+        key: EchCacheKey,
+        generation: u64,
+        expiry: Option<Instant>,
+        original: &[u8],
+        list: &[u8],
+    ) {
+        if self.generation != generation
+            || !matches!(key.owner, EchOwner::Client(_))
+            || list.is_empty()
+        {
+            return;
+        }
+        match (self.entries.get(&key), expiry) {
+            (Some((deadline, value)), Some(seen)) if *deadline == seen && value == original => {}
+            (None, None) => {} // Zero TTL: the DNS answer was never cached.
+            _ => return,
+        }
+        let now = Instant::now();
+        self.sweep_ech(now);
+        self.entries
+            .insert(key, (now + Duration::from_secs(600), list.to_vec()));
     }
 }
 
@@ -359,5 +415,90 @@ mod abort_on_drop_tests {
         drop(guard);
         let error = handle.await.unwrap_err();
         assert!(error.is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod ech_retry_tests {
+    use super::*;
+
+    fn client_key() -> EchCacheKey {
+        EchCacheKey {
+            owner: EchOwner::Client(Default::default()),
+            name: "cache.test".into(),
+            inbound: String::new(),
+            server: Some("one".into()),
+            strategy: None,
+            disable_cache: true,
+            disable_optimistic_cache: false,
+            rewrite_ttl: None,
+            timeout: None,
+            client_subnet: None,
+        }
+    }
+
+    #[test]
+    fn ech_retry_replaces_only_the_original_client_and_policy_for_600_seconds() {
+        let key = client_key();
+        let other = client_key();
+        let mut policy = key.clone();
+        policy.server = Some("two".into());
+        let mut name = key.clone();
+        name.name = "other.test".into();
+        let mut cache = EchCache::default();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for k in [&key, &other, &policy, &name] {
+            cache.entries.insert(k.clone(), (deadline, vec![1]));
+        }
+        let ttl = Duration::from_secs(600);
+        let min = Instant::now() + ttl;
+        cache.replace_rejected_ech(key.clone(), 0, Some(deadline), &[1], &[2]);
+        let max = Instant::now() + ttl;
+        let (expiry, list) = &cache.entries[&key];
+        assert!((min..=max).contains(expiry));
+        assert_eq!(list, &[2]);
+        for k in [&other, &policy, &name] {
+            assert_eq!(cache.entries[k], (deadline, vec![1]));
+        }
+    }
+
+    #[test]
+    fn ech_retry_cannot_restore_cleared_or_overwrite_newer_entries() {
+        let mut cache = EchCache {
+            generation: 1,
+            ..Default::default()
+        };
+        let key = client_key();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        cache.replace_rejected_ech(key.clone(), 0, None, &[1], &[2]);
+        cache.replace_rejected_ech(key.clone(), 1, Some(deadline), &[1], &[2]);
+        assert!(cache.entries.is_empty());
+        cache.entries.insert(key.clone(), (deadline, vec![1]));
+        for (generation, expiry, original) in [
+            (0, Some(deadline), 1),
+            (1, Some(deadline + Duration::from_secs(1)), 1),
+            (1, Some(deadline), 3),
+            (1, None, 1),
+        ] {
+            cache.replace_rejected_ech(key.clone(), generation, expiry, &[original], &[2]);
+            assert_eq!(cache.entries[&key], (deadline, vec![1]));
+        }
+    }
+
+    #[test]
+    fn ech_retry_zero_ttl_needs_a_client_and_first_update_wins() {
+        let mut cache = EchCache::default();
+        let key = client_key();
+        for owner in [EchOwner::Direct, EchOwner::Outbound("one".into())] {
+            let mut unscoped = key.clone();
+            unscoped.owner = owner;
+            cache.replace_rejected_ech(unscoped, 0, None, &[1], &[2]);
+        }
+        cache.replace_rejected_ech(key.clone(), 0, None, &[1], &[]);
+        assert!(cache.entries.is_empty());
+        cache.replace_rejected_ech(key.clone(), 0, None, &[1], &[2]);
+        cache.replace_rejected_ech(key.clone(), 0, None, &[1], &[3]);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries[&key].1, [2]);
     }
 }

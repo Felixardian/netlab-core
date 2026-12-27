@@ -320,7 +320,9 @@ pub(crate) enum VerifierMode {
     },
     Roots {
         roots_der: Arc<Vec<Vec<u8>>>,
-        verify_name: String,
+        // None only for a strict ECH dial: rustls supplies public_name
+        // on rejection and the original server name on acceptance.
+        verify_name: Option<String>,
     },
 }
 
@@ -339,7 +341,7 @@ impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
         &self,
         ee: &rustls::pki_types::CertificateDer<'_>,
         intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
+        server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
@@ -358,8 +360,16 @@ impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
                 roots_der,
                 verify_name,
             } => {
+                let name;
+                let verify_name = match verify_name {
+                    Some(name) => name.as_str(),
+                    None => {
+                        name = server_name.to_str();
+                        name.as_ref()
+                    }
+                };
                 let fake = TlsOptions {
-                    server_name: Some(verify_name.clone()),
+                    server_name: Some(verify_name.to_owned()),
                     ..Default::default()
                 };
                 crate::tls13::verify_chain(&fake, verify_name, &certs, roots_der)

@@ -161,7 +161,12 @@ pub fn tls_backend_capabilities() -> [TlsBackendCapability; 3] {
             server: false,
             feature: Some("boring-utls"),
             available: cfg!(feature = "boring-utls"),
-            excludes: &["ech", "reality", "vision splice", "TLS 1.0/1.1"],
+            excludes: &[
+                "ech outside verified TCP chrome with explicit config and ALPN",
+                "reality",
+                "vision splice",
+                "TLS 1.0/1.1",
+            ],
         },
     ]
 }
@@ -173,6 +178,103 @@ pub async fn tls_wrap(
     server: &str,
 ) -> Result<BoxStream, CoreError> {
     Ok(tls_wrap_alpn(stream, tls, server).await?.0)
+}
+
+// Per-dial snapshot for static or already resolved ECH. Never change
+// a shared rustls config or its certificate name-selection policy.
+struct StaticEchDial {
+    roots: Arc<Vec<Vec<u8>>>,
+    retry: Option<Vec<u8>>,
+}
+
+fn can_retry_static_ech(tls: &TlsOptions) -> bool {
+    can_retry_ech(tls)
+        && tls
+            .ech
+            .as_ref()
+            .is_some_and(|e| !e.config.is_empty() || !e.config_path.is_empty())
+}
+
+fn can_retry_ech(tls: &TlsOptions) -> bool {
+    tls.ech.as_ref().is_some_and(|e| e.enabled)
+        && !tls.insecure
+        && !tls.disable_sni
+        && tls.certificate_server_name.is_empty()
+        && tls.certificate_pin_sha256.is_empty()
+        && tls.certificate_sha256.is_empty()
+        && tls.certificate_public_key_sha256.is_empty()
+        && tls.client_certificate.is_empty()
+        && tls.client_certificate_path.is_empty()
+        && tls.client_key.is_empty()
+        && tls.client_key_path.is_empty()
+        && !tls.utls.as_ref().is_some_and(|u| u.enabled)
+        && !tls.reality.as_ref().is_some_and(|r| r.enabled)
+}
+
+fn ech_retry_list(err: &std::io::Error) -> Option<Vec<u8>> {
+    use rustls::internal::msgs::codec::Codec;
+    let rustls::Error::PeerIncompatible(
+        rustls::PeerIncompatible::ServerRejectedEncryptedClientHello(Some(configs)),
+    ) = err.get_ref()?.downcast_ref::<rustls::Error>()?
+    else {
+        return None;
+    };
+    // rustls emits this after CertificateVerify and Finished. Codec
+    // includes the outer uint16 vector length required by EchConfig.
+    (!configs.is_empty()).then(|| configs.get_encoding())
+}
+
+/// common/tls/client.go defaultDialer.DialTLSContext, limited to the
+/// HTTP/1 TCP dialer with ECH and normal certificate validation.
+pub async fn tls_wrap_http1<F>(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+    redial: impl FnOnce() -> F,
+) -> Result<BoxStream, CoreError>
+where
+    F: std::future::Future<Output = Result<BoxStream, CoreError>>,
+{
+    let mut update = None;
+    let resolved = if can_retry_static_ech(tls) {
+        None
+    } else if can_retry_ech(tls) {
+        // Preserve capability checks before DNS. Freeze this one lookup
+        // for both sockets, including when its DNS TTL is zero.
+        crate::tls_dispatch::resolve(
+            tls,
+            server,
+            &crate::tls_dispatch::ResolveContext::tcp(common::current_vision_splice().is_some()),
+        )?;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let options = crate::ech_query::resolve_ech_query_inner(tls, server, Some(tx)).await?;
+        update = rx.try_recv().ok();
+        options
+    } else {
+        return tls_wrap(stream, tls, server).await;
+    };
+    let tls = resolved.as_ref().unwrap_or(tls);
+    let mut dial = StaticEchDial {
+        roots: effective_roots(tls)?,
+        retry: None,
+    };
+    let fd = common::box_stream_raw_fd(&stream);
+    match tls_wrap_alpn_inner(stream, tls, server, Some(&mut dial)).await {
+        Ok((stream, _)) => return Ok(common::preserve_raw_fd(stream, fd)),
+        Err(err) if dial.retry.is_none() => return Err(err),
+        Err(_) => {}
+    }
+    // common/tls/client.go sets the list on the clone before redial.
+    // Only the first authenticated nonempty rejection reaches this point.
+    if let (Some(update), Some(list)) = (update, dial.retry.as_deref()) {
+        update(list);
+    }
+    // A new socket, same caller/cancellation scope and handshake budget
+    // per attempt. No recursion, plaintext fallback or HTTP request replay.
+    let stream = redial().await?;
+    let fd = common::box_stream_raw_fd(&stream);
+    let (stream, _) = tls_wrap_alpn_inner(stream, tls, server, Some(&mut dial)).await?;
+    Ok(common::preserve_raw_fd(stream, fd))
 }
 
 /// Like `tls_wrap`, also returning the negotiated ALPN protocol
@@ -188,7 +290,7 @@ pub async fn tls_wrap_alpn(
     server: &str,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
-    let (stream, rest) = tls_wrap_alpn_inner(stream, tls, server).await?;
+    let (stream, rest) = tls_wrap_alpn_inner(stream, tls, server, None).await?;
     Ok((common::preserve_raw_fd(stream, underlay_fd), rest))
 }
 
@@ -196,6 +298,7 @@ async fn tls_wrap_alpn_inner(
     stream: BoxStream,
     tls: &TlsOptions,
     server: &str,
+    static_ech: Option<&mut StaticEchDial>,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     // Capability resolution first: unsupported combinations
     // (including an explicit TLS 1.0/1.1 bound) error before
@@ -246,7 +349,7 @@ async fn tls_wrap_alpn_inner(
             }
             crate::tls_dispatch::TlsBackend::Rustls => {
                 let (stream, _alpn, _exported, negotiated, _peer_certificate) =
-                    rustls_wrap_exporter(stream, tls, server, None).await?;
+                    rustls_wrap_exporter(stream, tls, server, None, static_ech).await?;
                 (stream, negotiated)
             }
         };
@@ -632,7 +735,7 @@ fn tls_client_config_entry(
             return Ok((*config).clone());
         }
     }
-    let config = tls_client_config_build(tls, server, force_versions, entry)?;
+    let config = tls_client_config_build(tls, server, force_versions, entry, None)?;
     if let Some(key) = key {
         bounded_cache_put(cache, key, Arc::new(config.clone()), 64);
     }
@@ -644,6 +747,7 @@ fn tls_client_config_build(
     server: &str,
     force_versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
     entry: crate::tls_dispatch::EntryKind,
+    static_ech: Option<&StaticEchDial>,
 ) -> Result<rustls::ClientConfig, CoreError> {
     // Unified resolution for the synchronous config entry
     // (QUIC / raw handshake / API): fingerprint, REALITY,
@@ -664,7 +768,10 @@ fn tls_client_config_build(
         context.backend_preference = Some(crate::tls_dispatch::TlsBackend::Rustls);
     }
     let resolved = crate::tls_dispatch::resolve(tls, server, &context)?;
-    let ech_list = ech_config_list(tls)?;
+    let ech_list = match static_ech.and_then(|dial| dial.retry.as_ref()) {
+        Some(list) => Some(list.clone()),
+        None => ech_config_list(tls)?,
+    };
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !tls.cipher_suites.is_empty() {
         provider.cipher_suites = rustls_cipher_suites(&tls.cipher_suites)?;
@@ -694,8 +801,7 @@ fn tls_client_config_build(
         // resolver has already enforced ECH => TLS 1.3 only
         // (max_version < 1.3 errors pre-handshake) and the
         // negotiated version is checked after the handshake.
-        // ECH+uTLS errors in the resolver (no backend honors
-        // both) instead of losing the fingerprint shape.
+        // ECH+uTLS is never routed through this rustls config path.
         Some(der) => {
             let ech_config = rustls::client::EchConfig::new(
                 rustls::pki_types::EchConfigListBytes::from(der.as_slice()),
@@ -729,8 +835,11 @@ fn tls_client_config_build(
         VerifierMode::Insecure
     } else {
         VerifierMode::Roots {
-            roots_der: effective_roots(tls)?,
-            verify_name,
+            roots_der: match static_ech {
+                Some(dial) => dial.roots.clone(),
+                None => effective_roots(tls)?,
+            },
+            verify_name: static_ech.is_none().then_some(verify_name),
         }
     };
     let builder = builder
@@ -806,6 +915,7 @@ async fn rustls_wrap_exporter(
     tls: &TlsOptions,
     server: &str,
     exporter: Option<(&[u8], usize)>,
+    static_ech: Option<&mut StaticEchDial>,
 ) -> Result<
     (
         BoxStream,
@@ -816,13 +926,24 @@ async fn rustls_wrap_exporter(
     ),
     CoreError,
 > {
-    let config = tls_client_config_entry(tls, server, None, crate::tls_dispatch::EntryKind::Tcp)?;
+    let entry = crate::tls_dispatch::EntryKind::Tcp;
+    let config = match static_ech.as_deref() {
+        Some(dial) => tls_client_config_build(tls, server, None, entry, Some(dial))?,
+        None => tls_client_config_entry(tls, server, None, entry)?,
+    };
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = tls_server_name(tls, server)?;
-    let tls_stream = connector
-        .connect(name, stream)
-        .await
-        .map_err(|e| msg(format!("tls handshake: {e}")))?;
+    let tls_stream = connector.connect(name, stream).await.map_err(|e| {
+        if let Some(dial) = static_ech {
+            if let Some(list) = ech_retry_list(&e) {
+                if dial.retry.is_none() {
+                    dial.retry = Some(list);
+                }
+                return msg("tls handshake: ECH rejected with retry configs");
+            }
+        }
+        msg(format!("tls handshake: {e}"))
+    })?;
     let session = tls_stream.get_ref().1;
     let negotiated = crate::tls_dispatch::NegotiatedTls {
         version: session
@@ -913,7 +1034,7 @@ async fn tls_wrap_exporter_inner(
     let stream = maybe_spoof(maybe_fragment(stream, tls)?, Some(tls))?;
     let handshake = async {
         let (stream, _alpn, exported, negotiated, _peer_certificate) =
-            rustls_wrap_exporter(stream, tls, server, Some((label, length))).await?;
+            rustls_wrap_exporter(stream, tls, server, Some((label, length)), None).await?;
         resolved.validate_handshake_result(&negotiated)?;
         Ok((stream, exported))
     };
@@ -952,7 +1073,7 @@ pub async fn tls_wrap_peer_certificate(
     let stream = maybe_spoof(maybe_fragment(stream, tls)?, Some(tls))?;
     let handshake = async {
         let (stream, _alpn, _exported, negotiated, peer_certificate) =
-            rustls_wrap_exporter(stream, tls, server, None).await?;
+            rustls_wrap_exporter(stream, tls, server, None, None).await?;
         resolved.validate_handshake_result(&negotiated)?;
         let peer_certificate =
             peer_certificate.ok_or_else(|| msg("tls: peer presented no certificate"))?;
@@ -1029,6 +1150,78 @@ where
 #[cfg(test)]
 mod config_cache_tests {
     use super::*;
+
+    #[test]
+    fn static_ech_requires_a_typed_nonempty_rejection() {
+        use rustls::PeerIncompatible::ServerRejectedEncryptedClientHello as Rejected;
+        use std::io::{Error, ErrorKind};
+        for configs in [None, Some(vec![])] {
+            let error = Error::new(
+                ErrorKind::InvalidData,
+                rustls::Error::PeerIncompatible(Rejected(configs)),
+            );
+            assert!(ech_retry_list(&error).is_none());
+        }
+        let text = Error::new(ErrorKind::InvalidData, "ServerRejectedEncryptedClientHello");
+        assert!(ech_retry_list(&text).is_none());
+    }
+
+    #[test]
+    fn dynamic_ech_only_with_standard_verification() {
+        let tls = TlsOptions {
+            enabled: true,
+            ech: Some(common::EchOptions {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(can_retry_ech(&tls));
+        assert!(!can_retry_static_ech(&tls));
+        let variations: [fn(&mut TlsOptions); 13] = [
+            |t| t.ech.as_mut().unwrap().enabled = false,
+            |t| t.disable_sni = true,
+            |t| t.insecure = true,
+            |t| t.certificate_server_name = "override.test".into(),
+            |t| t.certificate_pin_sha256 = "unused".into(),
+            |t| t.certificate_sha256.push(String::new()),
+            |t| t.certificate_public_key_sha256.push(String::new()),
+            |t| t.client_certificate.push(String::new()),
+            |t| t.client_certificate_path = "unused".into(),
+            |t| t.client_key.push(String::new()),
+            |t| t.client_key_path = "unused".into(),
+            |t| t.utls.get_or_insert_with(Default::default).enabled = true,
+            |t| t.reality.get_or_insert_with(Default::default).enabled = true,
+        ];
+        for change in variations {
+            let mut other = tls.clone();
+            change(&mut other);
+            assert!(!can_retry_ech(&other));
+        }
+    }
+
+    #[test]
+    fn static_ech_excludes_query_only_and_nonstandard_verification() {
+        let mut tls = TlsOptions {
+            enabled: true,
+            ech: Some(common::EchOptions {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!can_retry_static_ech(&tls));
+        tls.ech.as_mut().unwrap().config_path = "unused".into();
+        assert!(can_retry_static_ech(&tls));
+        tls.insecure = true;
+        assert!(!can_retry_static_ech(&tls));
+        tls.insecure = false;
+        tls.certificate_server_name = "override.test".into();
+        assert!(!can_retry_static_ech(&tls));
+        tls.certificate_server_name.clear();
+        tls.certificate_public_key_sha256.push(String::new());
+        assert!(!can_retry_static_ech(&tls));
+    }
 
     /// Custom roots from `certificate_path` are read once:
     /// replacing the file with garbage of the same length

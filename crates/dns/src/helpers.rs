@@ -212,7 +212,7 @@ impl DnsRouter {
             Box::pin(async move {
                 let _host = _host;
                 router
-                    .fetch_scoped_ech(&query_name, resolver.as_ref(), "", owner)
+                    .fetch_scoped_ech(&query_name, resolver.as_ref(), "", owner, None)
                     .await
             })
         })

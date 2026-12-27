@@ -21,15 +21,30 @@ pub type EchConfigQuery = Arc<
         + Sync,
 >;
 
+/// A single dial may offer its authenticated replacement list to the
+/// exact cache entry that supplied the original HTTPS record.
+pub type EchRetryUpdate = Box<dyn FnOnce(&[u8]) + Send + Sync>;
+pub type EchRetrySender = tokio::sync::oneshot::Sender<EchRetryUpdate>;
+
 tokio::task_local! {
     static ECH_CONFIG_QUERY: EchConfigQuery;
     static ECH_QUERY_SCOPE: common::tls_options::EchQueryScope;
+    static ECH_RETRY_SENDER: std::cell::Cell<Option<EchRetrySender>>;
 }
 
 /// Capture the configuration when constructing the lookup future. Its
 /// identity must not leak to nested DNS or detour work while awaiting it.
 pub fn current_ech_query_scope() -> Option<common::tls_options::EchQueryScope> {
     ECH_QUERY_SCOPE.try_with(Clone::clone).ok()
+}
+
+/// Only the outbound handler can take this while constructing its
+/// lookup. Never install it across an await or nested DNS transport.
+pub fn take_ech_retry_sender() -> Option<EchRetrySender> {
+    ECH_RETRY_SENDER
+        .try_with(std::cell::Cell::take)
+        .ok()
+        .flatten()
 }
 
 /// Run `future` with `query` as the ECH DNS-HTTPS lookup handler.
@@ -84,6 +99,14 @@ pub async fn resolve_ech_query(
     tls: &TlsOptions,
     server: &str,
 ) -> Result<Option<TlsOptions>, CoreError> {
+    resolve_ech_query_inner(tls, server, None).await
+}
+
+pub(crate) async fn resolve_ech_query_inner(
+    tls: &TlsOptions,
+    server: &str,
+    retry: Option<EchRetrySender>,
+) -> Result<Option<TlsOptions>, CoreError> {
     ech_legacy_check(tls)?;
     let Some((ech, query_name)) = ech_query_name(tls, server) else {
         return Ok(None);
@@ -93,8 +116,9 @@ pub async fn resolve_ech_query(
             "fetch ECH config list for {query_name}: ECH config query requires `domain_resolver` or `route.default_domain_resolver` (no DNS query handler in this dial context; provide ech.config/config_path)"
         ))
     })?;
-    let lookup =
-        ECH_QUERY_SCOPE.sync_scope(ech.query_scope.clone(), || handler(query_name.clone()));
+    let lookup = ECH_QUERY_SCOPE.sync_scope(ech.query_scope.clone(), || {
+        ECH_RETRY_SENDER.sync_scope(std::cell::Cell::new(retry), || handler(query_name.clone()))
+    });
     let der = lookup.await?;
     crate::tls13::parse_ech_config_list(&der)
         .map_err(|e| msg(format!("fetch ECH config list for {query_name}: {e}")))?;
@@ -135,5 +159,48 @@ pub(crate) fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreE
             "tls ech: query-only ECH (query_server_name={}) is not supported on the synchronous QUIC config path; provide ech.config/config_path",
             ech.query_server_name
         )))
+    }
+}
+
+#[cfg(test)]
+mod ech_retry_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ech_retry_sender_is_single_use_and_never_visible_while_awaiting_dns() {
+        let tls = TlsOptions {
+            enabled: true,
+            ech: Some(common::EchOptions {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let scope = tls.ech.as_ref().unwrap().query_scope.clone();
+        let handler: EchConfigQuery = Arc::new(move |name| {
+            assert_eq!(name, "inner.test");
+            assert_eq!(current_ech_query_scope().as_ref(), Some(&scope));
+            let sender = take_ech_retry_sender();
+            assert!(take_ech_retry_sender().is_none());
+            Box::pin(async move {
+                assert!(current_ech_query_scope().is_none());
+                assert!(take_ech_retry_sender().is_none());
+                if let Some(sender) = sender {
+                    assert!(sender.send(Box::new(|_| {})).is_ok());
+                }
+                Err(msg("lookup stopped"))
+            })
+        });
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let lookup = resolve_ech_query_inner(&tls, "inner.test", Some(tx));
+        assert!(with_ech_config_query(handler.clone(), Box::pin(lookup))
+            .await
+            .is_err());
+        assert!(rx.try_recv().is_ok());
+        let ordinary = resolve_ech_query(&tls, "inner.test");
+        assert!(with_ech_config_query(handler, Box::pin(ordinary))
+            .await
+            .is_err());
+        assert!(take_ech_retry_sender().is_none());
     }
 }

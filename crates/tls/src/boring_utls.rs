@@ -11,11 +11,10 @@
 //! this path is taken only for utls enabled + a
 //! boring-conclusion parrot (chrome family / edge / qq /
 //! random-when-chrome) + no Vision splice + no REALITY +
-//! no ECH + no custom roots/pins/client-cert/cipher_suites/
-//! kernel TLS. Everything else keeps the hand-written
-//! catalogue shape (which expresses these parrots too), so
-//! enabling the feature never silently drops a configured
-//! field.
+//! no pins/client-cert/cipher_suites/kernel TLS. Real ECH
+//! requires verified TCP chrome, explicit ECH config and ALPN,
+//! and DNS SNI. Only this path accepts replacement custom
+//! roots. Unsupported ECH combinations fail closed.
 //!
 //! Why stock boring cannot do REALITY (research conclusion,
 //! Phase0 scope): REALITY needs (1) the ClientHello session_id
@@ -355,6 +354,21 @@ fn build_connector(
     let apply = |what: &str, result: Result<(), boring::error::ErrorStack>| {
         result.map_err(|e| msg(format!("boring utls: {what}: {e}")))
     };
+    if tls.ech.as_ref().is_some_and(|e| e.enabled) {
+        // beta.6 common/tls/utls_client.go builds a new pool. Adding roots
+        // to the connector's default store would also trust system CAs.
+        if let Some(roots) = crate::verify::custom_roots_arc(tls)? {
+            use boring::x509::{store::X509StoreBuilder, X509};
+            let mut store = X509StoreBuilder::new()
+                .map_err(|e| msg(format!("boring utls: ECH root store: {e}")))?;
+            for der in roots.iter() {
+                let cert = X509::from_der(der)
+                    .map_err(|e| msg(format!("boring utls: ECH root certificate: {e}")))?;
+                apply("ECH root store", store.add_cert(cert))?;
+            }
+            builder.set_cert_store(store.build());
+        }
+    }
     // Cipher list: catalogue TLS<=1.2 suites in order
     // (TLS 1.3 suites are fixed by BoringSSL in catalogue
     // order for these parrots). An unmappable suite is an
@@ -521,9 +535,16 @@ fn build_connector(
             _ => {}
         }
     });
-    // Otherwise SslConnector::builder defaults stand: PEER
-    // verification against the default verify paths.
+    // Otherwise keep PEER verification with the selected root store.
     Ok(builder.build())
+}
+
+// tokio-boring exposes a typed error source only for Debug streams. Never
+// format the stream, captured hello, buffers or secrets in diagnostics.
+impl std::fmt::Debug for RecordIo<BoxStream> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecordIo")
+    }
 }
 
 /// BoringSSL uTLS dial over an already-connected stream.
@@ -577,7 +598,17 @@ async fn dial_boring_parrot(
     config
         .verify_param_mut()
         .set_time(runtime::unix_now_secs() as i64);
-    if parrot_has(parrot, |ext| {
+    let ech = crate::ech_query::ech_config_list(tls)?;
+    if let Some(list) = &ech {
+        use foreign_types::ForeignTypeRef as _;
+        // SSL_set1_ech_config_list alone allows a valid but unsupported list
+        // to send the inner name in cleartext. Require selection before I/O.
+        // SAFETY: the owned SSL is live and uniquely configured before connect.
+        unsafe { boring_sys::SSL_set_reject_unusable_ech_config(config.as_ptr(), 1) };
+        config
+            .set_ech_config_list(list)
+            .map_err(|e| msg(format!("boring utls: ECH config: {e}")))?;
+    } else if parrot_has(parrot, |ext| {
         matches!(ext, CatalogExtension::GreaseEch { .. })
     }) {
         // GREASE ECH extension, as catalogued for this
@@ -596,7 +627,32 @@ async fn dial_boring_parrot(
     let stream = RecordIo::new(stream).with_hello_hook(capture_hook(hello.clone()));
     let tls_stream = tokio_boring::connect(config, name, stream)
         .await
-        .map_err(|e| msg(format!("boring utls handshake: {e}")))?;
+        .map_err(|e| {
+            // Only an authenticated ECH rejection permits reading retry configs.
+            // Report the length without logging material or redialing (E3).
+            if ech.is_some()
+                && std::error::Error::source(&e)
+                    .and_then(|source| source.downcast_ref::<boring::ssl::Error>())
+                    .and_then(|error| error.ssl_error())
+                    .is_some_and(|stack| {
+                        stack.errors().iter().any(|error| {
+                            error.library_reason(boring_sys::ERR_LIB_SSL)
+                                == Some(boring_sys::SSL_R_ECH_REJECTED)
+                        })
+                    })
+            {
+                if let Some(ssl) = e.ssl() {
+                    let len = ssl.get_ech_retry_configs().map_or(0, <[u8]>::len);
+                    return msg(format!(
+                        "boring utls handshake: {e} (retry_config_bytes={len})"
+                    ));
+                }
+            }
+            msg(format!("boring utls handshake: {e}"))
+        })?;
+    if ech.is_some() && !tls_stream.ssl().ech_accepted() {
+        return Err(msg("boring utls: server did not accept ECH"));
+    }
     let negotiated = crate::tls_dispatch::NegotiatedTls {
         version: match tls_stream.ssl().version_str() {
             "TLSv1.3" => crate::tls_dispatch::TlsVersion::V13,

@@ -413,8 +413,9 @@ fn boring_eligible(tls: &TlsOptions) -> bool {
         && !tls.kernel_rx
         && crate::cert_store::current_certificate_store()
             .is_none_or(|store| store.is_plain_system())
-        && tls.certificate.is_empty()
-        && tls.certificate_path.is_empty()
+        // Only the strict ECH path installs a replacement per-outbound CA pool.
+        && (tls.ech.as_ref().is_some_and(|e| e.enabled)
+            || (tls.certificate.is_empty() && tls.certificate_path.is_empty()))
         && tls.certificate_sha256.is_empty()
         && tls.certificate_public_key_sha256.is_empty()
         && tls.certificate_pin_sha256.is_empty()
@@ -604,15 +605,6 @@ pub fn resolve(
                 );
             }
         }
-        // No backend here does fingerprint-shaped ECH or
-        // Vision/ECH; losing the fingerprint silently (the old
-        // dispatch) is exactly what this layer forbids.
-        if utls {
-            problems.push(
-                "ech with utls fingerprint (no backend honors both; fingerprint would be lost)"
-                    .into(),
-            );
-        }
         if vision {
             problems.push("ech with vision splice (no backend honors both)".into());
         }
@@ -666,6 +658,34 @@ pub fn resolve(
     } else {
         TlsBackend::Rustls
     };
+    // common/tls/utls_client.go + ech.go. Only the tested Chrome TCP profile
+    // can preserve both identities and verification. With no explicit ALPN,
+    // beta.6 can send a different inner list from BoringSSL's catalogue list.
+    if ech && utls {
+        let name = tls
+            .server_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(server);
+        let explicit_config = tls
+            .ech
+            .as_ref()
+            .is_some_and(|e| !e.config.is_empty() || !e.config_path.is_empty());
+        if backend != TlsBackend::BoringUtls
+            || fingerprint.as_deref() != Some("chrome")
+            || !explicit_config
+            || tls.alpn.is_empty()
+            || tls.disable_sni
+            || !tls.spoof.is_empty()
+            || tls.insecure
+            || rustls::pki_types::DnsName::try_from(name).is_err()
+            || name.parse::<std::net::IpAddr>().is_ok()
+        {
+            problems.push(
+                "ech with utls fingerprint requires eligible boring-utls TCP chrome, explicit ECH config and ALPN, DNS SNI and certificate verification".into(),
+            );
+        }
+    }
     let backend = if let Some(preference) = context.backend_preference {
         if preference != backend {
             problems.push(format!(
@@ -1155,6 +1175,44 @@ mod tests {
         });
         let err = resolve_tcp(&options).unwrap_err().to_string();
         assert!(err.contains("ech with utls fingerprint"), "{err}");
+    }
+
+    #[test]
+    fn ech_chrome_requires_a_single_verified_tcp_backend() {
+        let mut options = utls("chrome");
+        options.alpn = vec!["h2".into()];
+        options.ech = Some(EchOptions {
+            enabled: true,
+            config_path: "preflight-only.pem".into(),
+            ..Default::default()
+        });
+        let result = resolve_tcp(&options);
+        if cfg!(feature = "boring-utls") {
+            let resolved = result.unwrap();
+            assert_eq!(resolved.backend, TlsBackend::BoringUtls);
+            assert_eq!(resolved.parrot, Some("chrome_133"));
+            assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+            assert_eq!(resolved.verify_policy, VerifyPolicy::Roots);
+            assert!(resolved.ech);
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(resolve(&options, "example.com", &ResolveContext::tcp(true)).is_err());
+        for change in [
+            |t: &mut TlsOptions| t.insecure = true,
+            |t: &mut TlsOptions| t.disable_sni = true,
+            |t: &mut TlsOptions| t.alpn.clear(),
+            |t: &mut TlsOptions| t.server_name = Some("127.0.0.1".into()),
+            |t: &mut TlsOptions| t.max_version = "1.2".into(),
+            |t: &mut TlsOptions| t.utls.as_mut().unwrap().fingerprint = "edge".into(),
+            |t: &mut TlsOptions| t.ech.as_mut().unwrap().config_path.clear(),
+            |t: &mut TlsOptions| t.certificate_sha256.push("pin".into()),
+            |t: &mut TlsOptions| t.kernel_tx = true,
+        ] {
+            let mut invalid = options.clone();
+            change(&mut invalid);
+            assert!(resolve_tcp(&invalid).is_err());
+        }
     }
 
     #[test]

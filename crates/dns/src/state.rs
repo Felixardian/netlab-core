@@ -89,7 +89,7 @@ pub(crate) enum EchOwner {
     Direct,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct EchCacheKey {
     pub owner: EchOwner,
     pub name: String,

@@ -886,6 +886,28 @@ mod upgrade_request_tests {
         assert!(grpc_unframe(&mut pending).is_err());
     }
 
+    #[test]
+    fn grpc_unframe_consumes_only_a_complete_frame_even_on_parse_error() {
+        let mut pending = grpc_frame(b"first").to_vec();
+        let last = pending.pop().unwrap();
+        let partial = pending.clone();
+        assert_eq!(grpc_unframe(&mut pending).unwrap(), None);
+        assert_eq!(pending, partial);
+
+        pending.push(last);
+        // A complete message with a truncated length-delimited field.
+        let malformed = [0, 0, 0, 0, 3, 0x0a, 2, 1];
+        pending.extend_from_slice(&malformed);
+        let next = grpc_frame(b"next");
+        pending.extend_from_slice(&next);
+        assert_eq!(grpc_unframe(&mut pending).unwrap(), Some(b"first".to_vec()));
+        assert_eq!(&pending[..malformed.len()], &malformed);
+        assert!(grpc_unframe(&mut pending).is_err());
+        assert_eq!(pending.as_slice(), &next[..]);
+        assert_eq!(grpc_unframe(&mut pending).unwrap(), Some(b"next".to_vec()));
+        assert!(pending.is_empty());
+    }
+
     #[tokio::test]
     async fn ws_early_data_appends_to_path_by_default() {
         // Official: empty early_data_header_name appends the

@@ -179,7 +179,10 @@ pub fn grpc_unframe(pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>, CoreError>
     if pending.len() < 5 + len {
         return Ok(None);
     }
-    let message: Vec<u8> = pending.drain(..5 + len).skip(5).collect();
+    // Borrow the body until parsing finishes. Dropping the drain consumes
+    // exactly this frame even on a parse error, leaving the next one queued.
+    let frame = pending.drain(..5 + len);
+    let message = &frame.as_slice()[5..];
     // Parse protobuf Hunk: field 1, wire type 2. Unknown
     // fields are skipped (protobuf semantics), malformed
     // varints/lengths are errors, never panics.
@@ -203,14 +206,14 @@ pub fn grpc_unframe(pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>, CoreError>
         Err(msg("grpc transport: hunk varint overflow"))
     };
     while pos < message.len() {
-        let tag = read_varint(&message, &mut pos)?;
+        let tag = read_varint(message, &mut pos)?;
         let (field, wire) = (tag >> 3, tag & 7);
         if field == 0 {
             return Err(msg("grpc transport: invalid hunk field"));
         }
         match wire {
             0 => {
-                read_varint(&message, &mut pos)?;
+                read_varint(message, &mut pos)?;
             }
             1 => {
                 pos = pos
@@ -219,7 +222,7 @@ pub fn grpc_unframe(pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>, CoreError>
                     .ok_or_else(|| msg("grpc transport: truncated hunk"))?;
             }
             2 => {
-                let field_len = usize::try_from(read_varint(&message, &mut pos)?)
+                let field_len = usize::try_from(read_varint(message, &mut pos)?)
                     .map_err(|_| msg("grpc transport: hunk field too large"))?;
                 let end = pos
                     .checked_add(field_len)
