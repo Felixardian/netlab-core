@@ -1324,4 +1324,53 @@ mod config_cache_tests {
                 .enable_sni
         );
     }
+
+    #[test]
+    fn config_cache_preserves_identity_and_verifier_boundaries() {
+        use crate::tls_dispatch::EntryKind::{RustlsConfig, Tcp};
+        let mut tls = TlsOptions {
+            enabled: true,
+            insecure: true,
+            ..Default::default()
+        };
+        let server = "scope.test";
+        let a = runtime::EngineScope::new();
+        let b = runtime::EngineScope::new();
+        let get = |scope: &runtime::EngineScope, tls: &TlsOptions, entry| {
+            scope.sync_scope(|| tls_client_config_entry(tls, server, None, entry).unwrap())
+        };
+        let mut original = get(&a, &tls, RustlsConfig);
+        let same = |c: &rustls::ClientConfig, d: &rustls::ClientConfig| {
+            Arc::ptr_eq(c.crypto_provider(), d.crypto_provider())
+        };
+        original.alpn_protocols.push(b"test".to_vec());
+        let again = get(&a, &tls, RustlsConfig);
+        assert!(same(&original, &again));
+        assert!(again.alpn_protocols.is_empty());
+        assert!(!same(&original, &get(&b, &tls, RustlsConfig)));
+        assert!(!same(&original, &get(&a, &tls, Tcp)));
+        let forced = a.sync_scope(|| {
+            tls_client_config(&tls, server, Some(&[&rustls::version::TLS13])).unwrap()
+        });
+        assert!(!same(&original, &forced));
+        tls.alpn.push("h2".into());
+        assert!(!same(&original, &get(&a, &tls, RustlsConfig)));
+        tls.alpn.clear();
+        tls.insecure = false;
+        tls.certificate = vec![rcgen::generate_simple_self_signed(vec![server.into()])
+            .unwrap()
+            .cert
+            .pem()];
+        let roots = get(&a, &tls, RustlsConfig);
+        assert!(!same(&original, &roots));
+        tls.certificate = vec![rcgen::generate_simple_self_signed(vec![server.into()])
+            .unwrap()
+            .cert
+            .pem()];
+        assert!(!same(&roots, &get(&a, &tls, RustlsConfig)));
+        tls.certificate = vec!["invalid".into()];
+        assert!(a
+            .sync_scope(|| tls_client_config(&tls, server, None))
+            .is_err());
+    }
 }
