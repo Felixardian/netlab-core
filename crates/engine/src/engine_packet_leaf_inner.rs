@@ -12,7 +12,7 @@ impl Engine {
         inbound: &str,
         depth: usize,
     ) -> Result<PacketConn, CoreError> {
-        if depth > 16 {
+        if depth > adapter::OUTBOUND_CHAIN_MAX_DEPTH {
             return Err(msg("detour chain too deep (cycle?)"));
         }
         // Multiplex UDP (common/mux client ListenPacket):

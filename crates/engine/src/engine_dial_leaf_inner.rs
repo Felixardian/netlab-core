@@ -11,7 +11,7 @@ impl Engine {
         target: &Target,
         depth: usize,
     ) -> Result<BoxStream, CoreError> {
-        if depth > 16 {
+        if depth > adapter::OUTBOUND_CHAIN_MAX_DEPTH {
             return Err(msg("detour chain too deep (cycle?)"));
         }
         let ctx: Arc<dyn DialContext> = self.clone();

@@ -388,42 +388,44 @@ impl GroupManager {
         network: &str,
         key: Option<&(String, String)>,
     ) -> Result<String, CoreError> {
-        if depth > 16 {
-            return Err(msg("outbound group nesting too deep (cycle?)"));
-        }
-        let host = self.host();
-        if host.is_endpoint(tag) {
-            return Ok(tag.to_string());
-        }
-        let kind = host
-            .kind_clone(tag)
-            .ok_or_else(|| msg(format!("unknown outbound: {tag}")))?;
-        match &kind {
-            OutboundKind::Selector { default, .. } => {
-                adapter::record_group_chain(tag);
-                // selector.go outboundSelect: explicit selection, then
-                // default, then first member (Compatible if empty).
-                let members = self.group_members(tag);
-                let picked = self
-                    .selection(tag)
-                    .filter(|m| members.contains(m))
-                    .or_else(|| default.clone().filter(|d| members.contains(d)))
-                    .unwrap_or_else(|| members[0].clone());
-                self.resolve_group_network_key(&picked, depth + 1, network, key)
+        // Each selected group consumes one hop. A leaf at the limit is
+        // valid. Keep a single stack frame even on small worker stacks.
+        let mut current = tag;
+        let mut picked;
+        for _ in depth..=adapter::OUTBOUND_CHAIN_MAX_DEPTH {
+            let tag = current;
+            let host = self.host();
+            if host.is_endpoint(tag) {
+                return Ok(tag.to_string());
             }
-            OutboundKind::UrlTest { .. } => {
-                adapter::record_group_chain(tag);
-                let members = self.group_members(tag);
-                let picked = self.urltest_pick_network(tag, &members, network);
-                self.resolve_group_network_key(&picked, depth + 1, network, key)
-            }
-            OutboundKind::LoadBalance { .. } => {
-                let members = self.group_members(tag);
-                let picked = self.loadbalance_pick(tag, &members, network, key);
-                self.resolve_group_network_key(&picked, depth + 1, network, key)
-            }
-            _ => Ok(tag.to_string()),
+            let kind = host
+                .kind_clone(tag)
+                .ok_or_else(|| msg(format!("unknown outbound: {tag}")))?;
+            picked = match &kind {
+                OutboundKind::Selector { default, .. } => {
+                    adapter::record_group_chain(tag);
+                    // selector.go outboundSelect: explicit selection, then
+                    // default, then first member (Compatible if empty).
+                    let members = self.group_members(tag);
+                    self.selection(tag)
+                        .filter(|m| members.contains(m))
+                        .or_else(|| default.clone().filter(|d| members.contains(d)))
+                        .unwrap_or_else(|| members[0].clone())
+                }
+                OutboundKind::UrlTest { .. } => {
+                    adapter::record_group_chain(tag);
+                    let members = self.group_members(tag);
+                    self.urltest_pick_network(tag, &members, network)
+                }
+                OutboundKind::LoadBalance { .. } => {
+                    let members = self.group_members(tag);
+                    self.loadbalance_pick(tag, &members, network, key)
+                }
+                _ => return Ok(tag.to_string()),
+            };
+            current = &picked;
         }
+        Err(msg("outbound group nesting too deep (cycle?)"))
     }
 
     /// common/interrupt.Group.Interrupt(flag): internal

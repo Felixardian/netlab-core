@@ -65,6 +65,10 @@ pub use vpn_auth::{
     VpnAuthFormField, VpnAuthResponse, VpnBrowserRequest, VpnBrowserResult,
 };
 
+/// Inclusive hop limit for group resolution and each outbound detour
+/// traversal. A leaf at this depth is valid. This is a local safety bound.
+pub const OUTBOUND_CHAIN_MAX_DEPTH: usize = 32;
+
 /// Traffic accounting hook (official `service/ssmapi`
 /// TrafficManager): the engine installs one per managed
 /// shadowsocks inbound; proto wraps accepted streams / counts
