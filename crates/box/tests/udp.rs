@@ -297,6 +297,71 @@ async fn socks5_udp_associate_real_loopback() {
     drop(control);
 }
 
+/// beta.6 uses the first UDP source as flow metadata, but sends even
+/// outstanding replies to the latest sender of this association.
+#[tokio::test]
+#[ignore]
+async fn socks5_udp_associate_rsv_and_latest_sender() {
+    require_real_udp();
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = UdpAddr::new("127.0.0.1", origin.local_addr().unwrap().port());
+    let engine = engine(
+        r#"{"inbounds":[{"type":"socks","tag":"in","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+    );
+    let addrs = engine.start_inbounds().await.unwrap();
+    let mut control = TcpStream::connect(*addrs.values().next().unwrap())
+        .await
+        .unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    control.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    control
+        .write_all(&[5, 3, 0x7e, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut head = [0; 10];
+    control.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head[..8], &[5, 0, 0, 1, 127, 0, 0, 1]);
+    let relay = SocketAddr::from((Ipv4Addr::LOCALHOST, u16::from_be_bytes([head[8], head[9]])));
+    assert_ne!(relay.port(), 0);
+
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    assert_ne!(a.local_addr().unwrap(), b.local_addr().unwrap());
+    let mut buf = [0; 256];
+    let mut flow = None;
+    let wait = Duration::from_secs(5);
+    // The origin observes each send before proceeding, so the delayed
+    // first reply cannot race the second source update.
+    for (sender, payload) in [(&a, b"hold"), (&b, b"next"), (&a, b"back")] {
+        let packet = singbox::udp::socks_udp_encode(&dst, payload);
+        sender.send_to(&packet, relay).await.unwrap();
+        let (n, peer) = tokio::time::timeout(wait, origin.recv_from(&mut buf))
+            .await
+            .expect("origin receive timed out")
+            .unwrap();
+        assert_eq!(&buf[..n], payload);
+        assert_eq!(*flow.get_or_insert(peer), peer, "outbound flow changed");
+        assert_eq!(engine.udp_session_count(), 1);
+        if payload == b"hold" {
+            continue;
+        }
+        let reply = if payload == b"next" { b"hold" } else { b"back" };
+        origin.send_to(reply, peer).await.unwrap();
+        let (n, from) = tokio::time::timeout(wait, sender.recv_from(&mut buf))
+            .await
+            .expect("latest sender did not receive reply")
+            .unwrap();
+        assert_eq!(from, relay);
+        let (source, data) = singbox::udp::socks_udp_decode(&buf[..n]).unwrap();
+        assert_eq!(source, dst);
+        assert_eq!(data, reply);
+    }
+    drop(control);
+}
+
 /// tun non-DNS UDP -> NAT session table -> direct -> UDP echo;
 /// reply packet synthesized back to the tun client.
 #[tokio::test]

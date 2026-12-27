@@ -216,7 +216,9 @@ async fn handle_socks5(
     }
     let mut req = [0u8; 4];
     stream.read_exact(&mut req).await?;
-    if req[0] != 0x05 || req[2] != 0x00 {
+    // sing/socks5.ReadRequest consumes RSV without inspecting it.
+    // Match UDP ASSOCIATE while keeping the existing CONNECT checks.
+    if req[0] != 0x05 || (req[1] != 0x03 && req[2] != 0x00) {
         return Err(msg("socks5 inbound: bad request version/reserved"));
     }
     if req[1] != 0x01 && req[1] != 0x03 {
@@ -296,7 +298,8 @@ async fn handle_socks5(
 /// SOCKS5 UDP ASSOCIATE relay (sing protocol/socks/handshake.go
 /// serverHandleUDP + protocol/socks/packet.go datagram headers).
 /// The relay socket is bound on the TCP local address with an
-/// ephemeral port; only the first client's source is accepted;
+/// ephemeral port. The first source identifies the flow, while
+/// replies follow the latest sender (sing common/bufio/bind.go);
 /// the association ends when the TCP control connection closes,
 /// or when no first packet arrives within `udp_timeout`.
 #[allow(clippy::too_many_arguments)]
@@ -345,11 +348,11 @@ async fn handle_socks5_udp_associate(
             // no waiting beyond the first datagram.
             let mut recv_batch = net::UdpRecvBatch::new();
             let mut datagrams: Vec<(std::net::SocketAddr, Vec<u8>)> = Vec::new();
-            let mut client: Option<std::net::SocketAddr> = None;
+            let mut association_src = None;
             loop {
                 datagrams.clear();
                 let recv = recv_batch.recv_batch(&socket, 64, &mut datagrams);
-                if client.is_none() {
+                if association_src.is_none() {
                     match tokio::time::timeout(udp_timeout, recv).await {
                         Ok(Ok(_)) => {}
                         _ => return,
@@ -357,28 +360,21 @@ async fn handle_socks5_udp_associate(
                 } else if recv.await.is_err() {
                     return;
                 }
-                // Only the first client's source is accepted;
-                // other sources are dropped, as before.
-                let src = match client {
-                    None => {
-                        let src = datagrams[0].0;
-                        client = Some(src);
-                        src
-                    }
-                    Some(expected) => expected,
-                };
+                // Keep one routing/NAT key across source changes. As in
+                // sing common/bufio/bind_wait.go, the last sender in a
+                // batch is the return address. Ignore malformed frames.
+                let mut reply_to = None;
                 let mut packets = Vec::new();
                 for (drain_src, data) in datagrams.drain(..) {
-                    if drain_src != src {
-                        continue;
-                    }
                     if let Ok(packet) = socks_udp_decode(&data) {
+                        association_src.get_or_insert(drain_src);
+                        reply_to = Some(drain_src);
                         packets.push(packet);
                     }
                 }
-                if packets.is_empty() {
+                let (Some(src), Some(client)) = (association_src, reply_to) else {
                     continue;
-                }
+                };
                 let mut failed = false;
                 let mut batch: Vec<(common::UdpAddr, Vec<u8>)> = Vec::new();
                 for (dst, payload) in packets {
@@ -400,7 +396,7 @@ async fn handle_socks5_udp_associate(
                         match engine.dns_exchange_for_flow(&payload, &target).await {
                             Ok(response) => {
                                 let packet = socks_udp_encode(&dst, &response);
-                                let _ = socket.send_to(&packet, src).await;
+                                let _ = socket.send_to(&packet, client).await;
                             }
                             Err(error) => {
                                 adapter::record_dns_hijack_failed();
@@ -411,7 +407,7 @@ async fn handle_socks5_udp_associate(
                                 let servfail = common::dns_servfail(&payload);
                                 if !servfail.is_empty() {
                                     let packet = socks_udp_encode(&dst, &servfail);
-                                    let _ = socket.send_to(&packet, src).await;
+                                    let _ = socket.send_to(&packet, client).await;
                                 }
                             }
                         }
@@ -431,7 +427,7 @@ async fn handle_socks5_udp_associate(
                             0,
                             ReplySink::Socks {
                                 socket: socket.clone(),
-                                client: src,
+                                client,
                                 disable_gso,
                             },
                             auth_user.as_deref(),
