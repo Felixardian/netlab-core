@@ -456,6 +456,16 @@ struct SplicePlan {
     )>,
 }
 
+/// Keep the Linux/Android socket-to-socket relay aligned with
+/// the beta.6 splice sizing principle: a one-MiB pipe target
+/// and a one-MiB maximum request. The actual pipe capacity is
+/// read back after the best-effort resize, so kernels that
+/// enforce a smaller per-user limit still work correctly.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SPLICE_PIPE_SIZE: i32 = 1 << 20;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SPLICE_MAX_SIZE: usize = 1 << 20;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn splice_plan(stream: &BoxStream) -> Option<SplicePlan> {
     use std::os::fd::AsRawFd;
@@ -704,18 +714,17 @@ async fn splice_relay(
         // SAFETY: pipe2 just created these fds; owned once.
         let pipe_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
         let pipe_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-        // Best effort: a larger pipe means fewer splice
-        // calls per bulk transfer (256KiB kernel memory per
-        // direction while the connection lives; evaluated
-        // in detail batch 4 and kept — it is freed with the
-        // connection and bounded by connection count, same
-        // as the socket buffers it replaces).
+        // Best effort: a one-MiB pipe means a bulk transfer can
+        // use the same request size as the official beta.6
+        // splice path. The pipe is freed with the connection
+        // and remains bounded by connection count, like the
+        // socket buffers it complements.
         // SAFETY: fcntl on our own pipe fd.
         unsafe {
             libc::fcntl(
                 std::os::fd::AsRawFd::as_raw_fd(&pipe_write),
                 libc::F_SETPIPE_SZ,
-                256 * 1024,
+                SPLICE_PIPE_SIZE,
             )
         };
         // SAFETY: fcntl on our own pipe fd.
@@ -849,8 +858,11 @@ async fn splice_relay(
     Some(result)
 }
 
-/// One splice direction: socket -> pipe -> socket, one
-/// chunk at a time (fill, drain, repeat).
+/// One splice direction: socket -> pipe -> socket. Fill the
+/// empty pipe once with up to one MiB, then drain it before
+/// the next fill. Keeping fill and drain as separate phases
+/// preserves the established relay timing while allowing the
+/// beta.6-sized request and pipe.
 /// Drained chunks are credited to `counters` (the
 /// transparent layers' read/write counters) as they land,
 /// so traffic totals stay live during the connection.
@@ -942,14 +954,10 @@ async fn splice_direction(
     let mut total = 0u64;
     let mut in_pipe = 0usize;
     let mut src_eof = false;
-    // Fill one chunk, drain it, repeat. Filling the whole
-    // pipe before draining delays first byte and delivers
-    // pipe-sized bursts; interleaving keeps latency and
-    // burst size at one splice chunk (64KiB) while staying
-    // zero-copy, and every EAGAIN stays unambiguous
-    // because the pipe is empty at fill time and non-empty
-    // at drain time.
-    let chunk = capacity.min(64 * 1024);
+    // Fill once, then drain. A single splice request is capped
+    // at the beta.6-sized one MiB maximum, and the actual pipe
+    // capacity is used when the kernel kept the pipe smaller.
+    let chunk = capacity.min(SPLICE_MAX_SIZE);
     loop {
         if is_closed(&close) {
             return Err(TransparentStream::closed_error());
