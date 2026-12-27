@@ -194,19 +194,18 @@ impl DnsRouter {
         resolver: Option<&common::DomainResolver>,
         inbound: &str,
     ) -> Result<Vec<u8>, CoreError> {
-        let name = query_name.trim_end_matches('.').to_string();
-        if let Some((expiry, cached)) = self
-            .dns_state
-            .ech
-            .lock()
-            .unwrap()
-            .get(&name.to_ascii_lowercase())
-            .cloned()
-        {
-            if expiry > Instant::now() {
-                return Ok(cached);
-            }
-        }
+        self.fetch_scoped_ech(query_name, resolver, inbound, EchOwner::Direct)
+            .await
+    }
+
+    pub(crate) async fn fetch_scoped_ech(
+        self: &Arc<Self>,
+        query_name: &str,
+        resolver: Option<&common::DomainResolver>,
+        inbound: &str,
+        owner: EchOwner,
+    ) -> Result<Vec<u8>, CoreError> {
+        let name = query_name.trim_end_matches('.');
         let default_resolver = self.ctx().default_domain_resolver();
         let effective = resolver.filter(|r| r.server_tag().is_some()).or_else(|| {
             default_resolver
@@ -218,7 +217,6 @@ impl DnsRouter {
                 "fetch ECH config list for {name}: ECH config query requires `domain_resolver` or `route.default_domain_resolver`"
             )));
         }
-        let query = Message::query(rand_id(), &name, TYPE_HTTPS);
         let ctx = QueryCtx {
             server: effective.and_then(|r| r.server_tag()),
             disable_cache: effective.is_some_and(|r| r.disable_cache),
@@ -242,6 +240,37 @@ impl DnsRouter {
                 }),
             ..QueryCtx::basic(inbound)
         };
+        // Resolve policy before looking up a hit. Never let a warm entry
+        // bypass resolver validation or alias another client's DNS view.
+        let key = EchCacheKey {
+            owner,
+            name: name.to_ascii_lowercase(),
+            inbound: inbound.to_owned(),
+            server: ctx.server.map(str::to_owned),
+            strategy: effective.and_then(|r| r.strategy.clone()),
+            disable_cache: ctx.disable_cache,
+            disable_optimistic_cache: ctx.disable_optimistic_cache,
+            rewrite_ttl: ctx.rewrite_ttl,
+            timeout: ctx.timeout,
+            // A fresh HTTPS question has no wire ECS option.
+            client_subnet: ctx
+                .client_subnet
+                .as_deref()
+                .or(self.options.dns.client_subnet.as_deref())
+                .and_then(normalize_client_subnet),
+        };
+        let generation = {
+            let mut cache = self.dns_state.ech.lock().unwrap();
+            let now = Instant::now();
+            if let Some((expiry, cached)) = cache.entries.get(&key) {
+                if *expiry > now {
+                    return Ok(cached.clone());
+                }
+                cache.entries.remove(&key);
+            }
+            cache.generation
+        };
+        let query = Message::query(rand_id(), name, TYPE_HTTPS);
         let response = Box::pin(self.dns_exchange_ctx(&query, &ctx))
             .await
             .map_err(|e| msg(format!("fetch ECH config list for {name}: {e}")))?;
@@ -257,13 +286,27 @@ impl DnsRouter {
             }
             if let Some(ech) = parse_svcb_ech(&record.rdata) {
                 if !ech.is_empty() {
-                    self.dns_state.ech.lock().unwrap().insert(
-                        name.to_ascii_lowercase(),
-                        (
-                            Instant::now() + Duration::from_secs(record.ttl as u64),
-                            ech.clone(),
-                        ),
-                    );
+                    let mut cache = self.dns_state.ech.lock().unwrap();
+                    if cache.generation != generation {
+                        return Ok(ech);
+                    }
+                    let now = Instant::now();
+                    // As in loadECHConfigList, don't overwrite the winner
+                    // of another same-scope miss while DNS was in flight.
+                    if let Some((expiry, current)) = cache.entries.get(&key) {
+                        if *expiry > now {
+                            return Ok(current.clone());
+                        }
+                    }
+                    if record.ttl > 0 {
+                        // Reap expired names of replaced configurations too.
+                        if cache.next_sweep.is_none_or(|deadline| now >= deadline) {
+                            cache.entries.retain(|_, (expiry, _)| *expiry > now);
+                            cache.next_sweep = Some(now + Duration::from_secs(60));
+                        }
+                        let expiry = now + Duration::from_secs(u64::from(record.ttl));
+                        cache.entries.insert(key, (expiry, ech.clone()));
+                    }
                     return Ok(ech);
                 }
             }
@@ -287,14 +330,18 @@ impl DnsRouter {
         // the former Arc<Engine> capture did.
         let host = self.ctx();
         let resolver = self.domain_resolver_for(tag);
+        let owner = EchOwner::Outbound(tag.to_owned());
         Arc::new(move |query_name: String| {
             let router = router.clone();
+            let owner = tls::ech_query::current_ech_query_scope()
+                .map(EchOwner::Client)
+                .unwrap_or_else(|| owner.clone());
             let _host = host.clone();
             let resolver = resolver.clone();
             Box::pin(async move {
                 let _host = _host;
                 router
-                    .fetch_ech_config_list(&query_name, resolver.as_ref(), "")
+                    .fetch_scoped_ech(&query_name, resolver.as_ref(), "", owner)
                     .await
             })
         })

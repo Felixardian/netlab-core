@@ -41,6 +41,9 @@ impl Engine {
         if let Err(error) = self.start_http_client_manager() {
             problems.push(error.to_string());
         }
+        if let Some(error) = self.outbound_dependency_error() {
+            problems.push(error);
+        }
         (!problems.is_empty()).then(|| problems.join("; "))
     }
 

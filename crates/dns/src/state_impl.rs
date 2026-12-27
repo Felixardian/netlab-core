@@ -113,7 +113,7 @@ impl DnsState {
             resolv: Mutex::new(None),
             reverse: Mutex::new(LruCache::new(1024)),
             dhcp: Mutex::new(HashMap::new()),
-            ech: Mutex::new(HashMap::new()),
+            ech: Mutex::new(EchCache::default()),
             doh_pool: Mutex::new(HashMap::new()),
             conn_pools: DnsConnPools::default(),
             doh_h2_pool: Mutex::new(HashMap::new()),
@@ -599,15 +599,30 @@ impl DnsState {
         }
         {
             let mut ech = self.ech.lock().unwrap();
-            report.ech_entries = ech.len();
-            report.released_bytes_estimate += ech.capacity()
-                * (std::mem::size_of::<(String, (Instant, Vec<u8>))>() + 1)
+            report.ech_entries = ech.entries.len();
+            report.released_bytes_estimate += ech.entries.capacity()
+                * (std::mem::size_of::<(EchCacheKey, (Instant, Vec<u8>))>() + 1)
                 + ech
+                    .entries
                     .iter()
-                    .map(|(name, (_, value))| name.capacity() + value.capacity())
+                    .map(|(key, (_, value))| {
+                        let tag = match &key.owner {
+                            EchOwner::Outbound(tag) => tag.capacity(),
+                            _ => 0,
+                        };
+                        tag + key.name.capacity()
+                            + key.inbound.capacity()
+                            + key.server.as_ref().map_or(0, String::capacity)
+                            + key.strategy.as_ref().map_or(0, String::capacity)
+                            + key.client_subnet.as_ref().map_or(0, String::capacity)
+                            + value.capacity()
+                    })
                     .sum::<usize>();
-            ech.clear();
-            ech.shrink_to_fit();
+            // Let existing callers finish, but fence off pre-clear writes.
+            *ech = EchCache {
+                generation: ech.generation.wrapping_add(1),
+                ..Default::default()
+            };
         }
         {
             let mut pool = self.doh_pool.lock().unwrap();

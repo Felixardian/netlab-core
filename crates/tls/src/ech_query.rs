@@ -23,6 +23,13 @@ pub type EchConfigQuery = Arc<
 
 tokio::task_local! {
     static ECH_CONFIG_QUERY: EchConfigQuery;
+    static ECH_QUERY_SCOPE: common::tls_options::EchQueryScope;
+}
+
+/// Capture the configuration when constructing the lookup future. Its
+/// identity must not leak to nested DNS or detour work while awaiting it.
+pub fn current_ech_query_scope() -> Option<common::tls_options::EchQueryScope> {
+    ECH_QUERY_SCOPE.try_with(Clone::clone).ok()
 }
 
 /// Run `future` with `query` as the ECH DNS-HTTPS lookup handler.
@@ -51,18 +58,22 @@ fn ech_legacy_check(tls: &TlsOptions) -> Result<(), CoreError> {
 /// Query name for query-only ECH (ech.go echQueryServerName):
 /// query_server_name wins, else the TLS server name (which
 /// defaults to the server address).
-fn ech_query_name(tls: &TlsOptions, server: &str) -> Option<String> {
+fn ech_query_name<'a>(
+    tls: &'a TlsOptions,
+    server: &str,
+) -> Option<(&'a common::EchOptions, String)> {
     let ech = tls.ech.as_ref().filter(|e| e.enabled)?;
     if !ech.config.is_empty() || !ech.config_path.is_empty() {
         return None;
     }
-    Some(if !ech.query_server_name.is_empty() {
+    let name = if !ech.query_server_name.is_empty() {
         ech.query_server_name.clone()
     } else if let Some(name) = tls.server_name.as_ref().filter(|n| !n.is_empty()) {
         name.clone()
     } else {
         server.to_string()
-    })
+    };
+    Some((ech, name))
 }
 
 /// Resolve query-only ECH before the handshake: fetch the
@@ -74,7 +85,7 @@ pub async fn resolve_ech_query(
     server: &str,
 ) -> Result<Option<TlsOptions>, CoreError> {
     ech_legacy_check(tls)?;
-    let Some(query_name) = ech_query_name(tls, server) else {
+    let Some((ech, query_name)) = ech_query_name(tls, server) else {
         return Ok(None);
     };
     let handler = ECH_CONFIG_QUERY.try_with(|h| h.clone()).map_err(|_| {
@@ -82,7 +93,9 @@ pub async fn resolve_ech_query(
             "fetch ECH config list for {query_name}: ECH config query requires `domain_resolver` or `route.default_domain_resolver` (no DNS query handler in this dial context; provide ech.config/config_path)"
         ))
     })?;
-    let der = handler(query_name.clone()).await?;
+    let lookup =
+        ECH_QUERY_SCOPE.sync_scope(ech.query_scope.clone(), || handler(query_name.clone()));
+    let der = lookup.await?;
     crate::tls13::parse_ech_config_list(&der)
         .map_err(|e| msg(format!("fetch ECH config list for {query_name}: {e}")))?;
     let mut resolved = tls.clone();

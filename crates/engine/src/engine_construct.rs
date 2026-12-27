@@ -272,6 +272,72 @@ impl Engine {
         engine
     }
 
+    /// adapter/outbound/manager.go Initialize/sortOutbounds: all declared
+    /// dependencies participate, including unused groups and unpicked members.
+    /// Only validate here; the runtime's selection and depth limits are separate.
+    pub(crate) fn outbound_dependency_error(&self) -> Option<String> {
+        let options = &self.options;
+        let mut nodes = Vec::with_capacity(options.outbounds.len() + options.endpoints.len());
+        for outbound in &options.outbounds {
+            let members: &[String] = match &outbound.kind {
+                OutboundKind::Selector { outbounds, .. }
+                | OutboundKind::UrlTest { outbounds, .. }
+                | OutboundKind::LoadBalance { outbounds, .. } => outbounds,
+                _ => &[],
+            };
+            nodes.push((outbound.tag.as_str(), members, outbound.kind.detour()));
+        }
+        for endpoint in &options.endpoints {
+            // transport/device/peer.go: a derived adapter depends on its
+            // base. The Tailscale base itself declares no dependencies
+            // (protocol/tailscale/endpoint.go), even if its dialer has one.
+            let dependency = match &endpoint.derived {
+                Some(derived) => Some(derived.base()),
+                None if matches!(endpoint.kind, option::EndpointKind::Tailscale(_)) => None,
+                None => endpoint.detour().filter(|tag| !tag.is_empty()),
+            };
+            nodes.push((endpoint.tag.as_str(), &[], dependency));
+        }
+
+        // Ordered iterative DFS yields the first blocked root and the first
+        // blocked member at each step, as in sortOutbounds' diagnostic.
+        // Each static tag leaves pending once. An edge to a finished tag
+        // or a dynamic provider member is not a back edge.
+        let mut pending: HashMap<_, _> = nodes
+            .iter()
+            .map(|&(tag, members, detour)| (tag, members.iter().map(String::as_str).chain(detour)))
+            .collect();
+        let mut active = std::collections::HashSet::new();
+        let mut stack = Vec::new();
+        for (root, ..) in nodes {
+            let Some(deps) = pending.remove(root) else {
+                continue;
+            };
+            active.insert(root);
+            stack.push((root, deps));
+            while let Some((tag, deps)) = stack.last_mut() {
+                let Some(next) = deps.next() else {
+                    active.remove(*tag);
+                    stack.pop();
+                    continue;
+                };
+                if active.contains(next) {
+                    let mut path: Vec<_> = stack.iter().map(|(tag, _)| *tag).collect();
+                    path.push(next);
+                    return Some(format!(
+                        "circular outbound dependency: {}",
+                        path.join(" -> ")
+                    ));
+                }
+                if let Some(children) = pending.remove(next) {
+                    active.insert(next);
+                    stack.push((next, children));
+                }
+            }
+        }
+        None
+    }
+
     /// This engine's per-box scope (certificate store + NTP
     /// clock). Hosts/tests may read the offset/store state;
     /// consumers inside the engine resolve it through the

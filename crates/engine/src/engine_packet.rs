@@ -199,7 +199,10 @@ impl Engine {
         Box::pin(async move {
             adapter::with_exchange_dial_guard(
                 &format!("listen_packet {tag}"),
-                Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
+                DNS_OR_PACKET_DIAL.scope(
+                    (),
+                    Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
+                ),
             )
             .await?
         })
