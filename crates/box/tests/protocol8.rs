@@ -350,6 +350,83 @@ async fn http2_server() -> u16 {
 }
 
 #[tokio::test]
+async fn http_v2_static_ech_retry() {
+    // Generate unrelated old and current lists. Both handshakes must
+    // authenticate with the same trust roots, for outer then inner SNI.
+    fn pair() -> (String, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sing-box"))
+            .args(["generate", "ech-keypair", "cover.test"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let mut configs = String::from_utf8(out.stdout).unwrap();
+        let keys = configs.split_off(configs.find("-----BEGIN ECH KEYS-----").unwrap());
+        (configs, keys)
+    }
+    let (old, _) = pair();
+    let (_, current) = pair();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["cover.test".into(), "inner.test".into()]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = serde_json::json!({"outbounds":[{
+        "type":"http", "version":2, "tag":"proxy", "server":"127.0.0.1",
+        "server_port":listener.local_addr().unwrap().port(), "disable_version_fallback":true,
+        "tls":{"enabled":true, "alpn":["h2"], "server_name":"inner.test",
+               "certificate":[cert.cert.pem()], "ech":{"enabled":true, "config":[old]}}
+    }]});
+    let engine = engine(&config.to_string());
+    let server = async {
+        let tls = common::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.cert.pem()],
+            key: vec![cert.key_pair.serialize_pem()],
+            ech_enabled: true,
+            ech_key: vec![current],
+            ..Default::default()
+        };
+        let accept = || async {
+            let (socket, _) = listener.accept().await.unwrap();
+            tls::ech_server::tls_accept_options(Box::pin(socket), &tls, &["h2"], None).await
+        };
+        // The outer handshake completes at the server. The client must
+        // close it without sending even the first byte of the h2 preface.
+        let (mut rejected, outer_alpn) = accept().await.unwrap();
+        assert_eq!(outer_alpn.as_deref(), Some("h2"));
+        assert_eq!(rejected.read(&mut [0; 1]).await.unwrap(), 0);
+        let (socket, alpn) = accept().await.unwrap();
+        assert_eq!(alpn.as_deref(), Some("h2"));
+        let mut conn = h2::server::handshake(socket).await.unwrap();
+        let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(req.method(), http::Method::CONNECT);
+        let mut send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        send.send_data(bytes::Bytes::from_static(b"ok"), true)
+            .unwrap();
+        // Poll the connection to flush the response, rejecting a second stream.
+        assert!(conn.accept().await.is_none());
+    };
+    let client = async {
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 17000,
+            network: "tcp".into(),
+            inbound: "in".into(),
+            meta: Default::default(),
+        };
+        let mut stream = engine.dial_via("proxy", &target).await.unwrap();
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
+    };
+    tokio::select! {
+        _ = client => {}
+        _ = server => panic!("h2 connection ended before the reply"),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("ECH retry timed out"),
+    }
+}
+
+#[tokio::test]
 async fn http_v2_connect_and_connect_udp() {
     let echo = echo_server().await;
     let server = http2_server().await;
