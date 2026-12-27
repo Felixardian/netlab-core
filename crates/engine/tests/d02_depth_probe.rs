@@ -36,7 +36,12 @@ fn detour_config(depth: usize) -> String {
         } else {
             format!("d{}", index + 1)
         };
-        outbounds.push(json!({"type":"direct", "tag":format!("d{index}"), "detour":next}));
+        // D03: direct cannot own a detour. This credential-free method
+        // follows the TCP and UDP detour paths without reaching a socket.
+        outbounds.push(json!({
+            "type":"shadowsocks", "method":"none", "server":"127.0.0.1",
+            "server_port":9, "tag":format!("d{index}"), "detour":next
+        }));
     }
     json!({"outbounds":outbounds}).to_string()
 }
@@ -140,6 +145,21 @@ async fn run_probe() {
             "ring_unselected" => "circular outbound dependency: root -> a -> b -> a",
             _ => unreachable!(),
         };
+        // Each protocol hop adds an exact context prefix to the leaf error.
+        // Verify the entire path as well as the original terminal diagnostic.
+        let mut result = result.as_str();
+        if matches!(case, "stream" | "packet") {
+            for hop in 1..=depth {
+                let next = if hop == depth {
+                    "leaf".to_string()
+                } else {
+                    format!("d{hop}")
+                };
+                result = result
+                    .strip_prefix(&format!("detour {next} -> 127.0.0.1:9: "))
+                    .unwrap_or_else(|| panic!("{case} depth {depth} hop {hop}: {result}"));
+            }
+        }
         assert_eq!(result, expected, "{case} depth {depth} sample {i}");
         if let Some(file) = raw.as_mut() {
             writeln!(file, "{case},{depth},{i},{elapsed},{result}").unwrap();
