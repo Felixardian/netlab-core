@@ -614,3 +614,83 @@ fn cache_consecutive_hits_reuse_the_last_order_record() {
     assert_eq!(lru.len(), 1);
     assert_eq!(lru.peek(&3), Some(&"three"));
 }
+
+#[tokio::test]
+async fn completed_leader_after_clear_preserves_replacement_flight() {
+    use tokio::{net::UdpSocket, time::timeout};
+
+    async fn receive(socket: &UdpSocket) -> (Message, SocketAddr) {
+        let mut buf = [0; 1024];
+        let (size, peer) = socket.recv_from(&mut buf).await.unwrap();
+        (Message::decode(&buf[..size]).unwrap(), peer)
+    }
+
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = format!(
+        r#"{{"dns":{{"servers":[{{"type":"udp","tag":"up","server":"127.0.0.1","server_port":{}}}],
+        "final":"up","timeout":"5s"}}}}"#,
+        upstream.local_addr().unwrap().port()
+    );
+    let engine = engine::Engine::new(option::parse(&config).unwrap());
+    let state = &engine.dns_router().dns_state;
+    let start = |id| {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let query = Message::query(id, "rotate.test", TYPE_A);
+            engine.dns_exchange(&query, "in").await.unwrap()
+        })
+    };
+
+    // Receiving each datagram is a barrier. Both leaders are outstanding
+    // before the old one finishes, with no sleeps or ordering guesses.
+    timeout(Duration::from_secs(3), async {
+        let old = start(11);
+        let (first, a) = receive(&upstream).await;
+        state.clear_cache();
+        let replacement = start(12);
+        let (second, b) = receive(&upstream).await;
+        let channel = state
+            .inflight
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+
+        upstream
+            .send_to(&first.response_to(2).encode(), a)
+            .await
+            .unwrap();
+        let failed = old.await.unwrap();
+        assert_eq!((failed.id, failed.rcode()), (11, 2));
+        assert!(state
+            .inflight
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| s.same_channel(&channel)));
+
+        let follower = start(13);
+        tokio::select! {
+            _ = receive(&upstream) => panic!("follower sent a duplicate upstream query"),
+            _ = async {
+                while channel.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let reply = a_response("rotate.test", 30, &[(192, 0, 2, 12)]);
+        let mut response = second.response_to(0);
+        response.answers = reply.answers;
+        upstream.send_to(&response.encode(), b).await.unwrap();
+        for (id, task) in [(12, replacement), (13, follower)] {
+            let message = task.await.unwrap();
+            assert_eq!(message.id, id);
+            assert_eq!(message.answers[0].rdata, [192, 0, 2, 12]);
+        }
+        assert!(state.inflight.lock().unwrap().is_empty());
+    })
+    .await
+    .expect("replacement flight did not finish");
+}
