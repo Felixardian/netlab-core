@@ -894,6 +894,7 @@ pub fn apply_provider_overrides(
                     Some(resolver) => resolver.strategy = Some(strategy.clone()),
                     None => {
                         *slot = Some(DomainResolver {
+                            explicit_server: false,
                             server: None,
                             strategy: Some(strategy.clone()),
                             disable_cache: false,

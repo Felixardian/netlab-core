@@ -808,6 +808,25 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     }
     for outbound in &options.outbounds {
         match &outbound.kind {
+            // HTTP and SSH construct a resolver for a detoured TCP server
+            // name, never for an IP literal (common/dialer/dialer.go).
+            OutboundKind::Http {
+                server,
+                version: 0..=2,
+                detour: Some(_),
+                domain_resolver,
+                ..
+            }
+            | OutboundKind::Ssh {
+                server,
+                detour: Some(_),
+                domain_resolver,
+                ..
+            } if (outbound.network.is_empty() || outbound.network.iter().any(|n| n == "tcp"))
+                && server.parse::<std::net::IpAddr>().is_err() =>
+            {
+                check_resolver(domain_resolver, "domain_resolver", problems)
+            }
             OutboundKind::Direct {
                 domain_resolver, ..
             }

@@ -184,6 +184,10 @@ pub fn h2_receive_windows(stream: Option<u64>, connection: Option<u64>) -> (u32,
 
 #[derive(Debug, Clone)]
 pub struct DomainResolver {
+    /// Set only for a nonempty configured tag. Legacy domain_strategy and
+    /// empty strings can acquire a server from route.default_domain_resolver
+    /// later, but must not opt a TCP detour into local server resolution.
+    pub explicit_server: bool,
     /// DNS server tag; `None` when only a strategy was given
     /// (legacy dialer `domain_strategy`, option/outbound.go:
     /// deprecated, migrated to domain resolver) — resolution then

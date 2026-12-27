@@ -4,6 +4,13 @@
 #[allow(unused_imports)]
 use super::*;
 
+tokio::task_local! {
+    // DNS transports and packet relays can recursively open TCP streams
+    // (including SOCKS control, mux and UoT). Keep their dial policy intact
+    // across every nested detour, even when a child target says "tcp".
+    pub(super) static DNS_OR_PACKET_DIAL: ();
+}
+
 impl Engine {
     /// Dial the proxy server and layer tls + v2ray transport
     /// (official outbound constructors). QUIC transport dials UDP
@@ -499,6 +506,46 @@ impl Engine {
         depth: usize,
     ) -> Result<BoxStream, CoreError> {
         if let Some(detour) = detour {
+            // common/dialer/{dialer,resolve}.go: only an explicit, nonempty
+            // server tag wraps a detour. Never resolve the application target
+            // here or replace the server name used by TLS and the transport.
+            if let Some(resolver) = domain_resolver.filter(|r| {
+                r.explicit_server
+                    && r.server_tag().is_some()
+                    && target.network == "tcp"
+                    && server.parse::<IpAddr>().is_err()
+                    && DNS_OR_PACKET_DIAL.try_with(|_| ()).is_err()
+            }) {
+                let ips = self
+                    .dns
+                    .resolve_detour_server(server, resolver, &target.inbound)
+                    .await?;
+                // A detour dials serially in resolver order. No detached
+                // attempts: dropping this future cancels the current dial.
+                let mut errors = Vec::new();
+                for ip in ips {
+                    let leaf = self.resolve_group(detour, 0)?;
+                    let hop = Target {
+                        host: ip.to_string(),
+                        port: server_port,
+                        network: "tcp".into(),
+                        inbound: target.inbound.clone(),
+                        meta: Default::default(),
+                    };
+                    match self.dial_leaf(&leaf, &hop, depth + 1).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(e) => errors.push(format!(
+                            "detour {leaf} -> {server}:{server_port} ({}): {e}",
+                            std::net::SocketAddr::new(ip, server_port)
+                        )),
+                    }
+                }
+                return Err(if errors.is_empty() {
+                    msg(format!("dns: no addresses for {server}"))
+                } else {
+                    msg(errors.join(" | "))
+                });
+            }
             let leaf = self.resolve_group(detour, 0)?;
             let server_target = Target {
                 host: server.to_string(),

@@ -326,6 +326,70 @@ impl DnsRouter {
         cname_chain: &mut Vec<String>,
         query_options: &ResolveQueryOptions,
     ) -> Result<Vec<IpAddr>, CoreError> {
+        self.resolve_with_timeout(
+            domain,
+            server,
+            strategy,
+            inbound,
+            skip_fakeip,
+            cname_chain,
+            query_options,
+            None,
+        )
+        .await
+    }
+
+    /// Explicit lookup for a detoured TCP proxy. Pass the configured
+    /// timeout into each query so it can override a shorter DNS default.
+    pub async fn resolve_detour_server(
+        self: &Arc<Self>,
+        domain: &str,
+        resolver: &common::DomainResolver,
+        inbound: &str,
+    ) -> Result<Vec<IpAddr>, CoreError> {
+        let tag = resolver
+            .server_tag()
+            .ok_or_else(|| msg("missing explicit domain resolver"))?;
+        let timeout = match resolver
+            .timeout
+            .as_deref()
+            .and_then(common::parse_signed_timeout)
+        {
+            Some((true, _)) => return Err(msg(format!("dns: lookup {domain} via {tag}: timeout"))),
+            Some((false, value)) if !value.is_zero() => Some(value),
+            _ => None,
+        };
+        let options = ResolveQueryOptions {
+            disable_cache: resolver.disable_cache,
+            disable_optimistic_cache: resolver.disable_optimistic_cache,
+            rewrite_ttl: resolver.rewrite_ttl,
+            client_subnet: resolver.client_subnet.clone(),
+        };
+        Box::pin(self.resolve_with_timeout(
+            domain,
+            Some(tag),
+            resolver.strategy.as_deref(),
+            inbound,
+            true,
+            &mut Vec::new(),
+            &options,
+            timeout,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_with_timeout(
+        self: &Arc<Self>,
+        domain: &str,
+        server: Option<&str>,
+        strategy: Option<&str>,
+        inbound: &str,
+        skip_fakeip: bool,
+        cname_chain: &mut Vec<String>,
+        query_options: &ResolveQueryOptions,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<IpAddr>, CoreError> {
         if let Ok(ip) = domain.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
@@ -376,6 +440,7 @@ impl DnsRouter {
                     used_server: Some(used_server.clone()),
                     lookup: true,
                     used_strategy: Some(used_strategy.clone()),
+                    timeout,
                     disable_cache: query_options.disable_cache,
                     disable_optimistic_cache: query_options.disable_optimistic_cache,
                     rewrite_ttl: query_options.rewrite_ttl,
@@ -483,7 +548,7 @@ impl DnsRouter {
                         cname_chain.join(" -> ")
                     )));
                 }
-                return Box::pin(self.resolve_domain_inner(
+                return Box::pin(self.resolve_with_timeout(
                     &target,
                     server,
                     Some(strategy),
@@ -491,6 +556,7 @@ impl DnsRouter {
                     skip_fakeip,
                     cname_chain,
                     query_options,
+                    timeout,
                 ))
                 .await
                 .map_err(|e| {

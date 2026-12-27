@@ -49,7 +49,28 @@ pub(crate) fn parse_outbound_tagged(
     let result = crate::with_inout_lenient_keys(ty == "http", || {
         parse_outbound_kind(&cleaned, index, default_tag)
     });
-    crate::inout_validate::merge_problems(result, problems)
+    let mut outbound = crate::inout_validate::merge_problems(result, problems)?;
+    // validate_inout normalizes negative durations to unset. A signed
+    // domain_resolver timeout is a DNS deadline (dns/client.go), so an
+    // already expired query must not acquire the default timeout.
+    if outbound.kind.detour().is_some()
+        && outbound
+            .kind
+            .server_endpoint()
+            .is_some_and(|(server, _)| server.parse::<std::net::IpAddr>().is_err())
+    {
+        if let Some(timeout) = obj
+            .get("domain_resolver")
+            .and_then(|r| r.get("timeout"))
+            .and_then(Value::as_str)
+            .filter(|s| common::parse_signed_timeout(s).is_some_and(|(negative, _)| negative))
+        {
+            if let Some(Some(resolver)) = outbound_domain_resolver_mut(&mut outbound.kind) {
+                resolver.timeout = Some(timeout.to_string());
+            }
+        }
+    }
+    Ok(outbound)
 }
 
 fn parse_outbound_kind(

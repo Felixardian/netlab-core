@@ -12,6 +12,7 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
     // option/outbound.go DomainResolveOptions: string or object form.
     if let Some(s) = v.as_str() {
         return Ok(DomainResolver {
+            explicit_server: !s.is_empty(),
             server: (!s.is_empty()).then(|| s.to_string()),
             strategy: None,
             disable_cache: false,
@@ -45,6 +46,7 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
         }
     }
     Ok(DomainResolver {
+        explicit_server: true,
         server: Some(
             get_str(obj, "server")
                 .filter(|s| !s.is_empty())
@@ -103,6 +105,7 @@ pub(crate) fn opt_resolver(
             }
             None => {
                 resolver = Some(DomainResolver {
+                    explicit_server: false,
                     server: None,
                     strategy: Some(strategy),
                     disable_cache: false,

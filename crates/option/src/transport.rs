@@ -765,6 +765,7 @@ pub(crate) fn parse_xhttp_download(
             _ => get_str(obj, "domain_strategy")
                 .filter(|s| !s.is_empty())
                 .map(|strategy| DomainResolver {
+                    explicit_server: false,
                     server: None,
                     strategy: Some(strategy),
                     disable_cache: false,
