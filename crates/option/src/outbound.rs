@@ -124,8 +124,19 @@ fn parse_outbound_kind(
                     "destination override fields in direct outbound are deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, use route options instead",
                 ));
             }
+            // protocol/direct/outbound.go rejects a declared direct's own
+            // nonempty tag before parameter binding. Don't register a derived
+            // endpoint for it. Keep malformed references and providers on the
+            // normal decoder path (option/outbound_reference.go).
+            let detour = obj
+                .get("detour")
+                .filter(|_| default_tag)
+                .and_then(|value| value.get("tag")?.as_str())
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned)
+                .or_else(|| get_ref(obj, "detour"));
             OutboundKind::Direct {
-                detour: get_ref(obj, "detour"),
+                detour,
                 domain_resolver: opt_resolver(&direct_obj)?,
                 proxy_protocol,
             }

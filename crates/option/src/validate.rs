@@ -150,6 +150,11 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         };
     for outbound in &options.outbounds {
         match &outbound.kind {
+            // A nonempty direct.detour fails in NewOutbound, even for an
+            // unknown tag. Preserve the existing empty-string reference check.
+            OutboundKind::Direct {
+                detour: Some(tag), ..
+            } if !tag.is_empty() => {}
             OutboundKind::Direct { detour, .. }
             | OutboundKind::Socks { detour, .. }
             | OutboundKind::Shadowsocks { detour, .. }

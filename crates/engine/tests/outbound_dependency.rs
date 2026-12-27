@@ -151,3 +151,70 @@ async fn startup_and_same_engine_retry_fail_before_binding() {
         assert_eq!(err.to_string(), "circular outbound dependency: a -> g -> a");
     }
 }
+
+#[test]
+fn d03_direct_rejects_before_reference_binding_and_sorting() {
+    let error = "initialize outbound[1]: `detour` is not supported in direct context";
+    for detour in [
+        json!("p"),
+        json!("g"),
+        json!("d"),
+        json!("missing"),
+        json!(" "),
+        json!({"tag":"p"}),
+        json!({"tag":"p","x":"a"}),
+    ] {
+        // 'p' is selected. Even an unused direct must be constructed.
+        let engine = construct(json!({"outbounds":[
+            group("g", &["p", "d"]),
+            {"type":"direct","tag":"d","detour":detour},
+            http("p", Value::Null)
+        ]}));
+        assert_eq!(engine.construction_error().as_deref(), Some(error));
+        assert_eq!(engine.construction_error().as_deref(), Some(error));
+    }
+}
+
+#[test]
+fn d03_direct_target_and_empty_reference_boundaries() {
+    for config in [
+        json!({}),
+        json!({"outbounds":[{"type":"direct","tag":"d","detour":null}]}),
+        json!({"outbounds":[group("g", &["d"]),{"type":"direct","tag":"d"}]}),
+        json!({"outbounds":[http("p","d"),{"type":"direct","tag":"d"}]}),
+        json!({"outbounds":[http("p","d"),{"type":"direct","tag":"d","connect_timeout":"4s"}]}),
+    ] {
+        assert_eq!(construct(config).construction_error(), None);
+    }
+    // D13: preserve the existing handling of an explicit empty string.
+    for node in [
+        json!({"type":"direct","tag":"d","detour":""}),
+        http("p", ""),
+    ] {
+        let input = json!({"outbounds":[node]}).to_string();
+        option::check_fragment(&input).unwrap();
+        assert!(option::parse(&input)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("detour references unknown outbound"));
+    }
+    let malformed = json!({"outbounds":[{"type":"direct","detour":{"tag":""}}]});
+    assert!(option::check_fragment(&malformed.to_string()).is_err());
+}
+
+#[tokio::test]
+async fn d03_startup_rejects_before_bind_on_each_attempt() {
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let engine = construct(json!({
+        "inbounds":[{"type":"socks","listen":"127.0.0.1","listen_port":reserved.local_addr().unwrap().port()}],
+        "outbounds":[{"type":"direct","detour":"p"},http("p",Value::Null)]
+    }));
+    for _ in 0..2 {
+        let err = engine.start_inbounds().await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "initialize outbound[0]: `detour` is not supported in direct context"
+        );
+    }
+}

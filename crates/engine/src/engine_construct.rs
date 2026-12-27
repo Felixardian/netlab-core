@@ -310,7 +310,16 @@ impl Engine {
     pub(crate) fn outbound_dependency_error(&self) -> Option<String> {
         let options = &self.options;
         let mut nodes = Vec::with_capacity(options.outbounds.len() + options.endpoints.len());
-        for outbound in &options.outbounds {
+        for (index, outbound) in options.outbounds.iter().enumerate() {
+            // protocol/direct/outbound.go NewOutbound runs before dependency
+            // sorting. A self-reference is a direct error, not a cycle.
+            if matches!(outbound.kind, OutboundKind::Direct { .. })
+                && outbound.kind.detour().is_some()
+            {
+                return Some(format!(
+                    "initialize outbound[{index}]: `detour` is not supported in direct context"
+                ));
+            }
             let members: &[String] = match &outbound.kind {
                 OutboundKind::Selector { outbounds, .. }
                 | OutboundKind::UrlTest { outbounds, .. }
