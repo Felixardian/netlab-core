@@ -612,7 +612,30 @@ fn client_config_cache_key(
             text(key, value);
         }
     }
-    let mut key = Vec::new();
+    // Reserve for the common fixed fields and the largest variable inputs.
+    // This is only a hint. The length-prefixed encoding below defines identity.
+    fn list_bytes(values: &[String]) -> usize {
+        values.iter().map(|value| 8 + value.len()).sum()
+    }
+    fn source_bytes(inline: &[String], path: &str) -> usize {
+        if inline.is_empty() && !path.is_empty() {
+            // Path field plus the tagged path, file length and mtime in pem_source_key.
+            2 * path.len() + 8 + 1 + 8 + 16
+        } else {
+            list_bytes(inline) + path.len()
+        }
+    }
+    let capacity = 256
+        + server.len()
+        + tls.server_name.as_ref().map_or(0, String::len)
+        + list_bytes(&tls.alpn)
+        + source_bytes(&tls.certificate, &tls.certificate_path)
+        + source_bytes(&tls.client_certificate, &tls.client_certificate_path)
+        + source_bytes(&tls.client_key, &tls.client_key_path)
+        + tls.ech.as_ref().map_or(0, |ech| {
+            32 + source_bytes(&ech.config, &ech.config_path) + ech.query_server_name.len()
+        });
+    let mut key = Vec::with_capacity(capacity);
     key.push(match entry {
         crate::tls_dispatch::EntryKind::Tcp => 1,
         crate::tls_dispatch::EntryKind::RustlsConfig => 2,
@@ -1440,6 +1463,39 @@ mod config_cache_tests {
                 .unwrap()
                 .enable_sni
         );
+    }
+
+    #[test]
+    fn cache_key_preserves_variable_field_boundaries() {
+        let key = |tls: &TlsOptions| {
+            client_config_cache_key(tls, "scope.test", None, crate::tls_dispatch::EntryKind::Tcp)
+                .unwrap()
+        };
+        let mut tls = TlsOptions {
+            enabled: true,
+            server_name: Some("a.test".into()),
+            alpn: vec!["ab".into(), "c".into()],
+            certificate: vec!["x".repeat(4096), "yz".into()],
+            ..Default::default()
+        };
+        let original = key(&tls);
+        assert_eq!(original, key(&tls.clone()));
+
+        tls.alpn = vec!["a".into(), "bc".into()];
+        assert_ne!(original, key(&tls));
+        tls.alpn = vec!["ab".into(), "c".into()];
+        tls.certificate = vec![format!("{}y", "x".repeat(4096)), "z".into()];
+        assert_ne!(original, key(&tls));
+
+        let same_size = key(&tls);
+        tls.server_name = Some("b.test".into());
+        assert_ne!(same_size, key(&tls));
+        let other_name = key(&tls);
+        tls.client_certificate.push("client-a".into());
+        assert_ne!(other_name, key(&tls));
+        let first_client = key(&tls);
+        tls.client_certificate[0] = "client-b".into();
+        assert_ne!(first_client, key(&tls));
     }
 
     #[test]
