@@ -224,8 +224,7 @@ fn ech_retry_list(err: &std::io::Error) -> Option<Vec<u8>> {
     (!configs.is_empty()).then(|| configs.get_encoding())
 }
 
-/// common/tls/client.go defaultDialer.DialTLSContext, limited to the
-/// HTTP/1 TCP dialer with ECH and normal certificate validation.
+/// HTTP/1 TCP dial with both static and DNS-sourced ECH retry.
 pub async fn tls_wrap_http1<F>(
     stream: BoxStream,
     tls: &TlsOptions,
@@ -235,8 +234,27 @@ pub async fn tls_wrap_http1<F>(
 where
     F: std::future::Future<Output = Result<BoxStream, CoreError>>,
 {
+    tls_wrap_http_tcp(stream, tls, server, true, redial).await
+}
+
+/// common/tls/client.go defaultDialer.DialTLSContext. HTTP/2 opts into
+/// DNS-sourced ECH retry only. Both attempts must use the same ALPN offer
+/// and normal certificate verification, before sending application data.
+pub async fn tls_wrap_http_tcp<F>(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+    retry_static: bool,
+    redial: impl FnOnce() -> F,
+) -> Result<BoxStream, CoreError>
+where
+    F: std::future::Future<Output = Result<BoxStream, CoreError>>,
+{
     let mut update = None;
     let resolved = if can_retry_static_ech(tls) {
+        if !retry_static {
+            return tls_wrap(stream, tls, server).await;
+        }
         None
     } else if can_retry_ech(tls) {
         // Preserve capability checks before DNS. Freeze this one lookup

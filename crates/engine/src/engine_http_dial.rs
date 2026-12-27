@@ -225,18 +225,22 @@ impl Engine {
                                 }
                             }
                         }
-                        // transport/http/client.go: only the underlying TLS dial can
-                        // be repeated. CONNECT is sent by the caller after success.
-                        if http1_tcp && alpn == protocol::HttpAlpn::H1Only {
-                            return tls::client::tls_wrap_http1(
-                                stream,
-                                &tls,
-                                &parts.server,
-                                connect,
-                            )
-                            .await;
-                        }
-                        tls::tls::tls_wrap(stream, &tls, &parts.server).await
+                        // transport/http/client_h2.go dials TLS before any h2
+                        // preface or CONNECT. Only retry that dial, never a stream
+                        // on the pooled connection. Keep static retry HTTP/1-only.
+                        let retry_static = match alpn {
+                            protocol::HttpAlpn::H1Only if http1_tcp => true,
+                            protocol::HttpAlpn::H2OrH1 if target.network == "tcp" => false,
+                            _ => return tls::tls::tls_wrap(stream, &tls, &parts.server).await,
+                        };
+                        tls::client::tls_wrap_http_tcp(
+                            stream,
+                            &tls,
+                            &parts.server,
+                            retry_static,
+                            connect,
+                        )
+                        .await
                     }
                     None => Ok(stream),
                 }
@@ -308,5 +312,57 @@ impl Engine {
             .entry(tag.to_string())
             .or_insert_with(|| Arc::new(quic::QuicCache::new()))
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tls::ech_query::{take_ech_retry_sender, with_ech_config_query, EchConfigQuery};
+
+    #[tokio::test]
+    async fn http_ech_retry_scope() {
+        use protocol::HttpAlpn::{H1Only, H2OrH1};
+        // Stop at DNS, before any handshake. A retry sender permits a
+        // later authenticated rejection to update this lookup's entry.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for (network, alpn, http1, insecure, retry) in [
+            ("tcp", H2OrH1, false, false, true),
+            ("udp", H2OrH1, false, false, false),
+            ("tcp", H2OrH1, false, true, false),
+            ("tcp", H1Only, false, false, false),
+            ("tcp", H1Only, true, false, true),
+        ] {
+            let config = serde_json::json!({"outbounds":[{
+                "type":"http", "tag":"local", "server":"127.0.0.1", "server_port":port,
+                "version":if http1 { 1 } else { 2 },
+                "tls":{"enabled":true, "server_name":"inner.test", "insecure":insecure,
+                       "ech":{"enabled":true, "query_server_name":"cache.test"}}
+            }]});
+            let engine = Engine::new(option::parse(&config.to_string()).unwrap());
+            assert!(engine.construction_error().is_none());
+            let (_, parts) = engine.http_client("local", &engine.options.outbounds[0].kind);
+            let target = Target {
+                host: "127.0.0.1".into(),
+                port: 17000,
+                network: network.into(),
+                inbound: "in".into(),
+                meta: Default::default(),
+            };
+            let connect = engine.http_connect_fn(&parts, target, 0, http1);
+            let query: EchConfigQuery = Arc::new(move |name| {
+                assert_eq!(name, "cache.test");
+                assert_eq!(
+                    take_ech_retry_sender().is_some(),
+                    retry,
+                    "{network} {alpn:?} http1={http1} insecure={insecure}"
+                );
+                Box::pin(async { Err(common::msg("stop at ECH lookup")) })
+            });
+            let result = with_ech_config_query(query, connect(alpn)).await;
+            let err = result.err().expect("DNS failure must abort TLS");
+            assert!(err.to_string().contains("stop at ECH lookup"), "{err}");
+        }
     }
 }
