@@ -11,10 +11,10 @@
 //! this path is taken only for utls enabled + a
 //! boring-conclusion parrot (chrome family / edge / qq /
 //! random-when-chrome) + no Vision splice + no REALITY +
-//! no pins/client-cert/cipher_suites/kernel TLS. Real ECH
-//! requires verified TCP chrome, explicit ECH config and ALPN,
-//! and DNS SNI. Only this path accepts replacement custom
-//! roots. Unsupported ECH combinations fail closed.
+//! no cipher_suites/kernel TLS. Explicit per-outbound roots or
+//! leaf pins also allow a client identity. Real ECH still requires
+//! verified TCP chrome, explicit ECH config and ALPN, and DNS SNI.
+//! Unsupported ECH combinations fail closed.
 //!
 //! Why stock boring cannot do REALITY (research conclusion,
 //! Phase0 scope): REALITY needs (1) the ClientHello session_id
@@ -63,7 +63,7 @@
 //!   matches modulo PSK.
 //! - No session resumption / PSK across dials (fresh
 //!   `SslConnector` per dial; same as hand-written).
-//! - Certificate verification uses BoringSSL's default verify
+//! - Without explicit trust, verification uses BoringSSL's default verify
 //!   paths (system roots). On Android those paths are typically
 //!   absent, so verified dials may fail there until a root
 //!   store is wired; `insecure` dials are unaffected.
@@ -344,6 +344,10 @@ fn apply_ffi_parrot_extensions(
     Ok(())
 }
 
+fn has_leaf_pins(tls: &TlsOptions) -> bool {
+    !tls.certificate_sha256.is_empty() || !tls.certificate_public_key_sha256.is_empty()
+}
+
 fn build_connector(
     tls: &TlsOptions,
     parrot: &Parrot,
@@ -354,20 +358,42 @@ fn build_connector(
     let apply = |what: &str, result: Result<(), boring::error::ErrorStack>| {
         result.map_err(|e| msg(format!("boring utls: {what}: {e}")))
     };
-    if tls.ech.as_ref().is_some_and(|e| e.enabled) {
-        // beta.6 common/tls/utls_client.go builds a new pool. Adding roots
-        // to the connector's default store would also trust system CAs.
-        if let Some(roots) = crate::verify::custom_roots_arc(tls)? {
-            use boring::x509::{store::X509StoreBuilder, X509};
-            let mut store = X509StoreBuilder::new()
-                .map_err(|e| msg(format!("boring utls: ECH root store: {e}")))?;
-            for der in roots.iter() {
-                let cert = X509::from_der(der)
-                    .map_err(|e| msg(format!("boring utls: ECH root certificate: {e}")))?;
-                apply("ECH root store", store.add_cert(cert))?;
-            }
-            builder.set_cert_store(store.build());
+    // common/tls/utls_client.go replaces the default pool, it does not
+    // append to system trust. Keep the ECH diagnostics for that path.
+    if let Some(roots) = crate::verify::custom_roots_arc(tls)? {
+        use boring::x509::{store::X509StoreBuilder, X509};
+        let label = if tls.ech.as_ref().is_some_and(|e| e.enabled) {
+            "ECH root"
+        } else {
+            "root"
+        };
+        let mut store =
+            X509StoreBuilder::new().map_err(|e| msg(format!("boring utls: {label} store: {e}")))?;
+        for der in roots.iter() {
+            let cert = X509::from_der(der)
+                .map_err(|e| msg(format!("boring utls: {label} certificate: {e}")))?;
+            apply(&format!("{label} store"), store.add_cert(cert))?;
         }
+        builder.set_cert_store(store.build());
+    }
+    if !tls.client_certificate.is_empty() || !tls.client_certificate_path.is_empty() {
+        use boring::{pkey::PKey, x509::X509};
+        let (chain, key) = crate::client::client_cert(tls)?
+            .ok_or_else(|| msg("boring utls: missing client identity"))?;
+        let mut certs = chain.iter().map(|der| {
+            X509::from_der(der).map_err(|e| msg(format!("boring utls: client certificate: {e}")))
+        });
+        let leaf = certs
+            .next()
+            .ok_or_else(|| msg("boring utls: empty client chain"))??;
+        apply("client certificate", builder.set_certificate(&leaf))?;
+        for cert in certs {
+            apply("client chain", builder.add_extra_chain_cert(cert?))?;
+        }
+        let key = PKey::private_key_from_der(&key)
+            .map_err(|e| msg(format!("boring utls: client key: {e}")))?;
+        apply("client key", builder.set_private_key(&key))?;
+        apply("client key pair", builder.check_private_key())?;
     }
     // Cipher list: catalogue TLS<=1.2 suites in order
     // (TLS 1.3 suites are fixed by BoringSSL in catalogue
@@ -513,7 +539,23 @@ fn build_connector(
         "max_version",
         builder.set_max_proto_version(Some(ssl_version(max_wire))),
     )?;
-    if tls.insecure {
+    // common/tls/std_client.go VerifyPinnedCertificate: either hash of
+    // the leaf suffices. Require the check inside the handshake, even for
+    // insecure + pins and before disclosing a client certificate.
+    if has_leaf_pins(tls) {
+        use boring::ssl::{SslAlert, SslVerifyError};
+        let cert = crate::tls13::decode_pins(&tls.certificate_sha256)?;
+        let spki = crate::tls13::decode_pins(&tls.certificate_public_key_sha256)?;
+        builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
+            let reject = || SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE);
+            let leaf = ssl
+                .peer_cert_chain()
+                .and_then(|chain| chain.get(0))
+                .ok_or_else(reject)?;
+            let der = leaf.to_der().map_err(|_| reject())?;
+            crate::tls13::verify_pinned(&cert, &spki, &[der]).map_err(|_| reject())
+        });
+    } else if tls.insecure {
         builder.set_verify(SslVerifyMode::NONE);
     }
     // Keylog capture (Concord boring_backend principle):
@@ -591,7 +633,7 @@ async fn dial_boring_parrot(
         .filter(|n| !n.is_empty())
         .unwrap_or(server);
     config.set_use_server_name_indication(!tls.disable_sni);
-    config.set_verify_hostname(!tls.insecure);
+    config.set_verify_hostname(!tls.insecure && !has_leaf_pins(tls));
     // utls_client.go tlsConfig.Time = TimeFuncFromContext:
     // certificate validity is judged on the NTP-corrected
     // clock, not the system clock.
@@ -671,7 +713,7 @@ async fn dial_boring_parrot(
             .ssl()
             .selected_alpn_protocol()
             .map(|proto| String::from_utf8_lossy(proto).into_owned()),
-        verification: if tls.insecure {
+        verification: if tls.insecure && !has_leaf_pins(tls) {
             crate::tls_dispatch::VerificationOutcome::InsecureSkipped
         } else {
             crate::tls_dispatch::VerificationOutcome::Verified

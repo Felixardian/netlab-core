@@ -397,34 +397,39 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|name| !name.is_empty())
 }
 
-/// Fields the boring Phase0 path does not honor; when any is
-/// set, a boring-conclusion parrot stays on the hand-written path (which
-/// honors them) instead of silently dropping one.
-/// Registered architecture difference (F-T6, audit
-/// behavior-audit-uncovered): behavior stays correct, but
-/// the chrome/edge hello shape silently switches backend
-/// when one of these fields appears; the choice is recorded
-/// in ResolvedTlsConfig, not an error.
-/// curve_preferences is deliberately absent: official
-/// utls_client.go ignores it with uTLS, so both fingerprint
-/// backends ignore it too.
+/// Preserve the existing BoringSSL system-root and strict ECH paths.
+/// For ordinary uTLS, a replacement CA pool or valid leaf pins give us
+/// an explicit trust source. Keep store overrides, SBR-only policies,
+/// unsupported key configurations and unrecognised pins on the original
+/// backend. As in common/tls/utls_client.go, uTLS ignores curve_preferences.
 fn boring_eligible(tls: &TlsOptions) -> bool {
-    !tls.kernel_tx
-        && !tls.kernel_rx
-        && crate::cert_store::current_certificate_store()
-            .is_none_or(|store| store.is_plain_system())
-        // Only the strict ECH path installs a replacement per-outbound CA pool.
-        && (tls.ech.as_ref().is_some_and(|e| e.enabled)
-            || (tls.certificate.is_empty() && tls.certificate_path.is_empty()))
-        && tls.certificate_sha256.is_empty()
-        && tls.certificate_public_key_sha256.is_empty()
-        && tls.certificate_pin_sha256.is_empty()
-        && tls.certificate_server_name.is_empty()
-        && tls.client_certificate.is_empty()
-        && tls.client_certificate_path.is_empty()
-        && tls.client_key.is_empty()
-        && tls.client_key_path.is_empty()
-        && tls.cipher_suites.is_empty()
+    if tls.kernel_tx
+        || tls.kernel_rx
+        || crate::cert_store::current_certificate_store()
+            .is_some_and(|store| !store.is_plain_system())
+        || !tls.certificate_pin_sha256.is_empty()
+        || !tls.certificate_server_name.is_empty()
+        || !tls.cipher_suites.is_empty()
+    {
+        return false;
+    }
+    let roots = !tls.certificate.is_empty() || !tls.certificate_path.is_empty();
+    let pins = !tls.certificate_sha256.is_empty() || !tls.certificate_public_key_sha256.is_empty();
+    let cert = !tls.client_certificate.is_empty() || !tls.client_certificate_path.is_empty();
+    let key = !tls.client_key.is_empty() || !tls.client_key_path.is_empty();
+    if tls.ech.as_ref().is_some_and(|e| e.enabled) {
+        return !pins && !cert && !key;
+    }
+    if !roots && !pins {
+        return !cert && !key;
+    }
+    if cert != key || (roots && (pins || tls.insecure)) {
+        return false;
+    }
+    tls.certificate_sha256
+        .iter()
+        .chain(&tls.certificate_public_key_sha256)
+        .all(|pin| crate::verify::base64_decode(pin.trim()).is_some_and(|hash| hash.len() == 32))
 }
 
 /// Capability resolver: parse + validate + pick the single
@@ -989,6 +994,91 @@ mod tests {
         let resolved = resolve(&utls("android"), "example.com", &ResolveContext::tcp(true))
             .expect("vision+android legacy path");
         assert_eq!(resolved.backend, TlsBackend::CustomTls13);
+    }
+
+    #[test]
+    fn utls_explicit_trust_keeps_backend_and_policy_boundaries() {
+        use super::{TlsBackend, VerifyPolicy};
+        let expected = if cfg!(feature = "boring-utls") {
+            TlsBackend::BoringUtls
+        } else {
+            TlsBackend::CustomTls13
+        };
+        let pin = "A".repeat(43) + "=";
+        for name in ["chrome", "edge", "qq", "firefox", "safari", "ios"] {
+            let eligible = matches!(name, "chrome" | "edge" | "qq");
+            let backend = if eligible {
+                expected
+            } else {
+                TlsBackend::CustomTls13
+            };
+            let mut roots = utls(name);
+            roots.certificate_path = "ca.pem".into();
+            let mut pinned = utls(name);
+            pinned.certificate_sha256.push(pin.clone());
+            pinned.insecure = true;
+            let mut spki = utls(name);
+            spki.certificate_public_key_sha256.push(pin.clone());
+            for (mut tls, policy) in [
+                (roots.clone(), VerifyPolicy::Roots),
+                (pinned.clone(), VerifyPolicy::Pins),
+                (spki, VerifyPolicy::Pins),
+            ] {
+                for mtls in [false, true] {
+                    if mtls {
+                        tls.client_certificate_path = "client.pem".into();
+                        assert!(resolve_tcp(&tls).is_err());
+                        tls.client_key_path = "client.key".into();
+                    }
+                    let resolved = resolve_tcp(&tls).unwrap();
+                    assert_eq!(resolved.backend, backend, "{name}");
+                    assert_eq!(resolved.verify_policy, policy);
+                    assert_eq!(
+                        resolved.offered_versions.contains(&TlsVersion::V12),
+                        backend == TlsBackend::BoringUtls
+                    );
+                    let mut only12 = tls.clone();
+                    only12.max_version = "1.2".into();
+                    assert_eq!(
+                        resolve_tcp(&only12).is_ok(),
+                        backend == TlsBackend::BoringUtls
+                    );
+                    assert_eq!(
+                        resolve(&tls, "example.com", &ResolveContext::tcp(true))
+                            .unwrap()
+                            .backend,
+                        TlsBackend::CustomTls13
+                    );
+                }
+            }
+            roots.certificate_sha256.push(pin.clone());
+            assert!(resolve_tcp(&roots).is_err());
+            pinned.certificate_public_key_sha256.push("invalid".into());
+            assert_eq!(
+                resolve_tcp(&pinned).unwrap().backend,
+                TlsBackend::CustomTls13
+            );
+        }
+        let mut system = utls("chrome");
+        system.client_certificate_path = "client.pem".into();
+        system.client_key_path = "client.key".into();
+        assert_eq!(
+            resolve_tcp(&system).unwrap().backend,
+            TlsBackend::CustomTls13
+        );
+        let mut ech = utls("chrome");
+        ech.alpn.push("h2".into());
+        ech.ech = Some(EchOptions {
+            enabled: true,
+            config_path: "config.pem".into(),
+            ..Default::default()
+        });
+        ech.certificate_sha256.push(pin);
+        assert!(resolve_tcp(&ech).is_err());
+        ech.certificate_sha256.clear();
+        ech.client_certificate_path = "client.pem".into();
+        ech.client_key_path = "client.key".into();
+        assert!(resolve_tcp(&ech).is_err());
     }
 
     #[test]
