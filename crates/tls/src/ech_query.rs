@@ -70,6 +70,71 @@ fn ech_legacy_check(tls: &TlsOptions) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Construction-time validation of user input only. common/tls/ech.go
+/// parseECHClientConfig checks the PEM envelope, not the ECHConfigList
+/// inside it. DNS results are internal raw lists, never input to this check.
+pub fn validate_static_ech(tls: &TlsOptions, naive: bool) -> Result<(), CoreError> {
+    let Some(ech) = tls.ech.as_ref().filter(|e| tls.enabled && e.enabled) else {
+        return Ok(());
+    };
+    let Some(pem) = read_pem_source(&ech.config, &ech.config_path, "ECH config")? else {
+        return Ok(());
+    };
+    // protocol/naive/outbound.go reads the same PEM directly, without
+    // parseECHClientConfig's legacy option check.
+    if !naive {
+        ech_legacy_check(tls)?;
+    }
+    if !pem.is_empty() && !valid_ech_pem(&pem) {
+        return Err(msg("invalid ECH configs pem"));
+    }
+    Ok(())
+}
+
+/// Go pem.Decode accepts a preamble. The first decodable block must be
+/// ECH CONFIGS with no remainder, even an extra newline. The general
+/// pem_blocks helper deliberately ignores other labels and trailing data.
+fn valid_ech_pem(pem: &str) -> bool {
+    let mut lines = pem.lines().peekable();
+    let mut label = None;
+    let mut headers = false;
+    let mut body = String::new();
+    while let Some(line) = lines.next() {
+        let line = line.trim_end_matches([' ', '\t']);
+        if let Some(begin) = line.strip_prefix("-----BEGIN ") {
+            label = begin.strip_suffix("-----");
+            headers = true;
+            body.clear();
+            continue;
+        }
+        let Some(kind) = label else { continue };
+        if let Some(end) = line.strip_prefix("-----END ") {
+            label = None;
+            if end.strip_suffix("-----") != Some(kind)
+                || body.trim_end_matches('=').contains('=')
+                || common::base64_decode_strict(&body).is_none()
+            {
+                continue;
+            }
+            return kind == "ECH CONFIGS" && lines.next().is_none();
+        }
+        if headers && line.contains(':') {
+            // encoding/pem requires a separator after the final header
+            // when no body follows. A block without headers may be empty.
+            if lines
+                .peek()
+                .is_some_and(|next| next.starts_with("-----END "))
+            {
+                label = None;
+            }
+            continue;
+        }
+        headers = false;
+        body.extend(line.chars().filter(|c| !matches!(c, ' ' | '\t' | '\r')));
+    }
+    false
+}
+
 /// Query name for query-only ECH (ech.go echQueryServerName):
 /// query_server_name wins, else the TLS server name (which
 /// defaults to the server address).
@@ -165,6 +230,81 @@ pub(crate) fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreE
 #[cfg(test)]
 mod ech_retry_tests {
     use super::*;
+
+    #[test]
+    fn static_ech_checks_first_pem_block_and_remainder() {
+        let pem = "-----BEGIN ECH CONFIGS-----\nAQID\n-----END ECH CONFIGS-----";
+        assert!(valid_ech_pem(pem));
+        assert!(valid_ech_pem(&format!("comment\n{pem}\n")));
+        assert!(valid_ech_pem(&pem.replace('\n', "\r\n")));
+        assert!(valid_ech_pem(
+            &pem.replace("AQID", "Header: value\n\nA Q\tI D")
+        ));
+        assert!(valid_ech_pem(&pem.replace("AQID", "AQ==")));
+        assert!(valid_ech_pem(&pem.replace("AQID\n", "")));
+        assert!(!valid_ech_pem(&pem.replace("AQID", "Header: value")));
+        assert!(valid_ech_pem(&pem.replace("AQID", "Header: value\n")));
+        for body in ["AQ==AQ==", "A===", "_-AA", "AQ", "Q==Q", "AQID===="] {
+            assert!(!valid_ech_pem(&pem.replace("AQID", body)));
+        }
+        assert!(!valid_ech_pem(&pem.replace("END ECH", "END OTHER")));
+        assert!(!valid_ech_pem(&format!("{pem}\n\n")));
+        assert!(!valid_ech_pem(&format!("{pem}\njunk")));
+        assert!(!valid_ech_pem(&format!("{pem}\n{pem}")));
+        let other = pem.replace("ECH CONFIGS", "OTHER");
+        assert!(!valid_ech_pem(&format!("{other}\n{pem}")));
+        assert!(valid_ech_pem(&format!(
+            "{}\n{pem}",
+            pem.replace("AQID", "!")
+        )));
+    }
+
+    #[test]
+    fn static_ech_respects_source_precedence_and_validation_stage() {
+        let mut tls = TlsOptions {
+            enabled: true,
+            ech: Some(common::EchOptions {
+                enabled: true,
+                config: vec![
+                    "-----BEGIN ECH CONFIGS-----".into(),
+                    "AQID".into(),
+                    "-----END ECH CONFIGS-----".into(),
+                ],
+                config_path: "missing\0path".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        validate_static_ech(&tls, false).unwrap();
+        assert!(ech_config_list(&tls).is_err());
+        tls.ech.as_mut().unwrap().pq_signature_schemes_enabled = true;
+        assert!(validate_static_ech(&tls, false)
+            .unwrap_err()
+            .to_string()
+            .contains("legacy ECH options"));
+        validate_static_ech(&tls, true).unwrap();
+        tls.ech.as_mut().unwrap().pq_signature_schemes_enabled = false;
+        tls.ech.as_mut().unwrap().config = vec!["AQID".into()];
+        assert!(validate_static_ech(&tls, false)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid ECH configs pem"));
+        tls.ech.as_mut().unwrap().config.clear();
+        assert!(validate_static_ech(&tls, false)
+            .unwrap_err()
+            .to_string()
+            .contains("read ECH config"));
+        tls.enabled = false;
+        validate_static_ech(&tls, false).unwrap();
+        tls.enabled = true;
+        tls.ech.as_mut().unwrap().enabled = false;
+        validate_static_ech(&tls, false).unwrap();
+        let ech = tls.ech.as_mut().unwrap();
+        ech.enabled = true;
+        ech.config_path.clear();
+        ech.query_server_name = "cache.test".into();
+        validate_static_ech(&tls, false).unwrap();
+    }
 
     #[tokio::test]
     async fn ech_retry_sender_is_single_use_and_never_visible_while_awaiting_dns() {

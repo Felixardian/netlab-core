@@ -37,6 +37,7 @@ impl Engine {
             problems.push(error);
         }
         problems.extend(self.inbound_construction_problems());
+        problems.extend(self.outbound_ech_problems());
         problems.extend(self.service.unimplemented_services());
         if let Err(error) = self.start_http_client_manager() {
             problems.push(error.to_string());

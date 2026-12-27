@@ -10,6 +10,35 @@ use tokio::{net::UdpSocket, time::timeout};
 const NAME: &str = "cache.test";
 const LIMIT: Duration = Duration::from_secs(3);
 
+#[test]
+fn static_ech_rejected_during_construction_for_all_declared_clients() {
+    let http = |tag: &str, ech: serde_json::Value| {
+        json!({
+            "type":"http","tag":tag,"server":"127.0.0.1","server_port":443,
+            "tls":{"enabled":true,"ech":ech}
+        })
+    };
+    let config = json!({"outbounds":[
+        {"type":"direct","tag":"default"},
+        http("bad-inline", json!({"enabled":true,"config":["invalid"]})),
+        http("bad-path", json!({"enabled":true,"config_path":"missing\0path"})),
+        http("off", json!({"enabled":false,"config":["invalid"]})),
+        http("query", json!({"enabled":true,"query_server_name":NAME})),
+        http("opaque", json!({"enabled":true,"config":["-----BEGIN ECH CONFIGS-----","AQID","-----END ECH CONFIGS-----"]}))
+    ]});
+    let options = option::parse(&config.to_string()).unwrap();
+    let error = Engine::new(options).construction_error().unwrap();
+    assert!(
+        error.contains("http[bad-inline]: invalid ECH configs pem"),
+        "{error}"
+    );
+    assert!(
+        error.contains("http[bad-path]") && error.contains("read ECH config"),
+        "{error}"
+    );
+    assert_eq!(error.matches("initialize outbound[").count(), 2, "{error}");
+}
+
 struct Lab {
     servers: [UdpSocket; 2],
     engine: Arc<Engine>,
