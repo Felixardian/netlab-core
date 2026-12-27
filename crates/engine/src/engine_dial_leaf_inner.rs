@@ -5,6 +5,46 @@
 use super::*;
 
 impl Engine {
+    // common/dialer/detour.go: DialContext and ListenPacket check the
+    // explicitly named outbound on use, before resolving any selector.
+    pub(super) fn dial_outbound_kind(&self, tag: &str) -> Result<Option<OutboundKind>, CoreError> {
+        let kind = self.kind_clone(tag);
+        let Some(detour) = kind.as_ref().and_then(option::outbound_detour) else {
+            return Ok(kind);
+        };
+        // Leave the SBR cns dialer and direct's own constructor check alone.
+        if matches!(
+            kind,
+            Some(OutboundKind::Cns { .. } | OutboundKind::Direct { .. })
+        ) {
+            return Ok(kind);
+        }
+        if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == detour) {
+            if matches!(
+                &outbound.kind,
+                OutboundKind::Direct {
+                    detour: None,
+                    domain_resolver: None,
+                    ..
+                }
+            ) {
+                // protocol/direct/outbound.go IsEmpty compares Go duration
+                // values with zero. Pointer options (e.g. udp_fragment=false)
+                // remain significant. Do not mutate the actual dialer options.
+                let mut dialer = outbound.dialer.clone();
+                dialer.connect_timeout = dialer.connect_timeout.filter(|d| !d.is_zero());
+                dialer.tcp_keep_alive = dialer.tcp_keep_alive.filter(|d| !d.is_zero());
+                dialer.tcp_keep_alive_interval =
+                    dialer.tcp_keep_alive_interval.filter(|d| !d.is_zero());
+                dialer.fallback_delay = dialer.fallback_delay.filter(|d| !d.is_zero());
+                if dialer.is_empty() {
+                    return Err(msg("detour to an empty direct outbound makes no sense"));
+                }
+            }
+        }
+        Ok(kind)
+    }
+
     pub(crate) async fn dial_leaf_inner(
         self: &Arc<Self>,
         tag: &str,
@@ -85,7 +125,7 @@ impl Engine {
                 .await;
             }
         }
-        match self.kind_clone(tag) {
+        match self.dial_outbound_kind(tag)? {
             Some(OutboundKind::Direct {
                 detour,
                 domain_resolver,

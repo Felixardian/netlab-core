@@ -120,7 +120,7 @@ async fn socks_outbound_with_auth_and_detour() {
         r#"{{
           "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
           "outbounds": [
-            {{"type":"direct","tag":"direct"}},
+            {{"type":"direct","tag":"direct","connect_timeout":"4s"}},
             {{"type":"socks","tag":"socks-out","server":"127.0.0.1","server_port":{},
               "version":"5","username":"u","password":"p","detour":"direct"}},
             {{"type":"urltest","tag":"auto","outbounds":["socks-out","direct"],

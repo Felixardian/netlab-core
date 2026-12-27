@@ -218,3 +218,74 @@ async fn d03_startup_rejects_before_bind_on_each_attempt() {
         );
     }
 }
+
+fn d04_target(network: &str) -> common::Target {
+    common::Target {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        network: network.into(),
+        inbound: "test".into(),
+        meta: Default::default(),
+    }
+}
+
+const EMPTY_DIRECT: &str = "detour to an empty direct outbound makes no sense";
+
+#[tokio::test]
+async fn d04_detour_fails_only_on_dial_before_proxy_contact() {
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for reference in [json!("d"), json!({"tag":"d"})] {
+        let mut outbound = http("p", reference);
+        outbound["server_port"] = json!(proxy.local_addr().unwrap().port());
+        let engine = construct(json!({"outbounds":[outbound,{"type":"direct","tag":"d"}]}));
+        assert_eq!(engine.construction_error(), None);
+        let _running = engine.start_inbounds().await.unwrap();
+        let target = d04_target("tcp");
+        for _ in 0..2 {
+            tokio::select! {
+                result = engine.dial_via("p", &target) => {
+                    assert_eq!(result.err().unwrap().to_string(), EMPTY_DIRECT);
+                }
+                _ = proxy.accept() => panic!("empty direct reached the proxy"),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("dial stalled"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn d04_packet_detour_checks_the_named_target() {
+    let target = d04_target("udp");
+    for (tag, direct, reject) in [
+        ("d", json!({"type":"direct","tag":"d"}), true),
+        ("g", json!({"type":"direct","tag":"d"}), false),
+        (
+            "d",
+            json!({"type":"direct","tag":"d","connect_timeout":"0s"}),
+            true,
+        ),
+        (
+            "d",
+            json!({"type":"direct","tag":"d","udp_fragment":false}),
+            false,
+        ),
+        (
+            "d",
+            json!({"type":"direct","tag":"d","connect_timeout":"4s"}),
+            false,
+        ),
+    ] {
+        let engine = construct(json!({"outbounds":[
+            {"type":"shadowsocks","tag":"p","method":"none","server":"127.0.0.1",
+             "server_port":12345,"detour":tag},
+            group("g", &["d"]), direct
+        ]}));
+        assert_eq!(engine.construction_error(), None);
+        let result = engine.listen_packet_via("p", &target).await;
+        if reject {
+            assert_eq!(result.err().unwrap().to_string(), EMPTY_DIRECT);
+        } else {
+            result.unwrap();
+        }
+    }
+}
