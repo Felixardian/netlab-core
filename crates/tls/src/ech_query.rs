@@ -135,6 +135,23 @@ fn valid_ech_pem(pem: &str) -> bool {
     false
 }
 
+/// common/tls/ech.go parseECHClientConfig selects the source first,
+/// then queries DNS only for zero bytes. A read error must stay on the
+/// static path so the PEM reader reports it instead of querying DNS.
+pub(crate) fn has_static_ech_config(ech: &common::EchOptions) -> bool {
+    use std::io::Read;
+    match ech.config.as_slice() {
+        [] if ech.config_path.is_empty() => false,
+        // Probe for EOF without loading a nonempty PEM just to classify it.
+        [] => !matches!(
+            std::fs::File::open(&ech.config_path).and_then(|mut f| f.read(&mut [0])),
+            Ok(0)
+        ),
+        [line] => !line.is_empty(),
+        _ => true, // strings.Join inserts at least one newline
+    }
+}
+
 /// Query name for query-only ECH (ech.go echQueryServerName):
 /// query_server_name wins, else the TLS server name (which
 /// defaults to the server address).
@@ -143,7 +160,7 @@ fn ech_query_name<'a>(
     server: &str,
 ) -> Option<(&'a common::EchOptions, String)> {
     let ech = tls.ech.as_ref().filter(|e| e.enabled)?;
-    if !ech.config.is_empty() || !ech.config_path.is_empty() {
+    if has_static_ech_config(ech) {
         return None;
     }
     let name = if !ech.query_server_name.is_empty() {
@@ -159,7 +176,7 @@ fn ech_query_name<'a>(
 /// Resolve query-only ECH before the handshake: fetch the
 /// ECHConfigList via DNS HTTPS and return TLS options carrying
 /// it as inline config. `None` when no query is needed
-/// (ECH disabled or config/config_path configured, as official).
+/// (ECH disabled or the selected static source is nonempty).
 pub async fn resolve_ech_query(
     tls: &TlsOptions,
     server: &str,
@@ -304,6 +321,67 @@ mod ech_retry_tests {
         ech.config_path.clear();
         ech.query_server_name = "cache.test".into();
         validate_static_ech(&tls, false).unwrap();
+    }
+
+    #[test]
+    fn empty_ech_uses_selected_bytes_without_trimming_or_falling_through() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("ech-empty-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let mut tls = TlsOptions {
+            enabled: true,
+            server_name: Some("inner.test".into()),
+            ech: Some(common::EchOptions {
+                enabled: true,
+                config_path: path.to_str().unwrap().into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let name = |tls: &TlsOptions| ech_query_name(tls, "server.test").map(|(_, n)| n);
+        let empty_file = name(&tls);
+        file.write_all(b" ").unwrap();
+        drop(file);
+        let whitespace = name(&tls);
+        tls.ech.as_mut().unwrap().config = vec![String::new()];
+        tls.ech.as_mut().unwrap().query_server_name = "cache.test".into();
+        let empty_inline = name(&tls);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(empty_file.as_deref(), Some("inner.test"));
+        assert_eq!(whitespace, None);
+        assert_eq!(empty_inline.as_deref(), Some("cache.test"));
+        assert_eq!(name(&tls), empty_inline);
+        tls.ech.as_mut().unwrap().config.push(String::new());
+        assert_eq!(name(&tls), None); // joined by a newline
+        tls.ech.as_mut().unwrap().config.clear();
+        assert_eq!(name(&tls), None); // a read error is not an empty file
+        assert!(ech_config_list(&tls).is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_ech_preserves_scope_and_propagates_dns_failure() {
+        let tls = TlsOptions {
+            enabled: true,
+            ech: Some(common::EchOptions {
+                enabled: true,
+                config: vec![String::new()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let scope = tls.ech.as_ref().unwrap().query_scope.clone();
+        let handler: EchConfigQuery = Arc::new(move |name| {
+            assert_eq!(name, "server.test");
+            assert_eq!(current_ech_query_scope().as_ref(), Some(&scope));
+            Box::pin(async { Err(msg("empty ECH lookup failed")) })
+        });
+        let lookup = resolve_ech_query(&tls, "server.test");
+        let err = with_ech_config_query(handler, Box::pin(lookup))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("empty ECH lookup failed"));
+        assert!(current_ech_query_scope().is_none());
+        assert_eq!(tls.ech.unwrap().config, [""]);
     }
 
     #[tokio::test]
