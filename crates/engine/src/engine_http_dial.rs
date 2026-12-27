@@ -227,20 +227,17 @@ impl Engine {
                         }
                         // transport/http/client_h2.go dials TLS before any h2
                         // preface or CONNECT. Only retry that dial, never a stream
-                        // on the pooled connection. Keep static retry HTTP/1-only.
-                        let retry_static = match alpn {
-                            protocol::HttpAlpn::H1Only if http1_tcp => true,
-                            protocol::HttpAlpn::H2OrH1 if target.network == "tcp" => false,
-                            _ => return tls::tls::tls_wrap(stream, &tls, &parts.server).await,
+                        // on the pooled connection. Static replacements stay local
+                        // to this dial, even when another socket opens later.
+                        let retry_ech = match alpn {
+                            protocol::HttpAlpn::H1Only => http1_tcp,
+                            protocol::HttpAlpn::H2OrH1 => target.network == "tcp",
                         };
-                        tls::client::tls_wrap_http_tcp(
-                            stream,
-                            &tls,
-                            &parts.server,
-                            retry_static,
-                            connect,
-                        )
-                        .await
+                        if !retry_ech {
+                            return tls::tls::tls_wrap(stream, &tls, &parts.server).await;
+                        }
+                        tls::client::tls_wrap_http_tcp(stream, &tls, &parts.server, true, connect)
+                            .await
                     }
                     None => Ok(stream),
                 }

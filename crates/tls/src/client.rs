@@ -237,9 +237,9 @@ where
     tls_wrap_http_tcp(stream, tls, server, true, redial).await
 }
 
-/// common/tls/client.go defaultDialer.DialTLSContext. HTTP/2 opts into
-/// DNS-sourced ECH retry only. Both attempts must use the same ALPN offer
-/// and normal certificate verification, before sending application data.
+/// common/tls/client.go defaultDialer.DialTLSContext. HTTP/1 and HTTP/2
+/// TCP dials can retry static or DNS-sourced ECH before application data.
+/// Only a DNS lookup can supply an update callback for its own entry.
 pub async fn tls_wrap_http_tcp<F>(
     stream: BoxStream,
     tls: &TlsOptions,
