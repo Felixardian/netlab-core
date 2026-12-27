@@ -91,6 +91,27 @@ pub struct TlsOptions {
     pub reality: Option<RealityOptions>,
 }
 
+/// Identity only, never TLS material. A fresh configuration owns a new
+/// scope and its clones share it (common/tls/ech.go ECHClientConfig.Clone).
+/// Keep the allocation alive while cached. Debug prints no address, so
+/// identity does not affect configuration fingerprints.
+#[derive(Clone, Debug, Default)]
+pub struct EchQueryScope(std::sync::Arc<()>);
+
+impl PartialEq for EchQueryScope {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for EchQueryScope {}
+
+impl std::hash::Hash for EchQueryScope {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(std::sync::Arc::as_ptr(&self.0), state);
+    }
+}
+
 /// OutboundECHOptions (option/tls.go).
 #[derive(Debug, Clone, Default)]
 pub struct EchOptions {
@@ -98,6 +119,8 @@ pub struct EchOptions {
     pub config: Vec<String>,
     pub config_path: String,
     pub query_server_name: String,
+    /// Runtime identity, never read from JSON.
+    pub query_scope: EchQueryScope,
     /// Deprecated legacy fields (option/tls.go
     /// OutboundECHOptions): official errors when either is set
     /// on an enabled ECH client (common/tls/ech.go).

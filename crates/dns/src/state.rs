@@ -80,6 +80,36 @@ pub struct ResolvedLinksState {
     pub default_route_sequence: Mutex<Vec<i32>>,
 }
 
+/// The two configuration-free entry points have separate namespaces.
+/// Real TLS clients always supply their clone-stable configuration scope.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum EchOwner {
+    Client(common::tls_options::EchQueryScope),
+    Outbound(String),
+    Direct,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct EchCacheKey {
+    pub owner: EchOwner,
+    pub name: String,
+    pub inbound: String,
+    pub server: Option<String>,
+    pub strategy: Option<String>,
+    pub disable_cache: bool,
+    pub disable_optimistic_cache: bool,
+    pub rewrite_ttl: Option<u32>,
+    pub timeout: Option<Duration>,
+    pub client_subnet: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct EchCache {
+    pub entries: HashMap<EchCacheKey, (Instant, Vec<u8>)>,
+    pub generation: u64,
+    pub next_sweep: Option<Instant>,
+}
+
 pub struct DnsState {
     pub cache: Mutex<LruCache<CacheKey, CachedEntry>>,
     /// Optimistic background refreshes in flight, deduped by
@@ -104,9 +134,8 @@ pub struct DnsState {
     /// DHCP-discovered servers per interface ("" = auto),
     /// dns/transport/dhcp transportState.
     pub dhcp: Mutex<HashMap<String, DhcpState>>,
-    /// Query-only ECH config lists per query name with expiry
-    /// (common/tls/ech.go echClientState).
-    pub ech: Mutex<HashMap<String, (Instant, Vec<u8>)>>,
+    /// Per-client dynamic ECH entries (common/tls/ech.go echClientState).
+    pub(crate) ech: Mutex<EchCache>,
     /// Idle DoH connections per server identity, reused across
     /// queries (dns/transport/https.go uses an http.Transport
     /// with keep-alive pooling). Dialing a fresh TCP+TLS (often

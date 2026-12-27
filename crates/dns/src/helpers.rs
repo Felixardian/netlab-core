@@ -196,14 +196,23 @@ impl DnsRouter {
         // the former Arc<Engine> capture did.
         let host = self.ctx();
         let resolver = remote.domain_resolver.clone();
+        let owner = remote
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.ech.as_ref())
+            .map(|ech| EchOwner::Client(ech.query_scope.clone()));
         Arc::new(move |query_name: String| {
             let router = router.clone();
             let _host = host.clone();
+            let owner = tls::ech_query::current_ech_query_scope()
+                .map(EchOwner::Client)
+                .or_else(|| owner.clone())
+                .unwrap_or(EchOwner::Direct);
             let resolver = resolver.clone();
             Box::pin(async move {
                 let _host = _host;
                 router
-                    .fetch_ech_config_list(&query_name, resolver.as_ref(), "")
+                    .fetch_scoped_ech(&query_name, resolver.as_ref(), "", owner)
                     .await
             })
         })

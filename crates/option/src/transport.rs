@@ -231,6 +231,7 @@ pub(crate) fn parse_tls(
             config: get_str_list(ech, "config"),
             config_path: get_str(ech, "config_path").unwrap_or_default(),
             query_server_name: get_str(ech, "query_server_name").unwrap_or_default(),
+            query_scope: Default::default(),
             pq_signature_schemes_enabled: get_bool(ech, "pq_signature_schemes_enabled"),
             dynamic_record_sizing_disabled: get_bool(ech, "dynamic_record_sizing_disabled"),
         });
