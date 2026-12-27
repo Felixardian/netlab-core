@@ -272,6 +272,38 @@ impl Engine {
         engine
     }
 
+    /// box.New constructs every declared outbound before any dial, even
+    /// when a selector will never pick it. Keep DNS-only ECH lazy.
+    pub(crate) fn outbound_ech_problems(&self) -> Vec<String> {
+        use OutboundKind::*;
+        let mut problems = Vec::new();
+        for (index, outbound) in self.options.outbounds.iter().enumerate() {
+            let tls = match &outbound.kind {
+                Http { tls, .. }
+                | Vless { tls, .. }
+                | Vmess { tls, .. }
+                | Trojan { tls, .. }
+                | AnyTls { tls, .. }
+                | ShadowTls { tls, .. }
+                | Hysteria { tls, .. }
+                | Hysteria2 { tls, .. }
+                | Tuic { tls, .. }
+                | Naive { tls, .. } => tls,
+                _ => continue,
+            };
+            let Some(tls) = tls else { continue };
+            let naive = matches!(outbound.kind, Naive { .. });
+            if let Err(error) = tls::ech_query::validate_static_ech(tls, naive) {
+                problems.push(format!(
+                    "initialize outbound[{index}] {}[{}]: {error}",
+                    outbound.type_name(),
+                    outbound.tag
+                ));
+            }
+        }
+        problems
+    }
+
     /// adapter/outbound/manager.go Initialize/sortOutbounds: all declared
     /// dependencies participate, including unused groups and unpicked members.
     /// Only validate here; the runtime's selection and depth limits are separate.
