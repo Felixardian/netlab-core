@@ -186,10 +186,13 @@ fn d03_direct_target_and_empty_reference_boundaries() {
     ] {
         assert_eq!(construct(config).construction_error(), None);
     }
-    // D13: preserve the existing handling of an explicit empty string.
+    // Nonempty unknown references must still fail binding. Direct's
+    // nonempty case is a constructor error, covered above.
     for node in [
-        json!({"type":"direct","tag":"d","detour":""}),
-        http("p", ""),
+        http("p", "missing"),
+        http("p", " "),
+        http("p", json!({"tag":"missing"})),
+        json!({"type":"socks","server":"127.0.0.1","server_port":1080,"detour":"missing"}),
     ] {
         let input = json!({"outbounds":[node]}).to_string();
         option::check_fragment(&input).unwrap();
@@ -201,6 +204,39 @@ fn d03_direct_target_and_empty_reference_boundaries() {
     }
     let malformed = json!({"outbounds":[{"type":"direct","detour":{"tag":""}}]});
     assert!(option::check_fragment(&malformed.to_string()).is_err());
+}
+
+#[test]
+fn d13_empty_string_has_no_detour_dependency() {
+    for mut node in [
+        json!({"type":"direct","tag":"d","detour":""}),
+        http("p", ""),
+        json!({"type":"socks","tag":"s","server":"127.0.0.1","server_port":1080,"detour":""}),
+        json!({"type":"shadowsocks","tag":"ss","method":"none","server":"127.0.0.1","server_port":12345,"detour":""}),
+    ] {
+        let empty = node.clone();
+        node["detour"] = Value::Null;
+        let null = node.clone();
+        node.as_object_mut().unwrap().remove("detour");
+        for variant in [empty, null, node.clone()] {
+            let input = json!({"outbounds":[variant]}).to_string();
+            option::check_fragment(&input).unwrap();
+            let options = option::parse(&input).unwrap();
+            assert_eq!(option::outbound_detour(&options.outbounds[0].kind), None);
+            assert_eq!(Engine::new(options).construction_error(), None);
+        }
+        node["detour"] = json!({"tag":""});
+        let input = json!({"outbounds":[node]}).to_string();
+        assert!(option::check_fragment(&input)
+            .unwrap_err()
+            .to_string()
+            .contains("missing outbound reference tag"));
+        assert!(option::parse(&input)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("missing outbound reference tag"));
+    }
 }
 
 #[tokio::test]
@@ -258,6 +294,7 @@ async fn d04_packet_detour_checks_the_named_target() {
     let target = d04_target("udp");
     for (tag, direct, reject) in [
         ("d", json!({"type":"direct","tag":"d"}), true),
+        ("d", json!({"type":"direct","tag":"d","detour":""}), true),
         ("g", json!({"type":"direct","tag":"d"}), false),
         (
             "d",
