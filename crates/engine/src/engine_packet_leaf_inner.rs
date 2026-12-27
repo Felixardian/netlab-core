@@ -89,7 +89,7 @@ impl Engine {
             self.check_network(tag, "udp")?;
             return self.listen_packet_endpoint(tag).await;
         }
-        match self.kind_clone(tag) {
+        match self.dial_outbound_kind(tag)? {
             Some(OutboundKind::Direct {
                 detour,
                 domain_resolver,
