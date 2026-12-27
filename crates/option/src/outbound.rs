@@ -23,7 +23,16 @@ pub(crate) fn parse_udp_over_tcp_flag(obj: &serde_json::Map<String, Value>) -> (
 }
 
 pub(crate) fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
-    parse_outbound_tagged(v, index, true)
+    let mut outbound = parse_outbound_tagged(v, index, true)?;
+    // beta.6 adapter/outbound/adapter.go and common/dialer/dialer.go
+    // ignore an empty tag. Decode first so {"tag":""} still fails.
+    // Provider nodes use parse_outbound_tagged directly. Keep SBR CNS as-is.
+    if !matches!(outbound.kind, OutboundKind::Cns { .. })
+        && outbound_detour(&outbound.kind) == Some("")
+    {
+        set_outbound_detour(&mut outbound.kind, None);
+    }
+    Ok(outbound)
 }
 
 /// Endpoint node (`option/options.go` endpoints; endpoints share the
@@ -1623,6 +1632,19 @@ mod protocol_parity_tests {
     fn parse_one(json: &str) -> Result<Outbound, ConfigError> {
         let value: Value = serde_json::from_str(json).unwrap();
         parse_outbound(&value, 0)
+    }
+
+    #[test]
+    fn d13_only_normalizes_declared_official_outbounds() {
+        let direct = serde_json::json!({"type":"direct","detour":""});
+        let provider = parse_outbound_tagged(&direct, 0, false).unwrap();
+        assert_eq!(outbound_detour(&provider.kind), Some(""));
+        let cns =
+            parse_one(r#"{"type":"cns","server":"127.0.0.1","server_port":12345,"detour":""}"#)
+                .unwrap();
+        assert_eq!(outbound_detour(&cns.kind), Some(""));
+        let declared = parse_outbound(&direct, 0).unwrap();
+        assert_eq!(outbound_detour(&declared.kind), None);
     }
 
     #[test]
