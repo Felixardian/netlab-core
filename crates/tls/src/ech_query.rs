@@ -77,9 +77,9 @@ pub fn validate_static_ech(tls: &TlsOptions, naive: bool) -> Result<(), CoreErro
     let Some(ech) = tls.ech.as_ref().filter(|e| tls.enabled && e.enabled) else {
         return Ok(());
     };
-    let Some(pem) = read_pem_source(&ech.config, &ech.config_path, "ECH config")? else {
-        return Ok(());
-    };
+    // parseECHClientConfig reads the source before checking legacy fields.
+    // Missing and empty sources both select DNS only after that check.
+    let pem = read_pem_source(&ech.config, &ech.config_path, "ECH config")?.unwrap_or_default();
     // protocol/naive/outbound.go reads the same PEM directly, without
     // parseECHClientConfig's legacy option check.
     if !naive {
@@ -247,6 +247,52 @@ pub(crate) fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreE
 #[cfg(test)]
 mod ech_retry_tests {
     use super::*;
+
+    #[test]
+    fn query_only_legacy_options_obey_source_and_client_precedence() {
+        for (pq, dynamic) in [(true, false), (false, true), (true, true)] {
+            let mut tls = TlsOptions {
+                enabled: true,
+                ech: Some(common::EchOptions {
+                    enabled: true,
+                    pq_signature_schemes_enabled: pq,
+                    dynamic_record_sizing_disabled: dynamic,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let legacy = "legacy ECH options are deprecated in sing-box 1.12.0 and removed in sing-box 1.13.0";
+            for name in ["", "query.test"] {
+                tls.ech.as_mut().unwrap().query_server_name = name.into();
+                assert_eq!(
+                    validate_static_ech(&tls, false).unwrap_err().to_string(),
+                    legacy
+                );
+                validate_static_ech(&tls, true).unwrap();
+            }
+            tls.enabled = false;
+            validate_static_ech(&tls, false).unwrap();
+            tls.enabled = true;
+            tls.ech.as_mut().unwrap().enabled = false;
+            validate_static_ech(&tls, false).unwrap();
+            let ech = tls.ech.as_mut().unwrap();
+            ech.enabled = true;
+            ech.config_path = "missing\0path".into();
+            for naive in [false, true] {
+                let err = validate_static_ech(&tls, naive).unwrap_err().to_string();
+                assert!(err.contains("read ECH config"), "{err}");
+            }
+            tls.ech.as_mut().unwrap().config = vec!["bad".into()];
+            assert_eq!(
+                validate_static_ech(&tls, false).unwrap_err().to_string(),
+                legacy
+            );
+            assert_eq!(
+                validate_static_ech(&tls, true).unwrap_err().to_string(),
+                "invalid ECH configs pem"
+            );
+        }
+    }
 
     #[test]
     fn static_ech_checks_first_pem_block_and_remainder() {
