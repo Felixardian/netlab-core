@@ -5267,6 +5267,7 @@ dependencies = [
  "getrandom 0.3.4",
  "quinn",
  "quinn-proto",
+ "quinn-udp",
  "rcgen",
  "rustls",
  "sha2 0.10.9",
