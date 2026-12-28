@@ -9,7 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-sing-box-option = { path = "../crates/option" }
+# lib target name is `option` (crates/option/Cargo.toml [lib] name)
+option = { package = "sing-box-option", path = "../crates/option" }
 
 [[bin]]
 name = "config_parse"
