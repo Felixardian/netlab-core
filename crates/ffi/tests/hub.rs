@@ -906,3 +906,37 @@ fn hub_slow_receiver_blocks_only_its_own_session() {
         .expect("hello response after unblock");
     assert_eq!(first["id"], 1);
 }
+
+#[test]
+fn hub_generation_belongs_to_the_operation_handle() {
+    let client = Client::open();
+    let create = || {
+        client.call_ok(
+            "service.create",
+            json!({"config": r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#, "platform":"none"}),
+        )["service"].as_u64().unwrap()
+    };
+    let generation = |method: &str, service: u64| {
+        let result = client.call_ok(method, json!({"service": service}));
+        let value: Value = if method == "service.status" {
+            serde_json::from_str(result.as_str().unwrap()).unwrap()
+        } else {
+            result
+        };
+        value["generation"].as_u64().unwrap()
+    };
+    let (a, b, idle) = (create(), create(), create());
+    let first = generation("service.start", a);
+    assert!(first > 0);
+    assert_eq!(generation("service.status", a), first);
+    let second = generation("service.start", b);
+    assert!(second > first);
+    assert_eq!(generation("service.status", b), second);
+    for (handle, expected) in [(a, first), (a, first), (idle, 0), (b, second)] {
+        assert_eq!(generation("service.stop", handle), expected);
+        assert_eq!(generation("service.status", handle), expected);
+    }
+    for handle in [a, b, idle] {
+        client.call_ok("service.destroy", json!({"service": handle}));
+    }
+}

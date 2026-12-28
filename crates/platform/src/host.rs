@@ -179,39 +179,116 @@ impl Default for VpnProtectState {
     }
 }
 
-fn vpn_state_slot() -> &'static (Mutex<VpnProtectState>, Condvar) {
-    static SLOT: OnceLock<(Mutex<VpnProtectState>, Condvar)> = OnceLock::new();
-    SLOT.get_or_init(|| (Mutex::new(VpnProtectState::default()), Condvar::new()))
+// Reports, ownership claims and the host's stop intent share one lock.
+// A reload's own Stopping is not a host cancellation, even when a
+// concurrent host report has exactly the same state and withdrawal bit.
+#[derive(Default)]
+struct VpnGate {
+    state: VpnProtectState,
+    newest: u64,
+    host_stop: u64,
 }
 
-fn vpn_generation_slot() -> &'static std::sync::atomic::AtomicU64 {
-    static SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    &SLOT
+fn vpn_state_slot() -> &'static (Mutex<VpnGate>, Condvar) {
+    static SLOT: OnceLock<(Mutex<VpnGate>, Condvar)> = OnceLock::new();
+    SLOT.get_or_init(|| (Mutex::new(VpnGate::default()), Condvar::new()))
 }
 
-/// Current service generation: the newest claimed at a
-/// start or seen in a tagged report.
+/// Newest claim or accepted tagged report, never a rejected report.
 pub fn vpn_generation() -> u64 {
-    vpn_generation_slot()
-        .load(Ordering::SeqCst)
-        .max(vpn_lifecycle().generation)
+    vpn_state_slot().0.lock().unwrap().newest
 }
 
-/// Claim the next service generation at start. From this
-/// moment reports tagged with older generations are late
-/// and ignored, even before the Starting state lands.
+/// Low-level claim for callers that publish their own lifecycle.
 pub fn claim_vpn_generation() -> u64 {
-    let slot = vpn_generation_slot();
-    loop {
-        let current = slot.load(Ordering::SeqCst).max(vpn_lifecycle().generation);
-        let next = current + 1;
-        if slot
-            .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            return next;
-        }
+    let mut gate = vpn_state_slot().0.lock().unwrap();
+    gate.newest += 1;
+    gate.newest
+}
+
+/// Captured before reload precheck. Only accepted host stop, terminal
+/// and revoke reports invalidate a pending start. No service lock is
+/// needed by the host, including during callbacks and bounded drains.
+#[derive(Clone, Copy)]
+pub struct VpnStartIntent(u64);
+
+impl VpnStartIntent {
+    pub fn capture() -> Self {
+        Self(vpn_state_slot().0.lock().unwrap().host_stop)
     }
+
+    /// Validate cancellation, claim and publish Starting atomically.
+    /// A refused start must leave the old generation able to finish.
+    pub fn claim(self) -> Result<u64, &'static str> {
+        let (lock, wake) = vpn_state_slot();
+        let mut gate = lock.lock().unwrap();
+        if gate.host_stop != self.0
+            || matches!(
+                gate.state.lifecycle,
+                VpnLifecycle::Stopping | VpnLifecycle::Revoked
+            )
+        {
+            return Err("VPN start cancelled by host stop or revoke");
+        }
+        let generation = gate
+            .newest
+            .checked_add(1)
+            .ok_or("VPN generation exhausted")?;
+        gate.newest = generation;
+        if gate.state.lifecycle != VpnLifecycle::Unmanaged {
+            gate.state = VpnProtectState {
+                lifecycle: VpnLifecycle::Starting,
+                routes_withdrawn: gate.state.routes_withdrawn
+                    && gate.state.lifecycle != VpnLifecycle::Running,
+                generation,
+            };
+            drop(gate);
+            wake.notify_all();
+        }
+        Ok(generation)
+    }
+
+    pub fn is_current(self, generation: u64) -> bool {
+        let gate = vpn_state_slot().0.lock().unwrap();
+        gate.host_stop == self.0 && gate.newest == generation
+    }
+}
+
+/// Only kernel teardown and failed starts use these writes. Unlike
+/// host reports, they cannot advance generation or cancel a reload.
+/// An automatic teardown may not overwrite a stop/revoke observed
+/// before entry, nor a host decision made during its drain. Explicit
+/// service.stop still completes the normal Stopping -> Stopped path.
+pub fn vpn_teardown(
+    generation: u64,
+    phase: VpnLifecycle,
+    automatic: Option<VpnStartIntent>,
+) -> bool {
+    let (lock, wake) = vpn_state_slot();
+    let mut gate = lock.lock().unwrap();
+    if generation != gate.newest
+        || gate.state.lifecycle == VpnLifecycle::Unmanaged
+        || !matches!(phase, VpnLifecycle::Stopping | VpnLifecycle::Stopped)
+        || automatic.is_some_and(|intent| {
+            gate.host_stop != intent.0
+                || (phase == VpnLifecycle::Stopping
+                    && matches!(
+                        gate.state.lifecycle,
+                        VpnLifecycle::Stopping | VpnLifecycle::Revoked
+                    ))
+        })
+    {
+        return false;
+    }
+    gate.state = VpnProtectState {
+        lifecycle: phase,
+        routes_withdrawn: gate.state.routes_withdrawn
+            && gate.state.lifecycle != VpnLifecycle::Running,
+        generation,
+    };
+    drop(gate);
+    wake.notify_all();
+    true
 }
 
 /// Report a lifecycle transition. Wakes dials waiting in
@@ -239,18 +316,22 @@ pub fn claim_vpn_generation() -> u64 {
 /// stays legal (reload re-establishes the TUN), as does an
 /// explicit `Unmanaged` reset by a host opting out of gate
 /// management entirely.
-pub fn set_vpn_lifecycle(mut state: VpnProtectState) -> bool {
+pub fn set_vpn_lifecycle(state: VpnProtectState) -> bool {
+    report_vpn_lifecycle(state).is_some()
+}
+
+/// Return the predecessor of an accepted host update under the same
+/// lock, so only the first transition into Revoked schedules a reset.
+pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> {
     let (lock, wake) = vpn_state_slot();
-    let mut current = lock.lock().unwrap();
-    let claimed = vpn_generation_slot().load(Ordering::SeqCst);
-    let newest = claimed.max(current.generation);
+    let mut gate = lock.lock().unwrap();
+    let current = gate.state;
+    let newest = gate.newest;
     if state.generation != 0 && state.generation < newest {
-        return false;
+        return None;
     }
     if state.generation == 0 {
         state.generation = newest;
-    } else {
-        vpn_generation_slot().fetch_max(state.generation, Ordering::SeqCst);
     }
     if matches!(
         state.lifecycle,
@@ -261,16 +342,23 @@ pub fn set_vpn_lifecycle(mut state: VpnProtectState) -> bool {
     ) || (current.lifecycle == VpnLifecycle::Stopped
         && state.generation == current.generation))
     {
-        return false;
+        return None;
     }
-    *current = state;
-    drop(current);
+    if matches!(
+        state.lifecycle,
+        VpnLifecycle::Stopping | VpnLifecycle::Stopped | VpnLifecycle::Revoked
+    ) {
+        gate.host_stop = gate.host_stop.wrapping_add(1);
+    }
+    gate.newest = state.generation;
+    gate.state = state;
+    drop(gate);
     wake.notify_all();
-    true
+    Some(current.lifecycle)
 }
 
 pub fn vpn_lifecycle() -> VpnProtectState {
-    *vpn_state_slot().0.lock().unwrap()
+    vpn_state_slot().0.lock().unwrap().state
 }
 
 fn starting_wait_slot() -> &'static Mutex<Duration> {
@@ -680,14 +768,14 @@ fn protect_fd_starting(
                 let guard = lock.lock().unwrap();
                 // Re-check under the lock so a transition that
                 // raced the protect attempt is not slept through.
-                let current = *guard;
+                let current = guard.state;
                 if current.lifecycle != VpnLifecycle::Starting || current.routes_withdrawn {
                     drop(guard);
                     return protect_fd_deadline(fd, destination, Some(deadline));
                 }
                 let poll = remaining.min(Duration::from_millis(100));
                 let (guard, _) = wake.wait_timeout(guard, poll).unwrap();
-                let current = *guard;
+                let current = guard.state;
                 drop(guard);
                 if current.lifecycle != VpnLifecycle::Starting || current.routes_withdrawn {
                     return protect_fd_deadline(fd, destination, Some(deadline));

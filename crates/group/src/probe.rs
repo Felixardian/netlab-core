@@ -305,7 +305,8 @@ impl ProbeMarks {
 
 /// Outcome of one member in a probe batch. `Skipped` is a
 /// fresh-history skip (`Some(delay)`, force=false) or an
-/// overall-deadline cancellation (`None`): neither deletes
+/// overall-deadline cancellation or local egress refusal (`None`):
+/// none of these delete
 /// recorded history (protocol/group/urltest.go: skipped
 /// leaves are not probed, and a cancelled batch context
 /// returns without appending to the deleted list).
@@ -926,6 +927,25 @@ impl GroupManager {
                                             None,
                                         )
                                     }
+                                    Err(error)
+                                        if common::error_class(&error.to_string())
+                                            == "egress-blocked" =>
+                                    {
+                                        // No remote observation. In particular, do not
+                                        // backfill a failure or timestamp a cached delay.
+                                        manager.log_tagged(
+                                            common::LogLevel::Debug,
+                                            "outbound/urltest",
+                                            "urltest probe skipped class=egress-blocked"
+                                                .to_string(),
+                                        );
+                                        (
+                                            member,
+                                            ProbeOutcome::Skipped(None),
+                                            ProbeOutcomes::new(),
+                                            None,
+                                        )
+                                    }
                                     Err(error) => {
                                         let descriptor = member_descriptor(&manager, &member);
                                         let summary = format!(
@@ -1019,6 +1039,13 @@ impl GroupManager {
                                     // Checking conflict: resolve
                                     // from recorded history.
                                     ProbeOutcome::Skipped(history_delay(&manager, &group))
+                                } else if outcomes
+                                    .values()
+                                    .all(|v| *v == ProbeOutcome::Skipped(None))
+                                {
+                                    // A cancelled subtree has no fresh result to
+                                    // propagate to a parent or manual backfill.
+                                    ProbeOutcome::Skipped(None)
                                 } else {
                                     ProbeOutcome::Skipped(delay)
                                 };

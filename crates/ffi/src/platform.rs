@@ -216,6 +216,7 @@ impl RunningOps {
 /// raw sing-box fields the host may need) and wraps the returned
 /// fd as a packet channel.
 pub(crate) struct CallbackTunPlatform {
+    pub(crate) vpn_start: (::platform::host::VpnStartIntent, u64),
     pub(crate) callbacks: SbPlatformCallbacks,
     /// Generation gate: a residual TUN (re)open after stop
     /// must not call the host open_tun callback (E7).
@@ -339,6 +340,16 @@ pub(crate) fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
     })
 }
 
+impl CallbackTunPlatform {
+    fn check_vpn_start(&self) -> Result<(), CoreError> {
+        let (intent, generation) = self.vpn_start;
+        if !intent.is_current(generation) {
+            return Err(common::msg("VPN start cancelled during TUN setup"));
+        }
+        Ok(())
+    }
+}
+
 impl TunPlatform for CallbackTunPlatform {
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
         if let Some(gate) = &self.host_gate {
@@ -348,6 +359,7 @@ impl TunPlatform for CallbackTunPlatform {
                 )));
             }
         }
+        self.check_vpn_start()?;
         #[cfg(unix)]
         if let Some(fd) = self
             .adopted_tun_fds
@@ -388,6 +400,9 @@ impl TunPlatform for CallbackTunPlatform {
                 "tun inbound {tag}: host open_tun failed (code {code}, fd {fd})"
             )));
         }
+        // The host owns this borrowed descriptor. If stop landed
+        // inside open_tun, do not dup or close it on the host's behalf.
+        self.check_vpn_start()?;
         tunnel::tun_shell::packet_channel_from_fd(fd)
     }
 }
@@ -410,6 +425,10 @@ mod running_ops_tests {
             Arc::new(std::os::fd::OwnedFd::from(file)),
         );
         let platform = CallbackTunPlatform {
+            vpn_start: (
+                ::platform::host::VpnStartIntent::capture(),
+                ::platform::vpn_generation(),
+            ),
             callbacks: SbPlatformCallbacks::default(),
             host_gate: None,
             adopted_tun_fds: Mutex::new(adopted),

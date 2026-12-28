@@ -72,8 +72,9 @@ pub(super) fn service_reload(params: &Value, ctx: &CallCtx) -> HubResult {
     let config = p_cstring(params, "config")?;
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
-    let code = unsafe { impl_service_reload(service, config.as_ptr(), &mut err) };
-    finish_generation(code, err)
+    let (code, generation) =
+        unsafe { impl_service_reload_with_generation(service, config.as_ptr(), &mut err) };
+    finish_generation(code, err, generation)
 }
 
 pub(super) fn service_select_outbound(params: &Value, ctx: &CallCtx) -> HubResult {
@@ -151,8 +152,8 @@ pub(super) fn service_start(params: &Value, ctx: &CallCtx) -> HubResult {
     let (service, _guard) = resolve_service(params, ctx)?;
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
-    let code = unsafe { impl_service_start(service, &mut err) };
-    finish_generation(code, err)
+    let (code, generation) = unsafe { impl_service_start_with_generation(service, &mut err) };
+    finish_generation(code, err, generation)
 }
 
 pub(super) fn service_started_at(params: &Value, ctx: &CallCtx) -> HubResult {
@@ -168,8 +169,8 @@ pub(super) fn service_stop(params: &Value, ctx: &CallCtx) -> HubResult {
     let (service, _guard) = resolve_service(params, ctx)?;
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
-    let code = unsafe { impl_service_stop(service, &mut err) };
-    finish_generation(code, err)
+    let (code, generation) = unsafe { impl_service_stop_with_generation(service, &mut err) };
+    finish_generation(code, err, generation)
 }
 
 pub(super) fn service_update_default_interface(params: &Value, ctx: &CallCtx) -> HubResult {

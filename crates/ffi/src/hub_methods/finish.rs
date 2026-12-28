@@ -47,14 +47,14 @@ pub(super) fn finish_void(code: i32, err: *mut c_char) -> HubResult {
     }
 }
 
-/// Lifecycle result carrying the current service
-/// generation, so the host can tag its VPN lifecycle
-/// reports (late old-generation reports are ignored).
+/// Captured under this operation's service lock, including zero for
+/// a never-started handle. Neither the process watermark nor a second
+/// read after unlock identifies the operation that just finished.
 /// Additive field: old hosts ignore it.
-pub(super) fn finish_generation(code: i32, err: *mut c_char) -> HubResult {
+pub(super) fn finish_generation(code: i32, err: *mut c_char, generation: u64) -> HubResult {
     if code == SBFFI_OK {
         take_out_string(err);
-        Ok(json!({"generation": ::platform::vpn_generation()}))
+        Ok(json!({"generation": generation}))
     } else {
         Err(finish_error(code, err))
     }

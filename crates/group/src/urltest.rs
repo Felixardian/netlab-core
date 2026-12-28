@@ -566,7 +566,11 @@ impl GroupManager {
         }
         let snapshot = latencies.clone();
         drop(latencies);
-        self.urltest_perform_update_check(group, state, &members);
+        // A batch consisting entirely of cancelled or gate-blocked
+        // attempts has no new evidence for reselection/interruption.
+        if results.is_empty() || results.values().any(|v| *v != ProbeOutcome::Skipped(None)) {
+            self.urltest_perform_update_check(group, state, &members);
+        }
         Ok((snapshot, results))
     }
 

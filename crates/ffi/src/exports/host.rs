@@ -500,15 +500,13 @@ pub(crate) unsafe fn impl_set_vpn_lifecycle_gen(
                 format!("unknown VPN lifecycle state: {state}"),
             );
         };
-        let previous = ::platform::vpn_lifecycle().lifecycle;
-        let accepted = ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+        let previous = ::platform::host::report_vpn_lifecycle(::platform::VpnProtectState {
             lifecycle,
             routes_withdrawn: routes_withdrawn != 0,
             generation,
         });
-        if accepted
-            && lifecycle == ::platform::VpnLifecycle::Revoked
-            && previous != ::platform::VpnLifecycle::Revoked
+        if lifecycle == ::platform::VpnLifecycle::Revoked
+            && previous.is_some_and(|old| old != ::platform::VpnLifecycle::Revoked)
         {
             crate::service::reset_active_engine_network();
         }
