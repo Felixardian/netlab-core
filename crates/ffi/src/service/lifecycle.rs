@@ -536,6 +536,17 @@ impl ServiceInner {
         // closing the TUN fd. Reload re-enters start() right
         // after, which moves Stopped -> Starting preserving
         // this flag (capture-active reload requires protect).
+        // Re-check ownership here, not the entry capture: the
+        // bounded drains above can outlive the host's stop
+        // wait, and a newer service may have claimed the
+        // globals and reported Running meanwhile. Clearing
+        // with the stale bool flipped the gate to
+        // Stopped/not-withdrawn (every new dial blocked) and
+        // wiped the new generation's interface slots, which
+        // nothing re-publishes until the next network event
+        // (device report 2026-12-28: restart after stop had
+        // no network until process death).
+        let owned_globals = self.owns_globals();
         let vpn_state = ::platform::vpn_lifecycle();
         if owned_globals && vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
             ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
@@ -775,6 +786,89 @@ mod lifecycle_tests {
             ::platform::VpnLifecycle::Stopped,
             "the owning service's stop must clear the lifecycle"
         );
+    }
+
+    /// E19 tail: a stop whose bounded drains outlive the
+    /// host's wait must not clear globals a newer service
+    /// claimed meanwhile. The entry-captured ownership bool
+    /// flipped the gate to Stopped/not-withdrawn and wiped
+    /// the new generation's interface slots (device report
+    /// 2026-12-28: restart after stop, no network).
+    #[test]
+    fn superseded_stop_tail_keeps_new_generation_globals() {
+        let config = CString::new(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#).unwrap();
+        let callbacks = SbPlatformCallbacks::default();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: config/callbacks/err valid for the calls.
+        let old = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
+        assert!(!old.is_null());
+        // SAFETY: old from create, err valid.
+        assert_eq!(unsafe { impl_service_start(old, &mut err) }, SBFFI_OK);
+        ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+            lifecycle: ::platform::VpnLifecycle::Running,
+            routes_withdrawn: false,
+        });
+        // Hold a running operation so stop parks in its
+        // drain after capturing ownership at entry.
+        // SAFETY: old from create, not yet destroyed.
+        let op_guard = unsafe { &*old }
+            .inner
+            .lock()
+            .unwrap()
+            .running_ops
+            .try_acquire()
+            .expect("running gate open");
+        let old_addr = old as usize;
+        let stopper = std::thread::spawn(move || {
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: old from create; stop runs once here,
+            // destroy stays on the test thread after join.
+            unsafe { impl_service_stop(old_addr as *mut SbService, &mut err) }
+        });
+        // Wait until stop has entered (gate Stopping), then
+        // a newer generation claims the globals and reports
+        // Running with its interface slots populated.
+        for _ in 0..200 {
+            if ::platform::vpn_lifecycle().lifecycle == ::platform::VpnLifecycle::Stopping {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            ::platform::vpn_lifecycle().lifecycle,
+            ::platform::VpnLifecycle::Stopping,
+            "stop did not enter"
+        );
+        // SAFETY: config/callbacks/err valid for the calls.
+        let new = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
+        assert!(!new.is_null());
+        // SAFETY: new from create, err valid.
+        assert_eq!(unsafe { impl_service_start(new, &mut err) }, SBFFI_OK);
+        ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+            lifecycle: ::platform::VpnLifecycle::Running,
+            routes_withdrawn: false,
+        });
+        ::platform::set_host_interfaces(vec![::platform::HostInterface {
+            name: "wlan0".to_string(),
+            interface_type: "wifi".to_string(),
+        }]);
+        drop(op_guard);
+        stopper.join().unwrap();
+        assert_eq!(
+            ::platform::vpn_lifecycle().lifecycle,
+            ::platform::VpnLifecycle::Running,
+            "superseded stop tail flipped the new generation's gate"
+        );
+        assert_eq!(
+            ::platform::host_interfaces().len(),
+            1,
+            "superseded stop tail wiped the new generation's interfaces"
+        );
+        // SAFETY: both services destroyed once.
+        unsafe {
+            impl_service_destroy(old);
+            impl_service_destroy(new);
+        }
     }
 
     /// E20: a failed start left the running-operations
