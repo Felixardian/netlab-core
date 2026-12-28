@@ -778,7 +778,7 @@ impl Logger {
             self.pending.lock().unwrap().drain_entries()
         };
         for entry in pending {
-            self.output(&entry);
+            self.output(entry);
         }
         match error {
             Some(e) => Err(e),
@@ -929,7 +929,7 @@ impl Logger {
             }
             return;
         }
-        self.output(&entry);
+        self.output(entry);
     }
 
     /// Append one line to the file sink, rotating first
@@ -971,14 +971,12 @@ impl Logger {
     /// observable.go output(): console/file first (panic panics,
     /// fatal exits 1, both only when level-filtered in), then
     /// observable ring, then platform (host) writer.
-    fn output(&self, entry: &LogEntry) {
+    fn output(&self, entry: LogEntry) {
         let level = entry.level;
         // Formatted at most once, shared by console/file and
         // the host sink below.
-        let mut formatted: Option<String> = None;
-        if level <= self.level {
-            let line = self.format(entry);
-            formatted = Some(line.clone());
+        let formatted = if level <= self.level {
+            let line = self.format(&entry);
             let mut sink_guard = self.sink.lock().unwrap();
             let mut sink = std::mem::replace(&mut *sink_guard, Sink::Discard);
             match &mut sink {
@@ -1008,8 +1006,12 @@ impl Logger {
             if level == Level::Fatal {
                 std::process::exit(1);
             }
-        }
-        if self.observable.load(Ordering::SeqCst) {
+            Some(line)
+        } else {
+            None
+        };
+        let observable = self.observable.load(Ordering::SeqCst);
+        if observable {
             let lost = self.ring.lock().unwrap().push(entry.clone());
             if lost > 0 {
                 self.counters
@@ -1019,14 +1021,23 @@ impl Logger {
             // No receivers is not lag; lagging receivers
             // report `Lagged(n)` via
             // `record_broadcast_lagged`.
-            let _ = self.subscribers.send(entry.clone());
         }
-        if let Some(sink) = self.host_sink.lock().unwrap().clone() {
-            // Platform formatter: same prefix, no line break; the
-            // host callback receives the formatted line upstream
-            // (libbox WriteMessage), level passed separately here.
-            let line = formatted.unwrap_or_else(|| self.format(entry));
-            sink(level, &line);
+        // Host receives formatted line after broadcast; only a
+        // filtered entry may still be needed for lazy formatting.
+        if let Some(line) = formatted {
+            if observable {
+                let _ = self.subscribers.send(entry);
+            }
+            if let Some(sink) = self.host_sink.lock().unwrap().clone() {
+                sink(level, &line);
+            }
+        } else {
+            if observable {
+                let _ = self.subscribers.send(entry.clone());
+            }
+            if let Some(sink) = self.host_sink.lock().unwrap().clone() {
+                sink(level, &self.format(&entry));
+            }
         }
     }
 
