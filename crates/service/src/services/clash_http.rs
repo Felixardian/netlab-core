@@ -60,7 +60,22 @@ fn decode_component(s: &str, plus_as_space: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Whole-request read bound: header + body must arrive
+/// within this window and the body is capped, so a
+/// slow/half-open client cannot pin a connection task or
+/// grow memory without bound (Clash-API task-leak class,
+/// reF1nd.1 goroutine-leak fix counterpart).
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REQUEST_BODY: usize = 1024 * 1024;
+
 pub(crate) async fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    tokio::time::timeout(REQUEST_READ_TIMEOUT, read_request_inner(stream))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn read_request_inner(stream: &mut TcpStream) -> Option<Request> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -91,6 +106,9 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> Option<Request> {
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    if content_length > MAX_REQUEST_BODY {
+        return None;
+    }
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_length {
         match stream.read(&mut chunk).await {

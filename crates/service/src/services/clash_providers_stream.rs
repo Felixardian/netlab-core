@@ -238,8 +238,32 @@ impl ServiceManager {
         // from before this subscription are not replayed. Push
         // channel (observable.go), capacity 128; lagging drops.
         let mut subscription = self.logger.subscribe();
+        // Heartbeat: without it a disconnected client is
+        // only noticed on the next log line, so quiet
+        // periods accumulate dead stream tasks (the
+        // goroutine-leak class reF1nd.1 fixed upstream).
+        // WebSocket gets a ping frame, plain HTTP a blank
+        // line panels skip; a failed heartbeat write ends
+        // the stream. Writes are time-bounded so a
+        // half-open slow consumer cannot pin the task.
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        heartbeat.tick().await;
         loop {
-            match subscription.recv().await {
+            let entry = tokio::select! {
+                _ = heartbeat.tick() => {
+                    let payload: &[u8] = if websocket { &[0x89, 0x00] } else { b"\n" };
+                    let write = async {
+                        stream.write_all(payload).await?;
+                        stream.flush().await
+                    };
+                    match tokio::time::timeout(Duration::from_secs(10), write).await {
+                        Ok(Ok(())) => continue,
+                        _ => return,
+                    }
+                }
+                received = subscription.recv() => received,
+            };
+            match entry {
                 Ok(entry) => {
                     if entry.level > level {
                         continue;
@@ -251,11 +275,13 @@ impl ServiceManager {
                     } else {
                         format!("{line}\n").into_bytes()
                     };
-                    if stream.write_all(&payload).await.is_err() {
-                        return;
-                    }
-                    if stream.flush().await.is_err() {
-                        return;
+                    let write = async {
+                        stream.write_all(&payload).await?;
+                        stream.flush().await
+                    };
+                    match tokio::time::timeout(Duration::from_secs(10), write).await {
+                        Ok(Ok(())) => {}
+                        _ => return,
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {

@@ -483,6 +483,7 @@ proxies:
     password: pw
     idle-session-check-interval: 30
     min-idle-session: 2
+    client-metadata: test-client/1.0
   - name: hp
     type: http
     server: example.com
@@ -588,10 +589,12 @@ proxies:
         OutboundKind::AnyTls {
             idle_session_check_interval,
             min_idle_session,
+            client_metadata,
             ..
         } => {
             assert_eq!(idle_session_check_interval.as_deref(), Some("30s"));
             assert_eq!(*min_idle_session, 2);
+            assert_eq!(client_metadata, "test-client/1.0");
         }
         other => panic!("at: {other:?}"),
     }

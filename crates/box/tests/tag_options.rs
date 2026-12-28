@@ -6,7 +6,8 @@
 //! `{"tag": ..., "peer": ...}` / `{"tag": ...,
 //! "exit_node": ...}` at every reference position;
 //! WireGuard peers carry tags and `allowed_ips` is
-//! optional (deprecated). Real peer-selection traffic is
+//! optional (reF1nd retains it, mixed with tags).
+//! Real peer-selection traffic is
 //! covered in wireguard.rs; exit-node dial selection in
 //! tailscale.rs (mock sidecar).
 
@@ -216,8 +217,8 @@ fn wireguard_peer_tag_and_allowed_ips_rules() {
     let json = base_config(r#", "route": {"final": "wg"}"#);
     option::parse(&json).unwrap();
 
-    // Explicit empty allowed_ips is legacy mode with a
-    // missing list (official checkPeerFields).
+    // Explicit empty allowed_ips is rejected (reF1nd:
+    // empty arrays / null are not a routing mode).
     let json = format!(
         r#"{{"endpoints": [{}], "route": {{"final": "wg"}}}}"#,
         wg_endpoint(&format!(
@@ -228,38 +229,36 @@ fn wireguard_peer_tag_and_allowed_ips_rules() {
     let err = option::parse(&json).err().unwrap().to_string();
     assert!(err.contains("missing allowed ips for peer 0"), "{err}");
 
-    // Mixed: one peer with allowed_ips puts the endpoint
-    // in legacy mode; the other peer then needs its list
-    // and peer tags are rejected.
+    // Mixed (reF1nd beta.6-reF1nd.1): one peer with
+    // allowed_ips, one tag-only peer parses; the tag-only
+    // peer is selectable, and a peer may carry both.
     let json = format!(
-        r#"{{"endpoints": [{}], "route": {{"final": "wg"}}}}"#,
+        r#"{{"endpoints": [{}],
+            "route": {{"final": {{"tag": "wg", "peer": "p2"}}}}}}"#,
         wg_endpoint(&format!(
-            r#"{{"address": "127.0.0.1", "port": 51820,
+            r#"{{"tag": "p1", "address": "127.0.0.1", "port": 51820,
                 "public_key": "{KEY}", "allowed_ips": ["0.0.0.0/0"]}}, {}"#,
             peer("p2", 51821)
         ))
     );
-    let err = option::parse(&json).err().unwrap().to_string();
-    assert!(err.contains("missing allowed ips for peer 1"), "{err}");
-    assert!(
-        err.contains("peer tag is not supported with allowed_ips"),
-        "{err}"
-    );
+    option::parse(&json).unwrap();
+    // Selecting the allowed+tag peer also parses.
+    let json = json.replace(r#""peer": "p2""#, r#""peer": "p1""#);
+    option::parse(&json).unwrap();
 
-    // Peer selection against a legacy endpoint errors.
+    // Explicit mode: a peer without allowed_ips and
+    // without a tag is an error.
     let json = format!(
-        r#"{{"endpoints": [{}],
-            "route": {{"final": {{"tag": "wg", "peer": "p1"}}}}}}"#,
+        r#"{{"endpoints": [{}], "route": {{"final": "wg"}}}}"#,
         wg_endpoint(&format!(
             r#"{{"address": "127.0.0.1", "port": 51820,
-                "public_key": "{KEY}", "allowed_ips": ["0.0.0.0/0"]}}"#
+                "public_key": "{KEY}", "allowed_ips": ["0.0.0.0/0"]}},
+               {{"address": "127.0.0.1", "port": 51821,
+                "public_key": "{KEY}"}}"#
         ))
     );
     let err = option::parse(&json).err().unwrap().to_string();
-    assert!(
-        err.contains("peer selection is not supported with allowed_ips"),
-        "{err}"
-    );
+    assert!(err.contains("missing tag for peer 1"), "{err}");
 
     // Duplicate and empty peer tags.
     let json = format!(

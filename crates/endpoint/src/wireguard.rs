@@ -10,17 +10,23 @@
 //!   domain destinations resolved first, "WireGuard is not ready
 //!   yet" before start; `PreferredAddress`: allowed-IPs lookup).
 //! - Peer selection (beta.5+ Tag Options,
-//!   `protocol/wireguard/peer.go`): without `allowed_ips`
-//!   (deprecated 1.15.0, removal 1.17.0; legacy mode logs
-//!   the deprecation warning at start) the first peer owns
-//!   the default stack and every later peer gets its own
-//!   inner stack forced to that peer, selected through a
-//!   parameterized reference `{"tag": ..., "peer": ...}`
-//!   (derived endpoint sharing this device). Peer stacks
-//!   are created eagerly at start (official: lazily on
-//!   derive/inbound); unsolicited inbound from a later
-//!   peer routes through its stack with the endpoint tag
-//!   as inbound, as official peerHandler JudgeFlow.
+//!   `protocol/wireguard/peer.go`) + reF1nd mixed mode
+//!   (beta.6-reF1nd.1, `allowed_ips` retained, no
+//!   deprecation): without any `allowed_ips` the first
+//!   peer owns the default stack and every later peer
+//!   gets its own inner stack forced to that peer. With
+//!   any explicit `allowed_ips` (explicit mode) there is
+//!   no implicit default route: peers with `allowed_ips`
+//!   join the primary cryptokey table, peers without it
+//!   must carry a tag and act as pure tag-selected
+//!   outbound peers, and a peer with both gets an
+//!   outbound-only peer stack (no forwarder: unsolicited
+//!   inbound from outside its `allowed_ips` drops, while
+//!   in-range inbound lands on the primary stack).
+//!   Selection is a parameterized reference
+//!   `{"tag": ..., "peer": ...}` (derived endpoint
+//!   sharing this device). Peer stacks are created
+//!   eagerly at start (reF1nd: lazily on demand).
 //! - Device setup: `transport/wireguard/endpoint.go` (`NewEndpoint`:
 //!   missing private key, base64 key decoding, missing allowed ips,
 //!   reserved must be 3 bytes, MTU default 1408) and
@@ -135,6 +141,49 @@ fn dst_address(packet: &[u8]) -> Option<IpAddr> {
     }
 }
 
+/// Inner flow key (protocol, src, src port/id, dst, dst
+/// port/id) for reply-to-stack dispatch in mixed mode: a
+/// peer with both allowed_ips and tag is reachable from
+/// the primary stack and its outbound-only peer stack, so
+/// replies must return to the stack that sent the flow.
+type FlowKey = (u8, IpAddr, u16, IpAddr, u16);
+
+fn flow_key(packet: &[u8]) -> Option<FlowKey> {
+    let (proto, src, dst, payload) = match packet.first()? >> 4 {
+        4 if packet.len() >= 20 => {
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl {
+                return None;
+            }
+            (
+                packet[9],
+                IpAddr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?),
+                IpAddr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?),
+                &packet[ihl..],
+            )
+        }
+        6 if packet.len() >= 40 => (
+            packet[6],
+            IpAddr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?),
+            IpAddr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?),
+            &packet[40..],
+        ),
+        _ => return None,
+    };
+    let (sport, dport) = match proto {
+        6 | 17 if payload.len() >= 4 => (
+            u16::from_be_bytes([payload[0], payload[1]]),
+            u16::from_be_bytes([payload[2], payload[3]]),
+        ),
+        1 | 58 if payload.len() >= 6 => {
+            let id = u16::from_be_bytes([payload[4], payload[5]]);
+            (id, id)
+        }
+        _ => (0, 0),
+    };
+    Some((proto, src, sport, dst, dport))
+}
+
 fn wg_bytes(kind: WgKind) -> Vec<u8> {
     Packet::from(kind).as_ref().to_vec()
 }
@@ -197,8 +246,7 @@ pub struct WgEndpoint {
     /// Options): each shares this device/transport and
     /// dials through that peer's own inner stack
     /// (official protocol/wireguard/peer.go peerStack).
-    /// Empty in legacy allowed_ips mode and on the views
-    /// themselves.
+    /// Empty on the views themselves.
     peer_views: std::collections::HashMap<String, Arc<WgEndpoint>>,
 }
 
@@ -283,8 +331,7 @@ impl WgEndpoint {
 
     /// Derived peer-selection endpoint for a peer tag
     /// (`{"tag": <endpoint>, "peer": <tag>}` reference);
-    /// None when the peer tag is unknown or the endpoint
-    /// is in legacy allowed_ips mode.
+    /// None when the peer tag is unknown.
     pub fn peer_endpoint(&self, peer_tag: &str) -> Option<Arc<WgEndpoint>> {
         self.peer_views.get(peer_tag).cloned()
     }
@@ -386,18 +433,6 @@ pub async fn start_endpoint(
             },
         )
     };
-    // Deprecated allowed_ips (official experimental/
-    // deprecated OptionWireGuardAllowedIPs, reported at
-    // endpoint construction): legacy cryptokey routing
-    // still works, peer selection does not.
-    if options.legacy_routing() {
-        engine.log_tagged(
-            common::LogLevel::Warn,
-            &common::instance_log_tag("endpoint", "wireguard", &tag),
-            "`allowed_ips` in WireGuard peers is deprecated in sing-box 1.15.0 and will be removed in sing-box 1.17.0, checkout documentation for migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-wireguard-allowed-ips"
-                .to_string(),
-        );
-    }
     let private_key = key32(&options.private_key)
         .ok_or_else(|| msg(format!("wireguard endpoint {tag}: invalid private key")))?;
     let mtu = if options.mtu == 0 {
@@ -479,9 +514,10 @@ pub async fn start_endpoint(
         };
         peers.push(Peer {
             tunn,
-            // Effective prefixes: legacy = configured list;
-            // new mode first peer = default route, later
-            // peers own a stack with no cryptokey filter.
+            // Effective prefixes: explicit mode = configured
+            // list (empty for tag-only peers); otherwise the
+            // first peer = default route, later peers own a
+            // stack with no cryptokey filter.
             allowed_ips: options
                 .effective_allowed_ips(index)
                 .iter()
@@ -490,7 +526,17 @@ pub async fn start_endpoint(
                         .ok_or_else(|| msg(format!("wireguard: invalid allowed_ips prefix: {p}")))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-            accept_any_source: !options.legacy_routing() && index > 0,
+            accept_any_source: if options.explicit_routing() {
+                // Tag-only peers accept any source on their
+                // own stack; allowed+tag peers accept
+                // out-of-range sources only as replies on
+                // their outbound-only stack (routed there
+                // in run_dec_job). Allowed untagged peers
+                // keep the cryptokey source filter.
+                !peer.allowed_ips_set || !peer.tag.is_empty()
+            } else {
+                index > 0
+            },
             reserved,
             endpoint,
             detour_conn: None,
@@ -615,20 +661,60 @@ pub async fn start_endpoint(
         .iter()
         .flat_map(|peer| peer.allowed_ips.iter().copied())
         .collect();
-    // Stacks: index 0 is the endpoint default stack
-    // (cryptokey routing in legacy mode, first peer in
-    // new mode); in new mode every later peer gets its
-    // own stack forced to that peer (official peerStack,
-    // created eagerly here instead of on first derive /
-    // inbound packet). Packet-out channels merge into
-    // one (stack index, packet) channel for the transport
-    // loop; decapsulated packets route back by peer.
-    let legacy = options.legacy_routing();
-    let stack_count = if legacy { 1 } else { peers.len().max(1) };
+    // Stacks: index 0 is the primary stack. Without
+    // allowed_ips every peer gets its own stack (peer 0
+    // is the primary). In explicit/mixed mode the primary
+    // stack cryptokey-routes among allowed_ips peers and
+    // every tagged peer additionally gets its own stack
+    // forced to that peer; a peer with both allowed_ips
+    // and tag gets no forwarder (outbound-only: replies
+    // land there, unsolicited inbound drops). Packet-out
+    // channels merge into one (stack index, packet)
+    // channel; decapsulated packets route back by peer
+    // (and source range for allowed+tag peers).
+    let explicit = options.explicit_routing();
+    struct StackSpec {
+        tag: String,
+        forced_peer: Option<usize>,
+        forwarder: bool,
+    }
+    let mut specs: Vec<StackSpec> = vec![StackSpec {
+        tag: tag.clone(),
+        forced_peer: None,
+        forwarder: true,
+    }];
+    // Peer index -> its tag-selected stack, when it has one.
+    let mut peer_stack: Vec<Option<usize>> = vec![None; peers.len()];
+    if explicit {
+        for (index, peer) in options.peers.iter().enumerate() {
+            if peer.tag.is_empty() {
+                continue;
+            }
+            peer_stack[index] = Some(specs.len());
+            specs.push(StackSpec {
+                tag: format!("{tag}[peer={}]", peer.tag),
+                forced_peer: Some(index),
+                forwarder: !peer.allowed_ips_set,
+            });
+        }
+    } else {
+        for index in 1..peers.len() {
+            peer_stack[index] = Some(specs.len());
+            specs.push(StackSpec {
+                tag: format!("{tag}[peer={}]", options.peers[index].tag),
+                forced_peer: Some(index),
+                forwarder: true,
+            });
+        }
+        if !peers.is_empty() {
+            peer_stack[0] = Some(0);
+        }
+    }
+    let stack_count = specs.len();
     let (merged_out_tx, packet_out_rx) = mpsc::channel::<(usize, Vec<u8>)>(1024);
     let mut handles: Vec<Arc<StackHandle>> = Vec::with_capacity(stack_count);
     let mut inner_txs: Vec<mpsc::Sender<Vec<u8>>> = Vec::with_capacity(stack_count);
-    for stack_index in 0..stack_count {
+    for (stack_index, spec) in specs.iter().enumerate() {
         let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
         let merged = merged_out_tx.clone();
         runtime::spawn_scoped(async move {
@@ -638,30 +724,26 @@ pub async fn start_endpoint(
                 }
             }
         });
-        let stack_tag = if stack_index == 0 {
-            tag.clone()
-        } else {
-            format!("{tag}[peer={}]", options.peers[stack_index].tag)
-        };
+        let forwarder = spec.forwarder.then(|| Forwarder {
+            engine: engine.clone(),
+            // Unsolicited inbound flows route with the
+            // endpoint tag as inbound (official
+            // peerHandler JudgeFlow).
+            inbound: tag.clone(),
+            udp_timeout,
+            udp_nat_max: options.udp_nat_max,
+            udp_mapping: nat_behavior(&options.udp_mapping),
+            udp_filtering: nat_behavior(&options.udp_filtering),
+            user_lookup: None,
+            dst_rewrite: None,
+            reply_source: None,
+        });
         let (handle, inner_tx) = start_stack(
-            stack_tag,
+            spec.tag.clone(),
             prefixes.clone(),
             mtu,
             udp_timeout,
-            Some(Forwarder {
-                engine: engine.clone(),
-                // Unsolicited inbound flows route with the
-                // endpoint tag as inbound on every stack
-                // (official peerHandler JudgeFlow).
-                inbound: tag.clone(),
-                udp_timeout,
-                udp_nat_max: options.udp_nat_max,
-                udp_mapping: nat_behavior(&options.udp_mapping),
-                udp_filtering: nat_behavior(&options.udp_filtering),
-                user_lookup: None,
-                dst_rewrite: None,
-                reply_source: None,
-            }),
+            forwarder,
             packet_out_tx,
             StackOptions {
                 tcp_congestion_control: options.tcp_congestion_control.clone(),
@@ -669,9 +751,9 @@ pub async fn start_endpoint(
                 udp_filtering: options.udp_filtering.clone(),
                 // WireGuard runs its own controller (above).
                 on_demand: false,
-                // Only the default stack bridges a system
-                // interface (official peer stacks are
-                // userspace, System=false).
+                // Only the primary stack bridges a system
+                // interface (peer stacks are userspace,
+                // System=false).
                 system: (stack_index == 0 && options.system).then(|| {
                     crate::system_device::SystemDeviceOptions::resolve(&options.name, options.gso)
                 }),
@@ -681,36 +763,44 @@ pub async fn start_endpoint(
         inner_txs.push(inner_tx);
     }
     drop(merged_out_tx);
-    // Peer -> stack routing for decapsulated packets and
-    // stack -> forced peer for encapsulation.
+    // Peer -> primary inbound stack for decapsulated
+    // packets, and stack -> forced peer for encapsulation.
+    // Explicit mode: allowed peers land on the primary
+    // stack, tag-only peers on their own; allowed+tag
+    // peers split by source range in run_dec_job.
     let stack_for_peer: Vec<usize> = (0..peers.len())
-        .map(|index| if legacy { 0 } else { index })
-        .collect();
-    let forced_peer: Vec<Option<usize>> = (0..stack_count)
-        .map(|index| if index == 0 { None } else { Some(index) })
-        .collect();
-    let handle = handles[0].clone();
-    // Peer-selection views (new mode, tagged peers only;
-    // the first peer's view dials its own stack too, so a
-    // derived reference to it selects exactly that peer).
-    let mut peer_views = std::collections::HashMap::new();
-    if !legacy {
-        for (index, peer) in options.peers.iter().enumerate() {
-            if peer.tag.is_empty() {
-                continue;
+        .map(|index| {
+            if explicit && options.peers[index].allowed_ips_set {
+                0
+            } else {
+                peer_stack[index].unwrap_or(0)
             }
-            peer_views.insert(
-                peer.tag.clone(),
-                Arc::new(WgEndpoint {
-                    tag: format!("{tag}[peer={}]", peer.tag),
-                    handle: handles[index].clone(),
-                    addresses: addresses.clone(),
-                    allowed_ips: vec![(0, 0, false), (0, 0, true)],
-                    on_demand: on_demand.clone(),
-                    peer_views: std::collections::HashMap::new(),
-                }),
-            );
+        })
+        .collect();
+    let forced_peer: Vec<Option<usize>> = specs.iter().map(|spec| spec.forced_peer).collect();
+    let handle = handles[0].clone();
+    // Peer-selection views for tagged peers; the view
+    // dials that peer's own stack, so a derived reference
+    // selects exactly that peer (any destination).
+    let mut peer_views = std::collections::HashMap::new();
+    for (index, peer) in options.peers.iter().enumerate() {
+        if peer.tag.is_empty() {
+            continue;
         }
+        let Some(stack) = peer_stack[index] else {
+            continue;
+        };
+        peer_views.insert(
+            peer.tag.clone(),
+            Arc::new(WgEndpoint {
+                tag: format!("{tag}[peer={}]", peer.tag),
+                handle: handles[stack].clone(),
+                addresses: addresses.clone(),
+                allowed_ips: vec![(0, 0, false), (0, 0, true)],
+                on_demand: on_demand.clone(),
+                peer_views: std::collections::HashMap::new(),
+            }),
+        );
     }
     // gotatun transport loop on a dedicated thread with a
     // `workers`-thread runtime (wireguard-go encryption /
@@ -740,6 +830,7 @@ pub async fn start_endpoint(
                 packet_out_rx,
                 inner_txs,
                 stack_for_peer,
+                peer_stack,
                 forced_peer,
                 suspended,
                 on_demand_transport,
@@ -810,7 +901,12 @@ impl Peer {
 
 /// (inner packets, outer sends with destination override,
 /// handled) from one decapsulation.
-type DecapOutcome = (Vec<Vec<u8>>, Vec<(Vec<u8>, Option<SocketAddr>)>, bool);
+/// (inner packets with source IP, outer sends, handled).
+type DecapOutcome = (
+    Vec<(IpAddr, Vec<u8>)>,
+    Vec<(Vec<u8>, Option<SocketAddr>)>,
+    bool,
+);
 
 enum EncJob {
     Packet { peer: usize, packet: Vec<u8> },
@@ -842,14 +938,48 @@ struct Shared {
     /// in the dispatch loop (no lock needed).
     peer_allowed: Vec<Vec<(u128, u32, bool)>>,
     /// Decapsulated packets route to the stack owning the
-    /// peer (peer-selection mode: one stack per peer).
+    /// peer; allowed+tag peers split by source range
+    /// (in-range -> primary `stack_for_peer`, out-of-range
+    /// -> outbound-only `peer_stack`).
     stack_for_peer: Vec<usize>,
+    peer_stack: Vec<Option<usize>>,
+    /// Outbound flow -> originating stack (mixed-mode
+    /// reply dispatch), bounded and expiring.
+    flows: Mutex<std::collections::HashMap<FlowKey, (usize, std::time::Instant)>>,
     rate_limiter: Arc<RateLimiter>,
     socket: Option<Arc<UdpSocket>>,
     mtu: usize,
 }
 
 impl Shared {
+    fn register_flow(&self, stack: usize, packet: &[u8]) {
+        let Some(key) = flow_key(packet) else {
+            return;
+        };
+        let mut flows = self.flows.lock().unwrap();
+        if flows.len() >= 8192 {
+            let cutoff = std::time::Instant::now() - Duration::from_secs(300);
+            flows.retain(|_, (_, seen)| *seen > cutoff);
+            if flows.len() >= 8192 {
+                return;
+            }
+        }
+        flows.insert(key, (stack, std::time::Instant::now()));
+    }
+
+    fn flow_stack(&self, packet: &[u8]) -> Option<usize> {
+        let (proto, src, sport, dst, dport) = flow_key(packet)?;
+        let reverse = (proto, dst, dport, src, sport);
+        let mut flows = self.flows.lock().unwrap();
+        let (stack, seen) = flows.get(&reverse).copied()?;
+        if seen.elapsed() > Duration::from_secs(300) {
+            flows.remove(&reverse);
+            return None;
+        }
+        flows.insert(reverse, (stack, std::time::Instant::now()));
+        Some(stack)
+    }
+
     fn peer_for(&self, dst: IpAddr) -> Option<usize> {
         let mut best: Option<(u32, usize)> = None;
         for (index, allowed) in self.peer_allowed.iter().enumerate() {
@@ -1035,7 +1165,7 @@ impl Shared {
                     .into_iter()
                     .map(|data| (data, None))
                     .collect();
-                (vec![inner], sends, true)
+                (vec![(src_ip, inner)], sends, true)
             }
             // Cookie reply consumed; no endpoint change.
             TunnResult::Done => (Vec::new(), Vec::new(), true),
@@ -1102,8 +1232,34 @@ impl Shared {
                     for (data, dst_override) in sends {
                         self.send_with_target(&target, data, dst_override).await;
                     }
-                    let stack = self.stack_for_peer.get(index).copied().unwrap_or(0);
-                    for packet in inner {
+                    for (src_ip, packet) in inner {
+                        // Allowed+tag peer: in-range sources
+                        // belong to the primary table,
+                        // out-of-range only as replies on
+                        // the outbound-only peer stack.
+                        let allowed = self.peer_allowed.get(index);
+                        let has_allowed = allowed.is_some_and(|a| !a.is_empty());
+                        let in_range = allowed
+                            .is_some_and(|allowed| allowed.iter().any(|p| prefix_match(p, src_ip)));
+                        let stack = match self.flow_stack(&packet) {
+                            // Reply to a flow this endpoint
+                            // sent: back to its stack.
+                            Some(stack) => stack,
+                            // Unsolicited in-range: primary
+                            // table (system delivery).
+                            None if in_range => {
+                                self.stack_for_peer.get(index).copied().unwrap_or(0)
+                            }
+                            // Unsolicited out-of-range from
+                            // an allowed+tag peer: dropped
+                            // (outbound-only peer stack).
+                            None if has_allowed
+                                && self.peer_stack.get(index).copied().flatten().is_some() =>
+                            {
+                                continue;
+                            }
+                            None => self.stack_for_peer.get(index).copied().unwrap_or(0),
+                        };
                         if inner_txs[stack].send(packet).await.is_err() {
                             return false;
                         }
@@ -1174,6 +1330,7 @@ async fn run_transport(
     mut packet_out_rx: mpsc::Receiver<(usize, Vec<u8>)>,
     inner_txs: Vec<mpsc::Sender<Vec<u8>>>,
     stack_for_peer: Vec<usize>,
+    peer_stack: Vec<Option<usize>>,
     forced_peer: Vec<Option<usize>>,
     suspended: Arc<std::sync::atomic::AtomicBool>,
     on_demand: Arc<OnDemandController>,
@@ -1189,6 +1346,8 @@ async fn run_transport(
             .collect(),
         peer_allowed,
         stack_for_peer,
+        peer_stack,
+        flows: Mutex::new(std::collections::HashMap::new()),
         rate_limiter,
         socket: socket.clone(),
         mtu,
@@ -1242,12 +1401,13 @@ async fn run_transport(
                 if is_suspended() || packet.len() > mtu {
                     continue;
                 }
-                // Peer stacks force their peer; the default
+                // Peer stacks force their peer; the primary
                 // stack uses cryptokey routing by allowed_ips
-                // longest prefix (legacy mode; in new mode
+                // longest prefix (explicit mode; otherwise
                 // the first peer's default route matches).
                 // No peer = dropped, as in wireguard-go
                 // routing.
+                shared.register_flow(stack, &packet);
                 let Some(peer) = forced_peer
                     .get(stack)
                     .copied()
@@ -1532,6 +1692,8 @@ mod tests {
             log_tag: "test".into(),
             peer_allowed: a_peers.iter().map(|p| p.allowed_ips.clone()).collect(),
             stack_for_peer: vec![0, 0],
+            peer_stack: vec![None, None],
+            flows: Mutex::new(std::collections::HashMap::new()),
             peers: a_peers
                 .into_iter()
                 .map(|p| Arc::new(Mutex::new(p)))
@@ -1576,6 +1738,8 @@ mod tests {
             log_tag: "test".into(),
             peer_allowed: b_peers.iter().map(|p| p.allowed_ips.clone()).collect(),
             stack_for_peer: vec![0, 0],
+            peer_stack: vec![None, None],
+            flows: Mutex::new(std::collections::HashMap::new()),
             peers: b_peers
                 .into_iter()
                 .map(|p| Arc::new(Mutex::new(p)))
@@ -1691,7 +1855,7 @@ mod tests {
                 }
             }
             let inner = delivered.expect("datagram not decapsulated by either peer");
-            let payload = &inner[20..];
+            let payload = &inner.1[20..];
             let peer = payload[0] as usize;
             let seq = u32::from_be_bytes(payload[1..5].try_into().unwrap());
             assert_eq!(seq, next_seq[peer], "peer {peer} order/loss");

@@ -1212,15 +1212,20 @@ Implemented:
   derived endpoint (`wg[peer=p2]`, `ts[exit_node=x]`) sharing the
   base device/node; provider-inline and sing-box subscription
   documents resolve against their own nodes.
-- WireGuard `peer.tag`; `allowed_ips` optional. Any peer with an
-  explicit `allowed_ips` (including `[]`) keeps legacy cryptokey
-  routing for the whole endpoint (peer tags and peer selection
-  rejected, deprecation warning logged at start, removal planned
-  1.17.0 upstream). Without it the first peer is the default
-  route and later peers get their own inner stack, reachable via
-  `{"tag": "wg", "peer": "<tag>"}`; inbound packets route to the
-  receiving peer's stack. Peer stacks are created eagerly at
-  start (official: lazily on derive/inbound packet).
+- WireGuard `peer.tag`; `allowed_ips` optional and retained
+  (reF1nd beta.6-reF1nd.1, no deprecation). Any peer with an
+  explicit non-empty `allowed_ips` puts the endpoint in
+  explicit/mixed routing mode: no implicit default route, peers
+  with `allowed_ips` join the primary cryptokey table, peers
+  without it must carry a tag and act as pure tag-selected
+  outbound peers, and a peer with both gets an outbound-only
+  peer stack (unsolicited inbound from outside its
+  `allowed_ips` dropped, in-range inbound on the primary
+  stack, replies return by flow). Explicit `[]` is rejected.
+  Without any `allowed_ips` the first peer is the default
+  route and later peers get their own inner stack, reachable
+  via `{"tag": "wg", "peer": "<tag>"}`. Peer stacks are
+  created eagerly at start (reF1nd: lazily on demand).
 
 Residual deviations (explicit, not silent):
 

@@ -251,13 +251,15 @@ pub struct WireGuardPeer {
     pub port: u16,
     pub public_key: String,
     pub pre_shared_key: String,
-    /// Deprecated in 1.15.0, scheduled removal 1.17.0
-    /// (`experimental/deprecated` OptionWireGuardAllowedIPs).
-    /// `allowed_ips_set` distinguishes an absent field (new
-    /// peer-selection mode) from an explicit list (legacy
-    /// cryptokey routing for the whole endpoint), mirroring
-    /// the official nil-vs-non-nil slice check
-    /// (`protocol/wireguard/endpoint.go` legacyRouting).
+    /// Retained permanently in the reF1nd fork (upstream
+    /// deprecates it in 1.15.0 for removal in 1.17.0).
+    /// `allowed_ips_set` distinguishes an absent field from
+    /// an explicit list: any explicit non-empty list puts
+    /// the endpoint in explicit/mixed routing mode, where
+    /// peers with `allowed_ips` join the primary cryptokey
+    /// table, peers without it must carry a tag and act as
+    /// pure tag-selected outbound peers, and a peer may
+    /// carry both (reF1nd WireGuard docs, beta.6-reF1nd.1).
     pub allowed_ips: Vec<String>,
     pub allowed_ips_set: bool,
     pub persistent_keepalive_interval: u16,
@@ -265,15 +267,16 @@ pub struct WireGuardPeer {
 }
 
 impl WireGuardOptions {
-    /// Legacy cryptokey-routing mode: any peer carries an
-    /// explicit `allowed_ips` (official `legacyRouting`).
-    /// Peer tags / peer selection are rejected in this mode.
-    pub fn legacy_routing(&self) -> bool {
+    /// Explicit/mixed routing mode: any peer carries an
+    /// explicit `allowed_ips`. The first peer gets no
+    /// implicit default route; tag selection stays valid.
+    pub fn explicit_routing(&self) -> bool {
         self.peers.iter().any(|peer| peer.allowed_ips_set)
     }
 
-    /// Effective allowed prefixes for one peer. Legacy mode:
-    /// the configured list. New mode: the first peer owns the
+    /// Effective allowed prefixes for one peer. Explicit
+    /// mode: the configured list (empty for tag-only peers).
+    /// Otherwise: the first peer owns the
     /// endpoint default route (0.0.0.0/0 + ::/0, official
     /// NewEndpoint) and later peers are reachable only
     /// through their own peer stack, where every destination
@@ -281,7 +284,7 @@ impl WireGuardOptions {
     /// callers that need a prefix list for matching use
     /// [`Self::peer_covers`]).
     pub fn effective_allowed_ips(&self, peer_index: usize) -> Vec<String> {
-        if self.legacy_routing() {
+        if self.explicit_routing() {
             return self
                 .peers
                 .get(peer_index)
@@ -297,10 +300,11 @@ impl WireGuardOptions {
 
     /// Whether the endpoint (default route) covers a
     /// destination for PreferredAddress-style matching:
-    /// legacy = any peer prefix; new mode = first peer
-    /// default route covers everything.
+    /// explicit mode = any configured peer prefix (plain
+    /// references route via the explicit table); otherwise
+    /// the first peer default route covers everything.
     pub fn covers_destination(&self, ip: std::net::IpAddr) -> bool {
-        if !self.legacy_routing() {
+        if !self.explicit_routing() {
             return !self.peers.is_empty();
         }
         self.peers.iter().any(|peer| {
