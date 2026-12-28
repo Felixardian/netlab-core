@@ -455,11 +455,14 @@ async fn connect(
     Err(last_err)
 }
 
-#[cfg(target_os = "macos")]
 fn fixed_hy2_peer(p: &DialParams<'_>) -> bool {
     // Hysteria v1 shares the window defaults, but its protocol ALPN is
     // "hysteria". default_alpn is the protocol's constant, not the TLS override.
-    p.hy2_defaults
+    cfg!(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android"
+    )) && p.hy2_defaults
         && p.default_alpn == Some("h3")
         && p.detour.is_none()
         && p.server_ports.is_empty()
@@ -497,13 +500,14 @@ async fn make_endpoint(
             // node or route pinned one.
             let socket = net::bind_udp_std(local)?;
             // sing-quic hysteria2/client.go offerNew dials UDP for a fixed
-            // peer. Connect after binding/protection so macOS can reuse the
-            // route across sendmsg_x batches. Errors advance to the next IP.
-            #[cfg(target_os = "macos")]
+            // peer. Connect only after bind/protect. A failure advances to
+            // the next IP, just like any other endpoint creation error.
             if fixed_hy2_peer(p) {
-                socket.connect(remote)?;
+                let udp = quic::quic::UdpSocketWrapper::connect(socket, remote)?;
+                Arc::new(StdUdpSocket(Arc::new(udp)))
+            } else {
+                Arc::new(StdUdpSocket::new(tokio::net::UdpSocket::from_std(socket)?))
             }
-            Arc::new(StdUdpSocket::new(tokio::net::UdpSocket::from_std(socket)?))
         }
     };
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(password) = p.salamander_password {
@@ -788,9 +792,9 @@ mod tests {
     use super::*;
     use quic::quic::{salamander_decode, salamander_encode};
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn only_plain_fixed_hy2_connects_udp() {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn only_plain_fixed_hy2_connects_udp() {
         let tls = TlsOptions::default();
         let quic = QuicOptions::default();
         let mut p = DialParams {
@@ -816,8 +820,13 @@ mod tests {
             early_data: true,
         };
         assert!(fixed_hy2_peer(&p));
+        let remote = SocketAddr::from(([127, 0, 0, 1], 443));
+        let endpoint = make_endpoint(remote, &p, None).await.unwrap();
+        assert_eq!(endpoint.local_addr().unwrap().ip(), remote.ip());
         p.server_ports = &[443, 8443];
         assert!(!fixed_hy2_peer(&p));
+        let hopping = make_endpoint(remote, &p, None).await.unwrap();
+        assert!(hopping.local_addr().unwrap().ip().is_unspecified());
         p.server_ports = &[];
         p.detour = Some("relay");
         assert!(!fixed_hy2_peer(&p));

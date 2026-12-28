@@ -16,6 +16,8 @@ pub struct UdpSocketWrapper {
     socket: Arc<tokio::net::UdpSocket>,
     recv_latch: net::CapabilityLatch,
     send_state: Option<quinn_udp::UdpSocketState>,
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    connected_peer: Option<SocketAddr>,
 }
 
 impl UdpSocketWrapper {
@@ -33,7 +35,21 @@ impl UdpSocketWrapper {
             socket,
             recv_latch: net::CapabilityLatch::new(),
             send_state,
+            #[cfg(any(target_os = "linux", target_os = "android", test))]
+            connected_peer: None,
         }
+    }
+
+    /// Connect a bound, protected socket dedicated to one QUIC peer.
+    pub fn connect(socket: std::net::UdpSocket, peer: SocketAddr) -> std::io::Result<Self> {
+        socket.connect(peer)?;
+        let wrapper = Self::new(Arc::new(tokio::net::UdpSocket::from_std(socket)?));
+        #[cfg(any(target_os = "linux", target_os = "android", test))]
+        let wrapper = Self {
+            connected_peer: Some(peer),
+            ..wrapper
+        };
+        Ok(wrapper)
     }
 }
 
@@ -58,6 +74,23 @@ impl quinn::AsyncUdpSocket for UdpSocketWrapper {
                 src_ip: None,
             };
             return state.try_send(quinn_udp::UdpSockRef::from(self.socket.as_ref()), &transmit);
+        }
+        // An explicit address bypasses the Linux connected route lookup.
+        // Never redirect a different Quinn destination to the cached peer.
+        #[cfg(any(target_os = "linux", target_os = "android", test))]
+        if let Some(peer) = self.connected_peer {
+            if transmit.destination != peer {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "QUIC destination differs from connected UDP peer",
+                ));
+            }
+            return net::udp_batch::try_send_udp_segmented_to(
+                &self.socket,
+                None,
+                transmit.contents,
+                transmit.segment_size,
+            );
         }
         net::try_send_udp_segmented(
             &self.socket,
@@ -1131,6 +1164,58 @@ mod batch_tests {
         match socket.poll_recv(&mut cx, bufs, meta) {
             Poll::Ready(Ok(count)) => count,
             other => panic!("poll_recv: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn connected_wrapper_preserves_datagram_boundaries() {
+        use quinn::AsyncUdpSocket;
+
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = receiver.local_addr().unwrap();
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut sender = UdpSocketWrapper::connect(socket, peer).unwrap();
+        assert_eq!(sender.socket.peer_addr().unwrap(), peer);
+        assert_eq!(sender.connected_peer, Some(peer));
+        // Exercise the native segmented sender even on a Mac with sendmsg_x.
+        // Only Linux/Android can take the UDP_SEGMENT branch.
+        sender.send_state = None;
+        let other = std::net::SocketAddr::from(([127, 0, 0, 1], peer.port() ^ 1));
+        let error = sender
+            .try_send(&quinn::udp::Transmit {
+                destination: other,
+                ecn: None,
+                contents: &[1],
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let data: Vec<u8> = (0..2407).map(|i| (i % 251) as u8).collect();
+        for (contents, segment_size) in [(&data[..19], None), (&data[..], Some(1200))] {
+            sender.socket.writable().await.unwrap();
+            sender
+                .try_send(&quinn::udp::Transmit {
+                    destination: peer,
+                    ecn: None,
+                    contents,
+                    segment_size,
+                    src_ip: None,
+                })
+                .unwrap();
+            for expected in contents.chunks(segment_size.unwrap_or(contents.len())) {
+                let mut buf = [0; 2500];
+                let (len, from) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    receiver.recv_from(&mut buf),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(from, sender.local_addr().unwrap());
+                assert_eq!(&buf[..len], expected);
+            }
         }
     }
 
