@@ -25,7 +25,8 @@
 use crate::{invalid, ConfigError};
 use serde_json::{Map, Value};
 
-/// Only omission selects the default. An explicit invalid policy must fail closed.
+/// Omission selects beta.6 on both endpoints. Only an explicit "legacy" opts out.
+/// This policy never enables authenticated lengths. Invalid values fail closed.
 pub(crate) fn vmess_length_mode(
     obj: &Map<String, Value>,
 ) -> Result<common::VmessLengthMode, ConfigError> {
@@ -1337,7 +1338,8 @@ mod vmess_length_mode_tests {
     #[test]
     fn vmess_length_mode_is_per_endpoint_and_strict() {
         let mut obj = Map::new();
-        assert_eq!(vmess_length_mode(&obj).unwrap(), VmessLengthMode::Legacy);
+        assert_eq!(vmess_length_mode(&obj).unwrap(), VmessLengthMode::Beta6);
+        assert_eq!(vmess_length_mode(&obj).unwrap(), VmessLengthMode::default());
         for (name, mode) in [
             ("legacy", VmessLengthMode::Legacy),
             ("beta.6", VmessLengthMode::Beta6),

@@ -179,10 +179,10 @@ impl OutboundKind {
 /// Local VMess endpoint policy. This is not a request bit or a negotiated value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VmessLengthMode {
-    /// Existing deployments authenticate response lengths with response parameters.
-    #[default]
+    /// Explicit fallback for older peers that authenticate response lengths with response parameters.
     Legacy,
-    /// sing-vmess at sing-box 1.15.0-beta.6 uses request parameters in both directions.
+    /// By default, use request parameters in both directions as in sing-box 1.15.0-beta.6.
+    #[default]
     Beta6,
 }
 

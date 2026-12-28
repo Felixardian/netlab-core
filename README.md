@@ -293,6 +293,31 @@ outbound (deprecated implicit-default option).
   (89 former `sbffi_*` names kept as deprecated shim);
   see `crates/ffi/README.md`.
 
+## VMess authenticated lengths
+
+Starting with batch 59, omitting `authenticated_length_mode` on a Rust
+inbound or outbound selects `"beta.6"`. This matches sing-box 1.15.0-beta.6
+for authenticated lengths. Both directions use the request parameters
+for length authentication. Response payload and padding are unchanged.
+
+- The outbound flag `authenticated_length` still defaults to `false`.
+  Selecting a mode alone never enables it. The inbound follows the request flag.
+- If authenticated lengths are enabled and the peer still uses the old
+  Rust default, set `"authenticated_length_mode": "legacy"` on the upgraded
+  endpoint before connecting. For an upgraded server, set it on the VMess
+  inbound serving old clients. For an upgraded client, set it on the VMess
+  outbound pointing to an old server. Remove the override once both ends
+  use beta.6. This Rust-only setting does not belong in official Go configs.
+- Match modes per endpoint. There is no negotiation, retry or replay on
+  mismatch. The destination may already have received the request when
+  the response fails. Separate inbounds can serve different peer modes.
+- With authenticated lengths enabled, the default and explicit `"beta.6"`
+  require AES-128-GCM or ChaCha20-Poly1305. The existing strict check rejects
+  `none`, `zero`, `aes-128-cfb` and automatic security resolving to `zero`
+  under TLS (including omitted security). Choose an explicit supported
+  cipher when migrating these configurations. Run `sing-box check` before
+  deployment. The length mode is independent of legacy `alter_id` headers.
+
 ## CLI
 
 `sing-box` binary (official `cmd/sing-box`): global
