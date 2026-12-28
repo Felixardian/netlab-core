@@ -35,6 +35,11 @@ pub(crate) struct ServiceInner {
     /// may clear it: stopping a never-started or superseded
     /// service must not break the running one (E19).
     pub(crate) globals_claimed: bool,
+    /// Generation claimed at the latest start (0 before
+    /// the first). Kernel lifecycle transitions and host
+    /// reports are tagged with it; late reports from older
+    /// generations are ignored by the platform gate.
+    pub(crate) generation: u64,
     /// The exact protector Arc this service installed in the
     /// process-wide slot; stop clears only its own (a reload's
     /// new service may already have installed a newer one).

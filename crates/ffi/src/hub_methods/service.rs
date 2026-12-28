@@ -73,7 +73,7 @@ pub(super) fn service_reload(params: &Value, ctx: &CallCtx) -> HubResult {
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
     let code = unsafe { impl_service_reload(service, config.as_ptr(), &mut err) };
-    finish_void(code, err)
+    finish_generation(code, err)
 }
 
 pub(super) fn service_select_outbound(params: &Value, ctx: &CallCtx) -> HubResult {
@@ -127,9 +127,14 @@ pub(super) fn service_set_vpn_lifecycle(params: &Value, ctx: &CallCtx) -> HubRes
     let (service, _guard) = resolve_service(params, ctx)?;
     let state = p_i32(params, "state")?;
     let routes_withdrawn = p_bool_i32(params, "routes_withdrawn")?;
+    // Optional generation tag (absent = legacy untagged
+    // report from an old host, still applied).
+    let generation = p_opt_u64(params, "generation")?.unwrap_or(0);
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
-    let code = unsafe { impl_set_vpn_lifecycle(service, state, routes_withdrawn, &mut err) };
+    let code = unsafe {
+        impl_set_vpn_lifecycle_gen(service, state, routes_withdrawn, generation, &mut err)
+    };
     finish_void(code, err)
 }
 
@@ -147,7 +152,7 @@ pub(super) fn service_start(params: &Value, ctx: &CallCtx) -> HubResult {
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
     let code = unsafe { impl_service_start(service, &mut err) };
-    finish_void(code, err)
+    finish_generation(code, err)
 }
 
 pub(super) fn service_started_at(params: &Value, ctx: &CallCtx) -> HubResult {
@@ -164,7 +169,7 @@ pub(super) fn service_stop(params: &Value, ctx: &CallCtx) -> HubResult {
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
     let code = unsafe { impl_service_stop(service, &mut err) };
-    finish_void(code, err)
+    finish_generation(code, err)
 }
 
 pub(super) fn service_update_default_interface(params: &Value, ctx: &CallCtx) -> HubResult {

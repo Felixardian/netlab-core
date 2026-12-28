@@ -37,14 +37,14 @@ mod ui_tasks;
 use events::events_watch;
 #[allow(unused_imports)]
 use finish::{
-    finish_bool, finish_code, finish_error, finish_service_create, finish_started_at,
-    finish_string, finish_task_reserved, finish_void, take_out_string,
+    finish_bool, finish_code, finish_error, finish_generation, finish_service_create,
+    finish_started_at, finish_string, finish_task_reserved, finish_void, take_out_string,
 };
 pub(crate) use params::base64_encode;
 #[allow(unused_imports)]
 use params::{
     base64_decode, close_task, p_bool_i32, p_bytes, p_cstring, p_cstring_or_empty, p_i32,
-    resolve_handle, resolve_task,
+    p_opt_u64, resolve_handle, resolve_task,
 };
 use params::{destroy_task, validate_params};
 use processing::set_script_notification_handler;

@@ -258,6 +258,7 @@ pub(crate) unsafe fn impl_status(
             Ok(Some(
                 json!({
                     "started_at": inner.started_at,
+                    "generation": inner.generation,
                     "clash_mode": engine.clash_mode(),
                     "clash_mode_list": engine.clash_mode_list(),
                     "traffic_up": traffic_up,

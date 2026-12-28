@@ -62,7 +62,7 @@ pub(super) fn allowed_params(method: &str) -> Option<&'static [&'static str]> {
             "open_url",
         ],
         "service.setClashMode" => &["service", "mode"],
-        "service.setVpnLifecycle" => &["service", "state", "routes_withdrawn"],
+        "service.setVpnLifecycle" => &["service", "state", "routes_withdrawn", "generation"],
         "service.setWorkingDirectory" => &["service", "directory"],
         "service.start" => &["service"],
         "service.startedAt" => &["service"],
@@ -195,6 +195,18 @@ pub(super) fn p_i32(params: &Value, key: &str) -> Result<i32, HubError> {
 /// the shim sends
 /// 0/1 integers; both are the documented shape, anything
 /// else is invalid_params (E14 refinement).
+/// Optional unsigned param (absent/null = None, the
+/// legacy untagged form); a present non-unsigned value is
+/// invalid, never silently dropped.
+pub(super) fn p_opt_u64(params: &Value, key: &str) -> Result<Option<u64>, HubError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            HubError::invalid_params(format!("param {key} must be an unsigned integer"))
+        }),
+    }
+}
+
 pub(super) fn p_bool_i32(params: &Value, key: &str) -> Result<i32, HubError> {
     match params.get(key) {
         Some(Value::Bool(value)) => Ok(i32::from(*value)),

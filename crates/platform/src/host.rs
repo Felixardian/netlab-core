@@ -158,6 +158,15 @@ impl VpnLifecycle {
 pub struct VpnProtectState {
     pub lifecycle: VpnLifecycle,
     pub routes_withdrawn: bool,
+    /// Service generation this report belongs to
+    /// (monotonic, claimed at each start). A report tagged
+    /// with an older generation than the current one is a
+    /// late callback from a superseded service (host
+    /// Stopping/Stopped/Revoked arriving after a restart
+    /// already reported Running) and is ignored. `0` is
+    /// the legacy untagged report from old hosts: applied,
+    /// preserving the current generation.
+    pub generation: u64,
 }
 
 impl Default for VpnProtectState {
@@ -165,6 +174,7 @@ impl Default for VpnProtectState {
         Self {
             lifecycle: VpnLifecycle::Unmanaged,
             routes_withdrawn: false,
+            generation: 0,
         }
     }
 }
@@ -174,13 +184,58 @@ fn vpn_state_slot() -> &'static (Mutex<VpnProtectState>, Condvar) {
     SLOT.get_or_init(|| (Mutex::new(VpnProtectState::default()), Condvar::new()))
 }
 
+fn vpn_generation_slot() -> &'static std::sync::atomic::AtomicU64 {
+    static SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &SLOT
+}
+
+/// Current service generation: the newest claimed at a
+/// start or seen in a tagged report.
+pub fn vpn_generation() -> u64 {
+    vpn_generation_slot()
+        .load(Ordering::SeqCst)
+        .max(vpn_lifecycle().generation)
+}
+
+/// Claim the next service generation at start. From this
+/// moment reports tagged with older generations are late
+/// and ignored, even before the Starting state lands.
+pub fn claim_vpn_generation() -> u64 {
+    let slot = vpn_generation_slot();
+    loop {
+        let current = slot.load(Ordering::SeqCst).max(vpn_lifecycle().generation);
+        let next = current + 1;
+        if slot
+            .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return next;
+        }
+    }
+}
+
 /// Report a lifecycle transition. Wakes dials waiting in
 /// `Starting`. Callable from any host thread, including inside
 /// platform callbacks: it takes no service/engine lock.
-pub fn set_vpn_lifecycle(state: VpnProtectState) {
+/// Returns false when the report was ignored as a late
+/// old-generation callback (see [`VpnProtectState::generation`]).
+pub fn set_vpn_lifecycle(mut state: VpnProtectState) -> bool {
     let (lock, wake) = vpn_state_slot();
-    *lock.lock().unwrap() = state;
+    let mut current = lock.lock().unwrap();
+    let claimed = vpn_generation_slot().load(Ordering::SeqCst);
+    let newest = claimed.max(current.generation);
+    if state.generation != 0 && state.generation < newest {
+        return false;
+    }
+    if state.generation == 0 {
+        state.generation = newest;
+    } else {
+        vpn_generation_slot().fetch_max(state.generation, Ordering::SeqCst);
+    }
+    *current = state;
+    drop(current);
     wake.notify_all();
+    true
 }
 
 pub fn vpn_lifecycle() -> VpnProtectState {
@@ -673,5 +728,58 @@ mod tests {
         set_auto_detect_interface(false);
         set_default_interface(DefaultInterface::default());
         set_socket_protector(None);
+
+        // Generation-tagged reports: late old-generation
+        // Stopped/Revoked are ignored, current and legacy
+        // untagged reports apply.
+        // Claim twice so generation - 1 is a real older
+        // generation, not the legacy untagged 0.
+        let _ = claim_vpn_generation();
+        let generation = claim_vpn_generation();
+        assert!(set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Running,
+            routes_withdrawn: false,
+            generation,
+        }));
+        assert!(!set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Stopped,
+            routes_withdrawn: true,
+            generation: generation - 1,
+        }));
+        assert_eq!(vpn_lifecycle().lifecycle, VpnLifecycle::Running);
+        assert!(!set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Revoked,
+            routes_withdrawn: true,
+            generation: generation - 1,
+        }));
+        assert_eq!(vpn_lifecycle().lifecycle, VpnLifecycle::Running);
+        assert!(set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Stopped,
+            routes_withdrawn: true,
+            generation,
+        }));
+        assert_eq!(vpn_lifecycle().lifecycle, VpnLifecycle::Stopped);
+        // Legacy untagged report applies and preserves the
+        // current generation.
+        assert!(set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Unmanaged,
+            routes_withdrawn: false,
+            generation: 0,
+        }));
+        assert_eq!(vpn_lifecycle().generation, generation);
+
+        // Residual task of a closed generation cannot dial
+        // through protect_fd_for.
+        let scope = runtime::EngineScope::new();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(runtime::with_engine_scope(
+            scope.clone(),
+            Box::pin(async move {
+                protect_fd(0).unwrap();
+                scope.close_tasks();
+                let error = protect_fd(0).unwrap_err();
+                assert!(error.to_string().contains("residual task"), "{error}");
+            }),
+        ));
     }
 }

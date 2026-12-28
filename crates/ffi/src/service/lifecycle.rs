@@ -26,6 +26,70 @@ static ACTIVE_SERVICE: Mutex<Option<usize>> = Mutex::new(None);
 /// engine that is going away.
 static ACTIVE_ENGINE: Mutex<Option<std::sync::Weak<Engine>>> = Mutex::new(None);
 
+/// Global start/stop/reload/destroy serialization,
+/// mirroring official `daemon.StartedService.lifecycleAccess`
+/// (daemon/started_service.go; libbox
+/// experimental/libbox/command_server.go
+/// StartOrReloadService/CloseService delegate to it).
+/// Waiting, not erroring, when another thread holds it: a
+/// restart issued while the previous stop is still in its
+/// bounded drains must queue behind it, not fail or claim
+/// the process globals mid-teardown (the device
+/// restart-no-network race). The one explicit error is a
+/// reentrant call from a host callback on the holding
+/// thread, which would otherwise deadlock; reload's
+/// stop+start run under a single guard and never re-enter.
+struct LifecycleLock {
+    owner: Mutex<Option<std::thread::ThreadId>>,
+    released: std::sync::Condvar,
+}
+
+static LIFECYCLE_LOCK: LifecycleLock = LifecycleLock {
+    owner: Mutex::new(None),
+    released: std::sync::Condvar::new(),
+};
+
+pub(crate) struct LifecycleGuard;
+
+pub(crate) fn acquire_lifecycle() -> Result<LifecycleGuard, String> {
+    let me = std::thread::current().id();
+    let mut owner = LIFECYCLE_LOCK
+        .owner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    loop {
+        match *owner {
+            None => {
+                *owner = Some(me);
+                return Ok(LifecycleGuard);
+            }
+            Some(holder) if holder == me => {
+                return Err(
+                    "reentrant service lifecycle call from a host callback;                      queue start/stop/reload/destroy to a host thread"
+                        .to_string(),
+                );
+            }
+            Some(_) => {
+                owner = LIFECYCLE_LOCK
+                    .released
+                    .wait(owner)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+impl Drop for LifecycleGuard {
+    fn drop(&mut self) {
+        let mut owner = LIFECYCLE_LOCK
+            .owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *owner = None;
+        LIFECYCLE_LOCK.released.notify_all();
+    }
+}
+
 pub(crate) fn register_active_engine(engine: &Arc<Engine>) {
     *ACTIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(engine));
 }
@@ -62,6 +126,9 @@ impl ServiceInner {
         *ACTIVE_SERVICE.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(self as *const Self as usize);
         self.globals_claimed = true;
+        // New generation: late host reports tagged with an
+        // older one are ignored from here on.
+        self.generation = ::platform::claim_vpn_generation();
     }
 
     pub(super) fn owns_globals(&self) -> bool {
@@ -132,6 +199,13 @@ impl ServiceInner {
     pub(super) fn rollback_failed_start(&mut self) {
         clear_active_engine(self.engine.as_ref());
         self.running_ops.close();
+        // Residual work from the failed attempt must not
+        // call the host or borrow the protector from here
+        // on (same early close as stop).
+        if let Some(gate) = &self.host_gate {
+            gate.close();
+        }
+        self.clear_own_protector();
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(Duration::from_secs(2));
         }
@@ -143,6 +217,7 @@ impl ServiceInner {
                     lifecycle: ::platform::VpnLifecycle::Stopped,
                     routes_withdrawn: vpn_state.routes_withdrawn
                         && vpn_state.lifecycle != ::platform::VpnLifecycle::Running,
+                    generation: self.generation,
                 });
             }
             ::platform::set_auto_detect_interface(false);
@@ -211,6 +286,7 @@ impl ServiceInner {
             ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
                 lifecycle: ::platform::VpnLifecycle::Starting,
                 routes_withdrawn: vpn_state.routes_withdrawn,
+                generation: self.generation,
             });
         }
         engine.logger().log_tagged(
@@ -268,6 +344,7 @@ impl ServiceInner {
                         lifecycle: ::platform::VpnLifecycle::Stopped,
                         routes_withdrawn: vpn_state.routes_withdrawn
                             && vpn_state.lifecycle != ::platform::VpnLifecycle::Running,
+                        generation: self.generation,
                     });
                 }
                 self.clear_own_protector();
@@ -303,8 +380,9 @@ impl ServiceInner {
                 }
                 if !tasks_drained {
                     timeouts.push(format!(
-                        "engine tasks timed out draining (2s, {} still registered)",
-                        engine.task_count()
+                        "engine tasks timed out draining (2s, {} still registered: {})",
+                        engine.task_count(),
+                        engine.scope().residual_task_labels().join(", ")
                     ));
                 }
                 runtime.shutdown_timeout(Duration::from_secs(3));
@@ -360,6 +438,20 @@ impl ServiceInner {
         // completes before the runtime/engine is torn down
         // under the operations.
         self.running_ops.close();
+        // Close the host gate and clear our protector at
+        // stop entry, not after the bounded drains: residual
+        // tasks/threads past those drains must not call host
+        // callbacks or dial through this generation's
+        // protector while teardown runs (or after it, when a
+        // newer generation owns the globals). Teardown logs
+        // still land in the engine log ring; only the host
+        // callback is muted. Graceful endpoint teardown
+        // sends on existing sockets, and new dials are
+        // refused by the Stopping gate below regardless.
+        if let Some(gate) = &self.host_gate {
+            gate.close();
+        }
+        self.clear_own_protector();
         // R5: refuse new dials from the moment stop begins
         // (host-managed lifecycle only). The host confirms
         // routes withdrawn after closing the TUN fd and
@@ -375,6 +467,7 @@ impl ServiceInner {
             ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
                 lifecycle: ::platform::VpnLifecycle::Stopping,
                 routes_withdrawn: vpn_state.routes_withdrawn,
+                generation: self.generation,
             });
         }
         // Bounded stop: tun shutdown + runtime drain share a
@@ -447,8 +540,9 @@ impl ServiceInner {
                 });
                 if !drained {
                     timeouts.push(format!(
-                        "engine tasks timed out draining (2s, {} still registered)",
-                        engine.task_count()
+                        "engine tasks timed out draining (2s, {} still registered: {})",
+                        engine.task_count(),
+                        engine.scope().residual_task_labels().join(", ")
                     ));
                 }
             }
@@ -498,8 +592,9 @@ impl ServiceInner {
                 });
                 if !drained {
                     timeouts.push(format!(
-                        "engine tasks timed out draining (2s, {} still registered)",
-                        engine.task_count()
+                        "engine tasks timed out draining (2s, {} still registered: {})",
+                        engine.task_count(),
+                        engine.scope().residual_task_labels().join(", ")
                     ));
                 }
             }
@@ -552,6 +647,7 @@ impl ServiceInner {
             ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
                 lifecycle: ::platform::VpnLifecycle::Stopped,
                 routes_withdrawn: vpn_state.routes_withdrawn,
+                generation: self.generation,
             });
         }
         if owned_globals {
@@ -767,6 +863,7 @@ mod lifecycle_tests {
         ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
             lifecycle: ::platform::VpnLifecycle::Running,
             routes_withdrawn: false,
+            generation: 0,
         });
         // SAFETY: config/callbacks/err valid for the call.
         let idle = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
@@ -788,14 +885,14 @@ mod lifecycle_tests {
         );
     }
 
-    /// E19 tail: a stop whose bounded drains outlive the
-    /// host's wait must not clear globals a newer service
-    /// claimed meanwhile. The entry-captured ownership bool
-    /// flipped the gate to Stopped/not-withdrawn and wiped
-    /// the new generation's interface slots (device report
-    /// 2026-12-28: restart after stop, no network).
+    /// Start during another service's stop serializes
+    /// behind it (official lifecycleAccess): the new
+    /// generation must not claim the globals mid-teardown
+    /// (device report 2026-12-28: restart after stop, no
+    /// network). Late host reports tagged with the old
+    /// generation are then ignored.
     #[test]
-    fn superseded_stop_tail_keeps_new_generation_globals() {
+    fn start_serializes_behind_stop() {
         let config = CString::new(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#).unwrap();
         let callbacks = SbPlatformCallbacks::default();
         let mut err: *mut c_char = std::ptr::null_mut();
@@ -804,20 +901,21 @@ mod lifecycle_tests {
         assert!(!old.is_null());
         // SAFETY: old from create, err valid.
         assert_eq!(unsafe { impl_service_start(old, &mut err) }, SBFFI_OK);
+        // SAFETY: old from create, not yet destroyed.
+        let old_generation = unsafe { &*old }.inner.lock().unwrap().generation;
+        assert!(old_generation > 0);
         ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
             lifecycle: ::platform::VpnLifecycle::Running,
             routes_withdrawn: false,
+            generation: old_generation,
         });
-        // Hold a running operation so stop parks in its
-        // drain after capturing ownership at entry.
+        // Hold a running operation so stop parks in its drain.
+        // Clone the gate Arc first: stop holds the inner
+        // lock for its whole run, so polling through it
+        // would block until the drain times out.
         // SAFETY: old from create, not yet destroyed.
-        let op_guard = unsafe { &*old }
-            .inner
-            .lock()
-            .unwrap()
-            .running_ops
-            .try_acquire()
-            .expect("running gate open");
+        let running_ops = unsafe { &*old }.inner.lock().unwrap().running_ops.clone();
+        let op_guard = running_ops.try_acquire().expect("running gate open");
         let old_addr = old as usize;
         let stopper = std::thread::spawn(move || {
             let mut err: *mut c_char = std::ptr::null_mut();
@@ -825,45 +923,50 @@ mod lifecycle_tests {
             // destroy stays on the test thread after join.
             unsafe { impl_service_stop(old_addr as *mut SbService, &mut err) }
         });
-        // Wait until stop has entered (gate Stopping), then
-        // a newer generation claims the globals and reports
-        // Running with its interface slots populated.
-        for _ in 0..200 {
-            if ::platform::vpn_lifecycle().lifecycle == ::platform::VpnLifecycle::Stopping {
+        // Wait until stop has entered: it closes this
+        // service's running-operations gate at entry.
+        // (Global lifecycle state is shared with parallel
+        // tests; this service's gate is not.)
+        for _ in 0..3000 {
+            if running_ops.try_acquire().is_none() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(
-            ::platform::vpn_lifecycle().lifecycle,
-            ::platform::VpnLifecycle::Stopping,
-            "stop did not enter"
-        );
-        // SAFETY: config/callbacks/err valid for the calls.
+        assert!(running_ops.try_acquire().is_none(), "stop did not enter");
+        // New service start must wait for the stop.
+        // SAFETY: config/callbacks/err valid for the call.
         let new = unsafe { impl_service_create(config.as_ptr(), &callbacks, &mut err) };
         assert!(!new.is_null());
-        // SAFETY: new from create, err valid.
-        assert_eq!(unsafe { impl_service_start(new, &mut err) }, SBFFI_OK);
-        ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
-            lifecycle: ::platform::VpnLifecycle::Running,
-            routes_withdrawn: false,
+        let new_addr = new as usize;
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<i32>();
+        let starter = std::thread::spawn(move || {
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: new from create; start runs once here.
+            let code = unsafe { impl_service_start(new_addr as *mut SbService, &mut err) };
+            let _ = started_tx.send(code);
         });
-        ::platform::set_host_interfaces(vec![::platform::HostInterface {
-            name: "wlan0".to_string(),
-            interface_type: "wifi".to_string(),
-        }]);
+        assert!(
+            started_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "start claimed globals while stop was still draining"
+        );
         drop(op_guard);
-        stopper.join().unwrap();
+        assert_eq!(stopper.join().unwrap(), SBFFI_OK);
         assert_eq!(
-            ::platform::vpn_lifecycle().lifecycle,
-            ::platform::VpnLifecycle::Running,
-            "superseded stop tail flipped the new generation's gate"
+            started_rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("start completes after stop"),
+            SBFFI_OK
         );
-        assert_eq!(
-            ::platform::host_interfaces().len(),
-            1,
-            "superseded stop tail wiped the new generation's interfaces"
-        );
+        starter.join().unwrap();
+        // SAFETY: new from create, not yet destroyed.
+        let new_generation = unsafe { &*new }.inner.lock().unwrap().generation;
+        assert!(new_generation > old_generation, "generation must increase");
+        // Late old-generation reports are ignored: covered
+        // deterministically at the platform gate
+        // (host::tests) since global state here is shared
+        // with parallel tests.
+        let _ = new_generation;
         // SAFETY: both services destroyed once.
         unsafe {
             impl_service_destroy(old);
@@ -1000,6 +1103,10 @@ mod lifecycle_tests {
         assert!(
             message.contains("timed out"),
             "error names the timeout: {message}"
+        );
+        assert!(
+            message.contains("lifecycle.rs:") && message.contains("age="),
+            "error names the residual task label: {message}"
         );
         // SAFETY: err from impl, freed once; service once.
         unsafe {

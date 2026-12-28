@@ -59,6 +59,7 @@ pub(crate) unsafe fn impl_service_create_with_code(
                 working_directory: None,
                 previous_cwd: None,
                 globals_claimed: false,
+                generation: 0,
                 installed_protector: None,
                 hub_handle: 0,
                 event_sink: None,
@@ -74,15 +75,31 @@ pub(crate) unsafe fn impl_service_create_with_code(
 }
 
 pub(crate) unsafe fn impl_service_start(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            inner.start()?;
-            Ok(None)
-        },
-        std::ptr::null_mut(),
-    )
+    // Global lifecycle serialization (official
+    // daemon.StartedService.lifecycleAccess, delegated by
+    // experimental/libbox/command_server.go
+    // StartOrReloadService/CloseService): a start issued
+    // while another service's stop is still draining waits
+    // for it instead of claiming the process globals
+    // mid-teardown. Reload holds the same guard across its
+    // stop+start, so it cannot self-deadlock; a reentrant
+    // call from a host callback on the holding thread is
+    // an explicit error, not a deadlock.
+    guard(err_out, || {
+        let _lifecycle = match crate::service::acquire_lifecycle() {
+            Ok(guard) => guard,
+            Err(message) => return fail(err_out, SBFFI_ERROR, message),
+        };
+        with_service(
+            service,
+            err_out,
+            |inner| {
+                inner.start()?;
+                Ok(None)
+            },
+            std::ptr::null_mut(),
+        )
+    })
 }
 
 /// libbox `CloseService`. Idempotent. Bounded-wait
@@ -90,23 +107,29 @@ pub(crate) unsafe fn impl_service_start(service: *mut SbService, err_out: *mut *
 /// stages (E7): the service is stopped and the host gate
 /// closed either way, but residual work may still exist.
 pub(crate) unsafe fn impl_service_stop(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            let timeouts = inner.stop();
-            if timeouts.is_empty() {
-                Ok(None)
-            } else {
-                Err(format!(
-                    "service stopped with incomplete teardown (timed out): {}",
-                    timeouts.join("; ")
-                )
-                .into())
-            }
-        },
-        std::ptr::null_mut(),
-    )
+    guard(err_out, || {
+        let _lifecycle = match crate::service::acquire_lifecycle() {
+            Ok(guard) => guard,
+            Err(message) => return fail(err_out, SBFFI_ERROR, message),
+        };
+        with_service(
+            service,
+            err_out,
+            |inner| {
+                let timeouts = inner.stop();
+                if timeouts.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(format!(
+                        "service stopped with incomplete teardown (timed out): {}",
+                        timeouts.join("; ")
+                    )
+                    .into())
+                }
+            },
+            std::ptr::null_mut(),
+        )
+    })
 }
 
 /// libbox `StartOrReloadService`: replace the config and restart
@@ -132,6 +155,11 @@ pub(crate) unsafe fn impl_service_reload(
         if let Err(error) = precheck_config(&config) {
             return fail(err_out, SBFFI_ERROR, error);
         }
+        // One guard across stop+start (see impl_service_start).
+        let _lifecycle = match crate::service::acquire_lifecycle() {
+            Ok(guard) => guard,
+            Err(message) => return fail(err_out, SBFFI_ERROR, message),
+        };
         with_service(
             service,
             err_out,
@@ -155,6 +183,19 @@ pub(crate) unsafe fn impl_service_destroy(service: *mut SbService) {
         return;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Serialized with start/stop/reload like CloseService.
+        // A reentrant destroy from a host callback on the
+        // lifecycle-holding thread cannot proceed without
+        // deadlocking or freeing the handle under the outer
+        // call: refuse and leave the handle for the host to
+        // destroy again outside the callback.
+        let _lifecycle = match crate::service::acquire_lifecycle() {
+            Ok(guard) => guard,
+            Err(message) => {
+                eprintln!("sing-box ffi: destroy refused: {message}");
+                return;
+            }
+        };
         // SAFETY: handle from sbffi_service_create, destroyed once.
         let service = unsafe { Box::from_raw(service) };
         // Timeouts are logged inside stop; the host gate is

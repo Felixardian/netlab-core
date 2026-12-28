@@ -19,6 +19,7 @@ fn set(lifecycle: platform::VpnLifecycle, routes_withdrawn: bool) {
     platform::set_vpn_lifecycle(platform::VpnProtectState {
         lifecycle,
         routes_withdrawn,
+        generation: 0,
     });
 }
 

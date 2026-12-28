@@ -47,7 +47,17 @@
 //!   (listeners close, tasks abort); start builds a fresh
 //!   engine from the stored config. Selector state survives
 //!   only via `experimental.cache_file`, exactly like
-//!   upstream.
+//!   upstream. Start/stop/reload/destroy are globally
+//!   serialized (official `daemon.StartedService`
+//!   lifecycleAccess): a start issued while a stop drains
+//!   waits for it; reload's stop+start share one guard; a
+//!   reentrant lifecycle call from a host callback on the
+//!   holding thread is an explicit error, not a deadlock.
+//!   Each start claims a monotonic generation (returned by
+//!   `service.start`/`reload`/`stop` and `service.status`);
+//!   hosts tag `service.setVpnLifecycle` reports with it
+//!   and late reports from older generations are ignored.
+//!   Untagged reports from old hosts still apply.
 //! - Platform callbacks may run on kernel worker threads.
 //!   They must not synchronously call hub methods that need
 //!   the same service's lock (start/stop/reload and most
@@ -73,8 +83,10 @@
 //!   (spawn_blocking, detached threads — TaskTracker zero
 //!   is not silence) cannot call host callbacks, the event
 //!   sink/session, the socket protector, or `open_tun`
-//!   after stop/destroy returns: each engine generation's
-//!   host gate closes at the end of stop.
+//!   once stop begins: each engine generation's host gate
+//!   closes and its protector is cleared at stop entry,
+//!   and residual-task dials are refused by the protect
+//!   gate (birth-generation scope check).
 //! - Hub delivery runs on a per-session thread owning the
 //!   receiver, serially and in order, with no kernel lock
 //!   held across the host callback. The receiver may

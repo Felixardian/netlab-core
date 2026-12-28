@@ -467,10 +467,29 @@ pub(crate) unsafe fn impl_reset_network(service: *mut SbService, err_out: *mut *
 /// them while the host decides to stop/restart. The
 /// engine itself is not stopped — that stays the host's
 /// call.
+#[cfg(test)]
 pub(crate) unsafe fn impl_set_vpn_lifecycle(
+    service: *mut SbService,
+    state: i32,
+    routes_withdrawn: i32,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    // Legacy untagged report (old hosts): generation 0.
+    // SAFETY: same contract as impl_set_vpn_lifecycle_gen.
+    unsafe { impl_set_vpn_lifecycle_gen(service, state, routes_withdrawn, 0, err_out) }
+}
+
+/// Generation-tagged form: `generation` is the value the
+/// host read from `service.status` / the start result for
+/// the service instance this report belongs to. A report
+/// tagged with an older generation than the current one
+/// is a late callback from a superseded service and is
+/// ignored (still SBFFI_OK: the host did nothing wrong).
+pub(crate) unsafe fn impl_set_vpn_lifecycle_gen(
     _service: *mut SbService,
     state: i32,
     routes_withdrawn: i32,
+    generation: u64,
     err_out: *mut *mut c_char,
 ) -> i32 {
     guard(err_out, || {
@@ -482,11 +501,13 @@ pub(crate) unsafe fn impl_set_vpn_lifecycle(
             );
         };
         let previous = ::platform::vpn_lifecycle().lifecycle;
-        ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
+        let accepted = ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
             lifecycle,
             routes_withdrawn: routes_withdrawn != 0,
+            generation,
         });
-        if lifecycle == ::platform::VpnLifecycle::Revoked
+        if accepted
+            && lifecycle == ::platform::VpnLifecycle::Revoked
             && previous != ::platform::VpnLifecycle::Revoked
         {
             crate::service::reset_active_engine_network();

@@ -1011,6 +1011,29 @@ pub unsafe extern "C" fn sbffi_set_vpn_lifecycle(
     shim_void(result, err_out)
 }
 
+/// Generation-tagged VPN lifecycle report: `generation`
+/// is the value from `service.status` / the start result
+/// for the instance this report belongs to; late reports
+/// from older generations are ignored. Forwards through
+/// hub dispatch (`service.setVpnLifecycle`).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_set_vpn_lifecycle_generation(
+    service: *mut SbService,
+    state: i32,
+    routes_withdrawn: i32,
+    generation: i64,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let params =
+        json!({"state": state, "routes_withdrawn": routes_withdrawn, "generation": generation});
+    let ctx = CallCtx {
+        raw_service: service as usize,
+        ..Default::default()
+    };
+    let result = dispatch("service.setVpnLifecycle", &params, &ctx);
+    shim_void(result, err_out)
+}
+
 /// Deprecated: use the hub (`sbffi_hub_*`, method
 /// `service.status`). Forwards through hub dispatch.
 #[no_mangle]

@@ -278,6 +278,9 @@ SBFFI_DEPRECATED int32_t sbffi_service_ui_warp_task_create(SbService *service, S
 SBFFI_DEPRECATED int32_t sbffi_set_clash_mode(SbService *service, const char *mode, char **err_out);
 /* -> service.setVpnLifecycle */
 SBFFI_DEPRECATED int32_t sbffi_set_vpn_lifecycle(SbService *service, int32_t state, int32_t routes_withdrawn, char **err_out);
+/* -> service.setVpnLifecycle with generation tag (from service.status/start result);
+   late reports from older generations are ignored */
+int32_t sbffi_set_vpn_lifecycle_generation(SbService *service, int32_t state, int32_t routes_withdrawn, int64_t generation, char **err_out);
 /* -> service.status */
 SBFFI_DEPRECATED int32_t sbffi_status(SbService *service, char **out_json, char **err_out);
 /* -> ui.addConfigNodes */
