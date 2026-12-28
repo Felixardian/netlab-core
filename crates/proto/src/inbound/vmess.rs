@@ -19,8 +19,29 @@ pub async fn handle_vmess(
     users: &[common::NamedUser],
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
+    handle_vmess_with_mode(
+        engine,
+        stream,
+        tag,
+        source,
+        users,
+        udp_timeout,
+        common::VmessLengthMode::default(),
+    )
+    .await
+}
+
+pub async fn handle_vmess_with_mode(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[common::NamedUser],
+    udp_timeout: std::time::Duration,
+    mode: common::VmessLengthMode,
+) -> Result<(), CoreError> {
     use crate::outbound::udp::{packetaddr_decode, packetaddr_encode, xudp_encode};
-    match crate::outbound::vmess::vmess_accept(stream, users).await? {
+    match crate::outbound::vmess::vmess_accept_with_mode(stream, users, mode).await? {
         crate::outbound::vmess::VmessAccepted::Tcp {
             stream,
             dst,

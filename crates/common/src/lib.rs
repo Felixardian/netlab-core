@@ -63,7 +63,7 @@ pub use config_options::{
     Inbound, InboundKind, LogOptions, NtpOptions, ObservabilityOptions, Options, Outbound,
     OutboundKind, Provider, ProviderKind, ProviderOverrides, RealityOverride, Service,
     SubscriptionNodes, TlsFragmentOverride, UsbipDeviceMatch, UtlsOverride, V2RayApiOptions,
-    LOG_LEVELS,
+    VmessLengthMode, LOG_LEVELS,
 };
 pub use endpoint_options::{
     build_masque_allowed_routes, build_vpn_address_pools, DerivedEndpoint, DerpServerOptions,

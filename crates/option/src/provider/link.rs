@@ -475,6 +475,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     alter_id: get("aid").parse().unwrap_or(0),
                     global_padding: false,
                     authenticated_length: false,
+                    authenticated_length_mode: common::VmessLengthMode::default(),
                     packet_encoding: String::new(),
                     tls,
                     transport,

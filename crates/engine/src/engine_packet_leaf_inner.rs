@@ -508,6 +508,7 @@ impl Engine {
                 alter_id,
                 global_padding,
                 authenticated_length,
+                authenticated_length_mode,
                 packet_encoding,
                 tls,
                 transport,
@@ -546,8 +547,14 @@ impl Engine {
                 };
                 match packet_encoding.as_str() {
                     "" => {
-                        let (tx, rx) =
-                            vmess::vmess_open(stream, &params, &target, vmess::COMMAND_UDP).await?;
+                        let (tx, rx) = vmess::vmess_open_with_mode(
+                            stream,
+                            &params,
+                            &target,
+                            vmess::COMMAND_UDP,
+                            authenticated_length_mode,
+                        )
+                        .await?;
                         Ok(proto_udp::packet_conn(
                             proto_udp::PacketConnKind::BoundChannel(Box::new(
                                 proto_udp::BoundChannel {
@@ -569,8 +576,14 @@ impl Engine {
                             inbound: inbound.to_string(),
                             meta: Default::default(),
                         };
-                        let (tx, rx) =
-                            vmess::vmess_open(stream, &params, &magic, vmess::COMMAND_UDP).await?;
+                        let (tx, rx) = vmess::vmess_open_with_mode(
+                            stream,
+                            &params,
+                            &magic,
+                            vmess::COMMAND_UDP,
+                            authenticated_length_mode,
+                        )
+                        .await?;
                         let inner = proto_udp::PacketConnKind::BoundChannel(Box::new(
                             proto_udp::BoundChannel {
                                 tx,
@@ -585,8 +598,14 @@ impl Engine {
                         ))
                     }
                     "xudp" => {
-                        let (tx, rx) =
-                            vmess::vmess_open(stream, &params, &target, vmess::COMMAND_MUX).await?;
+                        let (tx, rx) = vmess::vmess_open_with_mode(
+                            stream,
+                            &params,
+                            &target,
+                            vmess::COMMAND_MUX,
+                            authenticated_length_mode,
+                        )
+                        .await?;
                         Ok(proto_udp::packet_conn(
                             proto_udp::PacketConnKind::XudpChannel(Box::new(
                                 proto_udp::XudpChannel {

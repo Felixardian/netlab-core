@@ -408,6 +408,7 @@ impl Engine {
                 alter_id,
                 global_padding,
                 authenticated_length,
+                authenticated_length_mode,
                 tls,
                 transport,
                 detour,
@@ -427,7 +428,7 @@ impl Engine {
                     )
                     .await?;
                 let tls_enabled = tls.as_ref().is_some_and(|t| t.enabled);
-                vmess::vmess_dial(
+                vmess::vmess_dial_with_mode(
                     stream,
                     &vmess::VmessParams {
                         uuid,
@@ -438,6 +439,7 @@ impl Engine {
                         tls_enabled,
                     },
                     target,
+                    authenticated_length_mode,
                 )
                 .await
             }
