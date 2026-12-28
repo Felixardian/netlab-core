@@ -331,7 +331,7 @@ impl ServiceManager {
                         let _ = write_bounded(&mut stream, &frame).await;
                         return;
                     };
-                    let mut peer = StreamPeer::new(true);
+                    let mut peer = StreamPeer::new(true, &request.leftover);
                     loop {
                         let frame = websocket_frame(
                             serde_json::to_string(&self.connections_json())
@@ -378,7 +378,7 @@ impl ServiceManager {
                         return;
                     }
                 }
-                let mut peer = StreamPeer::new(websocket);
+                let mut peer = StreamPeer::new(websocket, &request.leftover);
                 let mut first = true;
                 loop {
                     if await_peer(

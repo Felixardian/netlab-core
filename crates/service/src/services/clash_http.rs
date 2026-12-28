@@ -12,6 +12,12 @@ pub(crate) struct Request {
     pub(crate) query: HashMap<String, String>,
     pub(crate) headers: HashMap<String, String>,
     pub(crate) body: Vec<u8>,
+    /// Bytes already read past the request head/body (a
+    /// websocket client may coalesce its first frame —
+    /// ping/close — into the same segment as the upgrade
+    /// request). Streaming handlers seed their StreamPeer
+    /// with these instead of dropping them.
+    pub(crate) leftover: Vec<u8>,
 }
 
 /// Query-component decoding (url.ParseQuery): `+` is a space.
@@ -116,6 +122,11 @@ async fn read_request_inner(stream: &mut TcpStream) -> Option<Request> {
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
     }
+    let leftover = if body.len() > content_length {
+        body[content_length..].to_vec()
+    } else {
+        Vec::new()
+    };
     body.truncate(content_length);
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (
@@ -134,6 +145,7 @@ async fn read_request_inner(stream: &mut TcpStream) -> Option<Request> {
         query,
         headers,
         body,
+        leftover,
     })
 }
 
@@ -219,8 +231,11 @@ pub(crate) async fn write_bounded<W: tokio::io::AsyncWrite + Unpin>(
 /// exist only to observe EOF.
 pub(crate) struct StreamPeer {
     websocket: bool,
-    /// Unparsed websocket bytes (a frame split across reads).
+    /// Unparsed websocket bytes (a frame split across reads,
+    /// or seeded leftover from the upgrade request segment).
     buf: Vec<u8>,
+    /// Seeded bytes not yet fed through the parser.
+    seeded: bool,
 }
 
 /// Largest inbound websocket frame accepted before the
@@ -229,10 +244,18 @@ pub(crate) struct StreamPeer {
 const MAX_PEER_FRAME: usize = 1024 * 1024;
 
 impl StreamPeer {
-    pub(crate) fn new(websocket: bool) -> Self {
+    /// `leftover` is Request::leftover: bytes coalesced
+    /// with the upgrade request, parsed before the first
+    /// socket read so an immediate ping/close is not lost.
+    pub(crate) fn new(websocket: bool, leftover: &[u8]) -> Self {
         Self {
             websocket,
-            buf: Vec::new(),
+            buf: if websocket {
+                leftover.to_vec()
+            } else {
+                Vec::new()
+            },
+            seeded: websocket && !leftover.is_empty(),
         }
     }
 
@@ -316,26 +339,33 @@ pub(crate) async fn await_peer<T>(
     let mut future = Box::pin(future);
     let mut chunk = [0u8; 4096];
     loop {
-        tokio::select! {
-            biased;
-            value = &mut future => return Some(value),
-            read = stream.read(&mut chunk) => {
-                let n = match read {
-                    Ok(0) | Err(_) => return None,
-                    Ok(n) => n,
-                };
-                let (close, pongs) = peer.feed(&chunk[..n]);
-                for pong in &pongs {
-                    if !write_bounded(stream, pong).await {
-                        return None;
-                    }
-                }
-                if close {
-                    // RFC 6455 close echo; best effort.
-                    let _ = write_bounded(stream, &[0x88, 0x00]).await;
-                    return None;
+        // Seeded leftover (coalesced with the upgrade
+        // request) parses before any socket read.
+        let (close, pongs) = if peer.seeded {
+            peer.seeded = false;
+            peer.feed(&[])
+        } else {
+            tokio::select! {
+                biased;
+                value = &mut future => return Some(value),
+                read = stream.read(&mut chunk) => {
+                    let n = match read {
+                        Ok(0) | Err(_) => return None,
+                        Ok(n) => n,
+                    };
+                    peer.feed(&chunk[..n])
                 }
             }
+        };
+        for pong in &pongs {
+            if !write_bounded(stream, pong).await {
+                return None;
+            }
+        }
+        if close {
+            // RFC 6455 close echo; best effort.
+            let _ = write_bounded(stream, &[0x88, 0x00]).await;
+            return None;
         }
     }
 }
@@ -362,7 +392,7 @@ mod peer_tests {
 
     #[test]
     fn ping_split_across_reads_gets_pong() {
-        let mut peer = StreamPeer::new(true);
+        let mut peer = StreamPeer::new(true, &[]);
         let frame = masked_frame(0x9, b"hello");
         let (close, pongs) = peer.feed(&frame[..3]);
         assert!(!close && pongs.is_empty());
@@ -373,7 +403,7 @@ mod peer_tests {
 
     #[test]
     fn close_and_oversized_frames_end_stream() {
-        let mut peer = StreamPeer::new(true);
+        let mut peer = StreamPeer::new(true, &[]);
         // Text and pong frames are drained, not fatal.
         let mut data = masked_frame(0x1, b"ignored");
         data.extend(masked_frame(0xa, b""));
@@ -384,7 +414,7 @@ mod peer_tests {
 
         // A declared payload past the cap is a protocol
         // error, not an unbounded parse buffer.
-        let mut peer = StreamPeer::new(true);
+        let mut peer = StreamPeer::new(true, &[]);
         let mut header = vec![0x81, 0xff];
         header.extend_from_slice(&((MAX_PEER_FRAME as u64 + 1).to_be_bytes()));
         header.extend_from_slice(&[0; 4]);
@@ -394,7 +424,7 @@ mod peer_tests {
 
     #[test]
     fn plain_peer_drains_anything() {
-        let mut peer = StreamPeer::new(false);
+        let mut peer = StreamPeer::new(false, &[]);
         let (close, pongs) = peer.feed(&masked_frame(0x8, b""));
         assert!(!close && pongs.is_empty());
     }
@@ -410,7 +440,7 @@ mod peer_tests {
     #[tokio::test]
     async fn await_peer_answers_ping_then_close_ends_wait() {
         let (mut server, mut client) = tcp_pair().await;
-        let mut peer = StreamPeer::new(true);
+        let mut peer = StreamPeer::new(true, &[]);
         client.write_all(&masked_frame(0x9, b"hb")).await.unwrap();
         // The wait itself completes normally; the ping is
         // answered while waiting.
@@ -449,9 +479,29 @@ mod peer_tests {
     }
 
     #[tokio::test]
+    async fn await_peer_seeded_leftover_ping_gets_pong() {
+        // A ping coalesced into the upgrade-request segment
+        // arrives as Request::leftover, not a socket read.
+        let (mut server, mut client) = tcp_pair().await;
+        let mut peer = StreamPeer::new(true, &masked_frame(0x9, b"hb"));
+        let value = await_peer(&mut server, &mut peer, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            7
+        })
+        .await;
+        assert_eq!(value, Some(7));
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, [0x8a, 2, b'h', b'b']);
+    }
+
+    #[tokio::test]
     async fn await_peer_plain_eof_ends_wait() {
         let (mut server, client) = tcp_pair().await;
-        let mut peer = StreamPeer::new(false);
+        let mut peer = StreamPeer::new(false, &[]);
         drop(client);
         let value = tokio::time::timeout(
             Duration::from_secs(2),

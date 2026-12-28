@@ -217,7 +217,7 @@ impl ServiceManager {
             }
         }
         let (mut last_up, mut last_down) = self.traffic_totals();
-        let mut peer = StreamPeer::new(websocket);
+        let mut peer = StreamPeer::new(websocket, &request.leftover);
         loop {
             // server.go traffic(): first frame after one tick.
             // The tick wait also reads the peer, so a close
@@ -301,7 +301,7 @@ impl ServiceManager {
         // instead of at the next heartbeat write.
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         heartbeat.tick().await;
-        let mut peer = StreamPeer::new(websocket);
+        let mut peer = StreamPeer::new(websocket, &request.leftover);
         loop {
             enum Wake {
                 Heartbeat,
