@@ -126,11 +126,41 @@ impl CacheFile {
         }
     }
 
+    /// (Re)spawn the background loops into the current
+    /// engine generation. Called on every start_cache_file,
+    /// fresh or reused: on reuse the previous generation's
+    /// loops were aborted by its stop (or are superseded
+    /// here), and pending writes queued by the new
+    /// generation need a live flush loop.
+    pub fn ensure_cache_loops(self: &Arc<Self>) {
+        self.spawn_flush_loop();
+        self.start_cache_cleanup();
+    }
+
+    fn flush_loop_current(&self, generation: u64) -> bool {
+        self.flush_loop_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == generation
+    }
+
+    fn cleanup_loop_current(&self, generation: u64) -> bool {
+        self.cleanup_loop_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == generation
+    }
+
     /// Background pending flush loop (pending.go loopFlush):
     /// buffer_size signal flushes immediately; the first
     /// pending entry arms a flush_interval timer. Spawned by
-    /// start_cache_file; exits when the cache is dropped.
+    /// start_cache_file; exits when the cache is dropped or
+    /// a newer generation supersedes it (cache reuse).
     pub fn spawn_flush_loop(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        let generation = self.flush_loop_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.flush_loop_alive.store(true, Ordering::SeqCst);
+        // Wake the superseded loop so it exits and hands its
+        // signal over (see below) instead of consuming it.
+        self.flush_notify.notify_waiters();
         // The loop must not hold a strong reference while
         // waiting: that would keep the lifetime flock (and
         // the cache) alive after the engine is dropped,
@@ -138,10 +168,22 @@ impl CacheFile {
         let weak = Arc::downgrade(self);
         let notify = self.flush_notify.clone();
         runtime::spawn_scoped(async move {
+            let _guard = LoopAliveGuard {
+                weak: weak.clone(),
+                generation,
+                cleanup: false,
+            };
             loop {
-                if weak.upgrade().is_none() {
+                let Some(cache) = weak.upgrade() else {
+                    return;
+                };
+                if !cache.flush_loop_current(generation) {
+                    // Superseded: hand any consumed flush
+                    // signal to the current loop.
+                    notify.notify_one();
                     return;
                 }
+                drop(cache);
                 // Wait for a signal. Detail batch 6: no
                 // periodic re-check wakeup — CacheFile::drop
                 // notify_waiters()s this Notify, and the weak
@@ -156,6 +198,10 @@ impl CacheFile {
                     let Some(cache) = weak.upgrade() else {
                         return;
                     };
+                    if !cache.flush_loop_current(generation) {
+                        notify.notify_one();
+                        return;
+                    }
                     let (count, size) = {
                         let state = cache.state.lock().unwrap();
                         (state.pending.count, state.pending.size)
@@ -174,10 +220,21 @@ impl CacheFile {
                     tokio::time::sleep(wait).await;
                 }
                 if let Some(cache) = weak.upgrade() {
+                    if !cache.flush_loop_current(generation) {
+                        notify.notify_one();
+                        return;
+                    }
                     cache.flush();
                 }
             }
         });
+        // Pending writes that survived the previous
+        // generation (or queued before this spawn) arm the
+        // new loop now; their original signal may have been
+        // dropped with the old loop.
+        if self.state.lock().unwrap().pending.count > 0 {
+            self.flush_notify.notify_one();
+        }
     }
 
     /// startCacheCleanup (cache.go): store_dns clears rdrc
@@ -185,33 +242,154 @@ impl CacheFile {
     /// periodically cleans rdrc. Optimistic timeout /
     /// disable-expire are DNS-client settings this kernel
     /// does not model yet, so cleanup uses expire as-is.
+    /// Respawned on cache reuse like the flush loop; the
+    /// superseded loop wakes and exits.
     pub fn start_cache_cleanup(self: &Arc<Self>) {
-        if self.store_dns {
+        use std::sync::atomic::Ordering;
+        let (bucket, interval) = if self.store_dns {
             self.clear_rdrc();
-            self.cleanup_bucket(BUCKET_DNS_CACHE, Duration::ZERO);
-            let weak = Arc::downgrade(self);
-            runtime::spawn_scoped(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(3600)).await;
-                    let Some(cache) = weak.upgrade() else {
-                        return;
-                    };
-                    cache.cleanup_bucket(BUCKET_DNS_CACHE, Duration::ZERO);
-                }
-            });
+            (BUCKET_DNS_CACHE, Duration::from_secs(3600))
         } else if self.store_rdrc {
-            self.cleanup_bucket(BUCKET_RDRC, Duration::ZERO);
-            let interval = (self.rdrc_timeout / 2).max(Duration::from_secs(1));
-            let weak = Arc::downgrade(self);
-            runtime::spawn_scoped(async move {
-                loop {
-                    tokio::time::sleep(interval).await;
-                    let Some(cache) = weak.upgrade() else {
-                        return;
-                    };
-                    cache.cleanup_bucket(BUCKET_RDRC, Duration::ZERO);
+            (
+                BUCKET_RDRC,
+                (self.rdrc_timeout / 2).max(Duration::from_secs(1)),
+            )
+        } else {
+            return;
+        };
+        self.cleanup_bucket(bucket, Duration::ZERO);
+        let generation = self.cleanup_loop_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.cleanup_loop_alive.store(true, Ordering::SeqCst);
+        self.loop_wake.notify_waiters();
+        let weak = Arc::downgrade(self);
+        let wake = self.loop_wake.clone();
+        runtime::spawn_scoped(async move {
+            let _guard = LoopAliveGuard {
+                weak: weak.clone(),
+                generation,
+                cleanup: true,
+            };
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = wake.notified() => {}
                 }
-            });
+                let Some(cache) = weak.upgrade() else {
+                    return;
+                };
+                if !cache.cleanup_loop_current(generation) {
+                    return;
+                }
+                cache.cleanup_bucket(bucket, Duration::ZERO);
+            }
+        });
+    }
+}
+
+/// Clears the loop-alive flag on loop exit (drop, abort or
+/// supersede), but only if this loop is still the current
+/// generation: a superseded loop exiting must not mark
+/// its replacement dead.
+struct LoopAliveGuard {
+    weak: std::sync::Weak<CacheFile>,
+    generation: u64,
+    cleanup: bool,
+}
+
+impl Drop for LoopAliveGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if let Some(cache) = self.weak.upgrade() {
+            if self.cleanup {
+                if cache.cleanup_loop_current(self.generation) {
+                    cache.cleanup_loop_alive.store(false, Ordering::SeqCst);
+                }
+            } else if cache.flush_loop_current(self.generation) {
+                cache.flush_loop_alive.store(false, Ordering::SeqCst);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_loop_tests {
+    use super::*;
+
+    /// Cache reuse across generations: the first
+    /// generation's flush loop is aborted by its stop, the
+    /// reused cache respawns the loop into the new
+    /// generation, and pending writes flush again instead
+    /// of only dropping their signal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reused_cache_respawns_flush_loop() {
+        let dir = std::env::temp_dir().join(format!(
+            "netlab-cache-reuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = Arc::new(common::Logger::new(true, None, None, false, false).unwrap());
+        let cache = Arc::new(
+            CacheFile::open(
+                dir.join("cache.db").to_string_lossy().into_owned(),
+                String::new(),
+                false,
+                true,
+                false,
+                Duration::from_secs(60),
+                0,
+                Duration::from_millis(50),
+                logger,
+            )
+            .unwrap(),
+        );
+        // Generation 1: loops spawn, then stop aborts them.
+        let scope1 = runtime::EngineScope::new();
+        runtime::with_engine_scope(
+            scope1.clone(),
+            Box::pin(async {
+                cache.ensure_cache_loops();
+            }),
+        )
+        .await;
+        assert!(cache
+            .flush_loop_alive
+            .load(std::sync::atomic::Ordering::SeqCst));
+        scope1.close_tasks();
+        assert!(scope1.wait_tasks(Duration::from_secs(2)).await);
+        // Pending write queued while no loop is alive: its
+        // flush signal drops.
+        cache.store_dns_entry("local", "reuse.example.", 1, u64::MAX / 2, b"answer");
+        assert_eq!(cache.state.lock().unwrap().pending.count, 1);
+        // Generation 2 reuses the cache and respawns loops;
+        // the surviving pending write flushes.
+        let scope2 = runtime::EngineScope::new();
+        runtime::with_engine_scope(
+            scope2.clone(),
+            Box::pin(async {
+                cache.ensure_cache_loops();
+            }),
+        )
+        .await;
+        for _ in 0..100 {
+            if cache.state.lock().unwrap().pending.count == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            cache.state.lock().unwrap().pending.count,
+            0,
+            "reused cache never flushed pending writes"
+        );
+        assert!(cache
+            .flush_loop_alive
+            .load(std::sync::atomic::Ordering::SeqCst));
+        scope2.close_tasks();
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

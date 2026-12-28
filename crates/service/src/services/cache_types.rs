@@ -124,6 +124,22 @@ pub struct CacheFile {
     /// Wakeup for the pending flush loop (buffer full or
     /// flush_interval timer armed by the first pending entry).
     pub(crate) flush_notify: Arc<tokio::sync::Notify>,
+    /// Background loop generations + liveness. The flush
+    /// and cleanup loops are spawned into one engine
+    /// generation's scope and aborted by its stop; a reused
+    /// in-process cache (restart/reload racing residual
+    /// holders of the Arc) must respawn them into the new
+    /// generation or pending writes only ever drop their
+    /// flush signal. Each (re)spawn claims the next
+    /// generation, superseding the previous loop, which
+    /// exits at its next wake; the alive guard clears only
+    /// for the current generation.
+    pub(crate) flush_loop_gen: std::sync::atomic::AtomicU64,
+    pub(crate) flush_loop_alive: std::sync::atomic::AtomicBool,
+    pub(crate) cleanup_loop_gen: std::sync::atomic::AtomicU64,
+    pub(crate) cleanup_loop_alive: std::sync::atomic::AtomicBool,
+    /// Wakes a superseded cleanup loop out of its sleep.
+    pub(crate) loop_wake: Arc<tokio::sync::Notify>,
     /// FakeIP durable-lease group-commit queue
     /// (cache_fakeip_lease): bounded, single-flight,
     /// acked only after commit+fsync.

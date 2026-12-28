@@ -430,10 +430,12 @@ impl ServiceManager {
         // decoded the whole bucket into the LRU at startup
         // while the cache_file tree held the same entries
         // (double residency).
-        if fresh_cache {
-            cache.spawn_flush_loop();
-            cache.start_cache_cleanup();
-        }
+        // Fresh or reused: (re)spawn the flush/cleanup
+        // loops into this generation. On reuse the previous
+        // generation's loops were aborted by its stop, and
+        // pending writes would otherwise never flush.
+        let _ = fresh_cache;
+        cache.ensure_cache_loops();
         Ok(())
     }
 }
