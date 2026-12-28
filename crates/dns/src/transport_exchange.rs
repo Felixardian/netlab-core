@@ -478,10 +478,27 @@ impl DnsRouter {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let (mux, reused) = tokio::time::timeout(
                 remaining,
-                self.dns_state.conn_pools.get_or_dial_stream(&key, dial),
+                self.dns_state
+                    .conn_pools
+                    .get_or_dial_stream(&key, dial.clone()),
             )
             .await
             .map_err(|_| msg("dns: tcp timeout"))??;
+            // A one-frame peer can reset the first reply if we pipeline
+            // another frame before it answers. beta.6 multiplexer.go uses
+            // a separate A+AAAA reuse probe. Avoid synthetic DNS traffic:
+            // let cold concurrent requests use independent connections,
+            // preserving the same exchange permit and absolute deadline.
+            let (mux, reused) = if reused && mux.awaiting_first_response() {
+                (
+                    tokio::time::timeout_at(deadline, dial())
+                        .await
+                        .map_err(|_| msg("dns: tcp timeout"))??,
+                    false,
+                )
+            } else {
+                (mux, reused)
+            };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             match mux.exchange(query, remaining).await {
                 Ok(resp) => return Ok(resp),
@@ -522,18 +539,22 @@ impl DnsRouter {
         if let Ok(ip) = remote.server.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
         }
-        let resolver = remote
-            .domain_resolver
-            .as_ref()
-            .and_then(|r| r.server_tag())
-            .or(ctx.server);
-        let strategy = remote
-            .domain_resolver
-            .as_ref()
-            .and_then(|r| r.strategy.as_deref());
-        let ips = self
-            .resolve_domain(&remote.server, resolver, strategy, ctx.inbound, true)
-            .await?;
+        let ips = match remote.domain_resolver.as_ref() {
+            Some(resolver) if resolver.server_tag().is_some() => {
+                self.resolve_detour_server(&remote.server, resolver, ctx.inbound)
+                    .await?
+            }
+            resolver => {
+                self.resolve_domain(
+                    &remote.server,
+                    ctx.server,
+                    resolver.and_then(|r| r.strategy.as_deref()),
+                    ctx.inbound,
+                    true,
+                )
+                .await?
+            }
+        };
         ips.first()
             .map(|ip| SocketAddr::new(*ip, port))
             .ok_or_else(|| {
@@ -566,6 +587,22 @@ impl DnsRouter {
             meta: Default::default(),
         };
         if let Some(detour) = &remote.detour {
+            // common/dialer/dialer.go NewWithOptions: a configured resolver
+            // applies before the detour. Otherwise leave a domain for the
+            // selected outbound. Keep the original name for TLS and HTTP.
+            let addresses = match remote.domain_resolver.as_ref() {
+                Some(resolver)
+                    if resolver.server_tag().is_some()
+                        && remote.server.parse::<IpAddr>().is_err() =>
+                {
+                    self.resolve_detour_server(&remote.server, resolver, ctx.inbound)
+                        .await?
+                        .into_iter()
+                        .map(|ip| ip.to_string())
+                        .collect::<Vec<_>>()
+                }
+                _ => vec![remote.server.clone()],
+            };
             let leaf = self.ctx().resolve_group(detour)?;
             // Inner timeout fires before the exchange deadline
             // so the dial failure surfaces with its cause
@@ -574,7 +611,18 @@ impl DnsRouter {
             let result = tokio::time::timeout(
                 self.ctx_remaining(ctx)
                     .saturating_sub(Duration::from_millis(50)),
-                Box::pin(self.ctx().dial_leaf(&leaf, &target)),
+                async {
+                    let mut last = None;
+                    let mut target = target;
+                    for host in addresses {
+                        target.host = host;
+                        match Box::pin(self.ctx().dial_leaf(&leaf, &target)).await {
+                            Ok(stream) => return Ok(stream),
+                            Err(error) => last = Some(error),
+                        }
+                    }
+                    Err(last.unwrap_or_else(|| msg("dns: empty detour resolution")))
+                },
             )
             .await
             .map_err(|_| msg("dns connect timeout".to_string()))

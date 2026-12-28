@@ -1431,3 +1431,554 @@ async fn dns_doh_cancelled_waiter_preserves_leader_and_next_waiter() {
     .await
     .expect("a dropped waiter must not strand the next one");
 }
+
+// Batch 73. Polling a waiter to Pending is a barrier, not a timing guess.
+async fn poll_dns_waiter<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
+    tokio::select! {
+        biased;
+        _ = &mut future => panic!("request finished before the barrier"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn batch73_singleflight_cancelled_leader_hands_off_same_question() {
+    let (engine, listener) = doh_gate_fixture().await;
+    let mut leader = Box::pin(doh_gate_query(&engine, "same.test"));
+    let _held = tokio::select! {
+        stream = doh_gate_connect(&listener) => stream,
+        e = &mut leader => panic!("{e}"),
+    };
+    let mut follower = Box::pin(doh_gate_query(&engine, "same.test"));
+    poll_dns_waiter(follower.as_mut()).await;
+    let state = &engine.dns_router().dns_state;
+    assert_eq!(state.bounded_stats().singleflight_followers, 1);
+    drop(leader);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let (err, ()) = tokio::join!(follower, async {
+            doh_gate_connect(&listener)
+                .await
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(err.contains("502"), "{err}");
+    })
+    .await
+    .expect("a cancelled leader stranded its same-question follower");
+    assert_eq!(state.bounded_stats().singleflight_inflight, 0);
+}
+
+#[tokio::test]
+async fn batch73_cancelled_follower_returns_its_slot() {
+    let (engine, listener) = doh_gate_fixture().await;
+    let mut leader = Box::pin(doh_gate_query(&engine, "slot.test"));
+    let _held = tokio::select! {
+        stream = doh_gate_connect(&listener) => stream,
+        e = &mut leader => panic!("{e}"),
+    };
+    let state = &engine.dns_router().dns_state;
+    for _ in 0..80 {
+        let mut follower = Box::pin(doh_gate_query(&engine, "slot.test"));
+        poll_dns_waiter(follower.as_mut()).await;
+        assert_eq!(state.bounded_stats().singleflight_followers, 1);
+        drop(follower);
+        assert_eq!(state.bounded_stats().singleflight_followers, 0);
+    }
+    assert_eq!(state.bounded_stats().singleflight_inflight, 1);
+    assert_eq!(state.bounded_stats().follower_overflow, 0);
+}
+
+#[tokio::test]
+async fn batch73_detour_bootstrap_loop_fails_before_gate_or_flight_wait() {
+    for server in ["up", "dns-proxy"] {
+        let json = serde_json::json!({
+            "dns":{"servers":[
+                {"type":"https","tag":"up","server":"127.0.0.1","detour":"via"},
+                {"type":"group","tag":"dns-proxy","servers":["up"]}],
+                "strategy":"ipv4_only","final":server,"timeout":"3s"},
+            "outbounds":[{"type":"http","tag":"via","server":"bootstrap.test","server_port":443,"domain_resolver":server}],
+            "route":{"default_domain_resolver":server}
+        });
+        let engine = Engine::new(option::parse(&json.to_string()).unwrap());
+        for name in ["outer.test", "bootstrap.test"] {
+            let err = tokio::time::timeout(
+                std::time::Duration::from_millis(700),
+                doh_gate_query(&engine, name),
+            )
+            .await
+            .expect("self-wait instead of explicit cycle");
+            assert!(err.contains("loopback"), "{err}");
+            assert_eq!(
+                engine
+                    .dns_router()
+                    .dns_state
+                    .bounded_stats()
+                    .singleflight_inflight,
+                0
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch73_doh_stalled_connect_has_bounded_second_chance() {
+    let (engine, listener) = doh_gate_fixture().await;
+    let mut leader = Box::pin(doh_gate_query(&engine, "stalled.test"));
+    let _held = tokio::select! {
+        stream = doh_gate_connect(&listener) => stream,
+        e = &mut leader => panic!("{e}"),
+    };
+    let mut peers = Vec::new();
+    for i in 0..12 {
+        let engine = engine.clone();
+        peers.push(tokio::spawn(async move {
+            doh_gate_query(&engine, &format!("peer{i}.test")).await
+        }));
+    }
+    let mut spare = tokio::time::timeout(
+        std::time::Duration::from_millis(1800),
+        doh_gate_connect(&listener),
+    )
+    .await
+    .expect("one stalled connect monopolized all queries");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), listener.accept())
+            .await
+            .is_err(),
+        "waiters fanned out beyond two dials"
+    );
+    spare
+        .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        while !peers.iter().any(|p| p.is_finished()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for p in peers {
+        if p.is_finished() {
+            assert!(p.await.unwrap().contains("502"));
+        } else {
+            p.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch73_doh_detour_uses_explicit_resolver_and_preserves_implicit_host() {
+    let (addr, hits) = fake_dns_tcp(Ipv4Addr::LOCALHOST).await;
+    for explicit in [true, false] {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut up =
+            serde_json::json!({"type":"https","tag":"up","server":"upstream.test","detour":"hop"});
+        if explicit {
+            up["domain_resolver"] = serde_json::json!({"server":"boot","strategy":"ipv4_only"});
+        }
+        let cfg = serde_json::json!({"dns":{"servers":[up,{"type":"tcp","tag":"boot","server":"127.0.0.1","server_port":addr.port()}],"final":"up","timeout":"2s"},
+            "outbounds":[{"type":"http","tag":"hop","server":"127.0.0.1","server_port":proxy.local_addr().unwrap().port()}]});
+        let engine = Engine::new(option::parse(&cfg.to_string()).unwrap());
+        let (error, ()) = tokio::join!(doh_gate_query(&engine, "target.test"), async {
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), proxy.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut line = Vec::new();
+            while !line.ends_with(b"\r\n\r\n") {
+                assert!(line.len() < 4096);
+                line.push(stream.read_u8().await.unwrap());
+            }
+            let host = if explicit {
+                "127.0.0.1"
+            } else {
+                "upstream.test"
+            };
+            assert!(
+                line.starts_with(format!("CONNECT {host}:443 HTTP/1.1\r\n").as_bytes()),
+                "wrong detour target, explicit={explicit}"
+            );
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(error.contains("502"), "{error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn batch73_h1_reusable_response_populates_empty_pool() {
+    let addr = fake_doh_stalling_pooled().await;
+    let cfg = serde_json::json!({"dns":{"servers":[{"type":"https","tag":"up","server":"127.0.0.1","server_port":addr.port(),
+        "tls":{"server_name":"localhost","insecure":true}}],"final":"up","timeout":"1s"}});
+    let engine = Engine::new(option::parse(&cfg.to_string()).unwrap());
+    for (id, name) in [(1, "prime-h1.test"), (2, "recover-h1.test")] {
+        let resp = engine
+            .dns_exchange(&Message::query(id, name, TYPE_A), "in")
+            .await
+            .unwrap();
+        assert_eq!((resp.id, resp.answers.len()), (id, 1));
+        assert_eq!(
+            engine
+                .dns_router()
+                .dns_state
+                .bounded_stats()
+                .doh_idle_connections,
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn batch73_h1_incomplete_body_is_not_an_answer() {
+    let engine = Engine::new(option::parse("{}").unwrap());
+    let body = Message::query(0, "frame.test", TYPE_A)
+        .response_to(0)
+        .encode();
+    for header in [
+        format!("Content-Length: {}", body.len() + 1),
+        "Transfer-Encoding: chunked".into(),
+    ] {
+        let (stream, mut side) = tokio::io::duplex(4096);
+        let mut stream: common::BoxStream = Box::pin(stream);
+        side.write_all(format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        if header.starts_with("Transfer") {
+            side.write_all(format!("{:x}\r\n", body.len()).as_bytes())
+                .await
+                .unwrap();
+        }
+        side.write_all(&body).await.unwrap();
+        side.shutdown().await.unwrap();
+        let resp = engine
+            .dns_router()
+            .https_round_trip(
+                &mut stream,
+                b"GET / HTTP/1.1\r\n\r\n",
+                &dns::QueryCtx::basic("in"),
+            )
+            .await;
+        assert!(resp.is_err(), "accepted truncated {header}");
+    }
+}
+
+async fn batch73_h2_fixture() -> (
+    Arc<Engine>,
+    tokio::sync::mpsc::UnboundedReceiver<(usize, Message)>,
+) {
+    batch73_h2_server(false).await
+}
+
+async fn batch73_h2_server(
+    group: bool,
+) -> (
+    Arc<Engine>,
+    tokio::sync::mpsc::UnboundedReceiver<(usize, Message)>,
+) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+    )
+    .unwrap();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        for id in 1.. {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let tls = acceptor.accept(stream).await.unwrap();
+                assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                let mut conn = h2::server::handshake(tls).await.unwrap();
+                let mut held = Vec::new();
+                while let Some(Ok((req, mut reply))) = conn.accept().await {
+                    let mut body = req.into_body();
+                    let mut data = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let chunk = chunk.unwrap();
+                        body.flow_control().release_capacity(chunk.len()).unwrap();
+                        data.extend_from_slice(&chunk);
+                    }
+                    let query = Message::decode(&data).unwrap();
+                    tx.send((id, query.clone())).unwrap();
+                    let name = query.questions[0].name.trim_end_matches('.');
+                    if name == "stall.test" || (id == 1 && name.starts_with("blackhole")) {
+                        held.push(reply);
+                        continue;
+                    }
+                    let mut answer = query.response_to(0);
+                    if name == "echo.test" {
+                        answer.flags &= !0x8000;
+                    }
+                    if name == "class.test" {
+                        answer.questions[0].qclass = 3;
+                    }
+                    if name == "id.test" {
+                        answer.id = 77;
+                    }
+                    answer
+                        .answers
+                        .push(Record::a(name, 60, Ipv4Addr::LOCALHOST));
+                    if name == "sibling.test" {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+                            if let Ok(mut stream) =
+                                reply.send_response(http::Response::new(()), false)
+                            {
+                                let _ = stream.send_data(bytes::Bytes::from(answer.encode()), true);
+                            }
+                        });
+                        continue;
+                    }
+                    if let Ok(mut stream) = reply.send_response(http::Response::new(()), false) {
+                        let _ = stream.send_data(bytes::Bytes::from(answer.encode()), true);
+                    }
+                }
+            });
+        }
+    });
+    let mut cfg = serde_json::json!({"dns":{"timeout":"600ms","servers":[
+        {"type":"https","tag":"one","server":"127.0.0.1","server_port":port,
+            "tls":{"server_name":"localhost","certificate":[cert.cert.pem()]}},
+        {"type":"https","tag":"two","server":"127.0.0.1","server_port":port,"domain_resolver":"boot",
+            "tls":{"server_name":"localhost","certificate":[cert.cert.pem()]}},
+        {"type":"hosts","tag":"boot","predefined":{"up.test":"127.0.0.1"}}],"final":"one"}});
+    if group {
+        // One member never replies. The other is reached through a
+        // selector and encounters an idle half-open H2 session.
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _socket = silent;
+            std::future::pending::<()>().await;
+        });
+        cfg["dns"]["servers"][0]["detour"] = serde_json::json!("selected");
+        cfg["dns"]["servers"].as_array_mut().unwrap().extend([
+            serde_json::json!({"type":"udp","tag":"slow","server":"127.0.0.1","server_port":silent_port}),
+            serde_json::json!({"type":"group","tag":"dns-proxy","servers":["slow","one"]}),
+        ]);
+        cfg["outbounds"] = serde_json::json!([{"type":"direct","tag":"out"},
+            {"type":"selector","tag":"selected","outbounds":["out"]}]);
+        cfg["dns"]["final"] = serde_json::json!("dns-proxy");
+        cfg["dns"]["timeout"] = serde_json::json!("1800ms");
+    }
+    (Engine::new(option::parse(&cfg.to_string()).unwrap()), rx)
+}
+
+#[tokio::test]
+async fn batch73_doh_bad_response_never_cached() {
+    let (engine, mut rx) = batch73_h2_fixture().await;
+    for name in ["echo.test", "class.test", "id.test"] {
+        for id in 1..=2 {
+            let result = engine
+                .dns_exchange(&Message::query(id, name, TYPE_A), "in")
+                .await;
+            assert!(result.is_err(), "accepted {name} as a valid response");
+            assert_eq!(rx.try_recv().unwrap().1.id, 0);
+            assert!(rx.try_recv().is_err(), "malformed response replayed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch73_h2_timeout_next_query_uses_fresh_connection() {
+    let (engine, mut rx) = batch73_h2_fixture().await;
+    engine
+        .dns_exchange(&Message::query(1, "warm.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap().0, 1);
+    let err = doh_gate_query(&engine, "stall.test").await;
+    assert!(err.contains("timeout"), "{err}");
+    assert_eq!(rx.try_recv().unwrap().0, 1);
+    assert_eq!(
+        engine
+            .dns_router()
+            .dns_state
+            .bounded_stats()
+            .doh_h2_sessions,
+        0
+    );
+    let next = engine
+        .dns_exchange(&Message::query(3, "after.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(next.id, 3);
+    assert_eq!(rx.try_recv().unwrap().0, 2);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn batch73_h2_pool_separates_resolver_policies() {
+    let (engine, mut rx) = batch73_h2_fixture().await;
+    for (id, tag, conn) in [(1, "one", 1), (2, "two", 2), (3, "one", 1)] {
+        engine
+            .exchange_via(
+                &Message::query(id, &format!("pool{id}.test"), TYPE_A),
+                tag,
+                &dns::QueryCtx::basic("in"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap().0, conn, "cross-policy pool reuse");
+    }
+}
+
+#[tokio::test]
+async fn batch73_doh_only_explicit_ecs_survives_client_sanitization() {
+    let (engine, mut rx) = batch73_h2_fixture().await;
+    for explicit in [false, true] {
+        let mut query = Message::query(99, "ecs.test", TYPE_A);
+        query.edns = Some(Edns {
+            udp_size: 1232,
+            options: vec![(8, vec![0, 1, 24, 0, 192, 0, 2]), (12, vec![0; 8])],
+            ..Default::default()
+        });
+        let mut ctx = dns::QueryCtx::basic("in");
+        if explicit {
+            ctx.client_subnet = Some("198.51.100.0/24".to_owned());
+        }
+        let answer = engine.dns_exchange_ctx(&query, &ctx).await.unwrap();
+        assert_eq!(answer.id, 99);
+        let (conn, wire) = rx.try_recv().unwrap();
+        assert_eq!((conn, wire.id), (1, 0));
+        if explicit {
+            assert_eq!(
+                wire.edns.expect("lost configured ECS").options,
+                vec![(8, vec![0, 1, 24, 0, 198, 51, 100])]
+            );
+        } else {
+            assert!(wire.edns.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch73_h2_blackhole_group_retries_within_original_query() {
+    let (engine, mut seen) = batch73_h2_server(true).await;
+    engine
+        .dns_exchange(&Message::query(90, "prime.test", TYPE_A), "tun")
+        .await
+        .unwrap();
+    assert_eq!(seen.try_recv().unwrap().0, 1);
+    let first = Message::query(91, "blackhole.test", TYPE_A);
+    let duplicate = Message::query(92, "blackhole.test", TYPE_A);
+    let start = std::time::Instant::now();
+    let (a, b) = tokio::join!(
+        engine.dns_exchange(&first, "tun"),
+        engine.dns_exchange(&duplicate, "tun")
+    );
+    for (r, id) in [(a, 91), (b, 92)] {
+        let r = r.expect("pooled h2 blackhole consumed the group deadline");
+        assert_eq!((r.id, r.answers.len(), r.rcode()), (id, 1, 0));
+    }
+    assert!(start.elapsed() < std::time::Duration::from_millis(1650));
+    for conn in [1, 2] {
+        let (actual, q) = seen.try_recv().unwrap();
+        assert_eq!(actual, conn);
+        assert_eq!(q.questions[0].name, "blackhole.test");
+    }
+    assert!(
+        seen.try_recv().is_err(),
+        "same-question follower replayed independently"
+    );
+    let next = engine
+        .dns_exchange(&Message::query(93, "follow.test", TYPE_A), "tun")
+        .await
+        .unwrap();
+    assert_eq!(next.id, 93);
+    assert_eq!(seen.try_recv().unwrap().0, 2);
+    assert!(seen.try_recv().is_err());
+    let stats = engine.dns_router().dns_state.bounded_stats();
+    assert_eq!(
+        (
+            stats.singleflight_inflight,
+            stats.singleflight_followers,
+            stats.doh_h2_in_flight
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn batch73_h2_blackhole_concurrent_timeout_rotation_is_single() {
+    let (engine, mut seen) = batch73_h2_server(true).await;
+    engine
+        .dns_exchange(&Message::query(1, "prime.test", TYPE_A), "tun")
+        .await
+        .unwrap();
+    assert_eq!(seen.try_recv().unwrap().0, 1);
+    let mut tasks = Vec::new();
+    for id in 2..=9 {
+        let engine = engine.clone();
+        tasks.push(tokio::spawn(async move {
+            let q = Message::query(id, &format!("blackhole{id}.test"), TYPE_A);
+            engine.dns_exchange(&q, "tun").await
+        }));
+    }
+    for (i, t) in tasks.into_iter().enumerate() {
+        let answer = t
+            .await
+            .unwrap()
+            .expect("concurrent blackholed H2 stream failed to rotate");
+        assert_eq!((answer.id, answer.answers.len()), (i as u16 + 2, 1));
+    }
+    let mut trace = std::collections::BTreeMap::new();
+    while let Ok((conn, q)) = seen.try_recv() {
+        trace
+            .entry(q.questions[0].name.clone())
+            .or_insert_with(Vec::new)
+            .push(conn);
+    }
+    assert_eq!(trace.len(), 8);
+    for seq in trace.values() {
+        assert_eq!(seq, &[1, 2]);
+    }
+    assert_eq!(
+        engine
+            .dns_router()
+            .dns_state
+            .bounded_stats()
+            .doh_h2_sessions,
+        1
+    );
+}
+
+#[tokio::test]
+async fn batch73_h2_blackhole_eviction_keeps_active_sibling_alive() {
+    let (engine, mut seen) = batch73_h2_server(true).await;
+    // The cold stream owns the original session and keeps its full deadline.
+    let sibling = Message::query(1, "sibling.test", TYPE_A);
+    let mut active = Box::pin(engine.dns_exchange(&sibling, "tun"));
+    tokio::select! {
+        msg=seen.recv()=>assert_eq!(msg.unwrap().0,1),
+        r=&mut active=>panic!("sibling ended early {r:?}"),
+    };
+    let q = Message::query(2, "blackhole.test", TYPE_A);
+    let (sibling, recovered) = tokio::join!(active, engine.dns_exchange(&q, "tun"));
+    assert_eq!(sibling.unwrap().id, 1);
+    assert_eq!(recovered.expect("shared session blocked the retry").id, 2);
+    for id in [1, 2] {
+        let (actual, wire) = seen.try_recv().unwrap();
+        assert_eq!(wire.questions[0].name, "blackhole.test");
+        assert_eq!(actual, id);
+    }
+    assert!(seen.try_recv().is_err(), "unexpected duplicate stream");
+}
