@@ -1,0 +1,8 @@
+# Known advisories in transitive deps pinned by older direct deps.
+# Tracked for a dependency-upgrade batch; remove entries as they clear.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0387", # crypto-bigint 0.5.5 via elliptic-curve 0.13 (p256 0.13); fix needs p256 0.14+
+    "RUSTSEC-2026-0620", # curve25519-dalek 4.1.3 AVX-512; fix needs dalek 5.x
+    "RUSTSEC-2023-0071", # rsa 0.9.10 Marvin timing; fix needs rsa 0.10
+]
