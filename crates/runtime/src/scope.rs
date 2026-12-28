@@ -307,12 +307,13 @@ impl EngineScope {
 
 /// Task-local scope plus the task generation (tracker)
 /// the work was born into. The tracker is captured at
-/// install/spawn time, not re-read from the scope: after
-/// a same-engine restart `reset_tasks` installs a fresh
-/// tracker in the same scope, and a residual task from
-/// the old generation must still see its own generation
-/// as closed (its dials must not borrow the new
-/// generation's protector/interface).
+/// install/spawn time. Lifecycle transitions are
+/// serialized (official daemon `lifecycleAccess`), so
+/// after a same-engine restart installs a fresh tracker
+/// the new generation owns the process globals; work
+/// re-entering through an engine callback adopts that
+/// current generation instead of being misjudged as a
+/// residual of the closed one (see [`binding_for`]).
 #[derive(Clone)]
 struct ScopeBinding {
     scope: EngineScope,
@@ -330,15 +331,37 @@ fn current_binding() -> Option<ScopeBinding> {
         .flatten()
 }
 
+/// The binding work should run under now: if the birth
+/// generation closed and the scope has since reset to a
+/// fresh open generation (restart), adopt the current
+/// generation — serialized lifecycle means it owns the
+/// globals, and pooled/singleflight/manager work that
+/// outlived the restart must not be misjudged residual.
+/// While the current generation is itself closed
+/// (stopping, no restart yet) the birth binding stands,
+/// so spawn rejection during stop is unchanged.
+fn effective_binding(binding: ScopeBinding) -> ScopeBinding {
+    if binding.tracker.is_closed() {
+        let current = binding.scope.task_tracker();
+        if !current.is_closed() && !Arc::ptr_eq(&current, &binding.tracker) {
+            return ScopeBinding {
+                scope: binding.scope.clone(),
+                tracker: current,
+            };
+        }
+    }
+    binding
+}
+
 /// Binding for installing `scope` here: work already
-/// running in this same scope keeps its birth generation
-/// (a residual task re-entering through an engine
-/// callback does not adopt the restarted generation);
-/// fresh work captures the scope's current tracker.
+/// running in this same scope keeps its generation
+/// (adopting the restarted one per [`effective_binding`]
+/// when its birth generation closed); fresh work
+/// captures the scope's current tracker.
 fn binding_for(scope: EngineScope) -> ScopeBinding {
     if let Some(current) = current_binding() {
         if current.scope.id() == scope.id() {
-            return current;
+            return effective_binding(current);
         }
     }
     let tracker = scope.task_tracker();
@@ -353,10 +376,11 @@ pub fn current_engine_scope() -> Option<EngineScope> {
 }
 
 /// True when the current task's birth generation has been
-/// closed by stop. `false` with no scope (nil-context
-/// work cannot be attributed to a generation). The
-/// egress protect gate checks this so residual tasks
-/// cannot dial through a newer generation's protector.
+/// closed by stop and no restarted generation has been
+/// adopted. `false` with no scope (nil-context work
+/// cannot be attributed to a generation). Diagnostic
+/// only: egress is gated by the serialized lifecycle
+/// state, not by birth generation.
 pub fn current_scope_tasks_closed() -> bool {
     current_binding().is_some_and(|binding| binding.tracker.is_closed())
 }
@@ -400,11 +424,11 @@ where
     F: Future + 'static,
     F::Output: 'static,
 {
-    let binding = current_binding();
+    let binding = current_binding().map(effective_binding);
     match binding.as_ref().and_then(|binding| {
-        // Register in the birth generation: a residual task
-        // whose generation closed (even if the scope has
-        // since reset for a restart) spawns nothing.
+        // Register in the effective generation: after a
+        // restart that is the new open generation, not
+        // the closed birth one.
         binding
             .tracker
             .register()
@@ -440,9 +464,10 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let binding = current_binding();
+    let binding = current_binding().map(effective_binding);
     match binding.as_ref().and_then(|binding| {
-        // Birth-generation registration, as spawn_local_scoped.
+        // Effective-generation registration, as
+        // spawn_local_scoped.
         binding
             .tracker
             .register()
@@ -596,10 +621,12 @@ mod tests {
         assert_eq!(time_offset_nanos(), None);
     }
 
-    /// Residual task of a closed generation still sees
-    /// itself closed after the scope resets for a restart,
-    /// and its spawn-site label is recorded for drain
-    /// timeout reports.
+    /// A task wedged in a closed generation still sees
+    /// its birth generation closed after the scope resets
+    /// (it never re-enters), and its spawn-site label is
+    /// recorded for drain timeout reports. Re-entering
+    /// work adopts the new generation instead — see
+    /// `reentering_work_adopts_restarted_generation`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn residual_task_stays_closed_after_reset_and_is_labelled() {
         let scope = EngineScope::new();
@@ -637,8 +664,46 @@ mod tests {
         release.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             seen_rx.await.unwrap(),
-            "residual task borrowed the new generation"
+            "wedged task lost its birth generation"
         );
+    }
+
+    /// Work carrying a closed generation's binding that
+    /// re-enters through the engine (manager callback,
+    /// pooled dial, singleflight follower) after a
+    /// restart adopts the new generation: not closed,
+    /// and its spawns register and run instead of being
+    /// dropped as residual.
+    #[tokio::test]
+    async fn reentering_work_adopts_restarted_generation() {
+        let scope = EngineScope::new();
+        with_engine_scope(
+            scope.clone(),
+            Box::pin(async move {
+                assert!(!current_scope_tasks_closed());
+                scope.close_tasks();
+                assert!(current_scope_tasks_closed());
+                // Stopping, no restart yet: spawn rejected.
+                let dropped = spawn_scoped(async { 1 }).await;
+                assert!(dropped.is_err(), "spawn during stop must not run");
+                scope.reset_tasks();
+                // Re-entry adopts the restarted generation.
+                with_engine_scope(
+                    scope.clone(),
+                    Box::pin(async {
+                        assert!(!current_scope_tasks_closed());
+                        let ran = spawn_scoped(async { 2 }).await.unwrap();
+                        assert_eq!(ran, 2);
+                    }),
+                )
+                .await;
+                // Direct spawn from the old binding also
+                // registers in the new generation.
+                let ran = spawn_scoped(async { 3 }).await.unwrap();
+                assert_eq!(ran, 3);
+            }),
+        )
+        .await;
     }
 
     #[test]
