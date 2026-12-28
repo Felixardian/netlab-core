@@ -92,6 +92,10 @@ impl Drop for LifecycleGuard {
 
 pub(crate) fn register_active_engine(engine: &Arc<Engine>) {
     *ACTIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(engine));
+    // Gate transitions log through the engine logger so
+    // they reach the host/device log ring; eprintln is
+    // invisible on Android.
+    ::platform::set_gate_logger(Some(engine.logger().clone()));
 }
 
 pub(crate) fn clear_active_engine(engine: Option<&Arc<Engine>>) {
@@ -105,6 +109,8 @@ pub(crate) fn clear_active_engine(engine: Option<&Arc<Engine>>) {
     };
     if ours {
         *slot = None;
+        drop(slot);
+        ::platform::set_gate_logger(None);
     }
 }
 
