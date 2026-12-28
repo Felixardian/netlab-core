@@ -61,10 +61,20 @@ jobs:
           shared-key: parity-smoke
           cache-targets: true
 
+      - uses: rui314/setup-mold@v1
+
       - name: Build Rust implementation
-        run: cargo build -p sing-box-box --bin sing-box --release -j2
+        run: cargo build -p sing-box-box --bin sing-box --release
+
+      - name: Cache official sing-box baseline
+        id: official-cache
+        uses: actions/cache@v6
+        with:
+          path: official-singbox
+          key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
 
       - name: Download official sing-box baseline
+        if: steps.official-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           version="$OFFICIAL_SINGBOX_VERSION"
@@ -73,6 +83,14 @@ jobs:
             "https://github.com/SagerNet/sing-box/releases/download/v${version}/${archive}"
           mkdir -p official-singbox
           tar -xzf "$archive" -C official-singbox
+          official_bin="$(find official-singbox -type f -name sing-box -print -quit)"
+          test -n "$official_bin"
+          chmod +x "$official_bin"
+          echo "OFFICIAL_BIN=$PWD/$official_bin" >> "$GITHUB_ENV"
+          "$official_bin" version
+
+      - name: Resolve official binary path
+        run: |
           official_bin="$(find official-singbox -type f -name sing-box -print -quit)"
           test -n "$official_bin"
           chmod +x "$official_bin"
