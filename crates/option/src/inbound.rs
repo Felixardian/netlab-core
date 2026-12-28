@@ -822,7 +822,13 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
         "vmess" => {
             check_keys(
                 obj,
-                &keys_with(&["users", "tls", "multiplex", "transport"]),
+                &keys_with(&[
+                    "users",
+                    "tls",
+                    "multiplex",
+                    "transport",
+                    "authenticated_length_mode",
+                ]),
                 "vmess inbound",
             )?;
             let multiplex = parse_inbound_multiplex(obj, "vmess inbound")?;
@@ -833,6 +839,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                 }
             }
             InboundKind::Vmess {
+                authenticated_length_mode: inout_validate::vmess_length_mode(obj)?,
                 listen: parse_listen(obj, "vmess inbound")?,
                 users,
                 tls: parse_inbound_tls(obj, "vmess inbound")?,

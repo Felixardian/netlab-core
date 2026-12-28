@@ -52,7 +52,7 @@ pub(crate) use super::sniff::tls_sni;
 pub use super::sniff::{sniff_bytes, sniff_packet, sniff_stream, SniffResult};
 pub use super::trojan::handle_trojan;
 pub use super::vless::handle_vless;
-pub use super::vmess::handle_vmess;
+pub use super::vmess::{handle_vmess, handle_vmess_with_mode};
 
 #[cfg(test)]
 mod tests {

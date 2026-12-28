@@ -318,6 +318,7 @@ fn parse_outbound_kind(
                 "alter_id",
                 "global_padding",
                 "authenticated_length",
+                "authenticated_length_mode",
                 "network",
                 "tls",
                 "packet_encoding",
@@ -358,6 +359,20 @@ fn parse_outbound_kind(
             }
             let (server, server_port) = server_of(obj, "vmess outbound")?;
             let (tls, transport) = parse_tls_transport(obj, "vmess outbound")?;
+            let authenticated_length = get_bool(obj, "authenticated_length");
+            let authenticated_length_mode = inout_validate::vmess_length_mode(obj)?;
+            // An explicit migration must not silently lose authenticated lengths,
+            // including security=auto resolving to zero on TLS.
+            if authenticated_length_mode == common::VmessLengthMode::Beta6
+                && authenticated_length
+                && (matches!(security.as_str(), "none" | "zero" | "aes-128-cfb")
+                    || (matches!(security.as_str(), "" | "auto")
+                        && tls.as_ref().is_some_and(|t| t.enabled)))
+            {
+                return Err(invalid(
+                    "vmess: beta.6 authenticated_length requires AES-GCM or ChaCha20-Poly1305",
+                ));
+            }
             OutboundKind::Vmess {
                 server,
                 server_port,
@@ -365,7 +380,8 @@ fn parse_outbound_kind(
                 security,
                 alter_id,
                 global_padding: get_bool(obj, "global_padding"),
-                authenticated_length: get_bool(obj, "authenticated_length"),
+                authenticated_length,
+                authenticated_length_mode,
                 packet_encoding,
                 tls,
                 transport,

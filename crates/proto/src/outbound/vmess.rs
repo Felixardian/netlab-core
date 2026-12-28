@@ -28,7 +28,7 @@
 use crate::outbound::protocol::vmess_addr_pub;
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes_gcm::aead::Aead;
-use common::{msg, BoxStream, CoreError, Target};
+use common::{msg, BoxStream, CoreError, Target, VmessLengthMode};
 use sha2::Digest;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -296,9 +296,18 @@ pub async fn vmess_dial(
     params: &VmessParams,
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
+    vmess_dial_with_mode(stream, params, target, VmessLengthMode::default()).await
+}
+
+pub async fn vmess_dial_with_mode(
+    stream: BoxStream,
+    params: &VmessParams,
+    target: &Target,
+    mode: VmessLengthMode,
+) -> Result<BoxStream, CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     Ok(common::preserve_raw_fd(
-        vmess_dial_inner(stream, params, target).await?,
+        vmess_dial_inner(stream, params, target, mode).await?,
         underlay_fd,
     ))
 }
@@ -307,8 +316,9 @@ async fn vmess_dial_inner(
     stream: BoxStream,
     params: &VmessParams,
     target: &Target,
+    mode: VmessLengthMode,
 ) -> Result<BoxStream, CoreError> {
-    let (tx, mut rx) = vmess_open(stream, params, target, COMMAND_TCP).await?;
+    let (tx, mut rx) = vmess_open_with_mode(stream, params, target, COMMAND_TCP, mode).await?;
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     runtime::spawn_scoped(async move {
@@ -340,10 +350,26 @@ async fn vmess_dial_inner(
 /// decrypted chunk. Header is written immediately (official early
 /// conn writes on first use; wire format identical).
 pub async fn vmess_open(
+    stream: BoxStream,
+    params: &VmessParams,
+    target: &Target,
+    command: u8,
+) -> Result<
+    (
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ),
+    CoreError,
+> {
+    vmess_open_with_mode(stream, params, target, command, VmessLengthMode::default()).await
+}
+
+pub async fn vmess_open_with_mode(
     mut stream: BoxStream,
     params: &VmessParams,
     target: &Target,
     command: u8,
+    mode: VmessLengthMode,
 ) -> Result<
     (
         tokio::sync::mpsc::Sender<Vec<u8>>,
@@ -378,6 +404,14 @@ pub async fn vmess_open(
         "chacha20-poly1305" => SEC_CHACHA,
         other => return Err(msg(format!("vmess: unsupported security type {other}"))),
     };
+    if mode == VmessLengthMode::Beta6
+        && params.authenticated_length
+        && !matches!(sec, SEC_AES | SEC_CHACHA)
+    {
+        return Err(msg(
+            "vmess: beta.6 authenticated_length requires AES-GCM or ChaCha20-Poly1305",
+        ));
+    }
     // dialRaw option bits (sing-vmess client.go).
     let mut option: u8 = 0;
     match sec {
@@ -666,6 +700,11 @@ pub async fn vmess_open(
             return;
         }
 
+        let (length_key, length_nonce) = response_length_inputs(
+            mode,
+            (&request_key, &request_nonce),
+            (&resp_key, &resp_nonce),
+        );
         let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
             Some(Shake::new(&resp_nonce))
         } else {
@@ -723,8 +762,8 @@ pub async fn vmess_open(
                     let Some(ct) = read_chunk(
                         &mut rd,
                         &kind,
-                        &resp_key,
-                        &resp_nonce,
+                        length_key,
+                        length_nonce,
                         option,
                         &mut shake,
                         &mut length_counter,
@@ -751,6 +790,20 @@ pub async fn vmess_open(
     Ok((out_tx, in_rx))
 }
 
+// sing-vmess client.go/service.go -> protocol.go: only authenticated
+// response lengths change source. The body and padding stay response-based.
+// Select once per stream, never try the other policy after an error.
+fn response_length_inputs<'a>(
+    mode: VmessLengthMode,
+    request: (&'a [u8; 16], &'a [u8; 16]),
+    response: (&'a [u8; 16], &'a [u8; 16]),
+) -> (&'a [u8; 16], &'a [u8; 16]) {
+    match mode {
+        VmessLengthMode::Legacy => response,
+        VmessLengthMode::Beta6 => request,
+    }
+}
+
 fn frame_chunk(
     kind: &AeadKind,
     request_key: &[u8; 16],
@@ -762,7 +815,7 @@ fn frame_chunk(
 ) -> Vec<u8> {
     if option & OPT_AUTH_LENGTH != 0 {
         // AEADChunkWriter: length = ct+padding-16, encrypted with
-        // KDF(requestKey, "auth_len") key, requestNonce counter.
+        // the selected length inputs and a separate length counter.
         let mut padding_len = 0usize;
         if option & OPT_GLOBAL_PADDING != 0 {
             padding_len = (shake.as_mut().unwrap().next_u16() % 64) as usize;
@@ -1020,8 +1073,16 @@ fn parse_vmess_header(header: &[u8]) -> Result<VmessHeader, CoreError> {
 /// header for users with alter_id > 0). Wrong uuid = no user
 /// decrypts the header, connection dropped.
 pub async fn vmess_accept(
+    stream: BoxStream,
+    users: &[common::NamedUser],
+) -> Result<VmessAccepted, CoreError> {
+    vmess_accept_with_mode(stream, users, VmessLengthMode::default()).await
+}
+
+pub async fn vmess_accept_with_mode(
     mut stream: BoxStream,
     users: &[common::NamedUser],
+    mode: VmessLengthMode,
 ) -> Result<VmessAccepted, CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     // Peek the first 16 bytes: AEAD AuthID or legacy id hash.
@@ -1158,7 +1219,7 @@ pub async fn vmess_accept(
     };
     let user = &users[user_index];
     let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
-    let (tx, rx) = vmess_server_open(stream, &header, alter).await?;
+    let (tx, rx) = vmess_server_open(stream, &header, alter, mode).await?;
     match header.command {
         COMMAND_TCP => {
             let (app, bridge) = tokio::io::duplex(64 * 1024);
@@ -1218,6 +1279,7 @@ async fn vmess_server_open(
     stream: BoxStream,
     header: &VmessHeader,
     alter: bool,
+    mode: VmessLengthMode,
 ) -> Result<
     (
         tokio::sync::mpsc::Sender<Vec<u8>>,
@@ -1244,7 +1306,7 @@ async fn vmess_server_open(
         cfb.apply(&mut head);
         wr.write_all(&head).await?;
         // Writer continues the same CFB state for legacy data.
-        return vmess_server_tasks(rd, wr, header, alter, Some(cfb), resp_key, resp_nonce);
+        return vmess_server_tasks(rd, wr, header, mode, Some(cfb), resp_key, resp_nonce);
     }
     let resp_plain = [header.response_header, 0, 0, 0];
     let len_key = kdf(&resp_key, "AEAD Resp Header Len Key", &[]);
@@ -1260,7 +1322,7 @@ async fn vmess_server_open(
     wr.write_all(&len_ct).await?;
     wr.write_all(&head_ct).await?;
     let _ = (sec, option);
-    vmess_server_tasks(rd, wr, header, alter, None, resp_key, resp_nonce)
+    vmess_server_tasks(rd, wr, header, mode, None, resp_key, resp_nonce)
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1268,7 +1330,7 @@ fn vmess_server_tasks(
     mut rd: tokio::io::ReadHalf<BoxStream>,
     mut wr: tokio::io::WriteHalf<BoxStream>,
     header: &VmessHeader,
-    alter: bool,
+    mode: VmessLengthMode,
     resp_cfb: Option<AesCfb>,
     resp_key: [u8; 16],
     resp_nonce: [u8; 16],
@@ -1288,6 +1350,11 @@ fn vmess_server_tasks(
     // Writer: response chunks.
     let flush_idle = sec == SEC_AES && header.command == COMMAND_TCP;
     runtime::spawn_scoped(async move {
+        let (length_key, length_nonce) = response_length_inputs(
+            mode,
+            (&request_key, &request_nonce),
+            (&resp_key, &resp_nonce),
+        );
         let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
             Some(Shake::new(&resp_nonce))
         } else {
@@ -1326,8 +1393,8 @@ fn vmess_server_tasks(
                     counter = counter.wrapping_add(1);
                     frame_chunk(
                         &kind,
-                        &resp_key,
-                        &resp_nonce,
+                        length_key,
+                        length_nonce,
                         option,
                         &mut shake,
                         &mut length_counter,
@@ -1374,7 +1441,6 @@ fn vmess_server_tasks(
         } else {
             None
         };
-        let _ = alter;
         let mut counter: u16 = 0;
         let mut length_counter: u16 = 0;
         loop {
@@ -1457,6 +1523,94 @@ fn vmess_server_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_length_mode_selects_one_pair() {
+        let parts: [[u8; 16]; 4] = std::array::from_fn(|_| random_bytes(16).try_into().unwrap());
+        let request = (&parts[0], &parts[1]);
+        let response = (&parts[2], &parts[3]);
+        assert_eq!(
+            response_length_inputs(VmessLengthMode::default(), request, response),
+            response
+        );
+        assert_eq!(
+            response_length_inputs(VmessLengthMode::Legacy, request, response),
+            response
+        );
+        assert_eq!(
+            response_length_inputs(VmessLengthMode::Beta6, request, response),
+            request
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_length_rejects_first_and_later_bad_tags() {
+        for kind in [AeadKind::Aes, AeadKind::ChaCha] {
+            for mode in [VmessLengthMode::Legacy, VmessLengthMode::Beta6] {
+                for bad_chunk in [0, 1] {
+                    for padding in [0, OPT_GLOBAL_PADDING] {
+                        let parts: [[u8; 16]; 4] =
+                            std::array::from_fn(|_| random_bytes(16).try_into().unwrap());
+                        let (body_key, body_nonce) = (&parts[2], &parts[3]);
+                        let (key, nonce) = response_length_inputs(
+                            mode,
+                            (&parts[0], &parts[1]),
+                            (body_key, body_nonce),
+                        );
+                        let option =
+                            OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_AUTH_LENGTH | padding;
+                        let (mut peer, wire) = tokio::io::duplex(4096);
+                        let wire: BoxStream = Box::pin(wire);
+                        let (mut rd, _) = tokio::io::split(wire);
+                        let mut write_shake = Some(Shake::new(body_nonce));
+                        let mut read_shake = Some(Shake::new(body_nonce));
+                        let (mut sent, mut read) = (0, 0);
+                        for i in 0..=bad_chunk {
+                            let data = random_bytes(31);
+                            let ct = aead_encrypt(&kind, body_key, body_nonce, i, &data);
+                            let mut frame = frame_chunk(
+                                &kind,
+                                key,
+                                nonce,
+                                option,
+                                &mut write_shake,
+                                &mut sent,
+                                ct,
+                            );
+                            assert_eq!(sent, i + 1);
+                            if i == bad_chunk {
+                                frame[17] ^= 1;
+                            }
+                            peer.write_all(&frame).await.unwrap();
+                            if i == bad_chunk {
+                                peer.shutdown().await.unwrap();
+                            }
+                            let result = read_chunk(
+                                &mut rd,
+                                &kind,
+                                key,
+                                nonce,
+                                option,
+                                &mut read_shake,
+                                &mut read,
+                            )
+                            .await;
+                            if i == bad_chunk {
+                                assert!(result.is_none());
+                                assert_eq!(read, i);
+                            } else {
+                                assert_eq!(read, i + 1);
+                                let pt =
+                                    aead_decrypt(&kind, body_key, body_nonce, i, &result.unwrap())
+                                        .unwrap();
+                                assert_eq!(pt, data);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Model a TLS writer that has accepted the last frame but has not
     // pushed it to the peer. Neither side gets another message or EOF

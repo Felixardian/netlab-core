@@ -25,6 +25,21 @@
 use crate::{invalid, ConfigError};
 use serde_json::{Map, Value};
 
+/// Only omission selects the default. An explicit invalid policy must fail closed.
+pub(crate) fn vmess_length_mode(
+    obj: &Map<String, Value>,
+) -> Result<common::VmessLengthMode, ConfigError> {
+    use common::VmessLengthMode;
+    match obj.get("authenticated_length_mode") {
+        None => Ok(VmessLengthMode::default()),
+        Some(Value::String(s)) if s == "legacy" => Ok(VmessLengthMode::Legacy),
+        Some(Value::String(s)) if s == "beta.6" => Ok(VmessLengthMode::Beta6),
+        _ => Err(invalid(
+            "vmess: authenticated_length_mode must be legacy or beta.6",
+        )),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Str,
@@ -171,6 +186,7 @@ fn inbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
             ("transport", Obj),
         ],
         "vmess" => &[
+            ("authenticated_length_mode", Str),
             ("users", ArrObj),
             ("tls", Obj),
             ("multiplex", Obj),
@@ -425,6 +441,7 @@ fn outbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
                 ("alter_id", Int),
                 ("global_padding", Bool),
                 ("authenticated_length", Bool),
+                ("authenticated_length_mode", Str),
                 ("network", StrList),
                 ("tls", Obj),
                 ("packet_encoding", Str),
@@ -1308,5 +1325,54 @@ pub(crate) fn merge_problems<T>(
     match result {
         Ok(_) => Err(invalid(problems.join("; "))),
         Err(e) => Err(invalid(format!("{e}; {}", problems.join("; ")))),
+    }
+}
+
+#[cfg(test)]
+mod vmess_length_mode_tests {
+    use super::*;
+    use common::VmessLengthMode;
+    use serde_json::json;
+
+    #[test]
+    fn vmess_length_mode_is_per_endpoint_and_strict() {
+        let mut obj = Map::new();
+        assert_eq!(vmess_length_mode(&obj).unwrap(), VmessLengthMode::Legacy);
+        for (name, mode) in [
+            ("legacy", VmessLengthMode::Legacy),
+            ("beta.6", VmessLengthMode::Beta6),
+        ] {
+            obj.insert("authenticated_length_mode".into(), json!(name));
+            assert_eq!(vmess_length_mode(&obj).unwrap(), mode);
+            for inbound in [true, false] {
+                assert!(validate_inout(&obj, "vmess", inbound).1.is_empty());
+            }
+        }
+        for invalid in [
+            json!(""),
+            json!("auto"),
+            json!("beta6"),
+            json!("Legacy"),
+            json!(null),
+            json!(false),
+            json!(1),
+            json!([]),
+            json!({}),
+        ] {
+            obj.insert("authenticated_length_mode".into(), invalid);
+            assert!(vmess_length_mode(&obj).is_err());
+        }
+    }
+
+    #[test]
+    fn vmess_length_mode_type_errors_are_collected() {
+        for inbound in [true, false] {
+            let obj = json!({"authenticated_length_mode": true, "tls": 1});
+            let (_, problems) = validate_inout(obj.as_object().unwrap(), "vmess", inbound);
+            assert!(problems
+                .iter()
+                .any(|s| s.contains("authenticated_length_mode")));
+            assert!(problems.iter().any(|s| s.contains("tls")));
+        }
     }
 }

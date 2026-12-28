@@ -306,6 +306,7 @@ impl Engine {
                     .await
                 }
                 InboundKind::Vmess {
+                    authenticated_length_mode,
                     users,
                     tls,
                     transport,
@@ -317,6 +318,7 @@ impl Engine {
                         &["h2", "http/1.1"],
                     )
                     .await?;
+                    let authenticated_length_mode = *authenticated_length_mode;
                     let users = users.clone();
                     let scope = tag.clone();
                     server::accept_transport_handler(
@@ -336,13 +338,14 @@ impl Engine {
                                     }
                                     None => source,
                                 };
-                                let _ = server::handle_vmess(
+                                let _ = server::handle_vmess_with_mode(
                                     engine,
                                     stream,
                                     &tag,
                                     source,
                                     &users,
                                     udp_timeout,
+                                    authenticated_length_mode,
                                 )
                                 .await;
                             })

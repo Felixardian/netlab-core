@@ -176,6 +176,16 @@ impl OutboundKind {
     }
 }
 
+/// Local VMess endpoint policy. This is not a request bit or a negotiated value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VmessLengthMode {
+    /// Existing deployments authenticate response lengths with response parameters.
+    #[default]
+    Legacy,
+    /// sing-vmess at sing-box 1.15.0-beta.6 uses request parameters in both directions.
+    Beta6,
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum OutboundKind {
@@ -260,6 +270,7 @@ pub enum OutboundKind {
         alter_id: i64,
         global_padding: bool,
         authenticated_length: bool,
+        authenticated_length_mode: VmessLengthMode,
         /// option/vmess.go packet_encoding: ""/absent = plain
         /// CommandUDP chunk packets, packetaddr, xudp
         /// (protocol/vmess/outbound.go NewOutbound switch).
@@ -1346,6 +1357,7 @@ pub enum InboundKind {
     },
     Vmess {
         listen: ListenOptions,
+        authenticated_length_mode: VmessLengthMode,
         users: Vec<NamedUser>,
         tls: Option<InboundTlsConfig>,
         transport: Option<Transport>,
