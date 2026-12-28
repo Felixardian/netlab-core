@@ -1244,6 +1244,88 @@ async fn dns_group_https_member_recovers_from_dead_pooled_connection() {
     );
 }
 
+#[tokio::test]
+async fn dns_doh_h2_slow_stream_keeps_deadline_and_reset_still_retries() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+    )
+    .unwrap();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        for connection in 1..=2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let mut h2 = h2::server::handshake(tls).await.unwrap();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                while let Some(Ok((request, mut reply))) = h2.accept().await {
+                    let mut body = request.into_body();
+                    let mut wire = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        wire.extend_from_slice(&chunk.unwrap());
+                    }
+                    let query = Message::decode(&wire).unwrap();
+                    let name = query.questions[0].name.trim_end_matches('.');
+                    seen.send((connection, name.to_owned())).unwrap();
+                    if name == "reset.test" && connection == 1 {
+                        reply.send_reset(h2::Reason::CANCEL);
+                        continue;
+                    }
+                    let mut answer = query.response_to(0);
+                    answer
+                        .answers
+                        .push(Record::a(name, 60, Ipv4Addr::LOCALHOST));
+                    let slow = name == "slow.test";
+                    tokio::spawn(async move {
+                        if slow {
+                            tokio::time::sleep(std::time::Duration::from_millis(255)).await;
+                        }
+                        let response = http::Response::builder()
+                            .header("content-type", "application/dns-message")
+                            .body(())
+                            .unwrap();
+                        if let Ok(mut stream) = reply.send_response(response, false) {
+                            let _ = stream.send_data(bytes::Bytes::from(answer.encode()), true);
+                        }
+                    });
+                }
+            });
+        }
+    });
+    let config = serde_json::json!({
+        "dns": {"servers":[{"type":"https","tag":"up","server":"127.0.0.1",
+            "server_port":port,"tls":{"server_name":"localhost","certificate":[cert.cert.pem()]}}],
+            "final":"up","timeout":"400ms"},
+        "outbounds":[{"type":"direct","tag":"direct"}]
+    });
+    let engine = Arc::new(Engine::new(option::parse(&config.to_string()).unwrap()));
+    for (id, name) in [(1, "prime.test"), (2, "slow.test"), (3, "reset.test")] {
+        let result = engine
+            .dns_exchange(&Message::query(id, name, TYPE_A), "in")
+            .await
+            .unwrap();
+        assert_eq!(result.answers.len(), 1, "{name}");
+        assert_eq!(requests.try_recv().unwrap(), (1, name.to_owned()));
+        if name == "reset.test" {
+            assert_eq!(requests.try_recv().unwrap(), (2, name.to_owned()));
+        }
+        assert!(requests.try_recv().is_err(), "unexpected replay of {name}");
+    }
+    server.await.unwrap();
+}
+
 // Hold one real HTTP CONNECT open while another DoH exchange queues
 // for the same pool key. Distinct names bypass DNS cache coalescing.
 async fn doh_gate_fixture() -> (Arc<Engine>, TcpListener) {

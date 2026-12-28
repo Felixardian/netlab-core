@@ -142,19 +142,11 @@ impl DnsRouter {
                 .acquire_doh(&pool_key, remote, ctx, attempt > 0, exclude_h2)
                 .await?;
             let from_pool = acquired.is_from_pool();
-            // A pooled connection may be silently dead (detour
-            // session rotated / NAT rebinding / network switch
-            // while idle): the write is buffered and the read
-            // stalls. Bound the pooled attempt well inside the
-            // exchange deadline so the fresh-connection retry
-            // below still has time to dial; without the cap the
-            // pooled attempt consumed the whole deadline and
-            // the retry never ran, so a group member with a
-            // working detour still lost to a dead sibling.
-            // A healthy pooled response is one round trip, far
-            // under the cap; a slower one is abandoned for a
-            // fresh dial, which the remaining budget covers.
-            let pooled_deadline = if from_pool {
+            // Keep the early retry window for an idle HTTP/1.1 socket
+            // that silently died. A slow stream on a shared HTTP/2
+            // connection is not evidence of a dead socket. As in beta.6
+            // dns/transport/https.go, use the original exchange deadline.
+            let pooled_deadline = if from_pool && matches!(acquired, DohAcquired::H1 { .. }) {
                 let remaining = self.ctx_remaining(ctx);
                 Some(tokio::time::Instant::now() + (remaining / 2).min(Duration::from_secs(2)))
             } else {
@@ -272,9 +264,11 @@ impl DnsRouter {
                             evicted = true;
                         }
                     }
+                    // An H2 deadline already consumed the exchange budget.
+                    // Still retry a pooled stream that failed early (e.g. reset).
                     if from_pool
                         && attempt == 0
-                        && (evicted || matches!(acquired, DohAcquired::H1 { .. }))
+                        && ((evicted && !is_timeout) || matches!(acquired, DohAcquired::H1 { .. }))
                     {
                         // A pooled h1 connection that stalls
                         // (not a clean idle close) means the
