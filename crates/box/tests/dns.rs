@@ -1699,7 +1699,7 @@ async fn batch73_h2_server(
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        for id in 1.. {
+        for id in 1..=usize::MAX {
             let (stream, _) = listener.accept().await.unwrap();
             let acceptor = acceptor.clone();
             let tx = tx.clone();
