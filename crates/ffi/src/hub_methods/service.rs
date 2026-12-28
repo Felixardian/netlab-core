@@ -59,6 +59,14 @@ pub(super) fn service_refresh_platform_state(params: &Value, ctx: &CallCtx) -> H
     finish_void(code, err)
 }
 
+pub(super) fn service_reset_network(params: &Value, ctx: &CallCtx) -> HubResult {
+    let (service, _guard) = resolve_service(params, ctx)?;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: args converted above; out/err are local slots.
+    let code = unsafe { impl_reset_network(service, &mut err) };
+    finish_void(code, err)
+}
+
 pub(super) fn service_reload(params: &Value, ctx: &CallCtx) -> HubResult {
     let (service, _guard) = resolve_service(params, ctx)?;
     let config = p_cstring(params, "config")?;

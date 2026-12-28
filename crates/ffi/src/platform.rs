@@ -51,6 +51,8 @@ pub(crate) struct ServiceInner {
     /// tag. Start uses these instead of the open_tun
     /// callback for the named tag (the host already applied
     /// the TunOptions when it created the descriptor).
+    /// Single-use: start consumes the map and stop clears
+    /// whatever remains; the host re-adopts per start.
     #[cfg(unix)]
     pub(crate) adopted_tun_fds: HashMap<String, Arc<std::os::fd::OwnedFd>>,
     /// In-flight `with_running_engine` operations (urltest,
@@ -215,8 +217,12 @@ pub(crate) struct CallbackTunPlatform {
     pub(crate) host_gate: Option<Arc<HostGate>>,
     /// Descriptors adopted via `tun.adoptFd`, by inbound tag;
     /// these win over the open_tun callback for their tag.
+    /// Single-use: open removes the tag, so a TUN reopen
+    /// within one start (or any later start, which gets a
+    /// fresh platform) can never dup a descriptor the
+    /// host may already have closed.
     #[cfg(unix)]
-    pub(crate) adopted_tun_fds: HashMap<String, Arc<std::os::fd::OwnedFd>>,
+    pub(crate) adopted_tun_fds: Mutex<HashMap<String, Arc<std::os::fd::OwnedFd>>>,
 }
 
 /// Effective TUN DNS server addresses (libbox
@@ -338,11 +344,18 @@ impl TunPlatform for CallbackTunPlatform {
             }
         }
         #[cfg(unix)]
-        if let Some(fd) = self.adopted_tun_fds.get(tag) {
+        if let Some(fd) = self
+            .adopted_tun_fds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tag)
+        {
             use std::os::fd::AsRawFd;
-            // packet_channel_from_fd dups, so the adopted
-            // descriptor stays owned by the service and can
-            // serve the next start too.
+            // Single-use: packet_channel_from_fd dups for
+            // the TUN pumps, and the adopted descriptor
+            // itself drops here. Reusing it at the next
+            // start dup'd a dead fd after the host closed
+            // its side on stop/revoke.
             return tunnel::tun_shell::packet_channel_from_fd(fd.as_raw_fd());
         }
         let open_tun = self.callbacks.open_tun.ok_or_else(|| {
@@ -377,6 +390,44 @@ impl TunPlatform for CallbackTunPlatform {
 #[cfg(test)]
 mod running_ops_tests {
     use super::*;
+
+    /// Adopted TUN descriptors are single-use: the first
+    /// open consumes the tag, a second open falls through
+    /// to the host callback instead of dup'ing the same
+    /// (possibly already closed) descriptor again.
+    #[cfg(unix)]
+    #[test]
+    fn adopted_tun_fd_is_single_use() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let mut adopted = HashMap::new();
+        adopted.insert(
+            "tun-in".to_string(),
+            Arc::new(std::os::fd::OwnedFd::from(file)),
+        );
+        let platform = CallbackTunPlatform {
+            callbacks: SbPlatformCallbacks::default(),
+            host_gate: None,
+            adopted_tun_fds: Mutex::new(adopted),
+        };
+        let options = TunOptions::default();
+        let channel = platform
+            .open_tun("tun-in", &options)
+            .expect("first open consumes the adopted fd");
+        drop(channel);
+        assert!(
+            platform.adopted_tun_fds.lock().unwrap().is_empty(),
+            "adopted fd removed on open"
+        );
+        let error = platform
+            .open_tun("tun-in", &options)
+            .err()
+            .expect("second open must not reuse the adopted fd")
+            .to_string();
+        assert!(
+            error.contains("open_tun callback"),
+            "second open falls through to the host callback: {error}"
+        );
+    }
 
     #[test]
     fn gate_refuses_new_ops_and_drains() {

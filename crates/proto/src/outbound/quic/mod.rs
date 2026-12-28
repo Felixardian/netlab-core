@@ -129,6 +129,27 @@ impl QuicCache {
 }
 
 impl QuicCache {
+    /// InterfaceUpdated (network switch): evict and
+    /// close the cached connection — its UDP socket is
+    /// pinned to the old network (no migration), so new
+    /// streams/datagrams on it blackhole. UDP session
+    /// registrations belong to that connection and go
+    /// with it. Sync and best-effort on the established
+    /// lock (held across an in-flight dial); the engine
+    /// also orphans this cache on reset (map drain), so
+    /// a contended lock cannot make a later dial reuse
+    /// the connection. The cached TLS config is not
+    /// network-pinned and stays.
+    pub fn reset_network(&self) {
+        if let Ok(mut guard) = self.established.try_lock() {
+            if let Some(established) = guard.take() {
+                established.conn.close(0u32.into(), b"network switch");
+            }
+        }
+        self.udp_sessions.lock().unwrap().clear();
+        *self.hy2_udp_enabled.lock().unwrap() = false;
+    }
+
     fn evict(&self, conn: &quinn::Connection) {
         if let Ok(mut guard) = self.established.try_lock() {
             if guard

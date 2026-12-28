@@ -49,6 +49,7 @@ pub(super) fn allowed_params(method: &str) -> Option<&'static [&'static str]> {
         "service.refreshProvider" => &["service", "tag"],
         "service.refreshRuleSet" => &["service", "tag"],
         "service.reload" => &["service", "config"],
+        "service.resetNetwork" => &["service"],
         "service.ruleSets" => &["service"],
         "service.selectOutbound" => &["service", "group", "member"],
         "service.sendNotification" => &[

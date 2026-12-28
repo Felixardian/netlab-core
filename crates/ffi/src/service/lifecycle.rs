@@ -16,6 +16,47 @@ use crate::*;
 /// only the owner clears globals on stop/failure (E19).
 static ACTIVE_SERVICE: Mutex<Option<usize>> = Mutex::new(None);
 
+/// The running engine, weakly held, for host events
+/// that must not take the service lock
+/// (`service.setVpnLifecycle` revoked -> ResetNetwork:
+/// the host may report it while start/stop holds the
+/// lock, and the service handle may be null). Set on
+/// start success, cleared at stop/rollback entry so a
+/// revoked report during teardown cannot reset an
+/// engine that is going away.
+static ACTIVE_ENGINE: Mutex<Option<std::sync::Weak<Engine>>> = Mutex::new(None);
+
+pub(crate) fn register_active_engine(engine: &Arc<Engine>) {
+    *ACTIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(engine));
+}
+
+pub(crate) fn clear_active_engine(engine: Option<&Arc<Engine>>) {
+    let mut slot = ACTIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let ours = match (&*slot, engine) {
+        (Some(weak), Some(engine)) => weak
+            .upgrade()
+            .is_some_and(|active| Arc::ptr_eq(&active, engine)),
+        (Some(weak), None) => weak.upgrade().is_none(),
+        (None, _) => false,
+    };
+    if ours {
+        *slot = None;
+    }
+}
+
+/// ResetNetwork on the running engine, if any. Takes
+/// no service lock; safe from host lifecycle callbacks.
+pub(crate) fn reset_active_engine_network() {
+    let engine = ACTIVE_ENGINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|weak| weak.upgrade());
+    if let Some(engine) = engine {
+        engine.reset_network();
+    }
+}
+
 impl ServiceInner {
     pub(super) fn claim_globals(&mut self) {
         *ACTIVE_SERVICE.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -89,6 +130,7 @@ impl ServiceInner {
     /// from a clean slate. Idempotent over the engine-
     /// start teardown, which already did most of this.
     pub(super) fn rollback_failed_start(&mut self) {
+        clear_active_engine(self.engine.as_ref());
         self.running_ops.close();
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(Duration::from_secs(2));
@@ -111,6 +153,9 @@ impl ServiceInner {
         self.listen_addrs.clear();
         self.tun_handles.clear();
         self.started_at = None;
+        // Network environment stays: it was just refreshed
+        // for this attempt and a retry re-derives/overwrites
+        // it; only stop clears it (see stop()).
         self.engine = None;
         self.engine_preview = false;
         if let Some(gate) = &self.host_gate {
@@ -178,11 +223,17 @@ impl ServiceInner {
             },
         );
         self.refresh_platform_state_locked(&engine);
+        // Adopted TUN descriptors are single-use: this
+        // start consumes them (the platform removes each
+        // tag on open), so a later start can never dup a
+        // descriptor the host already closed after the
+        // previous stop/revoke. The host re-adopts (or
+        // answers open_tun) for every start.
         let platform: Arc<dyn adapter::TunPlatform> = Arc::new(CallbackTunPlatform {
             callbacks: self.callbacks,
             host_gate: self.host_gate.clone(),
             #[cfg(unix)]
-            adopted_tun_fds: self.adopted_tun_fds.clone(),
+            adopted_tun_fds: Mutex::new(std::mem::take(&mut self.adopted_tun_fds)),
         });
         let start_stage = std::time::Instant::now();
         let result = runtime.block_on(engine.start_with_platform(Some(platform)));
@@ -201,6 +252,7 @@ impl ServiceInner {
                 self.tun_handles = tun_handles;
                 self.runtime = Some(runtime);
                 self.started_at = Some(unix_now());
+                register_active_engine(&engine);
                 Ok(())
             }
             Err(error) => {
@@ -290,6 +342,9 @@ impl ServiceInner {
     /// call into the host/session, and the caller surfaces
     /// it instead of silently ignoring the timeout (E7).
     pub(crate) fn stop(&mut self) -> Vec<String> {
+        // A revoked report during teardown must not reset
+        // the engine that is going away.
+        clear_active_engine(self.engine.as_ref());
         let mut timeouts: Vec<String> = Vec::new();
         // E6: close the with_running_engine gate immediately so
         // no new operation starts, but do NOT wait for in-flight
@@ -493,11 +548,20 @@ impl ServiceInner {
             ::platform::set_bind_interface(None);
             ::platform::set_default_mark(0);
             ::platform::set_default_interface(::platform::DefaultInterface::default());
+            ::platform::set_host_interfaces(Vec::new());
         }
         self.release_globals();
         self.restore_cwd();
         self.listen_addrs.clear();
         self.started_at = None;
+        // Network state belongs to the run that just
+        // ended: the next start re-derives it (refresh at
+        // start / host pushes) instead of matching rules
+        // against the previous network, and adopted TUN
+        // descriptors never survive into a later start.
+        self.host_environment.clear_network_fields();
+        #[cfg(unix)]
+        self.adopted_tun_fds.clear();
         if let Some(engine) = &self.engine {
             engine.logger().log_tagged(
                 common::LogLevel::Info,
@@ -848,5 +912,175 @@ mod lifecycle_tests {
             impl_free_string(err);
             impl_service_destroy(service);
         }
+    }
+
+    /// Network-switch entrances share one ResetNetwork
+    /// matrix: type (canonicalized) / SSID / expensive
+    /// changes reset while running, identical re-pushes
+    /// and non-network fields do not; index -1 clears
+    /// the identity; explicit resetNetwork always
+    /// resets; stop clears network fields + adopted fds.
+    #[test]
+    fn network_switch_trigger_matrix_and_stop_clearing() {
+        let service = started_service(SbPlatformCallbacks::default());
+        // SAFETY: service from create, not yet destroyed.
+        let engine = unsafe { &*service }
+            .inner
+            .lock()
+            .unwrap()
+            .engine
+            .clone()
+            .expect("engine installed");
+        let resets = |engine: &Arc<Engine>| {
+            engine
+                .logger()
+                .entries()
+                .iter()
+                .filter(|entry| entry.message.contains("reset network"))
+                .count()
+        };
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let push_env = |json: &str, err: &mut *mut c_char| {
+            let text = CString::new(json).unwrap();
+            // SAFETY: service/text/err valid for the call.
+            assert_eq!(
+                unsafe { impl_update_host_environment(service, text.as_ptr(), err) },
+                SBFFI_OK,
+                "push {json}"
+            );
+        };
+        let baseline = resets(&engine);
+
+        // Host vocabulary canonicalizes and resets.
+        push_env(r#"{"network_type":"Wi-Fi"}"#, &mut err);
+        assert_eq!(resets(&engine), baseline + 1, "type change resets");
+        // SAFETY: service from create, not yet destroyed.
+        let env = unsafe { &*service }
+            .inner
+            .lock()
+            .unwrap()
+            .host_environment
+            .clone();
+        assert_eq!(env.network_type.as_deref(), Some("wifi"));
+        // Identical re-push (either spelling) does not.
+        push_env(r#"{"network_type":"wifi"}"#, &mut err);
+        assert_eq!(resets(&engine), baseline + 1, "same type, no reset");
+        // SSID change (same-name network switch) resets.
+        push_env(r#"{"wifi_ssid":"home"}"#, &mut err);
+        assert_eq!(resets(&engine), baseline + 2, "ssid change resets");
+        // Expensive flip resets.
+        push_env(r#"{"network_is_expensive":true}"#, &mut err);
+        assert_eq!(resets(&engine), baseline + 3, "expensive flip resets");
+        // Non-network field does not.
+        push_env(r#"{"process_name":"app"}"#, &mut err);
+        assert_eq!(resets(&engine), baseline + 3, "process name, no reset");
+
+        // Default-interface push: identical repeat is
+        // quiet, expensive flip and index -1 reset.
+        let name = CString::new("wlan0").unwrap();
+        // SAFETY: service/name/err valid for the call.
+        assert_eq!(
+            unsafe { impl_update_default_interface(service, name.as_ptr(), 3, 0, 1, 0, &mut err) },
+            SBFFI_OK
+        );
+        let after_interface = resets(&engine);
+        // SAFETY: service/name/err valid for the call.
+        assert_eq!(
+            unsafe { impl_update_default_interface(service, name.as_ptr(), 3, 0, 1, 0, &mut err) },
+            SBFFI_OK
+        );
+        assert_eq!(
+            resets(&engine),
+            after_interface,
+            "identical interface, no reset"
+        );
+        // SAFETY: service/name/err valid for the call.
+        assert_eq!(
+            unsafe { impl_update_default_interface(service, name.as_ptr(), 3, 0, 0, 0, &mut err) },
+            SBFFI_OK
+        );
+        assert_eq!(
+            resets(&engine),
+            after_interface + 1,
+            "same interface expensive flip resets"
+        );
+        // index -1: no default network, identity cleared.
+        // SAFETY: service/name/err valid for the call.
+        assert_eq!(
+            unsafe { impl_update_default_interface(service, name.as_ptr(), -1, 0, 0, 0, &mut err) },
+            SBFFI_OK
+        );
+        assert_eq!(resets(&engine), after_interface + 2, "network loss resets");
+        // SAFETY: service from create, not yet destroyed.
+        let env = unsafe { &*service }
+            .inner
+            .lock()
+            .unwrap()
+            .host_environment
+            .clone();
+        assert!(env.network_type.is_none(), "index -1 clears network_type");
+        assert!(env.network_is_expensive.is_none());
+
+        // Explicit resetNetwork always resets while running.
+        // SAFETY: service/err valid for the call.
+        assert_eq!(unsafe { impl_reset_network(service, &mut err) }, SBFFI_OK);
+        assert_eq!(resets(&engine), after_interface + 3, "explicit reset");
+
+        // Revoked lifecycle: accepted with a null service
+        // (no service lock), state recorded. The reset
+        // itself rides the active-engine registry.
+        register_active_engine(&engine);
+        reset_active_engine_network();
+        assert_eq!(
+            resets(&engine),
+            after_interface + 4,
+            "active-engine reset reaches the running engine"
+        );
+        // SAFETY: err valid; service may be null by contract.
+        assert_eq!(
+            unsafe { impl_set_vpn_lifecycle(std::ptr::null_mut(), 5, 1, &mut err) },
+            SBFFI_OK
+        );
+        assert_eq!(
+            ::platform::vpn_lifecycle().lifecycle,
+            ::platform::VpnLifecycle::Revoked
+        );
+        // Restore the process-wide lifecycle for other tests.
+        // SAFETY: err valid; service may be null by contract.
+        assert_eq!(
+            unsafe { impl_set_vpn_lifecycle(std::ptr::null_mut(), 0, 0, &mut err) },
+            SBFFI_OK
+        );
+
+        // Stop clears network fields + adopted fds, keeps
+        // identity fields.
+        #[cfg(unix)]
+        {
+            let file = std::fs::File::open("/dev/null").unwrap();
+            // SAFETY: service from create, not yet destroyed.
+            unsafe { &*service }
+                .inner
+                .lock()
+                .unwrap()
+                .adopted_tun_fds
+                .insert("tun-in".into(), Arc::new(std::os::fd::OwnedFd::from(file)));
+        }
+        // SAFETY: service/err valid for the call.
+        assert_eq!(unsafe { impl_service_stop(service, &mut err) }, SBFFI_OK);
+        // SAFETY: service from create, not yet destroyed.
+        let inner = unsafe { &*service }.inner.lock().unwrap();
+        assert!(inner.host_environment.network_type.is_none());
+        assert!(inner.host_environment.wifi_ssid.is_none());
+        assert!(inner.host_environment.network_is_expensive.is_none());
+        assert_eq!(
+            inner.host_environment.process_name.as_deref(),
+            Some("app"),
+            "identity fields survive stop"
+        );
+        #[cfg(unix)]
+        assert!(inner.adopted_tun_fds.is_empty(), "stop clears adopted fds");
+        drop(inner);
+        // SAFETY: service destroyed once.
+        unsafe { impl_service_destroy(service) };
     }
 }

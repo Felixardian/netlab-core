@@ -16,15 +16,121 @@ impl Engine {
     /// connections die instead of riding the old network),
     /// InterfaceUpdated (idle pooled http transports close,
     /// DNS transports reset — DoH pool and cached
-    /// network-environment hash), then
+    /// network-environment hash, and every pooled outbound
+    /// session pool resets), then
     /// outbound.CheckOutbounds(true) (urltest groups
     /// force-recheck on the new network). Driven by host
     /// interface-update callbacks.
+    ///
+    /// The outbound session pools (anytls/mux/v2ray/ssh/
+    /// snell/naive/quic) are drained from the cache map
+    /// and reset: draining orphans each client, so a
+    /// session released late by a dying stream pools into
+    /// a client no new dial can reach, and the next dial
+    /// builds a fresh client/session on the new network
+    /// instead of reusing one pinned to the old network
+    /// (the blackhole this fixes). Tailcat clients keep
+    /// their identity and only close their node.
+    /// WireGuard/tailscale endpoints have no rebind/reset
+    /// entry point yet (recorded deviation): their
+    /// sockets stay and rely on roaming/re-handshake.
+    /// Tor clients and VLESS encryption/decryption state
+    /// are not network-pinned sockets and stay.
     pub fn reset_network(&self) {
+        self.log_tagged(
+            common::LogLevel::Info,
+            "route",
+            "reset network: closing connections and pooled sessions".to_string(),
+        );
         self.close_all_connections();
         http_client::close_idle_transports(&self.http_client);
         self.dns.dns_state.reset_network();
+        self.reset_proto_pools();
         self.group.check_outbounds_force();
+    }
+
+    fn reset_proto_pools(&self) {
+        let cache = &self.proto_cache;
+        for client in cache
+            .anytls_clients
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, client)| client)
+            .collect::<Vec<_>>()
+        {
+            client.reset_network();
+        }
+        for client in cache
+            .mux_clients
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, client)| client)
+            .collect::<Vec<_>>()
+        {
+            client.reset_network();
+        }
+        for pool in cache
+            .v2ray_pools
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, pool)| pool)
+            .collect::<Vec<_>>()
+        {
+            pool.reset_network();
+        }
+        for client in cache
+            .ssh_clients
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, client)| client)
+            .collect::<Vec<_>>()
+        {
+            client.reset_network();
+        }
+        for client in cache
+            .snell_clients
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, client)| client)
+            .collect::<Vec<_>>()
+        {
+            client.reset_network();
+        }
+        for client in cache
+            .naive_clients
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, client)| client)
+            .collect::<Vec<_>>()
+        {
+            client.reset_network();
+        }
+        for client in cache
+            .quic_clients
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, client)| client)
+            .collect::<Vec<_>>()
+        {
+            client.reset_network();
+        }
+        for client in cache
+            .tailcat_clients
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            client.reset_network();
+        }
     }
 
     pub(crate) fn resolve_http_client(
@@ -213,6 +319,100 @@ impl adapter::HttpClientContext for Engine {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_network_drains_proto_session_pools() {
+        // Network switch: every pooled outbound session
+        // client is orphaned (map drained) so the next
+        // dial rebuilds on the new network instead of
+        // reusing a session pinned to the old one.
+        let engine = crate::Engine::new(
+            option::parse(r#"{"outbounds":[{"type":"direct","tag":"d"}]}"#).unwrap(),
+        );
+        let cache = &engine.proto_cache;
+        cache.anytls_clients.lock().unwrap().insert(
+            "a".into(),
+            Arc::new(anytls::AnyTlsClient::new(anytls::AnyTlsParams {
+                password: "x".into(),
+                client_metadata: String::new(),
+                idle_check_interval: std::time::Duration::ZERO,
+                idle_timeout: std::time::Duration::ZERO,
+                min_idle_session: 0,
+                disable_reuse: false,
+            })),
+        );
+        cache.mux_clients.lock().unwrap().insert(
+            "m".into(),
+            Arc::new(transport::mux::MuxClient::new(
+                common::MultiplexOptions::default(),
+            )),
+        );
+        cache
+            .v2ray_pools
+            .lock()
+            .unwrap()
+            .insert("v".into(), Arc::new(transport::stream::V2rayPool::new()));
+        cache.ssh_clients.lock().unwrap().insert(
+            "s".into(),
+            Arc::new(ssh::SshClient::new(ssh::SshParams {
+                user: String::new(),
+                password: String::new(),
+                private_key: Vec::new(),
+                private_key_path: String::new(),
+                private_key_passphrase: String::new(),
+                host_key: Vec::new(),
+                host_key_algorithms: Vec::new(),
+                client_version: String::new(),
+                cipher: Vec::new(),
+                mac: Vec::new(),
+                kex_algorithm: Vec::new(),
+            })),
+        );
+        cache.snell_clients.lock().unwrap().insert(
+            "n".into(),
+            Arc::new(snell::SnellClient::new(snell::SnellParams {
+                version: 4,
+                psk: "x".into(),
+                userkey: String::new(),
+                reuse: true,
+                obfs_mode: String::new(),
+                obfs_host: String::new(),
+                mode: String::new(),
+                quic_proxy_mode: false,
+                server_port: 443,
+            })),
+        );
+        cache.naive_clients.lock().unwrap().insert(
+            "nv".into(),
+            Arc::new(naive::NaiveClient::new(naive::NaiveParams {
+                username: String::new(),
+                password: String::new(),
+                insecure_concurrency: 0,
+                extra_headers: Vec::new(),
+                stream_receive_window: None,
+                connection_receive_window: None,
+                connection_rotation_interval: None,
+                udp_over_tcp_version: 0,
+            })),
+        );
+        cache
+            .quic_clients
+            .lock()
+            .unwrap()
+            .insert("q".into(), Arc::new(quic::QuicCache::new()));
+
+        engine.reset_network();
+
+        assert!(cache.anytls_clients.lock().unwrap().is_empty());
+        assert!(cache.mux_clients.lock().unwrap().is_empty());
+        assert!(cache.v2ray_pools.lock().unwrap().is_empty());
+        assert!(cache.ssh_clients.lock().unwrap().is_empty());
+        assert!(cache.snell_clients.lock().unwrap().is_empty());
+        assert!(cache.naive_clients.lock().unwrap().is_empty());
+        assert!(cache.quic_clients.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn referenced_http_client_validation_is_lazy() {
         // H5: a broken non-default client (dangling detour,

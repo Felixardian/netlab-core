@@ -154,6 +154,23 @@ impl SshClient {
         }
     }
 
+    /// InterfaceUpdated (network switch): drop the
+    /// shared session handle — it rides a connection
+    /// pinned to the old network, and the next dial must
+    /// reconnect/re-authenticate on the new one. Sync
+    /// and best-effort on the handle lock (held across
+    /// an in-flight connect+auth); the engine also
+    /// orphans this client on reset (map drain), so a
+    /// contended lock cannot make a later dial reuse it.
+    /// Dropping the last handle ends the russh session
+    /// task once in-flight channels close (close-all
+    /// kills those streams on reset).
+    pub fn reset_network(&self) {
+        if let Ok(mut slot) = self.handle.try_lock() {
+            *slot = None;
+        }
+    }
+
     fn parse_private_key(&self) -> Result<Option<PrivateKey>, CoreError> {
         if self.params.private_key.is_empty() && self.params.private_key_path.is_empty() {
             return Ok(None);

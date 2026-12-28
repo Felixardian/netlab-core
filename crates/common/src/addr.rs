@@ -160,6 +160,78 @@ pub struct HostEnvironment {
     pub dns_search_domains: Vec<String>,
 }
 
+/// Canonical interface-type name for route/DNS
+/// `network_type` conditions (constant/network.go
+/// InterfaceType: exactly `wifi` / `cellular` /
+/// `ethernet` / `other`, matched case-sensitively by
+/// rule_item_network_type). Host pushes arrive in host
+/// vocabulary (`Wi-Fi`, `WLAN`, `mobile`, `wired`, the
+/// libbox numeric codes as strings, ...); normalize at
+/// every host entrance so a pushed type can actually
+/// match a rule. Empty / `none` means no default
+/// network (`None`); any other unrecognized value is
+/// `other`, mirroring the interface-list derivation.
+pub fn normalize_network_type(value: &str) -> Option<String> {
+    let normalized = match value.trim().to_ascii_lowercase().as_str() {
+        "" | "none" | "null" => return None,
+        "wifi" | "wi-fi" | "wlan" | "0" => "wifi",
+        "cellular" | "cell" | "mobile" | "wwan" | "1" => "cellular",
+        "ethernet" | "wired" | "lan" | "2" => "ethernet",
+        _ => "other",
+    };
+    Some(normalized.to_string())
+}
+
+impl HostEnvironment {
+    /// Normalize the network-type fields in place (the
+    /// environment's own type and each host interface's
+    /// type) to the canonical rule-matching values.
+    pub fn normalize_network_types(&mut self) {
+        self.network_type = self
+            .network_type
+            .as_deref()
+            .and_then(normalize_network_type);
+        for (_, interface_type, _) in &mut self.host_interfaces {
+            *interface_type =
+                normalize_network_type(interface_type).unwrap_or_else(|| "other".to_string());
+        }
+    }
+
+    /// Whether the default-network identity differs:
+    /// type / wifi SSID+BSSID / expensive / constrained.
+    /// Every host entrance (default-interface push,
+    /// host-environment push, platform-state refresh)
+    /// uses this one matrix to decide ResetNetwork, so a
+    /// same-name network switch (new SSID, metered flip,
+    /// type flip under one interface name) resets pooled
+    /// sessions instead of riding the old network.
+    pub fn network_identity_changed(&self, other: &HostEnvironment) -> bool {
+        self.network_type != other.network_type
+            || self.wifi_ssid != other.wifi_ssid
+            || self.wifi_bssid != other.wifi_bssid
+            || self.network_is_expensive != other.network_is_expensive
+            || self.network_is_constrained != other.network_is_constrained
+    }
+
+    /// Drop every network-derived field (service stop):
+    /// the next start must re-derive them from the host
+    /// instead of matching rules against the previous
+    /// run's network. Process/package/user/clash-mode
+    /// identity fields are not network state and stay.
+    pub fn clear_network_fields(&mut self) {
+        self.network_type = None;
+        self.network_is_expensive = None;
+        self.network_is_constrained = None;
+        self.wifi_ssid = None;
+        self.wifi_bssid = None;
+        self.gateway_mac_addresses.clear();
+        self.interface_addresses.clear();
+        self.host_interfaces.clear();
+        self.dns_servers.clear();
+        self.dns_search_domains.clear();
+    }
+}
+
 impl Target {
     /// route/route.go matchRule records IPVersion once, even when
     /// subsequent actions replace an IP destination with a domain.
@@ -908,6 +980,82 @@ mod mac_tests {
         assert_eq!(normalize_mac_address("aa:bb:cc:dd:ee"), None);
         assert_eq!(normalize_mac_address("aa:bb:cc:dd:ee:gg"), None);
         assert_eq!(normalize_mac_address("a:b:c:d:e:f"), None);
+    }
+}
+
+#[cfg(test)]
+mod network_type_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_network_type_canonicalizes_host_vocabulary() {
+        for (input, expected) in [
+            ("wifi", Some("wifi")),
+            ("Wi-Fi", Some("wifi")),
+            (" WLAN ", Some("wifi")),
+            ("0", Some("wifi")),
+            ("CELLULAR", Some("cellular")),
+            ("mobile", Some("cellular")),
+            ("wwan", Some("cellular")),
+            ("1", Some("cellular")),
+            ("Ethernet", Some("ethernet")),
+            ("wired", Some("ethernet")),
+            ("2", Some("ethernet")),
+            ("other", Some("other")),
+            ("vpn", Some("other")),
+            ("3", Some("other")),
+            ("", None),
+            ("none", None),
+        ] {
+            assert_eq!(
+                normalize_network_type(input).as_deref(),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_identity_matrix_and_clear() {
+        let base = HostEnvironment {
+            network_type: Some("wifi".into()),
+            network_is_expensive: Some(false),
+            network_is_constrained: Some(false),
+            wifi_ssid: Some("home".into()),
+            wifi_bssid: Some("aa:bb".into()),
+            process_name: Some("app".into()),
+            ..Default::default()
+        };
+        assert!(!base.network_identity_changed(&base.clone()));
+        // Each key field alone flips the identity.
+        for mutate in [
+            |env: &mut HostEnvironment| env.network_type = Some("cellular".into()),
+            |env: &mut HostEnvironment| env.network_type = None,
+            |env: &mut HostEnvironment| env.wifi_ssid = Some("cafe".into()),
+            |env: &mut HostEnvironment| env.wifi_bssid = Some("cc:dd".into()),
+            |env: &mut HostEnvironment| env.network_is_expensive = Some(true),
+            |env: &mut HostEnvironment| env.network_is_constrained = Some(true),
+        ] {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert!(base.network_identity_changed(&changed));
+        }
+        // Non-network fields do not.
+        let mut renamed = base.clone();
+        renamed.process_name = Some("other-app".into());
+        assert!(!base.network_identity_changed(&renamed));
+
+        let mut cleared = base.clone();
+        cleared.interface_addresses = vec!["192.0.2.1".parse().unwrap()];
+        cleared.host_interfaces = vec![("wlan0".into(), "Wi-Fi".into(), Vec::new())];
+        cleared.normalize_network_types();
+        assert_eq!(cleared.host_interfaces[0].1, "wifi");
+        cleared.clear_network_fields();
+        assert!(cleared.network_type.is_none());
+        assert!(cleared.wifi_ssid.is_none());
+        assert!(cleared.interface_addresses.is_empty());
+        assert!(cleared.host_interfaces.is_empty());
+        assert_eq!(cleared.process_name.as_deref(), Some("app"));
     }
 }
 

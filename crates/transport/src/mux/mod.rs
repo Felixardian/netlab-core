@@ -145,6 +145,22 @@ impl MuxClient {
         }
     }
 
+    /// InterfaceUpdated (network switch): close every
+    /// pooled session — each rides an underlying
+    /// connection pinned to the old network. Sync and
+    /// best-effort on the pool lock (held only briefly
+    /// for selection/insertion, never across a dial);
+    /// the engine also orphans this client on reset (map
+    /// drain), so even a contended lock cannot make a
+    /// later dial reuse these sessions.
+    pub fn reset_network(&self) {
+        if let Ok(mut sessions) = self.sessions.try_lock() {
+            for session in sessions.drain(..) {
+                session.close();
+            }
+        }
+    }
+
     /// Per-session idle reaper: while the session carries
     /// streams it stays; once idle past the timeout it is
     /// removed from the pool and closed. Holds only a Weak

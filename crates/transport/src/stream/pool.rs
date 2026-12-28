@@ -98,6 +98,27 @@ impl<T: Clone> SessionPool<T> {
     }
 }
 
+impl SessionPool<V2raySession> {
+    /// InterfaceUpdated (network switch): drop the pooled
+    /// session and close its connection — it rides the old
+    /// network and would blackhole new streams. Sync and
+    /// best-effort on the pool lock (held across an
+    /// in-flight establishment dial); the engine also
+    /// orphans this pool on reset (map drain), so a
+    /// contended lock cannot make a later dial reuse it.
+    /// Dropping the last h2 `SendRequest` closes that
+    /// connection; QUIC needs the explicit close because
+    /// stream handles may still hold the connection.
+    pub fn reset_network(&self) {
+        if let Ok(mut inner) = self.inner.try_lock() {
+            // H2 sessions just drop with the taken value.
+            if let Some((_, V2raySession::Quic { connection, .. })) = inner.take() {
+                connection.close(0u32.into(), b"network switch");
+            }
+        }
+    }
+}
+
 /// Stream-open failure classification: `conn_dead` means the
 /// pooled session itself is unusable (h2/QUIC transport error
 /// before a response) and the caller should invalidate it and

@@ -88,6 +88,16 @@ impl SnellClient {
         }
     }
 
+    /// InterfaceUpdated (network switch): drop the
+    /// pooled reuse session — it rides a connection
+    /// pinned to the old network. A session still in
+    /// use returns to this client's pool on clean EOF,
+    /// but the engine orphans the client on reset (map
+    /// drain), so no later dial can take it again.
+    pub fn reset_network(&self) {
+        let _ = self.idle.lock().unwrap().take();
+    }
+
     pub(super) fn new_session(&self, stream: BoxStream) -> Result<Session, CoreError> {
         let kind = record_kind(&self.params)?;
         let stream = wrap_obfs(stream, &self.params);

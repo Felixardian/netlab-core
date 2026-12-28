@@ -277,6 +277,21 @@ impl AnyTlsClient {
         }
     }
 
+    /// InterfaceUpdated (network switch): close every
+    /// pooled idle session — each rides a connection
+    /// pinned to the old network and would blackhole the
+    /// next dial that reuses it. Busy sessions are not
+    /// pooled here; the engine orphans this client on
+    /// reset (map drain) and close-all kills their
+    /// streams, so a late release pools into a client no
+    /// dial can reach again.
+    pub fn reset_network(&self) {
+        let idle: Vec<_> = self.idle.lock().unwrap().drain(..).collect();
+        for (_, session) in idle {
+            session.close();
+        }
+    }
+
     pub fn handshake_padding(&self) -> usize {
         self.padding.lock().unwrap().handshake_padding()
     }
