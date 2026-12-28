@@ -32,6 +32,8 @@ pub struct Engine {
     /// construct; formerly each manager deep-cloned the
     /// whole Options, four resident copies).
     pub(crate) options: Arc<Options>,
+    /// Positions in options.outbounds sorted by tag, empty for small snapshots.
+    pub(crate) static_outbound_order: Box<[usize]>,
     /// Per-box context scope (box.go service registrations):
     /// this engine's certificate store + NTP TimeService.
     /// Installed as the task-local current scope around
