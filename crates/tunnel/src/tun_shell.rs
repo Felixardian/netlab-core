@@ -11,7 +11,6 @@ use common::TunOptions;
 use common::{msg, CoreError};
 use net::packet_io::{SlabPool, PACKET_BATCH_SIZE};
 use std::sync::Arc;
-use tokio::sync::mpsc;
 
 pub use crate::tun::TunStats;
 pub use common::dns_servfail;
@@ -266,25 +265,17 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                     unsafe { slot.set_len(rc as usize) };
                     // Exact-size packet for the stack; the
                     // 64 KiB read slot goes back to the pool.
-                    let mut packet = slot.to_vec();
+                    let packet = slot.to_vec();
                     slab.release(slot, false);
-                    // Backpressure without an unbounded block:
-                    // a full channel retries briefly, but stop
-                    // (guard dropped) must close read_half at
-                    // once instead of waiting for the stack to
-                    // drain a queue nobody will read.
-                    loop {
-                        match tx.try_send(packet) {
-                            Ok(()) => break,
-                            Err(mpsc::error::TrySendError::Closed(_)) => break 'outer,
-                            Err(mpsc::error::TrySendError::Full(returned)) => {
-                                if reader_closed.load(std::sync::atomic::Ordering::SeqCst) {
-                                    break 'outer;
-                                }
-                                packet = returned;
-                                std::thread::sleep(std::time::Duration::from_millis(2));
-                            }
-                        }
+                    // Backpressure is a channel state wait, matching the
+                    // Linux TUN pump. A fixed sleep here created a 2 ms
+                    // throughput hole every time the stack queue filled.
+                    // `blocking_send` wakes when capacity is available or
+                    // when the stack drops its receiver during shutdown, so
+                    // the packet is preserved without a retry loop or a
+                    // periodic latency tax.
+                    if tx.blocking_send(packet).is_err() {
+                        break 'outer;
                     }
                 }
             }
@@ -555,5 +546,18 @@ mod fd_tests {
     #[test]
     fn fd_channel_init_failure_is_error_not_disconnected_channel() {
         assert!(super::packet_channel_from_fd(-1).is_err());
+    }
+
+    #[test]
+    fn blocking_send_exits_when_tun_receiver_closes() {
+        // The fd reader uses the same bounded-channel state wait
+        // as the Linux TUN pump. A full queue must wake with an
+        // error when the stack drops its receiver, rather than
+        // leaving a thread parked during shutdown.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(vec![1]).unwrap();
+        let worker = std::thread::spawn(move || tx.blocking_send(vec![2]));
+        drop(rx);
+        assert!(worker.join().unwrap().is_err());
     }
 }
