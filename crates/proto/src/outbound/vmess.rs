@@ -203,14 +203,33 @@ enum AeadKind {
     ChaCha,
 }
 
+// Only the VMess chunk AEAD uses this backend (including authenticated
+// lengths). Header encryption and the protocol's nonce construction stay
+// independent. The existing ring dependency avoids the generic GHASH path
+// used by this build of aes-gcm on macOS arm64.
+fn aes_chunk_key(key16: &[u8]) -> ring::aead::LessSafeKey {
+    use ring::aead::{LessSafeKey, UnboundKey, AES_128_GCM};
+    LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &key16[..16]).expect("16-byte VMess AES key"))
+}
+
 fn aead_encrypt(kind: &AeadKind, key16: &[u8], nonce16: &[u8], counter: u16, pt: &[u8]) -> Vec<u8> {
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&nonce16[..12]);
     nonce[..2].copy_from_slice(&counter.to_be_bytes());
     match kind {
-        AeadKind::Aes => aes_gcm::Aes128Gcm::new(key16[..16].into())
-            .encrypt((&nonce).into(), pt)
-            .unwrap(),
+        AeadKind::Aes => {
+            use ring::aead::{Aad, Nonce};
+            let key = aes_chunk_key(key16);
+            let mut out = Vec::with_capacity(pt.len() + key.algorithm().tag_len());
+            out.extend_from_slice(pt);
+            key.seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::empty(),
+                &mut out,
+            )
+            .expect("bounded VMess chunk");
+            out
+        }
         AeadKind::ChaCha => chacha20poly1305::ChaCha20Poly1305::new((&chacha_key(key16)).into())
             .encrypt((&nonce).into(), pt)
             .unwrap(),
@@ -227,12 +246,22 @@ fn aead_decrypt(
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&nonce16[..12]);
     nonce[..2].copy_from_slice(&counter.to_be_bytes());
-    let r = match kind {
-        AeadKind::Aes => aes_gcm::Aes128Gcm::new(key16[..16].into()).decrypt((&nonce).into(), ct),
+    let failed = || msg("vmess: AEAD decrypt failed");
+    match kind {
+        AeadKind::Aes => {
+            use ring::aead::{Aad, Nonce};
+            let mut out = ct.to_vec();
+            let len = aes_chunk_key(key16)
+                .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut out)
+                .map_err(|_| failed())?
+                .len();
+            out.truncate(len);
+            Ok(out)
+        }
         AeadKind::ChaCha => chacha20poly1305::ChaCha20Poly1305::new((&chacha_key(key16)).into())
-            .decrypt((&nonce).into(), ct),
-    };
-    r.map_err(|_| msg("vmess: AEAD decrypt failed"))
+            .decrypt((&nonce).into(), ct)
+            .map_err(|_| failed()),
+    }
 }
 
 struct Shake {
@@ -536,6 +565,15 @@ pub async fn vmess_open(
                 }
             }
             if write_failed {
+                break;
+            }
+            // A buffered transport can accept a frame while its socket is
+            // blocked. Drain the last AES/TCP write before waiting for input.
+            if sec == SEC_AES
+                && command == COMMAND_TCP
+                && out_rx.is_empty()
+                && wr.flush().await.is_err()
+            {
                 break;
             }
         }
@@ -1248,6 +1286,7 @@ fn vmess_server_tasks(
     let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     // Writer: response chunks.
+    let flush_idle = sec == SEC_AES && header.command == COMMAND_TCP;
     runtime::spawn_scoped(async move {
         let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
             Some(Shake::new(&resp_nonce))
@@ -1300,6 +1339,10 @@ fn vmess_server_tasks(
                 _ => unreachable!("vmess security validated in parse_vmess_header"),
             };
             if wr.write_all(&frame).await.is_err() {
+                break;
+            }
+            // A client waiting for the tail may never issue a second request.
+            if flush_idle && out_rx.is_empty() && wr.flush().await.is_err() {
                 break;
             }
         }
@@ -1414,6 +1457,100 @@ fn vmess_server_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Model a TLS writer that has accepted the last frame but has not
+    // pushed it to the peer. Neither side gets another message or EOF
+    // to help it finish the exchange.
+    async fn buffered_aes_exchange(buffer_client: bool) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client, server): (BoxStream, BoxStream) = if buffer_client {
+            (
+                Box::pin(tokio::io::BufWriter::new(client)),
+                Box::pin(server),
+            )
+        } else {
+            (
+                Box::pin(client),
+                Box::pin(tokio::io::BufWriter::new(server)),
+            )
+        };
+        let params = VmessParams {
+            uuid: format!(
+                "{:032x}",
+                u128::from_be_bytes(random_bytes(16).try_into().unwrap())
+            ),
+            security: "aes-128-gcm".into(),
+            alter_id: 0,
+            global_padding: true,
+            authenticated_length: true,
+            tls_enabled: true,
+        };
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        let mut client = vmess_dial(client, &params, &target).await.unwrap();
+        let user = common::NamedUser {
+            uuid: params.uuid,
+            ..Default::default()
+        };
+        client.write_all(b"request").await.unwrap();
+        let VmessAccepted::Tcp { mut stream, .. } = vmess_accept(server, &[user]).await.unwrap()
+        else {
+            panic!("expected TCP");
+        };
+        let mut request = [0; 7];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"request");
+        stream.write_all(b"response").await.unwrap();
+        let mut response = [0; 8];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"response");
+    }
+
+    #[tokio::test]
+    async fn buffered_aes_request_reaches_peer_while_idle() {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            buffered_aes_exchange(true),
+        )
+        .await
+        .expect("request stalled in buffered writer");
+    }
+
+    #[tokio::test]
+    async fn buffered_aes_response_reaches_peer_while_idle() {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            buffered_aes_exchange(false),
+        )
+        .await
+        .expect("response stalled in buffered writer");
+    }
+
+    #[test]
+    fn aes_chunks_match_reference_and_reject_invalid_tags() {
+        let key = random_bytes(16);
+        let iv = random_bytes(16);
+        let reference = aes_gcm::Aes128Gcm::new(key.as_slice().into());
+        for (counter, size) in [(0u16, 0), (1, 2), (257, 15000), (u16::MAX, 16384)] {
+            let data = random_bytes(size);
+            let mut nonce = [0; 12];
+            nonce[..2].copy_from_slice(&counter.to_be_bytes());
+            nonce[2..].copy_from_slice(&iv[2..12]);
+            let expected = reference.encrypt((&nonce).into(), data.as_slice()).unwrap();
+            let mut wire = aead_encrypt(&AeadKind::Aes, &key, &iv, counter, &data);
+            assert!(wire == expected);
+            let open = |buf: &[u8]| aead_decrypt(&AeadKind::Aes, &key, &iv, counter, buf);
+            assert!(open(&expected).unwrap() == data);
+            assert!(open(&wire[..wire.len() - 1]).is_err());
+            *wire.last_mut().unwrap() ^= 1;
+            assert!(open(&wire).is_err());
+        }
+    }
 
     fn header(sec: u8, command: u8, option: u8) -> Vec<u8> {
         let mut h = vec![1u8];
