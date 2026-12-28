@@ -20,8 +20,15 @@ pub struct UdpSocketWrapper {
 
 impl UdpSocketWrapper {
     pub fn new(socket: Arc<tokio::net::UdpSocket>) -> Self {
-        let send_state =
-            quinn_udp::UdpSocketState::new(quinn_udp::UdpSockRef::from(socket.as_ref())).ok();
+        // quinn-udp batched send only on macOS (sendmsg_x).
+        // Linux/Android keep the proven UDP_SEGMENT path:
+        // routing Linux through quinn-udp broke xhttp h3
+        // echo in CI (batch60 PR #39, reproduced twice).
+        let send_state = if cfg!(target_os = "macos") {
+            quinn_udp::UdpSocketState::new(quinn_udp::UdpSockRef::from(socket.as_ref())).ok()
+        } else {
+            None
+        };
         Self {
             socket,
             recv_latch: net::CapabilityLatch::new(),
@@ -87,9 +94,14 @@ impl quinn::AsyncUdpSocket for UdpSocketWrapper {
         self.socket.local_addr()
     }
     fn max_transmit_segments(&self) -> usize {
-        self.send_state
-            .as_ref()
-            .map_or(1, quinn_udp::UdpSocketState::max_gso_segments)
+        if let Some(state) = &self.send_state {
+            return state.max_gso_segments();
+        }
+        if cfg!(any(target_os = "linux", target_os = "android")) && !net::udp_gso_latched_off() {
+            16
+        } else {
+            1
+        }
     }
 }
 
