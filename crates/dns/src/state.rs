@@ -275,6 +275,21 @@ pub struct FakeIpLeaseClock {
     pub mapping_epoch: u64,
 }
 
+impl FakeIpLeaseClock {
+    fn renewal_due(&self) -> bool {
+        match self.renewed {
+            None => true,
+            Some(renewed) => {
+                renewed.elapsed() >= Duration::from_millis(adapter::FAKEIP_LEASE_RENEW_AFTER_MS)
+            }
+        }
+    }
+
+    fn epoch_stale(&self, current: u64) -> bool {
+        self.mapping_epoch < current
+    }
+}
+
 #[derive(Default)]
 pub struct FakeIpState {
     /// Keyed by (domain, qtype): a domain's A and AAAA fake
@@ -481,6 +496,27 @@ impl FakeIpState {
         true
     }
 
+    /// Snapshot a normalized query key under the caller's FakeIP lock.
+    /// A miss always takes the allocation path. On a hit, both checks
+    /// must use the same clock: stale epochs fail closed even when due.
+    pub(crate) fn lookup_for_query(
+        &self,
+        key: &(String, u16),
+        mapping_epoch: Option<u64>,
+    ) -> (Option<IpAddr>, bool, bool) {
+        let Some(&ip) = self.by_domain.get(key) else {
+            return (None, false, false);
+        };
+        let Some(clock) = self.lease_renewed.get(key) else {
+            return (Some(ip), false, false);
+        };
+        (
+            Some(ip),
+            clock.renewal_due(),
+            mapping_epoch.is_some_and(|current| clock.epoch_stale(current)),
+        )
+    }
+
     /// Whether this mapping was inserted under an older
     /// cache mapping epoch than `current` (batch 4): a
     /// recycle/clear/recovery repair since then may
@@ -491,7 +527,7 @@ impl FakeIpState {
     pub fn lease_epoch_stale(&self, domain: &str, qtype: u16, current: u64) -> bool {
         self.lease_renewed
             .get(&(domain.trim_end_matches('.').to_string(), qtype))
-            .is_some_and(|clock| clock.mapping_epoch < current)
+            .is_some_and(|clock| clock.epoch_stale(current))
     }
 
     /// Whether a hit on this mapping should renew its
@@ -500,12 +536,7 @@ impl FakeIpState {
     pub fn lease_renewal_due(&self, domain: &str, qtype: u16) -> bool {
         self.lease_renewed
             .get(&(domain.trim_end_matches('.').to_string(), qtype))
-            .is_some_and(|clock| match clock.renewed {
-                None => true,
-                Some(renewed) => {
-                    renewed.elapsed() >= Duration::from_millis(adapter::FAKEIP_LEASE_RENEW_AFTER_MS)
-                }
-            })
+            .is_some_and(FakeIpLeaseClock::renewal_due)
     }
 
     /// Restart the renewal clock without a lease round
