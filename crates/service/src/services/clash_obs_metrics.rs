@@ -46,11 +46,10 @@ impl ServiceManager {
         let mut bytes = 0usize;
         let write_chunk = |chunk: &str| format!("{:x}\r\n{chunk}\r\n", chunk.len());
         let mut sequence = 0u64;
-        if stream.write_all(head.as_bytes()).await.is_ok() {
+        if write_bounded(stream, head.as_bytes()).await {
             let retry = "retry: 3000\n\n";
             bytes += retry.len();
-            let _ = stream.write_all(write_chunk(retry).as_bytes()).await;
-            let _ = stream.flush().await;
+            let _ = write_bounded(stream, write_chunk(retry).as_bytes()).await;
             loop {
                 tokio::select! {
                     event = receiver.recv() => {
@@ -61,18 +60,14 @@ impl ServiceManager {
                             .unwrap_or_default();
                         let frame = format!("id: {sequence}\nevent: {}\ndata: {data}\n\n", event.kind);
                         bytes += frame.len();
-                        if stream.write_all(write_chunk(&frame).as_bytes()).await.is_err()
-                            || stream.flush().await.is_err()
-                        {
+                        if !write_bounded(stream, write_chunk(&frame).as_bytes()).await {
                             break;
                         }
                     }
                     _ = tokio::time::sleep(heartbeat) => {
                         let frame = ": keepalive\n\n";
                         bytes += frame.len();
-                        if stream.write_all(write_chunk(frame).as_bytes()).await.is_err()
-                            || stream.flush().await.is_err()
-                        {
+                        if !write_bounded(stream, write_chunk(frame).as_bytes()).await {
                             break;
                         }
                     }

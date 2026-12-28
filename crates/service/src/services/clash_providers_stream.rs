@@ -180,7 +180,7 @@ impl ServiceManager {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
                 self.cors_headers(api)
             );
-            if stream.write_all(head.as_bytes()).await.is_err() {
+            if !write_bounded(stream, head.as_bytes()).await {
                 return;
             }
         }
@@ -201,7 +201,7 @@ impl ServiceManager {
             } else {
                 format!("{line}\n").into_bytes()
             };
-            if stream.write_all(&payload).await.is_err() || stream.flush().await.is_err() {
+            if !write_bounded(stream, &payload).await {
                 return;
             }
         }
@@ -230,7 +230,7 @@ impl ServiceManager {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
                 self.cors_headers(api)
             );
-            if stream.write_all(head.as_bytes()).await.is_err() {
+            if !write_bounded(stream, head.as_bytes()).await {
                 return;
             }
         }

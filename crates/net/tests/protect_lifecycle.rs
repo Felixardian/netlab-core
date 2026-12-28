@@ -183,7 +183,15 @@ async fn r5_protect_lifecycle_fail_closed_table() {
             }
         })));
     }
-    set(Running, false);
+    // Restart after Revoked is a new claimed generation:
+    // same-generation Running would be refused as a
+    // resurrection of the condemned generation.
+    let generation = platform::claim_vpn_generation();
+    platform::set_vpn_lifecycle(platform::VpnProtectState {
+        lifecycle: Running,
+        routes_withdrawn: false,
+        generation,
+    });
     let mut set_tasks = tokio::task::JoinSet::new();
     for _ in 0..16 {
         set_tasks.spawn(async move { net::connect_tcp(addr).await.map(|_| ()) });

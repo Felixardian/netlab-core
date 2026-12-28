@@ -34,6 +34,17 @@ impl Hub {
             respond_error(&session, &Value::Null, &error);
             return true;
         }
+        // VPN lifecycle reports execute inline on the sender
+        // thread: they are tiny, take no service lock, and
+        // must neither be refused at the dispatch bound (a
+        // lost STOPPING leaves the protect gate Running
+        // until native stop) nor land out of order behind
+        // other dispatch threads (a RUNNING issued before
+        // STOPPING on the same thread must apply first).
+        if is_vpn_lifecycle_message(message) {
+            handle_message(&session, message);
+            return true;
+        }
         let notification = !message_has_top_level_id(message);
         let Some(permit) = session.try_acquire_dispatch(notification) else {
             // At a dispatch bound: never spawn. A request is
@@ -296,6 +307,24 @@ mod dispatch_bound_tests {
         assert!(!message_has_top_level_id(b"{}"));
     }
 
+    #[test]
+    fn vpn_lifecycle_message_detection() {
+        assert!(is_vpn_lifecycle_message(
+            br#"{"id":1,"method":"service.setVpnLifecycle","params":{"state":3}}"#
+        ));
+        assert!(!is_vpn_lifecycle_message(
+            br#"{"id":1,"method":"service.start","params":{"config":"service.setVpnLifecycle"}}"#
+        ));
+        assert!(!is_vpn_lifecycle_message(
+            b"not json service.setVpnLifecycle"
+        ));
+        let large = format!(
+            "{{\"method\":\"service.setVpnLifecycle\",\"pad\":\"{}\"}}",
+            "x".repeat(5000)
+        );
+        assert!(!is_vpn_lifecycle_message(large.as_bytes()));
+    }
+
     struct Collect(Arc<Mutex<Vec<Value>>>);
     impl Receiver for Collect {
         fn deliver(&mut self, message: Vec<u8>) -> bool {
@@ -386,4 +415,24 @@ mod dispatch_bound_tests {
         crate::hub_methods::dispatch("service.destroy", &json!({"service": service_id}), &ctx)
             .expect("service.destroy");
     }
+}
+
+/// True only for a small JSON-RPC message whose method is
+/// exactly `service.setVpnLifecycle`. The size cap and
+/// substring pre-check keep large config messages (which may
+/// contain the string) off this path; the parse verifies.
+fn is_vpn_lifecycle_message(message: &[u8]) -> bool {
+    const METHOD: &[u8] = b"service.setVpnLifecycle";
+    if message.len() > 4096 || !message.windows(METHOD.len()).any(|window| window == METHOD) {
+        return false;
+    }
+    serde_json::from_slice::<Value>(message)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("method")
+                .and_then(Value::as_str)
+                .map(|method| method == "service.setVpnLifecycle")
+        })
+        .unwrap_or(false)
 }

@@ -25,9 +25,9 @@ impl ServiceManager {
                     "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(body).await;
-                let _ = stream.flush().await;
+                if write_bounded(stream, head.as_bytes()).await {
+                    let _ = write_bounded(stream, body).await;
+                }
                 return;
             }
         }

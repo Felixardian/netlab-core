@@ -39,9 +39,9 @@ impl ServiceManager {
             body.len(),
             self.cors_headers(api),
         );
-        let _ = stream.write_all(head.as_bytes()).await;
-        let _ = stream.write_all(body).await;
-        let _ = stream.flush().await;
+        if write_bounded(stream, head.as_bytes()).await {
+            let _ = write_bounded(stream, body).await;
+        }
     }
 
     pub(crate) async fn respond_json<W: tokio::io::AsyncWrite + Unpin>(
@@ -294,14 +294,20 @@ impl ServiceManager {
                 if self.websocket_upgrade(&mut stream, api, &request).await {
                     // api_meta.go getConnections: interval query
                     // in milliseconds, default 1000.
+                    // Clamp: a huge interval delays disconnect
+                    // detection to the next write; a tiny one
+                    // spins JSON serialization.
                     let interval = match request.query.get("interval") {
                         None => Some(1000u64),
-                        Some(text) => text.parse::<u64>().ok().filter(|v| *v > 0),
+                        Some(text) => text
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|v| *v > 0)
+                            .map(|v| v.clamp(100, 30_000)),
                     };
                     let Some(interval) = interval else {
                         let frame = websocket_frame(br#"{"message":"invalid interval"}"#);
-                        let _ = stream.write_all(&frame).await;
-                        let _ = stream.flush().await;
+                        let _ = write_bounded(&mut stream, &frame).await;
                         return;
                     };
                     loop {
@@ -310,8 +316,7 @@ impl ServiceManager {
                                 .unwrap_or_default()
                                 .as_bytes(),
                         );
-                        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err()
-                        {
+                        if !write_bounded(&mut stream, &frame).await {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(interval)).await;
@@ -334,8 +339,7 @@ impl ServiceManager {
                         let frame = websocket_frame(
                             format!("{{\"inuse\":{inuse},\"oslimit\":{oslimit}}}").as_bytes(),
                         );
-                        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err()
-                        {
+                        if !write_bounded(&mut stream, &frame).await {
                             break;
                         }
                     }
@@ -345,7 +349,7 @@ impl ServiceManager {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n{}Connection: close\r\n\r\n",
                         self.cors_headers(api)
                     );
-                    if stream.write_all(head.as_bytes()).await.is_err() {
+                    if !write_bounded(&mut stream, head.as_bytes()).await {
                         return;
                     }
                     let mut first = true;
@@ -356,9 +360,7 @@ impl ServiceManager {
                         first = false;
                         let line = format!("{{\"inuse\":{inuse},\"oslimit\":{oslimit}}}\n");
                         let chunk = format!("{:x}\r\n{line}\r\n", line.len());
-                        if stream.write_all(chunk.as_bytes()).await.is_err()
-                            || stream.flush().await.is_err()
-                        {
+                        if !write_bounded(&mut stream, chunk.as_bytes()).await {
                             break;
                         }
                     }
