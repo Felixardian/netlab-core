@@ -877,9 +877,24 @@ pub fn try_send_udp_segmented(
     contents: &[u8],
     segment_size: Option<usize>,
 ) -> io::Result<()> {
+    try_send_udp_segmented_to(socket, Some(destination), contents, segment_size)
+}
+
+/// A missing address selects the socket's connected peer for both the
+/// UDP_SEGMENT sendmsg and any individual datagrams sent on fallback.
+pub fn try_send_udp_segmented_to(
+    socket: &tokio::net::UdpSocket,
+    destination: Option<SocketAddr>,
+    contents: &[u8],
+    segment_size: Option<usize>,
+) -> io::Result<()> {
+    let send = |bytes: &[u8]| match destination {
+        Some(addr) => socket.try_send_to(bytes, addr),
+        None => socket.try_send(bytes),
+    };
     let segment = segment_size.filter(|segment| *segment > 0 && contents.len() > *segment);
     let Some(segment) = segment else {
-        socket.try_send_to(contents, destination)?;
+        send(contents)?;
         return Ok(());
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -908,7 +923,7 @@ pub fn try_send_udp_segmented(
         }
     }
     for chunk in contents.chunks(segment) {
-        socket.try_send_to(chunk, destination)?;
+        send(chunk)?;
     }
     Ok(())
 }
@@ -916,12 +931,12 @@ pub fn try_send_udp_segmented(
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn sendmsg_segmented(
     socket: &tokio::net::UdpSocket,
-    destination: SocketAddr,
+    destination: Option<SocketAddr>,
     contents: &[u8],
     segment: usize,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let (mut storage, name_len) = crate::socket::sockaddr_storage(destination);
+    let mut address = destination.map(crate::socket::sockaddr_storage);
     let mut iovec = libc::iovec {
         iov_base: contents.as_ptr() as *mut libc::c_void,
         iov_len: contents.len(),
@@ -940,8 +955,11 @@ fn sendmsg_segmented(
         std::ptr::copy_nonoverlapping(&(segment as u16).to_ne_bytes() as *const u8, data, 2);
     }
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_name = &mut storage as *mut libc::sockaddr_storage as *mut libc::c_void;
-    message.msg_namelen = name_len;
+    // Leave msg_name null and msg_namelen zero for a connected send.
+    if let Some((storage, name_len)) = &mut address {
+        message.msg_name = std::ptr::from_mut(storage).cast();
+        message.msg_namelen = *name_len;
+    }
     message.msg_iov = &mut iovec;
     message.msg_iovlen = 1;
     message.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
