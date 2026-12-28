@@ -326,3 +326,40 @@ async fn d04_packet_detour_checks_the_named_target() {
         }
     }
 }
+
+#[tokio::test]
+async fn d09_static_lookup_preserves_order_and_first_match() {
+    for n in [127, 128, 129, 512] {
+        let entries = (0..n)
+            .rev()
+            .map(|i| {
+                let kind = if i % 2 == 0 { "direct" } else { "block" };
+                format!(r#"{{"type":"{kind}","tag":"组-{i}"}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(r#"{{"outbounds":[{entries}]}}"#);
+        let mut options = ::option::parse(&json).unwrap();
+        let engine = ::engine::Engine::new(options.clone());
+        for (i, node) in options.outbounds.iter().enumerate() {
+            assert_eq!(engine.options().outbounds[i].tag, node.tag);
+            assert_eq!(
+                engine.kind_clone(&node.tag).unwrap().type_name(),
+                node.type_name()
+            );
+        }
+        for absent in ["", "组-1a", "组-9999", "zzz"] {
+            assert!(engine.kind_clone(absent).is_none());
+        }
+
+        // Engine::new may also receive unvalidated programmatic options.
+        // Use a non-head collision so this exercises the lower bound.
+        options.outbounds[6].tag = options.outbounds[3].tag.clone();
+        let first = &options.outbounds[3];
+        let duplicate = ::engine::Engine::new(options.clone());
+        assert_eq!(
+            duplicate.kind_clone(&first.tag).unwrap().type_name(),
+            first.type_name()
+        );
+    }
+}

@@ -5,6 +5,8 @@
 use super::*;
 
 impl Engine {
+    const STATIC_OUTBOUND_INDEX_MIN: usize = 128;
+
     pub fn new(mut options: Options) -> Arc<Self> {
         adapter::register_config_parser(|input| option::parse(input).map_err(|e| e.to_string()));
         // Phase 2b: resolve certificate_provider/acme
@@ -172,7 +174,17 @@ impl Engine {
             mode_list,
             service::service_runtime::unix_now(),
         );
+        // Only index large, immutable snapshots. Stable ordering plus a lower
+        // bound retains the original first match, even before validation.
+        let static_outbound_order = if options.outbounds.len() >= Self::STATIC_OUTBOUND_INDEX_MIN {
+            let mut order: Vec<_> = (0..options.outbounds.len()).collect();
+            order.sort_by(|&a, &b| options.outbounds[a].tag.cmp(&options.outbounds[b].tag));
+            order.into_boxed_slice()
+        } else {
+            Box::default()
+        };
         let engine = Arc::new(Self {
+            static_outbound_order,
             dns: dns_router,
             group: group_manager,
             dynamic_nodes: DynamicNodeRegistryState::new(),
@@ -685,12 +697,34 @@ impl Engine {
         target
     }
 
+    #[inline]
+    fn static_outbound(&self, tag: &str) -> Option<&option::Outbound> {
+        let nodes = &self.options.outbounds;
+        if nodes.len() < Self::STATIC_OUTBOUND_INDEX_MIN {
+            return nodes.iter().find(|node| node.tag == tag);
+        }
+        self.indexed_outbound(tag)
+    }
+
+    #[inline(never)]
+    fn indexed_outbound(&self, tag: &str) -> Option<&option::Outbound> {
+        let nodes = &self.options.outbounds;
+        let order = &self.static_outbound_order;
+        // Keep the first (often default) outbound a constant-time hit.
+        if nodes[0].tag == tag {
+            return Some(&nodes[0]);
+        }
+        let pos = order.partition_point(|&i| nodes[i].tag.as_str() < tag);
+        let node = &nodes[*order.get(pos)?];
+        (node.tag == tag).then_some(node)
+    }
+
     /// Outbound kind by tag (static, provider-dynamic,
     /// implicit Compatible/direct); exposed for the route
     /// implicit-direct regression test (Phase 3e).
     #[doc(hidden)]
     pub fn kind_clone(&self, tag: &str) -> Option<OutboundKind> {
-        if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
+        if let Some(outbound) = self.static_outbound(tag) {
             return Some(outbound.kind.clone());
         }
         if let Some(outbound) = self.dynamic_nodes.outbounds.lock().unwrap().get(tag) {
@@ -755,16 +789,15 @@ impl Engine {
     /// default_network_* filling unset network selection
     /// (common/dialer/default.go DefaultOptions).
     pub(crate) fn dialer_for(&self, tag: &str) -> common::DialerOptions {
-        let mut dialer =
-            if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
-                outbound.dialer.clone()
-            } else if let Some(outbound) = self.dynamic_nodes.outbounds.lock().unwrap().get(tag) {
-                outbound.dialer.clone()
-            } else if let Some(endpoint) = self.endpoint_clone(tag) {
-                endpoint.dialer.clone()
-            } else {
-                common::DialerOptions::default()
-            };
+        let mut dialer = if let Some(outbound) = self.static_outbound(tag) {
+            outbound.dialer.clone()
+        } else if let Some(outbound) = self.dynamic_nodes.outbounds.lock().unwrap().get(tag) {
+            outbound.dialer.clone()
+        } else if let Some(endpoint) = self.endpoint_clone(tag) {
+            endpoint.dialer.clone()
+        } else {
+            common::DialerOptions::default()
+        };
         // `netns` references resolve at socket creation through
         // the manager's ResolvePath table (platform::resolve_netns);
         // nothing to pre-resolve here.
@@ -796,7 +829,7 @@ impl Engine {
     /// DialerOptions.network restriction for a leaf tag (empty =
     /// unrestricted).
     pub(crate) fn outbound_network(&self, tag: &str) -> Vec<String> {
-        if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
+        if let Some(outbound) = self.static_outbound(tag) {
             return outbound.network.clone();
         }
         if let Some(outbound) = self.dynamic_nodes.outbounds.lock().unwrap().get(tag) {
