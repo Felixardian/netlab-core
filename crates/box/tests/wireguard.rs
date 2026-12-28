@@ -601,3 +601,87 @@ async fn wireguard_peer_selection_by_tag() {
     engine.start_inbounds().await.unwrap();
     assert_eq!(udp_echo(&engine).await, b"A:ping");
 }
+
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn wireguard_mixed_allowed_ips_and_tag() {
+    assert_eq!(
+        std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref(),
+        Ok("1"),
+        "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
+    );
+    // reF1nd mixed mode: p1 carries allowed_ips + tag
+    // (primary table + outbound-only peer stack), p2 is
+    // tag-only. Plain reference routes via the explicit
+    // table to p1; peer references select either peer.
+    let (_, client_priv, client_pub) = keypair(41);
+    let (priv_a, _, pub_a) = keypair(42);
+    let (priv_b, _, pub_b) = keypair(43);
+    let addr_a = spawn_peer_marked(priv_a, &client_pub, [0; 3], b"A:").await;
+    let addr_b = spawn_peer_marked(priv_b, &client_pub, [0; 3], b"B:").await;
+    let config = |final_ref: &str| {
+        format!(
+            r#"{{
+              "log": {{"disabled": true}},
+              "inbounds": [{{"type": "mixed", "tag": "mixed-in",
+                             "listen": "127.0.0.1", "listen_port": 0}}],
+              "endpoints": [{{
+                "type": "wireguard", "tag": "wg",
+                "address": ["10.0.0.2/24"],
+                "private_key": "{client_priv}",
+                "peers": [
+                  {{"tag": "p1", "address": "127.0.0.1", "port": {},
+                    "public_key": "{pub_a}",
+                    "allowed_ips": ["10.0.0.0/24"],
+                    "persistent_keepalive_interval": 25}},
+                  {{"tag": "p2", "address": "127.0.0.1", "port": {},
+                    "public_key": "{pub_b}",
+                    "persistent_keepalive_interval": 25}}
+                ]
+              }}],
+              "outbounds": [{{"type": "direct", "tag": "direct"}}],
+              "route": {{"final": {final_ref}}}
+            }}"#,
+            addr_a.port(),
+            addr_b.port()
+        )
+    };
+    async fn udp_echo(engine: &std::sync::Arc<Engine>) -> Vec<u8> {
+        let target = Target {
+            host: "10.0.0.1".into(),
+            port: 5353,
+            network: "udp".into(),
+            inbound: "mixed-in".into(),
+            meta: Default::default(),
+        };
+        let conn = engine.listen_packet(&target).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            conn.send_to(b"ping", &singbox::udp::UdpAddr::new("10.0.0.1", 5353))
+                .await
+                .unwrap();
+            match tokio::time::timeout(Duration::from_secs(2), conn.recv_from()).await {
+                Ok(Ok((_, payload))) => return payload,
+                _ => assert!(std::time::Instant::now() < deadline, "udp echo timeout"),
+            }
+        }
+    }
+
+    // Plain reference: explicit table -> p1.
+    let engine = Engine::new(option::parse(&config(r#""wg""#)).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(udp_echo(&engine).await, b"A:ping");
+    drop(engine);
+
+    // Tag-only peer selection.
+    let engine = Engine::new(option::parse(&config(r#"{"tag": "wg", "peer": "p2"}"#)).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(udp_echo(&engine).await, b"B:ping");
+    drop(engine);
+
+    // Allowed+tag peer selection (outbound-only stack;
+    // reply source is in-range and must return by flow).
+    let engine = Engine::new(option::parse(&config(r#"{"tag": "wg", "peer": "p1"}"#)).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(udp_echo(&engine).await, b"A:ping");
+}

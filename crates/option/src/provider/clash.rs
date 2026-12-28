@@ -799,6 +799,11 @@ pub(super) fn clash_proxy_to_json(proxy: &YMap) -> Result<Option<Map<String, Val
             }
             set_dialer(&mut node, proxy, None);
             set_str(&mut node, "password", y_str(proxy, "password"));
+            set_str(
+                &mut node,
+                "client_metadata",
+                y_str(proxy, "client-metadata"),
+            );
             // Deviation: idle intervals are clash seconds (see tuic).
             let check = y_i64(proxy, "idle-session-check-interval");
             if check != 0 {

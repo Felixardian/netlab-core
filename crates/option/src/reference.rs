@@ -275,10 +275,6 @@ pub(crate) fn resolve_parameterized_refs(
                     if peer.is_empty() {
                         problems.push("missing peer tag".to_string());
                         None
-                    } else if options.legacy_routing() {
-                        problems
-                            .push("peer selection is not supported with allowed_ips".to_string());
-                        None
                     } else if !options.peers.iter().any(|p| p.tag == peer) {
                         problems.push(format!("WireGuard peer not found: {peer}"));
                         None
