@@ -157,7 +157,7 @@ pub(super) fn read_merged_options_with_stdin(
     }
     let merged = merged_value(&entries)?;
     let options =
-        option::parse(&merged.to_string()).map_err(|e| format!("unmarshal merged config: {e}"))?;
+        option::parse_merged(&merged).map_err(|e| format!("unmarshal merged config: {e}"))?;
     Ok((options, stdin))
 }
 
@@ -232,7 +232,7 @@ pub(super) fn cmd_merge(global: &Global, output_path: &str) -> ExitCode {
         Err(e) => return fatal(&e),
     };
     // Validate the merged document like upstream re-unmarshal.
-    if let Err(e) = option::parse(&merged.to_string()) {
+    if let Err(e) = option::parse_merged(&merged) {
         return fatal(&format!("unmarshal merged config: {e}"));
     }
     // Deviation: upstream merge also inlines tls certificate/key

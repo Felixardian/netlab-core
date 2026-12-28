@@ -330,6 +330,37 @@ pub fn check_fragment(input: &str) -> Result<(), ConfigError> {
 }
 
 fn decode(input: &str, complete: bool) -> Result<Options, ConfigError> {
+    let value = serde_json::from_str(&strip_json_comments(input))?;
+    decode_value(&value, complete)
+}
+
+/// Validate an assembled CLI configuration with the same scopes and
+/// cross-file checks as a complete document. Reuse the merged tree unless
+/// the old JSON round trip can affect the result.
+pub fn parse_merged(value: &Value) -> Result<Options, ConfigError> {
+    // serde_json's default nesting budget is 128. Merging into an array
+    // can add a level. Keep the original error and location near the limit.
+    // Floats can also change on reparse without float_roundtrip.
+    fn reusable(value: &Value, budget: usize) -> bool {
+        if budget == 0 {
+            return false;
+        }
+        match value {
+            Value::Array(items) => items.iter().all(|v| reusable(v, budget - 1)),
+            Value::Object(map) => map.values().all(|v| reusable(v, budget - 1)),
+            Value::Number(n) => !n.is_f64(),
+            _ => true,
+        }
+    }
+
+    if reusable(value, 127) {
+        decode_value(value, true)
+    } else {
+        parse(&value.to_string())
+    }
+}
+
+fn decode_value(value: &Value, complete: bool) -> Result<Options, ConfigError> {
     // GEN-02: known fields with the wrong JSON type are decode
     // errors (official typed-struct decode), never silent
     // defaults. The get_* helpers record them into this scope;
@@ -340,14 +371,11 @@ fn decode(input: &str, complete: bool) -> Result<Options, ConfigError> {
     // endpoint synthesis) inside parse_inner before
     // cross-reference validation.
     let ((result, type_errors), _refs) =
-        with_ref_scope(|| with_type_error_scope(|| parse_inner(input, complete)));
+        with_ref_scope(|| with_type_error_scope(|| parse_inner(value, complete)));
     merge_type_errors(result, type_errors)
 }
 
-fn parse_inner(input: &str, complete: bool) -> Result<Options, ConfigError> {
-    let stripped = strip_json_comments(input);
-    let input = stripped.as_str();
-    let value: Value = serde_json::from_str(input)?;
+fn parse_inner(value: &Value, complete: bool) -> Result<Options, ConfigError> {
     let obj = value
         .as_object()
         .ok_or_else(|| invalid("top level must be a JSON object"))?;
@@ -2609,6 +2637,34 @@ mod tests {
 #[cfg(test)]
 mod parity_regressions {
     use super::*;
+
+    #[test]
+    fn merged_tree_preserves_complete_checks() {
+        let mut value = serde_json::json!({"route": {"final": "exit"}});
+        let error = parse(&value.to_string()).unwrap_err().to_string();
+        assert_eq!(parse_merged(&value).unwrap_err().to_string(), error);
+        value["outbounds"] = serde_json::json!([{"type": "direct", "tag": "exit"}]);
+        assert!(parse_merged(&value).is_ok());
+        for bad in [serde_json::json!(123), serde_json::json!(1.25)] {
+            value["log"] = serde_json::json!({"level": bad});
+            assert_eq!(
+                parse_merged(&value).unwrap_err().to_string(),
+                parse(&value.to_string()).unwrap_err().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn merged_tree_preserves_recursion_error_location() {
+        let mut nested = Value::Null;
+        for _ in 0..127 {
+            nested = Value::Array(vec![nested]);
+        }
+        let value = serde_json::json!({"route": nested});
+        let error = parse(&value.to_string()).unwrap_err().to_string();
+        assert!(error.contains("recursion limit exceeded"));
+        assert_eq!(parse_merged(&value).unwrap_err().to_string(), error);
+    }
 
     #[test]
     fn references_are_resolved_after_merge() {
