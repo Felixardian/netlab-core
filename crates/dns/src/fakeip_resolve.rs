@@ -90,18 +90,10 @@ impl DnsRouter {
         // possibly-recycled address.
         let mapping_epoch = self.ctx().cache_fakeip_mapping_epoch();
         let (hit, renewal_due, epoch_stale, epoch) = {
+            let key = (domain.to_owned(), question.qtype);
             let state = self.dns_state.fakeip.lock().unwrap();
-            (
-                state
-                    .by_domain
-                    .get(&(domain.to_string(), question.qtype))
-                    .copied(),
-                state.lease_renewal_due(domain, question.qtype),
-                mapping_epoch.is_some_and(|current| {
-                    state.lease_epoch_stale(domain, question.qtype, current)
-                }),
-                state.epoch,
-            )
+            let (hit, renewal_due, epoch_stale) = state.lookup_for_query(&key, mapping_epoch);
+            (hit, renewal_due, epoch_stale, state.epoch)
         };
         let network = {
             let host_bits = bits.saturating_sub(prefix);

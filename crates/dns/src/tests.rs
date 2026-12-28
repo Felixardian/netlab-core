@@ -1339,3 +1339,38 @@ fn optimistic_refresh_skips_inflight_and_caps() {
     );
     assert_eq!(router.dns_state.bounded_stats().refresh_dropped, 1);
 }
+
+#[test]
+fn fakeip_lookup_for_query_keeps_renewal_and_epoch_independent() {
+    let mut state = FakeIpState::default();
+    let base = u32::from(Ipv4Addr::new(198, 18, 0, 0)) as u128;
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
+    let key = ("Mixed.test".to_owned(), TYPE_A);
+    state.insert_leased(&key.0, TYPE_A, ip, base, 7);
+    assert_eq!(
+        state.lookup_for_query(&key, Some(7)),
+        (Some(ip), false, false)
+    );
+    assert_eq!(
+        state.lookup_for_query(&key, Some(8)),
+        (Some(ip), false, true)
+    );
+    state.lease_renewed.get_mut(&key).unwrap().renewed = None;
+    for current in [None, Some(6), Some(7), Some(8)] {
+        assert_eq!(
+            state.lookup_for_query(&key, current),
+            (Some(ip), true, current == Some(8))
+        );
+    }
+    for miss in [
+        ("mixed.test".to_owned(), TYPE_A),
+        (key.0.clone(), TYPE_AAAA),
+    ] {
+        assert_eq!(state.lookup_for_query(&miss, Some(8)), (None, false, false));
+    }
+    state.lease_renewed.remove(&key);
+    assert_eq!(
+        state.lookup_for_query(&key, Some(8)),
+        (Some(ip), false, false)
+    );
+}
