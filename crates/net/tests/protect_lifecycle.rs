@@ -185,8 +185,8 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     }
     // Restart after Revoked passes through Stopped (host
     // teardown confirmation), then a new claimed
-    // generation: Running straight from Revoked -- any
-    // generation -- is refused, Stopping/Revoked are sticky.
+    // generation. (A newer claimed generation may also
+    // self-heal Stopping/Revoked directly; see below.)
     set(Stopped, true);
     let generation = platform::claim_vpn_generation();
     platform::set_vpn_lifecycle(platform::VpnProtectState {
@@ -222,12 +222,16 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     assert_eq!(platform::VpnLifecycle::from_code(5), Some(Revoked));
     assert_eq!(platform::VpnLifecycle::from_code(99), None);
 
-    // A rejected future report must not exclude the actual owner's
-    // terminal, change the watermark, or consume a generation.
+    // An unclaimed future report must not exclude the actual
+    // owner's terminal, change the watermark, or consume a
+    // generation. But a fresh start intent captured after the
+    // stop self-heals Stopping/Revoked (lost Stopped report):
+    // claim succeeds, publishes Starting, and forces
+    // routes_withdrawn=false (no inherited direct egress).
     use platform::host::{vpn_teardown, VpnStartIntent};
     for condemned in [Stopping, Revoked] {
         let current = platform::vpn_generation();
-        set(condemned, false);
+        set(condemned, true);
         let before = platform::vpn_lifecycle();
         assert_eq!(before.lifecycle, condemned);
         for late in [Starting, Running] {
@@ -239,13 +243,11 @@ async fn r5_protect_lifecycle_fail_closed_table() {
             assert_eq!(platform::vpn_generation(), current);
             assert_eq!(platform::vpn_lifecycle(), before);
         }
-        assert!(VpnStartIntent::capture().claim().is_err());
-        assert!(platform::set_vpn_lifecycle(platform::VpnProtectState {
-            lifecycle: Stopped,
-            generation: current,
-            routes_withdrawn: false,
-        }));
         assert_eq!(VpnStartIntent::capture().claim(), Ok(current + 1));
+        let healed = platform::vpn_lifecycle();
+        assert_eq!(healed.lifecycle, Starting);
+        assert_eq!(healed.generation, current + 1);
+        assert!(!healed.routes_withdrawn);
     }
 
     // An identical untagged Stopping during reload is still a new

@@ -222,12 +222,20 @@ impl VpnStartIntent {
     pub fn claim(self) -> Result<u64, &'static str> {
         let (lock, wake) = vpn_state_slot();
         let mut gate = lock.lock().unwrap();
-        if gate.host_stop != self.0
-            || matches!(
-                gate.state.lifecycle,
-                VpnLifecycle::Stopping | VpnLifecycle::Revoked
-            )
-        {
+        // Only a host stop/revoke reported *after* capture
+        // cancels this start. Already being in
+        // Stopping/Revoked at claim time is the normal
+        // stop-then-start path whose Stopped report was
+        // lost or never sent (queued restart): refusing
+        // here deadlocked the gate in Stopping forever
+        // (device .66-.69, egress blocked on every dial).
+        // The pre-gate behavior (.62) self-healed because
+        // the new Starting overwrote the stale Stopping.
+        if gate.host_stop != self.0 {
+            eprintln!(
+                "sing-box gate: claim rejected host_stop changed state={:?} generation={}",
+                gate.state.lifecycle, gate.state.generation
+            );
             return Err("VPN start cancelled by host stop or revoke");
         }
         let generation = gate
@@ -238,10 +246,23 @@ impl VpnStartIntent {
         if gate.state.lifecycle != VpnLifecycle::Unmanaged {
             gate.state = VpnProtectState {
                 lifecycle: VpnLifecycle::Starting,
+                // Never inherit routes_withdrawn from
+                // Running/Stopping/Revoked: Starting +
+                // withdrawn allows direct egress, and a
+                // stop report's withdrawal confirmation
+                // does not prove the new TUN routes are
+                // absent. Force protect/wait instead.
                 routes_withdrawn: gate.state.routes_withdrawn
-                    && gate.state.lifecycle != VpnLifecycle::Running,
+                    && !matches!(
+                        gate.state.lifecycle,
+                        VpnLifecycle::Running | VpnLifecycle::Stopping | VpnLifecycle::Revoked
+                    ),
                 generation,
             };
+            eprintln!(
+                "sing-box gate: claim accepted state=Starting generation={generation} routes_withdrawn={}",
+                gate.state.routes_withdrawn
+            );
             drop(gate);
             wake.notify_all();
         }
@@ -296,22 +317,23 @@ pub fn vpn_teardown(
 /// platform callbacks: it takes no service/engine lock.
 /// Returns false when the report was ignored as a late
 /// old-generation callback (see [`VpnProtectState::generation`])
-/// or as a resurrection: once the gate reaches
-/// `Stopping`/`Revoked`, a late `Starting`/`Running` must
-/// not flip it back open -- not even tagged with a newer
-/// generation. Reload is stop+start under one host intent:
-/// a user stop landing in the reload's stop half reports
-/// `Stopping`, then the reload's start half claims a fresh
-/// generation and would otherwise overwrite it with
-/// `Starting` (routes-withdrawn inherited from the stop
-/// report = direct egress) while the host is tearing the
-/// service down. Legitimate restarts always pass through
-/// `Stopped` first (kernel stop tail and host teardown both
-/// report it), so `Stopping`/`Revoked` stay sticky until
-/// `Stopped` lands. `Stopped` itself only accepts
-/// `Starting`/`Running` from a newer generation: a late
-/// same-generation (or untagged) report must not resurrect
-/// the condemned generation.
+/// or as a same-generation resurrection: once the gate
+/// reaches `Stopping`/`Stopped`/`Revoked`, a late
+/// same-generation (or untagged) `Starting`/`Running` must
+/// not flip it back open. A `Starting`/`Running` tagged
+/// with a strictly newer *claimed* generation (greater
+/// than the current state's generation, not beyond the
+/// claim watermark) does override `Stopping`/`Revoked`:
+/// legitimate restarts whose `Stopped` report was lost
+/// (queued restart) otherwise deadlock the gate in
+/// `Stopping` with every dial egress-blocked (device
+/// .66-.69). The override forces `routes_withdrawn=false`
+/// so the new generation protects/waits instead of
+/// inheriting a stop report's direct-egress confirmation.
+/// An unclaimed future generation is still rejected and
+/// never advances the watermark. A host stop landing in a
+/// reload's stop half is protected by the start intent's
+/// host_stop delta, not by stickiness.
 /// `Running -> Starting -> Running` within one generation
 /// stays legal (reload re-establishes the TUN), as does an
 /// explicit `Unmanaged` reset by a host opting out of gate
@@ -328,6 +350,10 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
     let current = gate.state;
     let newest = gate.newest;
     if state.generation != 0 && state.generation < newest {
+        eprintln!(
+            "sing-box gate: report rejected old-generation state={:?} generation={} current={:?}/{}",
+            state.lifecycle, state.generation, current.lifecycle, current.generation
+        );
         return None;
     }
     if state.generation == 0 {
@@ -336,13 +362,26 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
     if matches!(
         state.lifecycle,
         VpnLifecycle::Starting | VpnLifecycle::Running
-    ) && (matches!(
-        current.lifecycle,
-        VpnLifecycle::Stopping | VpnLifecycle::Revoked
-    ) || (current.lifecycle == VpnLifecycle::Stopped
-        && state.generation == current.generation))
-    {
-        return None;
+    ) {
+        let self_heal = matches!(
+            current.lifecycle,
+            VpnLifecycle::Stopping | VpnLifecycle::Revoked
+        ) && state.generation > current.generation
+            && state.generation <= newest;
+        if self_heal {
+            state.routes_withdrawn = false;
+        } else if matches!(
+            current.lifecycle,
+            VpnLifecycle::Stopping | VpnLifecycle::Revoked
+        ) || (current.lifecycle == VpnLifecycle::Stopped
+            && state.generation == current.generation)
+        {
+            eprintln!(
+                "sing-box gate: report rejected resurrection state={:?} generation={} current={:?}/{}",
+                state.lifecycle, state.generation, current.lifecycle, current.generation
+            );
+            return None;
+        }
     }
     if matches!(
         state.lifecycle,
@@ -352,6 +391,14 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
     }
     gate.newest = state.generation;
     gate.state = state;
+    eprintln!(
+        "sing-box gate: report accepted {:?}/{} -> {:?}/{} routes_withdrawn={}",
+        current.lifecycle,
+        current.generation,
+        state.lifecycle,
+        state.generation,
+        state.routes_withdrawn
+    );
     drop(gate);
     wake.notify_all();
     Some(current.lifecycle)
@@ -921,9 +968,10 @@ mod tests {
                 assert_eq!(vpn_lifecycle().lifecycle, condemned);
             }
         }
-        // Even a newer claimed generation cannot flip
-        // Stopping/Revoked back open (reload stop-half race);
-        // Stopped must land first.
+        // A strictly newer claimed generation self-heals
+        // Stopping/Revoked (lost Stopped report, queued
+        // restart) and forces routes_withdrawn=false so
+        // the new generation cannot inherit direct egress.
         let mut condemned_generation = generation;
         for condemned in [VpnLifecycle::Stopping, VpnLifecycle::Revoked] {
             assert!(set_vpn_lifecycle(VpnProtectState {
@@ -933,12 +981,13 @@ mod tests {
             }));
             let claimed = claim_vpn_generation();
             condemned_generation = claimed;
-            assert!(!set_vpn_lifecycle(VpnProtectState {
+            assert!(set_vpn_lifecycle(VpnProtectState {
                 lifecycle: VpnLifecycle::Starting,
                 routes_withdrawn: true,
                 generation: claimed,
             }));
-            assert_eq!(vpn_lifecycle().lifecycle, condemned);
+            assert_eq!(vpn_lifecycle().lifecycle, VpnLifecycle::Starting);
+            assert!(!vpn_lifecycle().routes_withdrawn);
             assert!(set_vpn_lifecycle(VpnProtectState {
                 lifecycle: VpnLifecycle::Stopped,
                 routes_withdrawn: true,

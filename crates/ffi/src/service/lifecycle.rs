@@ -469,8 +469,9 @@ impl ServiceInner {
         // move them (E19): stopping a never-started or
         // superseded service leaves the running service's
         // lifecycle/interface state untouched.
-        let began_stop =
-            self.owns_globals() && vpn_teardown(self.generation, VpnLifecycle::Stopping, intent);
+        if self.owns_globals() {
+            vpn_teardown(self.generation, VpnLifecycle::Stopping, intent);
+        }
         // Bounded stop: tun shutdown + runtime drain share a
         // hard budget so the host UI thread calling stop never
         // waits on stuck connections/downloads/tasks.
@@ -643,9 +644,15 @@ impl ServiceInner {
         // (device report 2026-12-28: restart after stop had
         // no network until process death).
         let owned_globals = self.owns_globals();
-        // A host stop/revoke during reload supersedes our own stop
-        // half. The host, not the reload tail, now owns the terminal.
-        if owned_globals && began_stop {
+        // Always attempt the terminal Stopped write, even
+        // when the entry Stopping write was refused because
+        // the host had already reported Stopping: gating
+        // this on began_stop left the gate stuck in
+        // Stopping exactly when the missing Stopped was needed.
+        // vpn_teardown's own guards (generation watermark,
+        // host_stop intent delta) still stop a superseded
+        // service or a host-cancelled reload from writing.
+        if owned_globals {
             vpn_teardown(self.generation, VpnLifecycle::Stopped, intent);
         }
         if owned_globals {
