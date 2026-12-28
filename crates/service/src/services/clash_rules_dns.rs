@@ -142,9 +142,21 @@ impl ServiceManager {
                 if !is_remote {
                     self.respond(stream, api, 204, "text/plain", b"", "").await;
                 } else {
-                    match self.host().refresh_rule_set(name).await {
-                        Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
-                        Err(e) => self.respond_error(stream, api, 500, &e.to_string()).await,
+                    // Bounded handler wait, same as provider
+                    // refresh: a stalled rule-set fetch must
+                    // not pin the connection indefinitely.
+                    match tokio::time::timeout(
+                        Duration::from_secs(30),
+                        self.host().refresh_rule_set(name),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => self.respond(stream, api, 204, "text/plain", b"", "").await,
+                        Ok(Err(e)) => self.respond_error(stream, api, 500, &e.to_string()).await,
+                        Err(_) => {
+                            self.respond_error(stream, api, 500, "rule provider refresh timeout")
+                                .await
+                        }
                     }
                 }
             }
@@ -179,8 +191,20 @@ impl ServiceManager {
             return;
         };
         let query = common::Message::query(0, &name, qtype);
-        match self.host().dns_exchange(&query, "").await {
-            Ok(response) => {
+        // Bounded handler wait: the DNS exchange has its
+        // own per-server deadlines, but a wedged resolver
+        // path must not pin the panel connection.
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            self.host().dns_exchange(&query, ""),
+        )
+        .await
+        {
+            Err(_) => {
+                self.respond_error(stream, api, 504, "dns query timeout")
+                    .await;
+            }
+            Ok(Ok(response)) => {
                 let questions: Vec<Value> = if response.questions.is_empty() {
                     vec![json!({
                         "Name": format!("{}.", name.trim_end_matches('.')),
@@ -232,7 +256,7 @@ impl ServiceManager {
                 self.respond_json(stream, api, 200, Value::Object(body))
                     .await;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 self.respond_error(stream, api, 500, &e.to_string()).await;
             }
         }

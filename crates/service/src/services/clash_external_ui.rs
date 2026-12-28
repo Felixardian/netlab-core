@@ -313,7 +313,52 @@ impl ServiceManager {
             // without bound (Resource Boundedness P0 residue).
             // Excess connections are dropped immediately.
             let admission = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
-            while let Ok((stream, _)) = listener.accept().await {
+            // A single accept error must not kill the API
+            // for the rest of the engine's life (the former
+            // `while let Ok(..)` exited permanently and left
+            // clash_api_addr pointing at a dead listener):
+            // transient errors retry, fd exhaustion backs
+            // off, only a genuinely broken listener stops —
+            // and then the advertised address is cleared.
+            let mut backoff = Duration::from_millis(100);
+            loop {
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => {
+                        backoff = Duration::from_millis(100);
+                        stream
+                    }
+                    Err(error) => match classify_accept_error(&error) {
+                        AcceptAction::Retry => continue,
+                        AcceptAction::Backoff => {
+                            engine.log_tagged(
+                                LogLevel::Warn,
+                                "clash-api",
+                                format!(
+                                    "accept error (fd exhaustion?), retrying in {}ms: {error}",
+                                    backoff.as_millis()
+                                ),
+                            );
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(1));
+                            continue;
+                        }
+                        AcceptAction::Fatal => {
+                            engine.log_tagged(
+                                LogLevel::Error,
+                                "clash-api",
+                                format!("accept failed, clash api listener stopping: {error}"),
+                            );
+                            // Clear only our own advertisement:
+                            // a restarted listener may already
+                            // have published a newer address.
+                            let mut published = engine.clash_api_addr.lock().unwrap();
+                            if *published == Some(addr) {
+                                *published = None;
+                            }
+                            break;
+                        }
+                    },
+                };
                 let Ok(permit) = admission.clone().try_acquire_owned() else {
                     engine.log_tagged(
                         LogLevel::Warn,
@@ -332,5 +377,70 @@ impl ServiceManager {
             }
         });
         Ok(())
+    }
+}
+
+/// What the clash_api accept loop does with one accept
+/// error. `Retry`: the listener is healthy, the pending
+/// connection died or the call was interrupted. `Backoff`:
+/// EMFILE/ENFILE — retrying immediately would spin against
+/// a full fd table; wait for connections to drain.
+/// `Fatal`: anything else (listener closed/broken) stops
+/// the loop instead of spinning on a dead socket.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AcceptAction {
+    Retry,
+    Backoff,
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(error: &io::Error) -> AcceptAction {
+    // EMFILE (24) / ENFILE (23) on unix, WSAEMFILE (10024)
+    // on windows; raw codes are checked directly because
+    // io::ErrorKind has no fd-exhaustion variant.
+    if matches!(error.raw_os_error(), Some(23 | 24 | 10024)) {
+        return AcceptAction::Backoff;
+    }
+    match error.kind() {
+        io::ErrorKind::Interrupted
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::ConnectionAborted => AcceptAction::Retry,
+        _ => AcceptAction::Fatal,
+    }
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use super::*;
+
+    #[test]
+    fn accept_error_classification() {
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from(kind)),
+                AcceptAction::Retry,
+                "{kind:?}"
+            );
+        }
+        for code in [23, 24, 10024] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from_raw_os_error(code)),
+                AcceptAction::Backoff,
+                "errno {code}"
+            );
+        }
+        // e.g. EINVAL / a closed listener: stop, do not spin.
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(22)),
+            AcceptAction::Fatal
+        );
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::InvalidInput)),
+            AcceptAction::Fatal
+        );
     }
 }

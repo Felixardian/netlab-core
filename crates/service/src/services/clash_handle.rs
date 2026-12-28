@@ -247,26 +247,47 @@ impl ServiceManager {
                             )
                             .await;
                         }
-                        Ok(_) => match self.host().check_config_reload() {
-                            None => {
-                                self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                        Ok(_) => {
+                            // The checker re-reads and re-parses
+                            // the startup config files
+                            // synchronously; on an async worker
+                            // that stalls every other handler
+                            // and engine task sharing the
+                            // runtime.
+                            let host = self.host();
+                            let checked =
+                                tokio::task::spawn_blocking(move || host.check_config_reload())
                                     .await;
-                            }
-                            Some(Err(error)) => {
-                                self.respond_error(&mut stream, api, 400, &error).await;
-                            }
-                            Some(Ok(())) => {
-                                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                            match checked {
+                                Err(_) => {
+                                    self.respond_error(
+                                        &mut stream,
+                                        api,
+                                        500,
+                                        "config check failed",
+                                    )
                                     .await;
-                                let _ = stream.flush().await;
-                                self.log_tagged(
-                                    LogLevel::Warn,
-                                    "clash-api",
-                                    "sing-box reloading...",
-                                );
-                                self.host().request_config_reload();
+                                }
+                                Ok(None) => {
+                                    self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                                        .await;
+                                }
+                                Ok(Some(Err(error))) => {
+                                    self.respond_error(&mut stream, api, 400, &error).await;
+                                }
+                                Ok(Some(Ok(()))) => {
+                                    self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                                        .await;
+                                    let _ = stream.flush().await;
+                                    self.log_tagged(
+                                        LogLevel::Warn,
+                                        "clash-api",
+                                        "sing-box reloading...",
+                                    );
+                                    self.host().request_config_reload();
+                                }
                             }
-                        },
+                        }
                     }
                 }
             }
@@ -310,6 +331,7 @@ impl ServiceManager {
                         let _ = write_bounded(&mut stream, &frame).await;
                         return;
                     };
+                    let mut peer = StreamPeer::new(true);
                     loop {
                         let frame = websocket_frame(
                             serde_json::to_string(&self.connections_json())
@@ -319,7 +341,20 @@ impl ServiceManager {
                         if !write_bounded(&mut stream, &frame).await {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(interval)).await;
+                        // Read the peer during the interval
+                        // wait: a close frame / hangup ends
+                        // the stream now, not one interval
+                        // (up to 30s) later at a failed write.
+                        if await_peer(
+                            &mut stream,
+                            &mut peer,
+                            tokio::time::sleep(Duration::from_millis(interval)),
+                        )
+                        .await
+                        .is_none()
+                        {
+                            break;
+                        }
                     }
                 } else {
                     let value = self.connections_json();
@@ -328,23 +363,13 @@ impl ServiceManager {
             }
             ("GET", "/memory") => {
                 // api_meta.go getMemory: one frame per second,
-                // the first frame reports inuse 0.
-                if self.websocket_upgrade(&mut stream, api, &request).await {
-                    let mut first = true;
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        let inuse = if first { 0 } else { clash_memory_inuse_bytes() };
-                        let oslimit = clash_memory_oslimit_bytes();
-                        first = false;
-                        let frame = websocket_frame(
-                            format!("{{\"inuse\":{inuse},\"oslimit\":{oslimit}}}").as_bytes(),
-                        );
-                        if !write_bounded(&mut stream, &frame).await {
-                            break;
-                        }
-                    }
-                } else {
-                    // Chunked JSON lines, same cadence.
+                // the first frame reports inuse 0. Websocket
+                // when upgraded, chunked JSON lines otherwise;
+                // either way the peer is read during the tick
+                // wait so a close/hangup ends the stream at
+                // once.
+                let websocket = self.websocket_upgrade(&mut stream, api, &request).await;
+                if !websocket {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n{}Connection: close\r\n\r\n",
                         self.cors_headers(api)
@@ -352,17 +377,31 @@ impl ServiceManager {
                     if !write_bounded(&mut stream, head.as_bytes()).await {
                         return;
                     }
-                    let mut first = true;
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        let inuse = if first { 0 } else { clash_memory_inuse_bytes() };
-                        let oslimit = clash_memory_oslimit_bytes();
-                        first = false;
-                        let line = format!("{{\"inuse\":{inuse},\"oslimit\":{oslimit}}}\n");
-                        let chunk = format!("{:x}\r\n{line}\r\n", line.len());
-                        if !write_bounded(&mut stream, chunk.as_bytes()).await {
-                            break;
-                        }
+                }
+                let mut peer = StreamPeer::new(websocket);
+                let mut first = true;
+                loop {
+                    if await_peer(
+                        &mut stream,
+                        &mut peer,
+                        tokio::time::sleep(Duration::from_secs(1)),
+                    )
+                    .await
+                    .is_none()
+                    {
+                        break;
+                    }
+                    let inuse = if first { 0 } else { clash_memory_inuse_bytes() };
+                    let oslimit = clash_memory_oslimit_bytes();
+                    first = false;
+                    let line = format!("{{\"inuse\":{inuse},\"oslimit\":{oslimit}}}");
+                    let payload = if websocket {
+                        websocket_frame(line.as_bytes())
+                    } else {
+                        format!("{:x}\r\n{line}\n\r\n", line.len() + 1).into_bytes()
+                    };
+                    if !write_bounded(&mut stream, &payload).await {
+                        break;
                     }
                 }
             }
@@ -409,15 +448,25 @@ impl ServiceManager {
                             .external_ui_download_url
                             .clone()
                             .unwrap_or_else(|| DEFAULT_EXTERNAL_UI_URL.to_string());
-                        match self
-                            .check_and_download_external_ui(api, dir, &url, true)
-                            .await
+                        // Bounded handler wait: the download
+                        // itself has no default timeout
+                        // (upstream semantics, opt-in
+                        // external_ui_download_timeout), but a
+                        // panel request must not pin its
+                        // connection on a stalled UI host or
+                        // behind another download holding the
+                        // external-UI lock.
+                        match tokio::time::timeout(
+                            Duration::from_secs(60),
+                            self.check_and_download_external_ui(api, dir, &url, true),
+                        )
+                        .await
                         {
-                            Ok(()) => {
+                            Ok(Ok(())) => {
                                 self.respond_json(&mut stream, api, 200, json!({"status": "ok"}))
                                     .await;
                             }
-                            Err(error) => {
+                            Ok(Err(error)) => {
                                 self.log_tagged(
                                     LogLevel::Error,
                                     "clash-api",
@@ -425,6 +474,20 @@ impl ServiceManager {
                                 );
                                 self.respond_error(&mut stream, api, 500, &error.to_string())
                                     .await;
+                            }
+                            Err(_) => {
+                                self.log_tagged(
+                                    LogLevel::Error,
+                                    "clash-api",
+                                    "upgrade external UI: timed out after 60s",
+                                );
+                                self.respond_error(
+                                    &mut stream,
+                                    api,
+                                    500,
+                                    "external UI upgrade timeout",
+                                )
+                                .await;
                             }
                         }
                     }
