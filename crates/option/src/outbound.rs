@@ -361,7 +361,7 @@ fn parse_outbound_kind(
             let (tls, transport) = parse_tls_transport(obj, "vmess outbound")?;
             let authenticated_length = get_bool(obj, "authenticated_length");
             let authenticated_length_mode = inout_validate::vmess_length_mode(obj)?;
-            // An explicit migration must not silently lose authenticated lengths,
+            // Both default and explicit beta.6 must reject loss of authenticated lengths,
             // including security=auto resolving to zero on TLS.
             if authenticated_length_mode == common::VmessLengthMode::Beta6
                 && authenticated_length

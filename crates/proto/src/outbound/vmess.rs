@@ -1557,11 +1557,12 @@ mod tests {
     #[test]
     fn response_length_mode_selects_one_pair() {
         let parts: [[u8; 16]; 4] = std::array::from_fn(|_| random_bytes(16).try_into().unwrap());
+        assert_eq!(VmessLengthMode::default(), VmessLengthMode::Beta6);
         let request = (&parts[0], &parts[1]);
         let response = (&parts[2], &parts[3]);
         assert_eq!(
             response_length_inputs(VmessLengthMode::default(), request, response),
-            response
+            request
         );
         assert_eq!(
             response_length_inputs(VmessLengthMode::Legacy, request, response),
