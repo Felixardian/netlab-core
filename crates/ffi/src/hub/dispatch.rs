@@ -121,7 +121,7 @@ pub(super) fn handle_message_with(
     // answered by one array message holding the responses
     // of the non-notification entries, in order. An empty
     // or oversized batch is one invalid_request response.
-    if let Some(batch) = parsed.as_array() {
+    if let Value::Array(batch) = parsed {
         if batch.is_empty() || batch.len() > MAX_BATCH {
             respond_error(
                 session,
@@ -146,7 +146,7 @@ pub(super) fn handle_message_with(
         return;
     }
     let mut responses = Vec::new();
-    handle_one(session, &parsed, &dispatch, &mut responses);
+    handle_one(session, parsed, &dispatch, &mut responses);
     for response in responses {
         if !session.deliver(response.to_string().into_bytes()) {
             hub().close(session.id);

@@ -154,11 +154,11 @@ fn valid_id(id: &Value) -> bool {
 /// id responds `{"cancelled": bool}`.
 pub(super) fn handle_one(
     session: &Arc<Session>,
-    parsed: &Value,
+    parsed: Value,
     dispatch: &impl Fn(&str, &Value, &CallCtx) -> HubResult,
     responses: &mut Vec<Value>,
 ) {
-    let Some(object) = parsed.as_object() else {
+    let Value::Object(mut object) = parsed else {
         responses.push(error_response(
             &Value::Null,
             &invalid_request("message must be a JSON object"),
@@ -331,7 +331,13 @@ pub(super) fn handle_one(
         }
         if !cancel_flag.load(Ordering::SeqCst) && !session.is_closed() {
             responses.push(match result {
-                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Ok(result) => {
+                    // Reuse the validated envelope and move the result instead of
+                    // serializing it back into a new Value. Never echo request fields.
+                    object.retain(|name, _| matches!(name.as_str(), "jsonrpc" | "id"));
+                    object.insert("result".into(), result);
+                    Value::Object(object)
+                }
                 Err(error) => error_response(id, &error),
             });
         }
@@ -476,5 +482,30 @@ mod jsonrpc_tests {
         handle_message_with(&session, b"[]", ok_dispatch);
         let got = wait(&inbox, 2);
         assert_eq!(got[1]["error"]["data"]["kind"], "invalid_request");
+    }
+
+    #[test]
+    fn successful_replies_keep_only_protocol_fields_and_owned_result() {
+        let (session, inbox) = session();
+        let payload = json!({"items": [null, 1, {"text": "λ\n\""}], "method": "nested"});
+        let requests = json!([
+            {"params":{"private_marker":"omit"},"id":"α\n\"","method":"read","jsonrpc":"2.0"},
+            {"method":"read","jsonrpc":"2.0","id":null,"params":null},
+            {"jsonrpc":"2.0","method":"notify","params":{}},
+            {"jsonrpc":"2.0","id":u64::MAX,"method":"read"},
+            {"jsonrpc":"2.0","id":-7,"method":"read","params":{"nested":[1,2]}}
+        ]);
+        handle_message_with(
+            &session,
+            &serde_json::to_vec(&requests).unwrap(),
+            |_, _, _| Ok(payload.clone()),
+        );
+        let got = wait(&inbox, 1);
+        let expected = [json!("α\n\""), Value::Null, json!(u64::MAX), json!(-7)]
+            .into_iter()
+            .map(|id| json!({"jsonrpc":"2.0","id":id,"result":payload}))
+            .collect::<Vec<_>>();
+        assert_eq!(got, vec![Value::Array(expected)]);
+        assert!(session.inflight.lock().unwrap().is_empty());
     }
 }
