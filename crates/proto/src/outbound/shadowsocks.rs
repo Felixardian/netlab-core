@@ -575,27 +575,41 @@ async fn shadowsocks_dial_inner(
         if send.wr.write_all(&send.frame[written..]).await.is_err() {
             return;
         }
-        let mut buf = [0u8; 0x3FFF];
+        // Leave space on either side of the existing read buffer for the
+        // authenticated length and payload tag. Keep the same read limit.
+        let mut buf = [0u8; CLASSIC_HEADER + 0x3fff + CLASSIC_TAG];
         loop {
-            let payload = match send.first.take() {
-                Some(mut header) => match app_rd.read(&mut buf).await {
-                    Ok(0) => header,
-                    Ok(n) => {
-                        header.extend_from_slice(&buf[..n]);
-                        header
-                    }
-                    Err(_) => break,
-                },
-                None => match app_rd.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => buf[..n].to_vec(),
-                },
+            let data = &mut buf[CLASSIC_HEADER..CLASSIC_HEADER + 0x3fff];
+            let n = match app_rd.read(data).await {
+                Ok(0) if send.first.is_none() => break,
+                Ok(n) => n,
+                Err(_) => break,
             };
-            for chunk in payload.chunks(0x3FFF) {
-                send.seal(chunk);
-                if send.wr.write_all(&send.frame).await.is_err() {
-                    return;
+            if let Some(mut header) = send.first.take() {
+                // The destination may push the first write across a frame
+                // boundary. Even an empty request must send the address.
+                header.extend_from_slice(&data[..n]);
+                for chunk in header.chunks(0x3fff) {
+                    send.seal(chunk);
+                    if send.wr.write_all(&send.frame).await.is_err() {
+                        return;
+                    }
                 }
+                continue;
+            }
+            let frame = match &send.enc {
+                ClassicClientCipher::Gcm(key) => {
+                    let frame = &mut buf[..CLASSIC_HEADER + n + CLASSIC_TAG];
+                    seal_gcm_frame(key, &mut send.counter, frame);
+                    &frame[..]
+                }
+                ClassicClientCipher::Other(_) => {
+                    send.seal(&data[..n]);
+                    &send.frame[..]
+                }
+            };
+            if send.wr.write_all(frame).await.is_err() {
+                return;
             }
         }
         let _ = send.wr.shutdown().await;
@@ -642,6 +656,30 @@ async fn shadowsocks_dial_inner(
         app,
         direct: Some((start, send)),
     }))
+}
+
+const CLASSIC_TAG: usize = 16;
+const CLASSIC_HEADER: usize = 2 + CLASSIC_TAG;
+
+// The body is already in its final wire position. Seal the two records
+// separately, in wire order, before handing the frame to write_all.
+fn seal_gcm_frame(key: &ring::aead::LessSafeKey, counter: &mut u64, frame: &mut [u8]) {
+    use ring::aead;
+    let (header, body) = frame.split_at_mut(CLASSIC_HEADER);
+    let len = body.len() - CLASSIC_TAG;
+    debug_assert!(len <= 0x3fff);
+    header[..2].copy_from_slice(&(len as u16).to_be_bytes());
+    for record in [header, body] {
+        let (plain, tag) = record.split_at_mut(record.len() - CLASSIC_TAG);
+        let mut iv = [0; aead::NONCE_LEN];
+        iv[..8].copy_from_slice(&counter.to_le_bytes());
+        let nonce = aead::Nonce::assume_unique_for_key(iv);
+        let auth = key
+            .seal_in_place_separate_tag(nonce, aead::Aad::empty(), plain)
+            .expect("bounded SS GCM record");
+        tag.copy_from_slice(auth.as_ref());
+        *counter += 1;
+    }
 }
 
 struct ClassicSend {
@@ -1531,6 +1569,61 @@ mod classic_client_tests {
                     records = &records[34 + len..];
                 }
                 assert_eq!(got, expected, "{method} capacity {capacity}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn classic_bulk_first_write_and_tail_survive_backpressure() {
+        for method in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"] {
+            let size = ss_key_len(method).unwrap();
+            let (mut app, mut peer, master, mut first) = request_pair(method, size + 7).await;
+            // Fill the application side before yielding. The address splits
+            // the first read, and the tiny wire forces partial frame writes.
+            let data = random_bytes(3 * 0x3fff + 23);
+            app.write_all(&data).await.unwrap();
+            app.shutdown().await.unwrap();
+            let mut wire = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                peer.read_to_end(&mut wire),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (salt, records) = wire.split_at(size);
+            let cipher = ss_cipher(method, &ss_subkey(&master, salt, size));
+            first.extend_from_slice(&data[..0x3fff]);
+            let mut counter = 0;
+            let mut expected = Vec::new();
+            for chunk in first.chunks(0x3fff).chain(data[0x3fff..].chunks(0x3fff)) {
+                expected.extend(ss_chunk_encrypt(&cipher, &mut counter, chunk));
+            }
+            assert_eq!(counter, 10);
+            assert_eq!(records, expected, "{method}");
+        }
+    }
+
+    #[test]
+    fn classic_bulk_gcm_matches_wire_across_counter_carries() {
+        for method in ["aes-128-gcm", "aes-256-gcm"] {
+            let material = random_bytes(ss_key_len(method).unwrap());
+            let reference = ss_cipher(method, &material);
+            let ClassicClientCipher::Gcm(key) = ClassicClientCipher::new(method, &material) else {
+                panic!("expected GCM");
+            };
+            let mut buf = vec![0xa5; 0x3fff + 34];
+            for start in [0, 0xff, 0xffff, 0xffff_ffff, 0x0102_0304_0506_0708] {
+                let mut counter = start;
+                let mut expected_counter = start;
+                for n in [0x3fff, 1, 0x3ffe, 2049, 2] {
+                    let data = random_bytes(n);
+                    buf[18..18 + n].copy_from_slice(&data);
+                    let expected = ss_chunk_encrypt(&reference, &mut expected_counter, &data);
+                    seal_gcm_frame(&key, &mut counter, &mut buf[..n + 34]);
+                    assert_eq!(counter, expected_counter);
+                    assert_eq!(&buf[..n + 34], expected, "{method} {start} {n}");
+                }
             }
         }
     }
