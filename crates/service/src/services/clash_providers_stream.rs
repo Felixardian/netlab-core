@@ -107,9 +107,27 @@ impl ServiceManager {
                     if !is_remote {
                         self.respond(stream, api, 204, "text/plain", b"", "").await;
                     } else {
-                        match self.host().refresh_provider(rest).await {
-                            Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
-                            Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
+                        // Bounded handler wait: a stalled
+                        // subscription fetch must not pin the
+                        // connection (and its admission
+                        // permit) indefinitely; the provider's
+                        // own loop keeps its schedule.
+                        match tokio::time::timeout(
+                            Duration::from_secs(30),
+                            self.host().refresh_provider(rest),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                self.respond(stream, api, 204, "text/plain", b"", "").await
+                            }
+                            Ok(Err(e)) => {
+                                self.respond_error(stream, api, 503, &e.to_string()).await
+                            }
+                            Err(_) => {
+                                self.respond_error(stream, api, 503, "provider refresh timeout")
+                                    .await
+                            }
                         }
                     }
                 }
@@ -126,7 +144,21 @@ impl ServiceManager {
                 self.respond(stream, api, 405, "text/plain", b"", "").await;
                 return;
             }
-            let _ = self.host().provider_health_check(name).await;
+            // Bounded handler wait (still always 204): a
+            // wedged probe batch must not pin the connection.
+            if tokio::time::timeout(
+                Duration::from_secs(30),
+                self.host().provider_health_check(name),
+            )
+            .await
+            .is_err()
+            {
+                self.log_tagged(
+                    LogLevel::Warn,
+                    "clash-api",
+                    "provider healthcheck timed out after 30s",
+                );
+            }
             self.respond(stream, api, 204, "text/plain", b"", "").await;
             return;
         }
@@ -185,9 +217,22 @@ impl ServiceManager {
             }
         }
         let (mut last_up, mut last_down) = self.traffic_totals();
+        let mut peer = StreamPeer::new(websocket, &request.leftover);
         loop {
             // server.go traffic(): first frame after one tick.
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // The tick wait also reads the peer, so a close
+            // frame / hangup ends the stream at once instead
+            // of at the next failed write.
+            if await_peer(
+                stream,
+                &mut peer,
+                tokio::time::sleep(Duration::from_secs(1)),
+            )
+            .await
+            .is_none()
+            {
+                return;
+            }
             let (up, down) = self.traffic_totals();
             let line = format!(
                 "{{\"up\":{},\"down\":{}}}",
@@ -224,6 +269,14 @@ impl ServiceManager {
             self.respond_error(stream, api, 400, "Body invalid").await;
             return;
         };
+        // Subscribe before writing the response head: the
+        // subscription is live-only (entries from before it
+        // are not replayed, observable.go push channel,
+        // capacity 128, lagging drops), so subscribing after
+        // the head lost every line logged while the head was
+        // in flight — a panel that saw the 200 and then
+        // logged a probe could miss its own line.
+        let mut subscription = self.logger.subscribe();
         let websocket = self.websocket_upgrade(stream, api, request).await;
         if !websocket {
             let head = format!(
@@ -234,10 +287,6 @@ impl ServiceManager {
                 return;
             }
         }
-        // Observable subscription is live-only upstream: entries
-        // from before this subscription are not replayed. Push
-        // channel (observable.go), capacity 128; lagging drops.
-        let mut subscription = self.logger.subscribe();
         // Heartbeat: without it a disconnected client is
         // only noticed on the next log line, so quiet
         // periods accumulate dead stream tasks (the
@@ -246,22 +295,35 @@ impl ServiceManager {
         // line panels skip; a failed heartbeat write ends
         // the stream. Writes are time-bounded so a
         // half-open slow consumer cannot pin the task.
+        // await_peer additionally reads the socket during
+        // the wait, so a close frame / hangup (and client
+        // pings, answered with pong) are handled at once
+        // instead of at the next heartbeat write.
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         heartbeat.tick().await;
+        let mut peer = StreamPeer::new(websocket, &request.leftover);
         loop {
-            let entry = tokio::select! {
-                _ = heartbeat.tick() => {
-                    let payload: &[u8] = if websocket { &[0x89, 0x00] } else { b"\n" };
-                    let write = async {
-                        stream.write_all(payload).await?;
-                        stream.flush().await
-                    };
-                    match tokio::time::timeout(Duration::from_secs(10), write).await {
-                        Ok(Ok(())) => continue,
-                        _ => return,
-                    }
+            enum Wake {
+                Heartbeat,
+                Entry(Result<common::LogEntry, tokio::sync::broadcast::error::RecvError>),
+            }
+            let wake = await_peer(stream, &mut peer, async {
+                tokio::select! {
+                    _ = heartbeat.tick() => Wake::Heartbeat,
+                    received = subscription.recv() => Wake::Entry(received),
                 }
-                received = subscription.recv() => received,
+            })
+            .await;
+            let entry = match wake {
+                None => return,
+                Some(Wake::Heartbeat) => {
+                    let payload: &[u8] = if websocket { &[0x89, 0x00] } else { b"\n" };
+                    if !write_bounded(stream, payload).await {
+                        return;
+                    }
+                    continue;
+                }
+                Some(Wake::Entry(received)) => received,
             };
             match entry {
                 Ok(entry) => {
@@ -275,13 +337,8 @@ impl ServiceManager {
                     } else {
                         format!("{line}\n").into_bytes()
                     };
-                    let write = async {
-                        stream.write_all(&payload).await?;
-                        stream.flush().await
-                    };
-                    match tokio::time::timeout(Duration::from_secs(10), write).await {
-                        Ok(Ok(())) => {}
-                        _ => return,
+                    if !write_bounded(stream, &payload).await {
+                        return;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -316,86 +373,126 @@ impl ServiceManager {
                 .await;
             return;
         }
-        let root = std::path::Path::new(dir);
-        let index = root.join("index.html");
-        let path = root.join(rel);
-        let path = if path.is_dir() {
-            path.join("index.html")
-        } else {
-            path
-        };
-        let resolved = match (std::fs::canonicalize(root), std::fs::canonicalize(&path)) {
-            (Ok(root_real), Ok(path_real)) if path_real.starts_with(&root_real) => Some(path_real),
-            _ => None,
-        };
-        if let Some(path) = resolved {
-            if let Ok(body) = std::fs::read(&path) {
-                let content_type = match path.extension().and_then(|e| e.to_str()) {
-                    Some("html") => "text/html; charset=utf-8",
-                    Some("js") | Some("mjs") => "text/javascript",
-                    Some("css") => "text/css",
-                    Some("json") => "application/json",
-                    Some("png") => "image/png",
-                    Some("jpg") | Some("jpeg") => "image/jpeg",
-                    Some("gif") => "image/gif",
-                    Some("svg") => "image/svg+xml",
-                    Some("ico") => "image/x-icon",
-                    Some("webp") => "image/webp",
-                    Some("woff") => "font/woff",
-                    Some("woff2") => "font/woff2",
-                    Some("ttf") => "font/ttf",
-                    Some("map") => "application/json",
-                    Some("txt") => "text/plain; charset=utf-8",
-                    Some("wasm") => "application/wasm",
-                    _ => "application/octet-stream",
-                };
-                // index.html must revalidate so a re-downloaded UI
-                // is picked up; hashed assets may cache.
-                let extra = if content_type.starts_with("text/html") {
+        // All filesystem work (canonicalize + read of a
+        // possibly multi-MB asset) runs on the blocking
+        // pool: on the async workers a slow disk / large
+        // bundle stalled every other clash_api handler and
+        // the engine tasks sharing the runtime.
+        enum UiFile {
+            Served {
+                content_type: &'static str,
+                body: Vec<u8>,
+                no_cache: bool,
+            },
+            NotReady,
+            NotFound,
+        }
+        let dir = dir.clone();
+        let rel = rel.to_string();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let root = std::path::Path::new(&dir);
+            let index = root.join("index.html");
+            let path = root.join(&rel);
+            let path = if path.is_dir() {
+                path.join("index.html")
+            } else {
+                path
+            };
+            let resolved = match (std::fs::canonicalize(root), std::fs::canonicalize(&path)) {
+                (Ok(root_real), Ok(path_real)) if path_real.starts_with(&root_real) => {
+                    Some(path_real)
+                }
+                _ => None,
+            };
+            if let Some(path) = resolved {
+                if let Ok(body) = std::fs::read(&path) {
+                    let content_type = match path.extension().and_then(|e| e.to_str()) {
+                        Some("html") => "text/html; charset=utf-8",
+                        Some("js") | Some("mjs") => "text/javascript",
+                        Some("css") => "text/css",
+                        Some("json") => "application/json",
+                        Some("png") => "image/png",
+                        Some("jpg") | Some("jpeg") => "image/jpeg",
+                        Some("gif") => "image/gif",
+                        Some("svg") => "image/svg+xml",
+                        Some("ico") => "image/x-icon",
+                        Some("webp") => "image/webp",
+                        Some("woff") => "font/woff",
+                        Some("woff2") => "font/woff2",
+                        Some("ttf") => "font/ttf",
+                        Some("map") => "application/json",
+                        Some("txt") => "text/plain; charset=utf-8",
+                        Some("wasm") => "application/wasm",
+                        _ => "application/octet-stream",
+                    };
+                    // index.html must revalidate so a
+                    // re-downloaded UI is picked up; hashed
+                    // assets may cache.
+                    return UiFile::Served {
+                        no_cache: content_type.starts_with("text/html"),
+                        content_type,
+                        body,
+                    };
+                }
+            }
+            if !index.is_file() {
+                return UiFile::NotReady;
+            }
+            // SPA fallback: an extensionless route is a
+            // client-side route, serve the app shell.
+            // Missing assets (with an extension) stay a
+            // real 404.
+            let last = rel.rsplit('/').next().unwrap_or(&rel);
+            if !last.contains('.') {
+                if let Ok(body) = std::fs::read(&index) {
+                    return UiFile::Served {
+                        content_type: "text/html; charset=utf-8",
+                        body,
+                        no_cache: true,
+                    };
+                }
+            }
+            UiFile::NotFound
+        })
+        .await;
+        match outcome {
+            Ok(UiFile::Served {
+                content_type,
+                body,
+                no_cache,
+            }) => {
+                let extra = if no_cache {
                     "Cache-Control: no-cache\r\n"
                 } else {
                     ""
                 };
                 self.respond(stream, api, 200, content_type, &body, extra)
                     .await;
-                return;
             }
-        }
-        if !index.is_file() {
-            // Not downloaded yet (or the download failed): the API
-            // keeps serving and startup was never blocked; say so
-            // explicitly instead of a bare 404.
-            let body = b"<!doctype html><html><head><meta charset=\"utf-8\"><title>external UI</title></head><body><h1>External UI not ready</h1><p>The web UI is still downloading in the background, or its download failed. Check the core log, then reload this page.</p></body></html>";
-            self.respond(
-                stream,
-                api,
-                503,
-                "text/html; charset=utf-8",
-                body,
-                "Cache-Control: no-store\r\nRetry-After: 5\r\n",
-            )
-            .await;
-            return;
-        }
-        // SPA fallback: an extensionless route is a client-side
-        // route, serve the app shell. Missing assets (with an
-        // extension) stay a real 404.
-        let last = rel.rsplit('/').next().unwrap_or(rel);
-        if !last.contains('.') {
-            if let Ok(body) = std::fs::read(&index) {
+            Ok(UiFile::NotReady) => {
+                // Not downloaded yet (or the download
+                // failed): the API keeps serving and startup
+                // was never blocked; say so explicitly
+                // instead of a bare 404.
+                let body = b"<!doctype html><html><head><meta charset=\"utf-8\"><title>external UI</title></head><body><h1>External UI not ready</h1><p>The web UI is still downloading in the background, or its download failed. Check the core log, then reload this page.</p></body></html>";
                 self.respond(
                     stream,
                     api,
-                    200,
+                    503,
                     "text/html; charset=utf-8",
-                    &body,
-                    "Cache-Control: no-cache\r\n",
+                    body,
+                    "Cache-Control: no-store\r\nRetry-After: 5\r\n",
                 )
                 .await;
-                return;
+            }
+            Ok(UiFile::NotFound) => {
+                self.respond_error(stream, api, 404, "Resource not found")
+                    .await;
+            }
+            Err(_) => {
+                self.respond_error(stream, api, 500, "external UI read failed")
+                    .await;
             }
         }
-        self.respond_error(stream, api, 404, "Resource not found")
-            .await;
     }
 }

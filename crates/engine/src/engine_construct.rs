@@ -413,6 +413,13 @@ impl Engine {
     /// close_endpoints/TUN shutdown), then close_tasks +
     /// bounded wait_tasks, then runtime shutdown.
     pub fn close_tasks(&self) {
+        // Service tasks (clash_api listener included) die
+        // with this generation; clear the started latch and
+        // advertised clash_api address so a same-engine
+        // restart re-runs start_services and rebinds.
+        // Callers that wait for the old ports to free
+        // capture the addresses before close_tasks.
+        self.service.reset_services_for_restart();
         self.scope.close_tasks();
     }
 

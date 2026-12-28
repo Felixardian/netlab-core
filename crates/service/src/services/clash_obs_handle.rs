@@ -38,6 +38,7 @@ impl ServiceManager {
             query: query.clone(),
             headers: HashMap::new(),
             body: Vec::new(),
+            leftover: Vec::new(),
         };
         self.handle_observability(stream, &api, method, path, &request)
             .await;

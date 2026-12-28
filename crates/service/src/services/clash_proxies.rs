@@ -275,7 +275,12 @@ impl ServiceManager {
         // An expired panel timeout is an already-cancelled
         // overall context upstream: the batch returns an
         // empty result without deleting history, not a 504.
-        let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
+        // Clamp to 60s: the 32-bit millisecond parse admits
+        // ~24 days, which would pin the handler (and its
+        // admission permit) on a wedged member probe. The
+        // single-proxy delay needs no clamp (16-bit parse,
+        // max ~32s).
+        let timeout = Duration::from_millis(timeout_ms.max(0) as u64).min(Duration::from_secs(60));
         // urltest/loadbalance groups probe their configured
         // link (their URLTest(ctx)); selector groups probe
         // the query url.

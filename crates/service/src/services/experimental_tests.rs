@@ -18,6 +18,7 @@ fn observability_cursor_roundtrip() {
         query: HashMap::from([("cursor".to_string(), cursor)]),
         headers: HashMap::new(),
         body: Vec::new(),
+        leftover: Vec::new(),
     };
     let (ms, id) = parse_obs_cursor(&request).unwrap().unwrap();
     assert_eq!(ms, 1_700_000_000_123);

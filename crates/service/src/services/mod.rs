@@ -72,8 +72,12 @@
 //!   markers remain as the no-cache fallback), and
 //!   external_ui_http_client + external_ui_download_detour
 //!   together fail startup with the upstream text. The
-//!   download keeps a 300s cap upstream does not have, so
-//!   a hung UI host cannot stall startup forever.
+//!   synchronous startup download has no default timeout,
+//!   matching upstream (residual, deliberately not
+//!   deviated): a hung UI host stalls clash_api startup
+//!   unless the config sets the opt-in
+//!   external_ui_download_timeout. The POST /upgrade/ui
+//!   handler wait is separately bounded (60s).
 //! - experimental.debug: listen serves /debug/gc,
 //!   /debug/memory and /debug/pprof. pprof heap/allocs/
 //!   goroutine/threadcreate/block/mutex answer

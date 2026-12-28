@@ -164,6 +164,19 @@ impl ServiceManager {
         *self.clash_api_addr.lock().unwrap()
     }
 
+    /// Engine stop (close_tasks): the service tasks —
+    /// clash_api listener included — are being aborted, so
+    /// forget the started latch and the advertised
+    /// clash_api address. Without this a same-engine
+    /// restart saw services_started still set, skipped
+    /// start_services as idempotent, and never rebound the
+    /// clash_api listener while clash_api_addr kept
+    /// pointing at the dead one.
+    pub fn reset_services_for_restart(&self) {
+        *self.services_started.lock().unwrap() = false;
+        *self.clash_api_addr.lock().unwrap() = None;
+    }
+
     /// B-S3: listen addresses of started services, so stop
     /// can wait for their ports to free like inbound and
     /// clash_api ports.

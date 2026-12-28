@@ -2047,3 +2047,115 @@ async fn clash_delete_connections_resets_network() {
     }
     engine.close_tasks();
 }
+
+/// Same-engine restart: stop (close_tasks) must reset the
+/// services_started latch and clash_api_addr, or the second
+/// start skips start_services as idempotent and the clash
+/// API listener never rebinds while the stale address is
+/// still advertised.
+#[tokio::test]
+async fn clash_api_rebinds_on_same_engine_restart() {
+    let json = r#"{
+      "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "experimental": {
+        "clash_api": {"external_controller": "127.0.0.1:0", "secret": "s3cret"}
+      }
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+    let (status, _) = http(api, "GET", "/version", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+
+    engine.close_tasks();
+    assert!(
+        engine.wait_tasks(std::time::Duration::from_secs(2)).await,
+        "tasks drain on stop"
+    );
+    assert_eq!(engine.clash_api_addr(), None, "addr cleared on stop");
+
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api rebound");
+    let (status, body) = http(api, "GET", "/version", Some("s3cret"), None).await;
+    assert_eq!(status, 200, "{body}");
+    engine.close_tasks();
+}
+
+/// Streaming websocket endpoints read the peer: a client
+/// ping is answered with pong and a close frame ends the
+/// stream (close echo + EOF) instead of the loop writing
+/// into a dead socket until a write eventually fails.
+#[tokio::test]
+async fn clash_ws_traffic_answers_ping_and_close() {
+    let json = r#"{
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "experimental": {
+        "clash_api": {"external_controller": "127.0.0.1:0", "secret": "s3cret"}
+      }
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+
+    let mut stream = TcpStream::connect(api).await.unwrap();
+    let req = format!(
+        "GET /traffic?token=s3cret HTTP/1.1\r\nHost: {api}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    // Masked ping "hb" (mask 11 22 33 44), then masked close.
+    let ping = [
+        0x89u8,
+        0x82,
+        0x11,
+        0x22,
+        0x33,
+        0x44,
+        b'h' ^ 0x11,
+        b'b' ^ 0x22,
+    ];
+    stream.write_all(&ping).await.unwrap();
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !raw.windows(4).any(|w| w == [0x8a, 2, b'h', b'b']) {
+        assert!(std::time::Instant::now() < deadline, "no pong: {raw:?}");
+        match tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut chunk)).await
+        {
+            Ok(Ok(n)) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+            other => panic!("stream ended before pong: {other:?} {raw:?}"),
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&raw).contains("101 Switching Protocols"),
+        "{raw:?}"
+    );
+
+    let close = [
+        0x88u8,
+        0x82,
+        0x11,
+        0x22,
+        0x33,
+        0x44,
+        0x03 ^ 0x11,
+        0xe8 ^ 0x22,
+    ];
+    stream.write_all(&close).await.unwrap();
+    // Close echo, then EOF: the handler task ends.
+    let mut tail = Vec::new();
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut chunk)).await
+        {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => tail.extend_from_slice(&chunk[..n]),
+            other => panic!("no EOF after close frame: {other:?} tail={tail:?}"),
+        }
+    }
+    assert!(
+        tail.windows(2).any(|w| w == [0x88, 0x00]),
+        "close echo missing: {tail:?}"
+    );
+    engine.close_tasks();
+}
