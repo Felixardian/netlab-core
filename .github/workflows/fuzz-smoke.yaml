@@ -1,0 +1,33 @@
+name: Fuzz Smoke
+# Short weekly fuzz of untrusted-input parsers (config JSON, rule sets).
+# Crash artifacts are uploaded for reproduction; PRs are not gated on it.
+on:
+  schedule:
+    - cron: "43 3 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fuzz-smoke
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz config parser (5 minutes)
+        run: cargo +nightly fuzz run config_parse -- -max_total_time=300 -timeout=10
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ github.sha }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
