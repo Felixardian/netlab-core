@@ -217,12 +217,22 @@ pub fn auto_detect_interface() -> bool {
 }
 
 /// Host default interface (libbox `UpdateDefaultInterface`):
-/// name + index, either may be empty/0 when the host only knows
-/// the network type.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// name + index. The default (empty name, index -1) is the
+/// "no default network" state; index -1 from the host
+/// clears the network identity the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultInterface {
     pub name: String,
     pub index: i32,
+}
+
+impl Default for DefaultInterface {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            index: -1,
+        }
+    }
 }
 
 fn bind_interface_slot() -> &'static Mutex<Option<String>> {

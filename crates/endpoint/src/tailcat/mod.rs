@@ -1673,6 +1673,11 @@ pub struct TailcatClient {
     fetcher: Option<MapFetcher>,
     resolver: DerpResolver,
     state: tokio::sync::Mutex<ClientState>,
+    /// Bumped on network switch: a node whose creation
+    /// straddled the switch is discarded instead of
+    /// pooled (its UDP/DERP sockets pin the old network).
+    /// The client itself (and its identity key) survives.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -1704,6 +1709,7 @@ impl TailcatClient {
             fetcher,
             resolver,
             state: tokio::sync::Mutex::new(ClientState::default()),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -1711,7 +1717,22 @@ impl TailcatClient {
         public_key(&self.private_key)
     }
 
+    /// InterfaceUpdated (network switch): close the
+    /// current node so the next dial rebuilds it (same
+    /// identity key) on the new network instead of
+    /// reusing UDP/DERP sockets pinned to the old one.
+    pub fn reset_network(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut state) = self.state.try_lock() {
+            if let Some(node) = state.node.take() {
+                node.close();
+            }
+        }
+    }
+
     async fn ensure_node(&self) -> Result<Arc<Node>, CoreError> {
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         let mut state = self.state.lock().await;
         if let Some(node) = &state.node {
             if !node.is_closed() {
@@ -1748,6 +1769,12 @@ impl TailcatClient {
         if let Err(error) = node.shared.wait_meowed().await {
             node.close();
             return Err(msg(format!("connect to server: {error}")));
+        }
+        if self.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            // Network switched while this node was being
+            // created: its sockets pin the old network.
+            node.close();
+            return Err(msg("tailcat: network switched during connect"));
         }
         self.engine.log_tagged(
             LogLevel::Info,

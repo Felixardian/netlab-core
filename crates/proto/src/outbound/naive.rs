@@ -290,6 +290,21 @@ impl NaiveClient {
         }
     }
 
+    /// InterfaceUpdated (network switch): drop every
+    /// pooled h2 connection — each rides the old network.
+    /// Sync and best-effort on the pool lock (held across
+    /// an in-flight connect); the engine also orphans
+    /// this client on reset (map drain), so a contended
+    /// lock cannot make a later dial reuse them.
+    /// Dropping the pooled `SendRequest`s closes the
+    /// connections once in-flight streams end (close-all
+    /// kills those streams on reset).
+    pub fn reset_network(&self) {
+        if let Ok(mut connections) = self.connections.try_lock() {
+            connections.clear();
+        }
+    }
+
     fn pool_size(&self) -> usize {
         // cronet insecure_concurrency: 0/1 = single connection.
         (self.params.insecure_concurrency.max(1)) as usize

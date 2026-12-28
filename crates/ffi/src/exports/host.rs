@@ -230,9 +230,23 @@ pub(crate) unsafe fn impl_update_host_environment(
             if !problems.is_empty() {
                 return Err(FfiError::invalid(problems.join("; ")));
             }
+            // Canonicalize host vocabulary (Wi-Fi/mobile/
+            // wired/...) to the rule-matching values, then
+            // apply the same ResetNetwork matrix as the
+            // other entrances: a type/SSID/BSSID/expensive/
+            // constrained change while running resets
+            // pooled sessions instead of riding the old
+            // network. Pre-start pushes only store the
+            // environment (no connections, and no forced
+            // urltest recheck at cold start).
+            env.normalize_network_types();
+            let network_changed = inner.host_environment.network_identity_changed(&env);
             inner.host_environment = env.clone();
             if let Some(engine) = &inner.engine {
                 engine.set_host_environment(env);
+                if network_changed && inner.started_at.is_some() {
+                    engine.reset_network();
+                }
             }
             Ok(None)
         },
@@ -297,18 +311,46 @@ pub(crate) unsafe fn impl_update_default_interface(
             // set only after the service validated (E19):
             // a null/unknown service must not move it.
             let previous = ::platform::default_interface();
+            let previous_env = inner.host_environment.clone();
+            // index -1 (or an empty name) is the host's
+            // "no default network" publication: clear the
+            // network identity instead of keeping the last
+            // network's type. Deviation (explicit): no
+            // Pause semantics — dials are not suspended,
+            // they just stop matching network_type rules
+            // until a default network returns.
+            let no_network = interface_index < 0 || name.is_empty();
+            let (name, interface_index) = if no_network {
+                (String::new(), -1)
+            } else {
+                (name, interface_index)
+            };
             let interface_changed = previous.name != name || previous.index != interface_index;
             ::platform::set_default_interface(::platform::DefaultInterface {
                 name,
                 index: interface_index,
             });
-            inner.host_environment.network_type = Some(network_type.to_string());
-            inner.host_environment.network_is_expensive = Some(is_expensive != 0);
-            inner.host_environment.network_is_constrained = Some(is_constrained != 0);
+            if no_network {
+                inner.host_environment.network_type = None;
+                inner.host_environment.network_is_expensive = None;
+                inner.host_environment.network_is_constrained = None;
+            } else {
+                inner.host_environment.network_type = Some(network_type.to_string());
+                inner.host_environment.network_is_expensive = Some(is_expensive != 0);
+                inner.host_environment.network_is_constrained = Some(is_constrained != 0);
+            }
             let env = inner.host_environment.clone();
+            // Same ResetNetwork matrix as the other
+            // entrances: name/index, type, and the
+            // expensive/constrained flags all count — a
+            // same-interface metered/type flip is still a
+            // network change for pooled sessions. Only
+            // while running (pre-start has no connections
+            // and must not force a urltest recheck).
+            let network_changed = interface_changed || previous_env.network_identity_changed(&env);
             if let Some(engine) = &inner.engine {
                 engine.set_host_environment(env);
-                if interface_changed {
+                if network_changed && inner.started_at.is_some() {
                     // notifyInterfaceUpdate -> ResetNetwork.
                     engine.reset_network();
                 }
@@ -382,6 +424,29 @@ pub(crate) unsafe fn impl_send_notification(
     )
 }
 
+/// Explicit ResetNetwork (hub `service.resetNetwork`):
+/// the host calls this when it knows the network changed
+/// in a way the pushed fields cannot express (same
+/// interface name/type/SSID, new underlying network).
+/// Closes tracked connections and every pooled outbound
+/// session and force-rechecks urltest groups. A stopped
+/// service is a no-op success.
+pub(crate) unsafe fn impl_reset_network(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            if inner.started_at.is_some() {
+                if let Some(engine) = &inner.engine {
+                    engine.reset_network();
+                }
+            }
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
 /// Report the host VPN lifecycle for the R5 fail-closed
 /// protect gate (`common::platform`): state 0 unmanaged,
 /// 1 starting, 2 running, 3 stopping, 4 stopped, 5 revoked;
@@ -393,6 +458,15 @@ pub(crate) unsafe fn impl_send_notification(
 /// and `stopping` while a start/stop call holds the service
 /// lock, so locking here would deadlock. The state is
 /// process-wide, like the protector registry.
+///
+/// A transition into `revoked` also runs ResetNetwork on
+/// the running engine (via the weak active-engine
+/// registry, still no service lock): the TUN and the
+/// network under every pooled session are gone, so
+/// tracked connections and session pools must not ride
+/// them while the host decides to stop/restart. The
+/// engine itself is not stopped — that stays the host's
+/// call.
 pub(crate) unsafe fn impl_set_vpn_lifecycle(
     _service: *mut SbService,
     state: i32,
@@ -407,10 +481,16 @@ pub(crate) unsafe fn impl_set_vpn_lifecycle(
                 format!("unknown VPN lifecycle state: {state}"),
             );
         };
+        let previous = ::platform::vpn_lifecycle().lifecycle;
         ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
             lifecycle,
             routes_withdrawn: routes_withdrawn != 0,
         });
+        if lifecycle == ::platform::VpnLifecycle::Revoked
+            && previous != ::platform::VpnLifecycle::Revoked
+        {
+            crate::service::reset_active_engine_network();
+        }
         SBFFI_OK
     })
 }

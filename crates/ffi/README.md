@@ -268,6 +268,7 @@ a working migration transform and stays advertised.
 | `service.refreshProvider` | `service, tag` | {} | `sbffi_refresh_provider` |
 | `service.refreshRuleSet` | `service, tag` | {} | `sbffi_refresh_rule_set` |
 | `service.reload` | `service, config` | {} | `sbffi_service_reload` |
+| `service.resetNetwork` | `service` | {} | (hub-native) |
 | `service.ruleSets` | `service` | string (JSON text) | `sbffi_rule_sets` |
 | `service.runScriptTask` | `service, kind, index` | {} | `sbffi_run_script_task` |
 | `service.selectOutbound` | `service, group, member` | {} | `sbffi_select_outbound` |
@@ -404,7 +405,8 @@ host links it), device verification of the hub build.
 | `PlatformInterface.GetInterfaces` / `NetworkInterface` | `get_interfaces` callback (JSON), addresses feed interface conditions |
 | `PlatformInterface.ReadWIFIState` / `WIFIState` | `read_wifi_state` callback → wifi_ssid/bssid conditions |
 | `PlatformInterface.FindConnectionOwner` / `ConnectionOwner` | `find_connection_owner` callback, per-flow cached, fills process/package/user for route conditions |
-| `InterfaceUpdateListener.UpdateDefaultInterface` | `service.updateDefaultInterface` (host pushes) |
+| `InterfaceUpdateListener.UpdateDefaultInterface` | `service.updateDefaultInterface` (host pushes; name/index/type/expensive/constrained changes ResetNetwork while running, index -1/empty name clears the network identity) |
+| Network switch / `ResetNetwork` | All entrances (`service.updateDefaultInterface`, `service.updateHostEnvironment`, `service.refreshPlatformState`) share one change matrix (type/SSID/BSSID/expensive/constrained + default interface name/index) and ResetNetwork while running: tracked connections close, idle HTTP/DNS pools reset, every pooled outbound session pool (anytls/mux/v2ray/ssh/snell/naive/quic; tailcat node) resets, urltest force-rechecks. `service.resetNetwork` is the explicit form for same-name switches the pushed fields cannot express. `service.setVpnLifecycle(revoked)` also ResetNetworks (engine not stopped). Network-type pushes canonicalize to wifi/cellular/ethernet/other. Stop clears network environment fields + host-interface slot + adopted TUN fds (single-use per start; re-adopt or answer `open_tun` each start — `service.reload` therefore needs the `open_tun` callback, or stop → re-adopt → start — and re-push environment after start/reload if `get_interfaces` carries no default marker). Deviations: no `Pause` semantics on network loss; WireGuard/tailscale endpoints have no rebind entry point yet (roaming/re-handshake only) |
 | `PlatformInterface.SendNotification`/`CancelNotification` | callbacks + `sbffi_send_notification` passthrough |
 | `PlatformInterface.ClearDNSCache` | callback, fired on clash-mode change |
 | `Version()` | `sbffi_version` / `sbffi_abi_version` |
@@ -460,8 +462,10 @@ yet and must not be assumed:
   `UnderAppStore` / `IncludeAllNetworks` (iOS concepts),
   `AvailablePort`, `RandomHex`, profile import / remote profile,
   HTTP client factory (`NewHTTPClient`), `Pause`/`Wake`/
-  `RecordScreenState`/`ResetNetwork`/`NeedWIFIState`/
-  `NeedFindProcess` (host drives refresh explicitly).
+  `RecordScreenState`/`NeedWIFIState`/`NeedFindProcess`
+  (host drives refresh explicitly; `ResetNetwork` is
+  `service.resetNetwork`, see the network-switch row
+  above).
 - SBR `ui_*.go` batches 1, 2, 3a and 3b (runtime diagnostics)
   are ported; see `crates/service/src/ui/` and
   `crates/service/src/ui_runtime.rs`. The MitM/modules/scripts runtime

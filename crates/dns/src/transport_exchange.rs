@@ -408,6 +408,14 @@ impl DnsRouter {
                     return Err(last_err);
                 }
                 Err(error) => {
+                    // Timeout evicts too: the pooled socket
+                    // just blackholed a query (network gone
+                    // under it); the next query must dial
+                    // fresh instead of timing out on the
+                    // same connection again.
+                    if matches!(error, MuxError::Timeout) {
+                        self.dns_state.conn_pools.evict_udp(&key, mux.id);
+                    }
                     let error = error.into_core("dns: udp timeout");
                     return Err(match &remote.detour {
                         Some(detour) => msg(format!(
@@ -485,7 +493,15 @@ impl DnsRouter {
                     }
                     return Err(last_err);
                 }
-                Err(error) => return Err(error.into_core("dns: tcp timeout")),
+                Err(error) => {
+                    // Timeout evicts too (see udp path): a
+                    // pooled stream that blackholed a query
+                    // must not serve the next one.
+                    if matches!(error, MuxError::Timeout) {
+                        self.dns_state.conn_pools.evict_stream(&key, mux.id);
+                    }
+                    return Err(error.into_core("dns: tcp timeout"));
+                }
             }
         }
         Err(last_err)

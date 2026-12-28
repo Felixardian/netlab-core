@@ -147,8 +147,9 @@ fn hub_hello_and_protocol_errors() {
     // Advertised methods only: the 16 removed-processing
     // stubs dispatch but are not advertised (see
     // UNADVERTISED_REMOVED_METHODS). Hub-native additions
-    // include service.tailscaleStatus and service.stunTest.
-    assert_eq!(methods.len(), 86, "{methods:?}");
+    // include service.tailscaleStatus, service.stunTest
+    // and service.resetNetwork.
+    assert_eq!(methods.len(), 87, "{methods:?}");
     for removed in [
         "config.describeModule",
         "service.mitmGenerateCa",
@@ -168,6 +169,7 @@ fn hub_hello_and_protocol_errors() {
         "service.urlTest",
         "service.stunTest",
         "service.tailscaleStatus",
+        "service.resetNetwork",
         "ui.addConfigNodes",
         "warpTask.register",
         "events.watch",
@@ -453,6 +455,7 @@ fn hub_service_lifecycle_and_events() {
     }
     client.call_ok("service.clearLogs", json!({"service": service}));
     client.call_ok("service.refreshPlatformState", json!({"service": service}));
+    client.call_ok("service.resetNetwork", json!({"service": service}));
     client.call_ok(
         "service.updateHostEnvironment",
         json!({"service": service, "environment_json": "{}"}),

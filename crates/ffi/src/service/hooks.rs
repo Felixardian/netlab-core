@@ -17,6 +17,7 @@ pub(crate) struct DefaultNetwork {
     pub(crate) index: i32,
     pub(crate) network_type: String,
     pub(crate) metered: Option<bool>,
+    pub(crate) constrained: Option<bool>,
 }
 
 /// `None`: no entry carries a `default` marker (older
@@ -32,19 +33,16 @@ pub(crate) fn default_network_from_interfaces(
         match interface.get("default") {
             Some(Value::Bool(true)) => {
                 let network_type = match &interface["type"] {
-                    Value::String(text) => match text.to_ascii_lowercase().as_str() {
-                        "wifi" | "wi-fi" => "wifi",
-                        "cellular" => "cellular",
-                        "ethernet" | "wired" => "ethernet",
-                        _ => "other",
-                    },
+                    Value::String(text) => {
+                        common::normalize_network_type(text).unwrap_or_else(|| "other".into())
+                    }
                     Value::Number(n) => match n.as_i64() {
-                        Some(0) => "wifi",
-                        Some(1) => "cellular",
-                        Some(2) => "ethernet",
-                        _ => "other",
+                        Some(0) => "wifi".into(),
+                        Some(1) => "cellular".into(),
+                        Some(2) => "ethernet".into(),
+                        _ => "other".into(),
                     },
-                    _ => "other",
+                    _ => "other".into(),
                 };
                 return Some(Some(DefaultNetwork {
                     name: interface["name"].as_str().unwrap_or_default().to_string(),
@@ -52,8 +50,13 @@ pub(crate) fn default_network_from_interfaces(
                         .as_i64()
                         .and_then(|v| i32::try_from(v).ok())
                         .unwrap_or(-1),
-                    network_type: network_type.to_string(),
-                    metered: interface["metered"].as_bool(),
+                    network_type,
+                    metered: interface["metered"]
+                        .as_bool()
+                        .or_else(|| interface["is_expensive"].as_bool()),
+                    constrained: interface["constrained"]
+                        .as_bool()
+                        .or_else(|| interface["is_constrained"].as_bool()),
                 }));
             }
             Some(Value::Bool(false)) => marked = true,
@@ -336,6 +339,7 @@ impl ServiceInner {
     /// calls sbffi_refresh_platform_state on network change, or
     /// sbffi_update_default_interface for the monitor event).
     pub(crate) fn refresh_platform_state_locked(&mut self, engine: &Arc<Engine>) {
+        let previous_default = ::platform::default_interface();
         let mut env = self.host_environment.clone();
         if let Some(read_wifi) = self.callbacks.read_wifi_state {
             let mut ssid = vec![0u8; 256];
@@ -370,8 +374,10 @@ impl ServiceInner {
             {
                 if let Ok(Value::Array(interfaces)) = serde_json::from_str::<Value>(&text) {
                     let mut addresses = Vec::new();
+                    let mut addresses_reported = false;
                     for interface in &interfaces {
                         if let Some(items) = interface["addresses"].as_array() {
+                            addresses_reported = true;
                             for item in items {
                                 if let Some(text) = item.as_str() {
                                     let ip_text = text.split('/').next().unwrap_or(text);
@@ -382,7 +388,12 @@ impl ServiceInner {
                             }
                         }
                     }
-                    if !addresses.is_empty() {
+                    // Replace (not only extend): addresses
+                    // from the previous network must not
+                    // linger after a switch. Hosts that omit
+                    // the field entirely leave the pushed
+                    // values alone.
+                    if addresses_reported {
                         env.interface_addresses = addresses;
                     }
                     let host_interfaces: Vec<::platform::HostInterface> = interfaces
@@ -390,7 +401,8 @@ impl ServiceInner {
                         .filter_map(|interface| {
                             let name = interface["name"].as_str()?.to_string();
                             let interface_type = match &interface["type"] {
-                                Value::String(text) => text.clone(),
+                                Value::String(text) => common::normalize_network_type(text)
+                                    .unwrap_or_else(|| "other".into()),
                                 Value::Number(n) => match n.as_i64() {
                                     Some(0) => "wifi".into(),
                                     Some(1) => "cellular".into(),
@@ -405,9 +417,10 @@ impl ServiceInner {
                             })
                         })
                         .collect();
-                    if !host_interfaces.is_empty() {
-                        ::platform::set_host_interfaces(host_interfaces);
-                    }
+                    // Always replace the slot, empty
+                    // included: a stale interface list from
+                    // the previous network must not survive.
+                    ::platform::set_host_interfaces(host_interfaces);
                     // Cold start: the monitor's first
                     // default-interface publication happens
                     // before the native handle exists and is
@@ -417,10 +430,13 @@ impl ServiceInner {
                     // engine start, so the first dial already
                     // matches network_type rules.
                     match default_network_from_interfaces(&interfaces) {
-                        Some(Some(default)) => {
+                        Some(Some(default)) if default.index >= 0 || !default.name.is_empty() => {
                             env.network_type = Some(default.network_type);
                             if let Some(metered) = default.metered {
                                 env.network_is_expensive = Some(metered);
+                            }
+                            if let Some(constrained) = default.constrained {
+                                env.network_is_constrained = Some(constrained);
                             }
                             if !default.name.is_empty() {
                                 ::platform::set_default_interface(::platform::DefaultInterface {
@@ -429,18 +445,32 @@ impl ServiceInner {
                                 });
                             }
                         }
-                        Some(None) => {
+                        Some(_) => {
+                            // Markers present but no default
+                            // (or index -1/none): the default
+                            // network is gone — clear the
+                            // identity. No Pause semantics
+                            // (recorded deviation).
                             env.network_type = None;
                             env.network_is_expensive = None;
+                            env.network_is_constrained = None;
+                            ::platform::set_default_interface(
+                                ::platform::DefaultInterface::default(),
+                            );
                         }
                         None => {}
                     }
                 }
             }
         }
-        let network_changed = self.host_environment.wifi_ssid != env.wifi_ssid
-            || self.host_environment.wifi_bssid != env.wifi_bssid
-            || self.host_environment.network_type != env.network_type;
+        env.normalize_network_types();
+        // Same ResetNetwork matrix as the other
+        // entrances: type/SSID/BSSID/expensive/
+        // constrained, plus the default interface
+        // name/index itself (same type+SSID on a
+        // different interface is still a switch).
+        let network_changed = self.host_environment.network_identity_changed(&env)
+            || previous_default != ::platform::default_interface();
         self.host_environment = env.clone();
         engine.set_host_environment(env);
         // ResetNetwork only while running: the pre-start

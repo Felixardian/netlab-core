@@ -20,9 +20,16 @@
 // idle-closed pooled connection is normally caught earlier:
 // the reader sees EOF while idle and the next checkout evicts
 // the dead entry without spending a query). A per-query
-// timeout only removes that pending entry; a late response
-// for a recycled ID is dropped by question validation in the
-// reader, never delivered to the wrong query.
+// timeout removes that pending entry and the caller evicts
+// the pool entry: a connection that just blackholed a query
+// (e.g. pinned to a network that went away) must not serve
+// the next query too. Other pending queries on the evicted
+// connection still complete or time out on their own; new
+// queries dial fresh. A late response for a recycled ID is
+// dropped by question validation in the reader, never
+// delivered to the wrong query. `last_used` refreshes only
+// when a response is dispatched — registering a query must
+// not keep a blackholed connection idle-alive forever.
 
 #[allow(unused_imports)]
 use super::*;
@@ -131,7 +138,9 @@ impl MuxInner {
                 tx,
             },
         );
-        self.touch();
+        // No touch here: last_used means last response
+        // (dispatch), so a connection that only ever
+        // times out still idle-expires.
         Ok((wire, rx))
     }
 
@@ -733,6 +742,39 @@ mod tests {
         assert_eq!(a.unwrap().questions[0].name, "a.example");
         assert_eq!(b.unwrap().questions[0].name, "b.example");
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn last_used_refreshes_only_on_response() {
+        // A blackholed connection must idle-expire even
+        // while queries keep registering on it: register
+        // does not touch, dispatch (a response) does.
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mux = StreamMux::new(Box::pin(client));
+        *mux.inner.last_used.lock().unwrap() =
+            Instant::now() - MUX_IDLE_TIMEOUT - Duration::from_secs(1);
+        assert!(mux.inner.idle_expired());
+        let (wire, rx) = mux.inner.register(&query(7, "a.example")).unwrap();
+        assert!(
+            mux.inner.idle_expired(),
+            "registering a query must not refresh last_used"
+        );
+        // Answer it: dispatch refreshes.
+        let mut resp = wire.response_to(0);
+        resp.flags |= 0x8000;
+        mux.inner.dispatch(resp, None);
+        assert!(!mux.inner.idle_expired(), "response refreshes last_used");
+        assert!(rx.await.unwrap().is_ok());
+        // A query that times out does not refresh either.
+        *mux.inner.last_used.lock().unwrap() =
+            Instant::now() - MUX_IDLE_TIMEOUT - Duration::from_secs(1);
+        let result = mux
+            .exchange(&query(8, "b.example"), Duration::from_millis(50))
+            .await;
+        assert!(matches!(result, Err(MuxError::Timeout)), "{result:?}");
+        assert!(mux.inner.idle_expired(), "timeout must not refresh");
+        assert!(!mux.usable(), "timed-out idle connection is unusable");
+        drop(server);
     }
 
     #[tokio::test]

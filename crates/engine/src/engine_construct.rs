@@ -552,7 +552,12 @@ impl Engine {
     /// Inject host environment values (clash mode, network type,
     /// wifi, process/package/user) used by route/DNS conditions
     /// when a connection does not carry them.
-    pub fn set_host_environment(&self, env: common::HostEnvironment) {
+    pub fn set_host_environment(&self, mut env: common::HostEnvironment) {
+        // Rule matching compares network_type exactly
+        // against wifi/cellular/ethernet/other; host
+        // vocabulary (Wi-Fi, mobile, ...) must canonicalize
+        // here too, not only at the ffi entrances.
+        env.normalize_network_types();
         self.route.set_host_environment(env);
     }
 
