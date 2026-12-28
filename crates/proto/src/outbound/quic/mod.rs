@@ -21,10 +21,9 @@
 //!
 //! Crate choices (generic ecosystem, no Concord/mihomo code): quinn
 //! (QUIC + rustls), h3/h3-quinn (HTTP/3 auth only), blake2
-//! (salamander). Brutal/BBR-profile congestion from sing-quic is not
-//! ported: up/down Mbps are sent in auth but not enforced as a
-//! fixed-rate sender (cubic, or quinn BBR when official would fall
-//! back to BBR / tuic congestion_control=bbr). Chrome parrot TLS
+//! (salamander). Hysteria2 selects the standard BBR profile when
+//! unspecified, or Brutal for a configured upload rate. TUIC keeps
+//! Quinn BBR for congestion_control=bbr. Chrome parrot TLS
 //! fingerprinting is not ported. Detour (QUIC through another
 //! outbound) errors at config time. Request headers are written
 //! eagerly at dial time (official writes lazily on first Write).

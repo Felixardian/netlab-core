@@ -187,7 +187,12 @@ impl BbrProfileSender {
     }
 
     fn on_ack_sample(&mut self, now: Instant, bytes: u64, rtt: Duration) {
-        if rtt < self.min_rtt || now.duration_since(self.min_rtt_stamp) > Duration::from_secs(10) {
+        // sing-quic congestion_meta2/bbr_sender.go maybeUpdateMinRtt:
+        // the first sample starts the clock. Preserve expiry across the
+        // timestamp refresh, otherwise ProbeBw can never see it.
+        let expired = self.last_ack.is_some()
+            && now.duration_since(self.min_rtt_stamp) > Duration::from_secs(10);
+        if self.last_ack.is_none() || rtt < self.min_rtt || expired {
             self.min_rtt = rtt;
             self.min_rtt_stamp = now;
         }
@@ -220,10 +225,10 @@ impl BbrProfileSender {
                 self.inflight_cap = u64::MAX;
             }
         }
-        self.advance_mode(now);
+        self.advance_mode(now, expired);
     }
 
-    fn advance_mode(&mut self, now: Instant) {
+    fn advance_mode(&mut self, now: Instant, min_rtt_expired: bool) {
         match self.mode {
             Mode::Startup => {
                 if now.duration_since(self.round_start) >= self.min_rtt {
@@ -256,7 +261,7 @@ impl BbrProfileSender {
                 }
             }
             Mode::ProbeBw => {
-                if now.duration_since(self.min_rtt_stamp) > Duration::from_secs(10) {
+                if min_rtt_expired {
                     self.mode = Mode::ProbeRtt;
                     self.probe_rtt_until = Some(now + Duration::from_millis(200));
                 } else if now.duration_since(self.cycle_start) >= self.min_rtt {
@@ -364,6 +369,38 @@ mod tests {
 
     fn sender(profile: BbrProfile) -> BbrProfileSender {
         BbrProfileSender::new(profile, 1200, Instant::now())
+    }
+
+    #[test]
+    fn first_rtt_starts_expiry_and_later_probes_still_run() {
+        let mut s = sender(PROFILE_STANDARD);
+        // Even a delayed first sample above the initial estimate is fresh.
+        let first = s.min_rtt_stamp + Duration::from_secs(11);
+        let rtt = Duration::from_millis(150);
+        s.on_ack_sample(first, 1200, rtt);
+        assert_eq!(s.min_rtt, rtt);
+        assert_eq!(s.min_rtt_stamp, first);
+        assert_eq!(s.mode, Mode::Startup);
+
+        s.mode = Mode::ProbeBw;
+        let better = first + Duration::from_secs(1);
+        let rtt = Duration::from_millis(50);
+        s.on_ack_sample(better, 1200, rtt);
+        let deadline = better + Duration::from_secs(10);
+        s.on_ack_sample(deadline, 1200, rtt);
+        assert_eq!(s.mode, Mode::ProbeBw);
+
+        let probe = deadline + Duration::from_millis(1);
+        s.on_ack_sample(probe, 1200, rtt);
+        assert_eq!(s.mode, Mode::ProbeRtt);
+        assert_eq!(s.window(), 4 * 1200);
+        s.on_ack_sample(probe + Duration::from_millis(199), 1200, rtt);
+        assert_eq!(s.mode, Mode::ProbeRtt);
+        let exit = probe + Duration::from_millis(200);
+        s.on_ack_sample(exit, 1200, rtt);
+        assert_eq!(s.mode, Mode::ProbeBw);
+        assert_eq!(s.min_rtt_stamp, exit);
+        assert!(s.probe_rtt_until.is_none());
     }
 
     #[test]

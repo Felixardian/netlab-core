@@ -29,6 +29,30 @@ pub struct Hysteria2Params<'a> {
     pub log_tag: String,
 }
 
+// sing-quic hysteria2/client.go NewClient defaults to ProfileStandard.
+// Keep the unset case on the same sender as explicit "standard": Quinn
+// 0.11's generic BBR can enter ProbeRTT on the first busy ACK round.
+fn hy2_congestion(up_mbps: i64, profile: &str) -> &'static str {
+    if up_mbps > 0 {
+        return ""; // transport_config selects Brutal by brutal_bps.
+    }
+    match profile {
+        "conservative" => "bbr-profile:conservative",
+        "aggressive" => "bbr-profile:aggressive",
+        _ => "bbr-profile:standard",
+    }
+}
+
+#[test]
+fn hy2_default_uses_standard_profile_unless_rate_limited() {
+    assert_eq!(hy2_congestion(0, ""), "bbr-profile:standard");
+    for profile in ["standard", "conservative", "aggressive"] {
+        assert_eq!(hy2_congestion(0, profile), format!("bbr-profile:{profile}"));
+        assert_eq!(hy2_congestion(10, profile), "");
+    }
+    assert_eq!(hy2_congestion(10, ""), "");
+}
+
 pub(super) async fn hysteria2_conn(
     engine: &Arc<dyn DialContext>,
     cache: &Arc<QuicCache>,
@@ -56,20 +80,7 @@ pub(super) async fn hysteria2_conn(
         hop_interval_max: params.hop_interval_max,
         gecko: params.gecko,
         default_alpn: Some("h3"),
-        // Official: brutal when a rate is set, else BBR
-        // (profile sender when bbr_profile is explicit,
-        // quinn BBR for the unset standard default).
-        congestion: if params.up_mbps > 0 {
-            ""
-        } else if params.bbr_profile.is_empty() {
-            "bbr"
-        } else {
-            match params.bbr_profile {
-                "conservative" => "bbr-profile:conservative",
-                "aggressive" => "bbr-profile:aggressive",
-                _ => "bbr-profile:standard",
-            }
-        },
+        congestion: hy2_congestion(params.up_mbps, params.bbr_profile),
         brutal_debug: params.brutal_debug,
         logger: engine.logger(),
         log_tag: params.log_tag.clone(),
