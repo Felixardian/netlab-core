@@ -394,11 +394,6 @@ async fn connect(
     let mut last_err = msg("quic: server did not resolve");
     for ip in ips {
         let remote = SocketAddr::new(ip, p.server_port);
-        let local: SocketAddr = if ip.is_ipv6() {
-            "[::]:0".parse().unwrap()
-        } else {
-            "0.0.0.0:0".parse().unwrap()
-        };
         let packet = match p.detour {
             Some(detour) => {
                 let dst = common::UdpAddr::new(ip.to_string(), p.server_port);
@@ -412,7 +407,7 @@ async fn connect(
             }
             None => None,
         };
-        let endpoint = match make_endpoint(local, p, packet).await {
+        let endpoint = match make_endpoint(remote, p, packet).await {
             Ok(e) => e,
             Err(e) => {
                 last_err = e;
@@ -460,12 +455,30 @@ async fn connect(
     Err(last_err)
 }
 
+#[cfg(target_os = "macos")]
+fn fixed_hy2_peer(p: &DialParams<'_>) -> bool {
+    // Hysteria v1 shares the window defaults, but its protocol ALPN is
+    // "hysteria". default_alpn is the protocol's constant, not the TLS override.
+    p.hy2_defaults
+        && p.default_alpn == Some("h3")
+        && p.detour.is_none()
+        && p.server_ports.is_empty()
+        && p.salamander_password.is_none()
+        && p.xplus_password.is_none()
+        && p.gecko.is_none()
+}
+
 async fn make_endpoint(
-    local: SocketAddr,
+    remote: SocketAddr,
     p: &DialParams<'_>,
     packet: Option<adapter::PacketConn>,
 ) -> Result<quinn::Endpoint, CoreError> {
     let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
+    let local = if remote.is_ipv6() {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0u8; 4], 0))
+    };
     let base: Arc<dyn quinn::AsyncUdpSocket> = match packet {
         Some(packet) => {
             // Quinn needs a concrete local address for path
@@ -483,6 +496,13 @@ async fn make_endpoint(
             // hy2/tuic egress on the wrong interface whenever the
             // node or route pinned one.
             let socket = net::bind_udp_std(local)?;
+            // sing-quic hysteria2/client.go offerNew dials UDP for a fixed
+            // peer. Connect after binding/protection so macOS can reuse the
+            // route across sendmsg_x batches. Errors advance to the next IP.
+            #[cfg(target_os = "macos")]
+            if fixed_hy2_peer(p) {
+                socket.connect(remote)?;
+            }
             Arc::new(StdUdpSocket::new(tokio::net::UdpSocket::from_std(socket)?))
         }
     };
@@ -767,6 +787,57 @@ impl AsyncWrite for QuicStream {
 mod tests {
     use super::*;
     use quic::quic::{salamander_decode, salamander_encode};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_plain_fixed_hy2_connects_udp() {
+        let tls = TlsOptions::default();
+        let quic = QuicOptions::default();
+        let mut p = DialParams {
+            server: "localhost",
+            server_port: 443,
+            domain_resolver: None,
+            tls: &tls,
+            quic: &quic,
+            salamander_password: None,
+            xplus_password: None,
+            server_ports: &[],
+            hop_interval: None,
+            hop_interval_max: None,
+            gecko: None,
+            default_alpn: Some("h3"),
+            congestion: "bbr",
+            brutal_bps: 0,
+            brutal_debug: false,
+            logger: None,
+            log_tag: String::new(),
+            detour: None,
+            hy2_defaults: true,
+            early_data: true,
+        };
+        assert!(fixed_hy2_peer(&p));
+        p.server_ports = &[443, 8443];
+        assert!(!fixed_hy2_peer(&p));
+        p.server_ports = &[];
+        p.detour = Some("relay");
+        assert!(!fixed_hy2_peer(&p));
+        p.detour = None;
+        p.default_alpn = Some("hysteria");
+        assert!(!fixed_hy2_peer(&p));
+        p.default_alpn = Some("h3");
+        p.hy2_defaults = false;
+        assert!(!fixed_hy2_peer(&p));
+        p.hy2_defaults = true;
+        p.gecko = Some((100, 200));
+        assert!(!fixed_hy2_peer(&p));
+        p.gecko = None;
+        let obfs = String::new();
+        p.salamander_password = Some(&obfs);
+        assert!(!fixed_hy2_peer(&p));
+        p.salamander_password = None;
+        p.xplus_password = Some(&obfs);
+        assert!(!fixed_hy2_peer(&p));
+    }
 
     #[test]
     fn varint_round_trip() {
