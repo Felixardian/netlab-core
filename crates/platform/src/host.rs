@@ -218,7 +218,27 @@ pub fn claim_vpn_generation() -> u64 {
 /// `Starting`. Callable from any host thread, including inside
 /// platform callbacks: it takes no service/engine lock.
 /// Returns false when the report was ignored as a late
-/// old-generation callback (see [`VpnProtectState::generation`]).
+/// old-generation callback (see [`VpnProtectState::generation`])
+/// or as a resurrection: once the gate reaches
+/// `Stopping`/`Revoked`, a late `Starting`/`Running` must
+/// not flip it back open -- not even tagged with a newer
+/// generation. Reload is stop+start under one host intent:
+/// a user stop landing in the reload's stop half reports
+/// `Stopping`, then the reload's start half claims a fresh
+/// generation and would otherwise overwrite it with
+/// `Starting` (routes-withdrawn inherited from the stop
+/// report = direct egress) while the host is tearing the
+/// service down. Legitimate restarts always pass through
+/// `Stopped` first (kernel stop tail and host teardown both
+/// report it), so `Stopping`/`Revoked` stay sticky until
+/// `Stopped` lands. `Stopped` itself only accepts
+/// `Starting`/`Running` from a newer generation: a late
+/// same-generation (or untagged) report must not resurrect
+/// the condemned generation.
+/// `Running -> Starting -> Running` within one generation
+/// stays legal (reload re-establishes the TUN), as does an
+/// explicit `Unmanaged` reset by a host opting out of gate
+/// management entirely.
 pub fn set_vpn_lifecycle(mut state: VpnProtectState) -> bool {
     let (lock, wake) = vpn_state_slot();
     let mut current = lock.lock().unwrap();
@@ -231,6 +251,17 @@ pub fn set_vpn_lifecycle(mut state: VpnProtectState) -> bool {
         state.generation = newest;
     } else {
         vpn_generation_slot().fetch_max(state.generation, Ordering::SeqCst);
+    }
+    if matches!(
+        state.lifecycle,
+        VpnLifecycle::Starting | VpnLifecycle::Running
+    ) && (matches!(
+        current.lifecycle,
+        VpnLifecycle::Stopping | VpnLifecycle::Revoked
+    ) || (current.lifecycle == VpnLifecycle::Stopped
+        && state.generation == current.generation))
+    {
+        return false;
     }
     *current = state;
     drop(current);
@@ -519,6 +550,14 @@ pub fn protect_fd(fd: i32) -> io::Result<()> {
 /// host protector for explicit network selection (see
 /// [`SocketProtector`]).
 pub fn protect_fd_for(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
+    protect_fd_deadline(fd, destination, None)
+}
+
+fn protect_fd_deadline(
+    fd: i32,
+    destination: Option<IpAddr>,
+    starting_deadline: Option<std::time::Instant>,
+) -> io::Result<()> {
     // No birth-generation residual check here: lifecycle
     // transitions are serialized (official daemon
     // lifecycleAccess / FlClash queue), so the globals
@@ -544,7 +583,7 @@ pub fn protect_fd_for(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
             // establish and must not block startup downloads.
             Ok(())
         }
-        VpnLifecycle::Starting => protect_fd_starting(fd, destination),
+        VpnLifecycle::Starting => protect_fd_starting(fd, destination, starting_deadline),
         VpnLifecycle::Stopping => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "egress blocked: VPN is stopping (no new dials)",
@@ -612,8 +651,17 @@ fn protect_fd_required(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
 /// socket's protect; on timeout the dial errors instead of
 /// leaking unprotected. State changes to `Stopping` /
 /// unconfirmed `Stopped`/`Revoked` abort immediately.
-fn protect_fd_starting(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
-    let deadline = std::time::Instant::now() + vpn_starting_wait_timeout();
+fn protect_fd_starting(
+    fd: i32,
+    destination: Option<IpAddr>,
+    starting_deadline: Option<std::time::Instant>,
+) -> io::Result<()> {
+    // The deadline is minted once per dial and carried
+    // through state-change re-entry: repeated Starting
+    // flapping (continuous reload) must not extend the
+    // bounded wait indefinitely and pin the dial thread.
+    let deadline = starting_deadline
+        .unwrap_or_else(|| std::time::Instant::now() + vpn_starting_wait_timeout());
     loop {
         match protect_fd_required(fd, destination) {
             Ok(()) => return Ok(()),
@@ -635,14 +683,14 @@ fn protect_fd_starting(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
                 let current = *guard;
                 if current.lifecycle != VpnLifecycle::Starting || current.routes_withdrawn {
                     drop(guard);
-                    return protect_fd_for(fd, destination);
+                    return protect_fd_deadline(fd, destination, Some(deadline));
                 }
                 let poll = remaining.min(Duration::from_millis(100));
                 let (guard, _) = wake.wait_timeout(guard, poll).unwrap();
                 let current = *guard;
                 drop(guard);
                 if current.lifecycle != VpnLifecycle::Starting || current.routes_withdrawn {
-                    return protect_fd_for(fd, destination);
+                    return protect_fd_deadline(fd, destination, Some(deadline));
                 }
                 // Still Starting: loop and retry protect until
                 // the deadline (host may have established the
@@ -757,6 +805,87 @@ mod tests {
             generation,
         }));
         assert_eq!(vpn_lifecycle().lifecycle, VpnLifecycle::Stopped);
+        // Same-generation resurrection is refused, tagged or
+        // untagged: Stopping/Stopped/Revoked never flips back
+        // to Starting/Running; only a newer claimed
+        // generation may start again.
+        for condemned in [
+            VpnLifecycle::Stopping,
+            VpnLifecycle::Stopped,
+            VpnLifecycle::Revoked,
+        ] {
+            assert!(set_vpn_lifecycle(VpnProtectState {
+                lifecycle: condemned,
+                routes_withdrawn: true,
+                generation,
+            }));
+            for resurrect in [VpnLifecycle::Starting, VpnLifecycle::Running] {
+                assert!(!set_vpn_lifecycle(VpnProtectState {
+                    lifecycle: resurrect,
+                    routes_withdrawn: false,
+                    generation,
+                }));
+                assert!(!set_vpn_lifecycle(VpnProtectState {
+                    lifecycle: resurrect,
+                    routes_withdrawn: false,
+                    generation: 0,
+                }));
+                assert_eq!(vpn_lifecycle().lifecycle, condemned);
+            }
+        }
+        // Even a newer claimed generation cannot flip
+        // Stopping/Revoked back open (reload stop-half race);
+        // Stopped must land first.
+        let mut condemned_generation = generation;
+        for condemned in [VpnLifecycle::Stopping, VpnLifecycle::Revoked] {
+            assert!(set_vpn_lifecycle(VpnProtectState {
+                lifecycle: condemned,
+                routes_withdrawn: true,
+                generation: condemned_generation,
+            }));
+            let claimed = claim_vpn_generation();
+            condemned_generation = claimed;
+            assert!(!set_vpn_lifecycle(VpnProtectState {
+                lifecycle: VpnLifecycle::Starting,
+                routes_withdrawn: true,
+                generation: claimed,
+            }));
+            assert_eq!(vpn_lifecycle().lifecycle, condemned);
+            assert!(set_vpn_lifecycle(VpnProtectState {
+                lifecycle: VpnLifecycle::Stopped,
+                routes_withdrawn: true,
+                generation: claimed,
+            }));
+        }
+        let restarted = claim_vpn_generation();
+        assert!(restarted > generation);
+        assert!(set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Starting,
+            routes_withdrawn: true,
+            generation: restarted,
+        }));
+        assert!(set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Running,
+            routes_withdrawn: false,
+            generation: restarted,
+        }));
+        // Reload within the generation: Running -> Starting
+        // -> Running stays legal.
+        assert!(set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Starting,
+            routes_withdrawn: false,
+            generation: 0,
+        }));
+        assert!(set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Running,
+            routes_withdrawn: false,
+            generation: 0,
+        }));
+        assert!(set_vpn_lifecycle(VpnProtectState {
+            lifecycle: VpnLifecycle::Stopped,
+            routes_withdrawn: true,
+            generation: restarted,
+        }));
         // Legacy untagged report applies and preserves the
         // current generation.
         assert!(set_vpn_lifecycle(VpnProtectState {
@@ -764,7 +893,7 @@ mod tests {
             routes_withdrawn: false,
             generation: 0,
         }));
-        assert_eq!(vpn_lifecycle().generation, generation);
+        assert_eq!(vpn_lifecycle().generation, restarted);
 
         // A task carrying a closed generation's scope
         // binding is not misjudged as residual: after a

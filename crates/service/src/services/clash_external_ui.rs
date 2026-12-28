@@ -26,7 +26,7 @@ impl ServiceManager {
             websocket_accept_key(key),
             self.cors_headers(api)
         );
-        stream.write_all(head.as_bytes()).await.is_ok() && stream.flush().await.is_ok()
+        write_bounded(stream, head.as_bytes()).await
     }
 
     /// clashapi/server.go StartStateStarted external UI:
@@ -307,10 +307,26 @@ impl ServiceManager {
         runtime::spawn_scoped(async move {
             // Host keep-alive: former Arc<Engine> capture
             let _host_keepalive = engine.host();
+            // Bounded concurrent connections: panels need a
+            // handful of streams; without a cap a LAN-exposed
+            // controller accumulates one task per connection
+            // without bound (Resource Boundedness P0 residue).
+            // Excess connections are dropped immediately.
+            let admission = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
             while let Ok((stream, _)) = listener.accept().await {
+                let Ok(permit) = admission.clone().try_acquire_owned() else {
+                    engine.log_tagged(
+                        LogLevel::Warn,
+                        "clash-api",
+                        "connection limit reached (128), dropping connection",
+                    );
+                    drop(stream);
+                    continue;
+                };
                 let engine = engine.clone();
                 let api = api.clone();
                 runtime::spawn_scoped(async move {
+                    let _permit = permit;
                     engine.handle_clash_api(stream, &api).await;
                 });
             }

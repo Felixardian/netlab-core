@@ -180,3 +180,22 @@ pub(crate) fn websocket_frame(payload: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(payload);
     frame
 }
+
+/// Bounded Clash-API write: a half-open/slow consumer must
+/// not pin a connection task forever (streaming endpoints
+/// write forever; a wedged write otherwise only ends at
+/// engine stop). Returns false on error or timeout; the
+/// caller ends the stream/response.
+pub(crate) async fn write_bounded<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    bytes: &[u8],
+) -> bool {
+    let write = async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), write).await,
+        Ok(Ok(()))
+    )
+}
