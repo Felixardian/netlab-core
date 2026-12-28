@@ -95,30 +95,38 @@ pub fn validate_static_ech(tls: &TlsOptions, naive: bool) -> Result<(), CoreErro
 /// ECH CONFIGS with no remainder, even an extra newline. The general
 /// pem_blocks helper deliberately ignores other labels and trailing data.
 fn valid_ech_pem(pem: &str) -> bool {
+    decode_ech_pem(pem).is_some()
+}
+
+/// Return the decoded body and whether this block had PEM headers.
+fn decode_ech_pem(pem: &str) -> Option<(Vec<u8>, bool)> {
     let mut lines = pem.lines().peekable();
     let mut label = None;
     let mut headers = false;
+    let mut has_headers = false;
     let mut body = String::new();
     while let Some(line) = lines.next() {
         let line = line.trim_end_matches([' ', '\t']);
         if let Some(begin) = line.strip_prefix("-----BEGIN ") {
             label = begin.strip_suffix("-----");
             headers = true;
+            has_headers = false;
             body.clear();
             continue;
         }
         let Some(kind) = label else { continue };
         if let Some(end) = line.strip_prefix("-----END ") {
             label = None;
-            if end.strip_suffix("-----") != Some(kind)
-                || body.trim_end_matches('=').contains('=')
-                || common::base64_decode_strict(&body).is_none()
-            {
+            if end.strip_suffix("-----") != Some(kind) || body.trim_end_matches('=').contains('=') {
                 continue;
             }
-            return kind == "ECH CONFIGS" && lines.next().is_none();
+            let Some(der) = common::base64_decode_strict(&body) else {
+                continue;
+            };
+            return (kind == "ECH CONFIGS" && lines.next().is_none()).then_some((der, has_headers));
         }
         if headers && line.contains(':') {
+            has_headers = true;
             // encoding/pem requires a separator after the final header
             // when no body follows. A block without headers may be empty.
             if lines
@@ -132,7 +140,7 @@ fn valid_ech_pem(pem: &str) -> bool {
         headers = false;
         body.extend(line.chars().filter(|c| !matches!(c, ' ' | '\t' | '\r')));
     }
-    false
+    None
 }
 
 /// common/tls/ech.go parseECHClientConfig selects the source first,
@@ -229,6 +237,11 @@ pub(crate) fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreE
             pem_blocks(&pem, "ECH CONFIGS")
                 .into_iter()
                 .next()
+                // The generic reader treats headers as base64. Recover only
+                // a header-bearing block accepted by the static ECH check.
+                .or_else(|| {
+                    decode_ech_pem(&pem).and_then(|(der, has_headers)| has_headers.then_some(der))
+                })
                 .ok_or_else(|| msg("ech: no ECH CONFIGS PEM block"))?
         } else {
             base64_decode(pem.trim()).ok_or_else(|| msg("ech: decode config"))?
@@ -320,6 +333,58 @@ mod ech_retry_tests {
             "{}\n{pem}",
             pem.replace("AQID", "!")
         )));
+    }
+
+    #[test]
+    fn static_ech_runtime_decodes_only_leading_pem_headers() {
+        // Synthetic ECHConfigList: X25519, HKDF-SHA256/AES-128-GCM.
+        let mut list = vec![0, 65, 0xfe, 0x0d, 0, 61, 1, 0, 32, 0, 32];
+        list.extend(1..=32);
+        list.extend([0, 4, 0, 1, 0, 1, 0, 14]);
+        list.extend(b"public.example\0\0");
+        let body = common::base64_encode(&list);
+        let wrap = |s: &str| format!("-----BEGIN ECH CONFIGS-----\n{s}\n-----END ECH CONFIGS-----");
+        let options = |pem: String| TlsOptions {
+            enabled: true,
+            ech: Some(common::EchOptions {
+                enabled: true,
+                config: vec![pem],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let header = wrap(&format!("Comment: E1\n\n{body}"));
+        for pem in [
+            wrap(&body),
+            header.clone(),
+            header.replace('\n', "\r\n"),
+            wrap(&format!("Comment: E1\nNote: two\n\n{body}")),
+            wrap(&format!("Comment: E1\n{body}")),
+        ] {
+            let tls = options(pem);
+            validate_static_ech(&tls, false).unwrap();
+            assert_eq!(
+                ech_config_list(&tls).unwrap().as_deref(),
+                Some(list.as_slice())
+            );
+        }
+        // A colon after the header section is body data. Invalid framing
+        // and padding must not become decodable through the header path.
+        for pem in [
+            wrap(&format!("\nComment: E1\n{body}")),
+            wrap(&format!("{}\nComment: E1\n{}", &body[..40], &body[40..])),
+            header.replace("END ECH", "END OTHER"),
+            header.replace(&body, "AQ==AQ=="),
+            format!("{header}\n\n"),
+            format!("{}\n{header}", wrap(&body).replace("ECH CONFIGS", "OTHER")),
+        ] {
+            let tls = options(pem);
+            assert!(validate_static_ech(&tls, false).is_err());
+            assert_eq!(
+                ech_config_list(&tls).unwrap_err().to_string(),
+                "ech: no ECH CONFIGS PEM block"
+            );
+        }
     }
 
     #[test]
