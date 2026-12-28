@@ -7,21 +7,32 @@ use std::task::{Context, Poll};
 /// tokio UdpSocket as quinn AsyncUdpSocket, with batch
 /// I/O: poll_recv drains up to 32 queued datagrams with
 /// one recvmmsg on Linux/Android (latched single-receive
-/// fallback), try_send coalesces a segmented transmit
-/// with UDP_SEGMENT (latched split fallback). No GRO:
-/// each buffer holds exactly one datagram so obfs/demux
-/// wrappers above keep per-datagram semantics.
+/// fallback), while quinn-udp uses UDP_SEGMENT on Linux
+/// and sendmsg_x on supported macOS versions for batched
+/// sends. No GRO: each buffer holds exactly one datagram
+/// so obfs/demux wrappers above keep per-datagram semantics.
 #[derive(Debug)]
 pub struct UdpSocketWrapper {
     socket: Arc<tokio::net::UdpSocket>,
     recv_latch: net::CapabilityLatch,
+    send_state: Option<quinn_udp::UdpSocketState>,
 }
 
 impl UdpSocketWrapper {
     pub fn new(socket: Arc<tokio::net::UdpSocket>) -> Self {
+        // quinn-udp batched send only on macOS (sendmsg_x).
+        // Linux/Android keep the proven UDP_SEGMENT path:
+        // routing Linux through quinn-udp broke xhttp h3
+        // echo in CI (batch60 PR #39, reproduced twice).
+        let send_state = if cfg!(target_os = "macos") {
+            quinn_udp::UdpSocketState::new(quinn_udp::UdpSockRef::from(socket.as_ref())).ok()
+        } else {
+            None
+        };
         Self {
             socket,
             recv_latch: net::CapabilityLatch::new(),
+            send_state,
         }
     }
 }
@@ -38,6 +49,16 @@ impl quinn::AsyncUdpSocket for UdpSocketWrapper {
         Box::pin(Poller(self))
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        if let Some(state) = &self.send_state {
+            let transmit = quinn_udp::Transmit {
+                destination: transmit.destination,
+                ecn: None,
+                contents: transmit.contents,
+                segment_size: transmit.segment_size,
+                src_ip: None,
+            };
+            return state.try_send(quinn_udp::UdpSockRef::from(self.socket.as_ref()), &transmit);
+        }
         net::try_send_udp_segmented(
             &self.socket,
             transmit.destination,
@@ -73,9 +94,9 @@ impl quinn::AsyncUdpSocket for UdpSocketWrapper {
         self.socket.local_addr()
     }
     fn max_transmit_segments(&self) -> usize {
-        // UDP_SEGMENT coalescing; if the kernel rejects it
-        // the process-wide latch flips and try_send splits
-        // segments individually from then on.
+        if let Some(state) = &self.send_state {
+            return state.max_gso_segments();
+        }
         if cfg!(any(target_os = "linux", target_os = "android")) && !net::udp_gso_latched_off() {
             16
         } else {
