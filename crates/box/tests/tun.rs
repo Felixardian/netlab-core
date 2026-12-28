@@ -647,6 +647,24 @@ async fn run_tcp_echo_flow(
         if !view.payload.is_empty() {
             server_seq_end = view.seq + view.payload.len() as u32;
             echoed.extend_from_slice(&view.payload);
+            // A SYN without MSS can split a full-MTU echo into
+            // multiple segments. ACK intermediate data so Nagle
+            // can release the short tail before our final FIN.
+            if echoed.len() < payload.len() {
+                host.tx
+                    .send(tcp_segment_ip(
+                        client,
+                        client_port,
+                        server,
+                        server_port,
+                        isn + 1 + payload.len() as u32,
+                        server_seq_end,
+                        0x10,
+                        &[],
+                    ))
+                    .await
+                    .unwrap();
+            }
         }
     }
     assert_eq!(echoed, payload);
@@ -720,6 +738,37 @@ async fn tun_tcp_flow_via_memory_channel_to_direct_echo() {
     let stats = handle.stats();
     assert_eq!(stats.tcp_flows, 1);
     assert!(stats.packets_in >= 3 && stats.packets_out >= 3);
+    handle.shutdown().await;
+}
+
+/// Logical default-stack coverage: full MTU payloads must arrive
+/// at the direct echo server without either IP or TCP headers.
+#[tokio::test]
+async fn tun_owned_upload_default_stack_full_mtu_echo() {
+    let v4 = echo_server().await;
+    let v6 = echo_server_on("[::1]:0").await;
+    let json = r#"{
+      "inbounds": [{"type": "tun", "tag": "tun-in", "mtu": 1500,
+        "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"]}],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    for (client, echo, size) in [("172.19.0.3", v4, 1460), ("fdfe:dcba:9876::3", v6, 1440)] {
+        let data: Vec<_> = (0..size).map(|i| i as u8).collect();
+        run_tcp_echo_flow(
+            &mut host,
+            client.parse().unwrap(),
+            12345,
+            echo.ip(),
+            echo.port(),
+            &data,
+        )
+        .await;
+    }
+    assert_eq!(handle.stats().tcp_flows, 2);
     handle.shutdown().await;
 }
 

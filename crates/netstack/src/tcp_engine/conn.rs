@@ -108,7 +108,7 @@ pub(crate) struct Conn {
     // Receive side. Offsets are data bytes after peer SYN.
     pub(crate) peer_isn: u32,
     pub(crate) rcv_nxt: i64,
-    pub(crate) rx_ready: VecDeque<Vec<u8>>,
+    pub(crate) rx_ready: VecDeque<TcpReadChunk>,
     pub(crate) rx_ready_len: usize,
     pub(crate) rx_ooo: BTreeMap<i64, Vec<u8>>,
     pub(crate) rx_ooo_len: usize,

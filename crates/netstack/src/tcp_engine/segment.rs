@@ -20,11 +20,8 @@ pub(crate) struct Segment {
     pub(crate) ts: Option<(u32, u32)>,
     pub(crate) sack_blocks: Vec<(u32, u32)>,
     pub(crate) ecn: u8, // IP ECN bits
-    /// Payload range inside the parsed packet. Parsing used
-    /// to copy the payload into an owned Vec and
-    /// `receive_data` then copied it again into the receive
-    /// queue; carrying the range keeps ingress at the one
-    /// unavoidable copy into `rx_ready`/`rx_ooo`.
+    /// Byte range in the ingress packet. Trim this before deciding
+    /// whether to keep the owned packet or copy a compact payload.
     pub(crate) payload_range: std::ops::Range<usize>,
 }
 

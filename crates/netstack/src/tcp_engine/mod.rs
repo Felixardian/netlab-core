@@ -42,6 +42,7 @@
 //! instead of the 5s fin linger detach.
 
 use crate::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 
@@ -81,6 +82,54 @@ use loss::*;
 pub(crate) use loss::{
     ack_threshold, conn_fin_unacked, insert_ooo, insert_range, rack_detect, update_rtt,
 };
+
+/// A contiguous range of received TCP bytes. The TUN bridge can
+/// forward this view directly, without exposing IP/TCP headers.
+#[derive(Debug, Default)]
+pub struct TcpReadChunk {
+    storage: Vec<u8>,
+    start: usize,
+}
+
+impl TcpReadChunk {
+    fn from_packet(packet: Cow<'_, [u8]>, payload: std::ops::Range<usize>) -> Self {
+        // Bound retained capacity *after* all TCP trimming. A tiny
+        // suffix or a frame backed by a large read slot must not pin
+        // the entire allocation behind a blocked upstream. Allow at
+        // most 1/8 extra, including headers and unused capacity.
+        match packet {
+            Cow::Owned(mut storage) if storage.capacity() - payload.len() <= payload.len() / 8 => {
+                storage.truncate(payload.end);
+                Self {
+                    storage,
+                    start: payload.start,
+                }
+            }
+            other => other[payload].to_vec().into(),
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<u8> {
+        if self.start != 0 {
+            self.storage.drain(..self.start);
+        }
+        self.storage
+    }
+}
+
+impl From<Vec<u8>> for TcpReadChunk {
+    fn from(storage: Vec<u8>) -> Self {
+        Self { storage, start: 0 }
+    }
+}
+
+impl std::ops::Deref for TcpReadChunk {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.storage[self.start..]
+    }
+}
 
 pub struct TcpEngine {
     config: TcpEngineConfig,
@@ -707,7 +756,13 @@ impl TcpEngine {
         if seg.payload_len() > 0 {
             // Data on SYN: queue as out-of-order until the
             // handshake completes (no TFO cookie semantics).
-            self.receive_data(id, 0, seg.payload(packet), now_ms);
+            self.receive_data(
+                id,
+                0,
+                Cow::Borrowed(seg.payload(packet)),
+                0..seg.payload_len(),
+                now_ms,
+            );
         }
         Some(id)
     }
@@ -770,7 +825,17 @@ impl TcpEngine {
     /// dispatcher owns UDP/ICMP; ICMP PTB goes through
     /// [`TcpEngine::input_icmp`]).
     pub fn input(&mut self, packet: &[u8], now_ms: u64) {
-        let Some(seg) = parse_segment(packet) else {
+        self.input_packet(Cow::Borrowed(packet), now_ms);
+    }
+
+    /// Like [`Self::input`], transferring an ingress allocation for
+    /// possible reuse by [`Self::read_payloads`].
+    pub fn input_owned(&mut self, packet: Vec<u8>, now_ms: u64) {
+        self.input_packet(Cow::Owned(packet), now_ms);
+    }
+
+    fn input_packet(&mut self, packet: Cow<'_, [u8]>, now_ms: u64) {
+        let Some(seg) = parse_segment(&packet) else {
             return;
         };
         let key = (seg.src, seg.dst);
@@ -782,7 +847,7 @@ impl TcpEngine {
                 && seg.flags & FLAG_ACK == 0
                 && self.config.accept_unknown_syn
             {
-                self.accept_syn(packet, now_ms);
+                self.accept_syn(&packet, now_ms);
                 return;
             }
             self.send_rst_for(&seg, now_ms);
@@ -834,7 +899,7 @@ impl TcpEngine {
         }
     }
 
-    fn input_segment(&mut self, id: ConnId, seg: Segment, packet: &[u8], now_ms: u64) {
+    fn input_segment(&mut self, id: ConnId, seg: Segment, packet: Cow<'_, [u8]>, now_ms: u64) {
         let state = self.conns.get(&id).map(|c| c.state);
         let Some(state) = state else { return };
         if state == TcpState::Closed {
@@ -995,7 +1060,7 @@ impl TcpEngine {
                 self.events.push(TcpEvent::Established(id));
                 // Drain any data that arrived on the SYN.
                 let rcv_nxt = self.conns.get(&id).unwrap().rcv_nxt;
-                self.receive_data(id, rcv_nxt, &[], now_ms);
+                self.receive_data(id, rcv_nxt, Cow::Borrowed(&[]), 0..0, now_ms);
                 // Fall through: the ACK segment may carry data.
             }
             _ => {}
@@ -1036,7 +1101,7 @@ impl TcpEngine {
                 _ => return,
             }
             if seg.payload_len() > 0 {
-                self.receive_data(id, data_off, seg.payload(packet), now_ms);
+                self.receive_data(id, data_off, packet, seg.payload_range.clone(), now_ms);
             }
             if seg.flags & FLAG_FIN != 0 {
                 let fin_off = data_off + seg.payload_len() as i64;
@@ -1450,10 +1515,16 @@ impl TcpEngine {
         sent_any
     }
 
-    fn receive_data(&mut self, id: ConnId, data_off: i64, payload: &[u8], now_ms: u64) {
+    fn receive_data(
+        &mut self,
+        id: ConnId,
+        data_off: i64,
+        packet: Cow<'_, [u8]>,
+        mut data: std::ops::Range<usize>,
+        now_ms: u64,
+    ) {
         let conn = self.conns.get_mut(&id).unwrap();
         let mut start = data_off;
-        let mut data = payload;
         // Trim already-received prefix; a pure retransmit
         // triggers an immediate ACK.
         if start + data.len() as i64 <= conn.rcv_nxt && !(data.is_empty() && start == conn.rcv_nxt)
@@ -1463,7 +1534,7 @@ impl TcpEngine {
         }
         if start < conn.rcv_nxt {
             let trim = (conn.rcv_nxt - start) as usize;
-            data = &data[trim..];
+            data.start += trim;
             start = conn.rcv_nxt;
         }
         // Receive window bound (published edge).
@@ -1473,21 +1544,22 @@ impl TcpEngine {
             return;
         }
         if start + data.len() as i64 > edge {
-            data = &data[..(edge - start) as usize];
+            data.end = data.start + (edge - start) as usize;
         }
         if let Some(fin) = conn.peer_fin {
             if start >= fin {
                 return;
             }
             if start + data.len() as i64 > fin {
-                data = &data[..(fin - start) as usize];
+                data.end = data.start + (fin - start) as usize;
             }
         }
         self.stats.bytes_received += data.len() as u64;
         if start == conn.rcv_nxt {
             let len = data.len();
             if len > 0 {
-                conn.rx_ready.push_back(data.to_vec());
+                conn.rx_ready
+                    .push_back(TcpReadChunk::from_packet(packet, data));
             }
             conn.rx_ready_len += len;
             conn.rcv_nxt += len as i64;
@@ -1505,7 +1577,7 @@ impl TcpEngine {
                     conn.ack_pending += part.len();
                     conn.rcv_nxt += part.len() as i64;
                     conn.rx_ready_len += part.len();
-                    conn.rx_ready.push_back(part);
+                    conn.rx_ready.push_back(part.into());
                 }
             }
             if conn.peer_fin.map(|f| f <= conn.rcv_nxt).unwrap_or(false) {
@@ -1528,7 +1600,7 @@ impl TcpEngine {
             // Out of order: buffer within capacity, ACK now
             // (with SACK blocks).
             if conn.rx_ooo_len + data.len() <= conn.receive_capacity as usize {
-                insert_ooo(conn, start, data);
+                insert_ooo(conn, start, &packet[data]);
             }
             conn.force_ack = true;
         }
@@ -1794,10 +1866,29 @@ impl TcpEngine {
         accepted
     }
 
-    /// Read contiguous received data. Chunks are moved out
-    /// without copying (splice-style handoff); the caller may
-    /// forward each chunk as-is.
+    /// Read contiguous received data as standalone payload vectors.
     pub fn read_chunks(&mut self, id: ConnId, max_bytes: usize, now_ms: u64) -> Vec<Vec<u8>> {
+        self.drain_chunks(id, max_bytes, now_ms, TcpReadChunk::into_vec)
+    }
+
+    /// Forward complete chunks as payload views. A read that splits a
+    /// chunk still copies both pieces to keep their lifetimes independent.
+    pub fn read_payloads(
+        &mut self,
+        id: ConnId,
+        max_bytes: usize,
+        now_ms: u64,
+    ) -> Vec<TcpReadChunk> {
+        self.drain_chunks(id, max_bytes, now_ms, std::convert::identity)
+    }
+
+    fn drain_chunks<T>(
+        &mut self,
+        id: ConnId,
+        max_bytes: usize,
+        now_ms: u64,
+        convert: impl Fn(TcpReadChunk) -> T,
+    ) -> Vec<T> {
         let mut out = Vec::new();
         let mut total = 0usize;
         let mut window_update = false;
@@ -1813,11 +1904,11 @@ impl TcpEngine {
                 };
                 if total + chunk.len() <= max_bytes {
                     total += chunk.len();
-                    out.push(chunk);
+                    out.push(convert(chunk));
                 } else {
                     let take = max_bytes - total;
-                    out.push(chunk[..take].to_vec());
-                    conn.rx_ready.push_front(chunk[take..].to_vec());
+                    out.push(convert(chunk[..take].to_vec().into()));
+                    conn.rx_ready.push_front(chunk[take..].to_vec().into());
                     total += take;
                 }
             }
@@ -2419,6 +2510,86 @@ mod tests {
         // SYN-ACK retransmit timer at 500ms.
         e.poll(600);
         assert_eq!(e.take_output().len(), 1);
+    }
+
+    #[test]
+    fn owned_upload_reuses_only_accepted_bytes_and_preserves_ack() {
+        let (mut e, id, isn) = established();
+        let prefix = client_packet(1001, isn + 1, FLAG_ACK, 65535, &[], b"head", 0);
+        e.input(&prefix, 11);
+        // Overlap four bytes at the left, clip eight at the right.
+        // TCP options also move the start of the retained view.
+        e.conns.get_mut(&id).unwrap().published_edge = 1440;
+        let data: Vec<_> = (0..1448).map(|i| i as u8).collect();
+        let packet = client_packet(1001, isn + 1, FLAG_ACK, 65535, &[1; 12], &data, 0);
+        let ptr = packet[52 + 4..].as_ptr();
+        e.input_owned(packet, 12);
+        assert_eq!(e.read_ready_len(id), 1440);
+        assert_eq!(e.stats().bytes_received, 1440);
+        assert_eq!(e.conns[&id].ack_seq(), 1001 + 1440);
+        let chunks = e.read_payloads(id, 1440, 13);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(&*chunks[0], b"head");
+        assert_eq!(chunks[1].as_ptr(), ptr);
+        assert_eq!(&*chunks[1], &data[4..1440]);
+        assert_eq!(e.read_ready_len(id), 0);
+        assert_eq!(e.conns[&id].rx_consumed, 1440);
+    }
+
+    #[test]
+    fn owned_upload_bounds_retention_after_trim_and_for_large_slots() {
+        for (size, extra_capacity, accepted) in [(16, 0, 16), (1460, 65536, 1460), (1460, 0, 1)] {
+            let (mut e, id, isn) = established();
+            e.conns.get_mut(&id).unwrap().published_edge = accepted as i64;
+            let mut packet = client_packet(1001, isn + 1, FLAG_ACK, 65535, &[], &vec![7; size], 0);
+            packet.reserve(extra_capacity);
+            e.input_owned(packet, 11);
+            let chunks = e.read_payloads(id, 1500, 12);
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].storage.capacity(), accepted);
+            assert_eq!(chunks[0].start, 0);
+            assert_eq!(&*chunks[0], vec![7; accepted]);
+        }
+    }
+
+    #[test]
+    fn owned_upload_gap_duplicate_partial_read_and_fin() {
+        let (mut e, id, isn) = established();
+        let data: Vec<_> = (0..1460).map(|i| i as u8).collect();
+        let later = client_packet(2461, isn + 1, FLAG_ACK | FLAG_FIN, 65535, &[], b"end", 0);
+        e.input_owned(later, 11);
+        assert_eq!(e.read_ready_len(id), 0);
+        assert!(!e.peer_eof(id));
+        let first = client_packet(1001, isn + 1, FLAG_ACK, 65535, &[], &data, 0);
+        e.input_owned(first.clone(), 12);
+        e.input_owned(first, 13);
+        assert_eq!(e.read_ready_len(id), 1463);
+        assert_eq!(e.stats().bytes_received, 1463);
+        assert!(e.read_payloads(id, 0, 14).is_empty());
+        let front = e.read_payloads(id, 17, 15);
+        assert_eq!(front.len(), 1);
+        assert_eq!(&*front[0], &data[..17]);
+        assert!(!e.peer_eof(id));
+        assert_eq!(
+            e.read_chunks(id, 4096, 16),
+            vec![data[17..].to_vec(), b"end".to_vec()]
+        );
+        assert!(e.peer_eof(id));
+    }
+
+    #[test]
+    fn owned_upload_respects_early_fin_and_legacy_vec_reader() {
+        let (mut e, id, isn) = established();
+        let fin = client_packet(2401, isn + 1, FLAG_ACK | FLAG_FIN, 65535, &[], &[], 0);
+        e.input_owned(fin, 11);
+        let data: Vec<_> = (0..1460).map(|i| i as u8).collect();
+        e.input_owned(
+            client_packet(1001, isn + 1, FLAG_ACK, 65535, &[], &data, 0),
+            12,
+        );
+        assert_eq!(e.read_ready_len(id), 1400);
+        assert_eq!(e.read_chunks(id, 4096, 13), vec![data[..1400].to_vec()]);
+        assert!(e.peer_eof(id));
     }
 
     #[test]
