@@ -62,6 +62,13 @@ impl Engine {
         ),
         CoreError,
     > {
+        // Fresh task generation when restarting after a stop
+        // closed the previous one (new spawns rejected while
+        // closed). Before entering the scope: the task-local
+        // binding captures the generation at install time,
+        // so resetting inside would leave startup spawns
+        // bound to the closed previous generation.
+        self.scope.reset_tasks();
         // Whole startup (services/providers/endpoints/
         // inbounds and everything they spawn via
         // spawn_scoped) runs in this engine's scope.
@@ -83,10 +90,6 @@ impl Engine {
         // host platform (protect callback / default-interface
         // binding, common::platform). Set before any service or
         // provider dial.
-        // Fresh task generation when restarting after a stop
-        // closed the previous one (new spawns rejected while
-        // closed).
-        self.scope.reset_tasks();
         platform::set_auto_detect_interface(self.options.route.auto_detect_interface);
         platform::set_bind_interface(self.options.route.default_interface.clone());
         platform::set_default_mark(self.options.route.default_mark);

@@ -222,11 +222,18 @@ impl EngineScope {
         }
     }
 
+    /// Residual task labels of the current generation
+    /// (spawn site + age), for drain timeout reports.
+    pub fn residual_task_labels(&self) -> Vec<String> {
+        self.task_tracker().residual_labels()
+    }
+
     /// [`spawn_scoped`] for synchronous callers with no
     /// current runtime (host interface callbacks): spawn on
     /// the captured engine runtime with this scope current
     /// and tracker-registered. None when no scoped work has
     /// run yet (engine not started) or stop has begun.
+    #[track_caller]
     pub fn spawn_scoped<F>(&self, future: F) -> Option<tokio::task::JoinHandle<F::Output>>
     where
         F: Future + Send + 'static,
@@ -239,10 +246,16 @@ impl EngineScope {
         let guard = tracker.register()?;
         let id = guard.id();
         let scope = self.clone();
-        let join = handle.spawn(CURRENT_SCOPE.scope(Some(scope), async move {
-            let _guard = guard;
-            future.await
-        }));
+        let join = handle.spawn(CURRENT_SCOPE.scope(
+            Some(ScopeBinding {
+                scope,
+                tracker: tracker.clone(),
+            }),
+            async move {
+                let _guard = guard;
+                future.await
+            },
+        ));
         tracker.attach(id, join.abort_handle());
         Some(join)
     }
@@ -288,19 +301,64 @@ impl EngineScope {
     /// (verifier callbacks that run on a foreign task, e.g.
     /// the QUIC driver, where no task-local is present).
     pub fn sync_scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        CURRENT_SCOPE.sync_scope(Some(self.clone()), f)
+        CURRENT_SCOPE.sync_scope(Some(binding_for(self.clone())), f)
     }
 }
 
+/// Task-local scope plus the task generation (tracker)
+/// the work was born into. The tracker is captured at
+/// install/spawn time, not re-read from the scope: after
+/// a same-engine restart `reset_tasks` installs a fresh
+/// tracker in the same scope, and a residual task from
+/// the old generation must still see its own generation
+/// as closed (its dials must not borrow the new
+/// generation's protector/interface).
+#[derive(Clone)]
+struct ScopeBinding {
+    scope: EngineScope,
+    tracker: Arc<crate::tasks::TaskTracker>,
+}
+
 tokio::task_local! {
-    static CURRENT_SCOPE: Option<EngineScope>;
+    static CURRENT_SCOPE: Option<ScopeBinding>;
+}
+
+fn current_binding() -> Option<ScopeBinding> {
+    CURRENT_SCOPE
+        .try_with(|binding| binding.clone())
+        .ok()
+        .flatten()
+}
+
+/// Binding for installing `scope` here: work already
+/// running in this same scope keeps its birth generation
+/// (a residual task re-entering through an engine
+/// callback does not adopt the restarted generation);
+/// fresh work captures the scope's current tracker.
+fn binding_for(scope: EngineScope) -> ScopeBinding {
+    if let Some(current) = current_binding() {
+        if current.scope.id() == scope.id() {
+            return current;
+        }
+    }
+    let tracker = scope.task_tracker();
+    ScopeBinding { scope, tracker }
 }
 
 /// The scope of the engine whose work is running on this
 /// task, if any. `None` is the official nil-context case:
 /// system clock, system roots.
 pub fn current_engine_scope() -> Option<EngineScope> {
-    CURRENT_SCOPE.try_with(|scope| scope.clone()).ok().flatten()
+    current_binding().map(|binding| binding.scope)
+}
+
+/// True when the current task's birth generation has been
+/// closed by stop. `false` with no scope (nil-context
+/// work cannot be attributed to a generation). The
+/// egress protect gate checks this so residual tasks
+/// cannot dial through a newer generation's protector.
+pub fn current_scope_tasks_closed() -> bool {
+    current_binding().is_some_and(|binding| binding.tracker.is_closed())
 }
 
 /// Run `future` with `scope` as the current engine scope.
@@ -312,7 +370,7 @@ pub async fn with_engine_scope<'a, T>(
     future: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
 ) -> T {
     scope.capture_runtime_handle();
-    CURRENT_SCOPE.scope(Some(scope), future).await
+    CURRENT_SCOPE.scope(Some(binding_for(scope)), future).await
 }
 
 /// Like [`with_engine_scope`] for a captured optional scope
@@ -322,7 +380,7 @@ pub async fn with_engine_scope_opt<'a, T>(
     scope: Option<EngineScope>,
     future: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
 ) -> T {
-    CURRENT_SCOPE.scope(scope, future).await
+    CURRENT_SCOPE.scope(scope.map(binding_for), future).await
 }
 
 /// Non-`Send` form of [`with_engine_scope_opt`] for
@@ -331,37 +389,44 @@ pub async fn with_engine_scope_opt_local<F: Future>(
     scope: Option<EngineScope>,
     future: F,
 ) -> F::Output {
-    CURRENT_SCOPE.scope(scope, future).await
+    CURRENT_SCOPE.scope(scope.map(binding_for), future).await
 }
 
 /// `tokio::task::spawn_local` that propagates the current
 /// engine scope (LocalSet analog of [`spawn_scoped`]).
+#[track_caller]
 pub fn spawn_local_scoped<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + 'static,
     F::Output: 'static,
 {
-    let scope = current_engine_scope();
-    match scope.as_ref().and_then(|scope| {
-        let tracker = scope.task_tracker();
-        tracker.register().map(|guard| (tracker, guard))
+    let binding = current_binding();
+    match binding.as_ref().and_then(|binding| {
+        // Register in the birth generation: a residual task
+        // whose generation closed (even if the scope has
+        // since reset for a restart) spawns nothing.
+        binding
+            .tracker
+            .register()
+            .map(|guard| (binding.clone(), guard))
     }) {
-        Some((tracker, guard)) => {
+        Some((binding, guard)) => {
+            let tracker = binding.tracker.clone();
             let id = guard.id();
-            let handle = tokio::task::spawn_local(CURRENT_SCOPE.scope(scope, async move {
+            let handle = tokio::task::spawn_local(CURRENT_SCOPE.scope(Some(binding), async move {
                 let _guard = guard;
                 future.await
             }));
             tracker.attach(id, handle.abort_handle());
             handle
         }
-        None if scope.as_ref().is_some_and(|scope| scope.tasks_closed()) => {
+        None if binding.is_some() => {
             // Stop begun: reject new work without polling it.
             let handle = tokio::task::spawn_local(std::future::pending());
             handle.abort();
             handle
         }
-        None => tokio::task::spawn_local(CURRENT_SCOPE.scope(scope, future)),
+        None => tokio::task::spawn_local(CURRENT_SCOPE.scope(None, future)),
     }
 }
 
@@ -369,32 +434,37 @@ where
 /// into the spawned task (Go context propagation analog).
 /// All engine/proto/endpoint/transport spawns go through
 /// here; see module docs.
+#[track_caller]
 pub fn spawn_scoped<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let scope = current_engine_scope();
-    match scope.as_ref().and_then(|scope| {
-        let tracker = scope.task_tracker();
-        tracker.register().map(|guard| (tracker, guard))
+    let binding = current_binding();
+    match binding.as_ref().and_then(|binding| {
+        // Birth-generation registration, as spawn_local_scoped.
+        binding
+            .tracker
+            .register()
+            .map(|guard| (binding.clone(), guard))
     }) {
-        Some((tracker, guard)) => {
+        Some((binding, guard)) => {
+            let tracker = binding.tracker.clone();
             let id = guard.id();
-            let handle = tokio::spawn(CURRENT_SCOPE.scope(scope, async move {
+            let handle = tokio::spawn(CURRENT_SCOPE.scope(Some(binding), async move {
                 let _guard = guard;
                 future.await
             }));
             tracker.attach(id, handle.abort_handle());
             handle
         }
-        None if scope.as_ref().is_some_and(|scope| scope.tasks_closed()) => {
+        None if binding.is_some() => {
             // Stop begun: reject new work without polling it.
             let handle = tokio::spawn(std::future::pending());
             handle.abort();
             handle
         }
-        None => tokio::spawn(CURRENT_SCOPE.scope(scope, future)),
+        None => tokio::spawn(CURRENT_SCOPE.scope(None, future)),
     }
 }
 
@@ -524,6 +594,51 @@ mod tests {
         )
         .await;
         assert_eq!(time_offset_nanos(), None);
+    }
+
+    /// Residual task of a closed generation still sees
+    /// itself closed after the scope resets for a restart,
+    /// and its spawn-site label is recorded for drain
+    /// timeout reports.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn residual_task_stays_closed_after_reset_and_is_labelled() {
+        let scope = EngineScope::new();
+        // Blocking poll: abort cannot interrupt it, like a
+        // residual task wedged past the drain bound.
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task_release = release.clone();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        with_engine_scope(
+            scope.clone(),
+            Box::pin(async move {
+                let _task = spawn_scoped(async move {
+                    let _ = entered_tx.send(());
+                    while !task_release.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = seen_tx.send(current_scope_tasks_closed());
+                });
+            }),
+        )
+        .await;
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("residual task entered");
+        let labels = scope.residual_task_labels();
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert!(
+            labels[0].contains("scope.rs:") && labels[0].contains("age="),
+            "label names spawn site and age: {labels:?}"
+        );
+        scope.close_tasks();
+        scope.reset_tasks();
+        assert!(!scope.tasks_closed(), "new generation is open");
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            seen_rx.await.unwrap(),
+            "residual task borrowed the new generation"
+        );
     }
 
     #[test]

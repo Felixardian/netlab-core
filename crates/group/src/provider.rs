@@ -173,6 +173,7 @@ impl GroupManager {
             std::mem::take(&mut *self.provider_tasks.lock().unwrap());
         let deadline = tokio::time::Instant::now() + timeout;
         let mut joined = true;
+        let mut aborted = Vec::new();
         for mut handle in handles {
             if tokio::time::timeout_at(deadline, &mut handle)
                 .await
@@ -180,7 +181,21 @@ impl GroupManager {
             {
                 joined = false;
                 handle.abort();
-                let _ = handle.await;
+                aborted.push(handle);
+            }
+        }
+        // Bounded second wait for the aborted stragglers:
+        // abort cannot interrupt a task wedged in a blocking
+        // poll, so an unbounded await here would hang stop
+        // past every budget above it. One shared grace
+        // deadline for all of them; anything still running
+        // after it is detached (reported via `joined=false`)
+        // and its generation is already cancelled, so it
+        // cannot write nodes/cache back.
+        if !aborted.is_empty() {
+            let grace = tokio::time::Instant::now() + timeout.min(Duration::from_secs(1));
+            for mut handle in aborted {
+                let _ = tokio::time::timeout_at(grace, &mut handle).await;
             }
         }
         joined
@@ -312,5 +327,36 @@ impl GroupManager {
             .unwrap()
             .get(tag)
             .and_then(|s| s.subscription)
+    }
+}
+
+#[cfg(test)]
+mod close_joined_tests {
+    use super::*;
+
+    /// A provider loop wedged in a blocking poll cannot be
+    /// aborted; the post-abort wait must be bounded too,
+    /// not hang stop until the wedge clears.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_providers_joined_bounds_post_abort_wait() {
+        let manager = GroupManager::new(&[], false);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        manager.register_provider_task(tokio::spawn(async move {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(5));
+        }));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wedged provider task entered");
+        let started = std::time::Instant::now();
+        let joined = manager
+            .close_providers_joined(Duration::from_millis(100))
+            .await;
+        assert!(!joined, "wedged loop must report not joined");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "post-abort wait unbounded: {:?}",
+            started.elapsed()
+        );
     }
 }

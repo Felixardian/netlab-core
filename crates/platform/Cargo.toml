@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [dependencies]
 common = { path = "../common", package = "sing-box-common" }
+runtime = { path = "../runtime", package = "sing-box-runtime" }
 tokio = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

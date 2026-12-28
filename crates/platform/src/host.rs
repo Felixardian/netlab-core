@@ -464,6 +464,17 @@ pub fn protect_fd(fd: i32) -> io::Result<()> {
 /// host protector for explicit network selection (see
 /// [`SocketProtector`]).
 pub fn protect_fd_for(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
+    // Residual task of a stopped generation: its scope
+    // binding still names the closed tracker, so refuse
+    // here instead of borrowing the newer generation's
+    // protector/interface globals below. Work with no
+    // scope (nil-context) is unattributable and unchanged.
+    if runtime::current_scope_tasks_closed() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "egress blocked: engine generation stopped (residual task dial)",
+        ));
+    }
     set_socket_mark(fd, default_mark())?;
     if let Some(name) = bind_interface() {
         bind_to_interface(fd, &name)?;

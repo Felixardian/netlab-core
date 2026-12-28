@@ -5204,6 +5204,7 @@ dependencies = [
  "libc",
  "sing-box-common",
  "sing-box-option",
+ "sing-box-runtime",
  "tokio",
 ]
 

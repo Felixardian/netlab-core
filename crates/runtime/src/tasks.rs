@@ -69,9 +69,18 @@ impl CancellationToken {
 struct TrackerState {
     closed: bool,
     next_id: u64,
-    /// Registered tasks; `None` between registration and the
-    /// spawn returning its abort handle.
-    handles: HashMap<u64, Option<tokio::task::AbortHandle>>,
+    handles: HashMap<u64, TaskInfo>,
+}
+
+/// One registered task: abort handle (`None` between
+/// registration and the spawn returning it) plus the
+/// spawn-site label and birth instant, so a drain timeout
+/// can name the residual tasks instead of only counting
+/// them (a wedged task was previously anonymous).
+struct TaskInfo {
+    label: String,
+    born: std::time::Instant,
+    handle: Option<tokio::task::AbortHandle>,
 }
 
 /// Registry of one engine generation's spawned tasks.
@@ -114,19 +123,55 @@ impl TaskTracker {
 
     /// Reserve a slot for a task about to spawn. `None` when
     /// closed: the caller must not run the future (stop has
-    /// begun; new work is rejected).
+    /// begun; new work is rejected). The label is the spawn
+    /// call site (`#[track_caller]` through the spawn_scoped
+    /// helpers), recorded with the birth instant for drain
+    /// timeout reports.
+    #[track_caller]
     pub(crate) fn register(self: &Arc<Self>) -> Option<TaskGuard> {
+        let caller = std::panic::Location::caller();
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return None;
         }
         let id = state.next_id;
         state.next_id += 1;
-        state.handles.insert(id, None);
+        state.handles.insert(
+            id,
+            TaskInfo {
+                label: format!("{}:{}", caller.file(), caller.line()),
+                born: std::time::Instant::now(),
+                handle: None,
+            },
+        );
         Some(TaskGuard {
             tracker: self.clone(),
             id,
         })
+    }
+
+    /// Residual tasks as `label age=1.2s` strings, oldest
+    /// first, capped so a timeout log line stays bounded.
+    pub fn residual_labels(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let mut infos: Vec<&TaskInfo> = state.handles.values().collect();
+        infos.sort_by_key(|info| info.born);
+        let total = infos.len();
+        let mut labels: Vec<String> = infos
+            .into_iter()
+            .take(20)
+            .map(|info| {
+                format!(
+                    "{} age={:.1}s",
+                    info.label,
+                    info.born.elapsed().as_secs_f64()
+                )
+            })
+            .collect();
+        if total > labels.len() {
+            labels.push(format!("+{} more", total - labels.len()));
+        }
+        labels
     }
 
     /// Attach the spawned task's abort handle. If the task
@@ -135,12 +180,12 @@ impl TaskTracker {
     pub(crate) fn attach(&self, id: u64, handle: tokio::task::AbortHandle) {
         let mut state = self.state.lock().unwrap();
         let closed = state.closed;
-        let Some(slot) = state.handles.get_mut(&id) else {
+        let Some(info) = state.handles.get_mut(&id) else {
             return;
         };
         if !closed {
             // The caller already gave us an owned handle.
-            *slot = Some(handle);
+            info.handle = Some(handle);
             return;
         }
 
@@ -167,7 +212,11 @@ impl TaskTracker {
         let handles: Vec<tokio::task::AbortHandle> = {
             let mut state = self.state.lock().unwrap();
             state.closed = true;
-            state.handles.values().flatten().cloned().collect()
+            state
+                .handles
+                .values()
+                .filter_map(|info| info.handle.clone())
+                .collect()
         };
         self.token.cancel();
         for handle in handles {
@@ -280,8 +329,10 @@ pub fn accept_permit(local: &Arc<AdmissionGate>) -> Option<AdmissionPermit> {
 
 fn admission_permit(local: &Arc<AdmissionGate>, accept: bool) -> Option<AdmissionPermit> {
     let scope = crate::scope::current_engine_scope();
-    if let Some(scope) = &scope {
-        if scope.tasks_closed() {
+    if scope.is_some() {
+        // Birth generation, not the scope's current tracker:
+        // a residual task must not be admitted by a restart.
+        if crate::scope::current_scope_tasks_closed() {
             local.dropped.fetch_add(1, Ordering::SeqCst);
             return None;
         }
