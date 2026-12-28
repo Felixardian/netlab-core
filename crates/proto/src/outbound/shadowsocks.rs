@@ -555,17 +555,29 @@ async fn shadowsocks_dial_inner(
     let enc = ClassicClientCipher::new(method, &ss_subkey(&master, &salt, key_len));
     stream.write_all(&salt).await?;
     let (app, bridge) = tokio::io::duplex(64 * 1024);
-    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (mut rd, wr) = tokio::io::split(stream);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let method_w = method.to_string();
-    // app -> encrypted chunks; first chunk carries the address header.
+    let (start, wait) = tokio::sync::oneshot::channel::<(ClassicSend, usize)>();
+    let send = ClassicSend {
+        wr,
+        enc,
+        counter: 0,
+        first: Some(addr),
+        frame: Vec::new(),
+    };
     runtime::spawn_scoped(async move {
-        let mut frame = Vec::new();
-        let mut counter = 0u64;
-        let mut first = Some(addr);
+        let Ok((mut send, written)) = wait.await else {
+            return;
+        };
+        // A short write may have committed a prefix. Finish exactly that
+        // frame before reading more data, without sealing it a second time.
+        if send.wr.write_all(&send.frame[written..]).await.is_err() {
+            return;
+        }
         let mut buf = [0u8; 0x3FFF];
         loop {
-            let payload = match first.take() {
+            let payload = match send.first.take() {
                 Some(mut header) => match app_rd.read(&mut buf).await {
                     Ok(0) => header,
                     Ok(n) => {
@@ -580,23 +592,13 @@ async fn shadowsocks_dial_inner(
                 },
             };
             for chunk in payload.chunks(0x3FFF) {
-                let len_ct = enc.encrypt(
-                    &nonce(counter, enc.nonce_len()),
-                    &(chunk.len() as u16).to_be_bytes(),
-                );
-                counter += 1;
-                let body_ct = enc.encrypt(&nonce(counter, enc.nonce_len()), chunk);
-                counter += 1;
-                // Keep both AEAD records separate, but submit each frame immediately.
-                frame.clear();
-                frame.extend_from_slice(&len_ct);
-                frame.extend_from_slice(&body_ct);
-                if wr.write_all(&frame).await.is_err() {
+                send.seal(chunk);
+                if send.wr.write_all(&send.frame).await.is_err() {
                     return;
                 }
             }
         }
-        let _ = wr.shutdown().await;
+        let _ = send.wr.shutdown().await;
     });
     // encrypted chunks -> app; first reads server salt.
     runtime::spawn_scoped(async move {
@@ -636,7 +638,127 @@ async fn shadowsocks_dial_inner(
         }
         let _ = app_wr.shutdown().await;
     });
-    Ok(Box::pin(app))
+    Ok(Box::pin(ClassicClient {
+        app,
+        direct: Some((start, send)),
+    }))
+}
+
+struct ClassicSend {
+    wr: tokio::io::WriteHalf<BoxStream>,
+    enc: ClassicClientCipher,
+    counter: u64,
+    first: Option<Vec<u8>>,
+    frame: Vec<u8>,
+}
+
+impl ClassicSend {
+    fn seal(&mut self, chunk: &[u8]) {
+        let enc = &self.enc;
+        let len_ct = enc.encrypt(
+            &nonce(self.counter, enc.nonce_len()),
+            &(chunk.len() as u16).to_be_bytes(),
+        );
+        self.counter += 1;
+        let body_ct = enc.encrypt(&nonce(self.counter, enc.nonce_len()), chunk);
+        self.counter += 1;
+        self.frame.clear();
+        self.frame.extend_from_slice(&len_ct);
+        self.frame.extend_from_slice(&body_ct);
+    }
+}
+
+type SendHandoff = tokio::sync::oneshot::Sender<(ClassicSend, usize)>;
+
+// Small request/response exchanges need not wake a task for every
+// request. Transfer sole ownership to the original scoped sender on
+// the first bulk write, backpressure, shutdown or drop.
+struct ClassicClient {
+    app: tokio::io::DuplexStream,
+    direct: Option<(SendHandoff, ClassicSend)>,
+}
+
+impl ClassicClient {
+    fn handoff(&mut self, written: usize) {
+        if let Some((start, send)) = self.direct.take() {
+            let _ = start.send((send, written));
+        }
+    }
+}
+
+impl Drop for ClassicClient {
+    fn drop(&mut self) {
+        self.handoff(0);
+    }
+}
+
+impl tokio::io::AsyncRead for ClassicClient {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        dst: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.app).poll_read(cx, dst)
+    }
+}
+
+impl tokio::io::AsyncWrite for ClassicClient {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::pin::Pin;
+        use std::task::Poll;
+
+        // Bound work in the caller. Larger writes keep the existing chunking.
+        const SHORT: usize = 2048;
+        if let Some((start, send)) = self.direct.as_mut() {
+            if data.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let header_len = send.first.as_ref().map_or(0, Vec::len);
+            if data.len() <= SHORT && header_len <= 0x3fff - data.len() && !start.is_closed() {
+                if let Some(mut header) = send.first.take() {
+                    header.extend_from_slice(data);
+                    send.seal(&header);
+                } else {
+                    send.seal(data);
+                }
+                match Pin::new(&mut send.wr).poll_write(cx, &send.frame) {
+                    Poll::Ready(Ok(n)) if n == send.frame.len() => send.frame.clear(),
+                    Poll::Ready(Ok(0)) => {
+                        self.direct = None;
+                        return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                    }
+                    Poll::Ready(Ok(n)) => self.handoff(n),
+                    Poll::Pending => self.handoff(0),
+                    Poll::Ready(Err(e)) => {
+                        self.direct = None;
+                        return Poll::Ready(Err(e));
+                    }
+                }
+                return Poll::Ready(Ok(data.len()));
+            }
+            self.handoff(0);
+        }
+        Pin::new(&mut self.app).poll_write(cx, data)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.app).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.handoff(0);
+        std::pin::Pin::new(&mut self.app).poll_shutdown(cx)
+    }
 }
 
 fn base64_decode_std(s: &str) -> Result<Vec<u8>, CoreError> {
@@ -1316,6 +1438,123 @@ pub(crate) async fn shadowsocks2022_accept_timeout(
 #[cfg(test)]
 mod classic_client_tests {
     use super::*;
+
+    async fn request_pair(
+        method: &str,
+        capacity: usize,
+    ) -> (BoxStream, tokio::io::DuplexStream, Vec<u8>, Vec<u8>) {
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        let password = format!("{:x?}", random_bytes(16));
+        let master = evp_bytes_to_key(&password, ss_key_len(method).unwrap());
+        let (wire, peer) = tokio::io::duplex(capacity);
+        let app = shadowsocks_dial_inner(Box::pin(wire), method, &password, &target)
+            .await
+            .unwrap();
+        (app, peer, master, socksaddr(&target.host, target.port))
+    }
+
+    #[tokio::test]
+    async fn classic_ready_request_needs_no_task_turn() {
+        use tokio::io::AsyncRead;
+        let (mut app, mut peer, _, addr) = request_pair("aes-128-gcm", 4096).await;
+        let mut salt = [0; 16];
+        peer.read_exact(&mut salt).await.unwrap();
+        for n in [64, 256, 1024] {
+            app.write_all(&vec![1; n]).await.unwrap();
+            // No yield on the current-thread runtime between write and poll.
+            let mut bytes = [0; 2048];
+            let mut dst = tokio::io::ReadBuf::new(&mut bytes);
+            std::future::poll_fn(|cx| {
+                assert!(matches!(
+                    std::pin::Pin::new(&mut peer).poll_read(cx, &mut dst),
+                    std::task::Poll::Ready(Ok(()))
+                ));
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert_eq!(
+                dst.filled().len(),
+                n + 34 + if n == 64 { addr.len() } else { 0 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn classic_short_request_handoff_preserves_every_byte() {
+        for method in [
+            "aes-128-gcm",
+            "aes-192-gcm",
+            "aes-256-gcm",
+            "chacha20-ietf-poly1305",
+            "xchacha20-ietf-poly1305",
+        ] {
+            let size = ss_key_len(method).unwrap();
+            // Salt fills the wire, leaves seven bytes, or allows full writes.
+            for capacity in [size, size + 7, 65536] {
+                let (mut app, mut peer, master, mut expected) =
+                    request_pair(method, capacity).await;
+                for n in [0, 64, 2048, 2049, 0x4001, 1] {
+                    let data = random_bytes(n);
+                    app.write_all(&data).await.unwrap();
+                    expected.extend_from_slice(&data);
+                }
+                app.shutdown().await.unwrap();
+                let mut wire = Vec::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    peer.read_to_end(&mut wire),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let (salt, mut records) = wire.split_at(size);
+                let cipher = ss_cipher(method, &ss_subkey(&master, salt, size));
+                let mut counter = 0;
+                let mut open = |record: &[u8]| {
+                    let plain = cipher
+                        .decrypt(&nonce(counter, cipher.nonce_len()), record)
+                        .unwrap();
+                    counter += 1;
+                    plain
+                };
+                let mut got = Vec::new();
+                while !records.is_empty() {
+                    let len = u16::from_be_bytes(open(&records[..18]).try_into().unwrap()) as usize;
+                    assert!(len <= 0x3fff);
+                    got.extend(open(&records[18..34 + len]));
+                    records = &records[34 + len..];
+                }
+                assert_eq!(got, expected, "{method} capacity {capacity}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn classic_drop_still_finishes_request() {
+        for n in [0, 64] {
+            let (mut app, mut peer, master, mut expected) = request_pair("aes-128-gcm", 4096).await;
+            let data = random_bytes(n);
+            app.write_all(&data).await.unwrap();
+            expected.extend(data);
+            drop(app);
+            let mut wire = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                peer.read_to_end(&mut wire),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let cipher = ss_cipher("aes-128-gcm", &ss_subkey(&master, &wire[..16], 16));
+            assert_eq!(&wire[16..], ss_chunk_encrypt(&cipher, &mut 0, &expected));
+        }
+    }
 
     #[tokio::test]
     async fn classic_download_handles_short_reads_bursts_and_invalid_tail() {
