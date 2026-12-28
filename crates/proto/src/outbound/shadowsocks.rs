@@ -600,6 +600,9 @@ async fn shadowsocks_dial_inner(
             return;
         }
         let dec = ClassicClientCipher::new(&method_w, &ss_subkey(&master, &salt, key_len));
+        // Amortize socket reads across classic AEAD records. A short read is
+        // available immediately; each length and body still authenticates separately.
+        let mut rd = tokio::io::BufReader::with_capacity(64 * 1024, rd);
         let mut counter = 0u64;
         loop {
             let mut len_ct = [0u8; 18];
@@ -1308,6 +1311,64 @@ pub(crate) async fn shadowsocks2022_accept_timeout(
 #[cfg(test)]
 mod classic_client_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn classic_download_handles_short_reads_bursts_and_invalid_tail() {
+        for method in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"] {
+            let target = Target {
+                host: "127.0.0.1".into(),
+                port: 8080,
+                network: "tcp".into(),
+                inbound: String::new(),
+                meta: Default::default(),
+            };
+            let pass = format!("{:x?}", random_bytes(24));
+            let size = ss_key_len(method).unwrap();
+            let master = evp_bytes_to_key(&pass, size);
+            let salt = random_bytes(size);
+            let cipher = ss_cipher(method, &ss_subkey(&master, &salt, size));
+            let mut counter = 0;
+            let (wire, mut peer) = tokio::io::duplex(256 * 1024);
+            let mut app = shadowsocks_dial(Box::pin(wire), method, &pass, &target)
+                .await
+                .unwrap();
+            peer.write_all(&salt).await.unwrap();
+            let first = ss_chunk_encrypt(&cipher, &mut counter, b"ok");
+            peer.write_all(&first[..7]).await.unwrap();
+            tokio::task::yield_now().await;
+            peer.write_all(&first[7..]).await.unwrap();
+            // A short response must not wait for another frame or for EOF.
+            let mut prefix = [0; 2];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                app.read_exact(&mut prefix),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&prefix, b"ok");
+
+            let mut burst = Vec::new();
+            let mut expected = Vec::new();
+            for n in [1, 0x3fff, 31, 0x3fff, 0x3ffe, 0x3fff, 93, 0x3fff] {
+                let plain = random_bytes(n);
+                burst.extend(ss_chunk_encrypt(&cipher, &mut counter, &plain));
+                expected.extend(plain);
+            }
+            let mut invalid = ss_chunk_encrypt(&cipher, &mut counter, b"invalid");
+            *invalid.last_mut().unwrap() ^= 1;
+            burst.extend(invalid);
+            burst.extend(ss_chunk_encrypt(&cipher, &mut counter, b"unreachable"));
+            peer.write_all(&burst).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(3), app.read_to_end(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, expected, "{method}");
+        }
+    }
 
     #[test]
     fn client_records_match_existing_cipher() {
