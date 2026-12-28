@@ -178,7 +178,13 @@ pub fn unix_now() -> u64 {
 /// depending on dns; `dns::error_class` re-exports it.
 pub fn error_class(error: &str) -> &'static str {
     let e = error.to_ascii_lowercase();
-    if e.contains("cannot decrypt") {
+    if e.contains("egress blocked") {
+        // R5 protect gate refusal (stopping / routes not
+        // withdrawn / protect failed): must not collapse
+        // into "other", or a gate-blocked urltest batch is
+        // indistinguishable from node dial failures.
+        "egress-blocked"
+    } else if e.contains("cannot decrypt") {
         "tls-decrypt"
     } else if e.contains("timeout") || e.contains("timed out") {
         "timeout"
