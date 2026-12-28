@@ -560,6 +560,7 @@ async fn shadowsocks_dial_inner(
     let method_w = method.to_string();
     // app -> encrypted chunks; first chunk carries the address header.
     runtime::spawn_scoped(async move {
+        let mut frame = Vec::new();
         let mut counter = 0u64;
         let mut first = Some(addr);
         let mut buf = [0u8; 0x3FFF];
@@ -586,7 +587,11 @@ async fn shadowsocks_dial_inner(
                 counter += 1;
                 let body_ct = enc.encrypt(&nonce(counter, enc.nonce_len()), chunk);
                 counter += 1;
-                if wr.write_all(&len_ct).await.is_err() || wr.write_all(&body_ct).await.is_err() {
+                // Keep both AEAD records separate, but submit each frame immediately.
+                frame.clear();
+                frame.extend_from_slice(&len_ct);
+                frame.extend_from_slice(&body_ct);
+                if wr.write_all(&frame).await.is_err() {
                     return;
                 }
             }
