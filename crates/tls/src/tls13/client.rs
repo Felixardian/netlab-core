@@ -79,16 +79,9 @@ pub async fn dial_tls13(
     let vision = common::current_vision_splice().is_some();
     let reality = tls.reality.as_ref().filter(|r| r.enabled);
     let mut shape = select_shape(tls, vision);
-    // Version bounds (tls_dispatch): this backend completes
-    // TLS 1.3 only. REALITY/Vision/plain keep the legacy
-    // offer exactly (GREASE + 1.3 where the legacy shape
-    // greases). A plain uTLS parrot offers its catalogue
-    // versions intersected with the configured bounds
-    // (1.0/1.1 already dropped in parrot_shape); if the
-    // server nevertheless negotiates TLS 1.2 the handshake
-    // errors explicitly in parse_server_hello — no silent
-    // fallback, and dispatch has already rejected
-    // max_version < 1.3 for this backend pre-handshake.
+    // Keep the catalogue offer unchanged. Only a verified subset of plain
+    // uTLS can complete a TLS 1.2 selection on this same connection.
+    let allow12 = crate::tls_dispatch::handwritten_tls12(tls, vision);
     if reality.is_some() || vision || !utls_enabled {
         shape.versions = if shape
             .versions
@@ -249,12 +242,50 @@ pub async fn dial_tls13(
     // HRR (no key_share extension) keeps the original shares.
     let mut current_hello = client_hello.clone();
     let mut hrr_done = false;
+    let mut early_ccs = false;
     let (_server_hello, suite, server_share_group, server_share) = loop {
-        let (content_type, payload) = read_record(&mut stream).await?;
+        let (content_type, payload) = if allow12 && !hrr_done {
+            let (ty, mut bytes) = read12(&mut stream, false).await?;
+            if ty == HANDSHAKE {
+                let first = message12(&mut stream, &mut bytes).await?;
+                let mut r = Reader::new(&first[4..]);
+                r.take(34)?;
+                r.vec8()?;
+                let id = r.u16()?;
+                if first[0] == 2 && matches!(id, 0xc02b | 0xc02c) {
+                    if early_ccs {
+                        return Err(msg("tls12: premature ChangeCipherSpec"));
+                    }
+                    return finish12(
+                        stream,
+                        tls,
+                        server,
+                        roots_der,
+                        client_cert,
+                        &shape,
+                        transcript,
+                        first,
+                        bytes,
+                    )
+                    .await;
+                }
+                if !bytes.is_empty() {
+                    return Err(msg("tls13: trailing bytes after ServerHello"));
+                }
+                (ty, first)
+            } else {
+                (ty, bytes)
+            }
+        } else {
+            read_record(&mut stream).await?
+        };
         let parsed = match content_type {
             HANDSHAKE => parse_server_hello(&payload)?,
             ALERT => return Err(alert_error("before ServerHello", &payload)),
-            CHANGE_CIPHER_SPEC => continue,
+            CHANGE_CIPHER_SPEC => {
+                early_ccs = true;
+                continue;
+            }
             _ => return Err(msg("tls13: unexpected record before ServerHello")),
         };
         let (message, suite, group, share, kind, cookie, session_id) = parsed;
@@ -789,7 +820,7 @@ pub(crate) fn parse_server_hello(
     // the selection means. Checking the suite table first
     // reported every TLS 1.2 negotiation as an "unsupported
     // cipher suite", hiding plain version mismatch (this
-    // path is TLS 1.3 only by design; TLS 1.2 support is
+    // parser is TLS 1.3 only; TLS 1.2 support is
     // not implied). A TLS 1.2 ServerHello may also omit the
     // extensions field entirely.
     let extensions = if sh.pos < body.len() {
@@ -1354,4 +1385,760 @@ pub(crate) fn decompress_certificate(
         )));
     }
     Ok(out)
+}
+
+// TLS 1.2 full handshake, RFC 5246, 7627 and 8422. Keep our ClientHello,
+// transcript, negotiation and record state. Only the PRF and AEAD use
+// library primitives. No retry, resumption, ticket or renegotiation.
+const LIMIT12: usize = 1 << 20;
+
+async fn read12(stream: &mut BoxStream, encrypted: bool) -> Result<(u8, Vec<u8>), CoreError> {
+    let mut h = [0; 5];
+    stream
+        .read_exact(&mut h)
+        .await
+        .map_err(|e| msg(format!("tls12 header: {e}")))?;
+    let n = u16::from_be_bytes([h[3], h[4]]) as usize;
+    if h[1..3] != [3, 3] || n == 0 || n > MAX_PLAINTEXT + if encrypted { 24 } else { 0 } {
+        return Err(msg("tls12: invalid record version or length"));
+    }
+    let mut bytes = vec![0; n];
+    stream
+        .read_exact(&mut bytes)
+        .await
+        .map_err(|e| msg(format!("tls12 read: {e}")))?;
+    Ok((h[0], bytes))
+}
+
+// Records may contain several handshake messages or a partial one.
+async fn message12(stream: &mut BoxStream, pending: &mut Vec<u8>) -> Result<Vec<u8>, CoreError> {
+    loop {
+        if pending.len() >= 4 {
+            let n = u32::from_be_bytes([0, pending[1], pending[2], pending[3]]) as usize + 4;
+            if n > LIMIT12 {
+                return Err(msg("tls12: handshake too large"));
+            }
+            if pending.len() >= n {
+                return Ok(pending.drain(..n).collect());
+            }
+        }
+        let (ty, p) = read12(stream, false).await?;
+        match ty {
+            HANDSHAKE => pending.extend_from_slice(&p),
+            ALERT => return Err(alert_error("tls12 handshake", &p)),
+            _ => return Err(msg("tls12: expected handshake")),
+        }
+    }
+}
+
+fn exhausted12(r: &Reader<'_>) -> Result<(), CoreError> {
+    if r.pos != r.data.len() {
+        return Err(msg("tls12: trailing handshake data"));
+    }
+    Ok(())
+}
+
+fn hello12<'a>(
+    body: &'a [u8],
+    shape: &Shape,
+    client: &[u8],
+) -> Result<(&'a [u8], &'static rustls::Tls12CipherSuite, Option<String>), CoreError> {
+    use rustls::crypto::aws_lc_rs::cipher_suite::*;
+    let mut r = Reader::new(body);
+    if r.u16()? != 0x0303 {
+        return Err(msg("tls12: invalid server version"));
+    }
+    let random = r.take(32)?;
+    if random == HRR_RANDOM || matches!(&random[24..], b"DOWNGRD\x01" | b"DOWNGRD\x00") {
+        return Err(msg("tls12: prohibited downgrade marker or HRR"));
+    }
+    let sid = r.vec8()?;
+    if sid.len() > 32 || sid == &client[39..71] {
+        return Err(msg("tls12: invalid or resumed session"));
+    }
+    let id = r.u16()?;
+    if !shape.ciphers.contains(&id) || !shape.versions.contains(&0x0303) || r.u8()? != 0 {
+        return Err(msg("tls12: unoffered suite, version or compression"));
+    }
+    let rustls::SupportedCipherSuite::Tls12(suite) = (match id {
+        0xc02c => TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        0xc02b => TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        _ => return Err(msg("tls12: unsupported cipher suite")),
+    }) else {
+        return Err(msg("tls12: invalid suite provider"));
+    };
+    let mut offer = Reader::new(&client[38..]);
+    offer.vec8()?;
+    offer.vec16()?;
+    offer.vec8()?;
+    let mut extensions = Reader::new(offer.vec16()?);
+    let mut offered = Vec::new();
+    while extensions.pos < extensions.data.len() {
+        offered.push(extensions.u16()?);
+        extensions.vec16()?;
+    }
+    let mut ex = Reader::new(r.vec16()?);
+    exhausted12(&r)?;
+    let mut seen = Vec::new();
+    let mut alpn = None;
+    while ex.pos < ex.data.len() {
+        let tag = ex.u16()?;
+        let data = ex.vec16()?;
+        if seen.contains(&tag) || !offered.contains(&tag) {
+            return Err(msg("tls12: duplicate or unsolicited extension"));
+        }
+        seen.push(tag);
+        match tag {
+            0 | 23 if data.is_empty() => (),
+            0xff01 if data == [0] => (),
+            11 if !data.is_empty()
+                && data[0] as usize + 1 == data.len()
+                && data[1..].contains(&0) => {}
+            16 if data == b"\x00\x09\x08http/1.1" => alpn = Some("http/1.1".into()),
+            _ => {
+                return Err(msg(format!(
+                    "tls12: unsupported or invalid ServerHello extension {tag}"
+                )))
+            }
+        }
+    }
+    if !seen.contains(&23) || !seen.contains(&0xff01) {
+        return Err(msg(
+            "tls12: require EMS and secure renegotiation indication",
+        ));
+    }
+    Ok((random, suite, alpn))
+}
+
+fn append12(dst: &mut Vec<u8>, typ: u8, body: &[u8]) -> Result<(), CoreError> {
+    if body.len() > LIMIT12 {
+        return Err(msg("tls12: outbound handshake too large"));
+    }
+    dst.push(typ);
+    dst.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    dst.extend_from_slice(body);
+    Ok(())
+}
+
+fn check_request12(body: &[u8], has_cert: bool) -> Result<(), CoreError> {
+    let mut r = Reader::new(body);
+    let types = r.vec8()?;
+    let algs = r.vec16()?;
+    let issuers = r.vec16()?;
+    exhausted12(&r)?;
+    if types.is_empty() || algs.is_empty() || algs.len() % 2 != 0 {
+        return Err(msg("tls12: malformed CertificateRequest"));
+    }
+    let mut ca = Reader::new(issuers);
+    while ca.pos < ca.data.len() {
+        if ca.vec16()?.is_empty() {
+            return Err(msg("tls12: empty CA name"));
+        }
+    }
+    if has_cert
+        && (!issuers.is_empty()
+            || !types.contains(&64)
+            || !algs.as_chunks::<2>().0.contains(&[4, 3]))
+    {
+        return Err(msg("tls12: unsupported client certificate constraints"));
+    }
+    Ok(())
+}
+
+fn verify12(
+    tls: &TlsOptions,
+    server: &str,
+    roots: &[Vec<u8>],
+    body: &[u8],
+) -> Result<(Vec<u8>, crate::tls_dispatch::VerificationOutcome), CoreError> {
+    use crate::tls_dispatch::VerificationOutcome;
+    let mut r = Reader::new(body);
+    let mut chain = Reader::new(r.vec24()?);
+    exhausted12(&r)?;
+    let mut certs = Vec::new();
+    while chain.pos < chain.data.len() {
+        let cert = chain.vec24()?;
+        if cert.is_empty() || certs.len() >= 64 {
+            return Err(msg("tls12: invalid certificate list"));
+        }
+        certs.push(cert.to_vec());
+    }
+    if certs.is_empty() {
+        return Err(msg("tls12: missing server certificate"));
+    }
+    let pins = decode_pins(&tls.certificate_sha256)?;
+    let spki = decode_pins(&tls.certificate_public_key_sha256)?;
+    let mut outcome = VerificationOutcome::Verified;
+    if !pins.is_empty() || !spki.is_empty() {
+        verify_pinned(&pins, &spki, &certs)?;
+    } else if !tls.certificate_pin_sha256.is_empty() {
+        verify_certificate_pin(tls, server, &certs)?;
+    } else if tls.insecure {
+        outcome = VerificationOutcome::InsecureSkipped;
+    } else {
+        verify_chain(tls, server, &certs, roots)?;
+    }
+    Ok((certs.remove(0), outcome))
+}
+
+fn exchange12(
+    body: &[u8],
+    leaf: &[u8],
+    shape: &Shape,
+    cr: &[u8],
+    sr: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
+    let mut r = Reader::new(body);
+    if r.u8()? != 3 {
+        return Err(msg("tls12: expected named curve"));
+    }
+    let group = r.u16()?;
+    let point = r.vec8()?;
+    let params = &body[..r.pos];
+    let scheme = r.u16()?;
+    let sig = r.vec16()?;
+    exhausted12(&r)?;
+    if !shape.groups.contains(&group)
+        || !matches!(group, 29 | 23)
+        || (group == 23 && (point.len() != 65 || point[0] != 4))
+        || !shape.sigalgs.contains(&scheme)
+        || scheme != 0x0403
+    {
+        return Err(msg("tls12: unsupported group or server signature scheme"));
+    }
+    // Proof of possession is mandatory even under explicit insecure or pins.
+    let der = rustls::pki_types::CertificateDer::from(leaf);
+    let ee = webpki::EndEntityCert::try_from(&der).map_err(|_| msg("tls12: malformed leaf"))?;
+    ee.verify_signature(
+        webpki::aws_lc_rs::ECDSA_P256_SHA256,
+        &[cr, sr, params].concat(),
+        sig,
+    )
+    .map_err(|_| msg("tls12: invalid ServerKeyExchange signature"))?;
+    let share = gen_key_share_with_x25519(group, None)?;
+    let mut ckx = vec![share.public.len() as u8];
+    ckx.extend_from_slice(&share.public);
+    Ok((ckx, share.agree(point)?))
+}
+
+// RFC 5288. Each direction has its own 4-byte salt and sequence number.
+// Check the provider's confidentiality limit before consuming a nonce.
+struct Records12 {
+    key: ring::aead::LessSafeKey,
+    salt: [u8; 4],
+    seq: u64,
+    limit: u64,
+}
+impl Records12 {
+    fn new(key: &[u8], salt: &[u8], limit: u64) -> Result<Self, CoreError> {
+        use ring::aead::*;
+        let alg = if key.len() == 32 {
+            &AES_256_GCM
+        } else {
+            &AES_128_GCM
+        };
+        let key = UnboundKey::new(alg, key).map_err(|_| msg("tls12: invalid AEAD key"))?;
+        Ok(Self {
+            key: LessSafeKey::new(key),
+            salt: salt.try_into().map_err(|_| msg("tls12: bad salt"))?,
+            seq: 0,
+            limit,
+        })
+    }
+    fn params(
+        &mut self,
+        ty: u8,
+        n: usize,
+        explicit: &[u8],
+    ) -> std::io::Result<(ring::aead::Nonce, ring::aead::Aad<[u8; 13]>)> {
+        if self.seq >= self.limit || n > MAX_PLAINTEXT {
+            return Err(invalid12());
+        }
+        let mut nonce = [0; 12];
+        nonce[..4].copy_from_slice(&self.salt);
+        nonce[4..].copy_from_slice(explicit);
+        let mut aad = [0; 13];
+        aad[..8].copy_from_slice(&self.seq.to_be_bytes());
+        aad[8..].copy_from_slice(&record_header(ty, n));
+        self.seq += 1;
+        Ok((
+            ring::aead::Nonce::assume_unique_for_key(nonce),
+            ring::aead::Aad::from(aad),
+        ))
+    }
+    fn seal(&mut self, ty: u8, body: &[u8]) -> std::io::Result<Vec<u8>> {
+        let explicit = self.seq.to_be_bytes();
+        let (nonce, aad) = self.params(ty, body.len(), &explicit)?;
+        let mut out = record_header(ty, body.len() + 24).to_vec();
+        out.extend_from_slice(&explicit);
+        out.extend_from_slice(body);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, aad, &mut out[13..])
+            .map_err(|_| invalid12())?;
+        out.extend_from_slice(tag.as_ref());
+        Ok(out)
+    }
+    fn open(&mut self, ty: u8, mut payload: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        if payload.len() < 24 {
+            return Err(invalid12());
+        }
+        let (nonce, aad) = self.params(ty, payload.len() - 24, &payload[..8])?;
+        let plaintext = self
+            .key
+            .open_in_place(nonce, aad, &mut payload[8..])
+            .map_err(|_| invalid12())?;
+        Ok(plaintext.to_vec())
+    }
+}
+fn invalid12() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "tls12: invalid or unauthenticated record",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish12(
+    mut stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+    roots: &[Vec<u8>],
+    client: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
+    shape: &Shape,
+    mut log: Vec<u8>,
+    first: Vec<u8>,
+    mut pending: Vec<u8>,
+) -> Result<(BoxStream, crate::tls_dispatch::NegotiatedTls), CoreError> {
+    let (sr, suite, alpn) = hello12(&first[4..], shape, &log)?;
+    let cr = log[6..38].to_vec();
+    log.extend_from_slice(&first);
+    let cert = message12(&mut stream, &mut pending).await?;
+    if cert[0] != 11 {
+        return Err(msg("tls12: expected Certificate"));
+    }
+    let (leaf, verification) = verify12(tls, server, roots, &cert[4..])?;
+    log.extend_from_slice(&cert);
+    let ske = message12(&mut stream, &mut pending).await?;
+    if ske[0] != 12 {
+        return Err(msg("tls12: expected ServerKeyExchange"));
+    }
+    let (ckx, shared) = exchange12(&ske[4..], &leaf, shape, &cr, sr)?;
+    log.extend_from_slice(&ske);
+    let mut done = message12(&mut stream, &mut pending).await?;
+    let requested = done[0] == 13;
+    if requested {
+        check_request12(&done[4..], client.is_some())?;
+        log.extend_from_slice(&done);
+        done = message12(&mut stream, &mut pending).await?;
+    }
+    if done != [14, 0, 0, 0] || !pending.is_empty() {
+        return Err(msg("tls12: expected ServerHelloDone"));
+    }
+    log.extend_from_slice(&done);
+    let start = log.len();
+    if requested {
+        let mut chain = vec![0; 3];
+        if let Some((certs, _)) = client {
+            for c in certs {
+                if c.is_empty() || chain.len() + 3 + c.len() > LIMIT12 {
+                    return Err(msg("tls12: invalid client certificate length"));
+                }
+                chain.extend_from_slice(&(c.len() as u32).to_be_bytes()[1..]);
+                chain.extend_from_slice(c);
+            }
+        }
+        let n = (chain.len() - 3) as u32;
+        chain[..3].copy_from_slice(&n.to_be_bytes()[1..]);
+        append12(&mut log, 11, &chain)?;
+    }
+    append12(&mut log, 16, &ckx)?;
+    let hash = |data: &[u8]| suite.common.hash_provider.hash(data);
+    let prf = suite.prf_provider;
+    let mut master = [0; 48];
+    prf.for_secret(
+        &mut master,
+        &shared,
+        b"extended master secret",
+        hash(&log).as_ref(),
+    );
+    if let Some((certs, key)) = client.filter(|_| requested) {
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.clone());
+        let cert = rustls::sign::CertifiedKey::from_der(
+            certs.iter().cloned().map(Into::into).collect(),
+            key.into(),
+            &rustls::crypto::aws_lc_rs::default_provider(),
+        )
+        .map_err(|_| msg("tls12: invalid or mismatched client key"))?;
+        let signer = cert
+            .key
+            .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+            .ok_or_else(|| msg("tls12: unsupported client key"))?;
+        let sig = signer
+            .sign(&log)
+            .map_err(|_| msg("tls12: client signing failed"))?;
+        let mut cv = vec![4, 3];
+        cv.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+        cv.extend_from_slice(&sig);
+        append12(&mut log, 15, &cv)?;
+    }
+    let k = suite.aead_alg.key_block_shape().enc_key_len;
+    let mut keys = vec![0; 2 * k + 8];
+    prf.for_secret(&mut keys, &master, b"key expansion", &[sr, &cr].concat());
+    let limit = suite.common.confidentiality_limit;
+    let mut tx = Records12::new(&keys[..k], &keys[2 * k..2 * k + 4], limit)?;
+    let mut rx = Records12::new(&keys[k..2 * k], &keys[2 * k + 4..], limit)?;
+    let mut flight = Vec::new();
+    for chunk in log[start..].chunks(MAX_PLAINTEXT) {
+        flight.extend_from_slice(&record_header(HANDSHAKE, chunk.len()));
+        flight.extend_from_slice(chunk);
+    }
+    flight.extend_from_slice(&[CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1]);
+    let mut verify = [0; 12];
+    prf.for_secret(
+        &mut verify,
+        &master,
+        b"client finished",
+        hash(&log).as_ref(),
+    );
+    let pos = log.len();
+    append12(&mut log, 20, &verify)?;
+    flight.extend_from_slice(
+        &tx.seal(HANDSHAKE, &log[pos..])
+            .map_err(|e| msg(e.to_string()))?,
+    );
+    stream
+        .write_all(&flight)
+        .await
+        .map_err(|e| msg(format!("tls12 write: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| msg(format!("tls12 flush: {e}")))?;
+    let (ty, ccs) = read12(&mut stream, false).await?;
+    if ty == ALERT {
+        return Err(alert_error("tls12 before CCS", &ccs));
+    }
+    if ty != CHANGE_CIPHER_SPEC || ccs != [1] {
+        return Err(msg("tls12: expected ChangeCipherSpec"));
+    }
+    let mut finished = Vec::new();
+    while finished.len() < 16 {
+        let (ty, bytes) = read12(&mut stream, true).await?;
+        let part = rx.open(ty, bytes).map_err(|e| msg(e.to_string()))?;
+        if ty != HANDSHAKE || part.is_empty() {
+            return Err(msg("tls12: expected encrypted Finished"));
+        }
+        finished.extend_from_slice(&part);
+    }
+    prf.for_secret(
+        &mut verify,
+        &master,
+        b"server finished",
+        hash(&log).as_ref(),
+    );
+    if finished.len() != 16 || finished[..4] != [20, 0, 0, 12] || finished[4..] != verify {
+        return Err(msg("tls12: server Finished verification failed"));
+    }
+    let result = crate::tls_dispatch::NegotiatedTls {
+        version: crate::tls_dispatch::TlsVersion::V12,
+        alpn,
+        verification,
+        cipher: Some(format!("{:?}", suite.common.suite)),
+    };
+    Ok((Box::pin(Stream12::new(stream, tx, rx)), result))
+}
+
+// Direct, bounded record I/O. Authentication failures and truncated EOF
+// propagate to the caller instead of appearing as a clean end of stream.
+use std::{
+    io,
+    pin::Pin,
+    task::{ready, Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+struct Stream12 {
+    inner: BoxStream,
+    tx: Records12,
+    rx: Records12,
+    wire: Vec<u8>,
+    have: usize,
+    plain: Vec<u8>,
+    pos: usize,
+    out: Vec<u8>,
+    sent: usize,
+    eof: bool,
+    closing: bool,
+    failed: bool,
+}
+impl Stream12 {
+    fn new(inner: BoxStream, tx: Records12, rx: Records12) -> Self {
+        Self {
+            inner,
+            tx,
+            rx,
+            wire: vec![0; 5],
+            have: 0,
+            plain: Vec::new(),
+            pos: 0,
+            out: Vec::new(),
+            sent: 0,
+            eof: false,
+            closing: false,
+            failed: false,
+        }
+    }
+    fn drain_wire(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.sent < self.out.len() {
+            let n = ready!(self.inner.as_mut().poll_write(cx, &self.out[self.sent..]))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.sent += n;
+        }
+        self.sent = 0;
+        self.out.clear();
+        Poll::Ready(Ok(()))
+    }
+    fn receive(&mut self, cx: &mut Context<'_>, dst: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if dst.remaining() == 0 || self.eof {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if self.pos < self.plain.len() {
+                let n = dst.remaining().min(self.plain.len() - self.pos);
+                dst.put_slice(&self.plain[self.pos..self.pos + n]);
+                self.pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            while self.have < self.wire.len() {
+                let mut buf = ReadBuf::new(&mut self.wire[self.have..]);
+                ready!(self.inner.as_mut().poll_read(cx, &mut buf))?;
+                let n = buf.filled().len();
+                if n == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
+                self.have += n;
+            }
+            if self.have == 5 {
+                let n = u16::from_be_bytes([self.wire[3], self.wire[4]]) as usize;
+                if self.wire[1..3] != [3, 3] || !(24..=MAX_PLAINTEXT + 24).contains(&n) {
+                    return Poll::Ready(Err(invalid12()));
+                }
+                self.wire.resize(n + 5, 0);
+                continue;
+            }
+            let ty = self.wire[0];
+            self.plain = self.rx.open(ty, self.wire.split_off(5))?;
+            self.have = 0;
+            self.pos = 0;
+            match ty {
+                APPLICATION_DATA => (),
+                ALERT if self.plain == [1, 0] => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                _ => return Poll::Ready(Err(invalid12())),
+            }
+        }
+    }
+}
+impl AsyncRead for Stream12 {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        dst: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        if s.failed {
+            return Poll::Ready(Err(invalid12()));
+        }
+        // A caller may read immediately after write_all without flushing.
+        if !s.out.is_empty() {
+            ready!(s.drain_wire(cx))?;
+        }
+        let res = s.receive(cx, dst);
+        if matches!(res, Poll::Ready(Err(_))) {
+            s.failed = true;
+        }
+        res
+    }
+}
+impl AsyncWrite for Stream12 {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let s = self.get_mut();
+        if s.failed || s.closing || s.eof {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        ready!(s.drain_wire(cx))?;
+        let n = buf.len().min(MAX_PLAINTEXT);
+        if n > 0 {
+            s.out = s.tx.seal(APPLICATION_DATA, &buf[..n])?;
+            if let Poll::Ready(Err(e)) = s.drain_wire(cx) {
+                s.failed = true;
+                return Poll::Ready(Err(e));
+            }
+        }
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        if s.failed {
+            return Poll::Ready(Err(invalid12()));
+        }
+        ready!(s.drain_wire(cx))?;
+        s.inner.as_mut().poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        if !s.failed {
+            ready!(s.drain_wire(cx))?;
+            if !s.closing {
+                s.closing = true;
+                s.out = s.tx.seal(ALERT, &[1, 0])?;
+                ready!(s.drain_wire(cx))?;
+            }
+        }
+        s.inner.as_mut().poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod u3_tests {
+    use super::*;
+
+    #[test]
+    fn eligibility_and_version_guards() {
+        let mut t = TlsOptions {
+            enabled: true,
+            alpn: vec!["http/1.1".into()],
+            utls: Some(common::UtlsOptions {
+                enabled: true,
+                fingerprint: "firefox".into(),
+            }),
+            ..Default::default()
+        };
+        let resolve = |t: &TlsOptions| {
+            crate::tls_dispatch::resolve(
+                t,
+                "example.test",
+                &crate::tls_dispatch::ResolveContext::tcp(false),
+            )
+        };
+        use crate::tls_dispatch::TlsVersion::*;
+        assert_eq!(resolve(&t).unwrap().offered_versions, [V13, V12]);
+        assert!(!crate::tls_dispatch::handwritten_tls12(&t, true));
+        t.min_version = "1.3".into();
+        assert_eq!(resolve(&t).unwrap().offered_versions, [V13]);
+        t.min_version.clear();
+        t.max_version = "1.2".into();
+        assert!(resolve(&t).is_err());
+        t.max_version.clear();
+        t.alpn.clear();
+        assert_eq!(resolve(&t).unwrap().offered_versions, [V13]);
+        t.alpn.push("http/1.1".into());
+        for name in ["ios", "android", "360", "random", "randomized"] {
+            t.utls.as_mut().unwrap().fingerprint = name.into();
+            assert!(!crate::tls_dispatch::handwritten_tls12(&t, false));
+        }
+    }
+
+    #[test]
+    fn server_hello_and_request_guards() {
+        let mut options = TlsOptions {
+            enabled: true,
+            alpn: vec!["http/1.1".into()],
+            ..Default::default()
+        };
+        options.utls = Some(common::UtlsOptions {
+            enabled: true,
+            fingerprint: "safari".into(),
+        });
+        let shape = select_shape(&options, false);
+        let (hello, _) = build_client_hello(&options, "example.test", &shape, &[], &[9; 32]);
+        let check = |extra: &[u8], marker: Option<&[u8]>| {
+            let mut b = vec![3, 3];
+            b.extend_from_slice(&[0; 32]);
+            if let Some(m) = marker {
+                b[26..34].copy_from_slice(m);
+            }
+            b.extend_from_slice(&[0, 0xc0, 0x2c, 0]);
+            b.extend_from_slice(&((9 + extra.len()) as u16).to_be_bytes());
+            b.extend_from_slice(&[0, 23, 0, 0, 255, 1, 0, 1, 0]);
+            b.extend_from_slice(extra);
+            hello12(&b, &shape, &hello).is_ok()
+        };
+        assert!(check(&[], None));
+        assert!(!check(&[], Some(b"DOWNGRD\x01")));
+        assert!(!check(&[], Some(b"DOWNGRD\x00")));
+        assert!(!check(&[0, 43, 0, 2, 3, 4], None));
+        assert!(!check(&[0, 23, 0, 0], None));
+        assert!(!check(&[0, 16, 0, 5, 0, 3, 2, b'h', b'2'], None));
+        assert!(check_request12(&[1, 64, 0, 2, 4, 3, 0, 0], true).is_ok());
+        assert!(check_request12(&[1, 1, 0, 2, 4, 1, 0, 0], true).is_err());
+        assert!(check_request12(&[1, 64, 0, 2, 4, 3, 0, 0, 0], false).is_err());
+    }
+
+    fn records() -> Records12 {
+        Records12::new(&[0; 32], &[0; 4], 2).unwrap()
+    }
+    #[test]
+    fn authenticated_record_bounds() {
+        let mut tx = records();
+        let mut rx = records();
+        let packet = tx.seal(APPLICATION_DATA, b"sample").unwrap();
+        assert_eq!(
+            rx.open(APPLICATION_DATA, packet[5..].to_vec()).unwrap(),
+            b"sample"
+        );
+        assert!(rx.open(APPLICATION_DATA, packet[5..].to_vec()).is_err());
+        assert!(records().open(ALERT, packet[5..].to_vec()).is_err());
+        let mut broken = packet[5..].to_vec();
+        broken[8] ^= 1;
+        assert!(records().open(APPLICATION_DATA, broken).is_err());
+        assert!(tx.seal(APPLICATION_DATA, &[0; MAX_PLAINTEXT]).is_ok());
+        assert!(tx.seal(APPLICATION_DATA, &[]).is_err());
+        assert!(records().open(APPLICATION_DATA, vec![0; 23]).is_err());
+    }
+
+    #[tokio::test]
+    async fn fragmented_messages_and_authenticated_eof() {
+        let (mut wire, peer) = tokio::io::duplex(256);
+        let mut stream: BoxStream = Box::pin(peer);
+        wire.write_all(&[22, 3, 3, 0, 2, 11, 0, 22, 3, 3, 0, 7, 0, 1, 7, 14, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut pending = Vec::new();
+        assert_eq!(
+            message12(&mut stream, &mut pending).await.unwrap(),
+            [11, 0, 0, 1, 7]
+        );
+        assert_eq!(
+            message12(&mut stream, &mut pending).await.unwrap(),
+            [14, 0, 0, 0]
+        );
+        let mut peer = Stream12::new(stream, records(), records());
+        let mut remote = records();
+        wire.write_all(&remote.seal(APPLICATION_DATA, b"ok").unwrap())
+            .await
+            .unwrap();
+        wire.write_all(&remote.seal(ALERT, &[1, 0]).unwrap())
+            .await
+            .unwrap();
+        let mut data = Vec::new();
+        peer.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"ok");
+        let (wire, peer) = tokio::io::duplex(32);
+        drop(wire);
+        let mut peer = Stream12::new(Box::pin(peer), records(), records());
+        assert_eq!(
+            peer.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 }

@@ -397,6 +397,23 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|name| !name.is_empty())
 }
 
+/// Limited TLS 1.2 full handshake on the existing handwritten TCP path.
+/// Only these two fixed hellos have matching wire profiles for this ALPN.
+/// Keep default ALPN, version-limited profiles and special transports separate.
+pub(crate) fn handwritten_tls12(tls: &TlsOptions, vision: bool) -> bool {
+    tls.utls
+        .as_ref()
+        .is_some_and(|u| u.enabled && matches!(u.fingerprint.as_str(), "firefox" | "safari"))
+        && !vision
+        && !tls.kernel_tx
+        && !tls.kernel_rx
+        && !tls.reality.as_ref().is_some_and(|r| r.enabled)
+        && !tls.ech.as_ref().is_some_and(|e| e.enabled)
+        && tls.alpn == ["http/1.1"]
+        && matches!(tls.min_version.as_str(), "" | "1.2")
+        && matches!(tls.max_version.as_str(), "" | "1.3")
+}
+
 /// Preserve the existing BoringSSL system-root and strict ECH paths.
 /// For ordinary uTLS, a replacement CA pool or valid leaf pins give us
 /// an explicit trust source. Keep store overrides, SBR-only policies,
@@ -770,6 +787,9 @@ pub fn resolve(
     }
 
     let mut offered = versions.offered(backend.supported_versions());
+    if backend == TlsBackend::CustomTls13 && handwritten_tls12(tls, vision) {
+        offered.push(TlsVersion::V12);
+    }
     if backend == TlsBackend::BoringUtls {
         // The parrot's own offered versions bound the
         // handshake too (e.g. a TLS 1.2-max parrot could
