@@ -169,7 +169,9 @@ use common::{
 };
 use net::packet_io::{flow_hash, SlabPool};
 use netstack::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
-use netstack::tcp_engine::{BufferProfile, ConnId, MemoryPressure, TcpEngine, TcpEngineConfig};
+use netstack::tcp_engine::{
+    BufferProfile, ConnId, MemoryPressure, TcpEngine, TcpEngineConfig, TcpReadChunk,
+};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -365,7 +367,7 @@ enum FlowMsg {
 struct Flow {
     src: (IpAddr, u16),
     dst: (IpAddr, u16),
-    to_bridge: mpsc::Sender<Vec<u8>>,
+    to_bridge: mpsc::Sender<TcpReadChunk>,
     from_bridge: mpsc::Receiver<FlowMsg>,
     /// Bridge -> engine chunks, moved as-is: the previous
     /// byte queue copied every chunk in (`extend`) and
@@ -384,7 +386,7 @@ struct Flow {
     queue: usize,
     close_write_sent: bool,
     /// Read chunks waiting for bridge channel room (own engine).
-    pending_read: VecDeque<Vec<u8>>,
+    pending_read: VecDeque<TcpReadChunk>,
     created: Instant,
     /// Handshake completed; half-open flows expire after the
     /// transitory timeout.
@@ -686,7 +688,7 @@ fn stack_ingress(
     if let Some(engine) = tcp_engines[queue].as_mut() {
         let parsed = parse_ip(&packet);
         match parsed.as_ref().map(|p| p.protocol) {
-            Some(PROTO_TCP) => engine.input(&packet, now_ms),
+            Some(PROTO_TCP) => engine.input_owned(packet, now_ms),
             Some(PROTO_ICMPV4) | Some(PROTO_ICMPV6) => {
                 let parsed = parsed.unwrap();
                 let payload = &packet[parsed.payload_offset.min(packet.len())..];
@@ -803,7 +805,7 @@ async fn bridge_flow(
     tag: String,
     src: (IpAddr, u16),
     dst: (IpAddr, u16),
-    from_stack: mpsc::Receiver<Vec<u8>>,
+    from_stack: mpsc::Receiver<TcpReadChunk>,
     to_stack: mpsc::Sender<FlowMsg>,
     wake: Arc<tokio::sync::Notify>,
     space_wanted: Arc<AtomicBool>,
@@ -837,7 +839,7 @@ async fn bridge_flow(
 /// flow (RST) instead of silently dropping client data.
 async fn bridge_pump(
     upstream: common::BoxStream,
-    mut from_stack: mpsc::Receiver<Vec<u8>>,
+    mut from_stack: mpsc::Receiver<TcpReadChunk>,
     to_stack: mpsc::Sender<FlowMsg>,
     wake: Arc<tokio::sync::Notify>,
     space_wanted: Arc<AtomicBool>,
@@ -1306,7 +1308,7 @@ async fn run_stack(
                     engine_tcp.abort(conn, now_ms);
                     if let Some(flow) = own_flows.remove(&key) {
                         flow_index.remove(&(flow.src, flow.dst));
-                        let _ = flow.to_bridge.try_send(Vec::new());
+                        let _ = flow.to_bridge.try_send(TcpReadChunk::default());
                     }
                     continue;
                 }
@@ -1362,7 +1364,7 @@ async fn run_stack(
                 // as-is (no merged copy); the bridge coalesces
                 // queued chunks with one vectored write.
                 if flow.pending_read.is_empty() && engine_tcp.read_ready_len(conn) > 0 {
-                    let chunks = engine_tcp.read_chunks(conn, 1024 * 1024, now_ms);
+                    let chunks = engine_tcp.read_payloads(conn, 1024 * 1024, now_ms);
                     budget.charge(chunks.iter().map(|chunk| chunk.len()).sum());
                     flow.pending_read.extend(chunks);
                 }
@@ -1379,7 +1381,7 @@ async fn run_stack(
                 if !flow.notified_eof
                     && engine_tcp.peer_eof(conn)
                     && flow.pending_read.is_empty()
-                    && flow.to_bridge.try_send(Vec::new()).is_ok()
+                    && flow.to_bridge.try_send(TcpReadChunk::default()).is_ok()
                 {
                     flow.notified_eof = true;
                 }
@@ -1391,7 +1393,7 @@ async fn run_stack(
                     engine_tcp.forget(conn);
                     if let Some(flow) = own_flows.remove(&key) {
                         flow_index.remove(&(flow.src, flow.dst));
-                        let _ = flow.to_bridge.try_send(Vec::new());
+                        let _ = flow.to_bridge.try_send(TcpReadChunk::default());
                     }
                 }
             }
@@ -1431,7 +1433,7 @@ async fn run_stack(
                             }
                         }
                         flow_index.remove(&(flow.src, flow.dst));
-                        let _ = flow.to_bridge.try_send(Vec::new());
+                        let _ = flow.to_bridge.try_send(TcpReadChunk::default());
                         stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -2017,7 +2019,7 @@ fn execute_outputs(
                             // (counted in engine stats).
                             continue;
                         };
-                        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+                        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
                         let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(8);
                         flow_index.insert(key, queue);
                         own_flows.insert(
@@ -2658,7 +2660,7 @@ mod dns_hijack_tests {
 
 #[cfg(test)]
 mod bridge_pump_tests {
-    use super::{bridge_pump, FlowMsg};
+    use super::{bridge_pump, FlowMsg, TcpReadChunk};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2671,7 +2673,7 @@ mod bridge_pump_tests {
     #[tokio::test]
     async fn blocked_upstream_write_does_not_block_upstream_read() {
         let (upstream, mut peer) = tokio::io::duplex(1024);
-        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
         let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
         let wake = Arc::new(tokio::sync::Notify::new());
         let pump = tokio::spawn(bridge_pump(
@@ -2683,7 +2685,7 @@ mod bridge_pump_tests {
         ));
         // 64 KiB into a 1 KiB duplex nobody drains: the
         // writer task blocks inside write_all.
-        to_bridge.send(vec![0xAB; 64 * 1024]).await.unwrap();
+        to_bridge.send(vec![0xAB; 64 * 1024].into()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         peer.write_all(b"hello").await.unwrap();
         let msg = tokio::time::timeout(Duration::from_secs(2), from_bridge.recv())
@@ -2703,7 +2705,7 @@ mod bridge_pump_tests {
     #[tokio::test]
     async fn blocked_stack_send_does_not_block_stack_forwarding() {
         let (upstream, mut peer) = tokio::io::duplex(64 * 1024);
-        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
         // Capacity 1: first upstream chunk fills it, the
         // second blocks the reader task on send.
         let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(1);
@@ -2727,7 +2729,7 @@ mod bridge_pump_tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         // Reader is now blocked sending "second"; the
         // writer direction must still forward.
-        to_bridge.send(b"ping".to_vec()).await.unwrap();
+        to_bridge.send(b"ping".to_vec().into()).await.unwrap();
         let mut buf = [0u8; 4];
         tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut buf))
             .await
@@ -2744,7 +2746,7 @@ mod bridge_pump_tests {
     #[tokio::test]
     async fn writer_consumption_wakes_space_wanted_stack() {
         let (upstream, _peer) = tokio::io::duplex(64 * 1024);
-        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
         let (to_stack, _from_bridge) = mpsc::channel::<FlowMsg>(8);
         let wake = Arc::new(tokio::sync::Notify::new());
         let space_wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2755,7 +2757,7 @@ mod bridge_pump_tests {
             wake.clone(),
             space_wanted.clone(),
         ));
-        to_bridge.send(b"data".to_vec()).await.unwrap();
+        to_bridge.send(b"data".to_vec().into()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), wake.notified())
             .await
             .expect("writer woke the stack loop");
@@ -2772,7 +2774,7 @@ mod bridge_pump_tests {
     #[tokio::test]
     async fn upstream_eof_half_close_keeps_writer_alive() {
         let (upstream, mut peer) = tokio::io::duplex(64 * 1024);
-        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
         let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
         let wake = Arc::new(tokio::sync::Notify::new());
         let pump = tokio::spawn(bridge_pump(
@@ -2789,7 +2791,7 @@ mod bridge_pump_tests {
             .expect("channel open");
         assert!(matches!(msg, FlowMsg::Eof));
         // Client data still flows upstream after the FIN.
-        to_bridge.send(b"late".to_vec()).await.unwrap();
+        to_bridge.send(b"late".to_vec().into()).await.unwrap();
         let mut buf = [0u8; 4];
         tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut buf))
             .await
@@ -2798,7 +2800,7 @@ mod bridge_pump_tests {
         assert_eq!(&buf, b"late");
         // Stack EOF ends the writer (upstream write shutdown
         // is observed as EOF by the peer).
-        to_bridge.send(Vec::new()).await.unwrap();
+        to_bridge.send(TcpReadChunk::default()).await.unwrap();
         let mut byte = [0u8; 1];
         let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte))
             .await
