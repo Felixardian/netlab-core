@@ -3,3 +3,5 @@ __pycache__/
 /.interop/
 /interop-logs/
 crash.log
+fuzz/target/
+target/

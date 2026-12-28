@@ -17,7 +17,7 @@ on:
 permissions:
   contents: read
 env:
-  OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.4"
+  OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.6"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
@@ -36,7 +36,7 @@ jobs:
           key: cargo-interop-matrix-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-interop-matrix-
       - name: Build sing-box-rust
-        run: cargo build -p sing-box-box --bin sing-box --release -j2
+        run: cargo build -p sing-box-box --bin sing-box --release
       # Official release binary cached by version: a version bump
       # changes the key, so a stale binary can never be restored.
       # restore/save split (not actions/cache combined): the
@@ -145,7 +145,7 @@ jobs:
           path: docker-images
           key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
       - name: Run docker peer interop tests
-        run: cargo test -p sing-box-box --test interop -j2 -- --ignored --nocapture --test-threads=1
+        run: cargo test -p sing-box-box --test interop -- --ignored --nocapture --test-threads=1
 
   # tor-bootstrap: REMOVED 2026-12-26 (user decision).
   # Real Tor network acceptance is split out of the Interop
@@ -223,7 +223,7 @@ jobs:
             cargo-interop-realservers-${{ matrix.name }}-
             cargo-interop-realservers-
       - name: Build sing-box-rust
-        run: cargo build -p sing-box-box --bin sing-box --release -j2
+        run: cargo build -p sing-box-box --bin sing-box --release
       # apt .deb cache keyed by the exact package set; apt
       # still verifies versions against fresh lists and
       # re-downloads anything stale. Server versions are
