@@ -962,6 +962,7 @@ struct VmessHeader {
     option: u8,
     sec: u8,
     command: u8,
+    encoded_len: usize,
     dst: common::UdpAddr,
 }
 
@@ -1012,8 +1013,17 @@ fn parse_vmess_header(header: &[u8]) -> Result<VmessHeader, CoreError> {
     let padding_len = (header[35] >> 4) as usize;
     let sec = header[35] & 0x0f;
     let command = header[37];
-    let port = u16::from_be_bytes([header[38], header[39]]);
+    // sing-vmess service.go: CommandMux has no outer destination.
+    // Older local senders include one. The framed header length selects
+    // the layout before checksum validation; never route MUX by this field.
+    let addressless = command == COMMAND_MUX && header.len() == 38 + padding_len + 4;
+    let port = if addressless {
+        0
+    } else {
+        u16::from_be_bytes([header[38], header[39]])
+    };
     let (host, used) = match header[40] {
+        _ if addressless => (String::new(), 38),
         1 => {
             if header.len() < 45 {
                 return Err(msg("vmess: short header"));
@@ -1065,6 +1075,7 @@ fn parse_vmess_header(header: &[u8]) -> Result<VmessHeader, CoreError> {
         option,
         sec,
         command,
+        encoded_len: used + padding_len + 4,
         dst: common::UdpAddr { host, port },
     })
 }
@@ -1080,10 +1091,20 @@ pub async fn vmess_accept(
 }
 
 pub async fn vmess_accept_with_mode(
-    mut stream: BoxStream,
+    stream: BoxStream,
     users: &[common::NamedUser],
     mode: VmessLengthMode,
 ) -> Result<VmessAccepted, CoreError> {
+    Ok(vmess_accept_with_command(stream, users, mode).await?.0)
+}
+
+/// Keep the public channel API intact. The inbound handler also needs
+/// the validated wire command to distinguish UDP from a MUX stream.
+pub(crate) async fn vmess_accept_with_command(
+    mut stream: BoxStream,
+    users: &[common::NamedUser],
+    mode: VmessLengthMode,
+) -> Result<(VmessAccepted, u8), CoreError> {
     let underlay_fd = common::box_stream_raw_fd(&stream);
     // Peek the first 16 bytes: AEAD AuthID or legacy id hash.
     let mut first = vec![0u8; 16];
@@ -1152,7 +1173,11 @@ pub async fn vmess_accept_with_mode(
                 },
             )
             .map_err(|_| msg("vmess: header decrypt failed"))?;
-        (index, parse_vmess_header(&header)?, false)
+        let parsed = parse_vmess_header(&header)?;
+        if parsed.command == COMMAND_MUX && parsed.encoded_len != header.len() {
+            return Err(msg("vmess: trailing mux header bytes"));
+        }
+        (index, parsed, false)
     } else {
         // Legacy: id hash = HMAC-MD5(alterKey, timestamp).
         let mut legacy_match: Option<(usize, [u8; 16], u64)> = None;
@@ -1191,13 +1216,17 @@ pub async fn vmess_accept_with_mode(
             let mut data = chunk[..n].to_vec();
             cfb.apply(&mut data);
             plain.extend_from_slice(&data);
-            match parse_vmess_header(&plain) {
+            // The alterId stream has no outer length. A coalesced first
+            // chunk must not be counted as part of an addressless MUX header.
+            let prefix = mux_header_prefix(&plain);
+            match parse_vmess_header(prefix) {
                 Ok(header) => {
-                    // Bytes past the header belong to the data
-                    // plane; legacy header length is derivable:
-                    // re-serialize length from parsed fields.
-                    let header_len = vmess_header_len(&plain)?;
-                    let leftover = plain[header_len..].to_vec();
+                    let leftover = if header.command == COMMAND_MUX {
+                        // Only header bytes use the header CFB state.
+                        chunk[n - (plain.len() - header.encoded_len)..n].to_vec()
+                    } else {
+                        plain[header.encoded_len..].to_vec()
+                    };
                     stream = crate::inbound::server::prefixed(leftover, stream);
                     break header;
                 }
@@ -1220,7 +1249,7 @@ pub async fn vmess_accept_with_mode(
     let user = &users[user_index];
     let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
     let (tx, rx) = vmess_server_open(stream, &header, alter, mode).await?;
-    match header.command {
+    let accepted = match header.command {
         COMMAND_TCP => {
             let (app, bridge) = tokio::io::duplex(64 * 1024);
             let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
@@ -1259,18 +1288,20 @@ pub async fn vmess_accept_with_mode(
             auth_user,
         }),
         other => Err(msg(format!("vmess: unknown command {other}"))),
-    }
+    }?;
+    Ok((accepted, header.command))
 }
 
-fn vmess_header_len(header: &[u8]) -> Result<usize, CoreError> {
-    let padding_len = (header[35] >> 4) as usize;
-    let used = match header[40] {
-        1 => 45,
-        3 => 57,
-        2 => 42 + header[41] as usize,
-        other => return Err(msg(format!("vmess: unknown address family {other}"))),
-    };
-    Ok(used + padding_len + 4)
+// For the unframed alterId reader only. A complete checksum at the
+// command + padding boundary identifies the shorter MUX header.
+fn mux_header_prefix(plain: &[u8]) -> &[u8] {
+    if plain.len() >= 42 && plain[37] == COMMAND_MUX {
+        let end = 38 + (plain[35] >> 4) as usize;
+        if plain.len() >= end + 4 && plain[end..end + 4] == fnv1a(&plain[..end]).to_be_bytes() {
+            return &plain[..end + 4];
+        }
+    }
+    plain
 }
 
 /// Server data plane: decrypt request chunks, encrypt response
@@ -1721,6 +1752,35 @@ mod tests {
         let fnv = fnv1a(&h);
         h.extend_from_slice(&fnv.to_be_bytes());
         h
+    }
+
+    #[test]
+    fn mux_header_layouts_validate_command_padding_and_checksum() {
+        for padding in 0..=15 {
+            let mut h = header(SEC_AES, COMMAND_MUX, OPT_CHUNK_STREAM);
+            let local = parse_vmess_header(&h).unwrap();
+            assert_eq!(local.command, COMMAND_MUX);
+            assert_eq!(local.dst.port, 443);
+            assert_eq!(local.encoded_len, h.len());
+            h.truncate(38);
+            h[35] |= padding << 4;
+            h.resize(38 + padding as usize, 0);
+            h.extend_from_slice(&fnv1a(&h).to_be_bytes());
+            let parsed = parse_vmess_header(&h).unwrap();
+            assert_eq!(parsed.command, COMMAND_MUX);
+            assert!(parsed.dst.host.is_empty());
+            assert_eq!(parsed.dst.port, 0);
+            assert_eq!(parsed.encoded_len, h.len());
+            let mut stream = h.clone();
+            stream.extend_from_slice(b"body");
+            assert_eq!(mux_header_prefix(&stream), h);
+            *h.last_mut().unwrap() ^= 1;
+            assert!(parse_vmess_header(&h).is_err());
+            h.truncate(h.len() - 4);
+            h[37] = COMMAND_UDP;
+            h.extend_from_slice(&fnv1a(&h).to_be_bytes());
+            assert!(parse_vmess_header(&h).is_err());
+        }
     }
 
     #[test]
