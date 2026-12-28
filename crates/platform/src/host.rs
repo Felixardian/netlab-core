@@ -519,17 +519,15 @@ pub fn protect_fd(fd: i32) -> io::Result<()> {
 /// host protector for explicit network selection (see
 /// [`SocketProtector`]).
 pub fn protect_fd_for(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
-    // Residual task of a stopped generation: its scope
-    // binding still names the closed tracker, so refuse
-    // here instead of borrowing the newer generation's
-    // protector/interface globals below. Work with no
-    // scope (nil-context) is unattributable and unchanged.
-    if runtime::current_scope_tasks_closed() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "egress blocked: engine generation stopped (residual task dial)",
-        ));
-    }
+    // No birth-generation residual check here: lifecycle
+    // transitions are serialized (official daemon
+    // lifecycleAccess / FlClash queue), so the globals
+    // below always belong to the current generation, and
+    // the lifecycle gate underneath still fails closed
+    // while Stopping or stopped-with-routes. A task
+    // carrying an older scope binding (pooled dial,
+    // singleflight follower, manager callback) must not
+    // be misjudged as residual and blocked after restart.
     set_socket_mark(fd, default_mark())?;
     if let Some(name) = bind_interface() {
         bind_to_interface(fd, &name)?;
@@ -768,8 +766,12 @@ mod tests {
         }));
         assert_eq!(vpn_lifecycle().generation, generation);
 
-        // Residual task of a closed generation cannot dial
-        // through protect_fd_for.
+        // A task carrying a closed generation's scope
+        // binding is not misjudged as residual: after a
+        // restart (reset_tasks) its dials go through the
+        // current generation's gate like any other work.
+        // Serialization, not birth-generation checks, is
+        // what keeps generations apart.
         let scope = runtime::EngineScope::new();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(runtime::with_engine_scope(
@@ -777,8 +779,8 @@ mod tests {
             Box::pin(async move {
                 protect_fd(0).unwrap();
                 scope.close_tasks();
-                let error = protect_fd(0).unwrap_err();
-                assert!(error.to_string().contains("residual task"), "{error}");
+                scope.reset_tasks();
+                protect_fd(0).unwrap();
             }),
         ));
     }

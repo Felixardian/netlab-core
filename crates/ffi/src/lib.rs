@@ -84,9 +84,11 @@
 //!   is not silence) cannot call host callbacks, the event
 //!   sink/session, the socket protector, or `open_tun`
 //!   once stop begins: each engine generation's host gate
-//!   closes and its protector is cleared at stop entry,
-//!   and residual-task dials are refused by the protect
-//!   gate (birth-generation scope check).
+//!   closes and its protector is cleared at stop entry.
+//!   Egress itself is gated by the serialized lifecycle
+//!   state (fail-closed while stopping/stopped), not by
+//!   a task's birth generation: work that outlives a
+//!   restart adopts the new generation.
 //! - Hub delivery runs on a per-session thread owning the
 //!   receiver, serially and in order, with no kernel lock
 //!   held across the host callback. The receiver may

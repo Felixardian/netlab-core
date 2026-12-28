@@ -329,14 +329,10 @@ pub fn accept_permit(local: &Arc<AdmissionGate>) -> Option<AdmissionPermit> {
 
 fn admission_permit(local: &Arc<AdmissionGate>, accept: bool) -> Option<AdmissionPermit> {
     let scope = crate::scope::current_engine_scope();
-    if scope.is_some() {
-        // Birth generation, not the scope's current tracker:
-        // a residual task must not be admitted by a restart.
-        if crate::scope::current_scope_tasks_closed() {
-            local.dropped.fetch_add(1, Ordering::SeqCst);
-            return None;
-        }
-    }
+    // No birth-generation residual refusal: serialized
+    // lifecycle means admission here serves the current
+    // generation even when the calling task's scope
+    // binding predates a restart.
     let local_permit = local.try_acquire()?;
     let global_permit = match &scope {
         Some(scope) if accept => Some(scope.accept_global_gate().try_acquire()?),
