@@ -532,6 +532,9 @@ pub async fn vmess_open_with_mode(
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let alter = params.alter_id > 0;
 
+    let flush_idle = command == COMMAND_TCP
+        && (sec == SEC_AES
+            || (sec == SEC_CHACHA && params.global_padding && !params.authenticated_length));
     // Writer task: one message = one chunk.
     runtime::spawn_scoped(async move {
         let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
@@ -602,12 +605,8 @@ pub async fn vmess_open_with_mode(
                 break;
             }
             // A buffered transport can accept a frame while its socket is
-            // blocked. Drain the last AES/TCP write before waiting for input.
-            if sec == SEC_AES
-                && command == COMMAND_TCP
-                && out_rx.is_empty()
-                && wr.flush().await.is_err()
-            {
+            // blocked. Drain the last write before waiting for input.
+            if flush_idle && out_rx.is_empty() && wr.flush().await.is_err() {
                 break;
             }
         }
@@ -1641,6 +1640,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_chacha_pad_upload_reaches_peer_while_idle() {
+        // Keep the writer open after the last partial frame, just like a
+        // client waiting for a reply from an origin that needs the full body.
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let client = Box::pin(tokio::io::BufWriter::with_capacity(64 * 1024, client));
+        let params = VmessParams {
+            uuid: format!(
+                "{:032x}",
+                u128::from_be_bytes(random_bytes(16).try_into().unwrap())
+            ),
+            security: "chacha20-poly1305".into(),
+            alter_id: 0,
+            global_padding: true,
+            authenticated_length: false,
+            tls_enabled: true,
+        };
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        let mut client = vmess_dial(client, &params, &target).await.unwrap();
+        let user = common::NamedUser {
+            uuid: params.uuid,
+            ..Default::default()
+        };
+        let body = vec![b'U'; 4 * 1024 * 1024 + 13];
+        let upload = async {
+            client.write_all(b"U 4194317\n").await.unwrap();
+            client.write_all(&body).await.unwrap();
+        };
+        let receive = async {
+            let VmessAccepted::Tcp { mut stream, .. } =
+                vmess_accept(Box::pin(server), &[user]).await.unwrap()
+            else {
+                panic!("expected TCP");
+            };
+            let mut header = [0; 10];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header, b"U 4194317\n");
+            let mut data = vec![0; body.len()];
+            stream.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, body);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            tokio::join!(upload, receive);
+        })
+        .await
+        .expect("ChaCha padded upload stalled in buffered writer");
     }
 
     // Model a TLS writer that has accepted the last frame but has not
