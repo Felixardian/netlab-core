@@ -186,9 +186,9 @@ pub type DohStream = common::BoxStream;
 pub type DohH1Idle = Vec<(Instant, Box<DohStream>)>;
 
 /// One shared HTTP/2 DoH session. `in_flight` counts queries
-/// currently riding it: a stalled pooled attempt only evicts
-/// the session when it is the sole user, so one slow query
-/// cannot tear down a session serving others.
+/// currently riding it. Unpooling a stalled generation does
+/// not interrupt its other live streams: each DohInFlight
+/// holds the driver alive until the last user releases it.
 pub struct DohH2Session {
     pub id: u64,
     pub send: h2::client::SendRequest<bytes::Bytes>,

@@ -108,10 +108,12 @@ impl MuxInner {
         &self,
         query: &Message,
     ) -> Result<(Message, oneshot::Receiver<Result<Message, MuxError>>), MuxError> {
+        // Check after taking the same mutex that fail_all drains. Otherwise
+        // a concurrent close can drain first and leave this waiter orphaned.
+        let mut pending = self.pending.lock().unwrap();
         if self.is_dead() {
             return Err(MuxError::Dead("dns: pooled connection closed".into()));
         }
-        let mut pending = self.pending.lock().unwrap();
         let mut next = self.next_id.lock().unwrap();
         // Scan for an ID not currently in flight (65536
         // concurrent queries on one connection is the hard
@@ -250,6 +252,18 @@ pub struct StreamMux {
     /// must not leave a partial frame corrupting the shared
     /// stream for every other query.
     writer_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    reader: tokio::task::AbortHandle,
+    writer: tokio::task::AbortHandle,
+    answered: AtomicBool,
+}
+
+// Readers own socket halves independently of the pool. Abort only when
+// the last exchange releases the mux, never on a sibling's timeout.
+impl Drop for StreamMux {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+    }
 }
 
 impl StreamMux {
@@ -258,7 +272,7 @@ impl StreamMux {
         let inner = Arc::new(MuxInner::new());
         let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
         let writer_inner = inner.clone();
-        runtime::spawn_scoped(async move {
+        let writer_task = runtime::spawn_scoped(async move {
             while let Some(framed) = writer_rx.recv().await {
                 if let Err(e) = writer.write_all(&framed).await {
                     writer_inner.fail_all(format!("dns: pooled connection write: {e}"));
@@ -268,7 +282,7 @@ impl StreamMux {
             let _ = writer.shutdown().await;
         });
         let reader_inner = inner.clone();
-        runtime::spawn_scoped(async move {
+        let reader_task = runtime::spawn_scoped(async move {
             loop {
                 let mut len = [0u8; 2];
                 if let Err(e) = reader.read_exact(&mut len).await {
@@ -293,7 +307,14 @@ impl StreamMux {
             id: NEXT_MUX_ID.fetch_add(1, Ordering::Relaxed),
             inner,
             writer_tx,
+            reader: reader_task.abort_handle(),
+            writer: writer_task.abort_handle(),
+            answered: AtomicBool::new(false),
         })
+    }
+
+    pub(super) fn awaiting_first_response(&self) -> bool {
+        !self.answered.load(Ordering::Acquire) && !self.inner.pending.lock().unwrap().is_empty()
     }
 
     pub fn usable(&self) -> bool {
@@ -326,7 +347,11 @@ impl StreamMux {
             Err(_) => return Err(MuxError::Timeout),
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        await_response(&self.inner, wire.id, query.id, rx, remaining).await
+        let result = await_response(&self.inner, wire.id, query.id, rx, remaining).await;
+        if result.is_ok() {
+            self.answered.store(true, Ordering::Release);
+        }
+        result
     }
 }
 
@@ -344,13 +369,20 @@ pub struct UdpMux {
     pub id: u64,
     inner: Arc<MuxInner>,
     transport: UdpMuxTransport,
+    reader: tokio::task::AbortHandle,
+}
+
+impl Drop for UdpMux {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
 }
 
 impl UdpMux {
     pub fn new(transport: UdpMuxTransport) -> Arc<Self> {
         let inner = Arc::new(MuxInner::new());
         let reader_inner = inner.clone();
-        match &transport {
+        let reader = match &transport {
             UdpMuxTransport::Direct(socket) => {
                 let socket = socket.clone();
                 runtime::spawn_scoped(async move {
@@ -371,7 +403,7 @@ impl UdpMux {
                             }
                         }
                     }
-                });
+                })
             }
             UdpMuxTransport::Detour { conn, .. } => {
                 let conn = conn.clone();
@@ -390,13 +422,14 @@ impl UdpMux {
                             }
                         }
                     }
-                });
+                })
             }
-        }
+        };
         Arc::new(Self {
             id: NEXT_MUX_ID.fetch_add(1, Ordering::Relaxed),
             inner,
             transport,
+            reader: reader.abort_handle(),
         })
     }
 
@@ -810,4 +843,45 @@ mod tests {
         assert_eq!(dials.load(Ordering::SeqCst), 1);
         assert_eq!(leaders, 1);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn batch73_last_udp_owner_releases_the_reader_and_socket() {
+    let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let weak = Arc::downgrade(&socket);
+    let mux = UdpMux::new(UdpMuxTransport::Direct(socket));
+    let other = mux.clone();
+    drop(mux);
+    tokio::task::yield_now().await;
+    assert!(weak.upgrade().is_some());
+    drop(other);
+    tokio::time::timeout(Duration::from_millis(300), async {
+        while weak.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("orphan UDP reader still owns the socket after eviction");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn batch73_last_stream_owner_releases_both_halves() {
+    let (stream, mut peer) = tokio::io::duplex(4096);
+    let mux = StreamMux::new(Box::pin(stream));
+    tokio::task::yield_now().await;
+    drop(mux);
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(300), peer.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(
+        peer.write_all(&[0]).await.is_err(),
+        "orphan stream reader survived eviction"
+    );
 }

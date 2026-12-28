@@ -4,6 +4,34 @@
 #[allow(unused_imports)]
 use super::*;
 
+tokio::task_local! {
+    // Scoped to the polled transport future. Siblings in a group or A/AAAA
+    // join do not inherit each other's path. Include the router identity.
+    static ACTIVE_DNS: Vec<(usize, String)>;
+}
+
+// Holding a strong Sender while awaiting recv would keep a cancelled
+// leader's channel alive. A dropped group loser must also return its slot.
+struct FlightWaiter<'a> {
+    router: &'a DnsRouter,
+    key: &'a FlightKey,
+    leader: tokio::sync::broadcast::WeakSender<FlightResult>,
+}
+
+impl Drop for FlightWaiter<'_> {
+    fn drop(&mut self) {
+        let Some(leader) = self.leader.upgrade() else {
+            return;
+        };
+        let mut inflight = self.router.dns_state.inflight.lock().unwrap();
+        if let Some(entry) = inflight.get_mut(self.key) {
+            if entry.sender.same_channel(&leader) {
+                entry.followers = entry.followers.saturating_sub(1);
+            }
+        }
+    }
+}
+
 impl DnsRouter {
     /// Predefined action response, following a trailing
     /// CNAME through the rule pipeline for A/AAAA queries
@@ -265,6 +293,22 @@ impl DnsRouter {
                 }
             }
         }
+        // Allow a cached bootstrap answer, but never subscribe to our own
+        // flight or wait for a gate held by this dial path. beta.6
+        // dns/client.go beginExchange checks the immediate transport;
+        // keep the whole path for detour -> group -> member cycles.
+        let router_id = Arc::as_ptr(self) as usize;
+        if ACTIVE_DNS
+            .try_with(|path| {
+                path.iter()
+                    .any(|(id, active)| *id == router_id && active == tag)
+            })
+            .unwrap_or(false)
+        {
+            return Err(msg(
+                "dns: query loopback in transport (detour/domain_resolver cycle)",
+            ));
+        }
         // Singleflight dedup exactly where the cache applies
         // (official dns/client.go beginExchange: cacheLock is
         // taken only under !disableCache for a simple
@@ -283,7 +327,7 @@ impl DnsRouter {
             Leader(tokio::sync::broadcast::Sender<FlightResult>),
             Follower(
                 tokio::sync::broadcast::Receiver<FlightResult>,
-                tokio::sync::broadcast::Sender<FlightResult>,
+                tokio::sync::broadcast::WeakSender<FlightResult>,
             ),
             Solo,
         }
@@ -313,7 +357,7 @@ impl DnsRouter {
                 match inflight.get_mut(&flight_key) {
                     Some(entry) if entry.followers < DNS_SINGLEFLIGHT_FOLLOWER_LIMIT => {
                         entry.followers += 1;
-                        Flight::Follower(entry.sender.subscribe(), entry.sender.clone())
+                        Flight::Follower(entry.sender.subscribe(), entry.sender.downgrade())
                     }
                     Some(_) => {
                         self.dns_state.bounded.note_follower_overflow();
@@ -334,24 +378,14 @@ impl DnsRouter {
             } else {
                 Flight::Solo
             };
-            if let Flight::Follower(mut receiver, leader_sender) = flight {
-                // Share the leader's upstream exchange; our own
-                // deadline still bounds the wait.
+            if let Flight::Follower(mut receiver, leader) = flight {
+                let waiter = FlightWaiter {
+                    router: self,
+                    key: &flight_key,
+                    leader,
+                };
                 let outcome = tokio::time::timeout_at(deadline, receiver.recv()).await;
-                {
-                    // Leave the waiter count; only decrement
-                    // the entry we actually waited on (a new
-                    // leader may already own the key).
-                    let mut inflight = self.dns_state.inflight.lock().unwrap();
-                    if let Some(entry) = inflight.get_mut(&flight_key) {
-                        if entry.sender.same_channel(&leader_sender) {
-                            entry.followers = entry.followers.saturating_sub(1);
-                        }
-                    }
-                }
-                // Retry upstream ourselves unless our deadline
-                // passed or the retry budget is spent, in
-                // which case surface the leader result as-is.
+                drop(waiter);
                 let retry = |router: &Self, retries: &mut usize| -> bool {
                     if tokio::time::Instant::now() >= deadline {
                         return false;
@@ -492,9 +526,11 @@ impl DnsRouter {
         };
         let mut sub_ctx = ctx.with_deadline(deadline);
         sub_ctx.server_log_tag = Some(self.ctx().dns_server_log_tag(tag));
+        let mut path = ACTIVE_DNS.try_with(Clone::clone).unwrap_or_default();
+        path.push((Arc::as_ptr(self) as usize, tag.to_owned()));
         let mut resp = tokio::time::timeout_at(
             deadline,
-            self.transport_exchange(query, &server.kind, &sub_ctx),
+            ACTIVE_DNS.scope(path, self.transport_exchange(query, &server.kind, &sub_ctx)),
         )
         .await
         .map_err(|_| msg(format!("dns: exchange via {tag} timeout")))??;

@@ -74,7 +74,25 @@ impl DnsRouter {
         wire.answers.clear();
         wire.authority.clear();
         wire.additional.clear();
+        // Keep only ECS installed by DNS policy, never arbitrary client
+        // EDNS or an ECS supplied by the hijacked client.
         wire.edns = None;
+        if !ctx.remove_client_subnet {
+            if let Some(subnet) =
+                ctx.client_subnet
+                    .as_deref()
+                    .or(self.options.dns.client_subnet.as_deref())
+            {
+                let normalized = normalize_client_subnet(subnet);
+                if let Some(ecs) = ecs_option(normalized.as_deref().unwrap_or(subnet)) {
+                    wire.edns = Some(Edns {
+                        udp_size: 1232,
+                        options: vec![(8, ecs)],
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         let body = wire.encode();
         let mut req = String::new();
         if method == "GET" {
@@ -102,30 +120,26 @@ impl DnsRouter {
         }
         // Pool key includes the resolved leaf: a selector
         // switch must not reuse the previous leaf's connection.
-        let pool_leaf = remote
-            .detour
-            .as_deref()
-            .and_then(|detour| self.ctx().resolve_group(detour).ok())
-            .unwrap_or_default();
-        // Full TLS identity in the pool key (D5): two
-        // servers differing only in tls sub-fields (alpn,
-        // certificate, client cert, ...) must not share a
-        // pooled connection. Hashed so key material from
-        // the Debug form is not retained verbatim.
-        let tls_identity = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            format!("{:?}", remote.effective_tls(&["h2", "http/1.1"], false)).hash(&mut hasher);
-            hasher.finish()
-        };
+        // Pin the selected leaf once. A rotating selector must not dial a
+        // different leaf from the one used to identify the pooled session.
+        let mut dial = remote.clone();
+        if let Some(detour) = &remote.detour {
+            dial.detour = Some(self.ctx().resolve_group(detour)?);
+        }
         let pool_key = format!(
-            "{}:{}:{}:{}:{}:{:x}",
-            remote.server,
-            remote.server_port.filter(|port| *port != 0).unwrap_or(443),
-            remote.detour.as_deref().unwrap_or(""),
-            pool_leaf,
-            host,
-            tls_identity
+            "doh:{:x}",
+            pool_key_hash(&(
+                &remote.server,
+                remote.server_port.filter(|p| *p != 0).unwrap_or(443),
+                &remote.detour,
+                &dial.detour,
+                &host,
+                &remote.dialer,
+                &remote.domain_resolver,
+                net::current_dialer_options(),
+                remote.effective_tls(&["h2", "http/1.1"], false),
+                ctx.server_log_tag(),
+            ))
         );
         // One retry on a fresh connection when a pooled
         // connection turns out stale (server closed it while
@@ -139,19 +153,20 @@ impl DnsRouter {
         let mut exclude_h2: Option<u64> = None;
         for attempt in 0..2 {
             let acquired = self
-                .acquire_doh(&pool_key, remote, ctx, attempt > 0, exclude_h2)
+                .acquire_doh(&pool_key, &dial, ctx, attempt > 0, exclude_h2)
                 .await?;
             let from_pool = acquired.is_from_pool();
-            // Keep the early retry window for an idle HTTP/1.1 socket
-            // that silently died. A slow stream on a shared HTTP/2
-            // connection is not evidence of a dead socket. As in beta.6
-            // dns/transport/https.go, use the original exchange deadline.
-            let pooled_deadline = if from_pool && matches!(acquired, DohAcquired::H1 { .. }) {
-                let remaining = self.ctx_remaining(ctx);
-                Some(tokio::time::Instant::now() + (remaining / 2).min(Duration::from_secs(2)))
-            } else {
-                None
-            };
+            // Reserve one fresh dial for a half-open pooled connection
+            // (pre-9ce28c0). A healthy but slow h2 stream must not be
+            // replayed on a very short budget. Allow at least 350ms per
+            // leg for h2. Never cut the replacement attempt short.
+            let remaining = self.ctx_remaining(ctx);
+            let window = (remaining / 2).min(Duration::from_secs(2));
+            let pooled_deadline = (from_pool
+                && attempt == 0
+                && (matches!(acquired, DohAcquired::H1 { .. })
+                    || window >= Duration::from_millis(350)))
+            .then(|| tokio::time::Instant::now() + window);
             let attempt_ctx;
             let attempt_ctx = match pooled_deadline {
                 Some(deadline) => {
@@ -194,21 +209,24 @@ impl DnsRouter {
                     // A pooled connection with a leftover response
                     // would otherwise answer this query with
                     // another name's (often empty) result.
-                    let question_matches = message.questions.first().is_some_and(|q| {
-                        q.qtype == query.questions[0].qtype
-                            && q.name
-                                .trim_end_matches('.')
-                                .eq_ignore_ascii_case(query.questions[0].name.trim_end_matches('.'))
-                    });
+                    let question_matches =
+                        message.id == wire.id
+                            && message.flags & 0x8000 != 0
+                            && message.questions.len() == wire.questions.len()
+                            && message.questions.iter().zip(&wire.questions).all(
+                                |(q, expected)| {
+                                    q.qtype == expected.qtype
+                                        && q.qclass == expected.qclass
+                                        && q.name.trim_end_matches('.').eq_ignore_ascii_case(
+                                            expected.name.trim_end_matches('.'),
+                                        )
+                                },
+                            );
                     if !question_matches {
-                        if from_pool && attempt == 0 {
-                            if let DohAcquired::H2 { session, .. } = &acquired {
-                                exclude_h2 = Some(session.0.id);
-                                self.evict_doh_h2(&pool_key, session.0.id);
-                            }
-                            continue;
+                        if let DohAcquired::H2 { session, .. } = &acquired {
+                            self.evict_doh_h2(&pool_key, session.0.id);
                         }
-                        return Err(msg("dns: https response question does not match query"));
+                        return Err(msg("dns: https response does not match query"));
                     }
                     if reusable {
                         if let DohAcquired::H1 { stream, .. } = acquired {
@@ -217,7 +235,7 @@ impl DnsRouter {
                             // cap the oldest idle key is
                             // evicted; idle streams are
                             // always evictable.
-                            if !pool.contains_key(&pool_key) && pool.len() >= DNS_DOH_POOL_CAP {
+                            if !pool.contains_key(&pool_key) {
                                 insert_capped(
                                     &mut pool,
                                     pool_key.clone(),
@@ -244,31 +262,17 @@ impl DnsRouter {
                 }
                 Err(error) => {
                     let is_timeout = error_class(&error.to_string()) == "timeout";
-                    // Decide whether the shared h2 session is
-                    // evicted: a fresh session that failed, or a
-                    // clean transport error (GOAWAY/reset), is
-                    // dead for everyone; a mere stall only
-                    // evicts when this query is the sole user,
-                    // so one slow query cannot tear down a
-                    // session serving others.
-                    let mut evicted = false;
+                    // Remove just this generation, even if several streams
+                    // stalled. Existing streams hold their own Arc and can
+                    // finish. Late failures cannot unpool the replacement.
                     if let DohAcquired::H2 { session, .. } = &acquired {
-                        let sole_user = session
-                            .0
-                            .in_flight
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                            <= 1;
-                        if !from_pool || !is_timeout || sole_user {
-                            exclude_h2 = Some(session.0.id);
-                            self.evict_doh_h2(&pool_key, session.0.id);
-                            evicted = true;
-                        }
+                        exclude_h2 = Some(session.0.id);
+                        self.evict_doh_h2(&pool_key, session.0.id);
                     }
-                    // An H2 deadline already consumed the exchange budget.
-                    // Still retry a pooled stream that failed early (e.g. reset).
                     if from_pool
                         && attempt == 0
-                        && ((evicted && !is_timeout) || matches!(acquired, DohAcquired::H1 { .. }))
+                        && (!is_timeout || pooled_deadline.is_some())
+                        && !self.ctx_remaining(ctx).is_zero()
                     {
                         // A pooled h1 connection that stalls
                         // (not a clean idle close) means the
@@ -318,11 +322,21 @@ impl DnsRouter {
         }
         // Capped + idle-pruned gate map (batch 2).
         let gate = gate_for(&self.dns_state.doh_gates, pool_key);
-        let _guard = tokio::time::timeout(self.ctx_remaining(ctx), gate.lock())
-            .await
-            .map_err(|_| msg("dns: https timeout"))?;
-        // Leader may have established a shared h2 session (or
-        // returned an h1 stream) while we waited.
+        // Preserve single establishment on a healthy cold burst. If the
+        // owner stalls in CONNECT/TLS, allow one additional establishment
+        // per key, under the same exchange budget and exchange permits.
+        // All waiters still recheck both pools before sending any bytes.
+        let remaining = self.ctx_remaining(ctx);
+        let _guard = tokio::time::timeout(remaining, async {
+            tokio::select! {
+                biased;
+                guard = gate.lock_owned() => guard,
+                guard = async {
+                    tokio::time::sleep((remaining / 2).min(Duration::from_secs(1))).await;
+                    gate_for(&self.dns_state.doh_gates, &format!("spare:{pool_key}")).lock_owned().await
+                } => guard,
+            }
+        }).await.map_err(|_| msg("dns: https timeout"))?;
         if let Some(session) = self.doh_h2_checkout(pool_key, exclude_h2) {
             return Ok(DohAcquired::H2 {
                 session: DohInFlight::new(session),
@@ -363,13 +377,25 @@ impl DnsRouter {
             })
             .abort_handle();
             let session = DohH2Session::new(send, task);
+            // A concurrent establishment may already have published a
+            // healthy session. Do not replace it with a late handshake.
+            let mut pool = self.dns_state.doh_h2_pool.lock().unwrap();
+            if let Some(current) = pool
+                .get(pool_key)
+                .filter(|s| Some(s.id) != exclude_h2 && !s.idle_expired())
+            {
+                return Ok(DohAcquired::H2 {
+                    session: DohInFlight::new(current.clone()),
+                    from_pool: true,
+                });
+            }
             // Insert before releasing the gate so followers
             // multiplex over this session. Capped keys
             // (batch 2): at the cap the oldest idle session
             // is evicted; when every session is in flight
             // this one stays unpooled (still used below).
             insert_capped(
-                &mut self.dns_state.doh_h2_pool.lock().unwrap(),
+                &mut pool,
                 pool_key.to_string(),
                 session.clone(),
                 DNS_DOH_POOL_CAP,
@@ -557,35 +583,53 @@ impl DnsRouter {
             .position(|w| w == b"\r\n\r\n")
             .ok_or_else(|| msg("dns: bad https response"))?;
         let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-        if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        let mut status = head.lines().next().unwrap_or("").split_ascii_whitespace();
+        let version = status.next();
+        if !matches!(version, Some("HTTP/1.1" | "HTTP/1.0")) || status.next() != Some("200") {
             return Err(msg(format!(
                 "dns: https status: {}",
                 head.lines().next().unwrap_or("")
             )));
         }
-        let lower = head.to_ascii_lowercase();
-        // Pool only when the framed body was consumed exactly:
-        // trailing bytes would corrupt the next response.
-        // 134: exact framed consumption (incl. chunked
-        // trailers); any residual byte blocks pooling.
-        let exact = http_response_consumed(&raw) == Some(raw.len());
-        let reusable =
-            !eof && exact && http_response_complete(&raw) && !lower.contains("connection: close");
-        let mut body = &raw[split + 4..];
-        if lower.contains("transfer-encoding: chunked") {
-            let decoded = decode_chunked(body);
-            return Ok((Message::decode(&decoded)?, reusable));
+        let mut length = None;
+        let mut chunked = false;
+        let mut close = false;
+        let mut keep_alive = false;
+        for line in head.lines().skip(1) {
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| msg("dns: invalid https header"))?;
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                let len = value
+                    .parse::<usize>()
+                    .map_err(|_| msg("dns: invalid https content length"))?;
+                if length.replace(len).is_some_and(|old| old != len) {
+                    return Err(msg("dns: conflicting https content lengths"));
+                }
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if chunked || !value.eq_ignore_ascii_case("chunked") {
+                    return Err(msg("dns: unsupported https transfer encoding"));
+                }
+                chunked = true;
+            } else if name.eq_ignore_ascii_case("connection") {
+                for token in value.split(',').map(str::trim) {
+                    close |= token.eq_ignore_ascii_case("close");
+                    keep_alive |= token.eq_ignore_ascii_case("keep-alive");
+                }
+            }
         }
-        if let Some(len) = head
-            .lines()
-            .find_map(|l| {
-                l.to_ascii_lowercase()
-                    .strip_prefix("content-length:")
-                    .map(|v| v.trim().parse::<usize>().ok())
-            })
-            .flatten()
-        {
-            body = &body[..len.min(body.len())];
+        let body = &raw[split + 4..];
+        if chunked && length.is_some() {
+            return Err(msg("dns: ambiguous https framing"));
+        }
+        let framed = chunked || length.is_some();
+        if framed && http_response_consumed(&raw) != Some(raw.len()) {
+            return Err(msg("dns: incomplete or overlong https response"));
+        }
+        let reusable = framed && !eof && !close && (version == Some("HTTP/1.1") || keep_alive);
+        if chunked {
+            return Ok((Message::decode(&decode_chunked(body))?, reusable));
         }
         Ok((Message::decode(body)?, reusable))
     }
@@ -696,7 +740,10 @@ pub fn http_response_consumed(raw: &[u8]) -> Option<usize> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
     let body = &raw[split + 4..];
-    if head.contains("transfer-encoding: chunked") {
+    if head.lines().any(|line| {
+        line.strip_prefix("transfer-encoding:")
+            .is_some_and(|v| v.trim() == "chunked")
+    }) {
         // Terminal 0-chunk + trailers (134).
         let mut pos = 0;
         loop {
@@ -715,10 +762,11 @@ pub fn http_response_consumed(raw: &[u8]) -> Option<usize> {
                     pos += tnl + 2;
                 }
             }
-            if pos + size + 2 > body.len() {
+            let end = pos.checked_add(size)?;
+            if body.get(end..end.checked_add(2)?)? != b"\r\n" {
                 return None;
             }
-            pos += size + 2;
+            pos = end + 2;
         }
     }
     match head.lines().find_map(|l| {
@@ -741,7 +789,7 @@ pub fn decode_chunked(body: &[u8]) -> Vec<u8> {
             break;
         };
         pos += nl + 2;
-        if size == 0 || pos + size > body.len() {
+        if size == 0 || size > body.len().saturating_sub(pos) {
             break;
         }
         out.extend_from_slice(&body[pos..pos + size]);
