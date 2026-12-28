@@ -1493,10 +1493,7 @@ fn hello12<'a>(
             0xff01 if data == [0] => (),
             11 if !data.is_empty()
                 && data[0] as usize + 1 == data.len()
-                && data[1..].contains(&0) =>
-            {
-                ()
-            }
+                && data[1..].contains(&0) => {}
             16 if data == b"\x00\x09\x08http/1.1" => alpn = Some("http/1.1".into()),
             _ => {
                 return Err(msg(format!(
@@ -1541,7 +1538,7 @@ fn check_request12(body: &[u8], has_cert: bool) -> Result<(), CoreError> {
     if has_cert
         && (!issuers.is_empty()
             || !types.contains(&64)
-            || !algs.chunks_exact(2).any(|s| s == [4, 3]))
+            || !algs.as_chunks::<2>().0.contains(&[4, 3]))
     {
         return Err(msg("tls12: unsupported client certificate constraints"));
     }
