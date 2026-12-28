@@ -74,7 +74,10 @@ pub(crate) unsafe fn impl_service_create_with_code(
     (result, code)
 }
 
-pub(crate) unsafe fn impl_service_start(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
+pub(crate) unsafe fn impl_service_start_with_generation(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+) -> (i32, u64) {
     // Global lifecycle serialization (official
     // daemon.StartedService.lifecycleAccess, delegated by
     // experimental/libbox/command_server.go
@@ -85,7 +88,8 @@ pub(crate) unsafe fn impl_service_start(service: *mut SbService, err_out: *mut *
     // stop+start, so it cannot self-deadlock; a reentrant
     // call from a host callback on the holding thread is
     // an explicit error, not a deadlock.
-    guard(err_out, || {
+    let mut generation = 0;
+    let code = guard(err_out, || {
         let _lifecycle = match crate::service::acquire_lifecycle() {
             Ok(guard) => guard,
             Err(message) => return fail(err_out, SBFFI_ERROR, message),
@@ -94,20 +98,32 @@ pub(crate) unsafe fn impl_service_start(service: *mut SbService, err_out: *mut *
             service,
             err_out,
             |inner| {
-                inner.start()?;
+                inner.start(::platform::host::VpnStartIntent::capture(), None)?;
+                generation = inner.generation;
                 Ok(None)
             },
             std::ptr::null_mut(),
         )
-    })
+    });
+    (code, generation)
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn impl_service_start(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
+    // SAFETY: same contract, discard only the hub generation field.
+    unsafe { impl_service_start_with_generation(service, err_out).0 }
 }
 
 /// libbox `CloseService`. Idempotent. Bounded-wait
 /// timeouts during teardown surface as an error naming the
 /// stages (E7): the service is stopped and the host gate
 /// closed either way, but residual work may still exist.
-pub(crate) unsafe fn impl_service_stop(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
-    guard(err_out, || {
+pub(crate) unsafe fn impl_service_stop_with_generation(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+) -> (i32, u64) {
+    let mut generation = 0;
+    let code = guard(err_out, || {
         let _lifecycle = match crate::service::acquire_lifecycle() {
             Ok(guard) => guard,
             Err(message) => return fail(err_out, SBFFI_ERROR, message),
@@ -118,6 +134,7 @@ pub(crate) unsafe fn impl_service_stop(service: *mut SbService, err_out: *mut *m
             |inner| {
                 let timeouts = inner.stop();
                 if timeouts.is_empty() {
+                    generation = inner.generation;
                     Ok(None)
                 } else {
                     Err(format!(
@@ -129,7 +146,14 @@ pub(crate) unsafe fn impl_service_stop(service: *mut SbService, err_out: *mut *m
             },
             std::ptr::null_mut(),
         )
-    })
+    });
+    (code, generation)
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn impl_service_stop(service: *mut SbService, err_out: *mut *mut c_char) -> i32 {
+    // SAFETY: same contract, discard only the hub generation field.
+    unsafe { impl_service_stop_with_generation(service, err_out).0 }
 }
 
 /// libbox `StartOrReloadService`: replace the config and restart
@@ -139,15 +163,18 @@ pub(crate) unsafe fn impl_service_stop(service: *mut SbService, err_out: *mut *m
 /// running untouched; only a start failure of an accepted
 /// config (e.g. a port taken meanwhile) leaves the service
 /// stopped with the new config stored.
-pub(crate) unsafe fn impl_service_reload(
+pub(crate) unsafe fn impl_service_reload_with_generation(
     service: *mut SbService,
     config: *const c_char,
     err_out: *mut *mut c_char,
-) -> i32 {
+) -> (i32, u64) {
     // Whole body inside guard: config conversion and parse used
     // to run outside it, so a panic there would unwind across
     // the C boundary.
-    guard(err_out, move || {
+    let mut generation = 0;
+    let code = guard(err_out, || {
+        // Capture before precheck and lifecycle lock contention.
+        let intent = ::platform::host::VpnStartIntent::capture();
         let config = match cstr_to_string(config) {
             Ok(config) => config,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
@@ -167,14 +194,25 @@ pub(crate) unsafe fn impl_service_reload(
                 // Stop timeouts are logged inside stop (E7);
                 // reload proceeds with the new generation
                 // (fresh host gate) as before.
-                let _timeouts = inner.stop();
-                inner.config = config;
-                inner.start()?;
+                let _timeouts = inner.stop_for_reload(Some(intent));
+                inner.start(intent, Some(config))?;
+                generation = inner.generation;
                 Ok(None)
             },
             std::ptr::null_mut(),
         )
-    })
+    });
+    (code, generation)
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn impl_service_reload(
+    service: *mut SbService,
+    config: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: same contract, discard only the hub generation field.
+    unsafe { impl_service_reload_with_generation(service, config, err_out).0 }
 }
 
 /// Destroy the service (stops it first). NULL is a no-op.

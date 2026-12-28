@@ -510,11 +510,11 @@ pub(super) async fn txt_visible(name: &str, expected: &str, resolvers: &[String]
 
 pub(super) async fn txt_query(server: &str, name: &str) -> Vec<String> {
     let bind = if server.starts_with('[') {
-        "[::]:0"
+        std::net::SocketAddr::from(([0u16; 8], 0))
     } else {
-        "0.0.0.0:0"
+        std::net::SocketAddr::from(([0u8; 4], 0))
     };
-    let Ok(socket) = tokio::net::UdpSocket::bind(bind).await else {
+    let Ok(socket) = net::bind_udp_exact(bind).await else {
         return Vec::new();
     };
     if socket.connect(server).await.is_err() {
@@ -545,15 +545,25 @@ pub(super) async fn txt_query(server: &str, name: &str) -> Vec<String> {
     // TC: truncated UDP answer — retry over TCP instead of
     // trusting a partial answer set.
     if n >= 4 && u16::from_be_bytes([buf[2], buf[3]]) & 0x0200 != 0 {
-        return txt_query_tcp(server, &query, id, name).await;
+        // Retry the same resolver. The TCP socket needs its own
+        // protect decision even when the UDP query was allowed.
+        let Ok(peer) = socket.peer_addr() else {
+            return Vec::new();
+        };
+        return txt_query_tcp(peer, &query, id, name).await;
     }
     parse_txt_answers(&buf[..n], id, name)
 }
 
-pub(super) async fn txt_query_tcp(server: &str, query: &[u8], id: u16, name: &str) -> Vec<String> {
+pub(super) async fn txt_query_tcp(
+    server: std::net::SocketAddr,
+    query: &[u8],
+    id: u16,
+    name: &str,
+) -> Vec<String> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let exchange = async {
-        let mut stream = tokio::net::TcpStream::connect(server).await.ok()?;
+        let mut stream = net::connect_tcp(server).await.ok()?;
         stream
             .write_all(&(query.len() as u16).to_be_bytes())
             .await

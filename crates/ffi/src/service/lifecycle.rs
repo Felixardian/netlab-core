@@ -121,14 +121,16 @@ pub(crate) fn reset_active_engine_network() {
     }
 }
 
+use ::platform::host::{vpn_teardown, VpnLifecycle, VpnStartIntent};
+
 impl ServiceInner {
-    pub(super) fn claim_globals(&mut self) {
+    pub(super) fn claim_globals(&mut self, intent: VpnStartIntent) -> Result<(), String> {
+        // Never steal ownership or consume a generation on a rejected start.
+        self.generation = intent.claim()?;
         *ACTIVE_SERVICE.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(self as *const Self as usize);
         self.globals_claimed = true;
-        // New generation: late host reports tagged with an
-        // older one are ignored from here on.
-        self.generation = ::platform::claim_vpn_generation();
+        Ok(())
     }
 
     pub(super) fn owns_globals(&self) -> bool {
@@ -167,7 +169,11 @@ impl ServiceInner {
             }
         }
     }
-    pub(crate) fn start(&mut self) -> Result<(), String> {
+    pub(crate) fn start(
+        &mut self,
+        intent: VpnStartIntent,
+        config: Option<String>,
+    ) -> Result<(), String> {
         // Already-started is checked before reopening the
         // operation gate or claiming globals (E20): a
         // redundant start must not reopen a gate stop
@@ -176,16 +182,30 @@ impl ServiceInner {
         if self.started_at.is_some() {
             return Err("startup stage pre-start: service is already started".to_string());
         }
-        self.claim_globals();
+        self.claim_globals(intent)?;
+        if let Some(config) = config {
+            self.config = config;
+        }
         // Reopen the operation gate a previous stop closed;
         // with_running_engine still refuses until started_at
         // is set at the end of a successful start.
         self.running_ops.reopen();
-        let result = self.start_attempt();
-        if result.is_err() {
-            self.rollback_failed_start();
+        if let Err(error) = self.start_attempt(intent) {
+            self.rollback_failed_start(intent);
+            return Err(error);
         }
-        result
+        // A stop may arrive inside an engine/platform callback after
+        // the claim. Drain the started engine without publishing a
+        // successful start or replacing the host's terminal state.
+        if !intent.is_current(self.generation) {
+            let timeouts = self.stop_for_reload(Some(intent));
+            let mut reason = "VPN start cancelled during startup".to_string();
+            if !timeouts.is_empty() {
+                reason.push_str(&format!("; teardown incomplete: {}", timeouts.join("; ")));
+            }
+            return Err(reason);
+        }
+        Ok(())
     }
 
     /// Uniform rollback for every start failure stage
@@ -196,7 +216,7 @@ impl ServiceInner {
     /// host gate closed, cwd restored — so a retry starts
     /// from a clean slate. Idempotent over the engine-
     /// start teardown, which already did most of this.
-    pub(super) fn rollback_failed_start(&mut self) {
+    pub(super) fn rollback_failed_start(&mut self, intent: VpnStartIntent) {
         clear_active_engine(self.engine.as_ref());
         self.running_ops.close();
         // Residual work from the failed attempt must not
@@ -211,15 +231,7 @@ impl ServiceInner {
         }
         self.clear_own_protector();
         if self.owns_globals() {
-            let vpn_state = ::platform::vpn_lifecycle();
-            if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
-                ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
-                    lifecycle: ::platform::VpnLifecycle::Stopped,
-                    routes_withdrawn: vpn_state.routes_withdrawn
-                        && vpn_state.lifecycle != ::platform::VpnLifecycle::Running,
-                    generation: self.generation,
-                });
-            }
+            vpn_teardown(self.generation, VpnLifecycle::Stopped, Some(intent));
             ::platform::set_auto_detect_interface(false);
             ::platform::set_bind_interface(None);
             ::platform::set_default_mark(0);
@@ -240,7 +252,7 @@ impl ServiceInner {
         self.restore_cwd();
     }
 
-    pub(super) fn start_attempt(&mut self) -> Result<(), String> {
+    pub(super) fn start_attempt(&mut self, intent: VpnStartIntent) -> Result<(), String> {
         // libbox SetupOptions.WorkingPath (filemanager.BasePath):
         // relative cache paths (./source/*.json provider/rule-set
         // caches, cache.db) resolve under it. Android process cwd
@@ -274,20 +286,10 @@ impl ServiceInner {
             .build()
             .map_err(|e| format!("startup stage runtime: create failed: {e}"))?;
         self.install_protector();
-        // R5: a host that reports VPN lifecycle gets Starting
-        // for the start window, preserving its routes-capture
-        // knowledge (first start: routes absent, provider
-        // downloads dial direct; reload over a live TUN:
-        // routes capture, protect required). The host flips
-        // to Running inside open_tun after establish. Hosts
-        // that never report (Unmanaged) are untouched.
-        let vpn_state = ::platform::vpn_lifecycle();
-        if vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
-            ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
-                lifecycle: ::platform::VpnLifecycle::Starting,
-                routes_withdrawn: vpn_state.routes_withdrawn,
-                generation: self.generation,
-            });
+        // Starting was published atomically at claim. Never restore
+        // it over a host stop received while preparing this engine.
+        if !intent.is_current(self.generation) {
+            return Err("VPN start cancelled before engine startup".to_string());
         }
         engine.logger().log_tagged(
             common::LogLevel::Info,
@@ -306,11 +308,17 @@ impl ServiceInner {
         // previous stop/revoke. The host re-adopts (or
         // answers open_tun) for every start.
         let platform: Arc<dyn adapter::TunPlatform> = Arc::new(CallbackTunPlatform {
+            vpn_start: (intent, self.generation),
             callbacks: self.callbacks,
             host_gate: self.host_gate.clone(),
             #[cfg(unix)]
             adopted_tun_fds: Mutex::new(std::mem::take(&mut self.adopted_tun_fds)),
         });
+        // Interface discovery calls into the host and may have
+        // overlapped a stop. Drop any adopted fds without starting.
+        if !intent.is_current(self.generation) {
+            return Err("VPN start cancelled during platform refresh".to_string());
+        }
         let start_stage = std::time::Instant::now();
         let result = runtime.block_on(engine.start_with_platform(Some(platform)));
         engine.logger().log_tagged(
@@ -328,7 +336,9 @@ impl ServiceInner {
                 self.tun_handles = tun_handles;
                 self.runtime = Some(runtime);
                 self.started_at = Some(unix_now());
-                register_active_engine(&engine);
+                if intent.is_current(self.generation) {
+                    register_active_engine(&engine);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -338,14 +348,8 @@ impl ServiceInner {
                 // capturing until the host closes it and
                 // reports Stopped + withdrawn).
                 let owned_globals = self.owns_globals();
-                let vpn_state = ::platform::vpn_lifecycle();
-                if owned_globals && vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
-                    ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
-                        lifecycle: ::platform::VpnLifecycle::Stopped,
-                        routes_withdrawn: vpn_state.routes_withdrawn
-                            && vpn_state.lifecycle != ::platform::VpnLifecycle::Running,
-                        generation: self.generation,
-                    });
+                if owned_globals {
+                    vpn_teardown(self.generation, VpnLifecycle::Stopped, Some(intent));
                 }
                 self.clear_own_protector();
                 if owned_globals {
@@ -420,6 +424,10 @@ impl ServiceInner {
     /// call into the host/session, and the caller surfaces
     /// it instead of silently ignoring the timeout (E7).
     pub(crate) fn stop(&mut self) -> Vec<String> {
+        self.stop_for_reload(None)
+    }
+
+    pub(crate) fn stop_for_reload(&mut self, intent: Option<VpnStartIntent>) -> Vec<String> {
         // A revoked report during teardown must not reset
         // the engine that is going away.
         clear_active_engine(self.engine.as_ref());
@@ -461,15 +469,8 @@ impl ServiceInner {
         // move them (E19): stopping a never-started or
         // superseded service leaves the running service's
         // lifecycle/interface state untouched.
-        let owned_globals = self.owns_globals();
-        let vpn_state = ::platform::vpn_lifecycle();
-        if owned_globals && vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
-            ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
-                lifecycle: ::platform::VpnLifecycle::Stopping,
-                routes_withdrawn: vpn_state.routes_withdrawn,
-                generation: self.generation,
-            });
-        }
+        let began_stop =
+            self.owns_globals() && vpn_teardown(self.generation, VpnLifecycle::Stopping, intent);
         // Bounded stop: tun shutdown + runtime drain share a
         // hard budget so the host UI thread calling stop never
         // waits on stuck connections/downloads/tasks.
@@ -642,13 +643,10 @@ impl ServiceInner {
         // (device report 2026-12-28: restart after stop had
         // no network until process death).
         let owned_globals = self.owns_globals();
-        let vpn_state = ::platform::vpn_lifecycle();
-        if owned_globals && vpn_state.lifecycle != ::platform::VpnLifecycle::Unmanaged {
-            ::platform::set_vpn_lifecycle(::platform::VpnProtectState {
-                lifecycle: ::platform::VpnLifecycle::Stopped,
-                routes_withdrawn: vpn_state.routes_withdrawn,
-                generation: self.generation,
-            });
+        // A host stop/revoke during reload supersedes our own stop
+        // half. The host, not the reload tail, now owns the terminal.
+        if owned_globals && began_stop {
+            vpn_teardown(self.generation, VpnLifecycle::Stopped, intent);
         }
         if owned_globals {
             ::platform::set_auto_detect_interface(false);

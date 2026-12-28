@@ -222,6 +222,49 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     assert_eq!(platform::VpnLifecycle::from_code(5), Some(Revoked));
     assert_eq!(platform::VpnLifecycle::from_code(99), None);
 
+    // A rejected future report must not exclude the actual owner's
+    // terminal, change the watermark, or consume a generation.
+    use platform::host::{vpn_teardown, VpnStartIntent};
+    for condemned in [Stopping, Revoked] {
+        let current = platform::vpn_generation();
+        set(condemned, false);
+        let before = platform::vpn_lifecycle();
+        assert_eq!(before.lifecycle, condemned);
+        for late in [Starting, Running] {
+            assert!(!platform::set_vpn_lifecycle(platform::VpnProtectState {
+                lifecycle: late,
+                generation: current + 50,
+                routes_withdrawn: true,
+            }));
+            assert_eq!(platform::vpn_generation(), current);
+            assert_eq!(platform::vpn_lifecycle(), before);
+        }
+        assert!(VpnStartIntent::capture().claim().is_err());
+        assert!(platform::set_vpn_lifecycle(platform::VpnProtectState {
+            lifecycle: Stopped,
+            generation: current,
+            routes_withdrawn: false,
+        }));
+        assert_eq!(VpnStartIntent::capture().claim(), Ok(current + 1));
+    }
+
+    // An identical untagged Stopping during reload is still a new
+    // host decision. Neither the automatic tail nor a retry of the
+    // cancelled start may consume it, even after host confirmation.
+    let intent = VpnStartIntent::capture();
+    let current = platform::vpn_generation();
+    assert!(vpn_teardown(current, Stopping, Some(intent)));
+    let stopping = platform::vpn_lifecycle();
+    set(Stopping, false);
+    assert_eq!(platform::vpn_lifecycle(), stopping);
+    assert!(!vpn_teardown(current, Stopped, Some(intent)));
+    assert_eq!(platform::vpn_lifecycle(), stopping);
+    assert!(intent.claim().is_err());
+    set(Stopped, true);
+    assert!(intent.claim().is_err());
+    assert_eq!(platform::vpn_generation(), current);
+    assert_eq!(VpnStartIntent::capture().claim(), Ok(current + 1));
+
     // Restore process-wide defaults.
     set(Unmanaged, false);
     platform::set_socket_protector(None);

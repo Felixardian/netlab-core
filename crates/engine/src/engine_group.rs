@@ -188,12 +188,14 @@ impl Engine {
 
     /// A5: leaf dial/listen failure inside a group chain
     /// (route/conn.go deleteURLTestHistory): closed/canceled
-    /// errors keep history, everything else deletes the
+    /// errors and local VPN refusals keep history. Other errors delete the
     /// leaf history and reselects the chain's urltest
     /// groups. `chain` is the GROUP_CHAIN snapshot (or the
     /// scope-owning chain when this dial created the scope).
     pub(crate) fn urltest_dial_failed(&self, chain: &[String], leaf: &str, error: &CoreError) {
-        if common::is_closed_or_canceled(error) {
+        if common::is_closed_or_canceled(error)
+            || common::error_class(&error.to_string()) == "egress-blocked"
+        {
             return;
         }
         self.group.urltest_dial_failed(chain, leaf);

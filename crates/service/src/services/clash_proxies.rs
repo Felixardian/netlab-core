@@ -334,6 +334,12 @@ impl ServiceManager {
                 self.respond_json(stream, api, 200, json!({"delay": delay}))
                     .await;
             }
+            Err(error) if common::error_class(&error.to_string()) == "egress-blocked" => {
+                // Keep the panel's fixed error surface. A local gate
+                // refusal says nothing about the real tag's health.
+                self.respond_error(stream, api, 503, "An error occurred in the delay test")
+                    .await;
+            }
             Err(error) => {
                 self.log_tagged(
                     LogLevel::Warn,

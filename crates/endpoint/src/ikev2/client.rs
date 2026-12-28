@@ -95,7 +95,7 @@ impl IkeTransport {
 pub(super) async fn connect_tcp_transport(
     peer: SocketAddr,
 ) -> Result<(IkeTransport, SocketAddr), CoreError> {
-    let stream = TcpStream::connect(peer)
+    let stream = net::connect_tcp(peer)
         .await
         .map_err(|e| msg(format!("ikev2: tcp connect {peer}: {e}")))?;
     let local_addr = stream.local_addr().unwrap_or(peer);
