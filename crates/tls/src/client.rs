@@ -151,7 +151,7 @@ pub fn tls_backend_capabilities() -> [TlsBackendCapability; 3] {
             server: true,
             feature: None,
             available: true,
-            excludes: &["ech"],
+            excludes: &["ech outside verified TCP chrome with static config"],
         },
         TlsBackendCapability {
             name: "boring-utls",
@@ -161,12 +161,7 @@ pub fn tls_backend_capabilities() -> [TlsBackendCapability; 3] {
             server: false,
             feature: Some("boring-utls"),
             available: cfg!(feature = "boring-utls"),
-            excludes: &[
-                "ech outside verified TCP chrome with explicit config and ALPN",
-                "reality",
-                "vision splice",
-                "TLS 1.0/1.1",
-            ],
+            excludes: &["ech", "reality", "vision splice", "TLS 1.0/1.1"],
         },
     ]
 }
@@ -207,7 +202,14 @@ fn can_retry_ech(tls: &TlsOptions) -> bool {
         && tls.client_certificate_path.is_empty()
         && tls.client_key.is_empty()
         && tls.client_key_path.is_empty()
-        && !tls.utls.as_ref().is_some_and(|u| u.enabled)
+        && tls.utls.as_ref().is_none_or(|u| {
+            !u.enabled
+                || (matches!(u.fingerprint.as_str(), "" | "chrome")
+                    && tls
+                        .ech
+                        .as_ref()
+                        .is_some_and(crate::ech_query::has_static_ech_config))
+        })
         && !tls.reality.as_ref().is_some_and(|r| r.enabled)
 }
 
@@ -289,6 +291,26 @@ where
     }
     // A new socket, same caller/cancellation scope and handshake budget
     // per attempt. No recursion, plaintext fallback or HTTP request replay.
+    // Validate a replacement before opening the next socket. Pin it for
+    // this dial, including config_path rotation during a slow redial.
+    let mut retry_options;
+    let tls = if tls.utls.as_ref().is_some_and(|u| u.enabled) {
+        retry_options = tls.clone();
+        let ech = retry_options
+            .ech
+            .as_mut()
+            .ok_or_else(|| msg("tls: missing ECH"))?;
+        let list = dial
+            .retry
+            .as_deref()
+            .ok_or_else(|| msg("tls: missing ECH retry list"))?;
+        ech.config = vec![common::base64_encode(list)];
+        ech.config_path.clear();
+        crate::tls13::chrome_ech_config(&retry_options)?;
+        &retry_options
+    } else {
+        tls
+    };
     let stream = redial().await?;
     let fd = common::box_stream_raw_fd(&stream);
     let (stream, _) = tls_wrap_alpn_inner(stream, tls, server, Some(&mut dial)).await?;
@@ -326,20 +348,21 @@ async fn tls_wrap_alpn_inner(
     // reached by retrying a failed TLS 1.2+ handshake at a
     // lower version (no downgrade).
     let vision = common::current_vision_splice().is_some();
-    crate::tls_dispatch::resolve(
-        tls,
-        server,
-        &crate::tls_dispatch::ResolveContext::tcp(vision),
-    )?;
-    // Query-only ECH: fetch the config list from DNS HTTPS
-    // before the handshake (common/tls/ech.go).
-    let resolved_tls = resolve_ech_query(tls, server).await?;
+    let context = crate::tls_dispatch::ResolveContext::tcp(vision);
+    let (resolved, chrome_ech) = crate::tls_dispatch::resolve_for_handshake(tls, server, &context)?;
+    // Chrome ECH is already frozen. Do not re-open a rotating file or
+    // accidentally turn it into a DNS request during this handshake.
+    let resolved_tls = if chrome_ech.is_some() {
+        None
+    } else {
+        resolve_ech_query(tls, server).await?
+    };
     let tls = resolved_tls.as_ref().unwrap_or(tls);
-    let resolved = crate::tls_dispatch::resolve(
-        tls,
-        server,
-        &crate::tls_dispatch::ResolveContext::tcp(vision),
-    )?;
+    let resolved = if resolved_tls.is_some() {
+        crate::tls_dispatch::resolve(tls, server, &context)?
+    } else {
+        resolved
+    };
     let stream = maybe_spoof(maybe_fragment(stream, tls)?, Some(tls))?;
     // common/tls: handshake_timeout defaults to TCPTimeout
     // (15s); without it a REALITY dest-fallback or dead node
@@ -361,9 +384,21 @@ async fn tls_wrap_alpn_inner(
                 ));
             }
             crate::tls_dispatch::TlsBackend::CustomTls13 => {
-                let roots = effective_roots(tls)?;
+                let roots = match &static_ech {
+                    Some(dial) => dial.roots.clone(),
+                    None => effective_roots(tls)?,
+                };
                 let client = client_cert(tls)?;
-                crate::tls13::dial_tls13(stream, tls, server, &roots, client.as_ref()).await?
+                crate::tls13::dial_tls13_inner(
+                    stream,
+                    tls,
+                    server,
+                    &roots,
+                    client.as_ref(),
+                    chrome_ech,
+                    static_ech.map(|dial| &mut dial.retry),
+                )
+                .await?
             }
             crate::tls_dispatch::TlsBackend::Rustls => {
                 let (stream, _alpn, _exported, negotiated, _peer_certificate) =

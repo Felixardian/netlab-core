@@ -297,7 +297,7 @@ impl tokio::io::AsyncWrite for PrependStream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -409,7 +409,7 @@ mod tests {
 
     /// (ECH KEYS pem, ECH CONFIGS pem, config list bytes)
     /// for a fresh X25519 ECH key, public_name example.com.
-    fn ech_key_material() -> (String, String, Vec<u8>) {
+    pub(crate) fn ech_key_material() -> (String, String, Vec<u8>) {
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).unwrap();
         let private = x25519_dalek::StaticSecret::from(secret);
@@ -511,7 +511,146 @@ mod tests {
         server.await.unwrap()
     }
 
-    #[cfg(feature = "boring-utls")]
+    fn verified_chrome(
+        pem: String,
+        server: &common::InboundTlsOptions,
+        fingerprint: &str,
+    ) -> common::TlsOptions {
+        let mut tls = ech_client_tls(pem);
+        tls.insecure = false;
+        tls.certificate = server.certificate.clone();
+        tls.utls = Some(common::UtlsOptions {
+            enabled: true,
+            fingerprint: fingerprint.into(),
+        });
+        tls
+    }
+
+    #[tokio::test]
+    async fn chrome_ech_inner_alpn_and_signature_list() {
+        let (key, pem, _) = ech_key_material();
+        let server = ech_server_tls(key);
+        let keys = parse_ech_keys(&server).unwrap();
+        for fp in ["chrome", ""] {
+            for alpn in [
+                vec![],
+                vec!["http/1.1".to_string()],
+                vec!["h2".to_string(), "http/1.1".to_string()],
+            ] {
+                let mut tls = verified_chrome(pem.clone(), &server, fp);
+                tls.alpn = alpn.clone();
+                let (client, peer) = tokio::io::duplex(64 * 1024);
+                let mut peer: BoxStream = Box::pin(peer);
+                let dial = crate::tls::tls_wrap(Box::pin(client), &tls, "localhost");
+                let capture = async {
+                    let (ty, hello) = read_record(&mut peer).await.unwrap();
+                    assert_eq!(ty, HANDSHAKE);
+                    drop(peer);
+                    hello
+                };
+                let (err, hello) = tokio::join!(dial, capture);
+                assert!(err.is_err());
+                let outer = parse_hello_body(&hello[4..]).unwrap();
+                assert_eq!(hello_sni(&outer).ok().unwrap(), "example.com");
+                assert!(!hello.windows(9).any(|s| s == b"localhost"));
+                let expected = if alpn.is_empty() {
+                    vec!["h2".to_owned(), "http/1.1".to_owned()]
+                } else {
+                    alpn.clone()
+                };
+                assert_eq!(hello_alpn(&outer).ok().unwrap(), expected);
+                assert_eq!(
+                    ext_data(&outer, 17613).is_some(),
+                    expected.iter().any(|s| s == "h2")
+                );
+                assert_eq!(
+                    hello_u16_list(&outer, 13).ok().unwrap(),
+                    [0x403, 0x804, 0x401, 0x503, 0x805, 0x501, 0x806, 0x601]
+                );
+                assert_eq!(outer.cipher_suites[0] & 0x0f0f, 0x0a0a);
+                assert_eq!(
+                    outer
+                        .extensions
+                        .iter()
+                        .filter(|e| e.ext_type == EXT_ECH)
+                        .count(),
+                    1
+                );
+                let (_, inner) = decrypt_ech(&hello, &outer, &keys)
+                    .ok()
+                    .flatten()
+                    .expect("real ECH");
+                assert_ne!(inner.random, outer.random);
+                assert_eq!(inner.session_id, outer.session_id);
+                assert_eq!(hello_sni(&inner).ok().unwrap(), "localhost");
+                assert_eq!(hello_alpn(&inner).ok().unwrap(), alpn);
+                assert_eq!(ext_data(&inner, 43), Some(&[2, 3, 4][..]));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chrome_ech_slow_redial_obeys_caller_and_fresh_handshake_timeout() {
+        use std::time::Duration;
+        let (key, _, _) = ech_key_material();
+        let (_, stale, _) = ech_key_material();
+        let server = ech_server_tls(key);
+        let mut tls = verified_chrome(stale, &server, "");
+        tls.handshake_timeout = "120ms".into();
+        for cancel in [false, true] {
+            let (first, peer) = tokio::io::duplex(64 * 1024);
+            let remote = server.clone();
+            let rejected = tokio::spawn(async move {
+                assert!(tls_accept_options(Box::pin(peer), &remote, &["h2"], None)
+                    .await
+                    .is_err());
+            });
+            let mut attempts = 1;
+            let mut opened = false;
+            let remote = server.clone();
+            let dial = crate::client::tls_wrap_http_tcp(
+                Box::pin(first),
+                &tls,
+                "localhost",
+                true,
+                || async {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    opened = true;
+                    let (second, peer) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        let (mut conn, alpn) =
+                            tls_accept_options(Box::pin(peer), &remote, &["h2"], None)
+                                .await
+                                .unwrap();
+                        assert!(alpn.is_none());
+                        let mut data = [0; 2];
+                        conn.read_exact(&mut data).await.unwrap();
+                        assert_eq!(data, *b"ok");
+                        conn.write_all(&data).await.unwrap();
+                    });
+                    Ok(Box::pin(second) as BoxStream)
+                },
+            );
+            let budget = Duration::from_millis(if cancel { 150 } else { 1000 });
+            let result = tokio::time::timeout(budget, dial).await;
+            rejected.await.unwrap();
+            assert_eq!(attempts, 2);
+            if cancel {
+                assert!(result.is_err());
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert!(!opened);
+            } else {
+                let mut stream = result.unwrap().unwrap();
+                assert!(opened);
+                stream.write_all(b"ok").await.unwrap();
+                let mut reply = [0; 2];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"ok");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn chrome_ech_unusable_list_never_writes_a_plain_hello() {
         let (key, config, mut list) = ech_key_material();
@@ -542,7 +681,6 @@ mod tests {
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
     }
 
-    #[cfg(feature = "boring-utls")]
     #[tokio::test]
     async fn chrome_ech_verified_round_trip_and_rejection() {
         let (key, config, _) = ech_key_material();

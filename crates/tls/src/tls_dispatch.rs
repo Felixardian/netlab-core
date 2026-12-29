@@ -414,12 +414,12 @@ pub(crate) fn handwritten_tls12(tls: &TlsOptions, vision: bool) -> bool {
         && matches!(tls.max_version.as_str(), "" | "1.3")
 }
 
-/// Preserve the existing BoringSSL system-root and strict ECH paths.
+/// Shared trust restrictions for BoringSSL and the strict Chrome ECH path.
 /// For ordinary uTLS, a replacement CA pool or valid leaf pins give us
 /// an explicit trust source. Keep store overrides, SBR-only policies,
 /// unsupported key configurations and unrecognised pins on the original
 /// backend. As in common/tls/utls_client.go, uTLS ignores curve_preferences.
-fn boring_eligible(tls: &TlsOptions) -> bool {
+fn profile_eligible(tls: &TlsOptions) -> bool {
     if tls.kernel_tx
         || tls.kernel_rx
         || crate::cert_store::current_certificate_store()
@@ -457,6 +457,17 @@ pub fn resolve(
     server: &str,
     context: &ResolveContext,
 ) -> Result<ResolvedTlsConfig, CoreError> {
+    resolve_for_handshake(tls, server, context).map(|(resolved, _)| resolved)
+}
+
+// Keep the chosen config out of ResolvedTlsConfig (public, Debug). The
+// handshake consumes exactly the validated bytes, even for config_path.
+pub(crate) fn resolve_for_handshake(
+    tls: &TlsOptions,
+    server: &str,
+    context: &ResolveContext,
+) -> Result<(ResolvedTlsConfig, Option<crate::tls13::ChromeEchConfig>), CoreError> {
+    let mut chrome_ech = None;
     let versions = VersionRange::parse(&tls.min_version, &tls.max_version)?;
     let entry = context.entry.unwrap_or(EntryKind::Tcp);
     let reality = tls.reality.as_ref().is_some_and(|r| r.enabled);
@@ -668,10 +679,11 @@ pub fn resolve(
         // parrots too when BoringSSL is not compiled in or
         // the config carries fields it cannot honor.
         let boring_candidate = utls
+            && !ech
             && !reality
             && !vision
             && parrot_conclusion == Some(crate::utls_matrix::Conclusion::Boring)
-            && boring_eligible(tls);
+            && profile_eligible(tls);
         if cfg!(feature = "boring-utls") && boring_candidate {
             TlsBackend::BoringUtls
         } else {
@@ -680,23 +692,18 @@ pub fn resolve(
     } else {
         TlsBackend::Rustls
     };
-    // common/tls/utls_client.go + ech.go. Only the tested Chrome TCP profile
-    // can preserve both identities and verification. With no explicit ALPN,
-    // beta.6 can send a different inner list from BoringSSL's catalogue list.
+    // beta.6 uTLSClientHelloID maps both names to Chrome Auto. ECH needs
+    // independent inner / outer ALPN and the chrome_133 signature list,
+    // even with boring-utls compiled in. No backend switch on rejection.
     if ech && utls {
-        let name = tls
-            .server_name
-            .as_deref()
-            .filter(|n| !n.is_empty())
-            .unwrap_or(server);
-        let explicit_config = tls
-            .ech
-            .as_ref()
-            .is_some_and(crate::ech_query::has_static_ech_config);
-        if backend != TlsBackend::BoringUtls
-            || fingerprint.as_deref() != Some("chrome")
-            || !explicit_config
-            || tls.alpn.is_empty()
+        let name = non_empty(&tls.server_name).unwrap_or(server);
+        if backend != TlsBackend::CustomTls13
+            || !matches!(fingerprint.as_deref(), Some("" | "chrome"))
+            || !profile_eligible(tls)
+            || !tls
+                .ech
+                .as_ref()
+                .is_some_and(crate::ech_query::has_static_ech_config)
             || tls.disable_sni
             || !tls.spoof.is_empty()
             || tls.insecure
@@ -704,8 +711,16 @@ pub fn resolve(
             || name.parse::<std::net::IpAddr>().is_ok()
         {
             problems.push(
-                "ech with utls fingerprint requires eligible boring-utls TCP chrome, explicit ECH config and ALPN, DNS SNI and certificate verification".into(),
+                "ech with utls fingerprint requires verified TCP chrome, static config and DNS SNI"
+                    .into(),
             );
+        } else if tls.alpn.iter().map(|s| s.len() + 1).sum::<usize>() > 12 * 1024 {
+            problems.push("ech with utls fingerprint: oversized ALPN".into());
+        } else {
+            match crate::tls13::chrome_ech_config(tls) {
+                Ok(c) => chrome_ech = Some(c),
+                Err(e) => problems.push(format!("ech with utls fingerprint: {e}")),
+            }
         }
     }
     let backend = if let Some(preference) = context.backend_preference {
@@ -779,7 +794,7 @@ pub fn resolve(
             );
         }
     }
-    if backend == TlsBackend::BoringUtls && !boring_eligible(tls) {
+    if backend == TlsBackend::BoringUtls && !profile_eligible(tls) {
         problems.push(
             "boringssl-utls backend cannot honor the configured roots/pins/client-cert/cipher fields"
                 .into(),
@@ -854,10 +869,12 @@ pub fn resolve(
     } else {
         Some(server_name.to_string())
     };
-    // Fingerprint backends offer the parrot default ALPN when
+    // ECH validates against the inner list (no implicit ALPN). Other
+    // fingerprint backends offer the parrot default ALPN when
     // none is configured (tls13 shape default / boring chrome);
     // rustls offers exactly the configured list.
     let alpn = if tls.alpn.is_empty()
+        && !ech
         && matches!(backend, TlsBackend::CustomTls13 | TlsBackend::BoringUtls)
         && (utls || reality || vision)
     {
@@ -885,7 +902,7 @@ pub fn resolve(
     } else {
         VerifyPolicy::Roots
     };
-    Ok(ResolvedTlsConfig {
+    let resolved = ResolvedTlsConfig {
         backend,
         versions,
         offered_versions: offered,
@@ -903,7 +920,8 @@ pub fn resolve(
         verify_policy,
         insecure: tls.insecure,
         handshake_timeout,
-    })
+    };
+    Ok((resolved, chrome_ech))
 }
 
 /// Server-side version resolution (inbound): same range
@@ -1291,32 +1309,36 @@ mod tests {
     fn ech_chrome_requires_a_single_verified_tcp_backend() {
         let mut options = utls("chrome");
         options.alpn = vec!["h2".into()];
+        let (_, config, _) = crate::ech_server::tests::ech_key_material();
         options.ech = Some(EchOptions {
             enabled: true,
-            config_path: "preflight-only.pem".into(),
+            config: vec![config],
             ..Default::default()
         });
-        let result = resolve_tcp(&options);
-        if cfg!(feature = "boring-utls") {
-            let resolved = result.unwrap();
-            assert_eq!(resolved.backend, TlsBackend::BoringUtls);
-            assert_eq!(resolved.parrot, Some("chrome_133"));
-            assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
-            assert_eq!(resolved.verify_policy, VerifyPolicy::Roots);
-            assert!(resolved.ech);
-        } else {
-            assert!(result.is_err());
+        for name in ["chrome", ""] {
+            for alpn in [vec!["h2".to_string()], vec![]] {
+                let mut valid = options.clone();
+                valid.utls.as_mut().unwrap().fingerprint = name.into();
+                valid.alpn = alpn.clone();
+                let resolved = resolve_tcp(&valid).unwrap();
+                assert_eq!(resolved.backend, TlsBackend::CustomTls13);
+                assert_eq!(resolved.parrot, Some("chrome_133"));
+                assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+                assert_eq!(resolved.verify_policy, VerifyPolicy::Roots);
+                assert_eq!(resolved.alpn, alpn);
+                assert!(resolved.ech);
+            }
         }
         assert!(resolve(&options, "example.com", &ResolveContext::tcp(true)).is_err());
         for change in [
             |t: &mut TlsOptions| t.insecure = true,
             |t: &mut TlsOptions| t.disable_sni = true,
-            |t: &mut TlsOptions| t.alpn.clear(),
+            |t: &mut TlsOptions| t.alpn.push(String::new()),
             |t: &mut TlsOptions| t.server_name = Some("127.0.0.1".into()),
             |t: &mut TlsOptions| t.max_version = "1.2".into(),
             |t: &mut TlsOptions| t.utls.as_mut().unwrap().fingerprint = "edge".into(),
             |t: &mut TlsOptions| t.ech.as_mut().unwrap().config = vec![String::new()],
-            |t: &mut TlsOptions| t.ech.as_mut().unwrap().config_path.clear(),
+            |t: &mut TlsOptions| t.ech.as_mut().unwrap().config.clear(),
             |t: &mut TlsOptions| t.certificate_sha256.push("pin".into()),
             |t: &mut TlsOptions| t.kernel_tx = true,
         ] {

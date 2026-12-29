@@ -36,7 +36,8 @@
 //!   ecdhe-mlkem: ek||x25519pk, ct||x25519pk, ss=mlkem||x25519),
 //!   which current XTLS REALITY servers require before X25519.
 //! - No PSK/session resumption (chrome_psk* shapes omit the PSK
-//!   extension), GREASE ECH only (no real ECH), no delegated credentials /
+//!   extension). Verified TCP Chrome supports static ECH. Other shapes
+//!   retain catalogue GREASE. No delegated credentials /
 //!   record-size-limit handling beyond advertising, extension
 //!   payloads for SCT/OCSP/status_request are the common forms.
 //! - compress_certificate (27) follows the parrot catalogue
@@ -322,8 +323,7 @@ pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
 
 /// ECHConfigList parsing (common/tls/ech_shared.go marshalECHConfig
 /// inverse): validates structure and returns (config_id,
-/// public_name, kem_id). The ECH handshake itself is not ported;
-/// callers error explicitly after parsing.
+/// public_name, kem_id). Backend-specific selection follows this syntax check.
 pub fn parse_ech_config_list(data: &[u8]) -> Result<Vec<(u8, String, u16)>, CoreError> {
     let mut reader = Reader::new(data);
     let list = reader.vec16()?.to_vec();
@@ -489,7 +489,7 @@ mod grease_tests {
             (23u16, p256.public.clone()),
             (29u16, shares[1].public.clone()),
         ];
-        let mut hello2 = hello_retry_hello(&hello1, &entries, Some(b"cookie-value")).unwrap();
+        let mut hello2 = hello_retry_hello(&hello1, &entries, Some(b"cookie-value"), true).unwrap();
         seal(&mut hello2);
         // Random identical, extension order identical except
         // key_share replaced, padding dropped, cookie appended.
