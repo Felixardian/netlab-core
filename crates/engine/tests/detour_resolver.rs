@@ -300,3 +300,86 @@ async fn legacy_strategy_with_default_does_not_force_detour_resolution() {
     drop(result.unwrap());
     l.no_bypass().await;
 }
+
+#[tokio::test]
+async fn batch98_resolver_on_detour_keeps_selected_hop_and_never_dials_direct() {
+    let l = Lab::new().await;
+    let e = l.engine(NAME, json!("specified"));
+    let resolver = batch98_resolver();
+    let target = Target {
+        host: NAME.into(),
+        port: l.port(),
+        network: "tcp".into(),
+        inbound: "test".into(),
+        meta: Default::default(),
+    };
+    let serve = async {
+        l.answer(0, vec![Record::a(NAME, 30, "127.0.0.1".parse().unwrap())])
+            .await;
+        let (stream, _) = l.via.accept().await.unwrap();
+        connect(
+            &mut BufReader::new(stream),
+            &format!("127.0.0.1:{}", l.port()),
+            true,
+        )
+        .await;
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(
+            adapter::DialContext::dial_resolved_server(
+                &*e,
+                Some("group"),
+                Some(&resolver),
+                &target
+            ),
+            serve
+        )
+    })
+    .await
+    .unwrap();
+    drop(result.unwrap());
+    assert_eq!(target.host, NAME);
+    l.no_bypass().await;
+}
+
+#[tokio::test]
+async fn batch98_resolver_on_detour_terminal_failure_cannot_bypass() {
+    let l = Lab::new().await;
+    let e = l.engine(NAME, json!("specified"));
+    let target = Target {
+        host: NAME.into(),
+        port: l.port(),
+        network: "tcp".into(),
+        inbound: "test".into(),
+        meta: Default::default(),
+    };
+    let resolver = batch98_resolver();
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(
+            adapter::DialContext::dial_resolved_server(
+                &*e,
+                Some("group"),
+                Some(&resolver),
+                &target
+            ),
+            l.answer(3, vec![])
+        )
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    l.no_bypass().await;
+}
+
+fn batch98_resolver() -> common::DomainResolver {
+    common::DomainResolver {
+        explicit_server: true,
+        server: Some("specified".into()),
+        strategy: Some("ipv4_only".into()),
+        timeout: None,
+        disable_cache: true,
+        disable_optimistic_cache: true,
+        rewrite_ttl: None,
+        client_subnet: None,
+    }
+}

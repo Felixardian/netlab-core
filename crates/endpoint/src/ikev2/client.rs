@@ -15,8 +15,8 @@ pub(super) enum IkeTransport {
     /// prefix per packet; IKE packets keep the 4-byte
     /// non-ESP marker, Child SA packets are raw.
     Tcp {
-        read: Mutex<tokio::net::tcp::OwnedReadHalf>,
-        write: Mutex<tokio::net::tcp::OwnedWriteHalf>,
+        read: Mutex<tokio::io::ReadHalf<common::BoxStream>>,
+        write: Mutex<tokio::io::WriteHalf<common::BoxStream>>,
     },
 }
 
@@ -99,14 +99,42 @@ pub(super) async fn connect_tcp_transport(
         .await
         .map_err(|e| msg(format!("ikev2: tcp connect {peer}: {e}")))?;
     let local_addr = stream.local_addr().unwrap_or(peer);
-    let (read, write) = stream.into_split();
-    Ok((
-        IkeTransport::Tcp {
-            read: Mutex::new(read),
-            write: Mutex::new(write),
-        },
-        local_addr,
-    ))
+    Ok((tcp_transport(Box::pin(stream)), local_addr))
+}
+
+pub(super) fn tcp_transport(stream: common::BoxStream) -> IkeTransport {
+    let (read, write) = tokio::io::split(stream);
+    IkeTransport::Tcp {
+        read: Mutex::new(read),
+        write: Mutex::new(write),
+    }
+}
+
+// Initial TCP and UDP-to-TCP fallback must use the same outbound.
+// A detoured stream has no meaningful local interface address for NAT-D.
+async fn dial_ike_tcp(
+    engine: &dyn adapter::DialContext,
+    detour: Option<&str>,
+    inbound: &str,
+    peer: SocketAddr,
+) -> Result<(IkeTransport, SocketAddr), CoreError> {
+    let Some(tag) = detour else {
+        return connect_tcp_transport(peer).await;
+    };
+    let target = common::Target {
+        host: peer.ip().to_string(),
+        port: peer.port(),
+        network: "tcp".into(),
+        inbound: inbound.to_string(),
+        meta: Default::default(),
+    };
+    let stream = engine.dial_detour(Some(tag), &target).await?;
+    let local = if peer.is_ipv6() {
+        std::net::Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    };
+    Ok((tcp_transport(stream), SocketAddr::new(local, 0)))
 }
 
 /// Verify the responder's AUTH: shared-key MIC when method 2
@@ -246,14 +274,11 @@ pub async fn start_client(
     check_proposal_strings(&options.ike_proposals, "ike_proposals")?;
     check_proposal_strings(&options.esp_proposals, "esp_proposals")?;
 
-    let resolver = options.common.domain_resolver.as_ref();
     let ips = engine
-        .resolve_domain(
+        .resolve_server(
             &options.server,
-            resolver.and_then(|r| r.server_tag()),
-            resolver.and_then(|r| r.strategy.as_deref()),
+            options.common.domain_resolver.as_ref(),
             &tag,
-            false,
         )
         .await?;
     let server_ip = ips.first().copied().ok_or_else(|| {
@@ -273,11 +298,6 @@ pub async fn start_client(
     };
     let encapsulation = options.transport == "udp_encapsulation";
     let use_tcp = options.transport == "tcp";
-    if use_tcp && options.common.detour.is_some() {
-        return Err(msg(
-            "ikev2-client: transport=tcp with detour is unimplemented",
-        ));
-    }
     // RFC 8229: TCP encapsulation normally uses port 4500;
     // an explicit server_port wins, then tcp_fallback_port.
     let tcp_port = if options.server_port != 0 {
@@ -294,13 +314,14 @@ pub async fn start_client(
         "0.0.0.0:0".parse().unwrap()
     };
     let (mut socket, mut local_addr) = if use_tcp {
-        let (transport, local_addr) = connect_tcp_transport(peer).await?;
+        let (transport, local_addr) =
+            dial_ike_tcp(&*engine, options.common.detour.as_deref(), &tag, peer).await?;
         (Arc::new(transport), local_addr)
     } else if let Some(detour) = &options.common.detour {
         let leaf = engine.resolve_group_network(detour, 0, "udp")?;
         let conn = Box::pin(engine.listen_packet_leaf(
             &leaf,
-            &common::UdpAddr::new(options.server.clone(), server_port),
+            &common::UdpAddr::new(server_ip.to_string(), server_port),
             &tag,
             0,
         ))
@@ -425,7 +446,9 @@ pub async fn start_client(
                 // TCP encapsulation when configured.
                 if options.tcp_fallback && !socket.is_tcp() {
                     peer.set_port(tcp_port);
-                    let (transport, tcp_local) = connect_tcp_transport(peer).await?;
+                    let (transport, tcp_local) =
+                        dial_ike_tcp(&*engine, options.common.detour.as_deref(), &tag, peer)
+                            .await?;
                     socket = Arc::new(transport);
                     local_addr = tcp_local;
                     cookie = None;

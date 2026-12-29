@@ -59,23 +59,21 @@ pub(super) fn filter_family(ips: Vec<IpAddr>, edge_ip_version: i64) -> Vec<IpAdd
 /// Resolve one region's edge addresses (DNS first, published
 /// fallback IPs when DNS fails or filters to empty).
 pub(super) async fn discover_region(
+    shared: &Shared,
     region: &str,
     region_index: usize,
     edge_ip_version: i64,
 ) -> Vec<IpAddr> {
     let host = &edge_hostnames(region)[region_index];
-    let resolved: Vec<IpAddr> = match tokio::net::lookup_host((host.as_str(), EDGE_PORT)).await {
-        Ok(addrs) => {
-            let mut ips: Vec<IpAddr> = Vec::new();
-            for addr in addrs {
-                if !ips.contains(&addr.ip()) {
-                    ips.push(addr.ip());
-                }
-            }
-            ips
-        }
-        Err(_) => Vec::new(),
-    };
+    let resolved = shared
+        .ctx
+        .resolve_server(
+            host,
+            shared.options.control_dialer.domain_resolver.as_ref(),
+            &shared.tag,
+        )
+        .await
+        .unwrap_or_default();
     let filtered = filter_family(resolved, edge_ip_version);
     if !filtered.is_empty() {
         return filtered;
@@ -235,6 +233,7 @@ pub(super) async fn pick_edge_addr(
     }
     let region_index = (conn_index as usize) % 2;
     let ips = discover_region(
+        shared,
         &shared.options.region,
         region_index,
         shared.options.edge_ip_version,

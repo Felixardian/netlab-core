@@ -93,8 +93,47 @@ impl Shared {
 // UDP sessions over QUIC datagrams
 // ----------------------------------------------------------------
 
-pub(super) struct UdpSession {
-    pub(super) socket: tokio::net::UdpSocket,
+pub(super) enum UdpSession {
+    Direct(tokio::net::UdpSocket),
+    Detour(common::PacketConn, common::UdpAddr),
+}
+
+impl UdpSession {
+    async fn recv(&self, buf: &mut [u8]) -> Result<usize, CoreError> {
+        match self {
+            Self::Direct(socket) => Ok(socket.recv(buf).await?),
+            Self::Detour(packet, dst) => loop {
+                let (src, data) = packet.recv_from().await?;
+                if src.port != dst.port || src.host != dst.host || data.len() > buf.len() {
+                    continue;
+                }
+                buf[..data.len()].copy_from_slice(&data);
+                return Ok(data.len());
+            },
+        }
+    }
+
+    async fn send(&self, payload: &[u8]) -> Result<(), CoreError> {
+        match self {
+            Self::Direct(socket) => {
+                socket.send(payload).await?;
+                Ok(())
+            }
+            Self::Detour(packet, dst) => packet.send_to(payload, dst).await,
+        }
+    }
+}
+
+async fn edge_packet(
+    shared: &Shared,
+    tag: &str,
+    addr: SocketAddr,
+) -> Result<common::PacketConn, CoreError> {
+    let leaf = shared.ctx.resolve_group_network(tag, 0, "udp")?;
+    shared
+        .ctx
+        .listen_packet_leaf(&leaf, &addr.into(), &shared.tag, 0)
+        .await
 }
 
 pub(super) struct UdpSessions {
@@ -120,28 +159,33 @@ impl UdpSessions {
         dst: SocketAddr,
         idle_hint: Duration,
     ) -> Result<(), String> {
-        if self.shared.options.tunnel_dialer.detour.is_some() {
-            return Err(
-                "cloudflared: UDP sessions through a tunnel_dialer detour are unimplemented"
-                    .to_string(),
-            );
-        }
-        let bind: SocketAddr = if dst.is_ipv6() {
-            "[::]:0".parse().unwrap()
+        let session = if let Some(tag) = self.shared.options.tunnel_dialer.detour.as_deref() {
+            let packet = edge_packet(&self.shared, tag, dst).await.map_err(|e| {
+                format!(
+                    "cloudflared: UDP detour failed class={}",
+                    common::error_class(&e.to_string())
+                )
+            })?;
+            UdpSession::Detour(packet, dst.into())
         } else {
-            "0.0.0.0:0".parse().unwrap()
-        };
-        let socket = net::with_dialer_options(
-            self.shared.options.tunnel_dialer.dialer.clone(),
-            net::bind_udp(bind),
-        )
-        .await
-        .map_err(|e| format!("cloudflared: bind UDP session socket: {e}"))?;
-        socket
-            .connect(dst)
+            let bind: SocketAddr = if dst.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let socket = net::with_dialer_options(
+                self.shared.options.tunnel_dialer.dialer.clone(),
+                net::bind_udp(bind),
+            )
             .await
-            .map_err(|e| format!("cloudflared: connect UDP session to {dst}: {e}"))?;
-        let session = Arc::new(UdpSession { socket });
+            .map_err(|e| format!("cloudflared: bind UDP session socket: {e}"))?;
+            socket
+                .connect(dst)
+                .await
+                .map_err(|e| format!("cloudflared: connect UDP session to {dst}: {e}"))?;
+            UdpSession::Direct(socket)
+        };
+        let session = Arc::new(session);
         self.sessions
             .lock()
             .unwrap()
@@ -155,7 +199,16 @@ impl UdpSessions {
         };
         runtime::spawn_scoped(async move {
             let mut buf = vec![0u8; 65536];
-            while let Ok(Ok(n)) = tokio::time::timeout(idle, session.socket.recv(&mut buf)).await {
+            while let Ok(Ok(n)) = tokio::time::timeout(idle, session.recv(&mut buf)).await {
+                if !sessions
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&session_id)
+                    .is_some_and(|s| Arc::ptr_eq(s, &session))
+                {
+                    break;
+                }
                 let datagram =
                     format_datagram(sessions.shared.datagram_version(), &session_id, &buf[..n]);
                 if sessions
@@ -166,7 +219,13 @@ impl UdpSessions {
                     break;
                 }
             }
-            sessions.sessions.lock().unwrap().remove(&session_id);
+            let mut map = sessions.sessions.lock().unwrap();
+            if map
+                .get(&session_id)
+                .is_some_and(|s| Arc::ptr_eq(s, &session))
+            {
+                map.remove(&session_id);
+            }
         });
         Ok(())
     }
@@ -178,7 +237,7 @@ impl UdpSessions {
     pub(super) async fn forward(&self, session_id: &[u8; 16], payload: &[u8]) {
         let session = self.sessions.lock().unwrap().get(session_id).cloned();
         if let Some(session) = session {
-            let _ = session.socket.send(payload).await;
+            let _ = session.send(payload).await;
         }
     }
 }
@@ -569,18 +628,30 @@ pub(super) async fn serve_quic_connection(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let socket = net::with_dialer_options(
-        shared.options.control_dialer.dialer.clone(),
-        net::bind_udp(bind),
-    )
-    .await
-    .map_err(|e| ConnFailure::new(format!("bind UDP socket for edge: {e}")))?;
+    let socket: Arc<dyn quinn::AsyncUdpSocket> =
+        if let Some(tag) = shared.options.control_dialer.detour.as_deref() {
+            let packet = edge_packet(shared, tag, edge_addr).await.map_err(|e| {
+                ConnFailure::new(format!(
+                    "edge packet detour failed class={}",
+                    common::error_class(&e.to_string())
+                ))
+            })?;
+            Arc::new(::quic::quic::PacketConnSocket::new(packet, bind))
+        } else {
+            let socket = net::with_dialer_options(
+                shared.options.control_dialer.dialer.clone(),
+                net::bind_udp(bind),
+            )
+            .await
+            .map_err(|e| ConnFailure::new(format!("bind UDP socket for edge: {e}")))?;
+            Arc::new(crate::outbound::quic::StdUdpSocket::new(socket))
+        };
     let runtime =
         quinn::default_runtime().ok_or_else(|| ConnFailure::new("quic: no async runtime"))?;
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
-        Arc::new(crate::outbound::quic::StdUdpSocket::new(socket)),
+        socket,
         runtime,
     )
     .map_err(|e| ConnFailure::new(format!("quic endpoint: {e}")))?;

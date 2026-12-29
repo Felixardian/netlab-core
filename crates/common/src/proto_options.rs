@@ -56,6 +56,7 @@ pub struct Masquerade {
 
 #[derive(Debug, Clone, Default)]
 pub struct CloudflaredDialer {
+    pub domain_resolver: Option<crate::DomainResolver>,
     pub detour: Option<String>,
     pub dialer: DialerOptions,
 }

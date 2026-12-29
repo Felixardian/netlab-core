@@ -209,7 +209,7 @@ pub fn h2_receive_windows(stream: Option<u64>, connection: Option<u64>) -> (u32,
 pub struct DomainResolver {
     /// Set only for a nonempty configured tag. Legacy domain_strategy and
     /// empty strings can acquire a server from route.default_domain_resolver
-    /// later, but must not opt a TCP detour into local server resolution.
+    /// later, but must not opt a detour into local server resolution.
     pub explicit_server: bool,
     /// DNS server tag; `None` when only a strategy was given
     /// (legacy dialer `domain_strategy`, option/outbound.go:
@@ -226,6 +226,12 @@ pub struct DomainResolver {
 }
 
 impl DomainResolver {
+    /// common/dialer/dialer.go: a strategy or inherited DNS default alone
+    /// does not opt a domain detour into server-side address lookup here.
+    pub fn explicit_for_detour(&self) -> bool {
+        self.explicit_server && self.server_tag().is_some()
+    }
+
     pub fn server_tag(&self) -> Option<&str> {
         self.server.as_deref().filter(|s| !s.is_empty())
     }

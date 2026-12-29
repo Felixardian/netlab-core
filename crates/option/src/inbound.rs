@@ -1597,14 +1597,8 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     DIALER_KEYS,
                     &format!("cloudflared inbound {key}"),
                 )?;
-                for unsupported in ["domain_resolver", "domain_strategy"] {
-                    if dialer_obj.get(unsupported).is_some_and(|v| !v.is_null()) {
-                        return Err(invalid(format!(
-                            "cloudflared inbound: {key}.{unsupported} is unimplemented"
-                        )));
-                    }
-                }
                 Ok(CloudflaredDialer {
+                    domain_resolver: opt_resolver(dialer_obj)?,
                     detour: get_ref(dialer_obj, "detour").filter(|v| !v.is_empty()),
                     dialer: parse_dialer_options(
                         dialer_obj,

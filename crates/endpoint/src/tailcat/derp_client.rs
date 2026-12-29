@@ -150,33 +150,9 @@ async fn run_derp_client(
 }
 
 async fn connect_derp(config: &DerpClientConfig, node: &DerpNode) -> Result<BoxStream, CoreError> {
-    // Resolve through the configured domain resolver when
-    // dialing directly (detour dials carry the domain).
-    let host = if config.detour.is_none() {
-        match node.host.parse::<std::net::IpAddr>() {
-            Ok(_) => node.host.clone(),
-            Err(_) => {
-                let resolver = config.domain_resolver.as_ref();
-                let ips = config
-                    .engine
-                    .resolve_domain(
-                        &node.host,
-                        resolver.and_then(|r| r.server_tag()),
-                        resolver.and_then(|r| r.strategy.as_deref()),
-                        &config.inbound_tag,
-                        true,
-                    )
-                    .await?;
-                ips.first()
-                    .map(|ip| ip.to_string())
-                    .ok_or_else(|| msg(format!("derp: resolve {}: no addresses", node.host)))?
-            }
-        }
-    } else {
-        node.host.clone()
-    };
+    // protocol/tailscale/tailcat_{inbound,outbound}.go both request ResolverOnDetour.
     let target = Target {
-        host,
+        host: node.host.clone(),
         port: node.port,
         network: "tcp".into(),
         inbound: config.inbound_tag.clone(),
@@ -184,7 +160,11 @@ async fn connect_derp(config: &DerpClientConfig, node: &DerpNode) -> Result<BoxS
     };
     let mut stream = tokio::time::timeout(
         Duration::from_secs(15),
-        config.engine.dial_detour(config.detour.as_deref(), &target),
+        config.engine.dial_resolved_server(
+            config.detour.as_deref(),
+            config.domain_resolver.as_ref(),
+            &target,
+        ),
     )
     .await
     .map_err(|_| msg(format!("derp dial {}:{}: timeout", node.host, node.port)))??;

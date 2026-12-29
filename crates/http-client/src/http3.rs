@@ -299,8 +299,7 @@ pub(crate) async fn http3_dial(
             let has_resolver = client
                 .domain_resolver
                 .as_ref()
-                .and_then(|r| r.server_tag())
-                .is_some();
+                .is_some_and(|r| r.explicit_for_detour());
             // B-H3: with a domain_resolver the official
             // ResolveDialer resolves locally and dials IPs
             // through the detour; without one the domain

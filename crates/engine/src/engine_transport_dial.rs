@@ -3,13 +3,7 @@
 
 #[allow(unused_imports)]
 use super::*;
-
-tokio::task_local! {
-    // DNS transports and packet relays can recursively open TCP streams
-    // (including SOCKS control, mux and UoT). Keep their dial policy intact
-    // across every nested detour, even when a child target says "tcp".
-    pub(super) static DNS_OR_PACKET_DIAL: ();
-}
+use common::dialer::DialStage;
 
 impl Engine {
     /// Dial the proxy server and layer tls + v2ray transport
@@ -53,20 +47,22 @@ impl Engine {
                     let target_owned = target.clone();
                     let (id, session, _reused) = pool
                         .get_or_dial(move || async move {
-                            let resolver = resolver_owned.as_ref().or(engine
-                                .options
-                                .route
-                                .default_domain_resolver
-                                .as_ref());
-                            let ips = engine
-                                .resolve_domain(
+                            let domain = quic::remote_domain(
+                                &server_owned,
+                                detour_owned.as_deref(),
+                                resolver_owned.as_ref(),
+                            );
+                            let ips = if domain.is_some() {
+                                vec![quic::RELAY_IP]
+                            } else {
+                                DialContext::resolve_server(
+                                    &*engine,
                                     &server_owned,
-                                    resolver.and_then(|r| r.server_tag()),
-                                    resolver.and_then(|r| r.strategy.as_deref()),
+                                    resolver_owned.as_ref(),
                                     &target_owned.inbound,
-                                    true,
                                 )
-                                .await?;
+                                .await?
+                            };
                             let ip = ips
                                 .into_iter()
                                 .next()
@@ -74,20 +70,24 @@ impl Engine {
                             let addr = std::net::SocketAddr::new(ip, server_port);
                             let packet = match detour_owned.as_deref() {
                                 Some(detour) => {
-                                    let dst = common::UdpAddr::new(ip.to_string(), server_port);
+                                    let dst = common::UdpAddr::new(
+                                        domain.map_or_else(|| ip.to_string(), str::to_owned),
+                                        server_port,
+                                    );
                                     // Erased future breaks the async recursion
                                     // (listen_packet_leaf -> dial_transport_stream).
                                     let ctx: Arc<dyn DialContext> = engine.clone();
-                                    Some(
+                                    Some(quic::relay_packet(
                                         adapter::DialContext::listen_packet_leaf(
                                             &*ctx,
                                             detour,
                                             &dst,
                                             &target_owned.inbound,
-                                            depth,
+                                            depth + 1,
                                         )
                                         .await?,
-                                    )
+                                        domain,
+                                    ))
                                 }
                                 None => None,
                             };
@@ -181,26 +181,31 @@ impl Engine {
                                             .as_ref()
                                             .filter(|t| t.enabled)
                                             .ok_or_else(|| msg("xhttp h3: TLS required"))?;
-                                        let resolver = leg_resolver.as_ref().or(engine
-                                            .options
-                                            .route
-                                            .default_domain_resolver
-                                            .as_ref());
-                                        let ips = engine
-                                            .resolve_domain(
+                                        let domain = quic::remote_domain(
+                                            &leg_server,
+                                            leg_detour.as_deref(),
+                                            leg_resolver.as_ref(),
+                                        );
+                                        let ips = if domain.is_some() {
+                                            vec![quic::RELAY_IP]
+                                        } else {
+                                            DialContext::resolve_server(
+                                                &*engine,
                                                 &leg_server,
-                                                resolver.and_then(|r| r.server_tag()),
-                                                resolver.and_then(|r| r.strategy.as_deref()),
+                                                leg_resolver.as_ref(),
                                                 &target_owned.inbound,
-                                                true,
                                             )
-                                            .await?;
+                                            .await?
+                                        };
                                         let mut last_err = msg("xhttp h3: server did not resolve");
                                         for ip in ips {
                                             let packet = match leg_detour.as_deref() {
                                                 Some(detour) => {
                                                     let dst = common::UdpAddr::new(
-                                                        ip.to_string(),
+                                                        domain.map_or_else(
+                                                            || ip.to_string(),
+                                                            str::to_owned,
+                                                        ),
                                                         leg_port,
                                                     );
                                                     let ctx: Arc<dyn DialContext> = engine.clone();
@@ -209,11 +214,13 @@ impl Engine {
                                                         detour,
                                                         &dst,
                                                         &target_owned.inbound,
-                                                        depth,
+                                                        depth + 1,
                                                     )
                                                     .await
                                                     {
-                                                        Ok(packet) => Some(packet),
+                                                        Ok(packet) => {
+                                                            Some(quic::relay_packet(packet, domain))
+                                                        }
                                                         Err(e) => {
                                                             last_err = e;
                                                             continue;
@@ -442,6 +449,7 @@ impl Engine {
                 let stream = self
                     .connect_server(server, server_port, detour, domain_resolver, target, depth)
                     .await?;
+                DialStage::Transport.mark();
                 transport::stream::wrap_tls_transport(stream, tls, transport, server).await
             }
         }
@@ -493,6 +501,40 @@ impl Engine {
             .clone()
     }
 
+    /// protocol/naive/outbound.go opts into ResolverOnDetour. Resolve
+    /// only the proxy server. Its TLS name remains with the caller.
+    pub(crate) async fn connect_naive_server(
+        self: &Arc<Self>,
+        server: &str,
+        port: u16,
+        detour: Option<&str>,
+        resolver: Option<&option::DomainResolver>,
+        target: &Target,
+        depth: usize,
+    ) -> Result<BoxStream, CoreError> {
+        if detour.is_none()
+            || common::is_ip(server)
+            || resolver.is_some_and(|r| r.explicit_for_detour())
+        {
+            return self
+                .connect_server(server, port, detour, resolver, target, depth)
+                .await;
+        }
+        DialStage::Resolve.mark();
+        let ips = DialContext::resolve_server(&**self, server, resolver, &target.inbound).await?;
+        let mut last = msg("naive: server did not resolve");
+        for ip in ips {
+            match self
+                .connect_server(&ip.to_string(), port, detour, None, target, depth)
+                .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
     /// Connect to a proxy server: via detour leaf, else resolve the server
     /// domain through domain_resolver/default resolver and TCP connect
     /// (common/dialer + ServerOptions semantics).
@@ -506,16 +548,16 @@ impl Engine {
         depth: usize,
     ) -> Result<BoxStream, CoreError> {
         if let Some(detour) = detour {
+            DialStage::Detour.mark();
             // common/dialer/{dialer,resolve}.go: only an explicit, nonempty
             // server tag wraps a detour. Never resolve the application target
             // here or replace the server name used by TLS and the transport.
-            if let Some(resolver) = domain_resolver.filter(|r| {
-                r.explicit_server
-                    && r.server_tag().is_some()
-                    && target.network == "tcp"
-                    && server.parse::<IpAddr>().is_err()
-                    && DNS_OR_PACKET_DIAL.try_with(|_| ()).is_err()
-            }) {
+            // The TCP connection is to this hop's server, regardless of
+            // whether its caller is a DNS client, UDP association or UoT.
+            if let Some(resolver) =
+                domain_resolver.filter(|r| r.explicit_for_detour() && !common::is_ip(server))
+            {
+                DialStage::Resolve.mark();
                 let ips = self
                     .dns
                     .resolve_detour_server(server, resolver, &target.inbound)
@@ -532,6 +574,7 @@ impl Engine {
                         inbound: target.inbound.clone(),
                         meta: Default::default(),
                     };
+                    DialStage::Detour.mark();
                     match self.dial_leaf(&leaf, &hop, depth + 1).await {
                         Ok(stream) => return Ok(stream),
                         Err(e) => errors.push(format!(
@@ -562,6 +605,7 @@ impl Engine {
                 .map_err(|e| msg(format!("detour {leaf} -> {server}:{server_port}: {e}")));
         }
         let resolver = domain_resolver.or(self.options.route.default_domain_resolver.as_ref());
+        DialStage::Resolve.mark();
         let ips = self
             .resolve_domain(
                 server,
@@ -577,6 +621,7 @@ impl Engine {
             .collect();
         // Race addresses (staggered) instead of serial 5s
         // timeouts per blackholed IP (see connect_tcp_any).
+        DialStage::Socket.mark();
         match net::connect_tcp_any(&addrs).await {
             Ok(stream) => Ok(Box::pin(stream)),
             Err(e) => Err(msg(format!("connect {server}:{server_port}: {e}"))),

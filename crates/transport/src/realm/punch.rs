@@ -141,14 +141,14 @@ pub(super) const PUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const PUNCH_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(super) async fn send_punch_packets(
-    socket: &tokio::net::UdpSocket,
+    socket: &dyn super::RealmDatagram,
     addresses: &[SocketAddr],
     packet_type: u8,
     metadata: &PunchMetadata,
 ) {
     for address in addresses {
         if let Ok(packet) = encode_punch_packet(packet_type, metadata) {
-            let _ = socket.send_to(&packet, address).await;
+            let _ = socket.send_packet(&packet, *address).await;
         }
     }
 }
@@ -156,7 +156,7 @@ pub(super) async fn send_punch_packets(
 /// Punch (client): hello every 100ms to all candidates for
 /// 10s; first valid hello/ack wins (hello gets an ack back).
 pub async fn punch(
-    socket: &tokio::net::UdpSocket,
+    socket: &dyn super::RealmDatagram,
     peer_addresses: &[SocketAddr],
     metadata: &PunchMetadata,
 ) -> Result<PunchResult, CoreError> {
@@ -177,7 +177,7 @@ pub async fn punch(
             next_send = now + PUNCH_INTERVAL;
         }
         let read_deadline = next_send.min(deadline);
-        match tokio::time::timeout_at(read_deadline, socket.recv_from(&mut buffer)).await {
+        match tokio::time::timeout_at(read_deadline, socket.read_packet(&mut buffer)).await {
             Ok(Ok((n, from))) => {
                 let Ok(packet_type) = decode_punch_packet(&buffer[..n], metadata) else {
                     continue;

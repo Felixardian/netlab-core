@@ -22,61 +22,128 @@ use std::time::{Duration, Instant};
 #[allow(unused_imports)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Desensitized member descriptor for diagnostics: protocol /
-/// flow / transport only, plus a short hash so the same member
-/// can be correlated across log lines without printing its
-/// name (node names, domains and addresses must not leak into
-/// exported logs).
-pub(crate) fn transport_name(transport: Option<&common::Transport>) -> String {
-    transport
-        .map(|t| {
-            format!("{t:?}")
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .next()
-                .unwrap_or("tcp")
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_else(|| "tcp".to_string())
+fn address_kind(host: &str) -> &'static str {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => "ipv4",
+        Ok(std::net::IpAddr::V6(_)) => "ipv6",
+        Err(_) if host.is_empty() => "unset",
+        Err(_) => "domain",
+    }
 }
 
+fn port_kind(port: u16) -> &'static str {
+    match port {
+        0 => "unset",
+        80 => "http-default",
+        443 => "https-default",
+        1..=1023 => "other-system",
+        1024..=49151 => "registered",
+        _ => "dynamic",
+    }
+}
+
+// Classify configured field shapes only. Do not log values or imply
+// that a syntactically plausible key or short ID authenticated.
+fn reality_shape(tls: Option<&TlsOptions>) -> String {
+    let Some(tls) = tls else {
+        return "reality=false".into();
+    };
+    let Some(r) = tls.reality.as_ref().filter(|r| r.enabled) else {
+        return "reality=false".into();
+    };
+    let name = address_kind(tls.server_name.as_deref().unwrap_or_default());
+    let fingerprint = match tls.utls.as_ref().filter(|u| u.enabled) {
+        None => "off",
+        Some(u) if u.fingerprint.is_empty() => "default",
+        Some(_) => "configured",
+    };
+    let key = if r.public_key.is_empty() {
+        "empty"
+    } else if r.public_key.len() == 43
+        && r.public_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        "raw-url-shape"
+    } else {
+        "other"
+    };
+    let id = match r.short_id.len() {
+        0 => "empty",
+        n if n <= 16 && n % 2 == 0 && r.short_id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            if n == 16 {
+                "full-hex"
+            } else {
+                "short-hex"
+            }
+        }
+        _ => "other",
+    };
+    format!("reality=true name_kind={name} utls_kind={fingerprint} key_kind={key} sid_kind={id}")
+}
+
+/// Only fixed categories and the existing member correlation hash.
+/// Never format an outbound, a transport, or an arbitrary flow as text.
 pub fn member_descriptor(manager: &GroupManager, member: &str) -> String {
-    let leaf = manager
-        .resolve_group(member, 0)
-        .unwrap_or_else(|_| member.to_string());
+    // Do not select a group a second time for a log message.
+    // probe_once passes its already-selected leaf to this helper.
+    let leaf = member;
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in leaf.bytes() {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    let kind = manager.host().kind_clone(&leaf);
-    let descriptor = match &kind {
+    let kind = manager.host().kind_clone(leaf);
+    let mut descriptor = match &kind {
         Some(OutboundKind::Vless {
             flow,
             transport,
             tls,
             ..
-        }) => format!(
-            "vless flow={} transport={} reality={}",
-            flow.as_deref().unwrap_or("none"),
-            transport_name(transport.as_ref()),
-            tls.as_ref()
-                .is_some_and(|t| t.reality.as_ref().is_some_and(|r| r.enabled))
-        ),
-        Some(OutboundKind::AnyTls { .. }) => "anytls".to_string(),
-        Some(OutboundKind::Hysteria2 { .. }) => "hysteria2".to_string(),
+        }) => {
+            let flow = match flow.as_deref() {
+                Some("xtls-rprx-vision") => "xtls-rprx-vision",
+                None | Some("") => "none",
+                _ => "other",
+            };
+            format!(
+                "vless flow={flow} transport={} {}",
+                transport
+                    .as_ref()
+                    .map_or("tcp", common::Transport::type_name),
+                reality_shape(tls.as_ref())
+            )
+        }
         Some(OutboundKind::Vmess { transport, .. }) => {
-            format!("vmess transport={}", transport_name(transport.as_ref()))
+            format!(
+                "vmess transport={}",
+                transport
+                    .as_ref()
+                    .map_or("tcp", common::Transport::type_name)
+            )
         }
-        Some(other) => {
-            let debug = format!("{other:?}");
-            debug
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .next()
-                .unwrap_or("unknown")
-                .to_ascii_lowercase()
-        }
+        Some(OutboundKind::AnyTls { tls, .. }) => format!("anytls {}", reality_shape(tls.as_ref())),
+        Some(other) => other.type_name().to_string(),
         None => "unknown".to_string(),
     };
+    if let Some(kind) = &kind {
+        if let Some((server, port)) = kind.server_endpoint() {
+            // Report the named hop's type, never reselect a load balancer
+            // for logging. This is the configured address, not a DNS answer.
+            let via = kind.detour().map_or("none", |tag| {
+                manager
+                    .host()
+                    .kind_clone(tag)
+                    .as_ref()
+                    .map_or("unknown", OutboundKind::type_name)
+            });
+            descriptor.push_str(&format!(
+                " addr_kind={} port_kind={} via_kind={via}",
+                address_kind(server),
+                port_kind(port)
+            ));
+        }
+    }
     format!("{descriptor} member#{:08x}", hash & 0xffff_ffff)
 }
 
@@ -273,6 +340,8 @@ pub(crate) fn validate_probe_response(buf: &[u8]) -> Result<bool, CoreError> {
 /// attempt was cancelled by the budget timeout.
 #[derive(Default, Clone)]
 pub(crate) struct ProbeMarks {
+    pub progress: common::dialer::DialProgress,
+    pub budget_ms: u128,
     pub dial_ms: Option<u128>,
     pub tls_ms: Option<u128>,
     pub head_write_ms: Option<u128>,
@@ -299,7 +368,7 @@ impl ProbeMarks {
     pub fn summary(&self) -> String {
         let ms = |v: Option<u128>| v.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
         format!(
-            "marks conn={} terminal={} dial_ms={} tls_ms={} head_write_ms={} head_write_done_at_ms={} head_read_first_byte_at_ms={} head_read_ms={} req_bytes={} resp_bytes={} alpn={} cancelled={}",
+            "marks conn={} terminal={} dial_ms={} tls_ms={} head_write_ms={} head_write_done_at_ms={} head_read_first_byte_at_ms={} head_read_ms={} req_bytes={} resp_bytes={} alpn={} cancelled={} dial_stage={} budget_ms={}",
             self.conn_id,
             self.terminal_phase.unwrap_or("-"),
             ms(self.dial_ms),
@@ -311,7 +380,9 @@ impl ProbeMarks {
             self.req_bytes,
             self.resp_bytes,
             self.alpn.as_deref().unwrap_or("-"),
-            self.cancelled
+            self.cancelled,
+            self.progress.label(),
+            self.budget_ms
         )
     }
 }
@@ -969,7 +1040,7 @@ impl GroupManager {
                                         );
                                         manager.log_tagged(
                                             common::LogLevel::Warn,
-                                            &manager.host().outbound_log_tag(&member),
+                                            "outbound/urltest",
                                             format!("urltest probe failed {descriptor} {summary}"),
                                         );
                                         (
@@ -1272,7 +1343,7 @@ impl GroupManager {
     /// Log this attempt's own Vision splice sequence (the
     /// Arc captured from its dial, not a tag-keyed map that
     /// a concurrent probe/retry of the same member could
-    /// have overwritten). No-op for non-Vision members.
+    /// have overwritten). Other protocols get only the general marks.
     pub(crate) fn log_probe_vision_diag(
         &self,
         member: &str,
@@ -1289,7 +1360,7 @@ impl GroupManager {
             .unwrap_or_default();
         self.log_tagged(
             common::LogLevel::Warn,
-            &self.host().outbound_log_tag(member),
+            "outbound/urltest",
             format!(
                 "urltest probe diag {} attempt={attempt} {summary} {} {vision}",
                 member_descriptor(self, member),
@@ -1326,11 +1397,9 @@ impl GroupManager {
         let parsed = parse_probe_url(url)?;
         let leaf = self.resolve_group(member, 0)?;
         if member_multiplex_enabled(self, member, &leaf) {
-            self.probe_once(member, &leaf, &parsed, deadline, "warmup")
-                .await?;
+            self.probe_once(&leaf, &parsed, deadline, "warmup").await?;
         }
-        self.probe_once(member, &leaf, &parsed, deadline, "measured")
-            .await
+        self.probe_once(&leaf, &parsed, deadline, "measured").await
     }
 
     /// GET `url` through the outbound/group `member`
@@ -1400,7 +1469,6 @@ impl GroupManager {
     /// Go's deferred conn Close after the body close).
     pub(crate) async fn probe_once(
         self: &Arc<Self>,
-        member: &str,
         leaf: &str,
         parsed: &ProbeUrl,
         deadline: Instant,
@@ -1426,7 +1494,12 @@ impl GroupManager {
         let capture = common::vision_splice_capture();
         let probe_capture = capture.clone();
         static PROBE_CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let progress = common::dialer::DialProgress::default();
         let marks = Arc::new(Mutex::new(ProbeMarks {
+            progress: progress.clone(),
+            budget_ms: deadline
+                .saturating_duration_since(attempt_start)
+                .as_millis(),
             conn_id: PROBE_CONN_SEQ.fetch_add(1, Ordering::SeqCst),
             ..Default::default()
         }));
@@ -1435,7 +1508,11 @@ impl GroupManager {
         let probe = async {
             let stream = common::with_vision_splice_capture(
                 probe_capture,
-                self.host().dial_leaf(&leaf_owned, &target),
+                progress.scope(async {
+                    let stream = self.host().dial_leaf(&leaf_owned, &target).await?;
+                    common::dialer::DialStage::Ready.mark();
+                    Ok::<_, CoreError>(stream)
+                }),
             )
             .await
             .map_err(|e| msg(format!("dial: {e}")));
@@ -1590,7 +1667,7 @@ impl GroupManager {
             Ok(Some(Err(error))) => {
                 marks.lock().unwrap().terminal_phase = Some(*phase.lock().unwrap());
                 let summary = probe_error_summary(&error.to_string());
-                self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
+                self.log_probe_vision_diag(leaf, attempt, &summary, &capture, &marks);
                 return Err(error);
             }
             _ => {
@@ -1600,7 +1677,7 @@ impl GroupManager {
                     m.terminal_phase = Some(*phase.lock().unwrap());
                 }
                 let summary = format!("phase={} class=timeout", phase.lock().unwrap());
-                self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
+                self.log_probe_vision_diag(leaf, attempt, &summary, &capture, &marks);
                 return Err(msg(format!(
                     "{}: urltest probe timeout",
                     phase.lock().unwrap()
@@ -1615,24 +1692,20 @@ impl GroupManager {
             .as_ref()
             .map(|splice| splice.diag_summary())
             .unwrap_or_default();
-        self.log_tagged_lazy(
-            common::LogLevel::Debug,
-            &self.host().outbound_log_tag(member),
-            || {
-                format!(
-                    "urltest probe diag {} attempt={attempt} phase=done class=ok {} {vision}",
-                    member_descriptor(self, member),
-                    marks.lock().unwrap().summary()
-                )
-            },
-        );
+        self.log_tagged_lazy(common::LogLevel::Debug, "outbound/urltest", || {
+            format!(
+                "urltest probe diag {} attempt={attempt} phase=done class=ok {} {vision}",
+                member_descriptor(self, leaf),
+                marks.lock().unwrap().summary()
+            )
+        });
         if total_ms >= 500 {
             self.log_tagged(
                 common::LogLevel::Info,
-                &self.host().outbound_log_tag(member),
+                "outbound/urltest",
                 format!(
                     "urltest probe slow {} attempt={attempt} delay {total_ms}ms (dial {dial_ms}ms, tls {tls_ms}ms, head {}ms)",
-                    member_descriptor(self, member),
+                    member_descriptor(self, leaf),
                     total_ms.saturating_sub(dial_ms + tls_ms)
                 ),
             );
@@ -1824,5 +1897,47 @@ mod probe_diag_tests {
             Some(Duration::from_secs(3))
         );
         assert_eq!(probe_budget(Some(now), now), None);
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    #[test]
+    fn batch98_reality_shape_has_no_configured_values() {
+        let tls = TlsOptions {
+            enabled: true,
+            server_name: Some("private.invalid".into()),
+            reality: Some(common::RealityOptions {
+                enabled: true,
+                public_key: "<placeholder>".into(),
+                short_id: "<placeholder>".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            reality_shape(Some(&tls)),
+            "reality=true name_kind=domain utls_kind=off key_kind=other sid_kind=other"
+        );
+        assert_eq!(port_kind(443), "https-default");
+        assert_eq!(address_kind("::1"), "ipv6");
+    }
+
+    #[tokio::test]
+    async fn batch98_dial_marks_are_isolated() {
+        let left = common::dialer::DialProgress::default();
+        let right = common::dialer::DialProgress::default();
+        tokio::join!(
+            left.scope(async {
+                common::dialer::DialStage::ConnectResponse.mark();
+                tokio::task::yield_now().await;
+            }),
+            right.scope(async {
+                common::dialer::DialStage::Ready.mark();
+            })
+        );
+        assert_eq!(left.label(), "connect-response");
+        assert_eq!(right.label(), "ready");
     }
 }

@@ -1494,11 +1494,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let (read, write) = stream.into_split();
-            let transport = IkeTransport::Tcp {
-                read: Mutex::new(read),
-                write: Mutex::new(write),
-            };
+            let transport = client::tcp_transport(Box::pin(stream));
             let mut buf = vec![0u8; 4096];
             let (n, _) = transport.recv(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"\0\0\0\0ike-bytes");

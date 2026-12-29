@@ -25,6 +25,63 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+/// One packet association from discovery through the winning punch.
+/// A relay must support multiple destinations and return real source addresses.
+pub trait RealmDatagram: Send + Sync {
+    fn send_packet<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        addr: SocketAddr,
+    ) -> common::BoxFuture<'a, Result<(), CoreError>>;
+    fn read_packet<'a>(
+        &'a self,
+        bytes: &'a mut [u8],
+    ) -> common::BoxFuture<'a, Result<(usize, SocketAddr), CoreError>>;
+}
+
+impl RealmDatagram for tokio::net::UdpSocket {
+    fn send_packet<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        addr: SocketAddr,
+    ) -> common::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.send_to(bytes, addr).await?;
+            Ok(())
+        })
+    }
+    fn read_packet<'a>(
+        &'a self,
+        bytes: &'a mut [u8],
+    ) -> common::BoxFuture<'a, Result<(usize, SocketAddr), CoreError>> {
+        Box::pin(async move { Ok(self.recv_from(bytes).await?) })
+    }
+}
+
+impl RealmDatagram for common::PacketConn {
+    fn send_packet<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        addr: SocketAddr,
+    ) -> common::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.send_to(bytes, &addr.into()).await })
+    }
+    fn read_packet<'a>(
+        &'a self,
+        bytes: &'a mut [u8],
+    ) -> common::BoxFuture<'a, Result<(usize, SocketAddr), CoreError>> {
+        Box::pin(async move {
+            let (peer, data) = self.recv_from().await?;
+            let ip = peer
+                .ip()
+                .ok_or_else(|| msg("realm: packet relay must return IP sources"))?;
+            let n = data.len().min(bytes.len());
+            bytes[..n].copy_from_slice(&data[..n]);
+            Ok((n, SocketAddr::new(ip, peer.port)))
+        })
+    }
+}
+
 mod punch;
 #[allow(unused_imports)]
 pub use punch::*;

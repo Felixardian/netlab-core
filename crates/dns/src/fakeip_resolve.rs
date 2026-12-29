@@ -331,7 +331,7 @@ impl DnsRouter {
         .await
     }
 
-    /// Explicit lookup for a detoured TCP proxy. Pass the configured
+    /// Explicit lookup for a detoured proxy server. Pass the configured
     /// timeout into each query so it can override a shorter DNS default.
     pub async fn resolve_detour_server(
         self: &Arc<Self>,

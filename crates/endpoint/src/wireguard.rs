@@ -496,20 +496,14 @@ pub async fn start_endpoint(
             // background re-resolution fills the endpoint in
             // (official bind update re-resolves domain peers).
             domain_peers.push((index, peer.address.clone(), peer.port));
-            let resolver = options.domain_resolver.as_ref();
             let ips = engine
-                .resolve_domain(
-                    &peer.address,
-                    resolver.and_then(|r| r.server_tag()),
-                    resolver.and_then(|r| r.strategy.as_deref()),
-                    &tag,
-                    false,
-                )
+                .resolve_server(&peer.address, options.domain_resolver.as_ref(), &tag)
                 .await
                 .unwrap_or_default();
             (
                 ips.first().map(|ip| SocketAddr::new(*ip, peer.port)),
-                Some(UdpAddr::new(peer.address.clone(), peer.port)),
+                ips.first()
+                    .map(|ip| UdpAddr::new(ip.to_string(), peer.port)),
             )
         };
         peers.push(Peer {
@@ -592,13 +586,7 @@ pub async fn start_endpoint(
                 loop {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     let ips = engine
-                        .resolve_domain(
-                            &address,
-                            resolver.as_ref().and_then(|r| r.server_tag()),
-                            resolver.as_ref().and_then(|r| r.strategy.as_deref()),
-                            &tag,
-                            false,
-                        )
+                        .resolve_server(&address, resolver.as_ref(), &tag)
                         .await
                         .unwrap_or_default();
                     if let Some(ip) = ips.first() {

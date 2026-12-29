@@ -5,6 +5,29 @@
 use super::*;
 
 impl Engine {
+    async fn dial_routed_leaf(
+        self: &Arc<Self>,
+        leaf: &str,
+        target: &Target,
+    ) -> Result<BoxStream, CoreError> {
+        if !self.kind_clone(leaf).is_some_and(|k| k.detour().is_some()) {
+            return self.dial_leaf(leaf, target, 0).await;
+        }
+        let progress = common::dialer::DialProgress::default();
+        let result = progress.scope(self.dial_leaf(leaf, target, 0)).await;
+        match &result {
+            Ok(_) => self.log_tagged_lazy(common::LogLevel::Debug, "outbound/detour", || {
+                "detour dial_stage=ready".to_string()
+            }),
+            Err(_) => self.log_tagged(
+                common::LogLevel::Warn,
+                "outbound/detour",
+                format!("detour dial_stage={}", progress.label()),
+            ),
+        }
+        result
+    }
+
     /// Dial `target` through the routed outbound. `via` forces a leaf tag
     /// (used for detour chains).
     pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
@@ -210,7 +233,7 @@ impl Engine {
                     },
                     tls::tls::with_route_tls_fragment(
                         route_tls.clone(),
-                        Box::pin(self.dial_leaf(&leaf, target, 0)),
+                        Box::pin(self.dial_routed_leaf(&leaf, target)),
                     ),
                 )
                 .await
@@ -280,7 +303,7 @@ impl Engine {
             },
             tls::tls::with_route_tls_fragment(
                 route_tls.clone(),
-                Box::pin(self.dial_leaf(leaf, target, 0)),
+                Box::pin(self.dial_routed_leaf(leaf, target)),
             ),
         )
         .await

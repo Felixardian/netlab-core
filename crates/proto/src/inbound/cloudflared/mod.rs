@@ -61,13 +61,8 @@
 //!   JWT validation are NOT implemented; a config using
 //!   them logs a warning naming each unsupported field
 //!   when applied (Access JWTs are not validated).
-//! - UDP origin sessions dial directly; a tunnel_dialer
-//!   detour cannot carry them (registration fails with an
-//!   explicit error). ICMP datagrams are dropped with a
-//!   log line. HTTP/2 mode carries no UDP (upstream too).
-//! - control_dialer detour + protocol quic is rejected at
-//!   startup (a TCP detour stream cannot carry QUIC);
-//!   protocol auto with a control detour uses HTTP/2.
+//! - Control QUIC and UDP origin sessions use UDP-capable detours.
+//!   HTTP/2 mode carries no UDP. ICMP datagrams are dropped with a log line.
 //! - No inbound shutdown hook exists in the engine, so
 //!   unregisterConnection/grace_period drain only happen
 //!   on process exit (same deviation as hysteria2 realm).
@@ -135,13 +130,7 @@ enum EdgeProtocol {
 /// is implementable. Called by the engine before spawning
 /// so a bad token fails startup explicitly.
 pub fn validate(options: &CloudflaredOptions) -> Result<Credentials, CoreError> {
-    let credentials = parse_token(&options.token)?;
-    if options.protocol == "quic" && options.control_dialer.detour.is_some() {
-        return Err(msg(
-            "cloudflared inbound: protocol quic with a control_dialer detour is unimplemented (a TCP detour stream cannot carry QUIC); use protocol http2 or auto",
-        ));
-    }
-    Ok(credentials)
+    parse_token(&options.token)
 }
 
 /// Run the tunnel until the task is dropped. Spawns
@@ -225,10 +214,10 @@ async fn run_ha_connection(shared: Arc<Shared>, conn_index: u8) {
             "quic" => EdgeProtocol::Quic,
             "http2" | "h2mux" => EdgeProtocol::Http2,
             // auto: QUIC first, HTTP/2 fallback after 3
-            // consecutive QUIC failures (or immediately when
-            // a control detour forces TCP).
+            // consecutive QUIC failures, including a TCP-only
+            // detour that cannot open a packet connection.
             _ => {
-                if shared.options.control_dialer.detour.is_some() || quic_failures >= 3 {
+                if quic_failures >= 3 {
                     EdgeProtocol::Http2
                 } else {
                     EdgeProtocol::Quic
@@ -773,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_quic_with_control_detour() {
+    fn validate_defers_quic_detour_capability_to_packet_open() {
         let mut options = CloudflaredOptions {
             token: test_token(),
             protocol: "quic".into(),
@@ -781,7 +770,7 @@ mod tests {
         };
         assert!(validate(&options).is_ok());
         options.control_dialer.detour = Some("proxy".into());
-        assert!(validate(&options).is_err());
+        assert!(validate(&options).is_ok());
         options.protocol = "auto".into();
         assert!(validate(&options).is_ok());
     }

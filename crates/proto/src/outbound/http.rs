@@ -3,6 +3,7 @@
 //! layout batch 3, pure move).
 
 use super::prefixed::{fast_open_stream, PrefixedStream};
+use common::dialer::DialStage;
 use common::msg;
 use common::BoxStream;
 use common::CoreError;
@@ -36,68 +37,156 @@ const H2_BRIDGE_DUPLEX: usize = 256 * 1024;
 const H2_READER_CHUNK: usize = 16 * 1024;
 const H2_READER_QUEUE_CHUNKS: usize = 32;
 
-/// HTTP/1 CONNECT (transport/http/client.go connect).
-pub async fn http_connect_dial(
-    mut stream: BoxStream,
-    params: &HttpParams<'_>,
-    target: &Target,
-) -> Result<BoxStream, CoreError> {
+// Go canonicalizes names on Header.Add and writes metadata separately
+// from the sorted header set. Keep the order of repeated values.
+fn connect_request(params: &HttpParams<'_>, target: &Target) -> Result<String, CoreError> {
+    use std::fmt::Write;
     let destination = if target.host.contains(':') && !target.host.starts_with('[') {
         format!("[{}]:{}", target.host, target.port)
     } else {
         format!("{}:{}", target.host, target.port)
     };
+    // transport/http/client.go connect: if Host is the very FQDN
+    // being dialed, Go uses the full destination (including its port).
+    // A different Host remains an explicit HTTP/1 override.
     let host_header = params
         .headers
         .iter()
-        .find(|(k, v)| k.eq_ignore_ascii_case("host") && !v.is_empty())
-        .map(|(_, v)| v.clone());
-    // Path is a verbatim suffix on the CONNECT request line
-    // (e.g. "@gw.example.com" camouflage suffix, SBR extension
-    // usage); no slash is inserted.
-    let request_target = format!("{destination}{}", params.path);
-    let mut request = format!("CONNECT {request_target} HTTP/1.1\r\n");
-    // Go http.Request.Write emits Host first; a configured Host
-    // header replaces the destination authority. del_host (SBR
-    // extension) omits the Host header entirely.
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str())
+        .filter(|value| {
+            !value.is_empty() && (*value != target.host || common::is_ip(&target.host))
+        });
+    // An ordinary configured path is the request URI (Go URLSetPath).
+    // Preserve SBR's del_host and @suffix request shaping.
+    let uri = if params.path.is_empty() || params.del_host || params.path.starts_with('@') {
+        format!("{destination}{}", params.path)
+    } else {
+        let mut path = String::new();
+        for (index, byte) in params.path.bytes().enumerate() {
+            if byte == b'%'
+                && !params
+                    .path
+                    .as_bytes()
+                    .get(index + 1..index + 3)
+                    .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+            {
+                return Err(msg("invalid CONNECT path escape"));
+            }
+            if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,/:;=@[]%".contains(&byte) {
+                path.push(char::from(byte));
+            } else {
+                write!(path, "%{byte:02X}").unwrap();
+            }
+        }
+        path
+    };
+    let host = host_header.unwrap_or(&destination);
+    if uri
+        .bytes()
+        .chain(host.bytes())
+        .any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(msg("invalid CONNECT authority or path"));
+    }
+    let mut request = format!("CONNECT {uri} HTTP/1.1\r\n");
     if !params.del_host {
-        request.push_str(&format!(
-            "Host: {}\r\n",
-            host_header.as_deref().unwrap_or(&destination)
-        ));
+        write!(request, "Host: {host}\r\n").unwrap();
     }
-    request.push_str("Proxy-Connection: Keep-Alive\r\n");
-    if !params.username.is_empty() {
-        let credentials = format!("{}:{}", params.username, params.password);
-        request.push_str(&format!(
-            "Proxy-Authorization: Basic {}\r\n",
-            base64_encode(credentials.as_bytes())
-        ));
-    }
+    let mut headers = std::collections::BTreeMap::<String, Vec<String>>::new();
     for (name, value) in params.headers {
-        if name.eq_ignore_ascii_case("host") {
+        if ["host", "content-length", "transfer-encoding", "trailer"]
+            .iter()
+            .any(|field| name.eq_ignore_ascii_case(field))
+        {
             continue;
         }
-        request.push_str(&format!("{name}: {value}\r\n"));
+        if http::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(msg("invalid CONNECT header name"));
+        }
+        let canonical = name.to_ascii_lowercase();
+        let mut first = true;
+        let canonical: String = canonical
+            .chars()
+            .map(|c| {
+                let out = if first { c.to_ascii_uppercase() } else { c };
+                first = c == '-';
+                out
+            })
+            .collect();
+        let clean = value.replace(['\r', '\n'], " ");
+        headers
+            .entry(canonical)
+            .or_default()
+            .push(clean.trim_matches([' ', '\t']).to_owned());
+    }
+    if let Some(agent) = headers
+        .remove("User-Agent")
+        .and_then(|v| v.into_iter().next())
+        .filter(|s| !s.is_empty())
+    {
+        write!(request, "User-Agent: {agent}\r\n").unwrap();
+    }
+    headers
+        .entry("Proxy-Connection".to_owned())
+        .or_insert_with(|| vec!["Keep-Alive".into()]);
+    if !params.username.is_empty() {
+        let credentials = format!("{}:{}", params.username, params.password);
+        headers.insert(
+            "Proxy-Authorization".into(),
+            vec![format!("Basic {}", base64_encode(credentials.as_bytes()))],
+        );
+    }
+    for (name, values) in headers {
+        for value in values {
+            write!(request, "{name}: {value}\r\n").unwrap();
+        }
     }
     request.push_str("\r\n");
+    Ok(request)
+}
+
+/// Compatibility entry for existing direct users of the low-level
+/// helper, which historically consumed informational responses.
+pub async fn http_connect_dial(
+    stream: BoxStream,
+    params: &HttpParams<'_>,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    connect_http1(stream, params, target, true).await
+}
+
+// The configured outbound calls ReadResponse once, exactly as in
+// transport/http/client.go. Only a 200 can switch to the tunnel.
+async fn connect_http1(
+    mut stream: BoxStream,
+    params: &HttpParams<'_>,
+    target: &Target,
+    skip_interim: bool,
+) -> Result<BoxStream, CoreError> {
+    let request = connect_request(params, target)?;
     // Official dial ctx carries constant.TCPTimeout (15s): a
     // proxy that accepts TCP but never answers CONNECT must
     // fail the dial instead of hanging it forever.
     let deadline = tokio::time::Instant::now() + HTTP_DIAL_TIMEOUT;
-    tokio::time::timeout_at(deadline, stream.write_all(request.as_bytes()))
-        .await
-        .map_err(|_| msg("write request: timeout"))?
-        .map_err(|e| msg(format!("write request: {e}")))?;
-    // Skip informational 1xx heads (100/103) like Go
-    // http.ReadResponse; 101 is not a valid CONNECT reply.
+    DialStage::ConnectWrite.mark();
+    tokio::time::timeout_at(deadline, async {
+        stream.write_all(request.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| msg("write request: timeout"))?
+    .map_err(|e| msg(format!("write request: {e}")))?;
+    // Retain the existing interim-response extension. 101 is
+    // not a successful CONNECT reply.
+    DialStage::ConnectResponse.mark();
     let mut buf: Vec<u8> = Vec::new();
     let status_code = loop {
         let (status, _headers) =
             tokio::time::timeout_at(deadline, read_http1_head(&mut stream, &mut buf))
                 .await
                 .map_err(|_| msg("read response: timeout"))??;
-        if (100..200).contains(&status) && status != 101 {
+        if skip_interim && (100..200).contains(&status) && status != 101 {
             continue;
         }
         break status;
@@ -683,7 +772,7 @@ impl HttpClient {
             headers: &self.params.headers,
         };
         match kind {
-            HttpOpenKind::Tcp(target) => http_connect_dial(stream, &params, target).await,
+            HttpOpenKind::Tcp(target) => connect_http1(stream, &params, target, false).await,
             HttpOpenKind::Udp(dst) => {
                 // tunnel_client.go: GET upgrade request.
                 let path = connect_udp_path(dst);
@@ -790,15 +879,24 @@ where
     S: tokio::io::AsyncRead + Unpin,
 {
     let mut chunk = [0u8; 4096];
+    // net/textproto reads individual lines. A final LF line followed
+    // by a CRLF empty line is complete too. Waiting for another byte
+    // deadlocks against a proxy already waiting for our ClientHello.
+    // Inspect each new byte once, including split terminators, and
+    // keep any coalesced tunnel bytes out of the head budget.
+    const MAX_HEAD: usize = 64 * 1024;
+    let mut scanned = 0;
     let header_end = loop {
-        let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
-        let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2);
-        if let Some(end) = [crlf, lf].into_iter().flatten().min() {
-            break end;
+        let limit = buf.len().min(MAX_HEAD);
+        if let Some(last) = (scanned..limit).find(|&i| {
+            buf[i] == b'\n' && (buf[..i].ends_with(b"\n") || buf[..i].ends_with(b"\n\r"))
+        }) {
+            break last + 1;
         }
-        if buf.len() > 64 * 1024 {
+        if limit == MAX_HEAD {
             return Err(msg("read response: headers too large"));
         }
+        scanned = limit;
         let n = stream
             .read(&mut chunk)
             .await
@@ -811,23 +909,46 @@ where
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     buf.drain(..header_end);
     let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or_default().to_string();
-    if !status_line.starts_with("HTTP/") {
-        return Err(msg(format!(
-            "read response: invalid status line: {status_line}"
-        )));
+    let (version, rest) = lines
+        .next()
+        .and_then(|line| line.split_once(' '))
+        .ok_or_else(|| msg("read response: invalid status line"))?;
+    let code = rest
+        .trim_start_matches(' ')
+        .split(' ')
+        .next()
+        .unwrap_or_default();
+    if !matches!(
+        version.as_bytes(),
+        [b'H', b'T', b'T', b'P', b'/', b'0'..=b'9', b'.', b'0'..=b'9']
+    ) || code.len() != 3
+        || !code.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(msg("read response: invalid status line"));
     }
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| msg(format!("read response: invalid status line: {status_line}")))?;
-    let headers = lines
-        .filter_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            Some((name.trim().to_string(), value.trim().to_string()))
-        })
-        .collect();
+    let status = code
+        .parse::<u16>()
+        .map_err(|_| msg("read response: invalid status code"))?;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines.take_while(|l| !l.is_empty()) {
+        if line.starts_with([' ', '\t']) {
+            let (_, value) = headers
+                .last_mut()
+                .ok_or_else(|| msg("read response: invalid continuation"))?;
+            value.push(' ');
+            value.push_str(line.trim());
+            continue;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| msg("read response: invalid header"))?;
+        if http::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+            || http::HeaderValue::from_str(value).is_err()
+        {
+            return Err(msg("read response: invalid header"));
+        }
+        headers.push((name.to_owned(), value.trim().to_owned()));
+    }
     Ok((status, headers))
 }
 
@@ -1018,5 +1139,103 @@ impl adapter::PacketConnection for CapsulePacketConn {
                 buf.extend_from_slice(&chunk[..n]);
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch98_split_connect_keeps_tunnel_prefix_and_rejects_bad_heads() {
+        for wire in [
+            b"HTTP/1.1 200 OK\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-A: b\n\r\n",
+        ] {
+            for split in 0..=wire.len() {
+                let mut pre = wire[..split].to_vec();
+                let rest = [&wire[split..], b"app\n\n"].concat();
+                let mut input = rest.as_slice();
+                assert_eq!(read_http1_head(&mut input, &mut pre).await.unwrap().0, 200);
+                pre.extend_from_slice(input);
+                assert_eq!(pre, b"app\n\n");
+            }
+        }
+        for bad in [
+            "HTTP/1.1 0200 OK\r\n\r\n",
+            "HTTP/1.1 200 OK\nbad\n\r\n",
+            "HTTP/1.1 200 OK\n",
+        ] {
+            assert!(read_http1_head(&mut bad.as_bytes(), &mut Vec::new())
+                .await
+                .is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod connect_wire_tests {
+    use super::*;
+
+    #[test]
+    fn batch98_authority_and_headers_match_configured_http1() {
+        let headers = [
+            ("Host".into(), "hop.invalid".into()),
+            ("x-test".into(), "first".into()),
+            ("X-Test".into(), "last".into()),
+            ("proxy-connection".into(), "close".into()),
+        ];
+        let mut options = HttpParams {
+            username: "",
+            password: "",
+            path: "",
+            headers: &headers,
+            del_host: false,
+        };
+        let mut dst = Target {
+            host: "hop.invalid".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        let wire = connect_request(&options, &dst).unwrap();
+        assert_eq!(wire, "CONNECT hop.invalid:443 HTTP/1.1\r\nHost: hop.invalid:443\r\nProxy-Connection: close\r\nX-Test: first\r\nX-Test: last\r\n\r\n");
+        options.headers = &[];
+        options.path = "/edge";
+        assert!(connect_request(&options, &dst)
+            .unwrap()
+            .starts_with("CONNECT /edge HTTP/1.1\r\n"));
+        options.path = "";
+        dst.host = "::1".into();
+        assert!(connect_request(&options, &dst)
+            .unwrap()
+            .starts_with("CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n"));
+    }
+
+    #[tokio::test]
+    async fn batch98_configured_connect_reads_exactly_one_response() {
+        let dst = Target {
+            host: "hop.invalid".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        let options = HttpParams {
+            username: "",
+            password: "",
+            path: "",
+            headers: &[],
+            del_host: false,
+        };
+        let (stream, mut proxy) = tokio::io::duplex(1024);
+        proxy
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(connect_http1(Box::pin(stream), &options, &dst, false)
+            .await
+            .is_err());
     }
 }
