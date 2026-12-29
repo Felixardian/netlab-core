@@ -630,6 +630,19 @@ impl Engine {
         {
             if let (Some(src_ip), Some(src_port)) = (target.meta.source_ip, target.meta.source_port)
             {
+                // Platform owner callbacks identify an existing socket. A
+                // hostname would make Android's InetSocketAddress(String, int)
+                // do a blocking system lookup on the engine worker. Keep all
+                // inherited metadata, but skip owner lookup for synthetic tuples.
+                if (self.platform_host.load(Ordering::Relaxed)
+                    || target.meta.preferred_by_dns_context)
+                    && (src_port == 0
+                        || target.port == 0
+                        || !matches!(target.network.as_str(), "tcp" | "udp")
+                        || target.host.parse::<IpAddr>().is_err())
+                {
+                    return target;
+                }
                 let known_addrs: Vec<IpAddr> = target
                     .meta
                     .interface_addresses
