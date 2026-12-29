@@ -1,5 +1,5 @@
 use super::{fatal, usage_err};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -156,7 +156,7 @@ pub(super) fn cmd_generate(args: &[String]) -> ExitCode {
                 let bytes = random_bytes(32);
                 if let Ok(secret) = p256::SecretKey::from_slice(&bytes) {
                     let public = secret.public_key();
-                    let point = public.to_encoded_point(false);
+                    let point = public.to_sec1_point(false);
                     println!("PrivateKey: {}", b64_raw_url(&bytes));
                     println!("PublicKey: {}", b64_raw_url(point.as_bytes()));
                     return ExitCode::SUCCESS;

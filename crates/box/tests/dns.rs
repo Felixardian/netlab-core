@@ -1681,6 +1681,23 @@ async fn batch73_h2_server(
     Arc<Engine>,
     tokio::sync::mpsc::UnboundedReceiver<(usize, Message)>,
 ) {
+    let timeout = if group { "1800ms" } else { "600ms" };
+    let (engine, seen, _) = doh_test_server(group, timeout, 0).await;
+    (engine, seen)
+}
+
+async fn doh_test_server(
+    group: bool,
+    timeout: &str,
+    handshake_delay_ms: u64,
+) -> (
+    Arc<Engine>,
+    tokio::sync::mpsc::UnboundedReceiver<(usize, Message)>,
+    Arc<AtomicUsize>,
+) {
+    use std::time::Duration;
+    let connections = Arc::new(AtomicUsize::new(0));
+    let count = connections.clone();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -1701,9 +1718,13 @@ async fn batch73_h2_server(
     tokio::spawn(async move {
         for id in 1..=usize::MAX {
             let (stream, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
             let acceptor = acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
+                if handshake_delay_ms != 0 {
+                    tokio::time::sleep(Duration::from_millis(handshake_delay_ms)).await;
+                }
                 let tls = acceptor.accept(stream).await.unwrap();
                 assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
                 let mut conn = h2::server::handshake(tls).await.unwrap();
@@ -1711,7 +1732,15 @@ async fn batch73_h2_server(
                 while let Some(Ok((req, mut reply))) = conn.accept().await {
                     let mut body = req.into_body();
                     let mut data = Vec::new();
-                    while let Some(chunk) = body.data().await {
+                    // HEADERS and DATA can arrive in separate TLS records.
+                    // Continue driving the connection while awaiting DATA.
+                    loop {
+                        let part = tokio::select! {
+                            biased;
+                            part = body.data() => part,
+                            _ = std::future::poll_fn(|cx| conn.poll_closed(cx)) => return,
+                        };
+                        let Some(chunk) = part else { break };
                         let chunk = chunk.unwrap();
                         body.flow_control().release_capacity(chunk.len()).unwrap();
                         data.extend_from_slice(&chunk);
@@ -1722,6 +1751,48 @@ async fn batch73_h2_server(
                     if name == "stall.test" || (id == 1 && name.starts_with("blackhole")) {
                         held.push(reply);
                         continue;
+                    }
+                    match name {
+                        "http-error.test" => {
+                            reply
+                                .send_response(
+                                    http::Response::builder().status(503).body(()).unwrap(),
+                                    true,
+                                )
+                                .unwrap();
+                            continue;
+                        }
+                        "bad-dns.test" | "oversized.test" => {
+                            let length = if name == "bad-dns.test" {
+                                3
+                            } else {
+                                1024 * 1024 + 1
+                            };
+                            let mut stream =
+                                reply.send_response(http::Response::new(()), false).unwrap();
+                            stream
+                                .send_data(bytes::Bytes::from(vec![0; length]), true)
+                                .unwrap();
+                            continue;
+                        }
+                        "stream-error.test" => {
+                            reply.send_reset(h2::Reason::PROTOCOL_ERROR);
+                            continue;
+                        }
+                        "cancel.test" if id == 1 => {
+                            reply.send_reset(h2::Reason::CANCEL);
+                            continue;
+                        }
+                        "lost.test" if id == 1 => {
+                            conn.abrupt_shutdown(h2::Reason::INTERNAL_ERROR);
+                            let _ = std::future::poll_fn(|cx| conn.poll_closed(cx)).await;
+                            return;
+                        }
+                        "late.test" if id > 1 => {
+                            reply.send_reset(h2::Reason::CANCEL);
+                            continue;
+                        }
+                        _ => {}
                     }
                     let mut answer = query.response_to(0);
                     if name == "echo.test" {
@@ -1736,6 +1807,29 @@ async fn batch73_h2_server(
                     answer
                         .answers
                         .push(Record::a(name, 60, Ipv4Addr::LOCALHOST));
+                    let delay = match name {
+                        "slow-headers.test" => 1150,
+                        "long-headers.test" => 2200,
+                        "slow-body.test" | "late.test" => 1650,
+                        _ => 0,
+                    };
+                    if delay != 0 {
+                        let early_headers = name == "slow-body.test";
+                        tokio::spawn(async move {
+                            if !early_headers {
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                            }
+                            if let Ok(mut stream) =
+                                reply.send_response(http::Response::new(()), false)
+                            {
+                                if early_headers {
+                                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                                }
+                                let _ = stream.send_data(bytes::Bytes::from(answer.encode()), true);
+                            }
+                        });
+                        continue;
+                    }
                     if name == "sibling.test" {
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
@@ -1754,7 +1848,7 @@ async fn batch73_h2_server(
             });
         }
     });
-    let mut cfg = serde_json::json!({"dns":{"timeout":"600ms","servers":[
+    let mut cfg = serde_json::json!({"dns":{"timeout":timeout,"servers":[
         {"type":"https","tag":"one","server":"127.0.0.1","server_port":port,
             "tls":{"server_name":"localhost","certificate":[cert.cert.pem()]}},
         {"type":"https","tag":"two","server":"127.0.0.1","server_port":port,"domain_resolver":"boot",
@@ -1777,9 +1871,12 @@ async fn batch73_h2_server(
         cfg["outbounds"] = serde_json::json!([{"type":"direct","tag":"out"},
             {"type":"selector","tag":"selected","outbounds":["out"]}]);
         cfg["dns"]["final"] = serde_json::json!("dns-proxy");
-        cfg["dns"]["timeout"] = serde_json::json!("1800ms");
     }
-    (Engine::new(option::parse(&cfg.to_string()).unwrap()), rx)
+    (
+        Engine::new(option::parse(&cfg.to_string()).unwrap()),
+        rx,
+        connections,
+    )
 }
 
 #[tokio::test]
@@ -1981,4 +2078,173 @@ async fn batch73_h2_blackhole_eviction_keeps_active_sibling_alive() {
         assert_eq!(actual, id);
     }
     assert!(seen.try_recv().is_err(), "unexpected duplicate stream");
+}
+
+async fn batch76_answer(engine: &Arc<Engine>, name: &str) {
+    let reply = engine
+        .dns_exchange(&Message::query(76, name, TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(
+        (reply.id, reply.answers.len(), reply.rcode()),
+        (76, 1, 0),
+        "{name}"
+    );
+    assert_eq!(reply.questions[0].name, name);
+}
+
+#[tokio::test]
+async fn batch76_h2_slow_headers_and_body_keep_original_stream() {
+    let (engine, mut seen, count) = doh_test_server(false, "1800ms", 0).await;
+    for name in [
+        "prime.test",
+        "slow-headers.test",
+        "slow-body.test",
+        "follow.test",
+    ] {
+        batch76_answer(&engine, name).await;
+        let (id, q) = seen.try_recv().unwrap();
+        assert_eq!((id, q.questions[0].name.as_str()), (1, name));
+        assert!(seen.try_recv().is_err(), "replayed {name}");
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn batch76_h2_no_two_second_cap() {
+    let (engine, mut seen, count) = doh_test_server(false, "5s", 0).await;
+    for name in ["prime.test", "long-headers.test"] {
+        batch76_answer(&engine, name).await;
+        assert_eq!(seen.try_recv().unwrap().0, 1);
+        assert!(seen.try_recv().is_err());
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn batch76_h2_late_original_survives_failed_rescue() {
+    let (engine, mut seen, _) = doh_test_server(false, "1800ms", 0).await;
+    batch76_answer(&engine, "prime.test").await;
+    batch76_answer(&engine, "late.test").await;
+    assert_eq!(seen.try_recv().unwrap().0, 1);
+    assert_eq!(seen.try_recv().unwrap().0, 1);
+    assert!(seen.len() <= 1, "more than one recovery attempt");
+    assert_eq!(
+        engine
+            .dns_router()
+            .dns_state
+            .bounded_stats()
+            .doh_h2_in_flight,
+        0
+    );
+}
+
+#[tokio::test]
+async fn batch76_h2_stream_and_response_errors_never_poison_pool() {
+    let (engine, mut seen, count) = doh_test_server(false, "3s", 0).await;
+    batch76_answer(&engine, "prime.test").await;
+    assert_eq!(seen.try_recv().unwrap().0, 1);
+    for name in [
+        "http-error.test",
+        "stream-error.test",
+        "bad-dns.test",
+        "oversized.test",
+        "class.test",
+        "id.test",
+        "echo.test",
+    ] {
+        let error = doh_gate_query(&engine, name).await;
+        assert!(!error.contains("timeout"), "{name} {error}");
+        if name == "http-error.test" {
+            assert!(error.contains("503"));
+        }
+        if name == "oversized.test" {
+            assert!(error.contains("too large"));
+        }
+        let (id, q) = seen.try_recv().unwrap();
+        assert_eq!((id, q.questions[0].name.as_str()), (1, name));
+        assert!(seen.try_recv().is_err(), "unexpected replay of {name}");
+        let stats = engine.dns_router().dns_state.bounded_stats();
+        assert_eq!((stats.doh_h2_sessions, stats.doh_h2_in_flight), (1, 0));
+    }
+    batch76_answer(&engine, "follow.test").await;
+    assert_eq!(seen.try_recv().unwrap().0, 1);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn batch76_h2_reset_retry_does_not_displace_healthy_session() {
+    let (engine, mut seen) = batch73_h2_fixture().await;
+    for name in ["prime.test", "cancel.test", "follow.test"] {
+        batch76_answer(&engine, name).await;
+    }
+    assert_eq!(
+        std::iter::from_fn(|| seen.try_recv().ok())
+            .map(|v| v.0)
+            .collect::<Vec<_>>(),
+        [1, 1, 2, 1]
+    );
+}
+
+#[tokio::test]
+async fn batch76_h2_goaway_rotates_once() {
+    let (engine, mut seen) = batch73_h2_fixture().await;
+    for name in ["prime.test", "lost.test", "follow.test"] {
+        batch76_answer(&engine, name).await;
+    }
+    assert_eq!(
+        std::iter::from_fn(|| seen.try_recv().ok())
+            .map(|v| v.0)
+            .collect::<Vec<_>>(),
+        [1, 1, 2, 2]
+    );
+}
+
+#[tokio::test]
+async fn batch76_gate_slow_tls_burst_dials_once() {
+    let (engine, mut seen, count) = doh_test_server(false, "4s", 1200).await;
+    let mut burst = tokio::task::JoinSet::new();
+    for i in 0..12 {
+        let engine = engine.clone();
+        burst.spawn(async move { batch76_answer(&engine, &format!("burst{i}.test")).await });
+    }
+    while let Some(result) = burst.join_next().await {
+        result.unwrap();
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1, "overlapping TLS dials");
+    assert_eq!(seen.len(), 12);
+    while let Ok((id, _)) = seen.try_recv() {
+        assert_eq!(id, 1);
+    }
+    assert_eq!(engine.dns_router().dns_state.bounded_stats().doh_gates, 1);
+}
+
+#[tokio::test]
+async fn batch76_gate_handoff_closes_stalled_connect_before_next() {
+    use std::time::Duration;
+    let (engine, listener) = doh_gate_fixture().await;
+    let mut owner = Box::pin(doh_gate_query(&engine, "stuck.test"));
+    let mut first = tokio::select! {
+        stream = doh_gate_connect(&listener) => stream,
+        e = &mut owner => panic!("{e}"),
+    };
+    let mut follower = Box::pin(doh_gate_query(&engine, "queued.test"));
+    let mut second = tokio::select! {
+        stream = doh_gate_connect(&listener) => stream,
+        e = &mut follower => panic!("{e}"),
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(150), first.read_u8())
+            .await
+            .expect("first CONNECT was still live when the second began")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    second
+        .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(follower.await.contains("502"));
+    assert!(owner.await.contains("timeout"));
 }

@@ -366,13 +366,13 @@ pub(crate) mod tests {
 
     #[test]
     fn server_key_share_secp521r1_agrees() {
-        use p521::elliptic_curve::sec1::ToEncodedPoint;
+        use p521::elliptic_curve::sec1::ToSec1Point;
         let mut bytes = [7u8; 66];
         bytes[0] = 0;
         let client_secret = p521::SecretKey::from_slice(&bytes).unwrap();
         let client_share = client_secret
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         let (server_share, shared) = server_key_share(25, &client_share).unwrap();

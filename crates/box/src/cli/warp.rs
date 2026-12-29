@@ -13,7 +13,7 @@
 //! A stateless device is deleted again if generation fails
 //! after registration, so a failed run does not orphan it.
 
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::net::IpAddr;
@@ -1616,7 +1616,7 @@ fn generate_keypair(tunnel: TunnelType) -> Result<(String, String), String> {
         TunnelType::Masque => loop {
             let bytes = random_bytes(32);
             if let Ok(secret) = p256::SecretKey::from_slice(&bytes) {
-                let public = secret.public_key().to_encoded_point(false);
+                let public = secret.public_key().to_sec1_point(false);
                 let sec1 = encode_sec1_private_key(&bytes, public.as_bytes());
                 let spki = encode_spki_public_key(public.as_bytes());
                 return Ok((base64_encode(&sec1), base64_encode(&spki)));
@@ -1642,7 +1642,7 @@ fn derive_public_key(tunnel: TunnelType, private_key: &str) -> Result<String, St
                 parse_masque_private_scalar(private_key).ok_or("invalid MASQUE private key")?;
             let secret = p256::SecretKey::from_slice(&scalar)
                 .map_err(|_| "invalid MASQUE private key".to_string())?;
-            let public = secret.public_key().to_encoded_point(false);
+            let public = secret.public_key().to_sec1_point(false);
             Ok(base64_encode(&encode_spki_public_key(public.as_bytes())))
         }
     }

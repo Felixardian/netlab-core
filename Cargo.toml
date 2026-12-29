@@ -62,10 +62,10 @@ gotatun = { version = "0.11", default-features = false, features = ["aws-lc-rs"]
 russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa", "flate2"] }
 h2 = "0.4"
 idna = "1"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-p256 = { version = "0.13", features = ["ecdh"] }
-p384 = { version = "0.13", features = ["ecdh"] }
-p521 = { version = "0.13", features = ["ecdh"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+p256 = { version = "0.14", features = ["ecdh"] }
+p384 = { version = "0.14", features = ["ecdh"] }
+p521 = { version = "0.14", features = ["ecdh"] }
 ml-kem = "0.3"
 num-bigint = "0.4"
 argon2 = "0.6"
@@ -91,3 +91,11 @@ boring-sys = "=5.6.1"
 # boring-sys) needs ForeignTypeRef::as_ptr on SslRef; boring
 # 5.6.1 already depends on foreign-types 0.5.
 foreign-types = "=0.5.0"
+
+# Temporary RustSec upgrades for transitive version constraints. See vendor/README.md.
+[patch.crates-io]
+crypto_box = { path = "vendor/crypto_box" }
+x25519-dalek = { path = "vendor/x25519-dalek" }
+tor-keymgr = { path = "vendor/tor-keymgr" }
+tor-key-forge = { path = "vendor/tor-key-forge" }
+tor-llcrypto = { path = "vendor/tor-llcrypto" }

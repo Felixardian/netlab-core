@@ -451,8 +451,8 @@ pub(crate) fn server_key_share(
                 .map_err(|_| msg("tls ech: bad secp256r1 share"))?;
             let secret = p256::SecretKey::from_slice(&rand_bytes(32))
                 .map_err(|_| msg("tls ech: secp256r1 key generation"))?;
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
-            let public = secret.public_key().to_encoded_point(false);
+            use p256::elliptic_curve::sec1::ToSec1Point;
+            let public = secret.public_key().to_sec1_point(false);
             let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
             Ok((
                 public.as_bytes().to_vec(),
@@ -464,8 +464,8 @@ pub(crate) fn server_key_share(
                 .map_err(|_| msg("tls ech: bad secp384r1 share"))?;
             let secret = p384::SecretKey::from_slice(&rand_bytes(48))
                 .map_err(|_| msg("tls ech: secp384r1 key generation"))?;
-            use p384::elliptic_curve::sec1::ToEncodedPoint;
-            let public = secret.public_key().to_encoded_point(false);
+            use p384::elliptic_curve::sec1::ToSec1Point;
+            let public = secret.public_key().to_sec1_point(false);
             let shared = p384::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
             Ok((
                 public.as_bytes().to_vec(),
@@ -488,8 +488,8 @@ pub(crate) fn server_key_share(
                 }
             }
             let secret = secret.ok_or_else(|| msg("tls ech: secp521r1 key generation"))?;
-            use p521::elliptic_curve::sec1::ToEncodedPoint;
-            let public = secret.public_key().to_encoded_point(false);
+            use p521::elliptic_curve::sec1::ToSec1Point;
+            let public = secret.public_key().to_sec1_point(false);
             let shared = p521::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
             Ok((
                 public.as_bytes().to_vec(),
