@@ -85,14 +85,32 @@ pub fn publish_packet_burst(
     batch: &mut Vec<Vec<u8>>,
     closed: &std::sync::atomic::AtomicBool,
 ) -> bool {
-    use std::sync::atomic::Ordering;
     if batch.is_empty() {
         return true;
     }
     let n = batch.len();
+    let Some(permits) = reserve_frames(tx, n, closed) else {
+        return false;
+    };
+    for (slot, frame) in permits.zip(batch.drain(..)) {
+        slot.send(frame);
+    }
+    true
+}
+
+#[cfg(unix)]
+fn reserve_frames<'a, T>(
+    tx: &'a mpsc::Sender<T>,
+    n: usize,
+    closed: &std::sync::atomic::AtomicBool,
+) -> Option<mpsc::PermitIterator<'a, T>> {
+    use std::sync::atomic::Ordering;
+    if closed.load(Ordering::Acquire) || n > tx.max_capacity() {
+        return None;
+    }
     let permits = match tx.try_reserve_many(n) {
         Ok(slots) => slots,
-        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        Err(mpsc::error::TrySendError::Closed(_)) => return None,
         Err(mpsc::error::TrySendError::Full(_)) => {
             // Backpressure must be interruptible even if a live receiver
             // stops draining before dropping the platform guard.
@@ -112,20 +130,64 @@ pub fn publish_packet_burst(
             let mut reserve = std::pin::pin!(tx.reserve_many(n));
             loop {
                 if closed.load(Ordering::Acquire) {
-                    return false;
+                    return None;
                 }
                 match reserve.as_mut().poll(&mut cx) {
                     Poll::Ready(Ok(slots)) => break slots,
-                    Poll::Ready(Err(_)) => return false,
+                    Poll::Ready(Err(_)) => return None,
                     Poll::Pending => std::thread::park(),
                 }
             }
         }
     };
-    for (slot, frame) in permits.zip(batch.drain(..)) {
-        slot.send(frame);
+    Some(permits)
+}
+
+/// Device ingress is private to the platform-started single-queue Go
+/// path. The public PacketChannel remains one raw packet per message.
+/// A device batch contains at most 64 packets, so
+/// even 16 parked batches cannot exceed the old 1024 packet bound.
+pub type BurstTx = mpsc::Sender<Vec<Vec<u8>>>;
+pub type BurstRx = mpsc::Receiver<Vec<Vec<u8>>>;
+
+#[cfg(unix)]
+pub struct DeviceIngress {
+    single: mpsc::Sender<Vec<u8>>,
+    bursts: Option<BurstTx>,
+}
+
+#[cfg(unix)]
+impl DeviceIngress {
+    pub fn new(single: mpsc::Sender<Vec<u8>>, bursts: Option<BurstTx>) -> Self {
+        Self { single, bursts }
     }
-    true
+    pub fn is_closed(&self) -> bool {
+        self.bursts
+            .as_ref()
+            .map_or_else(|| self.single.is_closed(), mpsc::Sender::is_closed)
+    }
+    pub fn publish(
+        &self,
+        batch: &mut Vec<Vec<u8>>,
+        closed: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        let Some(tx) = &self.bursts else {
+            return publish_packet_burst(&self.single, batch, closed);
+        };
+        if batch.is_empty() {
+            return true;
+        }
+        debug_assert!(batch.len() <= 64);
+        let Some(mut slots) = reserve_frames(tx, 1, closed) else {
+            return false;
+        };
+        let slot = slots.next().expect("one reserved burst");
+        // Keep a small initial reservation even after a singleton.
+        // A hot, full reader can refill without repeated Vec growth.
+        let next = Vec::with_capacity(batch.len().max(8));
+        slot.send(std::mem::replace(batch, next));
+        true
+    }
 }
 
 /// JudgeFlow callback handed to an auto_redirect platform
@@ -165,6 +227,21 @@ pub struct AutoRedirectContext {
 /// VpnService.Builder) and returns the packet channel.
 pub trait TunPlatform: Send + Sync {
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError>;
+
+    /// Opt-in only. A platform accepting the sender must publish
+    /// all ingress there, never on both channels.
+    fn supports_burst_ingress(&self) -> bool {
+        false
+    }
+
+    fn open_tun_batched(
+        &self,
+        tag: &str,
+        options: &TunOptions,
+        _bursts: Option<BurstTx>,
+    ) -> Result<PacketChannel, CoreError> {
+        self.open_tun(tag, options)
+    }
     /// Kernel-unimplemented tun fields this platform applies
     /// itself inside `open_tun` (e.g. Linux netns/multi_queue/
     /// auto_redirect in sing-tun `tun_linux.go`/`redirect_linux.go`).

@@ -155,6 +155,13 @@ pub fn classify(packet: &[u8]) -> EgressClass {
     }
 }
 
+fn uniform_class(batch: &[Vec<u8>]) -> bool {
+    batch.len() < 2 || {
+        let first = classify(&batch[0]);
+        batch[1..].iter().all(|frame| classify(frame) == first)
+    }
+}
+
 /// Drain up to `max` packets from `queue` in scheduled
 /// order (control/bulk weighted round-robin, FIFO inside a
 /// class). Packets beyond `max` stay in `queue`; their
@@ -164,6 +171,15 @@ pub fn classify(packet: &[u8]) -> EgressClass {
 pub fn schedule(queue: &mut Vec<Vec<u8>>, max: usize) -> Vec<Vec<u8>> {
     if max == 0 || queue.is_empty() {
         return Vec::new();
+    }
+    // If every packet has the same class, both a full drain
+    // and a capacity-limited prefix are already in scheduler order.
+    if uniform_class(queue) {
+        return if max >= queue.len() {
+            std::mem::take(queue)
+        } else {
+            queue.drain(..max).collect()
+        };
     }
     let mut control: VecDeque<Vec<u8>> = VecDeque::new();
     let mut bulk: VecDeque<Vec<u8>> = VecDeque::new();
@@ -205,14 +221,6 @@ pub fn schedule(queue: &mut Vec<Vec<u8>>, max: usize) -> Vec<Vec<u8>> {
 /// Reorder one already-drained batch (fd writer) into
 /// scheduled order without dropping anything.
 pub fn reorder_batch(batch: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    // A uniform class is already in scheduler order. Keep the
-    // allocation for the next blocking_recv_many on the fd path.
-    if batch.len() < 2 || {
-        let first = classify(&batch[0]);
-        batch[1..].iter().all(|frame| classify(frame) == first)
-    } {
-        return batch;
-    }
     let mut queue = batch;
     schedule(&mut queue, usize::MAX)
 }
@@ -257,6 +265,20 @@ mod tests {
 
     fn markers(packets: &[Vec<u8>]) -> Vec<u8> {
         packets.iter().map(|packet| packet[4]).collect()
+    }
+
+    #[test]
+    fn uniform_prefix_and_full_drain_preserve_fifo() {
+        for packet in [ack as fn(u8) -> Vec<u8>, data] {
+            let mut batch = vec![packet(1), packet(2), packet(3)];
+            assert!(schedule(&mut batch, 0).is_empty());
+            assert_eq!(schedule(&mut batch, 1), vec![packet(1)]);
+            let storage = batch.as_ptr();
+            let tail = schedule(&mut batch, 7);
+            assert!(batch.is_empty());
+            assert_eq!(tail.as_ptr(), storage);
+            assert_eq!(tail, vec![packet(2), packet(3)]);
+        }
     }
 
     #[test]

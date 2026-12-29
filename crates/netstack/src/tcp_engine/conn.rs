@@ -81,7 +81,7 @@ pub(crate) struct Conn {
     pub(crate) last_activity_ms: u64,
     // Send side. Offsets are data bytes after our SYN.
     pub(crate) send_isn: u32,
-    pub(crate) tx: Vec<u8>,
+    pub(crate) tx: super::TransmitStore,
     /// Bytes compacted off the front of `tx`; buffer offsets
     /// plus tx_base are stream offsets after our SYN.
     pub(crate) tx_base: usize,

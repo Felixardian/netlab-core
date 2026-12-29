@@ -36,10 +36,14 @@ impl Segment {
 
 pub(crate) fn parse_segment(packet: &[u8]) -> Option<Segment> {
     let parsed = parse_ip(packet)?;
+    parse_tcp(packet, &parsed)
+}
+
+pub(super) fn parse_tcp(packet: &[u8], parsed: &crate::stack::ParsedPacket) -> Option<Segment> {
     if parsed.protocol != PROTO_TCP {
         return None;
     }
-    let seg = &packet[parsed.payload_offset..];
+    let seg = packet.get(parsed.payload_offset..)?;
     if seg.len() < 20 {
         return None;
     }
@@ -133,17 +137,18 @@ pub(crate) fn checksum_parts(parts: &[&[u8]]) -> u16 {
                 None => pending = Some(high),
             }
         }
-        let (chunks, remainder) = data.as_chunks::<2>();
-        for chunk in chunks {
-            sum += u16::from_be_bytes(*chunk) as u32;
-            // Fold periodically so a jumbo segment cannot
-            // overflow the accumulator.
-            if sum >> 24 != 0 {
-                sum = (sum & 0xffff) + (sum >> 16);
-            }
-        }
-        if let Some(&last) = remainder.first() {
-            pending = Some(last);
+        // At most 32768 words per block plus a folded carry. This
+        // leaves the inner loop a vectorizable reduction, with no
+        // carry-dependent branch per word. Only the final block can
+        // have an unpaired byte, which may belong to the next slice.
+        for block in data.chunks(64 * 1024) {
+            let (words, remainder) = block.as_chunks::<2>();
+            sum += words
+                .iter()
+                .map(|w| u32::from(u16::from_be_bytes(*w)))
+                .sum::<u32>();
+            sum = (sum & 0xffff) + (sum >> 16);
+            pending = remainder.first().copied();
         }
     }
     if let Some(last) = pending {

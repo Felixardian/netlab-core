@@ -382,7 +382,16 @@ impl TunnelManager {
                         }));
                     }
                     platform.set_auto_redirect_context(context);
-                    let mut channel = platform.open_tun(&inbound.tag, options)?;
+                    let (mut channel, bursts) = if !options.multi_queue
+                        && matches!(options.effective_stack(), "" | "go")
+                        && platform.supports_burst_ingress()
+                    {
+                        let (tx, rx) = tokio::sync::mpsc::channel(16);
+                        let channel = platform.open_tun_batched(&inbound.tag, options, Some(tx))?;
+                        (channel, Some(rx))
+                    } else {
+                        (platform.open_tun(&inbound.tag, options)?, None)
+                    };
                     // Live route_*_set updates under
                     // auto_redirect (UpdateRouteAddressSet on
                     // rule-set change upstream; 1s poll of the
@@ -432,13 +441,13 @@ impl TunnelManager {
                         channel.memory_pressure = Some(self.host().oom_pressure());
                     }
                     let ctx: Arc<dyn DialContext> = self.host().dial_context()?;
-                    crate::tun::start_tun_stack(
+                    crate::tun::start_tun_stack_batched(
                         ctx,
                         &inbound.tag,
                         (**options).clone(),
                         channel,
                         true,
-                        platform.handled_fields(),
+                        platform.handled_fields(),bursts,
                     )
                     .await
                 }

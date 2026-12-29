@@ -1,6 +1,6 @@
 use super::*;
 use std::io::{Read, Write};
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 
 const PF_SYSTEM: i32 = 32;
 const SYSPROTO_CONTROL: i32 = 2;
@@ -169,13 +169,96 @@ fn sysctl_get(key: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+// sing-tun tun_darwin.go configure / stack_go_io_darwin.go start.
+// Without the control-socket option, a newly opened utun normally
+// pauses interface output after a single packet, before recvmsg_x
+// can collect a burst. Keep 1/8 of SO_RCVBUF free and include the AF
+// prefix. Limit only the native Go stack's own descriptor.
+fn pending_packets(bytes: u32, mtu: u32) -> u32 {
+    let frame = mtu.saturating_add(4);
+    (bytes / 8 * 7 / frame).clamp(1, 64)
+}
+
+fn enable_receive_bursts(file: &std::fs::File, mtu: u32) -> Result<(), CoreError> {
+    const UTUN_OPT_MAX_PENDING_PACKETS: i32 = 16;
+    let fd = file.as_raw_fd();
+    let size = std::mem::size_of::<u32>() as libc::socklen_t;
+    let set = |level, name, value: u32| {
+        // SAFETY: live, exclusively configured socket and one 32-bit value.
+        unsafe { libc::setsockopt(fd, level, name, std::ptr::from_ref(&value).cast(), size) }
+    };
+    // A smaller kernel maximum is normal. Always size the packet
+    // watermark from the actual buffer, never from the request.
+    for mib in [8, 4, 2, 1] {
+        if set(libc::SOL_SOCKET, libc::SO_RCVBUF, mib << 20) == 0 {
+            break;
+        }
+    }
+    let mut bytes = 0i32;
+    let mut len = size;
+    // SAFETY: both output pointers remain valid for the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            std::ptr::from_mut(&mut bytes).cast(),
+            &mut len,
+        )
+    };
+    let available = if rc == 0 && len == size && bytes > 0 {
+        bytes as u32
+    } else {
+        512 << 10
+    };
+    if set(
+        SYSPROTO_CONTROL,
+        UTUN_OPT_MAX_PENDING_PACKETS,
+        pending_packets(available, mtu),
+    ) != 0
+    {
+        return Err(msg(format!(
+            "utun UTUN_OPT_MAX_PENDING_PACKETS: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn receive_bursts_fit_the_actual_socket() {
+    assert_eq!(pending_packets(512 << 10, 1500), 64);
+    assert_eq!(pending_packets(512 << 10, 65535), 6);
+    assert_eq!(pending_packets(1 << 20, 65535), 13);
+    assert_eq!(pending_packets(8 << 20, 65535), 64);
+    assert_eq!(pending_packets(0, u32::MAX), 1);
+    assert_eq!(pending_packets(16 * 1024, 1500), 9);
+}
+
 pub struct DarwinTunPlatform;
 
 impl TunPlatform for DarwinTunPlatform {
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
+        self.open_tun_batched(tag, options, None)
+    }
+
+    fn supports_burst_ingress(&self) -> bool {
+        true
+    }
+
+    fn open_tun_batched(
+        &self,
+        tag: &str,
+        options: &TunOptions,
+        bursts: Option<common::inbound::BurstTx>,
+    ) -> Result<PacketChannel, CoreError> {
         check_supported(tag, options)?;
         let requested = options.interface_name.clone().unwrap_or_default();
         let (file, interface) = open_utun(&requested)?;
+        if matches!(options.effective_stack(), "" | "go") {
+            enable_receive_bursts(&file, options.effective_mtu())?;
+        }
         let gateway = if options
             .route_exclude_address
             .iter()
@@ -186,7 +269,7 @@ impl TunPlatform for DarwinTunPlatform {
             default_gateway(false)
         };
         let plan = darwin_tun_plan(&interface, options, gateway)?;
-        super::darwin_io::start(file, plan, options.effective_mtu() as usize, tag)
+        super::darwin_io::start(file, plan, options.effective_mtu() as usize, tag, bursts)
     }
 }
 

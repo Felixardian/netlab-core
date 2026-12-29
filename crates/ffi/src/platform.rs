@@ -352,6 +352,19 @@ impl CallbackTunPlatform {
 
 impl TunPlatform for CallbackTunPlatform {
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
+        self.open_tun_batched(tag, options, None)
+    }
+
+    fn supports_burst_ingress(&self) -> bool {
+        true
+    }
+
+    fn open_tun_batched(
+        &self,
+        tag: &str,
+        options: &TunOptions,
+        bursts: Option<common::inbound::BurstTx>,
+    ) -> Result<PacketChannel, CoreError> {
         if let Some(gate) = &self.host_gate {
             if !gate.is_alive() {
                 return Err(common::msg(format!(
@@ -373,7 +386,7 @@ impl TunPlatform for CallbackTunPlatform {
             // itself drops here. Reusing it at the next
             // start dup'd a dead fd after the host closed
             // its side on stop/revoke.
-            return tunnel::tun_shell::packet_channel_from_fd(fd.as_raw_fd());
+            return tunnel::tun_shell::packet_channel_from_fd_batched(fd.as_raw_fd(), bursts);
         }
         let open_tun = self.callbacks.open_tun.ok_or_else(|| {
             common::msg(format!(
@@ -403,7 +416,7 @@ impl TunPlatform for CallbackTunPlatform {
         // The host owns this borrowed descriptor. If stop landed
         // inside open_tun, do not dup or close it on the host's behalf.
         self.check_vpn_start()?;
-        tunnel::tun_shell::packet_channel_from_fd(fd)
+        tunnel::tun_shell::packet_channel_from_fd_batched(fd, bursts)
     }
 }
 
