@@ -161,12 +161,11 @@ impl DnsRouter {
             // replayed on a very short budget. Allow at least 350ms per
             // leg for h2. Never cut the replacement attempt short.
             let remaining = self.ctx_remaining(ctx);
-            let window = (remaining / 2).min(Duration::from_secs(2));
-            let pooled_deadline = (from_pool
-                && attempt == 0
-                && (matches!(acquired, DohAcquired::H1 { .. })
-                    || window >= Duration::from_millis(350)))
-            .then(|| tokio::time::Instant::now() + window);
+            let window = pooled_window(remaining, matches!(acquired, DohAcquired::H2 { .. }));
+            let pooled_deadline = (from_pool && attempt == 0)
+                .then_some(window)
+                .flatten()
+                .map(|window| tokio::time::Instant::now() + window);
             let attempt_ctx;
             let attempt_ctx = match pooled_deadline {
                 Some(deadline) => {
@@ -267,7 +266,13 @@ impl DnsRouter {
                     // finish. Late failures cannot unpool the replacement.
                     if let DohAcquired::H2 { session, .. } = &acquired {
                         exclude_h2 = Some(session.0.id);
-                        self.evict_doh_h2(&pool_key, session.0.id);
+                        // Grade eviction: an HTTP status / oversize
+                        // body proves the session is alive; only
+                        // connection-level failures poison it for
+                        // every other multiplexed query.
+                        if h2_error_evicts(&error.to_string()) {
+                            self.evict_doh_h2(&pool_key, session.0.id);
+                        }
                     }
                     if from_pool
                         && attempt == 0
@@ -327,14 +332,21 @@ impl DnsRouter {
         // per key, under the same exchange budget and exchange permits.
         // All waiters still recheck both pools before sending any bytes.
         let remaining = self.ctx_remaining(ctx);
+        // Hedge only when the budget can pay for two dials and
+        // the leader has had a real chance to publish; a 1s
+        // spare on a detour path double-dialed routinely and
+        // discarded the loser's handshake.
         let _guard = tokio::time::timeout(remaining, async {
-            tokio::select! {
-                biased;
-                guard = gate.lock_owned() => guard,
-                guard = async {
-                    tokio::time::sleep((remaining / 2).min(Duration::from_secs(1))).await;
-                    gate_for(&self.dns_state.doh_gates, &format!("spare:{pool_key}")).lock_owned().await
-                } => guard,
+            match spare_delay(remaining) {
+                None => gate.lock_owned().await,
+                Some(delay) => tokio::select! {
+                    biased;
+                    guard = gate.lock_owned() => guard,
+                    guard = async {
+                        tokio::time::sleep(delay).await;
+                        gate_for(&self.dns_state.doh_gates, &format!("spare:{pool_key}")).lock_owned().await
+                    } => guard,
+                },
             }
         }).await.map_err(|_| msg("dns: https timeout"))?;
         if let Some(session) = self.doh_h2_checkout(pool_key, exclude_h2) {
@@ -796,4 +808,86 @@ pub fn decode_chunked(body: &[u8]) -> Vec<u8> {
         pos += size + 2;
     }
     out
+}
+
+/// Early deadline for a pooled attempt, reserving budget for
+/// one fresh dial if the pooled connection is half-open.
+/// H1 is exclusive and often stale: half budget, capped 2s.
+/// H2 is shared and usually healthy: cutting it at half
+/// budget false-killed slow-but-live streams and evicted the
+/// session for everyone, so reserve only a dial-sized slice
+/// (1-2s) and skip the cut entirely under 3s remaining.
+fn pooled_window(remaining: Duration, is_h2: bool) -> Option<Duration> {
+    if is_h2 {
+        if remaining < Duration::from_secs(3) {
+            return None;
+        }
+        let reserve = (remaining / 3).clamp(Duration::from_secs(1), Duration::from_secs(2));
+        Some(remaining - reserve)
+    } else {
+        Some((remaining / 2).min(Duration::from_secs(2)))
+    }
+}
+
+/// Delay before a waiter may hedge with a spare establishment.
+/// None when the budget cannot pay for two dials.
+fn spare_delay(remaining: Duration) -> Option<Duration> {
+    if remaining < Duration::from_secs(3) {
+        return None;
+    }
+    Some(
+        (remaining / 2)
+            .max(Duration::from_secs(2))
+            .min(remaining - Duration::from_secs(1)),
+    )
+}
+
+/// Whether an h2 round-trip error proves the shared session is
+/// dead. HTTP status and oversize bodies are application
+/// answers over a live session and must not evict it.
+fn h2_error_evicts(error: &str) -> bool {
+    !error.contains("https status") && !error.contains("response too large")
+}
+
+#[cfg(test)]
+mod https_budget_tests {
+    use super::*;
+
+    #[test]
+    fn h2_window_reserves_dial_not_half_budget() {
+        assert_eq!(
+            pooled_window(Duration::from_secs(10), true),
+            Some(Duration::from_secs(8))
+        );
+        assert_eq!(
+            pooled_window(Duration::from_secs(3), true),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(pooled_window(Duration::from_millis(2900), true), None);
+        assert_eq!(
+            pooled_window(Duration::from_secs(10), false),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn spare_hedge_needs_budget_and_patience() {
+        assert_eq!(spare_delay(Duration::from_secs(2)), None);
+        assert_eq!(
+            spare_delay(Duration::from_secs(3)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            spare_delay(Duration::from_secs(10)),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn eviction_grading() {
+        assert!(h2_error_evicts("dns: https timeout"));
+        assert!(h2_error_evicts("dns: https h2 response: reset"));
+        assert!(!h2_error_evicts("dns: https status: 400"));
+        assert!(!h2_error_evicts("dns: https response too large"));
+    }
 }
