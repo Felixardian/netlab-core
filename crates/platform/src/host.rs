@@ -817,10 +817,33 @@ fn protect_fd_deadline(
     // singleflight follower, manager callback) must not
     // be misjudged as residual and blocked after restart.
     set_socket_mark(fd, default_mark())?;
-    if let Some(name) = bind_interface() {
-        bind_to_interface(fd, &name)?;
-    }
     let state = vpn_lifecycle();
+    // SO_BINDTODEVICE + VpnService.protect conflict: the
+    // device binding pins egress to one interface while
+    // protect() selects the underlying network by fwmark;
+    // when the bound interface is stale (network switch,
+    // Wi-Fi interface while on cellular) SYNs blackhole
+    // with no reply on every dial (device .72: direct,
+    // domestic HTTP and vmess urltest all dial-timeout
+    // while gate was Running). When a host protector will
+    // run for this socket, it owns network selection —
+    // skip the global route.default_interface binding.
+    // Explicit per-dialer bind_interface (network_type
+    // attempts) is applied by the dialer itself and is
+    // not touched here.
+    let protector_will_run = socket_protector().is_some()
+        && matches!(
+            state.lifecycle,
+            VpnLifecycle::Running | VpnLifecycle::Unmanaged
+        )
+        || (socket_protector().is_some()
+            && state.lifecycle == VpnLifecycle::Starting
+            && !state.routes_withdrawn);
+    if !protector_will_run {
+        if let Some(name) = bind_interface() {
+            bind_to_interface(fd, &name)?;
+        }
+    }
     match state.lifecycle {
         VpnLifecycle::Unmanaged => protect_fd_legacy(fd, destination),
         VpnLifecycle::Running => protect_fd_required(fd, destination),
@@ -880,12 +903,31 @@ fn protect_fd_legacy(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
 /// fallback while VPN routes capture egress.
 fn protect_fd_required(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
     match socket_protector() {
-        Some(protector) => protector(fd, destination).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("egress blocked: host protect failed for fd {fd}: {error}"),
-            )
-        }),
+        Some(protector) => {
+            let result = protector(fd, destination);
+            // First calls + failures into the device log:
+            // "protect ran and said ok, still no reply"
+            // vs "protect never ran" was indistinguishable
+            // from device logs (.72 data-plane blackhole).
+            static PROTECT_CALLS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let call = PROTECT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if call <= 5 || result.is_err() {
+                gate_log(format!(
+                    "protect#{call} fd={fd} dst={destination:?} ok={} mark={} bind_interface={:?} default_interface={:?}",
+                    result.is_ok(),
+                    default_mark(),
+                    bind_interface(),
+                    default_interface().name
+                ));
+            }
+            result.map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("egress blocked: host protect failed for fd {fd}: {error}"),
+                )
+            })
+        }
         None => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "egress blocked: VPN running but no host protect callback registered",
