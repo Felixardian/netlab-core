@@ -627,12 +627,11 @@ async fn dial_boring_parrot(
     // for IPs by boring itself and entirely under disable_sni;
     // hostname verification still runs against the same name,
     // mirroring the rustls path's InsecureServerNameToVerify.
-    let name = tls
-        .server_name
+    let sni = crate::tls_dispatch::client_sni(tls, server);
+    let name = sni
         .as_deref()
-        .filter(|n| !n.is_empty())
-        .unwrap_or(server);
-    config.set_use_server_name_indication(!tls.disable_sni);
+        .unwrap_or_else(|| crate::tls_dispatch::client_name(tls, server));
+    config.set_use_server_name_indication(sni.is_some());
     config.set_verify_hostname(!tls.insecure && !has_leaf_pins(tls));
     // utls_client.go tlsConfig.Time = TimeFuncFromContext:
     // certificate validity is judged on the NTP-corrected

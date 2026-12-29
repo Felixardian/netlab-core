@@ -768,9 +768,8 @@ fn plain_utls_uses_catalogue_shape() {
 
 #[test]
 fn randomized_hello_is_structurally_valid() {
-    // Generated fingerprint: no fixed catalogue spec
-    // (registered deviation); the hello must still parse
-    // and carry GREASE + the chrome cipher set.
+    // The generated profile is stable per process. Connection randoms
+    // and shares are created only when encoding the hello.
     let shape = select_shape(&tls_with_fingerprint("randomized", false), false);
     let shares: Vec<_> = shape
         .share_groups()
@@ -785,12 +784,82 @@ fn randomized_hello_is_structurally_valid() {
         &[0u8; 32],
     );
     let parsed = parse_hello(&hello);
-    assert!(!parsed.grease_ext_bodies().is_empty(), "GREASE present");
+    assert!(parsed.grease_ext_bodies().is_empty());
+    assert_eq!(shape.key_shares, [4588, 29, 23]);
+    assert!(matches!(parsed.ciphers[0], 0x1301..=0x1303));
+    assert_eq!(parsed.ext(16).is_some(), !shape.default_alpn.is_empty());
+    let other = select_shape(&tls_with_fingerprint("randomized", true), true);
+    assert_eq!(shape.extensions, other.extensions);
+    assert_eq!(shape.ciphers, other.ciphers);
+    assert_eq!(shape.default_alpn, other.default_alpn);
+    assert_eq!(shape.sigalgs, other.sigalgs);
     let chrome = common::utls_catalog::parrot("chrome_133").unwrap();
     for cipher in &parsed.ciphers {
         assert!(
             chrome.cipher_suites.contains(&normalize(*cipher)),
             "cipher {cipher:#x} from chrome set"
         );
+    }
+}
+
+#[test]
+fn batch100_alps_follows_user_alpn_on_both_codepoints() {
+    for (name, code) in [("chrome", 17613), ("chrome_psk", 17613), ("qq", 17513)] {
+        for reality in [false, true] {
+            let mut tls = tls_with_fingerprint(name, reality);
+            let shape = select_shape(&tls, reality);
+            let shares: Vec<_> = shape
+                .share_groups()
+                .into_iter()
+                .map(|g| gen_key_share(g).unwrap())
+                .collect();
+            for proto in ["http/1.1", "h2"] {
+                tls.alpn = vec![proto.into()];
+                let (hello, _) =
+                    build_client_hello(&tls, "inside.test", &shape, &shares, &Default::default());
+                let parsed = parse_hello(&hello);
+                assert_eq!(protocol_list(parsed.ext(16).unwrap()), [proto]);
+                assert_eq!(
+                    parsed.ext(code).map(protocol_list),
+                    (proto == "h2").then(|| vec![proto.to_owned()])
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn batch100_padding_and_selected_group_retry() {
+    use crate::tls13::{hello_padding, hello_retry_hello};
+    for (size, pad) in [
+        (255, None),
+        (256, Some(252)),
+        (506, Some(2)),
+        (507, Some(1)),
+        (508, Some(1)),
+        (511, Some(1)),
+        (512, None),
+    ] {
+        assert_eq!(hello_padding(size), pad);
+    }
+    for name in ["edge", "qq", "ios", "chrome", "safari"] {
+        let tls = tls_with_fingerprint(name, false);
+        let shape = select_shape(&tls, false);
+        let shares: Vec<_> = shape
+            .share_groups()
+            .into_iter()
+            .map(|g| gen_key_share(g).unwrap())
+            .collect();
+        let (first, _) =
+            build_client_hello(&tls, "inside.test", &shape, &shares, &Default::default());
+        let share = gen_key_share(23).unwrap();
+        let retry = hello_retry_hello(&first, &[(23, share.public)], None, false).unwrap();
+        let parsed = parse_hello(&retry);
+        assert_eq!(key_share_entries(parsed.ext(51).unwrap()), [(23, 65)]);
+        assert_eq!(parse_hello(&first).ext(0), parsed.ext(0));
+        if shape.has_ext(21) && parse_hello(&first).ext(21).is_some() {
+            assert_eq!(retry.len(), 512);
+            assert!(!parsed.ext(21).unwrap().is_empty());
+        }
     }
 }

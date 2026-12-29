@@ -389,6 +389,11 @@ pub fn connect_udp_path(dst: &common::UdpAddr) -> String {
 }
 
 impl HttpClient {
+    /// Use the same decision for the TCP ECH retry budget and request path.
+    pub fn uses_http1(&self) -> bool {
+        self.params.resolved_version() == 1
+    }
+
     pub fn new(params: HttpClientParams) -> Self {
         Self {
             params,

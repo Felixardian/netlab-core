@@ -72,7 +72,7 @@ negotiated version; it is listed in the parity table as its
 own row.
 
 Known explicit-error combinations (previously silent):
-ECH+uTLS outside the verified Chrome profile, ECH+Vision, ECH with max < 1.3,
+ECH+uTLS outside the verified Chrome and Firefox profiles, ECH+Vision, ECH with max < 1.3,
 fingerprint/REALITY/Vision with max < 1.3, cipher_suites /
 curve_preferences on the fingerprint path, uTLS/fragment on
 the QUIC config path, disable_sni+reality, pin/root conflicts
@@ -102,15 +102,24 @@ docs/tls13-version-audit.md. Consistency matrix:
 docs/tls-parity.md.
 
 
-### Chrome ECH on TCP
+### Static ECH with uTLS on TCP
 
-Both builds resolve verified Chrome Auto (uTLS enabled with `chrome`, an
-empty string or an omitted fingerprint) and static ECH to the catalogue
-TLS 1.3 backend. The client validates the inner ALPN offer. An unset list
-leaves that offer empty while the outer hello keeps the Chrome defaults.
-Plain ECH stays on rustls. Query-only ECH with uTLS, non-Chrome profiles,
-insecure, pins, client identities, verification-name overrides and
-non-DNS SNI remain unsupported. Default feature flags are unchanged.
+Both builds select the catalogue TLS 1.3 backend for verified Chrome 133
+and Firefox 148. All five Chrome aliases, an empty value and an omitted
+fingerprint map to Chrome Auto. A process-wide `random` pick is eligible
+only if it resolves to one of the supported profiles. The outer hello
+keeps the profile defaults when ALPN is omitted. The encrypted inner
+offer stays empty in that case. The authenticated retry uses the same
+profile check. An outbound CA pool replaces the engine pool as it does
+in `verify::effective_roots`. A nonstandard engine store alone does not
+qualify. Query-only ECH with uTLS, insecure mode, pins, client identities,
+verification-name overrides and non-DNS SNI remain unsupported. Plain ECH
+stays on rustls. Default feature flags are unchanged.
+
+For HTTP TCP with automatic version selection, fallback allowed and
+only HTTP/1.1 configured, select HTTP/1.1 before opening the connection.
+Sending an h2 preface on that connection would discard an authenticated
+retry. Explicit versions and disabled fallback retain their constraints.
 
 Only the HTTP TCP entry with a redial callback can consume an authenticated,
 nonempty replacement list. The public name is verified on rejection and

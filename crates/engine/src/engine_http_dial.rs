@@ -86,12 +86,25 @@ impl Engine {
             *server_port,
             if tls_enabled { 443 } else { 80 },
         );
+        // A TLS client explicitly restricted to HTTP/1.1 cannot open h2.
+        // Skip the h2 preface in auto mode, including after ECH retry.
+        // An explicit version or disabled fallback retains its own contract.
+        let version = if *version == 0
+            && !disable_version_fallback
+            && tls
+                .as_ref()
+                .is_some_and(|t| t.enabled && t.alpn == ["http/1.1"])
+        {
+            1
+        } else {
+            *version
+        };
         let params = protocol::HttpClientParams {
             username: username.clone(),
             password: password.clone(),
             path: path.clone(),
             headers: headers.clone(),
-            version: *version,
+            version,
             disable_version_fallback: *disable_version_fallback,
             udp_fast_open: *udp_fast_open,
             del_host: *del_host,
@@ -139,7 +152,7 @@ impl Engine {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send>>
     {
         let (client, parts) = self.http_client(tag, kind);
-        let http1 = matches!(kind, OutboundKind::Http { version: 1, .. });
+        let http1 = client.uses_http1();
         let connect = self.http_connect_fn(&parts, target.clone(), depth, http1);
         let http3 = self.http3_fn(tag, &parts, target.inbound.clone());
         let target = target.clone();
@@ -316,6 +329,26 @@ impl Engine {
 mod tests {
     use super::*;
     use tls::ech_query::{take_ech_retry_sender, with_ech_config_query, EchConfigQuery};
+
+    #[tokio::test]
+    async fn batch100_http1_only_alpn_and_fallback_policy() {
+        for (version, strict, alpn, h1) in [
+            (0, false, vec!["http/1.1"], true),
+            (0, true, vec!["http/1.1"], false),
+            (0, false, vec!["h2", "http/1.1"], false),
+            (0, false, vec![], false),
+            (2, false, vec!["http/1.1"], false),
+        ] {
+            let config = serde_json::json!({"outbounds":[{
+                "type":"http","tag":"local","server":"127.0.0.1","server_port":443,
+                "version":version,"disable_version_fallback":strict,
+                "tls":{"enabled":true,"server_name":"inside.test","alpn":alpn}
+            }]});
+            let engine = Engine::new(option::parse(&config.to_string()).unwrap());
+            let (client, _) = engine.http_client("local", &engine.options.outbounds[0].kind);
+            assert_eq!(client.uses_http1(), h1);
+        }
+    }
 
     #[tokio::test]
     async fn http_ech_retry_scope() {

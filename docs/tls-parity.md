@@ -136,8 +136,8 @@ firefox/safari/ios -> hand-written, 360/android -> none
 fully expressible (TLS 1.2-era parrots with elements no
 backend expresses: fake DHE/RC4 ciphers, NPN, channel_id
 for 360; android is a TLS 1.2-only OkHttp hello).
-Generated `randomized` -> hand-written with deviations
-(weights not implemented). TLS 1.2 parrots are kept in
+Generated `randomized` uses a per-process weighted template
+within the existing signature, cipher and version policy. TLS 1.2 parrots are kept in
 the catalogue and assessed (boring can do the 1.2
 handshake; hand-written is fatal there); only TLS
 1.0/1.1 remains removed — parrot supported_versions
@@ -163,9 +163,9 @@ parrot is an explicit pre-handshake resolver error listing
 the missing elements — no approximate shape, no silent
 downgrade. `random` picks one parrot per process
 (chrome_133/firefox_148/safari_26_3, official init pick)
-shared by dispatch and both backends; `randomized` stays
-the generated legacy shape with its registered deviation
-(upstream weights not implemented).
+shared by dispatch and both backends. Ordinary uTLS and REALITY
+use a process-wide generated profile for `randomized`. Vision
+without REALITY keeps its legacy template.
 
 Hand-written backend (`tls13/hello.rs::parrot_shape`): the
 hello is transcribed from the catalogue verbatim — cipher
@@ -388,7 +388,7 @@ catalogued entries); the live check exits 0.
 | TLS 1.2 completion on hand-written backend | **Registered deviation retained (real gap)** | Hand-written completes TLS 1.3 only: firefox/safari/ios/360_11_0 hellos offer TLS 1.2, and a server negotiating 1.2 errors explicitly instead of completing, where official Go uTLS completes it. BoringSSL completes TLS 1.2 for its parrots. Closing this needs a hand-written TLS 1.2 client — a separate project, not faked here. |
 | supported_versions below TLS 1.2 dropped | **Retained (user decision)** | TLS 1.0/1.1 support was removed; explicit min/max 1.0/1.1 errors everywhere. Deviation vs official, stated in Residuals/X4. |
 | Fake ciphers (RC4/3DES/DHE/CBC-SHA256), NPN, DSA sigalgs on BoringSSL | **Not expressible** | Removed from current BoringSSL; no FFI seam restores them. These keep chrome_58/62, firefox_55/56, ios_11_1/12_1, 360_7_5 in none together with TLS 1.2-only. |
-| `randomized` weights | **Registered deviation retained** | Generated-spec weights (cipher removal, version weights, random groups/shares) not implemented; `randomized` shuffles the chrome shape only. |
+| `randomized` weights | Partial | Stable within a process. Weighted optional extensions, signatures, groups and cipher removal. TLS 1.2 floor, restricted signature/cipher sets and explicit ALPN precedence remain local policy. |
 | secp521r1 in boring curves list | Matrix rule retained; **triggered by no current parrot** | No boring-conclusion parrot lists group 25 today; the deviation fires automatically if upstream adds one. |
 
 ### Official `360` / `android`: explicit error is a real gap
@@ -411,3 +411,25 @@ official config name.
 Structure consistency is still not real-browser
 equivalence and not real-server acceptance; real-device
 behaviour remains UNVERIFIED.
+
+
+### Batch 100 client checks against beta.6
+
+The frame and extension checks follow `common/tls/utls_client.go`,
+`common/tls/reality_client.go`, `common/tlsfragment/conn.go` and
+`metacubex/utls` v1.9.0-alpha.1 (`u_parrots.go`, `u_tls_extensions.go`).
+An empty server name inherits the dial host for certificate checks.
+Both ALPS codepoints are intersected with the offered protocols.
+A normal group-selecting retry sends only the selected share. A
+cookie-only retry retains the original entries. REALITY retains its
+authentication-specific retry logic. Padding accounts for its header
+and at least one byte of data. The handwritten encoder bounds both
+flights at one plaintext record before the optional SNI split.
+The limit rejects unusually large offers explicitly. It does not add
+a general-purpose multi-record writer.
+
+The static ECH path supports the Chrome and Firefox templates described
+in tls-dispatch.md. Default uTLS still cannot complete the Android or
+360 TLS 1.2 profiles. An observed empty ALPN on an accepted ECH inner
+hello is valid when no explicit list was supplied. Observing extension
+65037 on the outside alone does not establish ECH acceptance.

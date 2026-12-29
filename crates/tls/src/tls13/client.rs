@@ -162,6 +162,19 @@ pub async fn dial_tls13(
     .await
 }
 
+/// The handwritten transport emits one plaintext record per flight,
+/// before optional record fragmentation. Never encode an oversized record.
+fn hello_record(hello: &[u8], minor: u8) -> Result<Vec<u8>, CoreError> {
+    if hello.len() > MAX_PLAINTEXT {
+        return Err(msg("tls13: oversized ClientHello record"));
+    }
+    let mut record = Vec::with_capacity(5 + hello.len());
+    record.extend_from_slice(&[HANDSHAKE, 3, minor]);
+    record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+    record.extend_from_slice(hello);
+    Ok(record)
+}
+
 pub(crate) async fn dial_tls13_inner(
     mut stream: BoxStream,
     tls: &TlsOptions,
@@ -244,25 +257,13 @@ pub(crate) async fn dial_tls13_inner(
 
     let mut session_id_arr = [0u8; 32];
     session_id_arr.copy_from_slice(&rand_bytes(32));
-    // Keep explicit protocol restrictions. Do not offer HTTP/2 settings
-    // when the permitted ALPN list excludes HTTP/2.
-    if (reality.is_some() || chrome_ech.is_some())
-        && !tls.alpn.is_empty()
-        && !tls.alpn.iter().any(|s| s == "h2")
-    {
-        shape.alps = None;
-    }
     let mut ech = if let Some(config) = chrome_ech {
         shape.grease_ech = None;
         Some(ChromeEch::new(config)?)
     } else {
         None
     };
-    let inner_name = tls
-        .server_name
-        .as_deref()
-        .filter(|n| !n.is_empty())
-        .unwrap_or(server);
+    let inner_name = crate::tls_dispatch::client_name(tls, server).trim_end_matches('.');
     let (mut client_hello, random) = if let Some(state) = &mut ech {
         let public = TlsOptions {
             server_name: Some(state.public_name.clone()),
@@ -343,9 +344,7 @@ pub(crate) async fn dial_tls13_inner(
         reality_plain = Some(plain);
     }
 
-    let mut record = vec![HANDSHAKE, 0x03, 0x01];
-    record.extend_from_slice(&(client_hello.len() as u16).to_be_bytes());
-    record.extend_from_slice(&client_hello);
+    let record = hello_record(&client_hello, 1)?;
     if reality.is_some() {
         common::dialer::DialProgress::reality_write(record.len());
     }
@@ -503,7 +502,9 @@ pub(crate) async fn dial_tls13_inner(
             &client_hello,
             &share_entries,
             cookie.as_deref(),
-            ech.is_none() || group == 0,
+            // A group-selecting HRR requires a single replacement share.
+            // Preserve the separate existing REALITY authentication path.
+            reality.is_some() || group == 0,
         )?;
         if let Some(state) = ech.as_mut() {
             state.seal(&mut hello2, inner_name, &tls.alpn)?;
@@ -527,9 +528,7 @@ pub(crate) async fn dial_tls13_inner(
             hello2[sid_offset..sid_offset + 32].copy_from_slice(&sealed);
         }
         // Only the initial ClientHello may use record version 0x0301.
-        let mut record = vec![HANDSHAKE, 0x03, 0x03];
-        record.extend_from_slice(&(hello2.len() as u16).to_be_bytes());
-        record.extend_from_slice(&hello2);
+        let record = hello_record(&hello2, 3)?;
         stream
             .write_all(&record)
             .await
@@ -2334,6 +2333,17 @@ mod u3_tests {
         for name in ["ios", "android", "360", "random", "randomized"] {
             t.utls.as_mut().unwrap().fingerprint = name.into();
             assert!(!crate::tls_dispatch::handwritten_tls12(&t, false));
+        }
+    }
+
+    #[test]
+    fn batch100_first_and_retry_record_lengths() {
+        for minor in [1, 3] {
+            let mut bytes = vec![0; MAX_PLAINTEXT];
+            let record = hello_record(&bytes, minor).unwrap();
+            assert_eq!(&record[..5], &[HANDSHAKE, 3, minor, 64, 0]);
+            bytes.push(0);
+            assert!(hello_record(&bytes, minor).is_err());
         }
     }
 
