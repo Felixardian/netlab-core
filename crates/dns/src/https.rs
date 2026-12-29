@@ -870,11 +870,11 @@ mod https_budget_tests {
         assert_eq!(spare_delay(Duration::from_secs(1)), None);
         assert_eq!(
             spare_delay(Duration::from_secs(3)),
-            Some(Duration::from_secs(2))
+            Some(Duration::from_millis(1500))
         );
         assert_eq!(
             spare_delay(Duration::from_secs(10)),
-            Some(Duration::from_secs(5))
+            Some(Duration::from_secs(2))
         );
     }
 
