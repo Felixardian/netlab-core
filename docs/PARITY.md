@@ -30,13 +30,13 @@ explicit-error (named unimplemented) / missing (absent).
 
 Conditional/runtime items still explicit-error (field script
 counts them implemented because the fields parse):
-tailscale certificate provider, snell psk multi-user +
-shaped/unsafe-raw (shaped itself done), server ECH over
+tailscale certificate provider, Snell per-user PSKs in
+unsafe-raw mode, server ECH over
 QUIC + retry_configs (TCP inbound server ECH implemented),
-bbr_profile conservative/aggressive, multiplex brutal,
+bbr_profile conservative/aggressive, TCP Brutal server without its kernel module,
 set_system_proxy, tls spoof/tls_spoof + kernel_tx/kernel_rx
 (raw-socket/kTLS, see README remaining list for reasons),
-tor pluggable-transport bridges, bridge off Linux (Linux L3
+managed Tor PTs in embedded Arti (see [protocol notes](parity/protocol-corners.md)), bridge off Linux (Linux L3
 backend done). Provider endpoints done 2026-12-20 (dynamic
 wireguard/masque/box/inline endpoints; tailscale proxies
 counted-skip, tsnet not ported). Certificate providers

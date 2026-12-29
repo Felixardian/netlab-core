@@ -439,7 +439,7 @@ fn parse_inbound_multiplex(
             out.brutal_enabled = get_bool(brutal, "enabled");
             out.brutal_up_mbps = brutal.get("up_mbps").and_then(Value::as_i64).unwrap_or(0);
             out.brutal_down_mbps = brutal.get("down_mbps").and_then(Value::as_i64).unwrap_or(0);
-            if out.brutal_enabled {
+            if out.enabled && out.brutal_enabled {
                 // sing-mux BrutalMinSpeedBPS = 1 Mbps in bps terms
                 // (common/mux/router.go validates MbpsToBps).
                 if out.brutal_up_mbps < 1 {
@@ -1451,11 +1451,32 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     }
                 }
             }
+            // sing-snell MultiService.UpdateUsers indexes the wire identity,
+            // never the display name. Ambiguous identities cannot be routed.
+            let users = parse_named_users(obj, "snell inbound", &["name", "userkey", "psk"])?;
+            let mut identities = std::collections::HashSet::with_capacity(users.len());
+            let mut problems = Vec::new();
+            for (index, user) in users.iter().enumerate() {
+                let (field, value) = if mua == "psk" {
+                    ("psk", &user.psk)
+                } else {
+                    ("userkey", &user.userkey)
+                };
+                if field == "userkey" && value.len() > u8::MAX as usize {
+                    problems.push(format!("users[{index}].userkey exceeds 255 bytes"));
+                }
+                if !identities.insert(value) {
+                    problems.push(format!("users[{index}].{field} is a duplicate"));
+                }
+            }
+            if !problems.is_empty() {
+                return Err(invalid(format!("snell: {}", problems.join("; "))));
+            }
             InboundKind::Snell {
                 listen: parse_listen(obj, "snell inbound")?,
                 version,
                 psk: top_psk,
-                users: parse_named_users(obj, "snell inbound", &["name", "userkey", "psk"])?,
+                users,
                 obfs_mode,
                 mode,
                 multi_user_authentication: mua,

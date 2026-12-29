@@ -100,12 +100,15 @@ impl VlessDecryption {
             Some(s) => parse_seconds(s)?,
             None => 0,
         };
-        if seconds_to != 0 && seconds_to < seconds_from {
+        if to_s.is_some() && seconds_to < seconds_from {
             return Err(invalid("ticket seconds range is reversed"));
         }
         let mut paddings: Vec<&str> = Vec::new();
         let mut keys_bytes: Vec<Vec<u8>> = Vec::new();
         for field in &parts[3..] {
+            if field.is_empty() {
+                return Err(invalid("empty block"));
+            }
             if field.len() < 20 {
                 if !keys_bytes.is_empty() {
                     return Err(invalid("padding parameter after keys"));
@@ -113,7 +116,8 @@ impl VlessDecryption {
                 paddings.push(field);
                 continue;
             }
-            let key = b64url_decode(field).ok_or_else(|| invalid("decode key"))?;
+            let key =
+                common::vless_encryption::decode_key(field).ok_or_else(|| invalid("decode key"))?;
             if key.len() != 32 && key.len() != 64 {
                 return Err(invalid(&format!("invalid key length: {}", key.len())));
             }
@@ -146,7 +150,8 @@ impl VlessDecryption {
         }
         relays_length -= 32;
         let (padding_lens, padding_gaps) =
-            common::vless_encryption::parse_padding(&paddings.join("."))?;
+            common::vless_encryption::parse_padding(&paddings.join("."))
+                .map_err(|_| invalid("invalid padding"))?;
         Ok(Some(Self {
             keys,
             public_bytes,

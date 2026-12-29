@@ -1,5 +1,10 @@
 # Parity ledger (deviation inventory)
 
+For the current Snell, TCP Brutal, Tor bridge and VLESS extension
+boundaries, see [protocol corners](protocol-corners.md). Earlier audit
+entries below describe the commits they reviewed.
+
+
 This directory is the in-repo home of the stage-1 deviation inventory
 (164 items) plus the external-review corner list. It is a ledger, not a
 compatibility claim: an item is only closed when its entry records the

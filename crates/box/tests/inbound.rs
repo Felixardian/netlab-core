@@ -1594,3 +1594,36 @@ async fn tuic_unauthenticated_bi_stream_not_relayed() {
         Err(_) => panic!("unauthenticated tuic stream neither relayed nor closed in 8s"),
     }
 }
+
+/// The selected identity must reach route rules even when the client
+/// presents an unrelated userkey, and across repeated shaped connections.
+#[tokio::test]
+async fn snell_psk_scopes_routes_by_authenticated_user() {
+    let echo = echo_server().await;
+    let first = "a".repeat(16);
+    let second = "b".repeat(16);
+    let (_engine, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"snell","tag":"snell-in","listen":"127.0.0.1",
+            "listen_port":0,"version":6,"multi_user_authentication":"psk",
+            "users":[{{"name":"allow","psk":"{first}"}},{{"name":"deny","psk":"{second}"}}]}}],
+            "outbounds":[{{"type":"direct","tag":"d"}}],
+            "route":{{"rules":[{{"auth_user":["allow"],"action":"route","outbound":"d"}},
+                {{"action":"reject"}}]}}}}"#
+    ))
+    .await;
+    let port = addrs["snell-in"].port();
+    for (key, allow) in [(&second, false), (&first, true)] {
+        let (_client, proxy) = client(format!(
+            r#"{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "version":6,"psk":"{key}","userkey":"allow","reuse":true}}"#
+        ))
+        .await;
+        if allow {
+            for payload in [b"one", b"two"] {
+                assert_eq!(socks5_echo(proxy, echo, payload).await, payload);
+            }
+        } else {
+            socks5_must_fail(proxy, echo).await;
+        }
+    }
+}

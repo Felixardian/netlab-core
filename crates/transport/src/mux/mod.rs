@@ -53,7 +53,7 @@
 //! (_BrutalBwExchange) runs on every new session; the local
 //! setsockopt (TCP_CONGESTION "brutal" + TCP_BRUTAL_PARAMS,
 //! needs the tcp-brutal kernel module) is attempted when the
-//! underlying stream is a bare TCP socket. Client-side
+//! underlying stream exposes a TCP socket. Client-side
 //! setsockopt failure is non-fatal exactly like official
 //! (debug log only there); server-side failure is returned
 //! in the exchange response like official. The underlay fd
@@ -133,6 +133,27 @@ pub struct MuxClient {
     /// establishment (see module docs).
     dial_gate: common::SessionDialGate<Arc<Session>>,
     idle_timeout: std::time::Duration,
+}
+
+// The underlying reader and keepalive can hold their own Arcs. A caller
+// that cancels while waiting for the Brutal response (or the pool lock)
+// must also close the unpooled connection, like sing-mux client.go.
+struct PendingSession(Option<Arc<Session>>);
+
+impl Drop for PendingSession {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            session.close();
+        }
+    }
+}
+
+struct StreamReservation<'a>(&'a Session);
+
+impl Drop for StreamReservation<'_> {
+    fn drop(&mut self) {
+        self.0.release_reservation();
+    }
 }
 
 impl MuxClient {
@@ -380,10 +401,14 @@ impl MuxClient {
                         .dial_gate
                         .run(move || async move {
                             let mut underlying = dial_ref().await?;
-                            let underlying_fd = common::box_stream_raw_fd(&underlying);
                             underlying
                                 .write_all(&encode_request(protocol, options.padding))
                                 .await?;
+                            let socket = if options.brutal_enabled {
+                                BrutalSocket::capture(&underlying)
+                            } else {
+                                None
+                            };
                             let underlying = if options.padding {
                                 padding_wrap(underlying)
                             } else {
@@ -395,16 +420,16 @@ impl MuxClient {
                                 Session::Frame(FrameSession::new(underlying, protocol))
                             };
                             let session = Arc::new(session);
+                            let mut pending = PendingSession(Some(session.clone()));
                             if options.brutal_enabled {
-                                if let Err(error) =
-                                    brutal_exchange(&session, &options, underlying_fd).await
-                                {
-                                    session.close();
-                                    return Err(msg(format!("brutal exchange: {error}")));
-                                }
+                                brutal_exchange(&session, &options, socket)
+                                    .await
+                                    .map_err(|error| msg(format!("brutal exchange: {error}")))?;
                             }
+                            let mut pool = sessions.lock().await;
                             session.reserve();
-                            sessions.lock().await.push(session.clone());
+                            pool.push(session.clone());
+                            pending.0 = None;
                             Ok(session)
                         })
                         .await?;
@@ -415,8 +440,10 @@ impl MuxClient {
                     session
                 }
             };
-            let opened = session.open().await;
-            session.release_reservation();
+            let opened = {
+                let _reservation = StreamReservation(&session);
+                session.open().await
+            };
             match opened {
                 Ok(stream) => {
                     // Session proved live: clear any
@@ -506,6 +533,117 @@ async fn read_socksaddr(rd: &mut BoxStream) -> Result<(String, u16), CoreError> 
 #[cfg(test)]
 mod brutal_tests {
     use super::*;
+
+    fn brutal_client(protocol: &str) -> MuxClient {
+        MuxClient::new(MultiplexOptions {
+            enabled: true,
+            protocol: protocol.into(),
+            brutal_enabled: true,
+            brutal_up_mbps: 3,
+            brutal_down_mbps: 7,
+            max_streams: 1,
+            ..Default::default()
+        })
+    }
+
+    /// A protocol peer with a successful response. Exercise the client
+    /// independently of the host kernel, including single-session pooling.
+    #[tokio::test]
+    async fn brutal_rate_exchange_precedes_streams_and_runs_once() {
+        for protocol in ["smux", "yamux", "h2mux"] {
+            let (app, mut peer) = tokio::io::duplex(65536);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let handler: MuxHandler = Arc::new(move |req, mut stream| {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    if req.host == BRUTAL_EXCHANGE_DOMAIN {
+                        let rate = stream.read_u64().await.unwrap();
+                        tx.send((req.host, rate)).unwrap();
+                        let mut reply = vec![0, 1];
+                        reply.extend_from_slice(&125_000u64.to_be_bytes());
+                        stream.write_all(&reply).await.unwrap();
+                    } else {
+                        tx.send((req.host, 0)).unwrap();
+                        stream.write_all(&[0, 42]).await.unwrap();
+                    }
+                })
+            });
+            let peer_task = tokio::spawn(async move {
+                let mut header = [0; 2];
+                peer.read_exact(&mut header).await.unwrap();
+                assert_eq!(header, [0, protocol_id(protocol)]);
+                if header[1] == PROTO_H2MUX {
+                    serve_h2_session(Box::pin(peer), handler).await
+                } else {
+                    serve_frame_session(Box::pin(peer), header[1], handler).await
+                }
+            });
+            let client = brutal_client(protocol);
+            let mut underlay = Some(Box::pin(app) as BoxStream);
+            let target = Target {
+                host: "example.test".into(),
+                port: 80,
+                network: "tcp".into(),
+                inbound: String::new(),
+                meta: Default::default(),
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut streams = Vec::new();
+                for _ in 0..2 {
+                    let mut stream = client
+                        .dial(&target, || {
+                            let stream = underlay.take().expect("unexpected second session");
+                            async move { Ok(stream) }
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(stream.read_u8().await.unwrap(), 42);
+                    streams.push(stream);
+                }
+                assert_eq!(
+                    rx.recv().await.unwrap(),
+                    (BRUTAL_EXCHANGE_DOMAIN.into(), 875_000)
+                );
+                for _ in 0..2 {
+                    assert_eq!(rx.recv().await.unwrap(), ("example.test".into(), 0));
+                }
+            })
+            .await
+            .expect("Brutal exchange timed out");
+            client.reset_network();
+            peer_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_brutal_exchange_closes_unpooled_session() {
+        let (app, mut peer) = tokio::io::duplex(65536);
+        let client = brutal_client("smux");
+        let mut app = Some(Box::pin(app) as BoxStream);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            {
+                let open = client.open_stream(|| {
+                    let stream = app.take().unwrap();
+                    async move { Ok(stream) }
+                });
+                // Wait for the real exchange request instead of racing a timer.
+                let mut bytes = Vec::new();
+                tokio::select! {
+                    _ = open => panic!("unanswered exchange completed"),
+                    _ = async {
+                        while !bytes.ends_with(&875_000u64.to_be_bytes()) {
+                            bytes.push(peer.read_u8().await.unwrap());
+                            assert!(bytes.len() < 1024);
+                        }
+                    } => {}
+                }
+            }
+            assert!(client.sessions.lock().await.is_empty());
+            peer.read_to_end(&mut Vec::new()).await.unwrap();
+        })
+        .await
+        .expect("abandoned underlay still open");
+    }
 
     /// Brutal exchange wire format against our own mux
     /// server: with brutal disabled server-side the client

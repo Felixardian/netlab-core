@@ -38,6 +38,18 @@ impl Engine {
         }
         problems.extend(self.inbound_construction_problems());
         problems.extend(self.outbound_ech_problems());
+        for (index, outbound) in self.options.outbounds.iter().enumerate() {
+            if let Some(params) = proto::outbound::tor::TorParams::from_kind(&outbound.kind) {
+                if let Err(error) =
+                    proto::outbound::tor::validate_with_dialer(&params, &outbound.dialer)
+                {
+                    problems.push(format!(
+                        "initialize outbound[{index}] tor[{}]: {error}",
+                        outbound.tag
+                    ));
+                }
+            }
+        }
         problems.extend(self.service.unimplemented_services());
         if let Err(error) = self.start_http_client_manager() {
             problems.push(error.to_string());

@@ -588,3 +588,128 @@ async fn direct_proxy_protocol_v1() {
         "{line}"
     );
 }
+
+#[test]
+fn snell_identity_wire_limits_and_unambiguous_routing() {
+    for (mode, field, server, value, expected) in [
+        (
+            "userkey",
+            "userkey",
+            r#","psk":"synthetic-server""#,
+            "a".repeat(256),
+            "255 bytes",
+        ),
+        (
+            "userkey",
+            "userkey",
+            r#","psk":"synthetic-server""#,
+            "界".repeat(86),
+            "255 bytes",
+        ),
+        (
+            "userkey",
+            "userkey",
+            r#","psk":"synthetic-server""#,
+            "same".repeat(5),
+            "duplicate",
+        ),
+        ("psk", "psk", "", "same".repeat(5), "duplicate"),
+    ] {
+        let json = format!(
+            r#"{{"inbounds":[{{"type":"snell","tag":"s","version":6{server},
+            "multi_user_authentication":"{mode}",
+            "users":[{{"name":"one","{field}":"{value}"}},{{"name":"two","{field}":"{value}"}}]}}]}}"#
+        );
+        let error = parse_err(&json);
+        assert!(error.contains(expected));
+        assert!(!error.contains(&value));
+    }
+    for n in [11, 12, 255, 256] {
+        let value = "s".repeat(n);
+        for fields in [
+            format!(
+                r#""psk":"{value}","users":[{{"userkey":"{}"}}]"#,
+                "界".repeat(85)
+            ),
+            format!(r#""multi_user_authentication":"psk","users":[{{"psk":"{value}"}}]"#),
+        ] {
+            let json =
+                format!(r#"{{"inbounds":[{{"type":"snell","tag":"s","version":6,{fields}}}]}}"#);
+            let engine = Engine::new(option::parse(&json).unwrap());
+            let error = engine.construction_error();
+            assert_eq!(error.is_none(), (12..=255).contains(&n));
+            if let Some(error) = error {
+                assert!(error.contains("12 and 255"));
+                assert!(!error.contains(&value));
+            }
+        }
+    }
+}
+
+#[test]
+fn disabled_multiplex_does_not_construct_brutal() {
+    let config = r#"{
+      "inbounds":[{"tag":"in","type":"vless","users":[{"uuid":"00000000-0000-0000-0000-000000000001"}],
+          "multiplex":{"enabled":false,"brutal":{"enabled":true}}}],
+      "outbounds":[{"tag":"out","type":"vless","server":"127.0.0.1","server_port":1,
+          "uuid":"00000000-0000-0000-0000-000000000001",
+          "multiplex":{"enabled":false,"brutal":{"enabled":true}}}]}"#;
+    assert!(option::parse(config).is_ok());
+    assert!(parse_err(&config.replacen("false", "true", 1)).contains("upload speed"));
+    // Strict shape and type checking still applies to inactive options.
+    assert!(option::parse(&config.replace(
+        r#""brutal":{"enabled":true}"#,
+        r#""brutal":{"up_mbps":"invalid"}"#
+    ))
+    .is_err());
+}
+
+#[test]
+fn tor_bridge_capabilities_checked_before_first_dial() {
+    let check = |torrc: &str| {
+        let config = format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"d"}},
+            {{"type":"tor","tag":"t","torrc":{{{torrc}}}}}]}}"#
+        );
+        Engine::new(option::parse(&config).unwrap()).construction_error()
+    };
+    let bridge = r#""Bridge":"obfs4 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567 iat-mode=0","UseBridges":"1""#;
+    for addr in ["127.0.0.1:9999", "[::1]:9876"] {
+        let fields = format!(r#""ClientTransportPlugin":"obfs4 socks5 {addr}",{bridge}"#);
+        assert!(check(&fields).is_none());
+    }
+    for plugin in [
+        "obfs4 exec unused",
+        "snowflake socks5 127.0.0.1:9999",
+        "obfs4 socks5 192.0.2.1:9999",
+        "obfs4 socks5 127.0.0.1:0",
+        "obfs4 socks4 127.0.0.1:9",
+        "obfs4 socks5 127.0.0.1:9 extra",
+    ] {
+        let fields = format!(r#"{bridge},"ClientTransportPlugin":"{plugin}""#);
+        let err = check(&fields).expect("invalid PT");
+        assert!(err.contains("ClientTransportPlugin"));
+        assert!(!err.contains("192.0.2.1") && !err.contains(plugin));
+    }
+    assert!(check(bridge).unwrap().contains("ClientTransportPlugin"));
+    let err = check(r#""Bridge":"synthetic-private-line","UseBridges":"1","Unknown":"v""#).unwrap();
+    assert!(err.contains("Bridge") && err.contains("Unknown"));
+    assert!(!err.contains("synthetic-private-line"));
+}
+
+#[test]
+fn vless_bad_decryption_is_redacted_at_construction() {
+    for (seconds, n) in [("600-0s", 43), ("600s", 85), ("0rtt", 43)] {
+        let key = "A".repeat(n);
+        let json = format!(
+            r#"{{"inbounds":[{{"type":"vless","tag":"in",
+            "users":[{{"uuid":"00000000-0000-0000-0000-000000000001"}}],
+            "decryption":"mlkem768x25519plus.native.{seconds}.{key}"}}]}}"#
+        );
+        let error = Engine::new(option::parse(&json).unwrap())
+            .construction_error()
+            .unwrap();
+        assert!(error.contains("invalid VLESS decryption"));
+        assert!(!error.contains(&key));
+    }
+}

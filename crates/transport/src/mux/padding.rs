@@ -18,13 +18,55 @@ pub(super) fn brutal_bps(mbps: i64) -> u64 {
     (mbps.max(0) as u64).saturating_mul(MBPS_TO_BPS)
 }
 
+/// Negotiation outlives individual transport tasks. Keep a duplicate
+/// while the session exchanges rates so a stale numeric fd can never
+/// select congestion control on a different socket.
+pub(super) struct BrutalSocket {
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+}
+
+impl BrutalSocket {
+    pub(super) fn capture(stream: &BoxStream) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::BorrowedFd;
+            let raw = common::box_stream_raw_fd(stream)?;
+            // SAFETY: box_stream_raw_fd returns a TCP stream fd or an
+            // owned tag. Both stay live for this synchronous borrow.
+            let fd = unsafe { BorrowedFd::borrow_raw(raw) }
+                .try_clone_to_owned()
+                .ok()?;
+            Some(Self { fd })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = stream;
+            None
+        }
+    }
+
+    fn set_rate(&self, rate: u64) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            common::set_tcp_brutal(self.fd.as_raw_fd(), rate)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rate;
+            Err("TCP Brutal is only supported on Linux".into())
+        }
+    }
+}
+
 /// sing-mux client.go brutalExchange: open the exchange
 /// stream, send our receive rate, read the server's, then
 /// best-effort setsockopt at min(send, server receive).
 pub(super) async fn brutal_exchange(
     session: &Session,
     options: &MultiplexOptions,
-    underlying_fd: Option<i32>,
+    socket: Option<BrutalSocket>,
 ) -> Result<(), CoreError> {
     let mut stream = session.open().await?;
     let mut request = Vec::new();
@@ -51,16 +93,19 @@ pub(super) async fn brutal_exchange(
         loop {
             let mut byte = [0u8; 1];
             stream.read_exact(&mut byte).await?;
+            if shift == 63 && byte[0] > 1 {
+                return Err(msg("bad error message length"));
+            }
             len |= u64::from(byte[0] & 0x7f) << shift;
             if byte[0] & 0x80 == 0 {
                 break;
             }
             shift += 7;
-            if shift > 63 {
-                return Err(msg("bad error message length"));
-            }
         }
-        let mut message = vec![0u8; (len as usize).min(4096)];
+        if len > 4096 {
+            return Err(msg("brutal error message too long"));
+        }
+        let mut message = vec![0u8; len as usize];
         stream.read_exact(&mut message).await?;
         return Err(msg(format!(
             "remote error: {}",
@@ -69,9 +114,9 @@ pub(super) async fn brutal_exchange(
     };
     let _ = stream.shutdown().await;
     let send_bps = brutal_bps(options.brutal_up_mbps).min(server_receive_bps);
-    if let Some(fd) = underlying_fd {
+    if let Some(socket) = socket {
         // Official client logs this at debug and continues.
-        let _ = common::set_tcp_brutal(fd, send_bps);
+        let _ = socket.set_rate(send_bps);
     }
     Ok(())
 }
@@ -81,7 +126,7 @@ pub(super) async fn brutal_exchange(
 pub(super) async fn serve_brutal_exchange(
     mut stream: BoxStream,
     brutal: Option<BrutalOptions>,
-    session_fd: Option<i32>,
+    socket: std::sync::Weak<BrutalSocket>,
 ) {
     let mut buf = [0u8; 8];
     if stream.read_exact(&mut buf).await.is_err() {
@@ -92,12 +137,12 @@ pub(super) async fn serve_brutal_exchange(
         None => Err("brutal is not enabled by the server".to_string()),
         Some(options) => {
             let send_bps = brutal_bps(options.up_mbps).min(client_receive_bps);
-            match session_fd {
-                Some(fd) => common::set_tcp_brutal(fd, send_bps)
+            match socket.upgrade() {
+                Some(socket) => socket.set_rate(send_bps)
                     .map(|()| brutal_bps(options.down_mbps))
                     .map_err(|e| format!("enable TCP Brutal: {e}")),
                 None => Err(
-                    "enable TCP Brutal: brutal: nested multiplexing is not supported:                      cannot convert connection to syscall.Conn"
+                    "enable TCP Brutal: brutal: nested multiplexing is not supported: cannot convert connection to syscall.Conn"
                         .to_string(),
                 ),
             }

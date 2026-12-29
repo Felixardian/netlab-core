@@ -38,39 +38,6 @@ const MLKEM768_EK: usize = 1184;
 const MAX_RECORD_DATA: usize = 8192;
 const MAX_RECORD_LEN: usize = 16640;
 
-fn b64url_decode(s: &str) -> Option<Vec<u8>> {
-    let mut table = [255u8; 256];
-    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        .iter()
-        .enumerate()
-    {
-        table[*c as usize] = i as u8;
-    }
-    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
-    let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
-        let mut vals = [0u8; 4];
-        for (i, b) in chunk.iter().enumerate() {
-            vals[i] = table[*b as usize];
-            if vals[i] == 255 {
-                return None;
-            }
-        }
-        let n = ((vals[0] as u32) << 18)
-            | ((vals[1] as u32) << 12)
-            | ((vals[2] as u32) << 6)
-            | vals[3] as u32;
-        out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
-}
-
 fn rand_bytes<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
     getrandom::fill(&mut buf).expect("getrandom");
@@ -468,7 +435,7 @@ mod tests {
         ] {
             assert!(
                 VlessDecryption::parse(&ok).unwrap().is_some(),
-                "should parse: {ok}"
+                "valid server configuration rejected"
             );
         }
         assert!(VlessDecryption::parse("").unwrap().is_none());
@@ -480,6 +447,16 @@ mod tests {
             format!("bogus.native.600s.{priv_key}"),
             format!("mlkem768x25519plus.native.300s-600s.{priv_key}"),
             format!("mlkem768x25519plus.native.600-300s.{priv_key}"),
+            format!("mlkem768x25519plus.native.600-0s.{priv_key}"),
+            format!("mlkem768x25519plus.native.600s..{priv_key}"),
+            format!("mlkem768x25519plus.native.600s.100-35-35-1.{priv_key}"),
+            format!("mlkem768x25519plus.native.600s.{priv_key}="),
+            format!(
+                "mlkem768x25519plus.native.600s.={}{}",
+                &priv_key[..5],
+                &priv_key[5..]
+            ),
+            format!("mlkem768x25519plus.native.600s.{}", &seed[..85]),
             format!("mlkem768x25519plus.native.65536s.{priv_key}"),
             format!("mlkem768x25519plus.native.-5s.{priv_key}"),
             format!("mlkem768x25519plus.native.abcs.{priv_key}"),
@@ -491,7 +468,7 @@ mod tests {
         ] {
             assert!(
                 VlessDecryption::parse(&bad).is_err(),
-                "should reject: {bad}"
+                "invalid server configuration accepted"
             );
         }
     }
@@ -693,7 +670,10 @@ mod tests {
         let iv = [3u8; 16];
         let ephemeral = x25519_dalek::StaticSecret::from([9u8; 32]);
         let eph_pub = x25519_dalek::PublicKey::from(&ephemeral);
-        let server_pub: [u8; 32] = b64url_decode(&x_pub).unwrap().try_into().unwrap();
+        let server_pub: [u8; 32] = common::vless_encryption::decode_key(&x_pub)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let nfs_key = ephemeral
             .diffie_hellman(&x25519_dalek::PublicKey::from(server_pub))
             .as_bytes()
