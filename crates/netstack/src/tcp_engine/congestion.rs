@@ -26,7 +26,7 @@ pub(crate) struct Congestion {
     pub(crate) bbr_cycle_stamp_ms: u64,
     pub(crate) bbr_probe_rtt_until_ms: u64,
     pub(crate) pacing_tokens: f64,
-    pub(crate) pacing_last_ms: u64,
+    pub(crate) pacing_last_us: u64,
 }
 
 pub(crate) const BBR_GAIN_CYCLE: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
@@ -247,7 +247,7 @@ impl Congestion {
         let iw = (INITIAL_WINDOW_SEGMENTS * mss as u64) as f64;
         self.cwnd = self.cwnd.min(iw.max(self.cwnd / 2.0));
         self.pacing_tokens = self.pacing_tokens.min(iw);
-        self.pacing_last_ms = now_ms;
+        self.pacing_last_us = now_ms.saturating_mul(1000);
         self.clamp(mss);
     }
     /// Loss / ECN response. `timeout` collapses cwnd to 1 MSS.

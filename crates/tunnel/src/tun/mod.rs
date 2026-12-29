@@ -998,22 +998,28 @@ async fn bridge_pump(
                 }
                 match chunk {
                     Some(batch) if !batch.is_empty() => {
-                        let mut slice_storage: Vec<std::io::IoSlice<'_>> = batch
-                            .iter()
-                            .map(|chunk| std::io::IoSlice::new(chunk))
-                            .collect();
-                        let mut slices: &mut [std::io::IoSlice<'_>] = &mut slice_storage;
+                        // Most uplink bursts fit the fixed 64-slice
+                        // limit. Use the same write loop even if a caller
+                        // supplies a longer vector, without dropping a tail.
+                        let mut storage = [std::io::IoSlice::new(&[]); UPLOAD_BATCH_CHUNKS];
+                        let mut chunks = batch.chunks(UPLOAD_BATCH_CHUNKS);
                         let mut write_failed = false;
-                        while !slices.is_empty() {
-                            match upstream_write.write_vectored(slices).await {
-                                Ok(0) => {
-                                    write_failed = true;
-                                    break;
-                                }
-                                Ok(n) => std::io::IoSlice::advance_slices(&mut slices, n),
-                                Err(_) => {
-                                    write_failed = true;
-                                    break;
+                        'batches: for group in &mut chunks {
+                            for (slot, chunk) in storage.iter_mut().zip(group) {
+                                *slot = std::io::IoSlice::new(chunk);
+                            }
+                            let mut slices = &mut storage[..group.len()];
+                            while !slices.is_empty() {
+                                match upstream_write.write_vectored(slices).await {
+                                    Ok(0) => {
+                                        write_failed = true;
+                                        break 'batches;
+                                    }
+                                    Ok(n) => std::io::IoSlice::advance_slices(&mut slices, n),
+                                    Err(_) => {
+                                        write_failed = true;
+                                        break 'batches;
+                                    }
                                 }
                             }
                         }
@@ -1033,16 +1039,22 @@ async fn bridge_pump(
             let _ = upstream_write.shutdown().await;
         });
     }
-    let mut buf = vec![0u8; 64 * 1024];
+    const READ_SIZE: usize = 64 * 1024;
+    let mut buf = Vec::with_capacity(READ_SIZE);
     loop {
-        match upstream_read.read(&mut buf).await {
+        buf.clear();
+        match upstream_read.read_buf(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if to_stack
-                    .send(FlowMsg::Data(buf[..n].to_vec()))
-                    .await
-                    .is_err()
-                {
+                // Hand off a nearly full read directly. Compact small
+                // responses so the bounded queue does not pin 64 KiB
+                // per tiny chunk through a slow peer or retransmit.
+                let data = if buf.capacity() - n <= n / 8 {
+                    std::mem::replace(&mut buf, Vec::with_capacity(READ_SIZE))
+                } else {
+                    buf.to_vec()
+                };
+                if to_stack.send(FlowMsg::Data(data)).await.is_err() {
                     return;
                 }
                 wake.notify_one();
@@ -1168,6 +1180,45 @@ fn sweep_system(
         .store(state.sessions() as u64, Ordering::Relaxed);
 }
 
+/// Keep the tail of a burst locally when the byte budget or memory
+/// pressure cuts a turn short. Only the first frame can await a wake.
+struct DeviceInput {
+    single: mpsc::Receiver<Vec<u8>>,
+    bursts: Option<common::inbound::BurstRx>,
+    current: std::vec::IntoIter<Vec<u8>>,
+}
+impl DeviceInput {
+    fn new(single: mpsc::Receiver<Vec<u8>>, bursts: Option<common::inbound::BurstRx>) -> Self {
+        Self {
+            single,
+            bursts,
+            current: Vec::new().into_iter(),
+        }
+    }
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        let Some(rx) = &mut self.bursts else {
+            return self.single.recv().await;
+        };
+        loop {
+            if let Some(packet) = self.current.next() {
+                return Some(packet);
+            }
+            self.current = rx.recv().await?.into_iter();
+        }
+    }
+    fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
+        let Some(rx) = &mut self.bursts else {
+            return self.single.try_recv();
+        };
+        loop {
+            if let Some(packet) = self.current.next() {
+                return Ok(packet);
+            }
+            self.current = rx.try_recv()?.into_iter();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_stack(
     engine: Arc<dyn DialContext>,
@@ -1178,6 +1229,7 @@ async fn run_stack(
     stop: Arc<AtomicBool>,
     stack_runtime: StackRuntime,
     system_listeners: Vec<(bool, tokio::net::TcpListener)>,
+    bursts: Option<common::inbound::BurstRx>,
 ) {
     let PacketChannel {
         tx: host_tx,
@@ -1212,7 +1264,7 @@ async fn run_stack(
     // task per queue was an extra channel hop and wakeup
     // for every packet on the common path. Multi-queue
     // still merges through forwarder tasks.
-    let mut ingress_rx = if queue_count == 1 {
+    let single_rx = if queue_count == 1 {
         queue_rxs.pop().expect("one queue")
     } else {
         let (ingress_tx, ingress_rx) = mpsc::channel::<Vec<u8>>(4096);
@@ -1240,6 +1292,7 @@ async fn run_stack(
         drop(ingress_tx);
         ingress_rx
     };
+    let mut ingress_rx = DeviceInput::new(single_rx, bursts);
     // Buffer profile (sing-tun stack_go_profile.go): no
     // sing-box config surface selects it upstream
     // (StackOptions.BufferProfile is unset by
@@ -1373,7 +1426,11 @@ async fn run_stack(
     let mut keys = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
-        let now_ms = started.elapsed().as_millis() as u64;
+        let elapsed = started.elapsed();
+        let now_ms = elapsed.as_millis() as u64;
+        for tcp in tcp_engines.iter_mut().flatten() {
+            tcp.set_pacing_clock(elapsed);
+        }
         let mut service_deferred = false;
         {
             // Own-engine service: bridge <-> engine per flow,
@@ -1392,13 +1449,10 @@ async fn run_stack(
                     break;
                 }
                 serviced += 1;
-                let Some(queue) = own_flows.get(&key).map(|flow| flow.queue) else {
-                    continue;
-                };
-                let Some(engine_tcp) = tcp_engines[queue].as_mut() else {
-                    continue;
-                };
                 let Some(flow) = own_flows.get_mut(&key) else {
+                    continue;
+                };
+                let Some(engine_tcp) = tcp_engines[flow.queue].as_mut() else {
                     continue;
                 };
                 let Some(conn) = flow.conn else { continue };
@@ -1434,14 +1488,28 @@ async fn run_stack(
                 if engine_tcp.is_established(conn) {
                     flow.established = true;
                 }
-                // Bridge -> engine (bounded by transmit
-                // profile): write straight out of the front
-                // chunk; the engine copies once into its
-                // transmit buffer.
+                // Give full bridge chunks to retransmit storage. Retain
+                // a partial head until enough transmit space opens.
                 while flow.inbound_len > 0 {
                     let space = engine_tcp.write_space(conn);
                     if space == 0 {
                         break;
+                    }
+                    if flow.inbound_off == 0
+                        && flow
+                            .inbound
+                            .front()
+                            .is_some_and(|v| v.len() <= space.min(256 * 1024))
+                    {
+                        let data = flow.inbound.pop_front().expect("checked front");
+                        let n = data.len();
+                        if let Err(data) = engine_tcp.write_owned(conn, data, now_ms) {
+                            flow.inbound.push_front(data);
+                            break;
+                        }
+                        budget.charge(n);
+                        flow.inbound_len -= n;
+                        continue;
                     }
                     let (accepted, short) = {
                         let front = flow.inbound.front().expect("inbound_len > 0");
@@ -1723,7 +1791,11 @@ async fn run_stack(
                     .fetch_add(batch_buffers.len() as u64, Ordering::Relaxed);
                 last_ingress = Instant::now();
                 // Do not timestamp a fresh burst with the pre-sleep clock.
-                let now_ms = started.elapsed().as_millis() as u64;
+                let elapsed = started.elapsed();
+                let now_ms = elapsed.as_millis() as u64;
+                for tcp in tcp_engines.iter_mut().flatten() {
+                    tcp.set_pacing_clock(elapsed);
+                }
                 for packet in batch_buffers.drain(..) {
                     handle_packet(
                         &engine, &tag, packet, &hijack_addrs, &local_addrs,
@@ -1875,7 +1947,7 @@ async fn handle_packet(
             } else if let Some(tcp) = tcp_engines[queue].as_mut() {
                 // The SYN already fixed the owning queue and the IP/TCP
                 // headers were validated above. Skip the generic IP demux.
-                tcp.input_owned(packet, now_ms);
+                tcp.input_parsed_owned(packet, &parsed, now_ms);
                 if tcp.output_len() != 0 {
                     drain_engine(&mut tcp_engines[queue], &host_txs[queue], stats);
                 }
@@ -2397,6 +2469,27 @@ pub async fn start_tun_stack(
     host_applied: bool,
     handled_fields: &[&str],
 ) -> Result<TunHandle, CoreError> {
+    start_tun_stack_batched(
+        engine,
+        tag,
+        options,
+        channel,
+        host_applied,
+        handled_fields,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn start_tun_stack_batched(
+    engine: Arc<dyn DialContext>,
+    tag: &str,
+    options: TunOptions,
+    channel: PacketChannel,
+    host_applied: bool,
+    handled_fields: &[&str],
+    bursts: Option<common::inbound::BurstRx>,
+) -> Result<TunHandle, CoreError> {
     let mut unimplemented: Vec<String> = unimplemented_platform_fields(&options)
         .into_iter()
         .filter(|field| {
@@ -2501,6 +2594,7 @@ pub async fn start_tun_stack(
             task_stop,
             stack_runtime,
             system_listeners,
+            bursts,
         )
         .await;
     });
@@ -2749,6 +2843,22 @@ mod bridge_pump_tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn device_burst_retains_tail_across_yield_and_close() {
+        let (_single, rx) = tokio::sync::mpsc::channel(1);
+        let (tx, bursts) = tokio::sync::mpsc::channel(2);
+        tx.send(vec![vec![1], vec![2], vec![3]]).await.unwrap();
+        tx.send(vec![vec![4]]).await.unwrap();
+        drop(tx);
+        let mut input = super::DeviceInput::new(rx, Some(bursts));
+        assert_eq!(input.recv().await, Some(vec![1]));
+        assert_eq!(input.try_recv().unwrap(), vec![2]);
+        tokio::task::yield_now().await;
+        assert_eq!(input.recv().await, Some(vec![3]));
+        assert_eq!(input.try_recv().unwrap(), vec![4]);
+        assert!(input.recv().await.is_none());
+    }
 
     #[test]
     fn reserved_upload_space_guards_data_credit_and_eof() {

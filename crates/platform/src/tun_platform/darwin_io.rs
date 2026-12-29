@@ -20,7 +20,11 @@ const IPV6: [u8; HEAD] = (libc::AF_INET6 as u32).to_be_bytes();
 #[derive(Clone, Copy)]
 struct Message {
     header: libc::msghdr,
-    bytes: libc::size_t,
+    // sing-tun internal/rawfile_darwin.MsgHdrX reads the low 32 bits.
+    // Keep the entire trailing word zero-initialized on 64-bit Darwin.
+    bytes: libc::c_uint,
+    #[cfg(target_pointer_width = "64")]
+    reserved: libc::c_uint,
 }
 
 type BatchFn = unsafe extern "C" fn(RawFd, *mut Message, u32, i32) -> libc::ssize_t;
@@ -80,10 +84,12 @@ impl Device {
         false
     }
 
-    fn read_loop(&self, tx: mpsc::Sender<Vec<u8>>, mtu: usize) -> io::Result<()> {
+    fn read_loop(&self, tx: common::inbound::DeviceIngress, mtu: usize) -> io::Result<()> {
         let fd = self.file.as_raw_fd();
         let mut multi = lookup(c"recvmsg_x");
-        let width = mtu.clamp(1500, 65535) + HEAD;
+        // One byte beyond the accepted frame makes oversize input
+        // detectable even when recvmsg_x omits MSG_TRUNC.
+        let width = mtu.clamp(1500, 65535) + HEAD + 1;
         let cap = LIMIT.min((1 << 20) / width);
         let mut slots = vec![0u8; width * cap];
         // SAFETY: null pointers and zero lengths describe empty headers.
@@ -120,7 +126,7 @@ impl Device {
                     } else {
                         let n = libc::recvmsg(fd, &mut headers[0].header, libc::MSG_DONTWAIT);
                         if n > 0 {
-                            headers[0].bytes = n as usize;
+                            headers[0].bytes = n as libc::c_uint;
                             1
                         } else {
                             n
@@ -152,18 +158,23 @@ impl Device {
                     want = (want / 2).max(8);
                 }
                 for (item, slot) in headers[..received].iter().zip(slots.chunks_exact(width)) {
+                    let n = item.bytes as usize;
                     if item.header.msg_flags & libc::MSG_TRUNC == 0
-                        && (HEAD + 1..=width).contains(&item.bytes)
+                        && (HEAD + 1..width).contains(&n)
+                        && matches!(slot[HEAD] >> 4, 4 | 6)
                     {
-                        batch.push(slot[HEAD..item.bytes].to_vec());
+                        batch.push(slot[HEAD..n].to_vec());
                     }
                 }
-                // A short read is sufficient to publish what we have.
-                if received < count || batch.is_empty() {
+                // A short recvmsg_x is a snapshot, not EAGAIN. Like
+                // processBurst, drain data already available before
+                // waking the stack. Publish by half a full burst so the
+                // first ACK need not wait for the whole receive window.
+                if batch.is_empty() || batch.len() >= cap.div_ceil(2) {
                     break;
                 }
             }
-            if !common::inbound::publish_packet_burst(&tx, &mut batch, &self.stopped) {
+            if !tx.publish(&mut batch, &self.stopped) {
                 break;
             }
             if drained && !self.wait(libc::POLLIN) {
@@ -301,6 +312,7 @@ pub(super) fn start(
     plan: PlatformPlan,
     mtu: usize,
     tag: &str,
+    bursts: Option<common::inbound::BurstTx>,
 ) -> Result<PacketChannel, CoreError> {
     // Also set the descriptor flag: a shutdown must never depend on
     // a particular kernel honoring the per-call nonblocking flag.
@@ -321,6 +333,7 @@ pub(super) fn start(
         stopped: AtomicBool::new(false),
     });
     let (ingress, rx) = mpsc::channel(1024);
+    let ingress = common::inbound::DeviceIngress::new(ingress, bursts);
     let (tx, egress) = mpsc::channel(1025);
     let slot = tx
         .clone()
@@ -379,7 +392,7 @@ mod tests {
         let file = File::from(OwnedFd::from(tun));
         (
             peer,
-            start(file, PlatformPlan::default(), 1500, "fixture").unwrap(),
+            start(file, PlatformPlan::default(), 1500, "fixture", None).unwrap(),
         )
     }
 
@@ -388,6 +401,11 @@ mod tests {
         let (peer, mut channel) = pair();
         peer.send(&IPV4).unwrap();
         peer.send(&vec![0; 1505]).unwrap();
+        // A valid-looking IP prefix must not mask truncation.
+        let mut oversized = vec![0; 1506];
+        oversized[..HEAD].copy_from_slice(&IPV4);
+        oversized[HEAD] = 0x45;
+        peer.send(&oversized).unwrap();
         for i in 0..8u8 {
             let (prefix, version) = if i % 2 == 0 {
                 (IPV4, 0x45)
@@ -417,6 +435,27 @@ mod tests {
             assert_eq!(&data[..4], &prefix);
             assert_eq!(&data[4..6], &[version, i]);
         }
+    }
+
+    #[test]
+    fn batched_reader_accepts_exact_mtu_and_rejects_one_extra_byte() {
+        let (peer, tun) = UnixDatagram::pair().unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let file = File::from(OwnedFd::from(tun));
+        let _host = start(file, PlatformPlan::default(), 1500, "fixture", Some(tx)).unwrap();
+        let mut data = vec![0x45; 1505];
+        data[..HEAD].copy_from_slice(&IPV4);
+        peer.send(&data).unwrap();
+        data.pop();
+        peer.send(&data).unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(rx.blocking_recv());
+        });
+        assert_eq!(
+            wait.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            vec![data[HEAD..].to_vec()]
+        );
     }
 
     #[test]

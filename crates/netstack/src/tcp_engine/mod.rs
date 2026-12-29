@@ -134,6 +134,110 @@ impl std::ops::Deref for TcpReadChunk {
 // sing-tun stack_go_tcp_input.go: flush each ingress turn during startup.
 const ACK_RAMP_BYTES: i64 = 256 * 1024;
 
+/// Ordered retransmit storage, inspired by sing-tun goTransmitStore.
+/// A bridge read can become an owned run. Small borrowed writes coalesce
+/// into bounded chunks, so byte-sized writes cannot create a descriptor
+/// per byte. All offsets exposed to TCP remain relative to tx_base.
+#[derive(Default)]
+pub(crate) struct TransmitStore {
+    runs: VecDeque<(usize, Vec<u8>)>,
+    base: usize,
+    len: usize,
+}
+
+impl TransmitStore {
+    const BLOCK: usize = 64 * 1024;
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn push(&mut self, data: Cow<'_, [u8]>) {
+        if let Cow::Owned(v) = data {
+            if (4096..=Self::BLOCK).contains(&v.len()) && v.capacity() - v.len() <= v.len() / 8 {
+                let pos = self.base + self.len;
+                self.len += v.len();
+                self.runs.push_back((pos, v));
+                return;
+            }
+            self.append_bytes(&v);
+        } else {
+            self.append_bytes(&data);
+        }
+    }
+    fn append_bytes(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if self
+                .runs
+                .back()
+                .is_none_or(|(_, run)| run.len() == Self::BLOCK)
+            {
+                self.runs.push_back((
+                    self.base + self.len,
+                    Vec::with_capacity(input.len().min(Self::BLOCK)),
+                ));
+            }
+            let tail = &mut self.runs.back_mut().unwrap().1;
+            let n = input.len().min(Self::BLOCK - tail.len());
+            tail.extend_from_slice(&input[..n]);
+            self.len += n;
+            input = &input[n..];
+        }
+    }
+    fn retire(&mut self, n: usize) {
+        self.len -= n;
+        self.base += n;
+        while self
+            .runs
+            .front()
+            .is_some_and(|(start, v)| start + v.len() <= self.base)
+        {
+            self.runs.pop_front();
+        }
+        // Keep run positions independent of total stream length
+        // even on 32-bit hosts. A partially retired first block
+        // can still start before the live byte range.
+        if self.base >= 1 << 30 {
+            let shift = self.runs.front().map_or(self.base, |(start, _)| *start);
+            for (start, _) in &mut self.runs {
+                *start -= shift;
+            }
+            self.base -= shift;
+        }
+        if self.len == 0 {
+            self.base = 0;
+            if self.runs.capacity() > 64 {
+                self.runs = VecDeque::new();
+            }
+        }
+    }
+    fn append_range(&self, start: usize, len: usize, out: &mut Vec<u8>) {
+        if len == 0 {
+            return;
+        }
+        debug_assert!(start + len <= self.len);
+        let mut pos = self.base + start;
+        let end = pos + len;
+        let mut i = if self
+            .runs
+            .front()
+            .is_some_and(|(first, run)| pos < first + run.len())
+        {
+            0
+        } else {
+            self.runs.partition_point(|(start, _)| *start <= pos) - 1
+        };
+        while pos < end {
+            let (base, v) = &self.runs[i];
+            let next = end.min(*base + v.len());
+            out.extend_from_slice(&v[pos - *base..next - *base]);
+            pos = next;
+            i += 1;
+        }
+    }
+}
+
 pub struct TcpEngine {
     config: TcpEngineConfig,
     params: ProfileParams,
@@ -152,6 +256,65 @@ pub struct TcpEngine {
     started_ms: u64,
     burst_acks: bool,
     retry_emit: bool,
+    poll_ids: Vec<ConnId>,
+    pacing_clock_us: u64,
+}
+
+impl Conn {
+    // Return the offered window even for an old segment: duplicate ACK
+    // processing compares it with the previously accepted window.
+    fn update_peer_window(&mut self, seg: &Segment) -> u64 {
+        let window = (seg.window as u64)
+            << if self.ws_enabled {
+                self.peer_ws_shift
+            } else {
+                0
+            };
+        if seq_diff(seg.seq, self.peer_wnd_seq) > 0
+            || (seg.seq == self.peer_wnd_seq && seq_diff(seg.ack, self.peer_wnd_ack) >= 0)
+        {
+            self.peer_wnd = window;
+            self.peer_wnd_seq = seg.seq;
+            self.peer_wnd_ack = seg.ack;
+            if window > 0 {
+                self.persist_deadline_ms = None;
+                self.persist_backoff_ms = self.rto_ms;
+            }
+        }
+        window
+    }
+
+    /// True requests an immediate ACK. Otherwise keep the earliest timer.
+    fn ack_due(&mut self, burst_acks: bool, now_ms: u64) -> bool {
+        let due = self.ack_pending >= ack_threshold(self);
+        let closing_window =
+            burst_acks && self.ack_pending > 0 && self.advertised_window() < self.window_unit();
+        if self.force_ack || closing_window || (!burst_acks && due) {
+            return true;
+        }
+        if self.ack_pending > 0 {
+            // Due now means the end of this bounded TUN turn. A
+            // piggyback or a forced ACK may still cover the batch.
+            let deadline = if burst_acks && (self.rcv_nxt < ACK_RAMP_BYTES || due) {
+                now_ms
+            } else {
+                now_ms.saturating_add(DELAYED_ACK_MS)
+            };
+            self.schedule_ack(deadline);
+        }
+        false
+    }
+
+    fn append_contiguous(&mut self, packet: Cow<'_, [u8]>, data: std::ops::Range<usize>) {
+        let len = data.len();
+        if len > 0 {
+            self.rx_ready
+                .push_back(TcpReadChunk::from_packet(packet, data));
+            self.rx_ready_len += len;
+            self.rcv_nxt += len as i64;
+            self.ack_pending += len;
+        }
+    }
 }
 
 impl TcpEngine {
@@ -175,6 +338,8 @@ impl TcpEngine {
             started_ms: 0,
             burst_acks: false,
             retry_emit: false,
+            poll_ids: Vec::new(),
+            pacing_clock_us: 0,
         }
     }
 
@@ -347,7 +512,7 @@ impl TcpEngine {
             created_ms: now_ms,
             last_activity_ms: now_ms,
             send_isn: isn,
-            tx: Vec::new(),
+            tx: TransmitStore::default(),
             tx_base: 0,
             tx_una: 0,
             tx_sent: 0,
@@ -478,6 +643,32 @@ impl TcpEngine {
         ecn_bits: u8,
         now_ms: u64,
     ) -> Vec<u8> {
+        self.build_frame(
+            conn,
+            seq,
+            ack,
+            flags,
+            options,
+            payload.len(),
+            ecn_bits,
+            now_ms,
+            |out| out.extend_from_slice(payload),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_frame(
+        &self,
+        conn: &Conn,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        options: &[u8],
+        payload_len: usize,
+        ecn_bits: u8,
+        now_ms: u64,
+        append: impl FnOnce(&mut Vec<u8>),
+    ) -> Vec<u8> {
         // Single allocation, payload copied exactly once.
         // The previous shape built a segment Vec (payload
         // copy 1), a pseudo-header Vec holding another copy
@@ -504,7 +695,7 @@ impl TcpEngine {
             0
         };
         let opts_len = (options.len() + ts_len).next_multiple_of(4);
-        let tcp_len = 20 + opts_len + payload.len();
+        let tcp_len = 20 + opts_len + payload_len;
         self.ip_id.set(self.ip_id.get().wrapping_add(1));
         let mut packet = Vec::with_capacity(ip_len + tcp_len);
         match (local.0, peer.0) {
@@ -551,7 +742,7 @@ impl TcpEngine {
         while packet.len() - seg_start < 20 + opts_len {
             packet.push(1); // NOP padding to a 4-byte boundary
         }
-        packet.extend_from_slice(payload);
+        append(&mut packet);
         // TCP checksum over the pseudo-header (stack array,
         // no allocation) and the segment in place.
         let mut pseudo = [0u8; 40];
@@ -663,21 +854,8 @@ impl TcpEngine {
         let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
-        let due = conn.ack_pending >= ack_threshold(conn);
-        let closing_window = self.burst_acks
-            && conn.ack_pending > 0
-            && conn.advertised_window() < conn.window_unit();
-        if conn.force_ack || closing_window || (!self.burst_acks && due) {
+        if conn.ack_due(self.burst_acks, now_ms) {
             self.send_ack(id, now_ms);
-        } else if conn.ack_pending > 0 {
-            // Due now means the end of this bounded TUN turn. A
-            // piggyback or a forced ACK may still cover the batch.
-            let deadline = if self.burst_acks && (conn.rcv_nxt < ACK_RAMP_BYTES || due) {
-                now_ms
-            } else {
-                now_ms.saturating_add(DELAYED_ACK_MS)
-            };
-            conn.schedule_ack(deadline);
         }
     }
 
@@ -866,6 +1044,24 @@ impl TcpEngine {
         let Some(seg) = parse_segment(&packet) else {
             return;
         };
+        self.dispatch_segment(packet, seg, now_ms);
+    }
+
+    /// For the tunnel's established-flow path. The IP metadata must
+    /// describe this same reassembled, length-checked packet. TCP
+    /// options and header length are still parsed by the common parser.
+    pub fn input_parsed_owned(
+        &mut self,
+        packet: Vec<u8>,
+        ip: &crate::stack::ParsedPacket,
+        now_ms: u64,
+    ) {
+        if let Some(seg) = segment::parse_tcp(&packet, ip) {
+            self.dispatch_segment(Cow::Owned(packet), seg, now_ms);
+        }
+    }
+
+    fn dispatch_segment(&mut self, packet: Cow<'_, [u8]>, seg: Segment, now_ms: u64) {
         let key = (seg.src, seg.dst);
         let Some(&id) = self.index.get(&key) else {
             if seg.flags & FLAG_RST != 0 {
@@ -928,8 +1124,10 @@ impl TcpEngine {
     }
 
     fn input_segment(&mut self, id: ConnId, seg: Segment, packet: Cow<'_, [u8]>, now_ms: u64) {
-        let state = self.conns.get(&id).map(|c| c.state);
-        let Some(state) = state else { return };
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        let state = conn.state;
         if state == TcpState::Closed {
             if seg.flags & FLAG_RST == 0 {
                 self.send_rst_for(&seg, now_ms);
@@ -938,7 +1136,6 @@ impl TcpEngine {
         }
         // Duplicate SYN handling (sing-tun handleTCPSyn).
         if seg.flags & FLAG_SYN != 0 && seg.flags & FLAG_ACK == 0 {
-            let conn = self.conns.get(&id).unwrap();
             if state == TcpState::SynSent {
                 // Simultaneous open.
                 let peer_isn = seg.seq;
@@ -973,7 +1170,6 @@ impl TcpEngine {
             return;
         }
 
-        let conn = self.conns.get_mut(&id).unwrap();
         conn.last_activity_ms = now_ms;
         if conn.keepalive {
             conn.keepalive_probes = 0;
@@ -999,6 +1195,36 @@ impl TcpEngine {
                     conn.ts_recent = tsval;
                 }
             }
+        }
+
+        // In-order TUN upload, after the normal activity, keepalive
+        // and PAWS checks. Before the first local data byte there is
+        // no send flight, loss scoreboard or piggyback opportunity.
+        // Use the same window, ownership and ACK rules without looking
+        // up the connection again for each step. All other traffic
+        // (including CE, SACK, gaps and window trims) takes the full path.
+        if self.burst_acks
+            && state == TcpState::Established
+            && seg.flags & !FLAG_PSH == FLAG_ACK
+            && seg.ecn != 3
+            && seg.sack_blocks.is_empty()
+            && conn.tx_base == 0
+            && conn.tx.is_empty()
+            && !conn.fin_queued
+            && seg.ack == conn.send_isn.wrapping_add(1)
+            && seg.payload_len() > 0
+            && seq_diff(seg.seq, conn.peer_isn.wrapping_add(1)) as i64 == conn.rcv_nxt
+            && seg.payload_len() as u64 <= conn.advertised_window()
+            && conn.peer_fin.is_none()
+            && conn.rx_ooo.is_empty()
+        {
+            conn.update_peer_window(&seg);
+            self.stats.bytes_received += seg.payload_len() as u64;
+            conn.append_contiguous(packet, seg.payload_range);
+            if conn.ack_due(true, now_ms) {
+                self.send_ack(id, now_ms);
+            }
+            return;
         }
 
         if seg.flags & FLAG_RST != 0 {
@@ -1205,23 +1431,7 @@ impl TcpEngine {
             }
             // Window update (only from newer segments).
             let prev_window = conn.peer_wnd;
-            let window = (seg.window as u64)
-                << if conn.ws_enabled {
-                    conn.peer_ws_shift
-                } else {
-                    0
-                };
-            if seq_diff(seg.seq, conn.peer_wnd_seq) > 0
-                || (seg.seq == conn.peer_wnd_seq && seq_diff(seg.ack, conn.peer_wnd_ack) >= 0)
-            {
-                conn.peer_wnd = window;
-                conn.peer_wnd_seq = seg.seq;
-                conn.peer_wnd_ack = seg.ack;
-                if window > 0 {
-                    conn.persist_deadline_ms = None;
-                    conn.persist_backoff_ms = conn.rto_ms;
-                }
-            }
+            let window = conn.update_peer_window(seg);
             // SACK scoreboard.
             let mut newly_sacked = 0usize;
             if conn.sack_permitted && !seg.sack_blocks.is_empty() {
@@ -1359,10 +1569,7 @@ impl TcpEngine {
                 // Compact acked prefix occasionally.
                 if conn.tx_una >= 64 * 1024 && conn.tx_una * 2 >= conn.tx.len() {
                     let una = conn.tx_una;
-                    conn.tx.drain(..una);
-                    if conn.tx.capacity() > 256 * 1024 && conn.tx.capacity() > conn.tx.len() * 4 {
-                        conn.tx.shrink_to_fit();
-                    }
+                    conn.tx.retire(una);
                     conn.tx_sent -= una;
                     conn.tx_una = 0;
                     conn.tx_base += una;
@@ -1614,14 +1821,7 @@ impl TcpEngine {
         }
         self.stats.bytes_received += data.len() as u64;
         if start == conn.rcv_nxt {
-            let len = data.len();
-            if len > 0 {
-                conn.rx_ready
-                    .push_back(TcpReadChunk::from_packet(packet, data));
-            }
-            conn.rx_ready_len += len;
-            conn.rcv_nxt += len as i64;
-            conn.ack_pending += len;
+            conn.append_contiguous(packet, data);
             // Immediately acknowledge a repaired gap, even when
             // only a short prefix of the missing range arrived.
             if self.burst_acks && !conn.rx_ooo.is_empty() {
@@ -1696,16 +1896,9 @@ impl TcpEngine {
                                                                    // Borrow the payload straight out of the transmit
                                                                    // buffer; build_packet copies it once into the
                                                                    // packet. (This used to clone the slice first.)
-        let packet = self.build_packet(
-            conn,
-            seq,
-            ack,
-            flags,
-            &opts,
-            &conn.tx[start..start + len],
-            ecn_bits,
-            now_ms,
-        );
+        let packet = self.build_frame(conn, seq, ack, flags, &opts, len, ecn_bits, now_ms, |out| {
+            conn.tx.append_range(start, len, out)
+        });
         // A few free bytes need not fit the entire packet. A
         // rejected packet did not go on the wire: it cannot consume
         // ACK state or sequence space, hide a future repair retry,
@@ -1772,6 +1965,15 @@ impl TcpEngine {
         true
     }
 
+    /// Refine the millisecond clock for token accrual only. No clock
+    /// syscall per segment. Callers without a finer clock retain the
+    /// same millisecond behavior and all timers remain in milliseconds.
+    pub fn set_pacing_clock(&mut self, elapsed: std::time::Duration) {
+        if self.burst_acks {
+            self.pacing_clock_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        }
+    }
+
     /// Send new data within cwnd / peer window / pacing, then
     /// FIN when queued and drained.
     fn emit(&mut self, id: ConnId, now_ms: u64) {
@@ -1827,8 +2029,16 @@ impl TcpEngine {
             };
             if let Some(rate) = pacing_rate {
                 let conn = self.conns.get_mut(&id).unwrap();
-                let elapsed = now_ms.saturating_sub(conn.cong.pacing_last_ms) as f64;
-                conn.cong.pacing_last_ms = now_ms;
+                // Multiple ACK turns can occur in a single millisecond.
+                // Only use a sample from this exact tick. As before, one
+                // timestamp cannot replenish the same tokens twice.
+                let now_us = if self.pacing_clock_us / 1000 == now_ms {
+                    self.pacing_clock_us
+                } else {
+                    now_ms.saturating_mul(1000)
+                };
+                let elapsed = now_us.saturating_sub(conn.cong.pacing_last_us) as f64 / 1000.0;
+                conn.cong.pacing_last_us = conn.cong.pacing_last_us.max(now_us);
                 let window_ms = conn
                     .srtt_ms
                     .unwrap_or(conn.cong.bbr_min_rtt_ms)
@@ -1919,6 +2129,21 @@ impl TcpEngine {
         if accepted == 0 {
             return 0;
         }
+        self.queue_write(id, Cow::Borrowed(&data[..accepted]), now_ms);
+        accepted
+    }
+
+    /// Adopt one entire bridge read if credit permits. On a short
+    /// window the caller retains the chunk and handles partial writes.
+    pub fn write_owned(&mut self, id: ConnId, data: Vec<u8>, now_ms: u64) -> Result<(), Vec<u8>> {
+        if data.is_empty() || data.len() > self.write_space(id) {
+            return Err(data);
+        }
+        self.queue_write(id, Cow::Owned(data), now_ms);
+        Ok(())
+    }
+
+    fn queue_write(&mut self, id: ConnId, data: Cow<'_, [u8]>, now_ms: u64) {
         if let Some(conn) = self.conns.get_mut(&id) {
             // Idle restart: nothing in flight and no send
             // for longer than the RTO (srtt known proves a
@@ -1930,11 +2155,13 @@ impl TcpEngine {
             {
                 let mss = conn.mss;
                 conn.cong.on_idle_restart(mss, now_ms);
+                if self.pacing_clock_us / 1000 == now_ms {
+                    conn.cong.pacing_last_us = self.pacing_clock_us;
+                }
             }
-            conn.tx.extend_from_slice(&data[..accepted]);
+            conn.tx.push(data);
         }
         self.emit(id, now_ms);
-        accepted
     }
 
     /// Read contiguous received data as standalone payload vectors.
@@ -1981,6 +2208,9 @@ impl TcpEngine {
             let Some(conn) = self.conns.get_mut(&id) else {
                 return out;
             };
+            // One allocation for the common case of a burst of MTU
+            // frames. Never reserve for an unbounded caller limit.
+            out.reserve(conn.rx_ready.len().min(max_chunks).min(64));
             while total < max_bytes && out.len() < max_chunks {
                 let Some(chunk) = conn.rx_ready.pop_front() else {
                     break;
@@ -2202,8 +2432,10 @@ impl TcpEngine {
     /// ACK, persist probe, TLP, keepalive, state expiry.
     pub fn poll(&mut self, now_ms: u64) {
         self.retry_emit = false;
-        let ids: Vec<ConnId> = self.conns.keys().copied().collect();
-        for id in ids {
+        // Snapshot before running timers that can remove a connection.
+        let mut ids = std::mem::take(&mut self.poll_ids);
+        ids.extend(self.conns.keys().copied());
+        for id in ids.drain(..) {
             let Some(conn) = self.conns.get(&id) else {
                 continue;
             };
@@ -2397,6 +2629,10 @@ impl TcpEngine {
             {
                 self.send_ack(id, now_ms);
             }
+        }
+        // Avoid retaining a previous high connection count indefinitely.
+        if ids.capacity() <= 1024 {
+            self.poll_ids = ids;
         }
     }
 }
@@ -3107,6 +3343,98 @@ mod tests {
             assert!(seg.payload_len() > 0, "no pure ACK before data");
             assert_eq!(seg.ack, 1001 + 2896, "ACK piggybacked");
         }
+    }
+
+    #[test]
+    fn tun_pacing_grants_only_elapsed_credit_within_a_tick() {
+        let (mut e, id, _) = tun_established();
+        let mss = e.mss(id);
+        let c = e.conns.get_mut(&id).unwrap();
+        c.cong.cwnd = (10 * mss) as f64;
+        c.srtt_ms = Some(1.0);
+        c.cong.pacing_last_us = 11_000;
+        c.cong.pacing_tokens = 0.0;
+        e.set_pacing_clock(std::time::Duration::from_micros(11_100));
+        assert_eq!(e.write(id, &vec![0; 6 * mss], 11), 6 * mss);
+        assert_eq!(e.take_output().len(), 1);
+        e.poll(11);
+        assert!(e.take_output().is_empty());
+        e.set_pacing_clock(std::time::Duration::from_micros(11_300));
+        e.poll(11);
+        assert_eq!(e.take_output().len(), 2);
+        assert_eq!(e.conns[&id].flight(), 3 * mss);
+    }
+
+    #[test]
+    fn adopted_transmit_ranges_survive_compaction_and_repair() {
+        let mut store = TransmitStore::default();
+        let first = vec![1; 65536];
+        let ptr = first.as_ptr();
+        store.push(Cow::Owned(first));
+        assert_eq!(store.runs[0].1.as_ptr(), ptr);
+        store.push(Cow::Owned(vec![2; 65536]));
+        store.push(Cow::Borrowed(&[3; 19]));
+        store.retire(65533);
+        let mut out = Vec::new();
+        store.append_range(0, 7, &mut out);
+        assert_eq!(out, [1, 1, 1, 2, 2, 2, 2]);
+        store.retire(3);
+        assert_eq!(store.runs.len(), 2);
+        out.clear();
+        store.append_range(65534, 5, &mut out);
+        assert_eq!(out, [2, 2, 3, 3, 3]);
+        store.retire(store.len());
+        assert!(store.runs.is_empty());
+        for _ in 0..1000 {
+            store.push(Cow::Borrowed(b"x"));
+        }
+        assert_eq!(store.runs.len(), 1);
+    }
+
+    #[test]
+    fn checksum_carries_across_blocks_and_odd_parts() {
+        for n in [0, 1, 15, 20, 1501, 65535, 65536, 65537, 196615] {
+            let mut data = vec![0xffu8; n];
+            for i in (0..n).step_by(257) {
+                data[i] = i as u8;
+            }
+            let mut sum = 0u64;
+            for pair in data.chunks(2) {
+                sum += u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]) as u64;
+            }
+            while sum > 65535 {
+                sum = (sum & 65535) + (sum >> 16);
+            }
+            for k in [0, 1, 7, 65535, 65536, n] {
+                let (a, b) = data.split_at(k.min(n));
+                assert_eq!(checksum_parts(&[a, &[], b]), !(sum as u16));
+            }
+        }
+    }
+
+    #[test]
+    fn tun_upload_keeps_window_and_falls_back_for_control() {
+        let (mut e, id, isn) = tun_established();
+        let ack = isn.wrapping_add(1);
+        let data = vec![0x71; 1448];
+        let p = client_packet(1001, ack, FLAG_PSH | FLAG_ACK, 17, &[], &data, 0);
+        e.input_owned(p.clone(), 11);
+        assert_eq!(e.read_ready_len(id), data.len());
+        assert_eq!(e.conns[&id].peer_wnd, 17 << 7);
+        assert_eq!(e.conns[&id].ack_pending, data.len());
+        assert_eq!(e.output_len(), 0);
+        e.input_owned(p, 12);
+        assert_eq!(e.read_ready_len(id), data.len());
+        assert_eq!(e.take_output().len(), 1);
+        let next = 1001 + data.len() as u32;
+        let p = client_packet(next, ack, FLAG_ACK, 0, &[], b"x", 3);
+        e.input_owned(p, 13);
+        assert_eq!(e.stats().ecn_ce_received, 1);
+        assert_eq!(e.conns[&id].peer_wnd, 0);
+        assert_eq!(e.read(id, 4096, 14), [data.as_slice(), b"x"].concat());
+        let fin = client_packet(next + 1, ack, FLAG_FIN | FLAG_ACK, 7, &[], &[], 0);
+        e.input_owned(fin, 15);
+        assert!(e.peer_eof(id));
     }
 
     #[test]

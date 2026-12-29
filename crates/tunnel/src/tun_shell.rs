@@ -126,6 +126,15 @@ impl Drop for WakeGuard {
 /// pumps sleep indefinitely when idle (pipe and queue wake on
 /// close). Full bursts continue without re-polling the fd.
 pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, CoreError> {
+    packet_channel_from_fd_batched(fd, None)
+}
+
+/// Internal stack path. The caller still owns the fd, and device
+/// framing is unchanged. Only the reader-to-engine handoff is batched.
+pub fn packet_channel_from_fd_batched(
+    fd: std::os::fd::RawFd,
+    bursts: Option<common::inbound::BurstTx>,
+) -> Result<PacketChannel, CoreError> {
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd};
     let (mut host, kernel) = PacketChannel::pair();
@@ -136,6 +145,7 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         memory_pressure: _,
         close_guard: _,
     } = kernel;
+    let tx = common::inbound::DeviceIngress::new(tx, bursts);
     // Dup first: the host keeps its own handle (Android
     // VpnService ParcelFileDescriptor, closed by the host on
     // stop) while the kernel owns only this dup. Adopting the
@@ -168,7 +178,16 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         .params()
         .read_batch;
     let reader = std::thread::spawn(move || {
-        let burst = if nonblocking { limit } else { 1 };
+        // On Android the host may have only a single read batch in
+        // flight. Publish up to half a batch before draining the rest
+        // so the stack can process it concurrently with the fd reader.
+        let burst = if !nonblocking {
+            1
+        } else if cfg!(target_os = "android") {
+            limit.div_ceil(2)
+        } else {
+            limit
+        };
         let mut slot = vec![0u8; 65535];
         let mut batch = Vec::with_capacity(burst);
         let mut ready = false;
@@ -236,8 +255,14 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                 end = true;
                 break;
             }
-            ready = nonblocking && (batch.len() == burst || bytes >= 1024 * 1024);
-            if !common::inbound::publish_packet_burst(&tx, &mut batch, &reader_closed) || end {
+            // After a productive read, publication itself can take
+            // long enough for the next packet to arrive. Try once
+            // before polling. An empty turn always goes back to poll.
+            ready = nonblocking
+                && (!batch.is_empty() && cfg!(target_os = "android")
+                    || batch.len() == burst
+                    || bytes >= 1024 * 1024);
+            if !tx.publish(&mut batch, &reader_closed) || end {
                 break;
             }
         }
