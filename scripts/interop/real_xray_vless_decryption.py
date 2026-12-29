@@ -10,10 +10,9 @@ prove Rust-client <-> Rust-server. This script generates the
 key pair with the real `xray vlessenc`, puts `decryption` on
 the Rust inbound and `encryption` on a real Xray client
 (socks inbound -> vless outbound), and checks TCP small +
-256 KiB + UDP, 0-RTT ticket resumption on the second
-connection, native/xorpub/random appearance modes, 1-RTT
-forcing, single-relay variants (X25519-only / ML-KEM-768-
-only when vlessenc emits both relays), and explicit failure
+256 KiB + UDP, a second connection with the same client (not
+proof of resumption), native/xorpub/random modes, forced 1-RTT,
+both independent authentication pairs and explicit failure
 with a tampered client key.
 
 Xray version is pinned by the workflow (XRAY_VERSION) and
@@ -23,6 +22,7 @@ silently testing another peer.
 import argparse
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -35,29 +35,27 @@ UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 STRING_RE = re.compile(r"mlkem768x25519plus\.[A-Za-z0-9._\-]+")
 
 
-def vlessenc_pair(xray):
-    out = run([xray, "vlessenc"], timeout=30)
-    text = out.stdout + out.stderr
-    strings = STRING_RE.findall(text)
-    decryption = [s for s in strings
-                  if re.search(r"\.(native|xorpub|random)\."
-                               r"[0-9]+s\.", s)]
-    encryption = [s for s in strings
-                  if re.search(r"\.(native|xorpub|random)\."
-                               r"[01]rtt\.", s)]
-    # Xray 25.9.11 prints two authentication options (X25519
-    # first, then ML-KEM-768), each a decryption+encryption
-    # pair; use the first (X25519) pair, never mix them.
-    require(len(decryption) >= 1
-            and len(decryption) == len(encryption),
-            "could not parse decryption + encryption pairs "
-            f"from `xray vlessenc` output:\n{text[:2000]}")
-    log(f"vlessenc offered {len(decryption)} auth pair(s); "
-        "using the first (X25519)")
-    log(f"vlessenc pair: decryption blocks="
-        f"{len(decryption[0].split('.'))} encryption blocks="
-        f"{len(encryption[0].split('.'))}")
-    return decryption[0], encryption[0]
+def vlessenc_pairs(xray):
+    # Never forward command output on failure. Both streams may contain
+    # generated credentials. The pinned command emits two separate pairs.
+    out = run([xray, "vlessenc"], timeout=30, check=False)
+    require(out.returncode == 0, "xray vlessenc failed")
+    values = STRING_RE.findall(out.stdout)
+    require(len(values) == 4, "expected two vlessenc authentication pairs")
+    pairs = {}
+    for decryption, encryption in zip(values[::2], values[1::2]):
+        d_head, _, d_keys = key_blocks(decryption)
+        e_head, _, e_keys = key_blocks(encryption)
+        require(d_head[1] == e_head[1] == "native"
+                and re.fullmatch(r"[0-9]+s", d_head[2])
+                and e_head[2] == "0rtt"
+                and len(d_keys) == len(e_keys) == 1,
+                "unexpected vlessenc output format")
+        kind = {(43, 43): "x25519", (86, 1579): "mlkem768"}.get(
+            (len(d_keys[0]), len(e_keys[0])))
+        require(kind and kind not in pairs, "unexpected authentication pair")
+        pairs[kind] = (decryption, encryption)
+    return pairs
 
 
 def key_blocks(value):
@@ -69,9 +67,9 @@ def key_blocks(value):
     head, rest = parts[:3], parts[3:]
     padding = [p for p in rest if len(p) < 20]
     keys = [p for p in rest if len(p) >= 20]
-    require(keys, f"no key block in {value[:60]}...")
+    require(keys, "missing vlessenc key block")
     require(rest == padding + keys,
-            f"unexpected block order in {value[:60]}...")
+            "unexpected vlessenc block order")
     return head, padding, keys
 
 
@@ -92,32 +90,6 @@ def with_rtt(encryption, rtt):
     head, pad, keys = key_blocks(encryption)
     head[2] = rtt
     return rebuild(head, pad, keys)
-
-
-def single_relay_variants(decryption, encryption):
-    """(name, decryption, encryption) per relay key when
-    vlessenc emitted more than one. Relay kind by decoded
-    size class: X25519 private/public blocks are 43 chars,
-    ML-KEM seed 86, ML-KEM encapsulation key ~1579."""
-    d_head, d_pad, d_keys = key_blocks(decryption)
-    e_head, e_pad, e_keys = key_blocks(encryption)
-    require(len(d_keys) == len(e_keys),
-            f"relay count mismatch decryption {len(d_keys)} "
-            f"vs encryption {len(e_keys)}")
-    log(f"vlessenc relays: {len(d_keys)} "
-        f"(decryption key lens {[len(k) for k in d_keys]}, "
-        f"encryption key lens {[len(k) for k in e_keys]})")
-    variants = []
-    if len(d_keys) > 1:
-        for index, (d_key, e_key) in enumerate(
-                zip(d_keys, e_keys)):
-            kind = ("x25519" if len(e_key) < 100
-                    else "mlkem768")
-            variants.append((
-                f"single-relay-{kind}-{index}",
-                rebuild(d_head, d_pad, [d_key]),
-                rebuild(e_head, e_pad, [e_key])))
-    return variants
 
 
 def rust_server_config(port, decryption):
@@ -225,8 +197,13 @@ def tampered_key_case(rust_bin, xray, work, echo, decryption,
         try:
             socks5_tcp_echo(socks_port, "127.0.0.1", echo.port,
                             b"must-not-pass", timeout=20)
-        except Exception as error:  # noqa: BLE001 - expected
-            log(f"tampered key correctly failed: {error}")
+        except (Failure, ConnectionError) as error:
+            require(client.poll() is None and server.poll() is None,
+                    "peer exited during negative control")
+            if isinstance(error, Failure):
+                require(str(error).startswith(("echo closed", "socks connect reply code")),
+                        "unexpected failure during negative control")
+            log(f"tampered key rejected ({type(error).__name__})")
         else:
             raise Failure("tampered encryption key "
                           "unexpectedly passed data")
@@ -253,26 +230,36 @@ def main():
     require_version(args.xray_bin,
                     version.stdout + version.stderr,
                     [args.xray_version], "Xray-core")
-    decryption, encryption = vlessenc_pair(args.xray_bin)
-    echo = EchoServers()
-    try:
-        run_case(args.rust_bin, args.xray_bin, work, echo,
-                 "default-pair", decryption, encryption)
-        for mode in ("xorpub", "random"):
-            d, e = with_mode(decryption, encryption, mode)
-            run_case(args.rust_bin, args.xray_bin, work, echo,
-                     f"mode-{mode}", d, e)
-        run_case(args.rust_bin, args.xray_bin, work, echo,
-                 "force-1rtt", decryption,
-                 with_rtt(encryption, "1rtt"))
-        for name, d, e in single_relay_variants(
-                decryption, encryption):
-            run_case(args.rust_bin, args.xray_bin, work, echo,
-                     name, d, e)
-        tampered_key_case(args.rust_bin, args.xray_bin, work,
-                          echo, decryption, encryption)
-    finally:
-        echo.close()
+    pairs = vlessenc_pairs(args.xray_bin)
+    # Only the summary is inside the uploaded artifact directory. Child
+    # logs (including startup failures) and configs stay in private scratch.
+    with tempfile.TemporaryDirectory(prefix="vless-interop-") as tmp, \
+            (work / "summary.txt").open("w", encoding="utf-8") as summary:
+        echo = EchoServers(bind="127.0.0.1")
+        current = "setup"
+        try:
+            for kind, (decryption, encryption) in pairs.items():
+                for mode in ("native", "xorpub", "random"):
+                    current = f"{kind}-{mode}"
+                    d, e = with_mode(decryption, encryption, mode)
+                    run_case(args.rust_bin, args.xray_bin, tmp, echo,
+                             current, d, e)
+                    print(current, "PASS", file=summary, flush=True)
+                current = f"{kind}-force-1rtt"
+                run_case(args.rust_bin, args.xray_bin, tmp, echo,
+                         current, decryption, with_rtt(encryption, "1rtt"))
+                print(current, "PASS", file=summary, flush=True)
+            current = "x25519-tampered"
+            tampered_key_case(args.rust_bin, args.xray_bin, tmp, echo,
+                              *pairs["x25519"])
+            print(current, "REJECTED", file=summary)
+        except Exception as error:
+            # real_common.wait_tcp may include a child log tail.
+            reason = type(error).__name__
+            print(current, "FAIL", reason, file=summary)
+            raise Failure(f"{current} failed ({reason})") from None
+        finally:
+            echo.close()
     log("Xray VLESS decryption interop: all cases pass")
     return 0
 

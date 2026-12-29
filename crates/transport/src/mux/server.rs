@@ -22,12 +22,21 @@ pub async fn serve_mux_session(
     brutal: Option<BrutalOptions>,
     handler: MuxHandler,
 ) -> Result<(), CoreError> {
-    let session_fd = common::box_stream_raw_fd(&stream);
+    // Keep the socket alive only for the lifetime of the parent
+    // session. A slow substream may outlive the session itself.
+    let socket = brutal
+        .and_then(|_| BrutalSocket::capture(&stream))
+        .map(Arc::new);
+    let session_socket = socket.as_ref().map(Arc::downgrade).unwrap_or_default();
     // Intercept the brutal exchange stream (sing-mux
     // server.go): it never reaches the route handler.
     let handler: MuxHandler = std::sync::Arc::new(move |request, stream| {
         if !request.udp && request.host == BRUTAL_EXCHANGE_DOMAIN {
-            Box::pin(serve_brutal_exchange(stream, brutal, session_fd))
+            Box::pin(serve_brutal_exchange(
+                stream,
+                brutal,
+                session_socket.clone(),
+            ))
         } else {
             handler(request, stream)
         }

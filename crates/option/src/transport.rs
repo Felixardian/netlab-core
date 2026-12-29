@@ -889,7 +889,7 @@ pub(crate) fn parse_multiplex(
         out.brutal_down_mbps = brutal.get("down_mbps").and_then(Value::as_i64).unwrap_or(0);
         // common/mux/client.go: brutal speeds below the minimum are
         // rejected (BrutalMinSpeedBPS = 65536 B/s).
-        if out.brutal_enabled {
+        if out.enabled && out.brutal_enabled {
             // C-TR-9: saturating — a huge configured mbps
             // must not overflow i64 (debug panic / release
             // wrap to a negative that fails the minimum).

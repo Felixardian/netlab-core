@@ -920,22 +920,9 @@ impl Engine {
                 )
                 .await
             }
-            Some(OutboundKind::Tor {
-                executable_path,
-                extra_args,
-                data_directory,
-                torrc,
-                detour,
-                domain_resolver,
-            }) => {
-                let params = proto::outbound::tor::TorParams {
-                    executable_path: executable_path.clone(),
-                    extra_args: extra_args.clone(),
-                    data_directory: data_directory.clone(),
-                    torrc: torrc.clone(),
-                    detour: detour.clone(),
-                    domain_resolver: domain_resolver.is_some(),
-                };
+            Some(kind @ OutboundKind::Tor { .. }) => {
+                let params = proto::outbound::tor::TorParams::from_kind(&kind)
+                    .expect("matched Tor outbound");
                 let tor_backend = proto::outbound::tor::validate(&params)?;
                 let cell = {
                     let mut clients = self.proto_cache.tor_clients.lock().await;

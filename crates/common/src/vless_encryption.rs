@@ -11,37 +11,13 @@ use ml_kem::EncapsulationKey768;
 
 pub const MLKEM768_EK: usize = 1184;
 
-fn b64url_decode(s: &str) -> Option<Vec<u8>> {
-    let mut table = [255u8; 256];
-    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        .iter()
-        .enumerate()
-    {
-        table[*c as usize] = i as u8;
-    }
-    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
-    let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
-        let mut vals = [0u8; 4];
-        for (i, b) in chunk.iter().enumerate() {
-            vals[i] = table[*b as usize];
-            if vals[i] == 255 {
-                return None;
-            }
-        }
-        let n = ((vals[0] as u32) << 18)
-            | ((vals[1] as u32) << 12)
-            | ((vals[2] as u32) << 6)
-            | vals[3] as u32;
-        out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
+/// Xray infra/conf/vless.go uses raw URL-safe base64 for both directions.
+/// The protocol has no padding characters or partial single-symbol groups.
+pub fn decode_key(s: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .ok()
 }
 
 /// Parsed `encryption` value (config.go NewClient fields).
@@ -79,6 +55,9 @@ pub fn parse_vless_encryption(
     let mut paddings: Vec<&str> = Vec::new();
     let mut keys_bytes: Vec<Vec<u8>> = Vec::new();
     for field in &parts[3..] {
+        if field.is_empty() {
+            return Err(invalid("empty block"));
+        }
         if field.len() < 20 {
             if !keys_bytes.is_empty() {
                 return Err(invalid("padding parameter after keys"));
@@ -86,7 +65,7 @@ pub fn parse_vless_encryption(
             paddings.push(field);
             continue;
         }
-        let key = b64url_decode(field).ok_or_else(|| invalid("decode key"))?;
+        let key = decode_key(field).ok_or_else(|| invalid("decode key"))?;
         if key.len() != 32 && key.len() != MLKEM768_EK {
             return Err(invalid(&format!("invalid key length: {}", key.len())));
         }
@@ -125,7 +104,7 @@ pub fn parse_padding(padding: &str) -> Result<(Vec<[i64; 3]>, Vec<[i64; 3]>), Co
     let mut max_len = 0i64;
     for (i, s) in padding.split('.').enumerate() {
         let x: Vec<&str> = s.split('-').collect();
-        if x.len() < 3 || x[0].is_empty() || x[1].is_empty() || x[2].is_empty() {
+        if x.len() != 3 || x[0].is_empty() || x[1].is_empty() || x[2].is_empty() {
             return Err(msg("invalid padding length/gap parameter"));
         }
         let mut y = [0i64; 3];
@@ -139,7 +118,7 @@ pub fn parse_padding(padding: &str) -> Result<(Vec<[i64; 3]>, Vec<[i64; 3]>), Co
         }
         if i % 2 == 0 {
             lens.push(y);
-            max_len += y[1].max(y[2]);
+            max_len = max_len.saturating_add(y[1].max(y[2]));
         } else {
             gaps.push(y);
         }

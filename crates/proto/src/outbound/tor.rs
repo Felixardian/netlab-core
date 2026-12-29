@@ -24,16 +24,15 @@
 //!   Readiness = SOCKS port accepts and answers the greeting;
 //!   bootstrap completion is not waited on (the SOCKS request
 //!   itself blocks inside tor until a circuit is ready), and
-//!   early process exit reports the stderr tail.
+//!   early process exit omits stderr when bridge options are present.
 //! - Embedded Arti (user decision 2026-12-17): selected when
 //!   neither external field is set. `data_directory`: Arti
 //!   state+cache under it (`<dir>/arti-state`, `<dir>/arti-cache`);
 //!   empty uses Arti defaults. `torrc`: `DataDirectory` (when
-//!   `data_directory` is empty), vanilla `Bridge` lines and
-//!   `UseBridges` map to Arti bridge config; pluggable-transport
-//!   bridges and every other key are explicit errors listing
-//!   all unsupported keys (set executable_path/extra_args to
-//!   pass them to a real tor process instead).
+//!   `data_directory` is empty), Bridge and
+//!   UseBridges map to Arti. ClientTransportPlugin supports an
+//!   existing local SOCKS5 PT. Other plugin forms require external
+//!   tor. The embedded backend never launches plugin executables.
 //!
 //! Both backends: `detour` and `domain_resolver` are explicit
 //! errors (relay connections cannot be routed through another
@@ -95,13 +94,55 @@ pub struct TorParams {
     pub domain_resolver: bool,
 }
 
+impl TorParams {
+    pub fn from_kind(kind: &common::OutboundKind) -> Option<Self> {
+        let common::OutboundKind::Tor {
+            executable_path,
+            extra_args,
+            data_directory,
+            torrc,
+            detour,
+            domain_resolver,
+        } = kind
+        else {
+            return None;
+        };
+        Some(Self {
+            executable_path: executable_path.clone(),
+            extra_args: extra_args.clone(),
+            data_directory: data_directory.clone(),
+            torrc: torrc.clone(),
+            detour: detour.clone(),
+            domain_resolver: domain_resolver.is_some(),
+        })
+    }
+}
+
+/// tor-ptmgr 0.49 unmanaged PT. Keep bridge parameters on this host.
+fn parse_plugin(
+    value: &str,
+) -> Result<(arti_client::config::PtTransportName, std::net::SocketAddr), &'static str> {
+    let invalid = "torrc ClientTransportPlugin requires a transport name, socks5 and a loopback address with a nonzero port (use external tor for other forms)";
+    let mut fields = value.split_whitespace();
+    let name = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
+    if fields.next() != Some("socks5") {
+        return Err(invalid);
+    }
+    let addr: std::net::SocketAddr = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
+    if fields.next().is_some() || !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(invalid);
+    }
+    Ok((name, addr))
+}
+
 /// Effective Arti configuration from the tor outbound fields.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TorConfig {
     pub data_directory: String,
-    /// Vanilla bridge lines (torrc `Bridge` values).
+    /// Direct or pluggable bridge lines (torrc `Bridge` values).
     pub bridges: Vec<String>,
     pub use_bridges: Option<bool>,
+    pub transports: Vec<(arti_client::config::PtTransportName, std::net::SocketAddr)>,
 }
 
 /// External tor process configuration: every field passes
@@ -181,6 +222,13 @@ fn parse_socks_port(value: &str) -> Result<std::net::SocketAddr, String> {
 /// every configured field. Pure, so config errors are
 /// testable offline.
 pub fn validate(params: &TorParams) -> Result<TorBackend, CoreError> {
+    validate_with_dialer(params, &net::current_dialer_options())
+}
+
+pub fn validate_with_dialer(
+    params: &TorParams,
+    dialer: &common::DialerOptions,
+) -> Result<TorBackend, CoreError> {
     let mut problems: Vec<String> = Vec::new();
     if let Some(detour) = &params.detour {
         problems.push(format!(
@@ -191,7 +239,6 @@ pub fn validate(params: &TorParams) -> Result<TorBackend, CoreError> {
         problems.push("domain_resolver is not supported: names resolve inside Tor".to_string());
     }
     // Dialer socket options neither backend can honor.
-    let dialer = net::current_dialer_options();
     let mut socket_fields: Vec<&str> = Vec::new();
     if dialer.bind_interface.is_some() {
         socket_fields.push("bind_interface");
@@ -208,7 +255,7 @@ pub fn validate(params: &TorParams) -> Result<TorBackend, CoreError> {
     if dialer.routing_mark != 0 {
         socket_fields.push("routing_mark");
     }
-    if net::effective_netns_path(&dialer).is_some() {
+    if net::effective_netns_path(dialer).is_some() {
         socket_fields.push("netns");
     }
     if dialer.tcp_fast_open {
@@ -254,7 +301,10 @@ pub fn validate(params: &TorParams) -> Result<TorBackend, CoreError> {
         while let Some(arg) = args.next() {
             let value = if arg.eq_ignore_ascii_case("--SocksPort") {
                 args.next().cloned()
-            } else if arg.len() > 12 && arg[..12].eq_ignore_ascii_case("--SocksPort=") {
+            } else if arg
+                .get(..12)
+                .is_some_and(|s| s.eq_ignore_ascii_case("--SocksPort="))
+            {
                 Some(arg[12..].to_string())
             } else {
                 None
@@ -278,33 +328,38 @@ pub fn validate(params: &TorParams) -> Result<TorBackend, CoreError> {
             socks_addr,
         })
     } else {
-        let mut data_directory = params.data_directory.clone();
+        let mut data_directory = expand_env(&params.data_directory);
         let mut bridges: Vec<String> = Vec::new();
         let mut use_bridges: Option<bool> = None;
+        let mut transports = Vec::new();
+        let mut required = std::collections::HashSet::new();
         let mut unsupported_torrc: Vec<String> = Vec::new();
         for (key, value) in &params.torrc {
             if key.eq_ignore_ascii_case("DataDirectory") {
                 if data_directory.is_empty() {
-                    data_directory = value.clone();
+                    data_directory = expand_env(value);
                 }
             } else if key.eq_ignore_ascii_case("Bridge") {
-                // torrc Bridge value is the bridge line without
-                // the leading keyword. A leading transport name
-                // (obfs4, snowflake, ...) needs a pluggable
-                // transport client Arti does not embed here.
-                let first = value.split_whitespace().next().unwrap_or_default();
-                let vanilla = first.contains(':') || first.starts_with('[');
-                if !vanilla {
-                    problems.push(format!(
-                        "torrc Bridge with pluggable transport {first} is not supported by the Arti backend (vanilla bridges only; set executable_path for a tor process)"
-                    ));
-                } else if value
-                    .parse::<arti_client::config::BridgeConfigBuilder>()
-                    .is_err()
-                {
-                    problems.push(format!("torrc Bridge line is invalid: {value}"));
-                } else {
-                    bridges.push(value.clone());
+                match value.parse::<arti_client::config::BridgeConfigBuilder>() {
+                    Ok(bridge) if bridge.build().is_ok() => {
+                        if let Some(name) = bridge.get_transport().filter(|name| !name.is_empty()) {
+                            required.insert(name.to_owned());
+                        }
+                        bridges.push(value.clone());
+                    }
+                    _ => problems.push("torrc Bridge line is invalid".to_owned()),
+                }
+            } else if key.eq_ignore_ascii_case("ClientTransportPlugin") {
+                match parse_plugin(value) {
+                    Ok((name, addr)) => {
+                        if transports.iter().any(|(known, _)| known == &name) {
+                            problems
+                                .push("duplicate torrc ClientTransportPlugin protocol".to_owned());
+                        } else {
+                            transports.push((name, addr));
+                        }
+                    }
+                    Err(error) => problems.push(error.to_string()),
                 }
             } else if key.eq_ignore_ascii_case("UseBridges") {
                 match value.trim() {
@@ -318,6 +373,16 @@ pub fn validate(params: &TorParams) -> Result<TorBackend, CoreError> {
                 unsupported_torrc.push(key.clone());
             }
         }
+        // Arti accepts a mix with just one usable bridge. Require every
+        // declared bridge to have a matching transport, independent of order.
+        if required
+            .iter()
+            .any(|name| !transports.iter().any(|(pt, _)| pt.to_string() == *name))
+        {
+            problems.push(
+                "torrc Bridge needs a matching ClientTransportPlugin (or external tor)".to_owned(),
+            );
+        }
         if use_bridges == Some(true) && bridges.is_empty() {
             problems.push("torrc UseBridges 1 with no Bridge lines".to_string());
         }
@@ -327,11 +392,17 @@ pub fn validate(params: &TorParams) -> Result<TorBackend, CoreError> {
                 unsupported_torrc.join(", ")
             ));
         }
-        TorBackend::Arti(TorConfig {
+        let config = TorConfig {
             data_directory,
             bridges,
             use_bridges,
-        })
+            transports,
+        };
+        if problems.is_empty() {
+            // Exercise the exact builder used at bootstrap, without I/O.
+            arti_config(&config)?;
+        }
+        TorBackend::Arti(config)
     };
     if problems.is_empty() {
         Ok(backend)
@@ -577,7 +648,7 @@ where
     }
 }
 
-async fn bootstrap_arti(config: &TorConfig, log: &TorLog) -> Result<Arc<ArtiClient>, CoreError> {
+fn arti_config(config: &TorConfig) -> Result<arti_client::TorClientConfig, CoreError> {
     let mut builder = if config.data_directory.is_empty() {
         arti_client::TorClientConfig::builder()
     } else {
@@ -590,17 +661,28 @@ async fn bootstrap_arti(config: &TorConfig, log: &TorLog) -> Result<Arc<ArtiClie
     for bridge in &config.bridges {
         let parsed: arti_client::config::BridgeConfigBuilder = bridge
             .parse()
-            .map_err(|error| msg(format!("tor outbound: bridge line: {error}")))?;
+            .map_err(|_| msg("tor outbound: invalid torrc Bridge"))?;
         builder.bridges().bridges().push(parsed);
+    }
+    for (protocol, endpoint) in &config.transports {
+        let mut transport = arti_client::config::pt::TransportConfigBuilder::default();
+        transport
+            .protocols(vec![protocol.clone()])
+            .proxy_addr(*endpoint);
+        builder.bridges().transports().push(transport);
     }
     if let Some(use_bridges) = config.use_bridges {
         builder
             .bridges()
             .enabled(arti_client::config::BoolOrAuto::Explicit(use_bridges));
     }
-    let config = builder
+    builder
         .build()
-        .map_err(|error| msg(format!("tor outbound: arti config: {error}")))?;
+        .map_err(|_| msg("tor outbound: invalid Arti configuration"))
+}
+
+async fn bootstrap_arti(config: &TorConfig, log: &TorLog) -> Result<Arc<ArtiClient>, CoreError> {
+    let config = arti_config(config)?;
     log.info("layer=bootstrap arti bootstrap starting".to_string());
     let client = arti_client::TorClient::create_bootstrapped(config)
         .await
@@ -613,7 +695,10 @@ async fn bootstrap_arti(config: &TorConfig, log: &TorLog) -> Result<Arc<ArtiClie
                 arti_client::HasKind::kind(&error),
                 retryable
             ));
-            msg(format!("tor outbound: arti bootstrap failed: {error}"))
+            msg(format!(
+                "tor outbound: arti bootstrap failed: {:?}",
+                arti_client::HasKind::kind(&error)
+            ))
         })?;
     // create_bootstrapped can return before the client is
     // ready for traffic (local evidence: frac up to 1.00
@@ -760,11 +845,22 @@ impl ExternalTor {
             }
         };
         let args = Self::build_args(config, &data_directory, managed);
+        // External tor can echo the entire Bridge line on stderr.
+        let sensitive = config.torrc.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("Bridge") || k.eq_ignore_ascii_case("ClientTransportPlugin")
+        }) || config.extra_args.iter().any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower.contains("bridge") || lower.contains("clienttransportplugin")
+        });
         let mut child = tokio::process::Command::new(&config.executable_path)
             .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            .stderr(if sensitive {
+                std::process::Stdio::null()
+            } else {
+                std::process::Stdio::piped()
+            })
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| {
@@ -786,7 +882,7 @@ impl ExternalTor {
                             let mut tail = tail.lock().unwrap();
                             tail.push_str(&String::from_utf8_lossy(&buf[..n]));
                             if tail.len() > 8192 {
-                                let cut = tail.len() - 8192;
+                                let cut = tail.ceil_char_boundary(tail.len() - 8192);
                                 tail.drain(..cut);
                             }
                         }
@@ -1428,6 +1524,7 @@ mod tests {
             TorBackend::Arti(TorConfig {
                 data_directory: String::new(),
                 bridges: Vec::new(),
+                transports: Vec::new(),
                 use_bridges: None,
             })
         );

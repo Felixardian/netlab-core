@@ -59,6 +59,30 @@ impl Engine {
                         "unimplemented inbound {tag} ({type_name}): {reason}"
                     ));
                 }
+                // snellv6.NewService checks the effective PSK in bytes.
+                // Keep the JSON field-presence checks independent of construction.
+                InboundKind::Snell {
+                    version: 6,
+                    psk,
+                    users,
+                    multi_user_authentication,
+                    ..
+                } => {
+                    let mut check = |value: &str, index: Option<usize>| {
+                        if !(12..=255).contains(&value.len()) {
+                            let field = index
+                                .map_or_else(|| "psk".to_owned(), |i| format!("users[{i}].psk"));
+                            problems.push(format!("inbound[{tag}]: snell: {field} length must be between 12 and 255 bytes"));
+                        }
+                    };
+                    if multi_user_authentication == "psk" {
+                        for (i, user) in users.iter().enumerate() {
+                            check(&user.psk, Some(i));
+                        }
+                    } else {
+                        check(psk, None);
+                    }
+                }
                 InboundKind::Cloudflared(options) => {
                     if let Err(error) = cloudflared::validate(options) {
                         problems.push(format!("inbound[{tag}]: {error}"));

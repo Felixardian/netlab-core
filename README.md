@@ -111,7 +111,7 @@ implementing crate; the summary below must not run ahead of code.
 | http | done | 1.1 + h2/h3 CONNECT |
 | direct | done | override address/port, tcp+udp |
 | shadowsocks | done | classic AEAD + 2022 + none, multi-user, tcp+udp |
-| vless | done | vision, udp plain/packetaddr/xudp |
+| vless | done | vision, udp plain/packetaddr/xudp, SBR inbound decryption (mlkem768x25519plus, Xray wire peer) |
 | vmess | done | AEAD + legacy alterId |
 | trojan | done | fallback + fallback_for_alpn |
 | anytls | done | padding scheme, UoT |
@@ -125,7 +125,7 @@ implementing crate; the summary below must not run ahead of code.
 | cloudflared | done | token tunnel (QUIC/HTTP2 edge, ingress pushed by Cloudflare) |
 | tailcat | done | DERP rendezvous + meow users allowlist, disco direct path, WireGuard, NAT64; real DERP/NAT/official interop unverified (loopback via own DERP service) |
 | hysteria | done | v1 server: control-stream auth, TCP, UDP sessions, XPlus obfs; Brutal CC not ported (rates exchanged only) |
-| snell | done | v5 (obfs none/http) + v6 shaped (default) / unshaped / unsafe-raw server, multi-user userkey + psk (psk+shaped/unsafe-raw explicit parse error), UDP, reuse |
+| snell | done | v5 (obfs none/http) + v6 shaped (default) / unshaped / unsafe-raw server, multi-user userkey or per-user PSK (v5 and v6 shaped/unshaped, no PSK identification in unsafe-raw), UDP, reuse |
 | cns (SBR) | done | tcp+udp |
 | ebpf (SBR) | removed | deleted 2026-12-20; explicit parse error (deliberate deviation: official/SBR has this type) |
 
@@ -156,7 +156,7 @@ route-options override are implemented.
 | ssh | done | russh, password/key, host-key pinning |
 | selector | done | persistence via cache_file, interrupt_exist_connections |
 | urltest | done | health checks, tolerance, all-fail first-member fallback, SBR fallback select |
-| tor | done | embedded Arti (arti-client 0.49), vanilla torrc bridges; pluggable-transport bridges (obfs4/snowflake/…), executable_path/extra_args/detour/domain_resolver explicit error (Arti embeds no PT client / external PT binary); dial-phase transient-error retry (circuit/timeout, max 3, layer diagnostics); tor-bootstrap job removed from the Interop gate 2026-12-26 (Tor Reliability split; real Tor acceptance unverified pending local retest) |
+| tor | done | Embedded Arti 0.49 supports vanilla bridges and matching local SOCKS5 pluggable transports. executable_path or extra_args selects external tor. detour and domain_resolver are unsupported. Live bootstrap remains unverified. |
 | bridge | done (Linux) | L3 backend: bridge TUN + nftables (iptables fallback) masquerade/MSS clamp + policy routing; stream/packet dials error "only L3 traffic is supported by bridge" (official semantics); no Android platform session, darwin pf / Windows WinDivert explicit start error |
 | shadowsocksr | error | rejected with official removal message |
 | dns | error | legacy type, unknown-type error |
@@ -171,7 +171,8 @@ decideHTTPVersion selection; xmux pooled packet-up,
 download_settings split download leg,
 quic_congestion/quic_up applied on h3),
 multiplex smux/yamux/h2mux client+server with padding and
-UDP-over-mux (**multiplex brutal errors at dial**), REALITY
+UDP-over-mux and TCP Brutal negotiation (server needs Linux
+with tcp-brutal, client socket option best effort), REALITY
 client+server (dest mirror/splice), X25519MLKEM768 key share, uTLS ClientHello shapes
 (41-parrot catalogue: boring 16 / hand-written 14 / none 11,
 rustls 0; official `360`/`android` fingerprints error
@@ -396,8 +397,7 @@ config can work around:
   P521/X25519MLKEM768 (client and server; mixed lists error
   listing them), REALITY HelloRetryRequest, ShadowTLS v3
   TLS 1.2 camouflage fallback, QUIC `disable_sni` without
-  `insecure`, vless inbound `decryption` (SBR mlkem server),
-  v2ray-plugin `mode=quic`.
+  `insecure`, v2ray-plugin `mode=quic`.
 - ECH residue: server ECH over QUIC (quinn/rustls has no
   server ECH; TCP inbounds done), rejected-ECH
   `retry_configs` not sent (rustls cannot emit them; outer
@@ -405,11 +405,10 @@ config can work around:
   HelloRetryRequest, client-auth + ECH and
   certificate_provider/acme + ECH combinations, ECH+uTLS
   loses the fingerprint shape, P-256/P-384 ECH KEMs.
-- Protocol corners: snell psk multi-user + shaped/unsafe-raw
-  (per-user shaped offsets defeat psk trial decryption;
-  unshaped/userkey work), multiplex `brutal`, hy2
-  `bbr_profile` conservative/aggressive, tor
-  pluggable-transport bridges (Arti embeds no PT client),
+- [Protocol limitations](docs/parity/protocol-corners.md) include Snell
+  per-user PSKs in unsafe-raw, server-side TCP Brutal without the
+  Linux module, and managed bridge plugins on embedded Arti.
+  Other items include hy2 `bbr_profile` conservative/aggressive,
   OpenVPN renegotiation/compression/fragment, OpenConnect
   legacy DTLS/rekey/other flavors, IKEv2
   MOBIKE/fragmentation/ADDKE and rekey initiation, api

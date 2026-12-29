@@ -18,7 +18,7 @@ pub struct SnellServerParams {
 #[allow(clippy::type_complexity)]
 pub(super) fn parse_request(
     record: &[u8],
-) -> Result<(u8, String, Option<(String, u16)>, Vec<u8>), CoreError> {
+) -> Result<(u8, &[u8], Option<(String, u16)>, Vec<u8>), CoreError> {
     // sing-snell request.go: [version=1, command, userkey_len,
     // userkey, host_len, host, port]; remainder is stream data.
     if record.len() < 3 || record[0] != 0x01 {
@@ -29,7 +29,8 @@ pub(super) fn parse_request(
     if record.len() < 3 + uk_len {
         return Err(msg("snell: short request userkey"));
     }
-    let userkey = String::from_utf8_lossy(&record[3..3 + uk_len]).into_owned();
+    // ClientID is opaque. UTF-8 replacement must never select a user.
+    let userkey = &record[3..3 + uk_len];
     let rest = &record[3 + uk_len..];
     if command == 0x06 {
         return Ok((command, userkey, None, rest.to_vec()));
@@ -154,87 +155,42 @@ pub async fn handle_snell_server(
             "snell: psk multi-user authentication with unsafe-raw mode unimplemented",
         ));
     } else if kind == RecordKind::V6Shaped {
-        // Shaped: each user's PSK-derived profile fixes the
-        // salt block length and first-record prefix length
-        // (snell_shaped.rs), so the first header sits at a
-        // per-user offset. Peek incrementally — never past
-        // the true user's header end, so a client that sent
-        // one complete first record and waits for the reply
-        // cannot deadlock against a larger peek window for
-        // another user — and trial-decrypt per candidate as
-        // soon as its header bytes have arrived.
-        struct Candidate {
-            name: String,
-            psk: String,
-            profile: super::super::snell_shaped::ShapedProfile,
-            header_end: usize,
-            tried: bool,
-        }
-        let mut candidates: Vec<Candidate> = params
+        // Profile-dependent header offsets vary by user. Wait only for
+        // the next complete header, trying each profile once. In particular,
+        // a short first request must never wait for a longer candidate.
+        let mut candidates: Vec<_> = params
             .user_psks
             .iter()
             .map(|(name, psk)| {
                 let profile = super::super::snell_shaped::ShapedProfile::new(psk.as_bytes());
-                let header_end = profile.salt_block_len + profile.record_prefix_len(0) + 7 + 16;
-                Candidate {
-                    name: name.clone(),
-                    psk: psk.clone(),
-                    profile,
-                    header_end,
-                    tried: false,
-                }
+                let end = profile.salt_block_len + profile.record_prefix_len(0) + 7 + 16;
+                (end, name, psk, profile)
             })
             .collect();
-        let max_peek = candidates
-            .iter()
-            .map(|candidate| candidate.header_end)
-            .max()
-            .unwrap_or(0);
+        candidates.sort_unstable_by_key(|candidate| candidate.0);
         let mut stream = stream;
-        let mut peek: Vec<u8> = Vec::with_capacity(max_peek);
-        let matched = loop {
-            let mut found: Option<(String, String)> = None;
-            for candidate in &mut candidates {
-                if candidate.tried || peek.len() < candidate.header_end {
-                    continue;
-                }
-                candidate.tried = true;
-                let salt_block = &peek[..candidate.profile.salt_block_len];
-                let salt = candidate.profile.extract_salt(salt_block);
-                let prefix_start = candidate.profile.salt_block_len;
-                let prefix_end = prefix_start + candidate.profile.record_prefix_len(0);
-                let aead = AeadKind::Aes128Gcm(Box::new(
-                    aes_gcm::Aes128Gcm::new_from_slice(&derive_key(
-                        candidate.psk.as_bytes(),
-                        &salt,
-                        16,
-                    ))
-                    .unwrap(),
-                ));
-                if let Ok(header) = aead.open_aad(
-                    &[0u8; 12],
-                    &peek[prefix_end..candidate.header_end],
-                    &peek[prefix_start..prefix_end],
-                ) {
-                    if header.first() == Some(&HEADER_VERSION) {
-                        found = Some((candidate.name.clone(), candidate.psk.clone()));
-                        break;
-                    }
-                }
+        let mut peek = Vec::with_capacity(candidates.last().map_or(0, |c| c.0));
+        let mut matched = None;
+        for (end, name, psk, profile) in candidates {
+            let have = peek.len();
+            if end > have {
+                peek.resize(end, 0);
+                stream.read_exact(&mut peek[have..]).await?;
             }
-            if let Some(found) = found {
-                break Some(found);
+            let start = profile.salt_block_len;
+            let prefix_end = start + profile.record_prefix_len(0);
+            let salt = profile.extract_salt(&peek[..start]);
+            let aead = AeadKind::Aes128Gcm(Box::new(
+                aes_gcm::Aes128Gcm::new_from_slice(&derive_key(psk.as_bytes(), &salt, 16)).unwrap(),
+            ));
+            if aead
+                .open_aad(&[0u8; 12], &peek[prefix_end..end], &peek[start..prefix_end])
+                .is_ok_and(|header| header.first() == Some(&HEADER_VERSION))
+            {
+                matched = Some((name.clone(), psk.clone()));
+                break;
             }
-            if peek.len() >= max_peek {
-                break None;
-            }
-            let mut chunk = vec![0u8; max_peek - peek.len()];
-            let read = stream.read(&mut chunk).await?;
-            if read == 0 {
-                break None;
-            }
-            peek.extend_from_slice(&chunk[..read]);
-        };
+        }
         let (name, psk) = matched.ok_or_else(|| msg("snell: invalid psk"))?;
         preset_auth_user = Some(Some(name).filter(|n| !n.is_empty()));
         params.psk = psk;
@@ -279,7 +235,11 @@ pub async fn handle_snell_server(
         } else if params.users.is_empty() {
             None
         } else {
-            match params.users.iter().find(|(_, key)| *key == userkey) {
+            match params
+                .users
+                .iter()
+                .find(|(_, key)| key.as_bytes() == userkey)
+            {
                 Some((name, _)) => Some(name.clone()).filter(|n| !n.is_empty()),
                 None => {
                     // request.go ReplyError(2) + code + message.
@@ -429,5 +389,16 @@ pub async fn handle_snell_server(
             }
             other => return Err(msg(format!("snell: unknown command {other}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    #[test]
+    fn client_id_is_an_opaque_octet_string() {
+        let (_, bytes, _, _) = super::parse_request(&[1, 6, 1, 0xff]).unwrap();
+        assert_eq!(bytes, [0xff]);
+        assert_ne!(bytes, "\u{fffd}".as_bytes());
+        assert!(super::parse_request(&[1, 6, 2, 0xff]).is_err());
     }
 }
