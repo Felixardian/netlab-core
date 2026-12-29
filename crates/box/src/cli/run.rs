@@ -1,4 +1,4 @@
-use super::config::{precheck_options, read_merged_options, read_merged_options_with_stdin};
+use super::config::{precheck_reload, read_merged_options, read_merged_options_with_stdin};
 use super::{fatal, Global};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -24,6 +24,7 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
         #[cfg(target_os = "macos")]
         let term = macos_termination_signal().map_err(|e| format!("register SIGTERM: {e}"))?;
         let engine = engine::Engine::new(options);
+        super::config::validate_run_dns(&engine)?;
         // cmd_run.go create(): register the ConfigChecker so
         // clash PUT /configs reload mounts; it re-reads and
         // prechecks the startup files (check()) and stashes
@@ -35,7 +36,7 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
             let stash = reload_stash.clone();
             let checker_global = global_owned.clone();
             engine.set_config_reload_checker(Some(std::sync::Arc::new(move || {
-                let options = read_merged_options(&checker_global).and_then(precheck_options)?;
+                let options = read_merged_options(&checker_global).and_then(precheck_reload)?;
                 *stash.lock().unwrap() = Some(options);
                 Ok(())
             })));
@@ -151,7 +152,7 @@ async fn wait_signal(
                 // never drops its listeners). Only a config
                 // that passes parse + construction precheck
                 // replaces the running generation.
-                match read_merged_options(global).and_then(precheck_options) {
+                match read_merged_options(global).and_then(precheck_reload) {
                     Ok(options) => return RunSignal::Reload(Box::new(options)),
                     Err(e) => eprintln!("ERROR[0000] reload service: {e}"),
                 }

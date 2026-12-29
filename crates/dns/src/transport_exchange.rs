@@ -546,10 +546,7 @@ impl DnsRouter {
     ) -> Result<common::UdpAddr, CoreError> {
         if remote.detour.is_some()
             && !common::is_ip(&remote.server)
-            && !remote
-                .domain_resolver
-                .as_ref()
-                .is_some_and(|r| r.explicit_for_detour())
+            && remote.bootstrap_resolver().is_none()
         {
             let port = remote
                 .server_port
@@ -576,22 +573,14 @@ impl DnsRouter {
         if let Ok(ip) = remote.server.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
         }
-        let ips = match remote.domain_resolver.as_ref() {
-            Some(resolver) if resolver.server_tag().is_some() => {
-                self.resolve_detour_server(&remote.server, resolver, ctx.inbound)
-                    .await?
-            }
-            resolver => {
-                self.resolve_domain(
-                    &remote.server,
-                    ctx.server,
-                    resolver.and_then(|r| r.strategy.as_deref()),
-                    ctx.inbound,
-                    true,
-                )
-                .await?
-            }
-        };
+        // A bare domain must never re-enter the default DNS rule
+        // pipeline. A detour without an explicit resolver keeps its name.
+        let resolver = remote
+            .bootstrap_resolver()
+            .ok_or_else(|| msg("missing domain resolver for domain server address"))?;
+        let ips = self
+            .resolve_detour_server(&remote.server, resolver, ctx.inbound)
+            .await?;
         ips.first()
             .map(|ip| SocketAddr::new(*ip, port))
             .ok_or_else(|| {
@@ -627,17 +616,13 @@ impl DnsRouter {
             // common/dialer/dialer.go NewWithOptions: a configured resolver
             // applies before the detour. Otherwise leave a domain for the
             // selected outbound. Keep the original name for TLS and HTTP.
-            let addresses = match remote.domain_resolver.as_ref() {
-                Some(resolver)
-                    if resolver.explicit_for_detour()
-                        && remote.server.parse::<IpAddr>().is_err() =>
-                {
-                    self.resolve_detour_server(&remote.server, resolver, ctx.inbound)
-                        .await?
-                        .into_iter()
-                        .map(|ip| ip.to_string())
-                        .collect::<Vec<_>>()
-                }
+            let addresses = match remote.bootstrap_resolver() {
+                Some(resolver) if !common::is_ip(&remote.server) => self
+                    .resolve_detour_server(&remote.server, resolver, ctx.inbound)
+                    .await?
+                    .into_iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>(),
                 _ => vec![remote.server.clone()],
             };
             let leaf = self.ctx().resolve_group(detour)?;

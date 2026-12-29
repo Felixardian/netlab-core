@@ -7,10 +7,8 @@ use adapter::RuleSetMetadata;
 
 /// experimental/deprecated MessageWithLink texts for the
 /// legacy DNS deprecations (deprecated in 1.14.0, removed
-/// in 1.16.0). The deprecated manager's fatal/env gate
-/// (ENABLE_DEPRECATED_*) is not reproduced: a valid legacy
-/// config still starts, matching this kernel's existing
-/// deprecation handling.
+/// in 1.16.0). The CLI checks legacy features at run time.
+/// Configuration checks and embedded callers do not run that policy.
 pub const LEGACY_DNS_STRATEGY_MESSAGE: &str = "Legacy `strategy` DNS rule action option is deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0, checkout documentation for migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-address-filter-fields-to-response-matching";
 pub const LEGACY_DNS_ADDRESS_FILTER_MESSAGE: &str = "Legacy Address Filter Fields in DNS rules is deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0, checkout documentation for migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-address-filter-fields-to-response-matching";
 pub const LEGACY_RULE_SET_ACCEPT_EMPTY_MESSAGE: &str = "Legacy `rule_set_ip_cidr_accept_empty` DNS rule item is deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0, checkout documentation for migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-address-filter-fields-to-response-matching";
@@ -33,7 +31,67 @@ impl DnsRuleModeFlags {
 
 type MetadataOverride<'a> = Option<(&'a str, RuleSetMetadata)>;
 
+/// dns/transport_dialer.go NewRemoteDialer and dns/transport_manager.go
+/// sortTransports. Each remote has at most one explicit bootstrap edge.
+/// Consume each edge once, without recursion on user-supplied chains.
+fn validate_bootstrap(servers: &[common::DnsServer]) -> Result<(), CoreError> {
+    let mut edges = HashMap::new();
+    for server in servers {
+        let Some(remote) = server.kind.remote_options() else {
+            continue;
+        };
+        if let Some(tag) = remote.bootstrap_resolver().and_then(|r| r.server_tag()) {
+            edges.insert(server.tag.as_str(), tag);
+        } else if remote.detour.is_none() && !common::is_ip(&remote.server) {
+            return Err(msg(format!(
+                "dns server[{}]: missing domain resolver for domain server address",
+                server.tag
+            )));
+        }
+    }
+    let mut path = HashSet::new();
+    for server in servers {
+        let mut tag = server.tag.as_str();
+        if !edges.contains_key(tag) {
+            continue;
+        }
+        path.clear();
+        while let Some(next) = edges.remove(tag) {
+            path.insert(tag);
+            if path.contains(next) {
+                return Err(msg(format!("circular server dependency: {tag} -> {next}")));
+            }
+            tag = next;
+        }
+    }
+    Ok(())
+}
+
 impl DnsRouter {
+    /// CLI-only notices from dns/router.go NewRouter and Start. Keep
+    /// environment handling out of check and out of embedded clients.
+    pub fn legacy_cli_features(&self) -> Result<Vec<&'static str>, CoreError> {
+        let mut features = Vec::new();
+        if self.options.dns.independent_cache {
+            features.push("INDEPENDENT_DNS_CACHE");
+        }
+        let (legacy, flags) = self.resolve_legacy_dns_mode(None)?;
+        if legacy
+            && self
+                .options
+                .dns
+                .rules
+                .iter()
+                .any(|rule| self.dns_rule_with_address_limit(rule))
+        {
+            features.push("LEGACY_DNS_ADDRESS_FILTER");
+        }
+        if legacy && flags.needed_from_strategy {
+            features.push("LEGACY_DNS_RULE_STRATEGY");
+        }
+        Ok(features)
+    }
+
     /// Startup-stage DNS validation (dns/router.go
     /// buildRules): resolve legacy mode exactly, validate
     /// the disabled-mode rules and action servers, plus
@@ -45,6 +103,7 @@ impl DnsRouter {
     /// decides the mode before inbounds serve.
     pub fn validate_dns_startup(&self) -> Result<(), CoreError> {
         let servers = &self.options.dns.servers;
+        validate_bootstrap(servers)?;
         if servers
             .iter()
             .filter(|s| matches!(s.kind, DnsServerKind::FakeIp { .. }))

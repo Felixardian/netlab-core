@@ -5,11 +5,9 @@
 use super::*;
 pub use common::{cache_capacity, parse_persistent_cache_key, CacheKey};
 
-/// Singleflight key: the cache key itself
-/// (dns/client.go dnsExchangeKey embeds dnsCacheKey; the
-/// timeout component only splits waiters, ours share the
-/// leader result bounded by their own deadline).
-pub type FlightKey = CacheKey;
+/// dns/client.go dnsExchangeKey separates pending lookups by timeout.
+/// Finished responses still use the ordinary cache key.
+pub type FlightKey = (CacheKey, Option<Duration>);
 pub type FlightResult = Result<Message, String>;
 
 /// One live node per key. As in sing/contrab/freelru/lru.go, hits

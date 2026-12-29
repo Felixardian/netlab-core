@@ -4,6 +4,24 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Router-generated responses have their own header and only copy
+/// the question. In particular, they do not echo the client's OPT.
+pub(crate) fn router_response(query: &Message, flags: u16) -> Message {
+    let mut answer = query.response_to(0);
+    answer.flags = flags;
+    answer.edns = None;
+    answer
+}
+
+/// dns/client.go FixedResponse[Status] and RuleActionPredefined.Response
+/// set QR, AA, RD and RA. Preserve extended rcodes for SBR actions.
+pub(crate) fn fixed_response(query: &Message, rcode: u16) -> Message {
+    if rcode > 15 {
+        return query.response_to(rcode);
+    }
+    router_response(query, 0x8580 | rcode)
+}
+
 /// EDNS Client Subnet option value (RFC 7871): family,
 /// source prefix, scope 0, truncated address.
 pub fn ecs_option(subnet: &str) -> Option<Vec<u8>> {

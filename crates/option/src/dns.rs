@@ -1021,10 +1021,20 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
             allowed.extend_from_slice(DNS_ACTION_KEYS);
             check_keys(obj, &allowed, "dns rule")?;
             let response = parse_dns_response_match(obj)?;
+            let query_dnssec = get_bool_opt(obj, "query_dnssec", "dns rule")?.unwrap_or(false);
+            let query_client_subnet = get_str_list(obj, "query_client_subnet")
+                .iter()
+                .map(|text| {
+                    common::rule_options::QuerySubnet::parse(text)
+                        .ok_or_else(|| invalid("dns rule: invalid query_client_subnet"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             // Strip response-binding keys: parse_conditions
             // rejects them as unmatchable query conditions.
             let mut condition_obj = obj.clone();
             for key in [
+                "query_dnssec",
+                "query_client_subnet",
                 "match_response",
                 "ip_accept_any",
                 "response_rcode",
@@ -1063,6 +1073,8 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
                 _ => false,
             };
             if conditions.is_empty()
+                && !query_dnssec
+                && query_client_subnet.is_empty()
                 && !response.is_enabled()
                 && !nested
                 && action_is_default
@@ -1072,6 +1084,8 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
             }
             let rule = DnsRule::Default {
                 conditions: Box::new(conditions),
+                query_dnssec,
+                query_client_subnet,
                 response,
                 race: get_bool(obj, "race"),
                 action,

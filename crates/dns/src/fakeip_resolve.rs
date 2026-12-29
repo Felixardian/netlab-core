@@ -32,7 +32,7 @@ impl DnsRouter {
         let question = &query.questions[0];
         // TYPE_HTTPS=65, TYPE_SVCB=64 (dhcp_mdns_types).
         if matches!(question.qtype, 64 | 65) {
-            return Ok(query.response_to(0));
+            return Ok(fixed_response(query, 0));
         }
         if inet4_range.is_none() && inet6_range.is_none() {
             return Err(msg(
@@ -48,7 +48,7 @@ impl DnsRouter {
             (inet6_range, true, 128)
         };
         let Some(range) = range else {
-            return Ok(query.response_to(0));
+            return Ok(fixed_response(query, 0));
         };
         let name = if want_v6 {
             "inet6_range"
@@ -231,7 +231,7 @@ impl DnsRouter {
         if self.dns_state.fakeip.lock().unwrap().epoch != epoch {
             return Ok(query.response_to(2));
         }
-        let mut resp = query.response_to(0);
+        let mut resp = fixed_response(query, 0);
         match ip {
             IpAddr::V4(ip) => resp.answers.push(Record::a(&question.name, 600, ip)),
             IpAddr::V6(ip) => resp.answers.push(Record::aaaa(&question.name, 600, ip)),

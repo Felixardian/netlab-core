@@ -222,9 +222,32 @@ pub struct ArmedDnsRule {
     pub binding_ids: Vec<usize>,
 }
 
+/// dns/router.go prepareExchange takes the DO bit and ECS from
+/// the incoming query. Internal lookups have neither.
+#[derive(Clone, Copy, Default)]
+pub struct DnsQueryMetadata {
+    pub dnssec: bool,
+    pub subnet: Option<common::rule_options::QuerySubnet>,
+}
+
+impl DnsQueryMetadata {
+    pub fn from_query(query: &Message) -> Self {
+        Self {
+            dnssec: query
+                .edns
+                .as_ref()
+                .is_some_and(|edns| edns.flags & 0x8000 != 0),
+            subnet: client_subnet_from_message(query)
+                .as_deref()
+                .and_then(common::rule_options::QuerySubnet::parse),
+        }
+    }
+}
+
 /// Rule-walk state (dns/router.go dnsRuleWalkState).
 #[derive(Default)]
 pub struct DnsWalkState {
+    pub query: DnsQueryMetadata,
     pub flow: Option<Arc<Target>>,
     pub entries: Vec<EvalEntry>,
     pub anon_id: Option<usize>,

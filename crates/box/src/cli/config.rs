@@ -174,7 +174,21 @@ pub(super) fn pretty(value: &Value) -> String {
 /// Returns the options unchanged on success so a reload can
 /// hand them to the next generation.
 pub(super) fn precheck_options(options: option::Options) -> Result<option::Options, String> {
+    precheck_with_mode(options, false)
+}
+
+pub(super) fn precheck_reload(options: option::Options) -> Result<option::Options, String> {
+    precheck_with_mode(options, true)
+}
+
+fn precheck_with_mode(
+    options: option::Options,
+    for_reload: bool,
+) -> Result<option::Options, String> {
     let engine = engine::Engine::new(options.clone());
+    if for_reload {
+        validate_run_dns(&engine)?;
+    }
     engine
         .validate_dns_startup()
         .map_err(|error| error.to_string())?;
@@ -182,6 +196,32 @@ pub(super) fn precheck_options(options: option::Options) -> Result<option::Optio
         Some(error) => Err(error),
         None => Ok(options),
     }
+}
+
+/// experimental/deprecated/stderr.go accepts Go strconv.ParseBool true
+/// spellings. A rejected reload must leave the old generation running.
+pub(super) fn validate_run_dns(engine: &engine::Engine) -> Result<(), String> {
+    let features = engine
+        .dns_router()
+        .legacy_cli_features()
+        .map_err(|e| e.to_string())?;
+    let mut missing = Vec::new();
+    for feature in features {
+        let name = format!("ENABLE_DEPRECATED_{feature}");
+        if !matches!(
+            std::env::var(&name).as_deref(),
+            Ok("1" | "t" | "T" | "true" | "TRUE" | "True")
+        ) {
+            missing.push(name);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "deprecated DNS options require explicit opt-in via {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn cmd_check(global: &Global) -> ExitCode {

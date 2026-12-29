@@ -133,6 +133,18 @@ pub enum HostsPredefined {
 }
 
 impl DnsServerKind {
+    pub fn remote_options(&self) -> Option<&RemoteDns> {
+        match self {
+            Self::Udp(r)
+            | Self::Tcp(r)
+            | Self::Tls(r)
+            | Self::Quic(r)
+            | Self::Https { remote: r, .. }
+            | Self::H3 { remote: r, .. } => Some(r),
+            _ => None,
+        }
+    }
+
     /// Official type name (`constant/dns.go`).
     pub fn type_name(&self) -> &str {
         match self {
@@ -170,6 +182,14 @@ pub struct RemoteDns {
 }
 
 impl RemoteDns {
+    /// dns/transport_dialer.go sets DirectResolver. A route default
+    /// filled in during legacy strategy migration is not explicit.
+    pub fn bootstrap_resolver(&self) -> Option<&DomainResolver> {
+        self.domain_resolver
+            .as_ref()
+            .filter(|r| r.explicit_for_detour())
+    }
+
     /// Configured `tls.server_name`, if non-empty (the DoH
     /// Host fallback in dns/transport/https.go NewHTTPS /
     /// quic/http3.go NewHTTP3 uses the TLS server name, not
@@ -208,6 +228,9 @@ impl RemoteDns {
 pub enum DnsRule {
     Default {
         conditions: Box<Conditions>,
+        /// Original query metadata, before route-options or upstream ECS.
+        query_dnssec: bool,
+        query_client_subnet: Vec<QuerySubnet>,
         /// Response-binding conditions (option/rule_dns.go
         /// RawDefaultDNSRule match_response / ip_accept_any /
         /// response_*), kept out of the shared `Conditions`
@@ -1238,6 +1261,41 @@ fn dns_action_estimate(action: &DnsAction) -> usize {
     std::mem::size_of::<DnsAction>() + heap
 }
 
+/// A DNS ECS match compares whole prefixes, including the source
+/// prefix length. An address-only rule denotes a host prefix.
+#[derive(Debug, Clone, Copy)]
+pub struct QuerySubnet {
+    address: u128,
+    prefix: u32,
+    v6: bool,
+}
+
+impl QuerySubnet {
+    pub fn parse(text: &str) -> Option<Self> {
+        let (address, prefix, v6) = if text.contains('/') {
+            crate::parse_cidr(text)?
+        } else {
+            match text.parse().ok()? {
+                std::net::IpAddr::V4(ip) => (u128::from(u32::from(ip)), 32, false),
+                std::net::IpAddr::V6(ip) => (u128::from(ip), 128, true),
+            }
+        };
+        Some(Self {
+            address,
+            prefix,
+            v6,
+        })
+    }
+
+    pub fn contains(self, query: Self) -> bool {
+        if self.v6 != query.v6 || self.prefix > query.prefix {
+            return false;
+        }
+        let bits = if self.v6 { 128 } else { 32 };
+        self.prefix == 0 || (self.address ^ query.address) >> (bits - self.prefix) == 0
+    }
+}
+
 impl DnsRule {
     /// Program estimate including compact forms (DNS rules
     /// have no separate compact figure).
@@ -1245,11 +1303,13 @@ impl DnsRule {
         match self {
             DnsRule::Default {
                 conditions,
+                query_client_subnet,
                 response,
                 action,
                 ..
             } => {
                 conditions.program_memory_bytes_estimate(true)
+                    + vec_estimate(query_client_subnet)
                     + std::mem::size_of::<DnsResponseMatch>()
                     + response
                         .match_response

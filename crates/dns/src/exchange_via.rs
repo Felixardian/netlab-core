@@ -49,7 +49,7 @@ impl DnsRouter {
         alias_chain: &[String],
     ) -> Result<Message, CoreError> {
         let question = &query.questions[0];
-        let mut resp = query.response_to(rcode.unwrap_or(0));
+        let mut resp = fixed_response(query, rcode.unwrap_or(0));
         for line in answer {
             resp.answers.push(parse_record_line(line, &question.name)?);
         }
@@ -319,10 +319,7 @@ impl DnsRouter {
         // upstream independently. Failures are not cached:
         // the next query exchanges upstream again.
         let dedup = cacheable;
-        // The flight key is the cache key, so ECS/qclass/
-        // environment split concurrent exchanges exactly like
-        // they split cache entries.
-        let flight_key: FlightKey = key.clone();
+        let flight_key: FlightKey = (key.clone(), ctx.timeout.filter(|t| !t.is_zero()));
         enum Flight {
             Leader(tokio::sync::broadcast::Sender<FlightResult>),
             Follower(
@@ -441,7 +438,7 @@ impl DnsRouter {
             let flight_guard = match &flight {
                 Flight::Leader(sender) => Some(FlightGuard {
                     router: self.clone(),
-                    key: key.clone(),
+                    key: flight_key.clone(),
                     sender: sender.clone(),
                 }),
                 _ => None,
@@ -535,6 +532,11 @@ impl DnsRouter {
         .await
         .map_err(|_| msg(format!("dns: exchange via {tag} timeout")))??;
         resp.id = query.id;
+        // dns/client.go exchangeToTransport strips only EDNS padding
+        // before the response checker and before storing a cache copy.
+        if let Some(opt) = &mut resp.edns {
+            opt.options.retain(|(code, _)| *code != 12);
+        }
         // dns/client.go finishExchange responseChecker: a
         // non-NOERROR/NXDOMAIN rcode or a checker failure
         // rejects the response, records RDRC (store_rdrc),
@@ -543,7 +545,7 @@ impl DnsRouter {
         if let Some(checker) = &ctx.response_checker {
             let rejected = !matches!(resp.rcode(), 0 | 3) || !checker(&resp);
             if rejected {
-                if cacheable {
+                if cacheable && matches!(resp.rcode(), 0 | 3) {
                     if let Some(question) = query.questions.first() {
                         self.ctx()
                             .cache_store_rdrc(tag, &question.name, question.qtype);
@@ -596,6 +598,20 @@ impl DnsRouter {
                     common::unix_now() + u64::from(time_to_live),
                     &|| resp.encode(),
                 );
+            }
+        }
+        // finishExchange compares the response to the prepared request.
+        // The cached transport answer is independent of this wire adjustment.
+        if let Some(opt) = &mut resp.edns {
+            match &query.edns {
+                None => resp.edns = None,
+                Some(request) if request.version < opt.version => {
+                    opt.version = 0;
+                    opt.extended_rcode = 0;
+                    opt.flags &= 0x8000;
+                    opt.options.clear();
+                }
+                _ => {}
             }
         }
         Ok(resp)
