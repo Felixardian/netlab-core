@@ -727,21 +727,32 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
     }
     let mut a_to_b = Direction::new();
     let mut b_to_a = Direction::new();
-    std::future::poll_fn(|cx| loop {
-        if a_to_b.done() && b_to_a.done() {
-            return std::task::Poll::Ready(Ok((a_to_b.total, b_to_a.total)));
+    std::future::poll_fn(|cx| {
+        // Pending registered this task's waker. Do not probe an idle
+        // reader (or a backpressured writer) for every step of its peer.
+        // Only park for *this* poll: a read and a write on the same
+        // transport can wake each other, including during this loop.
+        let mut run_ab = !a_to_b.done();
+        let mut run_ba = !b_to_a.done();
+        // Bound work even for in-memory streams with no Tokio budget.
+        // Both ready directions still get a turn in each iteration.
+        for _ in 0..64 {
+            if run_ab {
+                run_ab = a_to_b.step(cx, a, b)? && !a_to_b.done();
+            }
+            if run_ba {
+                run_ba = b_to_a.step(cx, b, a)? && !b_to_a.done();
+            }
+            if !run_ab && !run_ba {
+                return if a_to_b.done() && b_to_a.done() {
+                    std::task::Poll::Ready(Ok((a_to_b.total, b_to_a.total)))
+                } else {
+                    std::task::Poll::Pending
+                };
+            }
         }
-        let progressed_a = match a_to_b.step(cx, a, b) {
-            Ok(progressed) => progressed,
-            Err(error) => return std::task::Poll::Ready(Err(error)),
-        };
-        let progressed_b = match b_to_a.step(cx, b, a) {
-            Ok(progressed) => progressed,
-            Err(error) => return std::task::Poll::Ready(Err(error)),
-        };
-        if !progressed_a && !progressed_b {
-            return std::task::Poll::Pending;
-        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
     })
     .await
 }
@@ -1319,6 +1330,67 @@ mod splice_scope_tests {
         let nested = prefixed_stream(b"hi".to_vec(), bare);
         let plan = splice_plan(&nested).expect("nested transparent splices");
         assert_eq!(plan.prefix, b"hi");
+    }
+
+    #[tokio::test]
+    async fn relay_copy_parks_idle_peer_and_yields_during_ready_burst() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+        use tokio::io::{join, sink, AsyncRead, ReadBuf};
+
+        struct Burst(usize);
+        impl AsyncRead for Burst {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.0 != 0 {
+                    self.0 -= 1;
+                    buf.put_slice(&[7]);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        struct Quiet(std::sync::Arc<AtomicUsize>);
+        impl AsyncRead for Quiet {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    1 => buf.put_slice(b"reply"),
+                    _ => {}
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        for reverse in [false, true] {
+            let reads = std::sync::Arc::new(AtomicUsize::new(0));
+            let mut a: BoxStream = Box::pin(join(Burst(512), sink()));
+            let mut b: BoxStream = Box::pin(join(Quiet(reads.clone()), sink()));
+            if reverse {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let mut relay = std::pin::pin!(copy_relay(&mut a, &mut b));
+            std::future::poll_fn(|cx| {
+                assert!(relay.as_mut().poll(cx).is_pending());
+                assert_eq!(reads.load(Ordering::Relaxed), 1);
+                Poll::Ready(())
+            })
+            .await;
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), relay)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, if reverse { (5, 512) } else { (512, 5) });
+        }
     }
 
     /// Non-splice path: pooled copy preserves data,
