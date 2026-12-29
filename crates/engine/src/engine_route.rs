@@ -108,6 +108,14 @@ impl Engine {
         self.route.refresh_rule_set(tag).await
     }
 
+    pub fn close_rule_sets(&self) {
+        self.route.close_rule_sets();
+    }
+
+    pub fn rule_sets_cancel(&self) -> Arc<tokio::sync::Notify> {
+        self.route.rule_sets_cancel()
+    }
+
     pub fn rule_set_loaded(&self, tag: &str) -> bool {
         self.route.rule_set_loaded(tag)
     }

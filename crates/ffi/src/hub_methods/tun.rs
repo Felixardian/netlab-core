@@ -41,11 +41,15 @@ pub(super) fn tun_adopt_fd(params: &Value, ctx: &CallCtx) -> HubResult {
                 SBFFI_ERROR,
             ));
         }
-        let known_tag = option::parse(&inner.config).is_ok_and(|options| {
-            options.inbounds.iter().any(|inbound| {
+        let known_tag = inner
+            .config
+            .prepared
+            .options()
+            .inbounds
+            .iter()
+            .any(|inbound| {
                 inbound.tag == tag && matches!(inbound.kind, option::InboundKind::Tun(_))
-            })
-        });
+            });
         if !known_tag {
             drop(inner);
             crate::hub::restore_adopted_fd(fd_handle, fd);

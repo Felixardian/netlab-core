@@ -36,9 +36,10 @@ pub(crate) unsafe fn impl_service_create_with_code(
         // Parse-only at create (a stored profile that fails
         // construction can still be opened/edited); the full
         // precheck runs at check/reload/start.
-        if let Err(error) = option::parse(&config) {
-            return fail(err_out, SBFFI_ERROR, error.to_string());
-        }
+        let config = match ServiceConfig::parse(&config) {
+            Ok(config) => config,
+            Err(error) => return fail(err_out, SBFFI_ERROR, error),
+        };
         let callbacks = if callbacks.is_null() {
             SbPlatformCallbacks::default()
         } else {
@@ -179,9 +180,10 @@ pub(crate) unsafe fn impl_service_reload_with_generation(
             Ok(config) => config,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
-        if let Err(error) = precheck_config(&config) {
-            return fail(err_out, SBFFI_ERROR, error);
-        }
+        let config = match precheck_config(&config) {
+            Ok(config) => config,
+            Err(error) => return fail(err_out, SBFFI_ERROR, error),
+        };
         // One guard across stop+start (see impl_service_start).
         let _lifecycle = match crate::service::acquire_lifecycle() {
             Ok(guard) => guard,
