@@ -477,7 +477,7 @@ pub(crate) unsafe fn impl_set_vpn_lifecycle(
 ) -> i32 {
     // Legacy untagged report (old hosts): generation 0.
     // SAFETY: same contract as impl_set_vpn_lifecycle_gen.
-    unsafe { impl_set_vpn_lifecycle_gen(service, state, routes_withdrawn, 0, err_out) }
+    unsafe { impl_set_vpn_lifecycle_gen(service, state, routes_withdrawn, 0, err_out).0 }
 }
 
 /// Generation-tagged form: `generation` is the value the
@@ -492,8 +492,9 @@ pub(crate) unsafe fn impl_set_vpn_lifecycle_gen(
     routes_withdrawn: i32,
     generation: u64,
     err_out: *mut *mut c_char,
-) -> i32 {
-    guard(err_out, || {
+) -> (i32, bool) {
+    let mut accepted = false;
+    let code = guard(err_out, || {
         let Some(lifecycle) = ::platform::VpnLifecycle::from_code(state) else {
             return fail(
                 err_out,
@@ -506,11 +507,13 @@ pub(crate) unsafe fn impl_set_vpn_lifecycle_gen(
             routes_withdrawn: routes_withdrawn != 0,
             generation,
         });
+        accepted = previous.is_some();
         if lifecycle == ::platform::VpnLifecycle::Revoked
             && previous.is_some_and(|old| old != ::platform::VpnLifecycle::Revoked)
         {
             crate::service::reset_active_engine_network();
         }
         SBFFI_OK
-    })
+    });
+    (code, accepted)
 }

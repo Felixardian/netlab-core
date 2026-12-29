@@ -133,10 +133,11 @@ pub(super) fn service_set_vpn_lifecycle(params: &Value, ctx: &CallCtx) -> HubRes
     let generation = p_opt_u64(params, "generation")?.unwrap_or(0);
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
-    let code = unsafe {
+    let (code, accepted) = unsafe {
         impl_set_vpn_lifecycle_gen(service, state, routes_withdrawn, generation, &mut err)
     };
-    finish_void(code, err)
+    finish_void(code, err)?;
+    Ok(json!({"accepted": accepted}))
 }
 
 pub(super) fn service_set_working_directory(params: &Value, ctx: &CallCtx) -> HubResult {
@@ -336,6 +337,17 @@ pub(super) fn resolve_service(
 }
 
 pub(super) fn destroy_service(params: &Value, ctx: &CallCtx) -> HubResult {
+    // Do not hold lifecycle serialization while draining: an in-flight
+    // stop may itself be queued on it. Reject direct reentry before unlink.
+    if ctx.raw_service != 0
+        || params
+            .get("service")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id != 0)
+    {
+        crate::service::check_lifecycle_reentry()
+            .map_err(|message| HubError::new("error", message, SBFFI_ERROR))?;
+    }
     let ptr = if ctx.raw_service != 0 {
         retire_handle_ptr(ctx.raw_service, HandleKind::Service)
             .ok_or_else(|| HubError::invalid_argument("unknown or destroyed service handle"))?
@@ -362,7 +374,8 @@ pub(super) fn destroy_service(params: &Value, ctx: &CallCtx) -> HubResult {
     if ptr != 0 {
         // SAFETY: retired above, so no dispatch call is using
         // it; destroyed exactly once.
-        unsafe { impl_service_destroy(ptr as *mut SbService) };
+        unsafe { destroy_retired_service(ptr as *mut SbService) }
+            .map_err(|message| HubError::new("error", message, SBFFI_ERROR))?;
     }
     Ok(json!({}))
 }
@@ -384,5 +397,28 @@ pub(super) fn create_callbacks(
         Some(other) => Err(HubError::invalid_params(format!(
             "param platform must be \"none\" or \"host\", got {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn reentrant_destroy_leaves_service_registered() {
+        let ctx = CallCtx::default();
+        let created = dispatch(
+            "service.create",
+            &json!({"config":"{}", "platform":"none"}),
+            &ctx,
+        )
+        .unwrap();
+        let params = json!({"service": created["service"]});
+        let outer = crate::service::acquire_lifecycle("test").unwrap();
+        let error = dispatch("service.destroy", &params, &ctx).unwrap_err();
+        assert!(error.message.contains("reentrant"));
+        drop(outer);
+        dispatch("service.destroy", &params, &ctx).unwrap();
+        assert!(dispatch("service.destroy", &params, &ctx).is_err());
     }
 }

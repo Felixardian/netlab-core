@@ -91,7 +91,7 @@ pub(crate) unsafe fn impl_service_start_with_generation(
     // an explicit error, not a deadlock.
     let mut generation = 0;
     let code = guard(err_out, || {
-        let _lifecycle = match crate::service::acquire_lifecycle() {
+        let _lifecycle = match crate::service::acquire_lifecycle("start") {
             Ok(guard) => guard,
             Err(message) => return fail(err_out, SBFFI_ERROR, message),
         };
@@ -125,7 +125,7 @@ pub(crate) unsafe fn impl_service_stop_with_generation(
 ) -> (i32, u64) {
     let mut generation = 0;
     let code = guard(err_out, || {
-        let _lifecycle = match crate::service::acquire_lifecycle() {
+        let _lifecycle = match crate::service::acquire_lifecycle("stop") {
             Ok(guard) => guard,
             Err(message) => return fail(err_out, SBFFI_ERROR, message),
         };
@@ -185,7 +185,7 @@ pub(crate) unsafe fn impl_service_reload_with_generation(
             Err(error) => return fail(err_out, SBFFI_ERROR, error),
         };
         // One guard across stop+start (see impl_service_start).
-        let _lifecycle = match crate::service::acquire_lifecycle() {
+        let _lifecycle = match crate::service::acquire_lifecycle("reload") {
             Ok(guard) => guard,
             Err(message) => return fail(err_out, SBFFI_ERROR, message),
         };
@@ -193,10 +193,14 @@ pub(crate) unsafe fn impl_service_reload_with_generation(
             service,
             err_out,
             |inner| {
-                // Stop timeouts are logged inside stop (E7);
-                // reload proceeds with the new generation
-                // (fresh host gate) as before.
-                let _timeouts = inner.stop_for_reload(Some(intent));
+                let timeouts = inner.stop_for_reload(Some(intent));
+                if !timeouts.is_empty() {
+                    return Err(format!(
+                        "reload aborted: incomplete teardown (timed out): {}",
+                        timeouts.join("; ")
+                    )
+                    .into());
+                }
                 inner.start(intent, Some(config))?;
                 generation = inner.generation;
                 Ok(None)
@@ -217,36 +221,34 @@ pub(crate) unsafe fn impl_service_reload(
     unsafe { impl_service_reload_with_generation(service, config, err_out).0 }
 }
 
-/// Destroy the service (stops it first). NULL is a no-op.
-pub(crate) unsafe fn impl_service_destroy(service: *mut SbService) {
+/// Consume a retired service exactly once. Incomplete teardown is an
+/// error even though ownership is gone; callers must not retry this pointer.
+pub(crate) unsafe fn destroy_retired_service(service: *mut SbService) -> Result<(), String> {
     if service.is_null() {
-        return;
+        return Ok(());
     }
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // Serialized with start/stop/reload like CloseService.
-        // A reentrant destroy from a host callback on the
-        // lifecycle-holding thread cannot proceed without
-        // deadlocking or freeing the handle under the outer
-        // call: refuse and leave the handle for the host to
-        // destroy again outside the callback.
-        let _lifecycle = match crate::service::acquire_lifecycle() {
-            Ok(guard) => guard,
-            Err(message) => {
-                eprintln!("sing-box ffi: destroy refused: {message}");
-                return;
-            }
-        };
-        // SAFETY: handle from sbffi_service_create, destroyed once.
-        let service = unsafe { Box::from_raw(service) };
-        // Timeouts are logged inside stop; the host gate is
-        // closed there so residual work cannot call host
-        // callbacks after this handle is freed (E7).
-        let _timeouts = service
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stop();
-    }));
+    let _lifecycle = crate::service::acquire_lifecycle("destroy")?;
+    // SAFETY: retirement drained every reference and assigned a sole owner.
+    let service = unsafe { Box::from_raw(service) };
+    let timeouts = service
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stop();
+    if timeouts.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "service destroyed with incomplete teardown (timed out): {}",
+            timeouts.join("; ")
+        ))
+    }
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn impl_service_destroy(service: *mut SbService) {
+    // SAFETY: unit tests own a single unregistered service.
+    let _ = unsafe { destroy_retired_service(service) };
 }
 
 /// Unix seconds when the service started, 0 when stopped

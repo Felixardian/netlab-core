@@ -57,6 +57,8 @@
 //!   `service.start`/`reload`/`stop` and `service.status`);
 //!   hosts tag `service.setVpnLifecycle` reports with it
 //!   and late reports from older generations are ignored.
+//!   The hub returns `accepted` for a well-formed report.
+//!   The legacy C result code still reports call success.
 //!   Untagged reports from old hosts still apply.
 //! - Platform callbacks may run on kernel worker threads.
 //!   They must not synchronously call hub methods that need
@@ -76,10 +78,12 @@
 //! - Stop waits (bounded) for in-flight running-engine
 //!   operations (urltest/refresh/DNS query/probes) and for
 //!   provider loops, endpoint/TUN teardown, registered
-//!   tasks, and listen ports. A bounded-wait timeout is
-//!   reported as a `service.stop` error naming the stages
-//!   (never silently ignored); the service is stopped
-//!   either way. Residual work past those waits
+//!   tasks, and listen ports. These cooperative waits share
+//!   30s. Lock acquisition, callbacks, and retirement of live
+//!   references are separate. On timeout, stop reports the
+//!   stages, reload leaves the old config stopped without a
+//!   new claim, and destroy reports an error after consuming
+//!   the handle. Residual work past those waits
 //!   (spawn_blocking, detached threads — TaskTracker zero
 //!   is not silence) cannot call host callbacks, the event
 //!   sink/session, the socket protector, or `open_tun`

@@ -39,55 +39,88 @@ static ACTIVE_ENGINE: Mutex<Option<std::sync::Weak<Engine>>> = Mutex::new(None);
 /// reentrant call from a host callback on the holding
 /// thread, which would otherwise deadlock; reload's
 /// stop+start run under a single guard and never re-enter.
-struct LifecycleLock {
-    owner: Mutex<Option<std::thread::ThreadId>>,
-    released: std::sync::Condvar,
+struct LifecycleState {
+    owner: Option<std::thread::ThreadId>,
+    waiting: std::collections::VecDeque<std::thread::ThreadId>,
+}
+static LIFECYCLE: Mutex<LifecycleState> = Mutex::new(LifecycleState {
+    owner: None,
+    waiting: std::collections::VecDeque::new(),
+});
+static RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+
+const REENTRANT: &str = "reentrant service lifecycle call from a host callback; queue start/stop/reload/destroy to a host thread";
+
+/// Check before irrevocably retiring a handle. The outer call may itself
+/// own an in-flight reference and cannot drain while its callback waits.
+pub(crate) fn check_lifecycle_reentry() -> Result<(), String> {
+    if LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()).owner
+        == Some(std::thread::current().id())
+    {
+        return Err(REENTRANT.into());
+    }
+    Ok(())
 }
 
-static LIFECYCLE_LOCK: LifecycleLock = LifecycleLock {
-    owner: Mutex::new(None),
-    released: std::sync::Condvar::new(),
-};
+pub(crate) struct LifecycleGuard {
+    operation: &'static str,
+    acquired: std::time::Instant,
+    queued_ms: u128,
+}
 
-pub(crate) struct LifecycleGuard;
-
-pub(crate) fn acquire_lifecycle() -> Result<LifecycleGuard, String> {
+pub(crate) fn acquire_lifecycle(operation: &'static str) -> Result<LifecycleGuard, String> {
+    let queued = std::time::Instant::now();
     let me = std::thread::current().id();
-    let mut owner = LIFECYCLE_LOCK
-        .owner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    loop {
-        match *owner {
-            None => {
-                *owner = Some(me);
-                return Ok(LifecycleGuard);
-            }
-            Some(holder) if holder == me => {
-                return Err(
-                    "reentrant service lifecycle call from a host callback;                      queue start/stop/reload/destroy to a host thread"
-                        .to_string(),
-                );
-            }
-            Some(_) => {
-                owner = LIFECYCLE_LOCK
-                    .released
-                    .wait(owner)
-                    .unwrap_or_else(|e| e.into_inner());
-            }
+    let mut state = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.owner == Some(me) {
+        return Err(REENTRANT.into());
+    }
+    state.waiting.push_back(me);
+    while state.owner.is_some() || state.waiting.front() != Some(&me) {
+        let (next, elapsed) = RELEASED
+            .wait_timeout(state, Duration::from_secs(30))
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+        if elapsed.timed_out() {
+            drop(state);
+            eprintln!(
+                "sing-box ffi: lifecycle op={operation} still_queued_ms={}",
+                queued.elapsed().as_millis()
+            );
+            state = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
         }
     }
+    state.waiting.pop_front();
+    state.owner = Some(me);
+    let acquired = std::time::Instant::now();
+    Ok(LifecycleGuard {
+        operation,
+        acquired,
+        queued_ms: acquired.duration_since(queued).as_millis(),
+    })
 }
 
 impl Drop for LifecycleGuard {
     fn drop(&mut self) {
-        let mut owner = LIFECYCLE_LOCK
-            .owner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *owner = None;
-        LIFECYCLE_LOCK.released.notify_all();
+        let mut state = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        state.owner = None;
+        drop(state);
+        RELEASED.notify_all();
+        eprintln!(
+            "sing-box ffi: lifecycle op={} queued_ms={} held_ms={}",
+            self.operation,
+            self.queued_ms,
+            self.acquired.elapsed().as_millis()
+        );
     }
+}
+
+// One budget for cooperative waits, not a deadline for callbacks, lock
+// contention, or destruction. Never detach work to manufacture a timeout.
+const DRAIN_BUDGET: Duration = Duration::from_secs(30);
+
+fn remaining_drain(elapsed: Duration, cap: Duration) -> Duration {
+    DRAIN_BUDGET.saturating_sub(elapsed).min(cap)
 }
 
 /// Gate transitions log through the engine logger so they
@@ -521,10 +554,15 @@ impl ServiceInner {
         if self.owns_globals() {
             vpn_teardown(self.generation, VpnLifecycle::Stopping, intent);
         }
-        // Bounded stop: tun shutdown + runtime drain share a
-        // hard budget so the host UI thread calling stop never
-        // waits on stuck connections/downloads/tasks.
         let stop_stage = std::time::Instant::now();
+        let budget = |seconds| remaining_drain(stop_stage.elapsed(), Duration::from_secs(seconds));
+        let mut phases = Vec::with_capacity(8);
+        let mut last = stop_stage;
+        let mut mark = |phase: &'static str| {
+            let now = std::time::Instant::now();
+            phases.push((phase, now.duration_since(last).as_millis()));
+            last = now;
+        };
         // Listener addresses this instance held (clash_api 9090 +
         // inbound listeners). Runtime shutdown only signals the
         // workers; their tasks (and sockets) are dropped
@@ -568,8 +606,8 @@ impl ServiceInner {
             // running-ops drain below.
             let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();
             if !handles.is_empty() {
-                let shut = runtime.block_on(async move {
-                    tokio::time::timeout(Duration::from_secs(2), async move {
+                let shut = runtime.block_on(async {
+                    tokio::time::timeout(budget(2), async {
                         for handle in handles {
                             handle.shutdown().await;
                         }
@@ -578,9 +616,10 @@ impl ServiceInner {
                     .is_ok()
                 });
                 if !shut {
-                    timeouts.push("tun shutdown timed out (2s)".to_string());
+                    timeouts.push("tun shutdown timed out (2s cap)".to_string());
                 }
             }
+            mark("tun");
             // Cancel engine tasks before the drain: stop must
             // interrupt a running speed test, not wait it out.
             // Probe/flow/UDP tasks abort here, which also drops
@@ -590,70 +629,74 @@ impl ServiceInner {
             // (E6); only their spawned work is cancelled.
             if let Some(engine) = &self.engine {
                 let drain_engine = engine.clone();
-                let drained = runtime.block_on(async move {
+                let drained = runtime.block_on(async {
                     drain_engine.close_tasks();
-                    drain_engine.wait_tasks(Duration::from_secs(2)).await
+                    drain_engine.wait_tasks(budget(2)).await
                 });
                 if !drained {
                     timeouts.push(format!(
-                        "engine tasks timed out draining (2s, {} still registered: {})",
+                        "engine tasks timed out draining (2s cap, {} still registered: {})",
                         engine.task_count(),
                         engine.scope().residual_task_labels().join(", ")
                     ));
                 }
             }
+            mark("tasks");
             // E6 drain: in-flight with_running_engine operations
             // finish (bounded) before the runtime/engine is torn
             // down under them. A wedged operation must not hang
             // stop forever; a timeout is reported (E7).
-            if !self.running_ops.close_and_wait(Duration::from_secs(30)) {
+            if !self.running_ops.close_and_wait(budget(30)) {
                 timeouts.push(format!(
-                    "running-engine operations timed out draining (30s, {} still in flight)",
+                    "running-engine operations timed out draining (30s shared budget, {} still in flight)",
                     self.running_ops.in_flight()
                 ));
             }
+            mark("ops");
             // Close entrances/services first, join provider
             // loops, then cancel the task generation and wait
             // bounded for it to drain; runtime shutdown last.
             if let Some(engine) = &self.engine {
                 let engine = engine.clone();
-                let joined = runtime.block_on(async move {
-                    engine.close_providers_joined(Duration::from_secs(2)).await
-                });
+                let joined =
+                    runtime.block_on(async { engine.close_providers_joined(budget(2)).await });
                 if !joined {
-                    timeouts.push("provider loops timed out joining (2s)".to_string());
+                    timeouts.push("provider loops timed out joining (2s cap)".to_string());
                 }
             }
+            mark("providers");
             // Graceful endpoint teardown (IKEv2 Delete on
             // the current SA) before the runtime drains, so
             // the peer drops the SA now instead of at DPD
             // timeout. Bounded like the tun shutdown below.
             if let Some(engine) = &self.engine {
                 let engine = engine.clone();
-                let closed = runtime.block_on(async move {
-                    tokio::time::timeout(Duration::from_secs(3), engine.close_endpoints())
+                let closed = runtime.block_on(async {
+                    tokio::time::timeout(budget(3), engine.close_endpoints())
                         .await
                         .is_ok()
                 });
                 if !closed {
-                    timeouts.push("endpoint teardown timed out (3s)".to_string());
+                    timeouts.push("endpoint teardown timed out (3s cap)".to_string());
                 }
             }
+            mark("endpoints");
             if let Some(engine) = &self.engine {
                 let engine = engine.clone();
                 let drain_engine = engine.clone();
-                let drained = runtime.block_on(async move {
+                let drained = runtime.block_on(async {
                     drain_engine.close_tasks();
-                    drain_engine.wait_tasks(Duration::from_secs(2)).await
+                    drain_engine.wait_tasks(budget(2)).await
                 });
                 if !drained {
                     timeouts.push(format!(
-                        "engine tasks timed out draining (2s, {} still registered: {})",
+                        "engine tasks timed out draining (2s cap, {} still registered: {})",
                         engine.task_count(),
                         engine.scope().residual_task_labels().join(", ")
                     ));
                 }
             }
+            mark("tasks_final");
             // TaskTracker zero is not silence: spawn_blocking
             // and detached-thread work (local-DNS callbacks,
             // DNS optimistic refresh, xhttp packet-up, TUN
@@ -663,20 +706,23 @@ impl ServiceInner {
             // keeps such residual work from calling host
             // callbacks / the event session / open_tun after
             // stop/destroy returns (E7 lifecycle review).
-            runtime.shutdown_timeout(Duration::from_secs(2));
-            if !wait_listen_ports_free(&held_addrs, Duration::from_secs(2)) {
-                timeouts.push("listen ports timed out freeing (2s)".to_string());
+            runtime.shutdown_timeout(budget(2));
+            mark("runtime");
+            if !wait_listen_ports_free(&held_addrs, budget(2)) {
+                timeouts.push("listen ports timed out freeing (2s cap)".to_string());
             }
+            mark("ports");
         } else {
             self.tun_handles.clear();
             // No runtime: still drain in-flight operations
             // before the engine is dropped below (E6).
-            if !self.running_ops.close_and_wait(Duration::from_secs(30)) {
+            if !self.running_ops.close_and_wait(budget(30)) {
                 timeouts.push(format!(
-                    "running-engine operations timed out draining (30s, {} still in flight)",
+                    "running-engine operations timed out draining (30s shared budget, {} still in flight)",
                     self.running_ops.in_flight()
                 ));
             }
+            mark("ops");
         }
         self.clear_own_protector();
         // R5: kernel stop alone does not prove the host TUN
@@ -706,9 +752,8 @@ impl ServiceInner {
         // vpn_teardown's own guards (generation watermark,
         // host_stop intent delta) still stop a superseded
         // service or a host-cancelled reload from writing.
-        if owned_globals {
-            vpn_teardown(self.generation, VpnLifecycle::Stopped, intent);
-        }
+        let tail_accepted =
+            owned_globals && vpn_teardown(self.generation, VpnLifecycle::Stopped, intent);
         if owned_globals {
             ::platform::set_auto_detect_interface(false);
             ::platform::set_bind_interface(None);
@@ -728,12 +773,15 @@ impl ServiceInner {
         self.host_environment.clear_network_fields();
         #[cfg(unix)]
         self.adopted_tun_fds.clear();
+        let summary = format!(
+            "ffi stop total: {}ms generation={} owner={owned_globals} tail_accepted={tail_accepted} timeouts={} stages_ms={phases:?}",
+            stop_stage.elapsed().as_millis(), self.generation, timeouts.len()
+        );
+        eprintln!("sing-box ffi: {summary}");
         if let Some(engine) = &self.engine {
-            engine.logger().log_tagged(
-                common::LogLevel::Info,
-                "ffi",
-                format!("ffi stop total: {}ms", stop_stage.elapsed().as_millis()),
-            );
+            engine
+                .logger()
+                .log_tagged(common::LogLevel::Info, "ffi", summary);
             for timeout in &timeouts {
                 engine.logger().log_tagged(
                     common::LogLevel::Warn,
@@ -749,7 +797,7 @@ impl ServiceInner {
         // entry. A reload (intent present) keeps it so the
         // next claim's gate line is captured until the new
         // engine registers its own at build time.
-        if intent.is_none() {
+        if intent.is_none() || !timeouts.is_empty() {
             clear_gate_logger(self.engine.as_ref());
         }
         // CloseService destroys the instance; selections persist
@@ -1130,6 +1178,69 @@ mod lifecycle_tests {
         drop(rebound);
         // SAFETY: service destroyed once.
         unsafe { impl_service_destroy(service) };
+    }
+
+    #[test]
+    fn drain_budget_is_shared_and_saturates() {
+        assert_eq!(
+            remaining_drain(Duration::from_secs(1), Duration::from_secs(2)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            remaining_drain(Duration::from_secs(29), Duration::from_secs(3)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            remaining_drain(Duration::from_secs(31), Duration::from_secs(3)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn reload_timeout_does_not_start_a_new_generation() {
+        let service = started_service(SbPlatformCallbacks::default());
+        // SAFETY: test owns the live service until the final destroy.
+        let (engine, generation, config) = {
+            let inner = unsafe { &*service }.inner.lock().unwrap();
+            (
+                inner.engine.clone().unwrap(),
+                inner.generation,
+                inner.config.bytes,
+            )
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(engine
+            .scope()
+            .spawn_scoped(async move {
+                tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(5));
+            })
+            .is_some());
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let replacement =
+            CString::new(r#"{"outbounds":[{"type":"direct","tag":"other"}]}"#).unwrap();
+        let mut err = std::ptr::null_mut();
+        // SAFETY: inputs and output slot remain live for this call.
+        let (code, reported) =
+            unsafe { impl_service_reload_with_generation(service, replacement.as_ptr(), &mut err) };
+        assert_ne!(code, SBFFI_OK);
+        assert_eq!(reported, 0);
+        assert!(!err.is_null());
+        // SAFETY: failed reload returned an owned C error.
+        assert!(unsafe { CStr::from_ptr(err) }
+            .to_string_lossy()
+            .contains("incomplete teardown"));
+        // SAFETY: reload has not destroyed the service.
+        let inner = unsafe { &*service }.inner.lock().unwrap();
+        assert_eq!(inner.generation, generation);
+        assert_eq!(inner.config.bytes, config);
+        assert!(inner.started_at.is_none());
+        drop(inner);
+        // SAFETY: release both exactly once.
+        unsafe {
+            impl_free_string(err);
+            impl_service_destroy(service);
+        }
     }
 
     /// E7: a bounded-wait timeout in stop must surface as an
