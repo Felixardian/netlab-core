@@ -198,9 +198,15 @@ impl GroupManager {
     }
 
     /// Merge restored selections (cache_file startup
-    /// restore; extend semantics unchanged).
+    /// restore). An explicit selection already present
+    /// (chosen while stopped, carried over the preview
+    /// rebuild) is newer than the cache and wins; the
+    /// cache only fills groups with no explicit choice.
     pub fn extend_selections(&self, restored: HashMap<String, String>) {
-        self.selections.lock().unwrap().extend(restored);
+        let mut selections = self.selections.lock().unwrap();
+        for (group, member) in restored {
+            selections.entry(group).or_insert(member);
+        }
     }
 
     /// Record one manual delay (clash single-node delay
@@ -281,10 +287,22 @@ impl GroupManager {
             Some(OutboundKind::Selector {
                 default,
                 interrupt_exist_connections,
+                group: providers,
                 ..
             }) => {
                 let members = self.group_members(group);
-                if !members.iter().any(|m| m == member) {
+                // Stopped/preview engine: providers have not
+                // loaded, so provider nodes are absent from
+                // members and selecting one (the normal
+                // stopped-state node switch) always failed.
+                // Accept it as an explicit pending selection,
+                // same as cache restore; use sites filter by
+                // current membership, so a stale name is inert
+                // until its provider loads. Once providers are
+                // loaded, membership is enforced as before.
+                let pending_provider_member = !self.providers_initial_loaded()
+                    && (providers.use_all_providers || !providers.providers.is_empty());
+                if !members.iter().any(|m| m == member) && !pending_provider_member {
                     return Err(msg(format!("{member} is not a member of {group}")));
                 }
                 // selector.go SelectOutbound: swapping to the same

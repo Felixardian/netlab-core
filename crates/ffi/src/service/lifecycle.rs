@@ -90,12 +90,27 @@ impl Drop for LifecycleGuard {
     }
 }
 
+/// Gate transitions log through the engine logger so they
+/// reach the host/device log ring; eprintln is invisible
+/// on Android. Registered before the claim/start (build
+/// time for a fresh engine, claim time for a preview) so
+/// claim + openTun Running reports are captured — entries
+/// queue in the logger's pre-start pending and flush when
+/// it starts. Cleared only after teardown completes, so
+/// the Stopping/Stopped writes are captured too.
+pub(crate) fn register_gate_logger(engine: &Arc<Engine>) {
+    ::platform::set_gate_logger(Some(engine.logger().clone()));
+}
+
+pub(crate) fn clear_gate_logger(engine: Option<&Arc<Engine>>) {
+    if let Some(engine) = engine {
+        ::platform::clear_gate_logger(engine.logger());
+    }
+}
+
 pub(crate) fn register_active_engine(engine: &Arc<Engine>) {
     *ACTIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(engine));
-    // Gate transitions log through the engine logger so
-    // they reach the host/device log ring; eprintln is
-    // invisible on Android.
-    ::platform::set_gate_logger(Some(engine.logger().clone()));
+    register_gate_logger(engine);
 }
 
 pub(crate) fn clear_active_engine(engine: Option<&Arc<Engine>>) {
@@ -109,9 +124,10 @@ pub(crate) fn clear_active_engine(engine: Option<&Arc<Engine>>) {
     };
     if ours {
         *slot = None;
-        drop(slot);
-        ::platform::set_gate_logger(None);
     }
+    // The gate logger deliberately survives this: it is
+    // cleared after teardown (stop/rollback tail), not at
+    // stop entry, or the teardown transitions log nowhere.
 }
 
 /// ResetNetwork on the running engine, if any. Takes
@@ -188,7 +204,16 @@ impl ServiceInner {
         if self.started_at.is_some() {
             return Err("startup stage pre-start: service is already started".to_string());
         }
-        self.claim_globals(intent)?;
+        // Capture the claim's own gate line: register the
+        // existing (preview) engine's logger before claiming.
+        // A fresh engine registers at build time instead.
+        if let Some(engine) = &self.engine {
+            register_gate_logger(engine);
+        }
+        if let Err(error) = self.claim_globals(intent) {
+            clear_gate_logger(self.engine.as_ref());
+            return Err(error);
+        }
         if let Some(config) = config {
             self.config = config;
         }
@@ -204,7 +229,9 @@ impl ServiceInner {
         // the claim. Drain the started engine without publishing a
         // successful start or replacing the host's terminal state.
         if !intent.is_current(self.generation) {
+            let engine = self.engine.clone();
             let timeouts = self.stop_for_reload(Some(intent));
+            clear_gate_logger(engine.as_ref());
             let mut reason = "VPN start cancelled during startup".to_string();
             if !timeouts.is_empty() {
                 reason.push_str(&format!("; teardown incomplete: {}", timeouts.join("; ")));
@@ -223,6 +250,7 @@ impl ServiceInner {
     /// from a clean slate. Idempotent over the engine-
     /// start teardown, which already did most of this.
     pub(super) fn rollback_failed_start(&mut self, intent: VpnStartIntent) {
+        let engine = self.engine.clone();
         clear_active_engine(self.engine.as_ref());
         self.running_ops.close();
         // Residual work from the failed attempt must not
@@ -256,6 +284,8 @@ impl ServiceInner {
         }
         self.release_globals();
         self.restore_cwd();
+        // After the teardown write above, not at entry.
+        clear_gate_logger(engine.as_ref());
     }
 
     pub(super) fn start_attempt(&mut self, intent: VpnStartIntent) -> Result<(), String> {
@@ -275,6 +305,19 @@ impl ServiceInner {
         let engine = self
             .ensure_engine_for_start()
             .map_err(|e| format!("startup stage engine-create: {e}"))?;
+        // The claim's own gate line may have landed in a
+        // preview/old logger that never flushes to the host;
+        // snapshot the claimed gate state into this engine's
+        // log so every start is attributable on device.
+        let gate = ::platform::vpn_lifecycle();
+        engine.logger().log_tagged(
+            common::LogLevel::Info,
+            "gate",
+            format!(
+                "claim snapshot state={:?} generation={} routes_withdrawn={}",
+                gate.lifecycle, gate.generation, gate.routes_withdrawn
+            ),
+        );
         engine.logger().log_tagged(
             common::LogLevel::Info, "ffi",
             format!(
@@ -696,6 +739,13 @@ impl ServiceInner {
         }
         for timeout in &timeouts {
             eprintln!("sing-box ffi: stop teardown incomplete: {timeout}");
+        }
+        // Gate logger unregister after teardown, not at stop
+        // entry. A reload (intent present) keeps it so the
+        // next claim's gate line is captured until the new
+        // engine registers its own at build time.
+        if intent.is_none() {
+            clear_gate_logger(self.engine.as_ref());
         }
         // CloseService destroys the instance; selections persist
         // only through cache_file (upstream behavior).

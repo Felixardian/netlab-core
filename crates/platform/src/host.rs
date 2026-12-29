@@ -212,6 +212,19 @@ pub fn set_gate_logger(logger: Option<Arc<common::Logger>>) {
     *gate_logger_slot().lock().unwrap() = logger;
 }
 
+/// Clear the gate logger only if it is still this engine's:
+/// teardown of a superseded service must not mute the
+/// logger a newer start already registered.
+pub fn clear_gate_logger(logger: &Arc<common::Logger>) {
+    let mut slot = gate_logger_slot().lock().unwrap();
+    if slot
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, logger))
+    {
+        *slot = None;
+    }
+}
+
 fn gate_log(message: String) {
     let logger = gate_logger_slot().lock().unwrap().clone();
     match logger {
@@ -393,6 +406,23 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
         gate_log(message);
         return None;
     }
+    // A generation beyond the claim watermark was never
+    // claimed by a start: accepting it would poison the
+    // watermark (the real owner's teardown then fails the
+    // generation check and the gate sticks) and let a
+    // stray tracker value flip the live gate. Reject
+    // every lifecycle, not just resurrection attempts;
+    // legitimate reports are untagged or tagged with a
+    // claimed generation (<= newest).
+    if state.generation > newest {
+        let message = format!(
+            "report rejected future-generation state={:?} generation={} current={:?}/{} newest={}",
+            state.lifecycle, state.generation, current.lifecycle, current.generation, newest
+        );
+        drop(gate);
+        gate_log(message);
+        return None;
+    }
     // An untagged terminal report carries no proof it
     // belongs to the live generation: generation 0 used
     // to be assigned the newest generation, so a stale
@@ -427,6 +457,7 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
         gate_log(message);
         return None;
     }
+    let tagged = state.generation != 0;
     if state.generation == 0 {
         state.generation = newest;
     }
@@ -456,10 +487,18 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
             return None;
         }
     }
+    // host_stop cancels pending starts, so only a real
+    // transition into a terminal lifecycle counts.
+    // Re-reporting the same terminal state (duplicate stop
+    // broadcast, reload's Stopped confirmation after the
+    // kernel teardown already wrote Stopped) is idempotent:
+    // counting it killed normal starts whose intent was
+    // captured before the duplicate arrived.
     if matches!(
         state.lifecycle,
         VpnLifecycle::Stopping | VpnLifecycle::Stopped | VpnLifecycle::Revoked
-    ) {
+    ) && current.lifecycle != state.lifecycle
+    {
         gate.host_stop = gate.host_stop.wrapping_add(1);
     }
     gate.newest = state.generation;
@@ -471,7 +510,7 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
         state.lifecycle,
         state.generation,
         state.routes_withdrawn,
-        state.generation != 0
+        tagged
     );
     drop(gate);
     wake.notify_all();

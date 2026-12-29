@@ -314,6 +314,12 @@ impl Engine {
         self.group.selections()
     }
 
+    /// Merge explicit selections without select() side
+    /// effects (log/hook/cache store): preview carry-over.
+    pub fn extend_selections(&self, selections: HashMap<String, String>) {
+        self.group.extend_selections(selections);
+    }
+
     pub fn restore_selections(&self, selections: HashMap<String, String>) -> Result<(), CoreError> {
         self.group.restore_selections(selections)
     }
