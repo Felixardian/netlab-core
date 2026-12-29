@@ -47,9 +47,9 @@ pub use host::{
     clear_socket_protector_if, default_interface, default_mark, format_os_error, host_interfaces,
     interface_for_type, interface_index, protect_fd, protect_fd_for, resolve_netns,
     resolve_netns_path, set_auto_detect_interface, set_bind_interface, set_default_interface,
-    set_default_mark, set_host_interfaces, set_network_namespace_paths, set_socket_mark,
-    set_socket_protector, set_vpn_lifecycle, set_vpn_starting_wait_timeout, socket_protector,
-    update_network_namespace_path, vpn_generation, vpn_lifecycle, DefaultInterface, HostInterface,
-    SocketProtector, VpnLifecycle, VpnProtectState,
+    set_default_mark, set_gate_logger, set_host_interfaces, set_network_namespace_paths,
+    set_socket_mark, set_socket_protector, set_vpn_lifecycle, set_vpn_starting_wait_timeout,
+    socket_protector, update_network_namespace_path, vpn_generation, vpn_lifecycle,
+    DefaultInterface, HostInterface, SocketProtector, VpnLifecycle, VpnProtectState,
 };
 pub use neighbor::interface_name_by_index;

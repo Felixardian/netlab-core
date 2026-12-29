@@ -194,6 +194,32 @@ fn vpn_state_slot() -> &'static (Mutex<VpnGate>, Condvar) {
     SLOT.get_or_init(|| (Mutex::new(VpnGate::default()), Condvar::new()))
 }
 
+/// Engine logger for gate transitions. eprintln never
+/// reaches the Android device log (the host captures the
+/// engine log ring / host sink only), which left device
+/// .70's Running -> Stopping flip unattributable. The ffi
+/// layer registers the active engine's logger here; with
+/// none registered (desktop/tests) gate lines fall back
+/// to eprintln. Logging always happens after the gate
+/// lock is dropped: the host sink is synchronous and may
+/// re-enter lifecycle reporting.
+fn gate_logger_slot() -> &'static Mutex<Option<Arc<common::Logger>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<common::Logger>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_gate_logger(logger: Option<Arc<common::Logger>>) {
+    *gate_logger_slot().lock().unwrap() = logger;
+}
+
+fn gate_log(message: String) {
+    let logger = gate_logger_slot().lock().unwrap().clone();
+    match logger {
+        Some(logger) => logger.log_tagged(common::LogLevel::Info, "gate", message),
+        None => eprintln!("sing-box gate: {message}"),
+    }
+}
+
 /// Newest claim or accepted tagged report, never a rejected report.
 pub fn vpn_generation() -> u64 {
     vpn_state_slot().0.lock().unwrap().newest
@@ -232,10 +258,12 @@ impl VpnStartIntent {
         // The pre-gate behavior (.62) self-healed because
         // the new Starting overwrote the stale Stopping.
         if gate.host_stop != self.0 {
-            eprintln!(
-                "sing-box gate: claim rejected host_stop changed state={:?} generation={}",
+            let message = format!(
+                "claim rejected host_stop changed state={:?} generation={}",
                 gate.state.lifecycle, gate.state.generation
             );
+            drop(gate);
+            gate_log(message);
             return Err("VPN start cancelled by host stop or revoke");
         }
         let generation = gate
@@ -259,12 +287,13 @@ impl VpnStartIntent {
                     ),
                 generation,
             };
-            eprintln!(
-                "sing-box gate: claim accepted state=Starting generation={generation} routes_withdrawn={}",
+            let message = format!(
+                "claim accepted state=Starting generation={generation} routes_withdrawn={}",
                 gate.state.routes_withdrawn
             );
             drop(gate);
             wake.notify_all();
+            gate_log(message);
         }
         Ok(generation)
     }
@@ -301,14 +330,20 @@ pub fn vpn_teardown(
     {
         return false;
     }
+    let previous = gate.state;
     gate.state = VpnProtectState {
         lifecycle: phase,
         routes_withdrawn: gate.state.routes_withdrawn
             && gate.state.lifecycle != VpnLifecycle::Running,
         generation,
     };
+    let message = format!(
+        "teardown {:?}/{} -> {:?}/{} routes_withdrawn={}",
+        previous.lifecycle, previous.generation, phase, generation, gate.state.routes_withdrawn
+    );
     drop(gate);
     wake.notify_all();
+    gate_log(message);
     true
 }
 
@@ -350,10 +385,46 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
     let current = gate.state;
     let newest = gate.newest;
     if state.generation != 0 && state.generation < newest {
-        eprintln!(
-            "sing-box gate: report rejected old-generation state={:?} generation={} current={:?}/{}",
+        let message = format!(
+            "report rejected old-generation state={:?} generation={} current={:?}/{}",
             state.lifecycle, state.generation, current.lifecycle, current.generation
         );
+        drop(gate);
+        gate_log(message);
+        return None;
+    }
+    // An untagged terminal report carries no proof it
+    // belongs to the live generation: generation 0 used
+    // to be assigned the newest generation, so a stale
+    // teardown settle / duplicate stop broadcast from a
+    // superseded host generation flipped a Running gate
+    // to Stopping with no user stop and every dial
+    // egress-blocked until process death (device .70:
+    // DNS/urltest fine, then stopping at ~68s, no reload
+    // or ffi stop in the log). The owning generation's
+    // stop is tagged (or arrives via kernel service
+    // stop, whose teardown writes Stopping itself), so
+    // refuse untagged Stopping/Stopped/Revoked while a
+    // claimed generation is Starting/Running. Untagged
+    // Starting/Running stays legal (openTun reports
+    // before the host can capture the generation).
+    if state.generation == 0
+        && newest > 0
+        && matches!(
+            state.lifecycle,
+            VpnLifecycle::Stopping | VpnLifecycle::Stopped | VpnLifecycle::Revoked
+        )
+        && matches!(
+            current.lifecycle,
+            VpnLifecycle::Starting | VpnLifecycle::Running
+        )
+    {
+        let message = format!(
+            "report rejected untagged-terminal state={:?} current={:?}/{}",
+            state.lifecycle, current.lifecycle, current.generation
+        );
+        drop(gate);
+        gate_log(message);
         return None;
     }
     if state.generation == 0 {
@@ -376,10 +447,12 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
         ) || (current.lifecycle == VpnLifecycle::Stopped
             && state.generation == current.generation)
         {
-            eprintln!(
-                "sing-box gate: report rejected resurrection state={:?} generation={} current={:?}/{}",
+            let message = format!(
+                "report rejected resurrection state={:?} generation={} current={:?}/{}",
                 state.lifecycle, state.generation, current.lifecycle, current.generation
             );
+            drop(gate);
+            gate_log(message);
             return None;
         }
     }
@@ -391,16 +464,18 @@ pub fn report_vpn_lifecycle(mut state: VpnProtectState) -> Option<VpnLifecycle> 
     }
     gate.newest = state.generation;
     gate.state = state;
-    eprintln!(
-        "sing-box gate: report accepted {:?}/{} -> {:?}/{} routes_withdrawn={}",
+    let message = format!(
+        "report accepted {:?}/{} -> {:?}/{} routes_withdrawn={} tagged={}",
         current.lifecycle,
         current.generation,
         state.lifecycle,
         state.generation,
-        state.routes_withdrawn
+        state.routes_withdrawn,
+        state.generation != 0
     );
     drop(gate);
     wake.notify_all();
+    gate_log(message);
     Some(current.lifecycle)
 }
 
@@ -934,6 +1009,22 @@ mod tests {
             generation: generation - 1,
         }));
         assert_eq!(vpn_lifecycle().lifecycle, VpnLifecycle::Running);
+        // Untagged terminal reports must not flip a live
+        // claimed generation to Stopping/Stopped/Revoked
+        // (stale teardown settle / duplicate stop broadcast
+        // from a superseded host generation, device .70).
+        for terminal in [
+            VpnLifecycle::Stopping,
+            VpnLifecycle::Stopped,
+            VpnLifecycle::Revoked,
+        ] {
+            assert!(!set_vpn_lifecycle(VpnProtectState {
+                lifecycle: terminal,
+                routes_withdrawn: true,
+                generation: 0,
+            }));
+            assert_eq!(vpn_lifecycle().lifecycle, VpnLifecycle::Running);
+        }
         assert!(set_vpn_lifecycle(VpnProtectState {
             lifecycle: VpnLifecycle::Stopped,
             routes_withdrawn: true,

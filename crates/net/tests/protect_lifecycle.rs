@@ -231,7 +231,22 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     use platform::host::{vpn_teardown, VpnStartIntent};
     for condemned in [Stopping, Revoked] {
         let current = platform::vpn_generation();
-        set(condemned, true);
+        // An untagged terminal report must not flip the live
+        // claimed generation (stale teardown settle from a
+        // superseded host generation, device .70); the owning
+        // generation's stop is tagged.
+        let live = platform::vpn_lifecycle();
+        assert!(!platform::set_vpn_lifecycle(platform::VpnProtectState {
+            lifecycle: condemned,
+            generation: 0,
+            routes_withdrawn: true,
+        }));
+        assert_eq!(platform::vpn_lifecycle(), live);
+        assert!(platform::set_vpn_lifecycle(platform::VpnProtectState {
+            lifecycle: condemned,
+            generation: current,
+            routes_withdrawn: true,
+        }));
         let before = platform::vpn_lifecycle();
         assert_eq!(before.lifecycle, condemned);
         for late in [Starting, Running] {
