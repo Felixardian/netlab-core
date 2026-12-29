@@ -167,6 +167,13 @@ impl DialContext for Engine {
                 .await
         })
     }
+    fn apply_route_resolve<'a>(
+        &'a self,
+        target: &'a mut Target,
+        request: &'a adapter::ResolveRequest,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        self.scoped_box(async move { self.arc_self()?.apply_resolve(target, request).await })
+    }
     fn dial<'a>(
         &'a self,
         target: &'a Target,

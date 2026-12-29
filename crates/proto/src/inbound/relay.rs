@@ -256,25 +256,8 @@ where
         // Destination override persists into later rules.
         plan.apply_override(&mut target);
         if let Some(req) = &plan.resolve {
-            let ips = tokio::time::timeout(
-                req.timeout,
-                engine.resolve_domain(
-                    &target.host,
-                    req.server.as_deref(),
-                    req.strategy.as_deref(),
-                    &target.inbound,
-                    true,
-                ),
-            )
-            .await
-            .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
-            target.meta.response_ips = ips.clone();
-            if req.route_only {
-                target.meta.route_only_destination_ips = ips;
-            } else {
-                target.meta.destination_ips = ips;
-            }
-            target.meta.resolved_rules.push(req.rule_index);
+            // Share the router's timeout, query options and address bookkeeping.
+            engine.apply_route_resolve(&mut target, req).await?;
             from = req.rule_index + 1;
             continue;
         }

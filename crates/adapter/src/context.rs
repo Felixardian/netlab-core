@@ -204,6 +204,15 @@ pub trait DialContext: Send + Sync {
         let _ = (from_index, allow_sniff);
         Ok(RoutePlan::terminal(self.route(target)?))
     }
+    /// Execute a pending TCP route action with all of its DNS options.
+    /// Contexts returning terminal plans never need this operation.
+    fn apply_route_resolve<'a>(
+        &'a self,
+        _target: &'a mut Target,
+        _request: &'a crate::ResolveRequest,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async { Err(common::msg("route resolve unsupported by dial context")) })
+    }
     /// Judge one TUN flow before it reaches the stack
     /// (protocol/tun/inbound.go JudgeFlow -> route PreMatch):
     /// reject/drop/hijack-dns verdicts, packet-forward verdicts
