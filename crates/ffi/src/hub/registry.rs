@@ -212,8 +212,31 @@ pub(crate) fn retire_handle(id: u64, kind: HandleKind) -> Option<usize> {
     };
     let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
     state.retired = true;
+    let start = std::time::Instant::now();
+    let initial = state.in_flight;
     while state.in_flight > 0 {
-        state = entry.drained.wait(state).unwrap_or_else(|e| e.into_inner());
+        // A deadline can trigger diagnostics, never early reclamation.
+        let (next, timeout) = entry
+            .drained
+            .wait_timeout(state, std::time::Duration::from_secs(30))
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+        if timeout.timed_out() && state.in_flight > 0 {
+            let count = state.in_flight;
+            drop(state);
+            eprintln!(
+                "sing-box ffi: retiring {kind:?} in_flight={count} wait_ms={}",
+                start.elapsed().as_millis()
+            );
+            state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    drop(state);
+    if kind == HandleKind::Service {
+        eprintln!(
+            "sing-box ffi: retired service initial_in_flight={initial} wait_ms={}",
+            start.elapsed().as_millis()
+        );
     }
     Some(entry.ptr)
 }

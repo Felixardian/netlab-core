@@ -9,4 +9,6 @@ mod lifecycle;
 
 #[allow(unused_imports)]
 pub(crate) use access::{service_ref, with_service, FfiError};
-pub(crate) use lifecycle::{acquire_lifecycle, reset_active_engine_network};
+pub(crate) use lifecycle::{
+    acquire_lifecycle, check_lifecycle_reentry, reset_active_engine_network,
+};
