@@ -194,7 +194,7 @@ impl ServiceInner {
     pub(crate) fn start(
         &mut self,
         intent: VpnStartIntent,
-        config: Option<String>,
+        config: Option<ServiceConfig>,
     ) -> Result<(), String> {
         // Already-started is checked before reopening the
         // operation gate or claiming globals (E20): a
@@ -322,7 +322,7 @@ impl ServiceInner {
             common::LogLevel::Info, "ffi",
             format!(
                 "startup pre-start ok config_bytes={} working_directory={} protect_callback={} open_tun_callback={}",
-                self.config.len(),
+                self.config.bytes,
                 self.working_directory.is_some(),
                 self.callbacks.protect_socket.is_some(),
                 self.callbacks.open_tun.is_some()
@@ -553,6 +553,11 @@ impl ServiceInner {
         // cache over the next instance's) while the runtime
         // drains.
         if let Some(engine) = &self.engine {
+            // Cancel fetch contexts before waiting for host operations. A
+            // provider/rule-set refresh is an in-flight operation, and
+            // waiting first made stop inherit its full network timeout.
+            engine.close_providers();
+            engine.close_rule_sets();
             engine.close_ntp();
         }
         if let Some(runtime) = self.runtime.take() {

@@ -9,7 +9,7 @@ use std::sync::Condvar;
 pub(crate) type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 pub(crate) struct ServiceInner {
-    pub(crate) config: String,
+    pub(crate) config: ServiceConfig,
     pub(crate) callbacks: SbPlatformCallbacks,
     pub(crate) engine: Option<Arc<Engine>>,
     /// True when `engine` is a pre-start preview built for

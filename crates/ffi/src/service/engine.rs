@@ -53,8 +53,7 @@ impl ServiceInner {
     }
 
     pub(super) fn build_engine(&mut self, preview: bool) -> Result<Arc<Engine>, String> {
-        let options = option::parse(&self.config).map_err(|e| e.to_string())?;
-        let engine = Engine::new(options);
+        let engine = Engine::from_prepared(self.config.prepared.clone());
         // libbox host: a platform interface is present, so
         // clash API /restart stays unmounted (clashapi
         // server.go PlatformInterface check).

@@ -22,20 +22,37 @@ pub(crate) unsafe fn impl_free_string(ptr: *mut c_char) {
     }
 }
 
+/// Service-owned parsed snapshot. Retain the byte count for diagnostics
+/// without keeping a second copy of the original document.
+pub(crate) struct ServiceConfig {
+    pub(crate) prepared: engine::PreparedOptions,
+    pub(crate) bytes: usize,
+}
+
+impl ServiceConfig {
+    pub(crate) fn parse(config: &str) -> Result<Self, String> {
+        let options = option::parse(config).map_err(|e| e.to_string())?;
+        Ok(Self {
+            prepared: engine::PreparedOptions::new(options),
+            bytes: config.len(),
+        })
+    }
+}
+
 /// Config precheck shared by CheckConfig and reload: parse +
 /// strict validation + construction-time validation (box.New:
 /// netns manager, DNS transport-manager checks), without
 /// starting anything. A reload runs this before stopping the
 /// old instance, so a bad new config never kills it.
-pub(crate) fn precheck_config(config: &str) -> Result<(), String> {
-    let options = option::parse(config).map_err(|e| e.to_string())?;
-    let engine = Engine::new(options);
+pub(crate) fn precheck_config(config: &str) -> Result<ServiceConfig, String> {
+    let config = ServiceConfig::parse(config)?;
+    let engine = Engine::from_prepared(config.prepared.clone());
     engine
         .validate_dns_startup()
         .map_err(|error| error.to_string())?;
     match engine.construction_error() {
         Some(error) => Err(error),
-        None => Ok(()),
+        None => Ok(config),
     }
 }
 
@@ -44,7 +61,7 @@ pub(crate) fn precheck_config(config: &str) -> Result<(), String> {
 pub(crate) unsafe fn impl_check_config(config: *const c_char, err_out: *mut *mut c_char) -> i32 {
     guard(err_out, || match cstr_to_string(config) {
         Ok(config) => match precheck_config(&config) {
-            Ok(()) => SBFFI_OK,
+            Ok(_) => SBFFI_OK,
             Err(error) => fail(err_out, SBFFI_ERROR, error),
         },
         Err(message) => fail(err_out, SBFFI_INVALID, message),

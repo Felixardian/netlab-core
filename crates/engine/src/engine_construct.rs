@@ -4,11 +4,18 @@
 #[allow(unused_imports)]
 use super::*;
 
-impl Engine {
+/// Immutable input to box construction. Share only within one accepted
+/// configuration. No path lookups, host state, or runtime objects here.
+#[derive(Clone)]
+pub struct PreparedOptions {
+    options: Arc<Options>,
+    static_outbound_order: Arc<[usize]>,
+}
+
+impl PreparedOptions {
     const STATIC_OUTBOUND_INDEX_MIN: usize = 128;
 
-    pub fn new(mut options: Options) -> Arc<Self> {
-        adapter::register_config_parser(|input| option::parse(input).map_err(|e| e.to_string()));
+    pub fn new(mut options: Options) -> Self {
         // Phase 2b: resolve certificate_provider/acme
         // definitions to registry keys and inject into the
         // common TLS fields; tls reads only the injected key.
@@ -25,6 +32,39 @@ impl Engine {
                 tls.inner.acme_provider_key = Some(service::cert_provider::inline_key(provider));
             }
         }
+        // Only index large, immutable snapshots. Stable ordering plus a lower
+        // bound retains the original first match, even before validation.
+        let static_outbound_order = if options.outbounds.len() >= Self::STATIC_OUTBOUND_INDEX_MIN {
+            let mut order: Vec<_> = (0..options.outbounds.len()).collect();
+            order.sort_by(|&a, &b| options.outbounds[a].tag.cmp(&options.outbounds[b].tag));
+            Arc::from(order)
+        } else {
+            Arc::default()
+        };
+        Self {
+            options: Arc::new(options),
+            static_outbound_order,
+        }
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+}
+
+impl Engine {
+    pub fn new(options: Options) -> Arc<Self> {
+        Self::from_prepared(PreparedOptions::new(options))
+    }
+
+    /// Always construct fresh managers, hooks, logger, certificate store
+    /// and engine scope, including after a pre-start preview or a reload.
+    pub fn from_prepared(prepared: PreparedOptions) -> Arc<Self> {
+        adapter::register_config_parser(|input| option::parse(input).map_err(|e| e.to_string()));
+        let PreparedOptions {
+            options,
+            static_outbound_order,
+        } = prepared;
         // Phase 3d: group domain assembled here, host
         // contract injected below once the engine Arc
         // exists.
@@ -130,13 +170,6 @@ impl Engine {
                 Err(error) => Some(error.to_string()),
             }
         };
-        // One shared configuration snapshot for the engine
-        // and every domain manager (route/tunnel/service/
-        // dns): formerly each manager deep-cloned the whole
-        // Options (four resident copies, plus a fifth dns
-        // subtree copy). All mutation (cert-provider key
-        // injection above) happens before this wrap.
-        let options = Arc::new(options);
         // Phase 3c: dns domain assembled here, injected
         // below once the engine Arc exists.
         let dns_router = dns::DnsRouter::new(
@@ -174,15 +207,6 @@ impl Engine {
             mode_list,
             service::service_runtime::unix_now(),
         );
-        // Only index large, immutable snapshots. Stable ordering plus a lower
-        // bound retains the original first match, even before validation.
-        let static_outbound_order = if options.outbounds.len() >= Self::STATIC_OUTBOUND_INDEX_MIN {
-            let mut order: Vec<_> = (0..options.outbounds.len()).collect();
-            order.sort_by(|&a, &b| options.outbounds[a].tag.cmp(&options.outbounds[b].tag));
-            order.into_boxed_slice()
-        } else {
-            Box::default()
-        };
         let engine = Arc::new(Self {
             static_outbound_order,
             dns: dns_router,
@@ -725,7 +749,7 @@ impl Engine {
     #[inline]
     fn static_outbound(&self, tag: &str) -> Option<&option::Outbound> {
         let nodes = &self.options.outbounds;
-        if nodes.len() < Self::STATIC_OUTBOUND_INDEX_MIN {
+        if nodes.len() < PreparedOptions::STATIC_OUTBOUND_INDEX_MIN {
             return nodes.iter().find(|node| node.tag == tag);
         }
         self.indexed_outbound(tag)

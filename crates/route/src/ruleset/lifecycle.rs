@@ -279,6 +279,17 @@ impl RouteManager {
     /// current generation. Returns the generation + cancel
     /// notify, or None when a loop for this tag already runs
     /// in this generation (duplicate spawn suppressed).
+    /// Cancel background and manual rule-set loads for this engine
+    /// generation. The notify is generation-scoped and replaced on start.
+    pub fn close_rule_sets(&self) {
+        self.rule_sets_cancel.lock().unwrap().notify_waiters();
+        *self.rule_sets_started.lock().unwrap() = false;
+    }
+
+    pub fn rule_sets_cancel(&self) -> Arc<tokio::sync::Notify> {
+        self.rule_sets_cancel.lock().unwrap().clone()
+    }
+
     pub(crate) fn claim_rule_set_loop(
         &self,
         tag: &str,

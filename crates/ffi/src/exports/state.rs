@@ -143,7 +143,14 @@ pub(crate) unsafe fn impl_refresh_rule_set(
     };
     with_running_engine(service, err_out, std::ptr::null_mut(), |engine, handle| {
         handle
-            .block_on(engine.refresh_rule_set(&tag))
+            .block_on(async {
+                let cancel = engine.rule_sets_cancel();
+                tokio::select! {
+                    biased;
+                    _ = cancel.notified() => Err(common::msg("rule-set refresh cancelled by stop")),
+                    result = engine.refresh_rule_set(&tag) => result,
+                }
+            })
             .map(|_| None)
             .map_err(|e| e.to_string())
     })
