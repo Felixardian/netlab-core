@@ -198,6 +198,7 @@ async fn connect_http1(
         405 => return Err(msg("method not allowed")),
         _ => return Err(msg(format!("unexpected status: {status_code}"))),
     }
+    DialStage::ConnectOk.mark();
     if buf.is_empty() {
         Ok(stream)
     } else {

@@ -241,23 +241,18 @@ impl FragmentStream {
             return None;
         }
         if self.split_record {
-            // Two records: [prefix + first part with rewritten
-            // length][new header + rest of the hello record],
-            // trailing bytes after the record untouched.
-            let first = &buf[..split];
-            let mut chunk1 = first.to_vec();
+            // common/tlsfragment/conn.go writeRecords: a single write
+            // containing both records, preserving any CCS and suffix.
+            // The pending cursor still handles short writes/backpressure.
+            let mut records = Vec::with_capacity(buf.len() + 5);
+            records.extend_from_slice(&buf[..split]);
             let first_len = split - prefix_len - 5;
-            chunk1[prefix_len + 3..prefix_len + 5]
+            records[prefix_len + 3..prefix_len + 5]
                 .copy_from_slice(&(first_len as u16).to_be_bytes());
-            let second_len = record_len - split;
-            let mut chunk2 = vec![hello[0], hello[1], hello[2]];
-            chunk2.extend_from_slice(&(second_len as u16).to_be_bytes());
-            chunk2.extend_from_slice(&buf[split..record_len]);
-            let mut chunks = vec![chunk1, chunk2];
-            if buf.len() > record_len {
-                chunks.push(buf[record_len..].to_vec());
-            }
-            Some(chunks)
+            records.extend_from_slice(&hello[..3]);
+            records.extend_from_slice(&((record_len - split) as u16).to_be_bytes());
+            records.extend_from_slice(&buf[split..]);
+            Some(vec![records])
         } else {
             Some(vec![buf[..split].to_vec(), buf[split..].to_vec()])
         }

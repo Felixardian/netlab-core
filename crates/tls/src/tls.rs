@@ -1205,6 +1205,28 @@ mod dispatch_tests {
     }
 
     #[tokio::test]
+    async fn batch99_record_fragment_single_buffer_preserves_suffix() {
+        use tokio::io::AsyncWriteExt as _;
+        let hello = fragment_test_hello();
+        let mut input = hello.clone();
+        input.extend_from_slice(b"tail");
+        let (mut s, written, _) = gated_fragment(1, 3, 1);
+        s.split_packet = false;
+        s.split_record = true;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut s).poll_write(&mut cx, &input).is_pending());
+        assert_eq!(s.pending.len(), 1);
+        s.write_all(&input).await.unwrap();
+        s.flush().await.unwrap();
+        let data = written.lock().unwrap();
+        let at = 5 + u16::from_be_bytes([data[3], data[4]]) as usize;
+        assert_eq!(data[..3], hello[..3]);
+        assert_eq!(data[at..at + 3], hello[..3]);
+        assert_eq!(data.len(), input.len() + 5);
+        assert_eq!([&data[5..at], &data[at + 5..]].concat(), input[5..]);
+    }
+
+    #[tokio::test]
     async fn fragment_single_split_and_hrr_second_hello() {
         // D-09: one cut inside the first SNI label; the
         // HelloRetryRequest second hello (dummy CCS + hello)

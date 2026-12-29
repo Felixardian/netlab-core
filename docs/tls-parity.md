@@ -25,8 +25,8 @@ row below claims official interop. Rows marked "unit" are
 | Chrome/Edge/QQ uTLS（boring 结论 parrot） | BoringSSL（feature 开 + eligible）否则 Custom TLS1.3 目录 shape | Resolver：按能力矩阵选后端并记录 parrot；boring 时 offered = bounds ∩ parrot versions（max1.2 可走 boring 1.2），custom 时 max<1.3 报错；cipher 配指纹报错 | Validator（boring 回报 version_str/cipher/ALPN；custom 回报 1.3/suite） | unit `boring_conclusion_fingerprints_resolve_with_parrot`、结构测试逐 parrot |
 | 其它指纹 uTLS (firefox/safari/ios) | Custom TLS1.3 目录 shape | 同上；hello supported_versions = 目录版本 ∩ bounds（1.0/1.1 已删），协商必须 1.3、选 1.2 显式报错不降级 | Validator + ServerHello 必须 1.3 | unit 六例矩阵、结构测试逐 parrot |
 | 360 / android uTLS（none 结论 parrot） | —（REALITY/Vision 除外，见下） | Resolver 预检显式报错，列缺失要素；无字节写出、不近似 shape | — | unit `none_parrot_fingerprints_error_listing_missing_elements` |
-| REALITY | Custom TLS1.3（legacy shape，批2 不变） | Resolver：需 uTLS、禁 disable_sni/ECH/cert-pin、public_key/short_id 预检、max<1.3 报错；矩阵 none 错误豁免（legacy 指纹处理保持现状） | Validator，验证结果 = RealityVerified | unit `reality_requires_utls_and_valid_key`、结构回归 `reality_and_vision_keep_legacy_shapes` |
-| Vision | Custom TLS1.3（splice 在场时，即使无 uTLS；legacy shape 不变） | Resolver：Vision+ECH 报错、max<1.3 报错；矩阵 none 错误豁免 | Validator | unit 矩阵行 `vision splice`、结构回归同上 |
+| REALITY | Custom TLS1.3，含 Vision 时也用目录指纹 | 需要 uTLS 和可用的 TLS 1.3 指纹。禁用 SNI、ECH、证书固定冲突和版本上限不足均预检。保留原有认证参数检查 | 只接受 TLS 1.3 和 RealityVerified | `reality_requires_utls_and_valid_key`、`batch99_reality_profiles_match_catalogue_even_with_vision` |
+| Vision（无 REALITY） | Custom TLS1.3，保留旧指纹 | Vision 与 ECH 冲突，版本上限不足时报错，保留矩阵豁免 | Validator | `vision_without_reality_keeps_legacy_shapes` |
 | ECH (TCP) | 独立 ECH 用 rustls。静态 ECH + 已验证 Chrome 用 Custom TLS 1.3 | 禁止 Vision、其他指纹和 max<1.3。两种构建使用同一份 Chrome 目录 | 验证接受信号、内层 ALPN 和证书。拒绝时只认证外名和重试列表 | `chrome_ech_inner_alpn_and_signature_list`、`chrome_ech_slow_redial_obeys_caller_and_fresh_handshake_timeout` |
 | QUIC（v2rayquic/xhttp h3/DNS QUIC/MASQUE/hy2/tuic 等同步配置） | rustls config | Resolver（RustlsConfig 入口）：指纹/REALITY/Vision/fragment 报错；强制 1.3 与 bounds 求交，max=1.2 报错 | QUIC 定义上 TLS1.3，配置 offer 已限定；握手结果由 quinn/rustls 保证，无独立后验（残留，见下） | unit `quic_forced_13_conflicts_with_max_12`、`quic_path_rejects_fingerprint_instead_of_ignoring` |
 | ShadowTLS v1/v2 raw | rustls | 同上，v1 强制 1.2 与 bounds 求交（min=1.3 报错） | Validator（`tls_handshake_raw`） | unit 强制版本冲突行 |
@@ -212,12 +212,16 @@ PSK/session resumption, zstd compress_certificate has no
 boring constant (no boring-conclusion parrot catalogues
 it).
 
-REALITY/Vision: fingerprint handling unchanged — legacy
-hand-tuned shapes byte-for-byte (ALPS 17513, no
-compress_certificate, GREASE+1.3 version offer), exempt
-from the matrix none-error, pinned by regression tests
-(`reality_and_vision_keep_legacy_shapes`). Vision splice
-mechanism untouched.
+Batch 99 supersedes the batch 2 exception for REALITY.
+The outer handshake follows the uTLS catalogue even when Vision
+is active. Edge, QQ and iOS retain their X25519-only key share.
+Chrome uses ALPS 17613 and advertises Brotli certificate compression.
+The configured minimum bounds the version offer. A selected version
+below TLS 1.3 always fails REALITY. Explicit ALPN limits are honored
+even where upstream REALITY keeps the profile default. Original
+Vision-only shapes and the splice mechanism are unchanged.
+See `common/tls/reality_client.go`, `common/tls/utls_client.go`,
+`common/tlsfragment/conn.go` and `transport/http/client.go` upstream.
 
 None-rows re-checked element by element (11, unchanged):
 chrome_58/62 (TLS 1.2-only + channel_id + 3DES),
@@ -233,7 +237,7 @@ ciphers + DSA sigalgs + NPN + channel_id). Runtime
 consequence: official `360` and `android` fingerprints
 now error explicitly at resolve time listing the missing
 elements, where batch 1 sent an approximate TLS 1.3
-shape; under REALITY/Vision they keep the legacy shape.
+shape. Only Vision without REALITY keeps the legacy shape.
 Completing any of these needs a hand-written TLS 1.2
 client and/or a Kyber768 implementation — not done here,
 not faked.
@@ -389,13 +393,13 @@ catalogued entries); the live check exits 0.
 
 ### Official `360` / `android`: explicit error is a real gap
 
-Official sing-box dials both fingerprints successfully
+For plain TLS, official sing-box dials both fingerprints successfully
 (Go uTLS sends the TLS 1.2-era Hello360_7_5 /
 HelloAndroid_11_OkHttp hello and completes the
 handshake). This kernel errors explicitly at resolve
 time, before any byte is written, listing the missing
-elements — outside REALITY/Vision, which keep the legacy
-shape and dial. That is a genuine behaviour gap versus
+elements. Vision without REALITY keeps legacy shapes. The upstream
+REALITY path also fails with these profiles before sending a hello. That is a genuine behaviour gap versus
 official, not alignment: it is presented as an explicit
 error instead of an approximate hello, per the dispatch
 principle, and closing it needs the hand-written TLS 1.2
