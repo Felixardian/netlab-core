@@ -18,6 +18,11 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
         .map_err(|e| e.to_string())?;
     let global_owned = global.clone();
     let result = runtime.block_on(async move {
+        // An inherited blocked SIGTERM survives exec and is inherited by
+        // every worker. Install the listener before unblocking it on the
+        // CLI thread. A stop during startup then survives until wait_signal.
+        #[cfg(target_os = "macos")]
+        let term = macos_termination_signal().map_err(|e| format!("register SIGTERM: {e}"))?;
         let engine = engine::Engine::new(options);
         // cmd_run.go create(): register the ConfigChecker so
         // clash PUT /configs reload mounts; it re-reads and
@@ -62,7 +67,14 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
             .start_with_platform(platform_ref)
             .await
             .map_err(|e| format!("start service: {e}"))?;
-        let signal = wait_signal(&engine, &global_owned, &reload_stash).await;
+        let signal = wait_signal(
+            &engine,
+            &global_owned,
+            &reload_stash,
+            #[cfg(target_os = "macos")]
+            term,
+        )
+        .await;
         // Graceful endpoint teardown first (IKEv2 Delete on
         // the current SA): the runtime drop below would
         // otherwise kill the client pump mid-session and the
@@ -91,13 +103,33 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
     result
 }
 
+#[cfg(target_os = "macos")]
+fn macos_termination_signal() -> std::io::Result<tokio::signal::unix::Signal> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let term = signal(SignalKind::terminate())?;
+    // SAFETY: mask is initialized by sigemptyset. Change only SIGTERM
+    // for the calling CLI thread. No effect on library / host runtimes.
+    let result = unsafe {
+        let mut mask = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut())
+    };
+    if result != 0 {
+        return Err(std::io::Error::from_raw_os_error(result));
+    }
+    Ok(term)
+}
+
 #[cfg(unix)]
 async fn wait_signal(
     engine: &std::sync::Arc<engine::Engine>,
     global: &Global,
     reload_stash: &std::sync::Arc<std::sync::Mutex<Option<option::Options>>>,
+    #[cfg(target_os = "macos")] mut term: tokio::signal::unix::Signal,
 ) -> RunSignal {
     use tokio::signal::unix::{signal, SignalKind};
+    #[cfg(not(target_os = "macos"))]
     let mut term = signal(SignalKind::terminate()).expect("sigterm");
     let mut hup = signal(SignalKind::hangup()).expect("sighup");
     let reload_notify = engine.config_reload_notify();

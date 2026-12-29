@@ -278,7 +278,7 @@ impl Drop for DeviceBridgePort {
 
 /// Pump a blocking packet reader into a PacketChannel.
 /// `read` returns one bare IP packet per call.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(super) fn pump_reader<F>(mut read: F, tx: tokio::sync::mpsc::Sender<Vec<u8>>)
 where
     F: FnMut() -> Option<Vec<u8>> + Send + 'static,
@@ -293,7 +293,7 @@ where
 }
 
 /// Pump PacketChannel writes into a blocking packet writer.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(super) fn pump_writer<F>(mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>, mut write: F)
 where
     F: FnMut(&[u8]) -> bool + Send + 'static,

@@ -186,29 +186,7 @@ impl TunPlatform for DarwinTunPlatform {
             default_gateway(false)
         };
         let plan = darwin_tun_plan(&interface, options, gateway)?;
-        plan.apply(&format!("tun inbound {tag}"))?;
-        let read_file = file
-            .try_clone()
-            .map_err(|e| msg(format!("tun inbound {tag}: dup utun fd: {e}")))?;
-        let (host_tx, stack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
-        let (stack_tx, host_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
-        let mut reader = read_file;
-        pump_reader(move || read_packet(&mut reader), host_tx);
-        let mut writer = file;
-        pump_writer(host_rx, move |packet| write_packet(&mut writer, packet));
-        struct Guard(PlatformPlan);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                self.0.teardown_best_effort();
-            }
-        }
-        Ok(PacketChannel {
-            tx: stack_tx,
-            rx: stack_rx,
-            extra_queues: Vec::new(),
-            memory_pressure: None,
-            close_guard: Some(Box::new(Guard(plan))),
-        })
+        super::darwin_io::start(file, plan, options.effective_mtu() as usize, tag)
     }
 }
 

@@ -240,6 +240,9 @@ pub struct TunStats {
     /// and packets they carried (packet-IO batch).
     pub ingress_batches: u64,
     pub ingress_batch_packets: u64,
+    /// Stack turns with 1, 2-3, 4-7, 8-15, 16-31, 32-63 and 64+ frames.
+    /// This measures what could be coalesced, not device syscall sizes.
+    pub ingress_batch_sizes: [u64; 7],
     /// Current host memory pressure: 0 none, 1 warning,
     /// 2 critical (sing-tun MemoryPressure).
     pub memory_pressure: u64,
@@ -285,6 +288,7 @@ pub(crate) struct StatsInner {
     queue_count: AtomicU64,
     ingress_batches: AtomicU64,
     ingress_batch_packets: AtomicU64,
+    ingress_batch_sizes: [AtomicU64; 7],
     memory_pressure: AtomicU64,
     system_nat_sessions: AtomicU64,
     dispatcher: std::sync::Mutex<Option<std::sync::Weak<FlowDispatcher>>>,
@@ -390,6 +394,9 @@ impl StatsInner {
             queue_count: self.queue_count.load(Ordering::Relaxed),
             ingress_batches: self.ingress_batches.load(Ordering::Relaxed),
             ingress_batch_packets: self.ingress_batch_packets.load(Ordering::Relaxed),
+            ingress_batch_sizes: std::array::from_fn(|i| {
+                self.ingress_batch_sizes[i].load(Ordering::Relaxed)
+            }),
             memory_pressure: self.memory_pressure.load(Ordering::Relaxed),
             system_nat_sessions: self.system_nat_sessions.load(Ordering::Relaxed),
             dispatcher_udp_sessions,
@@ -1363,6 +1370,7 @@ async fn run_stack(
     // and judged outputs deferred by the per-turn cap.
     let mut service_cursor = 0usize;
     let mut judged_pending: Vec<DispatchOutput> = Vec::new();
+    let mut keys = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         let now_ms = started.elapsed().as_millis() as u64;
@@ -1373,11 +1381,12 @@ async fn run_stack(
             // a per-turn byte budget with a rotating start
             // (see TURN_BYTE_BUDGET). Flows deferred by the
             // budget keep the loop hot for the next turn.
-            let mut keys: Vec<FlowKey> = own_flows.keys().copied().collect();
+            keys.clear();
+            keys.extend(own_flows.keys().copied());
             let service_start = service_order(&mut keys, service_cursor);
             let mut budget = TurnBudget::new(TURN_BYTE_BUDGET);
             let mut serviced = 0usize;
-            for key in keys {
+            for &key in &keys {
                 if serviced > 0 && budget.exhausted() {
                     service_deferred = true;
                     break;
@@ -1563,6 +1572,8 @@ async fn run_stack(
                     slab.trim_idle(current_pressure != MemoryPressure::None);
                     batch_buffers.clear();
                     batch_buffers.shrink_to_fit();
+                    keys.clear();
+                    keys.shrink_to_fit();
                 }
             }
             // Judged dispatcher outputs, at most
@@ -1703,6 +1714,9 @@ async fn run_stack(
                         Err(_) => break,
                     }
                 }
+                let size = batch_buffers.len();
+                stats.ingress_batch_sizes[(size.ilog2() as usize).min(6)].fetch_add(1, Ordering::Relaxed);
+                stats.packets_in.fetch_add(size as u64, Ordering::Relaxed);
                 stats.ingress_batches.fetch_add(1, Ordering::Relaxed);
                 stats
                     .ingress_batch_packets
@@ -1711,7 +1725,6 @@ async fn run_stack(
                 // Do not timestamp a fresh burst with the pre-sleep clock.
                 let now_ms = started.elapsed().as_millis() as u64;
                 for packet in batch_buffers.drain(..) {
-                    stats.packets_in.fetch_add(1, Ordering::Relaxed);
                     handle_packet(
                         &engine, &tag, packet, &hijack_addrs, &local_addrs,
                         &mut tcp_engines,
@@ -1856,11 +1869,16 @@ async fn handle_packet(
         // dispatcher only sees new flows (sing-tun go engine
         // handles known conns before dispatch). System/mixed
         // flows rewrite through the NAT instead.
-        if flow_index.contains_key(&((parsed.src, src_port), (parsed.dst, dst_port))) {
+        if let Some(&queue) = flow_index.get(&((parsed.src, src_port), (parsed.dst, dst_port))) {
             if stack_runtime.system.is_some() {
                 stack_runtime.system_forward(packet, &parsed, None, false, host_txs, stats);
-            } else {
-                stack_ingress(tcp_engines, packet, now_ms, host_txs, stats);
+            } else if let Some(tcp) = tcp_engines[queue].as_mut() {
+                // The SYN already fixed the owning queue and the IP/TCP
+                // headers were validated above. Skip the generic IP demux.
+                tcp.input_owned(packet, now_ms);
+                if tcp.output_len() != 0 {
+                    drain_engine(&mut tcp_engines[queue], &host_txs[queue], stats);
+                }
             }
             return;
         }
