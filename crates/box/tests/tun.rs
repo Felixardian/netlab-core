@@ -2242,3 +2242,63 @@ async fn tun_system_stack_validation_errors() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn tun_hijacked_dns_owner_uses_original_udp_socket() {
+    use std::sync::{Arc, Mutex};
+    let json = r#"{
+      "dns": {
+        "servers": [{"type":"hosts","tag":"hosts","predefined":{"host.test":["192.0.2.12"]}}],
+        "rules": [{"domain":"host.test","package_name":"org.example.test","server":"hosts"},
+                  {"action":"reject"}],
+        "final":"hosts"
+      },
+      "inbounds":[{"type":"tun","tag":"tun-in","stack":"go","mtu":1500,
+                   "address":["172.18.0.1/30"],"dns_mode":"hijack","dns_address":["172.18.0.2"]}],
+      "outbounds":[{"type":"direct","tag":"direct"}],
+      "route":{"find_process":true,"final":"direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    engine.set_platform_host(true);
+    let client: IpAddr = "172.18.0.1".parse().unwrap();
+    let resolver: IpAddr = "172.18.0.2".parse().unwrap();
+    engine.set_host_environment(common::HostEnvironment {
+        interface_addresses: vec![client],
+        ..Default::default()
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    engine.set_owner_finder(Some(Arc::new(move |proto, src, sp, dst, dp| {
+        seen.lock()
+            .unwrap()
+            .push((proto, src.to_owned(), sp, dst.to_owned(), dp));
+        (proto == 17 && src == "172.18.0.1" && sp == 53000 && dst == "172.18.0.2" && dp == 53).then(
+            || adapter::ConnectionOwner {
+                user_id: 10001,
+                package_names: vec!["org.example.test".into()],
+                ..Default::default()
+            },
+        )
+    })));
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    let query = singbox::dns::Message::query(7, "host.test", 1).encode();
+    host.tx
+        .send(udp_packet(client, 53000, resolver, 53, &query))
+        .await
+        .unwrap();
+    let reply = parse_udp(&recv_packet(&mut host).await).expect("valid reply");
+    let resp = singbox::dns::Message::decode(&reply.payload).unwrap();
+    handle.shutdown().await;
+    assert_eq!((reply.src, reply.dst, resp.id), (resolver, client, 7));
+    let calls = calls.lock().unwrap();
+    println!("owner={calls:?} answers={}", resp.answers.len());
+    assert!(
+        !calls.is_empty()
+            && calls
+                .iter()
+                .all(|c| c == &(17, client.to_string(), 53000, resolver.to_string(), 53))
+    );
+    assert_eq!(resp.answers.len(), 1);
+    assert_eq!(resp.answers[0].ip(), Some("192.0.2.12".parse().unwrap()));
+}

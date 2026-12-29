@@ -87,17 +87,23 @@ impl DnsRouter {
                     }
                     _ => Vec::new(),
                 };
-                // dns/router.go Exchange: discard the original destination,
-                // keep the inbound transport and source, and replace the
-                // sniffed name and address family with those of the question.
+                // route/process_cache.go: owner lookup needs the inbound socket
+                // tuple. The DNS question is not a socket destination. Passing
+                // its name as one can synchronously re-enter DNS on Android.
                 let flow = state.flow.as_deref();
                 let mut target = Target {
-                    host: question.name.trim_end_matches('.').to_string(),
-                    port: 0,
+                    host: flow.map(|f| f.host.clone()).unwrap_or_default(),
+                    port: flow.map_or(0, |f| f.port),
                     network: flow.map(|f| f.network.clone()).unwrap_or_default(),
                     inbound: inbound.to_string(),
                     meta: flow.map(|f| f.meta.clone()).unwrap_or_default(),
                 };
+                target.meta.preferred_by_dns_context = true;
+                let mut target = self.ctx().with_host_environment(&target);
+                // dns/router.go Exchange: rule matching still sees the question
+                // and no destination port, including for address-limit checks.
+                target.host = question.name.trim_end_matches('.').to_string();
+                target.port = 0;
                 target.meta.sniffed_domain = None;
                 target.meta.original_ip_version = match question.qtype {
                     TYPE_A => Some(4),
@@ -105,7 +111,6 @@ impl DnsRouter {
                     _ => None,
                 };
                 target.meta.query_type = Some(question.qtype);
-                target.meta.preferred_by_dns_context = true;
                 target.meta.response_ips = response_ips;
                 match match_mode {
                     DnsMatchMode::LegacyPreMatch => {
@@ -117,7 +122,6 @@ impl DnsRouter {
                     }
                     DnsMatchMode::Normal => {}
                 }
-                let target = self.ctx().with_host_environment(&target);
                 // The shared matcher already applies invert. Undo it before
                 // combining response predicates, then invert the whole rule.
                 // This keeps even large inverted lists borrowed.
