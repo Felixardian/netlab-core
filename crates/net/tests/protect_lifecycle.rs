@@ -265,22 +265,49 @@ async fn r5_protect_lifecycle_fail_closed_table() {
         assert!(!healed.routes_withdrawn);
     }
 
-    // An identical untagged Stopping during reload is still a new
-    // host decision. Neither the automatic tail nor a retry of the
-    // cancelled start may consume it, even after host confirmation.
+    // A future-generation report of any lifecycle is
+    // rejected and never poisons the watermark: the real
+    // owner's tagged terminal still lands afterwards.
+    let current = platform::vpn_generation();
+    let before = platform::vpn_lifecycle();
+    for future in [Starting, Running, Stopping, Stopped, Revoked, Unmanaged] {
+        assert!(!platform::set_vpn_lifecycle(platform::VpnProtectState {
+            lifecycle: future,
+            generation: current + 50,
+            routes_withdrawn: true,
+        }));
+        assert_eq!(platform::vpn_generation(), current);
+        assert_eq!(platform::vpn_lifecycle(), before);
+    }
+
+    // Duplicate terminal reports are idempotent: only a
+    // real transition into Stopping/Stopped/Revoked counts
+    // as a host stop. A duplicate Stopped broadcast (or
+    // reload's confirmation after the kernel teardown
+    // already wrote Stopped) must not cancel a start whose
+    // intent was captured before the duplicate arrived.
     let intent = VpnStartIntent::capture();
     let current = platform::vpn_generation();
     assert!(vpn_teardown(current, Stopping, Some(intent)));
     let stopping = platform::vpn_lifecycle();
     set(Stopping, false);
     assert_eq!(platform::vpn_lifecycle(), stopping);
-    assert!(!vpn_teardown(current, Stopped, Some(intent)));
-    assert_eq!(platform::vpn_lifecycle(), stopping);
+    assert!(vpn_teardown(current, Stopped, Some(intent)));
+    set(Stopped, true);
+    set(Stopped, true);
+    assert_eq!(intent.claim(), Ok(current + 1));
+    // A real transition into a terminal state still
+    // cancels a pending start captured before it.
+    let intent = VpnStartIntent::capture();
+    assert!(platform::set_vpn_lifecycle(platform::VpnProtectState {
+        lifecycle: Stopping,
+        generation: current + 1,
+        routes_withdrawn: false,
+    }));
     assert!(intent.claim().is_err());
     set(Stopped, true);
     assert!(intent.claim().is_err());
-    assert_eq!(platform::vpn_generation(), current);
-    assert_eq!(VpnStartIntent::capture().claim(), Ok(current + 1));
+    assert_eq!(VpnStartIntent::capture().claim(), Ok(current + 2));
 
     // Restore process-wide defaults.
     set(Unmanaged, false);

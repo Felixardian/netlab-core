@@ -26,11 +26,14 @@ impl ServiceInner {
         if self.engine_preview {
             if let Some(preview) = self.engine.take() {
                 let mode = preview.clash_mode();
-                let selections: Vec<(String, String)> = preview
-                    .groups_info()
-                    .into_iter()
-                    .filter_map(|group| group.selected.map(|member| (group.tag, member)))
-                    .collect();
+                // Only explicit selections carry over.
+                // groups_info().selected is a derived value
+                // (explicit -> default -> first member); in a
+                // preview with providers unloaded it falls
+                // back to direct/default, and replaying it
+                // logged a bogus "selected direct" for every
+                // group and fired select hooks (device .71).
+                let selections = preview.selections();
                 if let Some(gate) = &self.host_gate {
                     gate.close();
                 }
@@ -39,9 +42,7 @@ impl ServiceInner {
                 if engine.clash_mode() != mode {
                     engine.set_clash_mode(&mode);
                 }
-                for (group, member) in selections {
-                    let _ = engine.select(&group, &member);
-                }
+                engine.extend_selections(selections);
                 return Ok(engine);
             }
         }
@@ -71,6 +72,13 @@ impl ServiceInner {
             self.install_local_dns(&engine, &gate);
         }
         engine.set_host_environment(self.host_environment.clone());
+        if !preview {
+            // Gate logger from build time: claim/openTun
+            // transitions during start must reach the device
+            // log, not eprintln. Preview builds must not
+            // steal the logger from a running service.
+            super::lifecycle::register_gate_logger(&engine);
+        }
         self.engine = Some(engine.clone());
         self.engine_preview = preview;
         Ok(engine)

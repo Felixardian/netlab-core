@@ -1179,6 +1179,48 @@ async fn selector_provider_member_selection_restored() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Stopped-state node switch: a preview engine has not
+/// loaded providers, so provider nodes are absent from
+/// group members. Selecting one must still record the
+/// explicit selection (carried over the start rebuild);
+/// a selector without providers keeps strict membership.
+#[tokio::test]
+async fn selector_select_provider_node_before_start() {
+    let dir = temp_dir("cache-provider-preselect");
+    let provider_path = dir.join("provider.json");
+    std::fs::write(
+        &provider_path,
+        r#"{"outbounds":[{"type":"socks","tag":"node","server":"127.0.0.1","server_port":9}]}"#,
+    )
+    .unwrap();
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "outbounds": [
+            {{"type": "direct", "tag": "direct"}},
+            {{"type": "selector", "tag": "sel", "outbounds": ["direct"],
+              "providers": ["p"], "default": "direct"}},
+            {{"type": "selector", "tag": "plain", "outbounds": ["direct"],
+              "default": "direct"}}
+          ],
+          "providers": [
+            {{"type": "local", "tag": "p", "path": {}}}
+          ],
+          "route": {{"final": "sel"}}
+        }}"#,
+        serde_json::to_string(&provider_path.to_string_lossy()).unwrap()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    // Not started: provider nodes not in members yet.
+    engine.select("sel", "p/node").unwrap();
+    assert_eq!(
+        engine.selections().get("sel").map(String::as_str),
+        Some("p/node")
+    );
+    assert!(engine.select("plain", "p/node").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Clash panel group speed test: GET /group/{name}/delay must
 /// probe every member and return a member -> delay map, and
 /// tags containing '/' (percent-encoded by panels) must route.

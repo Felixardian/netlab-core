@@ -358,11 +358,33 @@ impl ServiceManager {
                             .unwrap_or(Duration::ZERO),
                         self.logger.clone(),
                     )?);
-                    registry.insert(registry_key, Arc::downgrade(&cache));
+                    registry.insert(registry_key.clone(), Arc::downgrade(&cache));
                     (cache, true)
                 }
             }
         };
+        // Cache identity at startup: a fakeip/selector
+        // count collapse between starts (device .71:
+        // 452 mappings/cursor4=453 -> 6/7, generation
+        // still 1) means a different file/namespace or an
+        // externally cleared database — the cursor proof
+        // never rewinds within one database. Log the
+        // resolved path + cache_id + fresh/reused so the
+        // next device log distinguishes those.
+        self.log_tagged(
+            LogLevel::Info,
+            "cache-file",
+            format!(
+                "cache_file open path={} cache_id={:?} fresh={} store_fakeip={} cwd={}",
+                registry_key,
+                cache.cache_id,
+                fresh_cache,
+                cache.store_fakeip,
+                std::env::current_dir()
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_else(|_| "<unknown>".into())
+            ),
+        );
         // Batch 3 recovery barrier: close it before the
         // ranges change under a reused in-process cache
         // (queued leases from the previous engine fail,
@@ -397,18 +419,37 @@ impl ServiceManager {
                 self.host().kind_clone(&group),
                 Some(OutboundKind::Selector { .. })
             ) {
+                // An explicit selection made while stopped
+                // (carried over the preview rebuild) is newer
+                // than the cache: keep it and persist it now
+                // that the cache is open, instead of letting
+                // the stale cache value overwrite it.
+                if let Some(explicit) = self.host().selection(&group) {
+                    if explicit != member {
+                        cache.store_selected(&group, &explicit);
+                    }
+                    continue;
+                }
                 restored.insert(group, member);
             }
         }
         if !restored.is_empty() {
             // Aggregate over selector groups; no single
-            // instance owns this line.
+            // instance owns this line. Values included so a
+            // device log shows what actually restored
+            // (count-only hid the .71 direct confusion).
+            let mut pairs: Vec<String> = restored
+                .iter()
+                .map(|(group, member)| format!("{group}={member}"))
+                .collect();
+            pairs.sort();
             self.log_tagged(
                 LogLevel::Info,
                 "outbound/selector",
                 format!(
-                    "selector: restored {} selection(s) from cache_file",
-                    restored.len()
+                    "selector: restored {} selection(s) from cache_file: {}",
+                    restored.len(),
+                    pairs.join(", ")
                 ),
             );
             self.host().extend_selections(restored);
@@ -419,7 +460,10 @@ impl ServiceManager {
             self.log_tagged(
                 LogLevel::Info,
                 "dns",
-                format!("fakeip: restored {restored} mappings from cache_file"),
+                format!(
+                    "fakeip: restored {restored} mappings from cache_file path={} cache_id={:?}",
+                    registry_key, cache.cache_id
+                ),
             );
         }
         // store_dns entries are NOT restored wholesale
