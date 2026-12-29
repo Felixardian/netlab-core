@@ -176,9 +176,21 @@ async fn busy_direction_grows_but_outstanding_bytes_stay_bounded() {
         (total as u64, 0)
     );
     let t = trace.lock().unwrap();
-    assert_eq!(&t.reads[..8], &[64 * 1024; 8]);
-    assert_eq!(t.reads.iter().max(), Some(&BATCH));
-    assert_eq!(t.flushed, [BATCH, BATCH * 2, BATCH * 3, total]);
+    // Batch 82: cold probe is 4 KiB, reads cap at 64 KiB (no 512 KiB slab);
+    // the 512 KiB bound now applies only to the unflushed batch. First
+    // flush is 4 KiB + 7 * 64 KiB, then full 8-chunk batches.
+    assert_eq!(t.reads[0], 4 * 1024);
+    assert!(t.reads[1..].iter().all(|&cap| cap == 64 * 1024));
+    assert_eq!(t.reads.iter().max(), Some(&(64 * 1024)));
+    assert_eq!(
+        t.flushed,
+        [
+            BATCH - 60 * 1024,
+            BATCH * 2 - 60 * 1024,
+            BATCH * 3 - 60 * 1024,
+            total
+        ]
+    );
     assert!(t
         .data
         .iter()
@@ -199,8 +211,15 @@ async fn stalled_source_flushes_each_request_without_growing() {
         .unwrap();
     assert_eq!(totals, ((12 * CHUNK) as u64, 0));
     let t = trace.lock().unwrap();
-    assert_eq!(t.flushed, (1..=12).map(|n| n * CHUNK).collect::<Vec<_>>());
-    assert!(t.reads.iter().all(|&cap| cap == CHUNK));
+    // Batch 82: the cold 4 KiB probe flushes on its own when the source
+    // stalls, then each paced 64 KiB chunk flushes before the next read;
+    // read capacity never grows past 64 KiB.
+    let mut expected = vec![4 * 1024];
+    expected.extend((1..=11).map(|n| 4 * 1024 + n * CHUNK));
+    expected.push(12 * CHUNK);
+    assert_eq!(t.flushed, expected);
+    assert_eq!(t.reads[0], 4 * 1024);
+    assert!(t.reads[1..].iter().all(|&cap| cap == CHUNK));
     assert!(t.shutdown);
 }
 
