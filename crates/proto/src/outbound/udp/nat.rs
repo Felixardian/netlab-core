@@ -107,6 +107,7 @@ impl PacketConnKind {
                 }
                 // transport/trojan/protocol.go WritePacket.
                 // Header take under the write lock (see UoT).
+                common::addr::check_socks_host(&dst.host)?;
                 let mut write = trojan.write.lock().await;
                 let mut frame = Vec::new();
                 if let Some(header) = trojan.pending_header.lock().await.take() {
@@ -167,16 +168,7 @@ impl PacketConnKind {
             PacketConnKind::Vless(vless) => {
                 let mut read = vless.read.lock().await;
                 if !read.response_read {
-                    // vless/protocol.go ReadResponse.
-                    let mut head = [0u8; 2];
-                    read.half.read_exact(&mut head).await?;
-                    if head[0] != 0 {
-                        return Err(msg(format!("vless: unknown version: {}", head[0])));
-                    }
-                    if head[1] > 0 {
-                        let mut skip = vec![0u8; head[1] as usize];
-                        read.half.read_exact(&mut skip).await?;
-                    }
+                    super::super::vless::read_response(&mut read.half, || {}).await?;
                     read.response_read = true;
                 }
                 let mut len = [0u8; 2];

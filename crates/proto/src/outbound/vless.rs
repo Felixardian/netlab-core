@@ -31,13 +31,16 @@ pub(crate) async fn vless_dial_inner(
 ) -> Result<BoxStream, CoreError> {
     let mut header = vec![0u8]; // version
     header.extend_from_slice(&parse_uuid_pub(uuid));
-    if let Some(flow) = flow {
+    if let Some(flow) = flow.filter(|v| !v.is_empty()) {
         // addons protobuf: field 1 (flow), wire type 2. Both
         // the protobuf field length and the outer addons
         // length are single bytes: reject instead of letting
         // `as u8` truncate and desync the peer's parser.
         if flow.len() > 253 {
             return Err(msg("vless: flow addons too long"));
+        }
+        if flow != "xtls-rprx-vision" {
+            return Err(msg("vless: unsupported flow"));
         }
         let mut addons = vec![(1 << 3) | 2, flow.len() as u8];
         addons.extend_from_slice(flow.as_bytes());
@@ -62,6 +65,30 @@ pub(crate) async fn vless_dial_inner(
         vision_uuid,
         header_len,
     ))
+}
+
+// sing-vmess/vless/protocol.go ReadResponse. A Vision TLS bridge
+// may wait for acknowledgement of each short record before reading more.
+pub(super) async fn read_response<R: tokio::io::AsyncRead + Unpin>(
+    rd: &mut R,
+    mut consumed: impl FnMut(),
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let version = rd.read_u8().await?;
+    consumed();
+    if version != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "vless: unknown version",
+        ));
+    }
+    let addons = rd.read_u8().await?;
+    consumed();
+    for _ in 0..addons {
+        rd.read_u8().await?;
+        consumed();
+    }
+    Ok(())
 }
 
 pub fn vmess_addr_pub(host: &str) -> Result<Vec<u8>, CoreError> {
@@ -90,7 +117,7 @@ pub fn vmess_addr_pub(host: &str) -> Result<Vec<u8>, CoreError> {
 
 pub fn parse_uuid_pub(s: &str) -> [u8; 16] {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
-    if hex.len() == 32 {
+    if hex.len() == 32 && hex.is_ascii() {
         let mut out = [0u8; 16];
         let mut ok = true;
         for i in 0..16 {

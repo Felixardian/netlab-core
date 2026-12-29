@@ -672,18 +672,46 @@ impl quinn::AsyncUdpSocket for StdUdpSocket {
     }
 }
 
-// Salamander obfs (sing-quic hysteria2/salamander.go): each datagram
-// is salt(8) || (payload XOR blake2b-256(password||salt) keystream).
-fn padding_string(min: usize, max: usize) -> String {
+fn padding_string(min: usize, max: usize) -> Result<String, CoreError> {
     // sing-quic hysteria2/internal/protocol/padding.go.
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut rand = vec![0u8; max];
-    let _ = getrandom::fill(&mut rand);
-    let n = min + (rand[0] as usize % (max - min));
-    rand[..n]
-        .iter()
-        .map(|b| CHARS[*b as usize % CHARS.len()] as char)
-        .collect()
+    // Two bytes are needed even for the smaller 64..512 range.
+    // Reject incomplete buckets to keep lengths and characters uniform.
+    let random = |buf: &mut [u8]| {
+        getrandom::fill(buf).map_err(|_| msg("hysteria2: padding randomness unavailable"))
+    };
+    let width = max - min;
+    let limit = (1usize << 16) / width * width;
+    let len = loop {
+        let mut bytes = [0; 2];
+        random(&mut bytes)?;
+        let value = u16::from_be_bytes(bytes) as usize;
+        if value < limit {
+            break min + value % width;
+        }
+    };
+    rand.truncate(len);
+    let mut ready = 0;
+    while ready < len {
+        let start = ready;
+        random(&mut rand[start..])?;
+        for i in start..len {
+            let value = rand[i] as usize;
+            if value < 256 / CHARS.len() * CHARS.len() {
+                rand[ready] = CHARS[value % CHARS.len()];
+                ready += 1;
+            }
+        }
+    }
+    String::from_utf8(rand).map_err(|_| msg("hysteria2: invalid padding character"))
+}
+
+enum StreamResponse {
+    Header { hy1: bool, pending: Vec<u8> },
+    Payload(bytes::Bytes),
+    Ready,
+    Failed(std::io::ErrorKind),
 }
 
 /// QUIC bidi stream as AsyncRead+AsyncWrite. For hy2, the TCP
@@ -692,10 +720,7 @@ fn padding_string(min: usize, max: usize) -> String {
 pub struct QuicStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    /// Pending protocol response header: (is_hysteria1, buf).
-    /// hy2 TCP response / hy1 ServerResponse are stripped on
-    /// first read (sing-quic clientConn.Read).
-    response: Option<(bool, Vec<u8>)>,
+    response: StreamResponse,
 }
 
 impl QuicStream {
@@ -707,7 +732,10 @@ impl QuicStream {
         Self {
             send,
             recv,
-            response: Some((true, Vec::new())),
+            response: StreamResponse::Header {
+                hy1: true,
+                pending: Vec::new(),
+            },
         }
     }
 
@@ -715,7 +743,14 @@ impl QuicStream {
         Self {
             send,
             recv,
-            response: hy2_response.then(|| (false, Vec::new())),
+            response: if hy2_response {
+                StreamResponse::Header {
+                    hy1: false,
+                    pending: Vec::new(),
+                }
+            } else {
+                StreamResponse::Ready
+            },
         }
     }
 }
@@ -738,7 +773,6 @@ fn parse_hy2_response(buf: &[u8]) -> Result<Option<usize>, String> {
     if buf.len() < msg_end {
         return Ok(None);
     }
-    let message = String::from_utf8_lossy(&buf[msg_start..msg_end]).into_owned();
     let Some((pad_len, n)) = varint_decode(&buf[msg_end..]) else {
         return Ok(None);
     };
@@ -750,6 +784,7 @@ fn parse_hy2_response(buf: &[u8]) -> Result<Option<usize>, String> {
         return Ok(None);
     }
     if !ok {
+        let message = String::from_utf8_lossy(&buf[msg_start..msg_end]);
         return Err(format!("remote error: {message}"));
     }
     Ok(Some(total))
@@ -781,59 +816,65 @@ impl AsyncRead for QuicStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if let Some((is_hy1, mut pending)) = self.response.take() {
-            let parsed = if is_hy1 {
-                parse_hy1_response(&pending)
-            } else {
-                parse_hy2_response(&pending)
-            };
-            match parsed {
-                Ok(Some(consumed)) => {
-                    let rest: Vec<u8> = pending.drain(consumed..).collect();
-                    if !rest.is_empty() {
-                        let n = rest.len().min(buf.remaining());
-                        buf.put_slice(&rest[..n]);
-                        if n < rest.len() {
-                            // Keep the remainder behind a valid empty
-                            // response prefix so it drains next read.
-                            let mut again = if is_hy1 {
-                                vec![1u8, 0, 0, 0, 0, 0, 0]
-                            } else {
-                                vec![0u8, 0, 0]
-                            };
-                            again.extend_from_slice(&rest[n..]);
-                            self.response = Some((is_hy1, again));
-                        }
-                        return Poll::Ready(Ok(()));
-                    }
+        use std::io::{Error, ErrorKind};
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        // Do not re-interpret a rejected stream as raw data on the next
+        // poll, or fabricate a second response to retain coalesced data.
+        loop {
+            match &mut this.response {
+                StreamResponse::Ready => break,
+                StreamResponse::Failed(kind) => {
+                    return Poll::Ready(Err(Error::new(*kind, "quic: TCP response failed")));
                 }
-                Ok(None) => {
-                    let mut chunk = [0u8; 4096];
-                    let mut read_buf = ReadBuf::new(&mut chunk);
-                    match self.recv.poll_read_buf(cx, &mut read_buf) {
-                        Poll::Ready(Ok(())) => {
-                            let filled = read_buf.filled();
-                            if filled.is_empty() {
-                                return Poll::Ready(Err(std::io::Error::new(
-                                    std::io::ErrorKind::UnexpectedEof,
+                StreamResponse::Payload(rest) => {
+                    let n = rest.len().min(buf.remaining());
+                    buf.put_slice(&rest.split_to(n));
+                    if rest.is_empty() {
+                        this.response = StreamResponse::Ready;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                StreamResponse::Header { hy1, pending } => {
+                    let parsed = if *hy1 {
+                        parse_hy1_response(pending)
+                    } else {
+                        parse_hy2_response(pending)
+                    };
+                    match parsed {
+                        Ok(Some(consumed)) => {
+                            this.response = if pending.len() == consumed {
+                                StreamResponse::Ready
+                            } else {
+                                let all = bytes::Bytes::from(std::mem::take(pending));
+                                StreamResponse::Payload(all.slice(consumed..))
+                            };
+                        }
+                        Ok(None) => {
+                            let mut chunk = [0u8; 4096];
+                            let mut read_buf = ReadBuf::new(&mut chunk);
+                            if let Err(e) =
+                                std::task::ready!(this.recv.poll_read_buf(cx, &mut read_buf))
+                            {
+                                this.response = StreamResponse::Failed(ErrorKind::Other);
+                                return Poll::Ready(Err(Error::other(e.to_string())));
+                            }
+                            if read_buf.filled().is_empty() {
+                                this.response = StreamResponse::Failed(ErrorKind::UnexpectedEof);
+                                return Poll::Ready(Err(Error::new(
+                                    ErrorKind::UnexpectedEof,
                                     "quic stream closed before TCP response",
                                 )));
                             }
-                            pending.extend_from_slice(filled);
-                            self.response = Some((is_hy1, pending));
-                            return self.poll_read(cx, buf);
+                            pending.extend_from_slice(read_buf.filled());
                         }
-                        Poll::Ready(Err(e)) => {
-                            return Poll::Ready(Err(std::io::Error::other(e.to_string())));
-                        }
-                        Poll::Pending => {
-                            self.response = Some((is_hy1, pending));
-                            return Poll::Pending;
+                        Err(message) => {
+                            this.response = StreamResponse::Failed(ErrorKind::Other);
+                            return Poll::Ready(Err(Error::other(message)));
                         }
                     }
-                }
-                Err(message) => {
-                    return Poll::Ready(Err(std::io::Error::other(message)));
                 }
             }
         }
@@ -1007,6 +1048,25 @@ mod tests {
             parse_hy1_response(&err),
             Err("remote error: bad".to_string())
         );
+    }
+
+    #[test]
+    fn batch101_hy2_response_bounds() {
+        let mut msg = vec![0];
+        varint_encode(2049, &mut msg);
+        assert!(parse_hy2_response(&msg).is_err());
+        let mut pad = vec![0, 0];
+        varint_encode(4097, &mut pad);
+        assert!(parse_hy2_response(&pad).is_err());
+        let mut full = vec![0];
+        varint_encode(2048, &mut full);
+        full.resize(full.len() + 2048, 0);
+        varint_encode(4096, &mut full);
+        full.resize(full.len() + 4096, 0);
+        let end = full.len();
+        assert_eq!(parse_hy2_response(&full[..end - 1]), Ok(None));
+        full.extend_from_slice(b"data");
+        assert_eq!(parse_hy2_response(&full), Ok(Some(end)));
     }
 
     #[test]

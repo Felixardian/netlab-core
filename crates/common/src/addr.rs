@@ -412,8 +412,16 @@ pub fn socks_udp_decode(packet: &[u8]) -> Result<(UdpAddr, Vec<u8>), CoreError> 
     Ok((dst, packet[3 + used..].to_vec()))
 }
 
-/// packetaddr prefix (sing-vmess packetaddr/conn.go): family byte
-/// 1=ipv4 / 2=ipv6 + IP + port; fqdn is unsupported.
+/// Validate before generating a one-octet domain length, including when
+/// the address follows a protocol-specific authentication prefix.
+pub fn check_socks_host(host: &str) -> Result<(), CoreError> {
+    if host.len() > u8::MAX as usize {
+        return Err(msg("fqdn too long"));
+    }
+    Ok(())
+}
+
+/// Serialize a SOCKS address and port. Validate untrusted domain lengths first.
 pub fn socksaddr(host: &str, port: u16) -> Vec<u8> {
     let mut out = Vec::new();
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {

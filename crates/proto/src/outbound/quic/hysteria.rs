@@ -167,11 +167,12 @@ pub(super) async fn hysteria2_conn(
                 Some(accepted) => !accepted.await,
                 None => false,
             };
-            if rejected {
-                hysteria2_auth(&conn, params).await?
+            let retry = if rejected {
+                hysteria2_auth(&conn, params).await
             } else {
-                return Err(e);
-            }
+                Err(e)
+            };
+            retry.inspect_err(|_| conn.close(0u32.into(), b""))?
         }
     };
     *cache.hy2_udp_enabled.lock().unwrap() = udp_enabled;
@@ -216,7 +217,7 @@ pub async fn hysteria2_dial(
     } else {
         format!("{}:{}", target.host, target.port)
     };
-    let padding = padding_string(64, 512);
+    let padding = padding_string(64, 512)?;
     let mut request = Vec::new();
     varint_encode(0x401, &mut request);
     varint_encode(address.len() as u64, &mut request);
@@ -240,7 +241,10 @@ pub(super) async fn hysteria2_auth(
     ),
     CoreError,
 > {
-    // sing-quic hysteria2/client.go authenticateAndWrap: 15s timeout.
+    // sing-quic hysteria2/client.go authenticateAndWrap uses the TLS
+    // handshake budget for the authentication exchange (default 15s).
+    let timeout = common::resolve_tls_handshake_timeout(Some(&params.tls.handshake_timeout))
+        .ok_or_else(|| msg("hysteria2: invalid handshake_timeout"))?;
     let auth = async {
         let (mut driver, mut send_request) =
             h3::client::new(h3_quinn::Connection::new(conn.clone()))
@@ -255,7 +259,7 @@ pub(super) async fn hysteria2_auth(
                 "hysteria-cc-rx",
                 (params.down_mbps.max(0) as u64 * MBPS_TO_BPS).to_string(),
             )
-            .header("hysteria-padding", padding_string(256, 2048))
+            .header("hysteria-padding", padding_string(256, 2048)?)
             .body(())
             .map_err(|e| msg(format!("hysteria2 auth request: {e}")))?;
         let mut stream = send_request
@@ -281,11 +285,12 @@ pub(super) async fn hysteria2_auth(
             .headers()
             .get("hysteria-udp")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<bool>().ok())
-            .unwrap_or(false);
+            // Go strconv.ParseBool true spellings. Missing or invalid
+            // values keep UDP disabled, as in AuthResponseFromHeader.
+            .is_some_and(|v| matches!(v, "1" | "t" | "T" | "true" | "True" | "TRUE"));
         Ok((send_request, udp_enabled))
     };
-    tokio::time::timeout(Duration::from_secs(15), auth)
+    tokio::time::timeout(timeout, auth)
         .await
         .map_err(|_| msg("hysteria2 authentication timeout"))?
 }

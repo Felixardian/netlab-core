@@ -42,19 +42,10 @@
 //! stream-open watchdog follows sing-anytls session.go
 //! OpenStream/recvLoop: one session timer (synDone), armed
 //! before the SYN write from the second stream on a v>=2
-//! session, reset by a newer stream open. Deviation
-//! (explicit): official recvLoop cancels the timer only on
-//! cmdSYNACK; here ANY inbound frame header disarms it. A
-//! server that announces v=2 in ServerSettings but never
-//! sends a success SYNACK (only error SYNACKs with a payload,
-//! answering success with PSH data instead) otherwise gets
-//! every healthy reused session killed 3s after its second
-//! stream opens — the rusttest.7 anytls "no network"
-//! regression, first build carrying the watchdog. Any frame
-//! proves the session is alive, which is all the watchdog
-//! exists to check. An idle session is additionally
-//! heartbeat-probed (CMD_HEART_REQ, principle as in meow-rs /
-//! clash-rs anytls clients; official client does not probe)
+//! session, reset by a newer stream open. The beta.6 read loop
+//! disarms the timer on receipt of any complete frame header.
+//!
+//! Pooled sessions are heartbeat-probed (CMD_HEART_REQ)
 //! so a silently dead session is closed instead of being
 //! reused from the idle pool.
 //!
@@ -455,8 +446,8 @@ impl AnyTlsClient {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
     {
-        if target.host.len() > 255 {
-            return Err(msg(format!("anytls: domain too long: {}", target.host)));
+        if target.host.len() > u8::MAX as usize {
+            return Err(msg("anytls: domain too long"));
         }
         if let Some((session, idle_for)) = self.take_idle() {
             // A pooled session can be silently dead or poisoned
@@ -1176,7 +1167,7 @@ impl Session {
         Ok(())
     }
 
-    async fn write_locked_data(&self, data: Vec<u8>) -> Result<(), CoreError> {
+    async fn write_locked_data(&self, data: Vec<u8>, control: bool) -> Result<(), CoreError> {
         let mut writer = self.writer.lock().await;
         let Some(writer) = writer.as_mut() else {
             return Err(msg("anytls: session closed"));
@@ -1189,7 +1180,16 @@ impl Session {
             }
             None => data,
         };
-        let result = self.write_packet_locked(writer, &combined).await;
+        // sing-anytls/session.go writeFrame sets the control deadline
+        // after taking the writer. A data PSH has its own flow control.
+        let write = self.write_packet_locked(writer, &combined);
+        let result = if control {
+            tokio::time::timeout(Duration::from_secs(5), write)
+                .await
+                .unwrap_or_else(|_| Err(msg("anytls: control frame write timeout")))
+        } else {
+            write.await
+        };
         if result.is_err() {
             self.close();
         }
@@ -1205,7 +1205,7 @@ impl Session {
         }
         let mut frame = frame_header(cmd, stream_id, data.len());
         frame.extend_from_slice(data);
-        self.write_locked_data(frame).await
+        self.write_locked_data(frame, cmd != CMD_PSH).await
     }
 
     async fn open_stream(
@@ -1215,6 +1215,11 @@ impl Session {
         if self.is_closed() {
             return Err(msg("anytls: session closed"));
         }
+        // Start the open timer only once this request owns the writer.
+        let mut guard = self.writer.lock().await;
+        let writer = guard
+            .as_mut()
+            .ok_or_else(|| msg("anytls: session closed"))?;
         let stream_id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let queue = Arc::new(RecvQueue::new(self.recv_queued_bytes.clone()));
         let fin_sent = Arc::new(AtomicBool::new(false));
@@ -1238,24 +1243,30 @@ impl Session {
                 },
             );
         }
-        // Stream-open watchdog (sing-anytls session.go
-        // OpenStream): sid >= 2 && peerVersion >= 2, armed
-        // BEFORE the SYN write so a fast SYNACK/PSH cannot be
-        // disarmed-then-rearmed into a 3s-later kill of a
-        // healthy session. One timer per session, reset by
-        // each newer stream open, disarmed by any inbound
-        // frame header in read_loop (deviation, see module
-        // docs). v1 servers never SYNACK, so arming there
-        // would kill every reused session.
         self.arm_open_watchdog(stream_id);
         // stream.go writeRequestLocked: SYN + PSH(socksaddr).
         let addr = socksaddr(&target.host, target.port);
         let mut request = frame_header(CMD_SYN, stream_id, 0);
         request.extend_from_slice(&frame_header(CMD_PSH, stream_id, addr.len()));
         request.extend_from_slice(&addr);
-        if let Err(e) = self.write_locked_data(request).await {
+        // sing-anytls/session.go writeRequest: the first request travels
+        // with SETTINGS. Reuse consumes separate padding slots for SYN
+        // and PSH, under one lock so other streams cannot interleave.
+        let pending = self.pending.lock().unwrap().take();
+        let result = if let Some(mut settings) = pending {
+            settings.extend_from_slice(&request);
+            self.write_packet_locked(writer, &settings).await
+        } else {
+            let (syn, psh) = request.split_at(FRAME_OVERHEAD);
+            match self.write_packet_locked(writer, syn).await {
+                Ok(()) => self.write_packet_locked(writer, psh).await,
+                Err(e) => Err(e),
+            }
+        };
+        drop(guard);
+        if let Err(e) = result {
             self.disarm_open_watchdog();
-            self.streams.lock().unwrap().remove(&stream_id);
+            self.close();
             return Err(e);
         }
         // Uplink bridge only: application writes cross a
@@ -1503,6 +1514,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("condition not met within 5s");
+    }
+
+    #[tokio::test]
+    async fn batch101_reused_stream_padding_slots() {
+        let (a, _b) = tokio::io::duplex(64 * 1024);
+        let session = client().new_session(Box::pin(a));
+        let _first = session.open_stream(&target()).await.unwrap();
+        assert_eq!(*session.packet_count.lock().unwrap(), 1);
+        let _second = session.open_stream(&target()).await.unwrap();
+        assert_eq!(*session.packet_count.lock().unwrap(), 3);
+        session.close();
     }
 
     #[tokio::test]
