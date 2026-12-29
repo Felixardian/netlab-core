@@ -9,7 +9,7 @@
 use adapter::{DialContext, PacketChannel};
 use common::TunOptions;
 use common::{msg, CoreError};
-use net::packet_io::{SlabPool, PACKET_BATCH_SIZE};
+
 use std::sync::Arc;
 
 pub use crate::tun::TunStats;
@@ -80,6 +80,7 @@ fn wake_pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), CoreError
 /// Android VPN interface and status-bar icon — alive for
 /// the whole speed test / session lifetime after stop.
 struct WakeGuard {
+    reader: std::thread::Thread,
     write: std::os::fd::OwnedFd,
     writer_wake: Option<tokio::sync::mpsc::OwnedPermit<Vec<u8>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
@@ -89,6 +90,7 @@ impl Drop for WakeGuard {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reader.unpark();
         // A sender can reserve every free slot without sending a
         // frame. Our private slot always wakes the blocking receiver.
         if let Some(slot) = self.writer_wake.take() {
@@ -114,16 +116,15 @@ impl Drop for WakeGuard {
 /// channel masquerading as success.
 ///
 /// Data-plane scheduling: the fd is put in nonblocking mode
-/// and the reader burst-drains up to `PACKET_BATCH_SIZE`
-/// packets per poll into slab-pooled read buffers (one
+/// and the reader drains up to one profile burst per turn
+/// into a reusable scratch buffer (one
 /// exact-size allocation per packet handed to the stack,
 /// the 64 KiB read buffer itself is reused); the writer
 /// batch-drains the egress channel and reorders each batch
 /// control-first (common::egress_schedule) so ACKs are not stuck
 /// behind a bulk burst already queued in the channel. Both
 /// pumps sleep indefinitely when idle (pipe and queue wake on
-/// close; the reader only arms a timer while its slab pool
-/// holds buffers above the low-water mark to trim).
+/// close). Full bursts continue without re-polling the fd.
 pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, CoreError> {
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -162,144 +163,100 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         .clone()
         .try_reserve_owned()
         .map_err(|_| msg("tun: cannot reserve writer shutdown slot"))?;
-    host.close_guard = Some(Box::new(WakeGuard {
-        write: wake_write,
-        writer_wake: Some(writer_wake),
-        closed: closed.clone(),
-    }));
     let reader_closed = closed.clone();
-    std::thread::spawn(move || {
-        let profile = netstack::tcp_engine::BufferProfile::platform_default().params();
-        let mut slab = SlabPool::new(profile.slab_pool_low_water);
-        let mut last_read = std::time::Instant::now();
-        'outer: loop {
-            if reader_closed.load(std::sync::atomic::Ordering::SeqCst) || tx.is_closed() {
+    let limit = netstack::tcp_engine::BufferProfile::platform_default()
+        .params()
+        .read_batch;
+    let reader = std::thread::spawn(move || {
+        let burst = if nonblocking { limit } else { 1 };
+        let mut slot = vec![0u8; 65535];
+        let mut batch = Vec::with_capacity(burst);
+        let mut ready = false;
+        loop {
+            if reader_closed.load(std::sync::atomic::Ordering::Acquire) || tx.is_closed() {
                 break;
             }
-            // Idle buffer release (profile readBufferIdle) is
-            // the only reason to wake on a timer, and only
-            // while the pool holds buffers worth trimming.
-            let timeout_ms = if slab.pooled() > slab.low_water() {
-                let idle = std::time::Duration::from_millis(profile.read_buffer_idle_ms);
-                // Round up a fractional millisecond. Rounding down to
-                // poll(0) busy-spins until the idle threshold is reached.
-                idle.saturating_sub(last_read.elapsed())
-                    .as_nanos()
-                    .div_ceil(1_000_000)
-                    .min(i32::MAX as u128) as i32
-            } else {
-                -1
-            };
-            let mut pfds = [
-                libc::pollfd {
-                    fd: read_half.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: wake_read.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            // SAFETY: pfds are valid pollfds for owned fds.
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
-            if rc < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            if !ready {
+                let timeout_ms = -1;
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: read_half.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: pfds are valid pollfds for owned fds.
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                // The guard is the sole writer. Readability and hangup
+                // both mean permanent shutdown, including a coalesced wake.
+                if pfds[1].revents != 0 {
+                    break;
+                }
+                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                    && pfds[0].revents & libc::POLLIN == 0
+                {
+                    break;
+                }
+                if pfds[0].revents & libc::POLLIN == 0 {
                     continue;
                 }
-                break;
             }
-            if rc == 0 {
-                // Idle trim timer.
-                if last_read.elapsed()
-                    >= std::time::Duration::from_millis(profile.read_buffer_idle_ms)
-                {
-                    slab.trim_idle(false);
-                }
-                continue;
-            }
-            // The guard is the sole writer. Readability and hangup
-            // both mean permanent shutdown, including a coalesced wake.
-            if pfds[1].revents != 0 {
-                break;
-            }
-            if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
-                && pfds[0].revents & libc::POLLIN == 0
-            {
-                break;
-            }
-            if pfds[0].revents & libc::POLLIN == 0 {
-                continue;
-            }
-            // Burst: fd is nonblocking, drain until EAGAIN or
-            // the batch cap. A fd that could not be made
-            // nonblocking gets one read per poll (the read
-            // itself may block until a packet arrives, as
-            // before).
-            let burst = if nonblocking { PACKET_BATCH_SIZE } else { 1 };
-            for _ in 0..burst {
-                let mut slot = slab.acquire(65535);
-                let capacity = slot.capacity();
-                // SAFETY: spare capacity is valid for
-                // `capacity` bytes; the kernel writes at most
-                // that many.
+            let mut end = false;
+            let mut bytes = 0;
+            // Nonblocking TUN fds retain packet boundaries. Accumulate
+            // before publishing so syscall gaps cannot split every ACK turn.
+            while batch.len() < burst && bytes < 1024 * 1024 {
+                // SAFETY: one live descriptor and one writable slot.
                 let rc = unsafe {
-                    libc::read(
-                        read_half.as_raw_fd(),
-                        slot.as_mut_ptr() as *mut libc::c_void,
-                        capacity,
-                    )
+                    libc::read(read_half.as_raw_fd(), slot.as_mut_ptr().cast(), slot.len())
                 };
+                if rc > 0 {
+                    bytes += rc as usize;
+                    batch.push(slot[..rc as usize].to_vec());
+                    continue;
+                }
                 if rc < 0 {
-                    let error = std::io::Error::last_os_error();
-                    slab.release(slot, false);
-                    match error.kind() {
+                    match std::io::Error::last_os_error().kind() {
                         std::io::ErrorKind::WouldBlock => break,
                         std::io::ErrorKind::Interrupted => continue,
-                        _ => break 'outer,
-                    }
-                } else if rc == 0 {
-                    slab.release(slot, false);
-                    break 'outer;
-                } else {
-                    last_read = std::time::Instant::now();
-                    // SAFETY: read filled rc bytes of the spare
-                    // capacity.
-                    unsafe { slot.set_len(rc as usize) };
-                    // Exact-size packet for the stack; the
-                    // 64 KiB read slot goes back to the pool.
-                    let packet = slot.to_vec();
-                    slab.release(slot, false);
-                    // Backpressure is a channel state wait, matching the
-                    // Linux TUN pump. A fixed sleep here created a 2 ms
-                    // throughput hole every time the stack queue filled.
-                    // `blocking_send` wakes when capacity is available or
-                    // when the stack drops its receiver during shutdown, so
-                    // the packet is preserved without a retry loop or a
-                    // periodic latency tax.
-                    match tx.try_send(packet) {
-                        Ok(()) => {}
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(packet)) => {
-                            if tx.blocking_send(packet).is_err() {
-                                break 'outer;
-                            }
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break 'outer,
+                        _ => {}
                     }
                 }
+                end = true;
+                break;
+            }
+            ready = nonblocking && (batch.len() == burst || bytes >= 1024 * 1024);
+            if !common::inbound::publish_packet_burst(&tx, &mut batch, &reader_closed) || end {
+                break;
             }
         }
         // Dropping read_half closes the kernel's dup of the VPN
         // fd; the host closes its original separately.
     });
+    host.close_guard = Some(Box::new(WakeGuard {
+        reader: reader.thread().clone(),
+        write: wake_write,
+        writer_wake: Some(writer_wake),
+        closed: closed.clone(),
+    }));
     // A single bounded queue carries frames to the writer. On stop
     // the guard wakes recv_many directly, even with live flow clones.
     // The closed flag is checked before processing any wake sentinel.
     let writer_closed = closed.clone();
     std::thread::spawn(move || {
         // Batch drain: one wakeup writes up to
-        // PACKET_BATCH_SIZE queued packets, reordered
+        // one profile burst of queued packets, reordered
         // control-first (common::egress_schedule) so a pure ACK
         // queued behind bulk data in the channel is written
         // first. The host fd has no virtio header (Android
@@ -334,17 +291,18 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
             }
             true
         };
+        let mut batch = Vec::with_capacity(limit);
         'outer: loop {
             if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
-            let mut batch = Vec::new();
-            if rx.blocking_recv_many(&mut batch, PACKET_BATCH_SIZE) == 0
+            if rx.blocking_recv_many(&mut batch, limit) == 0
                 || writer_closed.load(std::sync::atomic::Ordering::SeqCst)
             {
                 break;
             }
-            for packet in common::egress_schedule::reorder_batch(batch) {
+            batch = common::egress_schedule::reorder_batch(batch);
+            for packet in batch.drain(..) {
                 if !write_packet(&mut write_half, &packet) {
                     break 'outer;
                 }
@@ -433,6 +391,64 @@ pub async fn start_tun_platform_applied(
 
 #[cfg(test)]
 mod fd_tests {
+    #[tokio::test]
+    async fn borrowed_fd_preserves_multiple_bursts_and_reverse_packets() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixDatagram;
+        use std::time::Duration;
+        let (peer, kernel) = UnixDatagram::pair().unwrap();
+        let mut host = super::packet_channel_from_fd(kernel.as_raw_fd()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        for block in 0..12u8 {
+            for index in 0..12u8 {
+                peer.send(&[0x45, block, index]).unwrap();
+            }
+            for index in 0..12u8 {
+                let frame = tokio::time::timeout(Duration::from_secs(2), host.rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame, [0x45, block, index]);
+                host.tx.try_send(frame).unwrap();
+            }
+            for index in 0..12u8 {
+                let mut data = [0u8; 10];
+                assert_eq!(peer.recv(&mut data).unwrap(), 3);
+                assert_eq!(&data[..3], &[0x45, block, index]);
+            }
+        }
+    }
+
+    #[test]
+    fn full_burst_reservation_cancels_without_a_free_slot() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(vec![1]).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
+        let (done, wait) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let mut batch = vec![vec![2]; 4];
+            let ok = common::inbound::publish_packet_burst(&tx, &mut batch, &stop);
+            done.send((ok, batch.len())).unwrap();
+        });
+        closed.store(true, Ordering::Release);
+        sender.thread().unpark();
+        assert_eq!(
+            wait.recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            (false, 4)
+        );
+        sender.join().unwrap();
+        assert_eq!(rx.blocking_recv().unwrap(), vec![1]);
+        assert!(rx.blocking_recv().is_none());
+    }
+
     #[test]
     fn fd_reader_exits_and_closes_fd_after_host_channel_drops() {
         use std::os::fd::AsRawFd;

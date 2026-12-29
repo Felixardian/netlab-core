@@ -205,6 +205,14 @@ pub fn schedule(queue: &mut Vec<Vec<u8>>, max: usize) -> Vec<Vec<u8>> {
 /// Reorder one already-drained batch (fd writer) into
 /// scheduled order without dropping anything.
 pub fn reorder_batch(batch: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    // A uniform class is already in scheduler order. Keep the
+    // allocation for the next blocking_recv_many on the fd path.
+    if batch.len() < 2 || {
+        let first = classify(&batch[0]);
+        batch[1..].iter().all(|frame| classify(frame) == first)
+    } {
+        return batch;
+    }
     let mut queue = batch;
     schedule(&mut queue, usize::MAX)
 }

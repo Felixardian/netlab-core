@@ -75,6 +75,59 @@ impl PacketChannel {
     }
 }
 
+/// Hand an already collected device burst to a bounded, single-producer
+/// packet queue. Reserve once and publish back-to-back. No wait for more
+/// packets, no framing change. Only device threads may call this function.
+/// The close guard sets `closed` and unparks the reader on shutdown.
+#[cfg(unix)]
+pub fn publish_packet_burst(
+    tx: &mpsc::Sender<Vec<u8>>,
+    batch: &mut Vec<Vec<u8>>,
+    closed: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if batch.is_empty() {
+        return true;
+    }
+    let n = batch.len();
+    let permits = match tx.try_reserve_many(n) {
+        Ok(slots) => slots,
+        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            // Backpressure must be interruptible even if a live receiver
+            // stops draining before dropping the platform guard.
+            use std::future::Future;
+            use std::task::{Context, Poll, Wake, Waker};
+            struct Resume(std::thread::Thread);
+            impl Wake for Resume {
+                fn wake(self: Arc<Self>) {
+                    self.0.unpark();
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.0.unpark();
+                }
+            }
+            let waker = Waker::from(Arc::new(Resume(std::thread::current())));
+            let mut cx = Context::from_waker(&waker);
+            let mut reserve = std::pin::pin!(tx.reserve_many(n));
+            loop {
+                if closed.load(Ordering::Acquire) {
+                    return false;
+                }
+                match reserve.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(slots)) => break slots,
+                    Poll::Ready(Err(_)) => return false,
+                    Poll::Pending => std::thread::park(),
+                }
+            }
+        }
+    };
+    for (slot, frame) in permits.zip(batch.drain(..)) {
+        slot.send(frame);
+    }
+    true
+}
+
 /// JudgeFlow callback handed to an auto_redirect platform
 /// (sing-tun `AutoRedirectHandler.JudgeFlow`, called from the
 /// nfqueue pre-match handler in `nfqueue_linux.go`).

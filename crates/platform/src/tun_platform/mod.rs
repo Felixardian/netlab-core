@@ -54,6 +54,8 @@ use std::sync::{Arc, Mutex};
 mod bridge;
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(target_os = "macos")]
+mod darwin_io;
 mod plan;
 #[cfg(target_os = "windows")]
 mod windows;
