@@ -773,6 +773,32 @@ pub fn host_interfaces() -> Vec<HostInterface> {
     host_interfaces_slot().lock().unwrap().clone()
 }
 
+/// Sync the host interface table with a default-interface
+/// publication: the pushed default becomes the first entry
+/// of its type, and any stale entry with the same name or
+/// the previous default's name is dropped. The table is
+/// otherwise only refreshed by refresh_platform_state, so
+/// after a network switch network_type dials kept binding
+/// the old interface (SO_BINDTODEVICE blackhole, device
+/// .72). An empty name (no default network) clears the
+/// table: network_type dials then fail explicitly instead
+/// of binding a stale interface.
+pub fn sync_default_host_interface(name: &str, interface_type: &str, previous_name: &str) {
+    let mut interfaces = host_interfaces_slot().lock().unwrap();
+    if name.is_empty() {
+        interfaces.clear();
+        return;
+    }
+    interfaces.retain(|i| i.name != name && i.name != previous_name);
+    interfaces.insert(
+        0,
+        HostInterface {
+            name: name.to_string(),
+            interface_type: interface_type.to_string(),
+        },
+    );
+}
+
 pub fn interface_for_type(interface_type: &str) -> Option<String> {
     host_interfaces()
         .into_iter()

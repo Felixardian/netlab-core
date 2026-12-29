@@ -326,6 +326,7 @@ pub(crate) unsafe fn impl_update_default_interface(
                 (name, interface_index)
             };
             let interface_changed = previous.name != name || previous.index != interface_index;
+            ::platform::sync_default_host_interface(&name, network_type, &previous.name);
             ::platform::set_default_interface(::platform::DefaultInterface {
                 name,
                 index: interface_index,
