@@ -1205,7 +1205,7 @@ mod lifecycle_tests {
             (
                 inner.engine.clone().unwrap(),
                 inner.generation,
-                inner.config.as_ref().map(|config| config.bytes),
+                inner.config.bytes,
             )
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1233,7 +1233,7 @@ mod lifecycle_tests {
         // SAFETY: reload has not destroyed the service.
         let inner = unsafe { &*service }.inner.lock().unwrap();
         assert_eq!(inner.generation, generation);
-        assert_eq!(inner.config.as_ref().map(|config| config.bytes), config);
+        assert_eq!(inner.config.bytes, config);
         assert!(inner.started_at.is_none());
         drop(inner);
         // SAFETY: release both exactly once.
