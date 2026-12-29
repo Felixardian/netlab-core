@@ -369,16 +369,22 @@ impl ServiceManager {
         // still 1) means a different file/namespace or an
         // externally cleared database — the cursor proof
         // never rewinds within one database. Log the
-        // resolved path + cache_id + fresh/reused so the
-        // next device log distinguishes those.
+        // resolved path + cache_id + reopened/reused so
+        // the next device log distinguishes those.
+        // reopened=true only means this process opened
+        // the file itself (previous engine dropped its
+        // handle); it does NOT mean a new/empty file —
+        // file_len/txid prove which image was served.
         self.log_tagged(
             LogLevel::Info,
             "cache-file",
             format!(
-                "cache_file open path={} cache_id={:?} fresh={} store_fakeip={} cwd={}",
+                "cache_file open path={} cache_id={:?} reopened={} file_len={} txid={} store_fakeip={} cwd={}",
                 registry_key,
                 cache.cache_id,
                 fresh_cache,
+                cache.db_file_len(),
+                cache.db_txid(),
                 cache.store_fakeip,
                 std::env::current_dir()
                     .map(|dir| dir.display().to_string())

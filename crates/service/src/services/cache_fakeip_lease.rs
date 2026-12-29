@@ -1736,6 +1736,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn mappings_survive_drop_and_reopen() {
+        // Device regression shape (.71/.72): mappings
+        // leased in one engine generation must all come
+        // back after the cache handle is dropped and the
+        // file reopened (reopened=true in the startup
+        // log), with the cursor intact — never a silent
+        // collapse to a handful.
+        let (cache, dir) = test_cache("reopen-persistence");
+        for i in 0..50 {
+            cache
+                .lease_fakeip(&format!("host{i}.example"), 1, 0xc612_0000, 15, 32)
+                .await
+                .unwrap();
+        }
+        let txid = cache.db_txid();
+        drop(cache);
+        let logger = Arc::new(common::Logger::new(true, None, None, false, false).unwrap());
+        let reopened = CacheFile::open(
+            dir.join("cache.db").to_string_lossy().into_owned(),
+            String::new(),
+            true,
+            false,
+            false,
+            Duration::from_secs(60),
+            0,
+            Duration::ZERO,
+            logger,
+        )
+        .unwrap();
+        assert!(reopened.db_txid() >= txid);
+        assert!(reopened.db_file_len() > 0);
+        reopened.set_fakeip_ranges(
+            Some((0xc612_0000, 15)),
+            Some((0xfd00_0000_0000_0000_0000_0000_0000_0000, 64)),
+        );
+        let (map, next4, _) = reopened.load_fakeip();
+        assert_eq!(map.len(), 50, "{map:?}");
+        assert_eq!(next4, 51);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn queue_full_refuses_and_batch_caps() {
         let (cache, dir) = test_cache("queue-full");

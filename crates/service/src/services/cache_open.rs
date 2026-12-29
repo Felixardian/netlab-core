@@ -149,6 +149,17 @@ impl CacheFile {
         use std::io::{Read, Seek, SeekFrom, Write};
         let len = file.metadata()?.len();
         if len == 0 {
+            // A zero-length cache.db is either brand new
+            // or was truncated/replaced externally (or a
+            // reset/replace died mid-way): every mapping
+            // and selection is gone. Log it — silently
+            // serving a fresh database hid the device
+            // 452 -> 6 fakeip collapse.
+            logger.log_tagged(
+                LogLevel::Warn,
+                "cache-file",
+                "cache_file is empty (new or truncated externally): starting with an empty database; fakeip mappings and selections are lost",
+            );
             file.write_all(&crate::bbolt_db::fresh_image(crate::bbolt_db::PAGE_SIZE))?;
             file.sync_all()?;
             return Db::open(file).map_err(std::io::Error::other);
@@ -247,6 +258,22 @@ impl CacheFile {
         if deletions.is_empty() {
             return;
         }
+        self.logger.log_tagged(
+            LogLevel::Warn,
+            "cache-file",
+            format!(
+                "deleting {} unknown cache bucket(s) at open: {:?}",
+                deletions.len(),
+                deletions
+                    .iter()
+                    .map(|path| path
+                        .iter()
+                        .map(|part| String::from_utf8_lossy(part).into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/"))
+                    .collect::<Vec<_>>()
+            ),
+        );
         self.mutate(|tx| {
             for path in &deletions {
                 let refs: Vec<&[u8]> = path.iter().map(|part| part.as_slice()).collect();
@@ -504,6 +531,20 @@ impl CacheFile {
     /// image into it (streamed from the mapping, heap
     /// bounded), keeping the tree.
     fn replaced_locked(&self, state: &mut CacheState) -> Result<(), CoreError> {
+        // Never silent: this deletes the file at the path
+        // and rewrites this process's snapshot. If the
+        // deleted file was newer (another process, FUSE
+        // inode instability), that is a whole-database
+        // rollback and the device log must show it.
+        self.logger.log_tagged(
+            LogLevel::Warn,
+            "cache-file",
+            format!(
+                "cache file at {} was deleted or replaced (inode changed): rewriting this process's snapshot (txid {}) over it",
+                self.path,
+                state.db.meta().txid
+            ),
+        );
         let old_db = state.db.clone();
         state.db = Db::empty();
         let mut guard = self.lock_file.lock().unwrap();
@@ -564,11 +605,45 @@ impl CacheFile {
         };
         apply_commit(file, plan).map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
         let db = Db::open(file).map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
+        // Verify the commit actually landed before acking
+        // it: on Android external-storage FUSE, msync/fsync
+        // can report success while the newest meta never
+        // becomes visible, and the next start then serves
+        // an old consistent image (device fakeip
+        // 452 -> 6, generation still 1, no reset log).
+        // A txid mismatch or meta fallback here fails the
+        // transaction (lease callers SERVFAIL) instead of
+        // acking durability that did not happen.
+        if let Some(note) = db.meta_fallback() {
+            self.logger.log_tagged(
+                LogLevel::Warn,
+                "cache-file",
+                format!("{note}; after commit txid {}", plan.txid),
+            );
+        }
+        if db.meta().txid != plan.txid {
+            return Err(msg(format!(
+                "cache_file {}: commit txid {} not visible after apply (file serves txid {}); refusing to ack",
+                self.path,
+                plan.txid,
+                db.meta().txid
+            )));
+        }
         drop(guard);
         let mut state = self.state.lock().unwrap();
         state.db = db;
         state.last_commit = Some(plan.stats);
         Ok(())
+    }
+
+    /// Startup identity for the device log: which image
+    /// this open actually served.
+    pub(crate) fn db_file_len(&self) -> u64 {
+        self.state.lock().unwrap().db.file_len()
+    }
+
+    pub(crate) fn db_txid(&self) -> u64 {
+        self.state.lock().unwrap().db.meta().txid
     }
 
     #[cfg(test)]
@@ -593,7 +668,12 @@ fn apply_commit(
     if file.metadata()?.len() < len {
         file.set_len(len)?;
     }
-    #[cfg(unix)]
+    // Android: the cache lives on external-storage FUSE
+    // (SBR working dir), where MAP_SHARED msync can ack
+    // without the pages becoming durable/visible to the
+    // next process. Positioned writes + sync_all go
+    // through the FUSE daemon's write path instead.
+    #[cfg(all(unix, not(target_os = "android")))]
     if apply_commit_mmap(file, plan).is_ok() {
         file.set_len(len)?;
         return file.sync_all();
@@ -618,7 +698,7 @@ fn apply_commit(
 /// the meta lands, and re-applying the same meta is
 /// harmless). Only dirty pages are copied; the mapping
 /// itself faults in nothing else.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn apply_commit_mmap(
     file: &mut std::fs::File,
     plan: &crate::bbolt_db::CommitPlan,
