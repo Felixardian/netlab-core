@@ -119,6 +119,24 @@ pub fn apply_udp_socket_buffer(_fd: i32) -> UdpSocketBuffers {
     }
 }
 
+/// Read back the active family's DF setting. The dialer applies these
+/// options best-effort, so the requested value alone is not evidence.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn udp_df_enabled(socket: &tokio::net::UdpSocket) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(peer) = socket.peer_addr() else {
+        return false;
+    };
+    let (level, name) = if peer.is_ipv4() {
+        (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)
+    };
+    // IP_PMTUDISC_DO, as set by apply_dialer_options. In particular,
+    // DONT and the kernel default WANT do not guarantee DF.
+    getsockopt_i32(socket.as_raw_fd(), level, name) == Some(2)
+}
+
 #[cfg(unix)]
 fn getsockopt_i32(fd: i32, level: i32, name: i32) -> Option<i32> {
     let mut value: i32 = 0;
@@ -385,4 +403,26 @@ pub async fn bind_udp_listener(
     apply_udp_socket_buffer(raw_fd(&std_socket));
     std_socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(std_socket)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod df_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[tokio::test]
+    async fn only_connected_df_socket_supports_discovery() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let set = |n| {
+            setsockopt_i32(sock.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, n).unwrap()
+        };
+        set(2);
+        assert!(!udp_df_enabled(&sock));
+        sock.connect("127.0.0.1:443").await.unwrap();
+        assert!(udp_df_enabled(&sock));
+        for mode in [0, 1] {
+            set(mode);
+            assert!(!udp_df_enabled(&sock));
+        }
+    }
 }

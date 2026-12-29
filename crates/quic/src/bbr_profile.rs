@@ -12,6 +12,7 @@
 //! cwnd gain and startup rounds) matches upstream.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -99,7 +100,7 @@ struct BbrProfileSender {
     mode: Mode,
     /// Max delivery-rate estimate, bytes/sec.
     bw: f64,
-    bw_samples: Vec<(Instant, f64)>,
+    bw_samples: VecDeque<(Instant, f64)>,
     min_rtt: Duration,
     min_rtt_stamp: Instant,
     /// Startup growth tracking.
@@ -125,7 +126,7 @@ impl BbrProfileSender {
             mtu,
             mode: Mode::Startup,
             bw: 0.0,
-            bw_samples: Vec::new(),
+            bw_samples: VecDeque::new(),
             min_rtt: Duration::from_millis(100),
             min_rtt_stamp: now,
             startup_bw: 0.0,
@@ -203,17 +204,24 @@ impl BbrProfileSender {
                 let rate = self.acked_since_sample as f64 / dt.as_secs_f64();
                 self.acked_since_sample = 0;
                 self.last_ack = Some(now);
+                // Keep the same time window and app-limited filter. A newer
+                // equal or larger sample outlives every smaller one behind it.
+                // The maximum is now O(1), even on long-lived connections.
                 if !self.app_limited || rate > self.bw {
-                    self.bw_samples.push((now, rate));
+                    while self.bw_samples.back().is_some_and(|&(_, v)| v <= rate) {
+                        self.bw_samples.pop_back();
+                    }
+                    self.bw_samples.push_back((now, rate));
                 }
                 let horizon = (self.min_rtt * 10).max(Duration::from_secs(1));
-                self.bw_samples
-                    .retain(|(stamp, _)| now.duration_since(*stamp) <= horizon);
-                self.bw = self
+                while self
                     .bw_samples
-                    .iter()
-                    .map(|(_, rate)| *rate)
-                    .fold(0.0, f64::max);
+                    .front()
+                    .is_some_and(|&(stamp, _)| now.duration_since(stamp) > horizon)
+                {
+                    self.bw_samples.pop_front();
+                }
+                self.bw = self.bw_samples.front().map_or(0.0, |&(_, v)| v);
             }
         } else {
             self.last_ack = Some(now);
@@ -401,6 +409,37 @@ mod tests {
         assert_eq!(s.mode, Mode::ProbeBw);
         assert_eq!(s.min_rtt_stamp, exit);
         assert!(s.probe_rtt_until.is_none());
+    }
+
+    #[test]
+    fn delivery_max_matches_full_scan_through_expiry_and_idle() {
+        let mut s = sender(PROFILE_STANDARD);
+        let mut now = s.min_rtt_stamp;
+        let rtt = Duration::from_millis(10);
+        s.on_ack_sample(now, 0, rtt);
+        let mut samples = Vec::new();
+        let mut best = 0.0;
+        for i in 0..3000 {
+            let dt = if i == 2100 {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(1)
+            };
+            now += dt;
+            let bytes = if i < 1200 { 1200 } else { (i % 37 + 1) * 1200 };
+            let rate = bytes as f64 / dt.as_secs_f64();
+            s.app_limited = i % 3 == 0;
+            if !s.app_limited || rate > best {
+                samples.push((now, rate));
+            }
+            samples.retain(|(t, _)| now.duration_since(*t) <= Duration::from_secs(1));
+            best = samples.iter().map(|&(_, v)| v).fold(0.0, f64::max);
+            s.on_ack_sample(now, bytes, rtt);
+            assert_eq!(s.bw, best, "sample {i}");
+            if i < 1200 {
+                assert_eq!(s.bw_samples.len(), 1);
+            }
+        }
     }
 
     #[test]

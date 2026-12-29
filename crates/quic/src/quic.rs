@@ -16,6 +16,7 @@ pub struct UdpSocketWrapper {
     socket: Arc<tokio::net::UdpSocket>,
     recv_latch: net::CapabilityLatch,
     send_state: Option<quinn_udp::UdpSocketState>,
+    may_fragment: bool,
     #[cfg(any(target_os = "linux", target_os = "android", test))]
     connected_peer: Option<SocketAddr>,
 }
@@ -35,8 +36,22 @@ impl UdpSocketWrapper {
             socket,
             recv_latch: net::CapabilityLatch::new(),
             send_state,
+            may_fragment: true,
             #[cfg(any(target_os = "linux", target_os = "android", test))]
             connected_peer: None,
+        }
+    }
+
+    /// Opt in only for fixed peers. Never claim DF for an unknown socket,
+    /// or change socket options chosen by the dialer.
+    pub fn enable_mtu_discovery(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(state) = &self.send_state {
+            self.may_fragment = self.socket.peer_addr().is_err() || state.may_fragment();
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.may_fragment = !net::socket::udp_df_enabled(&self.socket);
         }
     }
 
@@ -125,6 +140,9 @@ impl quinn::AsyncUdpSocket for UdpSocketWrapper {
     }
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+    fn may_fragment(&self) -> bool {
+        self.may_fragment
     }
     fn max_transmit_segments(&self) -> usize {
         if let Some(state) = &self.send_state {
