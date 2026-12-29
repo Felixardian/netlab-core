@@ -502,7 +502,10 @@ async fn make_endpoint(
             // peer. Connect only after bind/protect. A failure advances to
             // the next IP, just like any other endpoint creation error.
             if fixed_hy2_peer(p) {
-                let udp = quic::quic::UdpSocketWrapper::connect(socket, remote)?;
+                let mut udp = quic::quic::UdpSocketWrapper::connect(socket, remote)?;
+                if !p.quic.disable_path_mtu_discovery {
+                    udp.enable_mtu_discovery();
+                }
                 Arc::new(StdUdpSocket(Arc::new(udp)))
             } else {
                 Arc::new(StdUdpSocket::new(tokio::net::UdpSocket::from_std(socket)?))
@@ -564,12 +567,34 @@ impl StdUdpSocket {
     }
 }
 
+// As in quinn-udp's send(), a DF probe above the path MTU can fail
+// locally. Let Quinn detect the loss. Never mask WouldBlock, a failure
+// at the minimum QUIC size or a send error on a non-probing socket.
+#[cfg(unix)]
+fn mtu_loss(error: &std::io::Error, may_fragment: bool, datagram_size: usize) -> bool {
+    !may_fragment && datagram_size > 1200 && error.raw_os_error() == Some(libc::EMSGSIZE)
+}
+
 impl quinn::AsyncUdpSocket for StdUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
         self.0.clone().create_io_poller()
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
-        self.0.try_send(transmit)
+        let result = self.0.try_send(transmit);
+        #[cfg(unix)]
+        if let Err(error) = &result {
+            if mtu_loss(
+                error,
+                self.may_fragment(),
+                transmit.segment_size.unwrap_or(transmit.contents.len()),
+            ) {
+                return Ok(());
+            }
+        }
+        result
+    }
+    fn may_fragment(&self) -> bool {
+        self.0.may_fragment()
     }
     fn poll_recv(
         &self,
@@ -845,6 +870,19 @@ mod tests {
         p.salamander_password = None;
         p.xplus_password = Some(&obfs);
         assert!(!fixed_hy2_peer(&p));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mtu_loss_excludes_other_sockets_and_retryable_errors() {
+        use std::io::Error;
+        let large = Error::from_raw_os_error(libc::EMSGSIZE);
+        assert!(mtu_loss(&large, false, 1452));
+        assert!(!mtu_loss(&large, false, 1200));
+        assert!(!mtu_loss(&large, true, 1452));
+        for code in [libc::EAGAIN, libc::EINVAL, libc::ENETUNREACH] {
+            assert!(!mtu_loss(&Error::from_raw_os_error(code), false, 1452));
+        }
     }
 
     #[test]

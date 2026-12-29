@@ -50,6 +50,8 @@ pub use dial::{connect_tcp, connect_tcp_any, connect_tcp_resolved, connect_tcp_s
 #[allow(unused_imports)]
 pub(crate) use dial::{sockaddr_from_storage, sockaddr_storage};
 mod listen;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use listen::udp_df_enabled;
 #[allow(unused_imports)]
 use listen::*;
 pub use listen::{
