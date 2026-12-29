@@ -188,7 +188,7 @@ impl adapter::FlowTracker for EngineFlowTracker {
         let tracker_closed = self.closed.clone();
         runtime::spawn_scoped(async move {
             loop {
-                if tracker_closed.load(Ordering::Relaxed) {
+                if tracker_closed.load(Ordering::SeqCst) {
                     return;
                 }
                 let interrupted = interrupt.as_ref().is_some_and(|handle| handle.is_closed());
@@ -200,11 +200,17 @@ impl adapter::FlowTracker for EngineFlowTracker {
                 // on group interrupt (detail batch 6: the
                 // interrupt handle exposes its Notify, so a
                 // TUN flow no longer polls every 200ms for
-                // its whole lifetime). Handles without a
-                // notify surface keep the 200ms poll.
+                // its whole lifetime). Only legacy interrupt handles
+                // without a notification surface require a timer.
                 let notified = close_notify.clone().notified_owned();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                // A normal dispatcher close also signals close_notify.
+                // Register before rechecking both flags to avoid losing a
+                // close that raced setup, even without a group handle.
+                if tracker_closed.load(Ordering::SeqCst) {
+                    return;
+                }
                 if closed_flag.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -221,12 +227,13 @@ impl adapter::FlowTracker for EngineFlowTracker {
                             _ = &mut interrupted => {}
                         }
                     }
-                    None => {
+                    None if interrupt.is_some() => {
                         tokio::select! {
                             _ = &mut notified => {}
                             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                         }
                     }
+                    None => notified.await,
                 }
             }
         });
@@ -249,9 +256,12 @@ impl adapter::FlowTracker for EngineFlowTracker {
     }
     fn flow_established(&self) {}
     fn close_flow(&self, _reason: adapter::FlowCloseReason) {
-        if self.closed.swap(true, Ordering::Relaxed) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Normal expiry must release the parked watcher too. Do not set
+        // info.closed: an orderly finish is not a forced close.
+        self.info.close_notify.notify_waiters();
         if let Some(engine) = self.engine.upgrade() {
             engine.unregister_connection(&self.info);
         }

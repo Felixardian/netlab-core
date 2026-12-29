@@ -533,8 +533,9 @@ fn clear_prefixes(stream: &mut BoxStream) {
 ///   completely bare pairs spliced, which real counted/
 ///   sniffed traffic never is).
 /// - Everything else (any protocol wrapper on either
-///   end, other platforms): start with a pooled 64 KiB
-///   buffer per direction. Grow busy directions only.
+///   end, other platforms): a direction with no bytes yet
+///   needs no retained slab. Grow full reads up to 64 KiB
+///   independently of the byte limit for flushing.
 ///   Batch ready chunks, but flush on stalls and before
 ///   half-close: buffered writers (e.g. Arti's partial
 ///   cells) must deliver small requests even if the
@@ -563,16 +564,16 @@ pub async fn relay_bidirectional(
 /// copy_bidirectional, streams stay usable afterwards,
 /// oversized buffers are released rather than pooled.
 async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u64, u64)> {
-    // sing/common/bufio/copy.go uses 512,000 transferred bytes
-    // as the growth threshold and a batch size of eight. Bound
-    // the Rust writer's outstanding batch by bytes as well.
-    const INITIAL: usize = 64 * 1024;
-    const GROW_AFTER: u64 = 512_000;
+    // As in sing/common/bufio/copy.go and common/network/direct.go,
+    // distinguish the read buffer from the multi-chunk batch. Keep
+    // the original flush bounds without pinning a 512 KiB read slab.
+    const INITIAL: usize = 4 * 1024;
+    const MAX_READ: usize = 64 * 1024;
     const BATCH_CHUNKS: usize = 8;
-    const BATCH_BYTES: usize = INITIAL * BATCH_CHUNKS;
+    const BATCH_BYTES: usize = MAX_READ * BATCH_CHUNKS;
 
     struct Direction {
-        buf: crate::buffer_pool::PooledBuffer,
+        buf: Option<crate::buffer_pool::PooledBuffer>,
         pos: usize,
         len: usize,
         src_eof: bool,
@@ -585,10 +586,8 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
     }
     impl Direction {
         fn new() -> Self {
-            let mut buf = crate::buffer_pool::acquire_buffer(INITIAL);
-            buf.resize(INITIAL, 0);
             Direction {
-                buf,
+                buf: None,
                 pos: 0,
                 len: 0,
                 src_eof: false,
@@ -628,6 +627,47 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
                 }
             }
         }
+        // A Pending read must not borrow storage across polls. Probe a
+        // cold direction on the stack, copying only the initialized prefix
+        // once. Subsequent reads go straight into a pooled slab. This
+        // helper is synchronous so the scratch never enters the future.
+        fn read(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+            src: &mut BoxStream,
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            use std::task::{ready, Poll};
+            use tokio::io::ReadBuf;
+            if let Some(buf) = &mut self.buf {
+                // Only called with the previous write fully drained.
+                if buf.len() == INITIAL && self.len == INITIAL {
+                    *buf = crate::buffer_pool::acquire_buffer(MAX_READ);
+                    buf.resize(MAX_READ, 0);
+                }
+                let limit = buf.len().min(BATCH_BYTES - self.unflushed);
+                let mut read = ReadBuf::new(&mut buf[..limit]);
+                ready!(src.as_mut().poll_read(cx, &mut read))?;
+                return Poll::Ready(Ok(read.filled().len()));
+            }
+
+            let mut scratch = [std::mem::MaybeUninit::uninit(); INITIAL];
+            let mut read = ReadBuf::uninit(&mut scratch);
+            ready!(src.as_mut().poll_read(cx, &mut read))?;
+            let data = read.filled();
+            if !data.is_empty() {
+                let size = if data.len() == INITIAL {
+                    MAX_READ
+                } else {
+                    INITIAL
+                };
+                let mut buf = crate::buffer_pool::acquire_buffer(size);
+                buf.extend_from_slice(data);
+                buf.resize(size, 0);
+                self.buf = Some(buf);
+            }
+            Poll::Ready(Ok(data.len()))
+        }
+
         /// One poll step src -> dst; Ok(true) = progress.
         fn step(
             &mut self,
@@ -640,24 +680,15 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
                 return self.flush(cx, dst);
             }
             if self.pos == self.len && !self.src_eof {
-                // Require a burst as well as sustained traffic. A slow
-                // source that stalls after each read keeps the small slab.
-                if self.buf.len() == INITIAL
-                    && self.len == INITIAL
-                    && self.chunks >= 2
-                    && self.total >= GROW_AFTER
-                {
-                    self.buf = crate::buffer_pool::acquire_buffer(BATCH_BYTES);
-                    self.buf.resize(BATCH_BYTES, 0);
-                }
+                let result = self.read(cx, src);
                 self.pos = 0;
                 self.len = 0;
-                let limit = self.buf.len().min(BATCH_BYTES - self.unflushed);
-                let mut read_buf = tokio::io::ReadBuf::new(&mut self.buf[..limit]);
-                match src.as_mut().poll_read(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => {
-                        self.len = read_buf.filled().len();
-                        if self.len == 0 {
+                match result {
+                    Poll::Ready(Ok(n)) => {
+                        self.len = n;
+                        if n == 0 {
+                            // The reverse half may stay open indefinitely.
+                            self.buf = None;
                             self.src_eof = true;
                             self.needs_flush = self.unflushed != 0;
                         }
@@ -682,7 +713,8 @@ async fn copy_relay(a: &mut BoxStream, b: &mut BoxStream) -> std::io::Result<(u6
                 }
             }
             if self.pos < self.len {
-                match dst.as_mut().poll_write(cx, &self.buf[self.pos..self.len]) {
+                let buf = self.buf.as_ref().expect("undelivered bytes have a slab");
+                match dst.as_mut().poll_write(cx, &buf[self.pos..self.len]) {
                     Poll::Ready(Ok(0)) => {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::WriteZero,
@@ -1391,6 +1423,56 @@ mod splice_scope_tests {
                 .unwrap();
             assert_eq!(result, if reverse { (5, 512) } else { (512, 5) });
         }
+    }
+
+    #[tokio::test]
+    async fn relay_cold_read_grows_only_after_drain_and_bounds_bulk_reads() {
+        use std::sync::Mutex;
+        use std::task::{Context, Poll};
+        use tokio::io::{join, sink, AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+
+        struct Source {
+            reads: Arc<Mutex<Vec<usize>>>,
+            sent: usize,
+        }
+        const TOTAL: usize = 2 * 1024 * 1024 + 11;
+        impl AsyncRead for Source {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.reads.lock().unwrap().push(buf.remaining());
+                let limit = if self.sent == 0 { 17 } else { buf.remaining() };
+                let n = limit.min(TOTAL - self.sent);
+                for (i, byte) in buf.initialize_unfilled_to(n).iter_mut().enumerate() {
+                    *byte = (self.sent + i) as u8;
+                }
+                buf.advance(n);
+                self.sent += n;
+                Poll::Ready(Ok(()))
+            }
+        }
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let src = Source {
+            reads: reads.clone(),
+            sent: 0,
+        };
+        let mut a: BoxStream = Box::pin(join(src, sink()));
+        // The sink repeatedly backpressures reads both before and after growth.
+        let (dst, mut peer) = tokio::io::duplex(997);
+        let mut b: BoxStream = Box::pin(dst);
+        let job = tokio::spawn(async move { copy_relay(&mut a, &mut b).await.unwrap() });
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes.len(), TOTAL);
+        assert!(bytes.iter().enumerate().all(|(i, &b)| b == i as u8));
+        peer.write_all(b"late").await.unwrap();
+        peer.shutdown().await.unwrap();
+        assert_eq!(job.await.unwrap(), (TOTAL as u64, 4));
+        let reads = reads.lock().unwrap();
+        assert_eq!(&reads[..3], &[4096, 4096, 65536]);
+        assert!(reads.iter().all(|&n| n > 0 && n <= 65536));
     }
 
     /// Non-splice path: pooled copy preserves data,

@@ -115,7 +115,7 @@
 
 use common::{msg, CoreError, Target};
 use common::{DnsAction, DnsRule, DnsServerKind, HostsPredefined, RemoteDns};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};

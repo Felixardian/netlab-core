@@ -66,3 +66,64 @@ async fn trim_memory_is_graded_and_coalesced() {
     assert!(report.pool_buffers_released > 0);
     assert_eq!(common::buffer_pool_stats().0, 0);
 }
+
+#[tokio::test]
+async fn idle_flow_watcher_releases_on_finish_and_force_close() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    struct Signal(AtomicBool);
+    impl adapter::FlowHandle for Signal {
+        fn close_flow(&self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        fn is_closed(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let engine = engine(r#"{"outbounds":[{"type":"direct","tag":"d"}]}"#);
+    let target = common::Target {
+        host: "192.0.2.1".into(),
+        port: 443,
+        network: "tcp".into(),
+        inbound: "test".into(),
+        meta: Default::default(),
+    };
+    // No interrupt, legacy interrupt without Notify, API force closure.
+    for action in 0..3 {
+        let tracker = engine
+            .service_manager()
+            .new_flow_tracker(&target, "d", None);
+        let handle = Arc::new(Signal(AtomicBool::new(false)));
+        let interrupt = Arc::new(Signal(AtomicBool::new(false)));
+        if action == 1 {
+            tracker.set_interrupt(Some(interrupt.clone()));
+        }
+        tracker.attach_flow(handle.clone());
+        tokio::task::yield_now().await;
+        if action == 1 {
+            interrupt.0.store(true, Ordering::SeqCst);
+        }
+        if action == 2 {
+            engine.close_all_connections();
+        }
+        if action != 0 {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !handle.0.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("force or legacy interrupt");
+        }
+        tracker.close_flow(adapter::FlowCloseReason::Finished);
+        drop(tracker);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Arc::strong_count(&handle) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watcher released dispatcher handle");
+        assert_eq!(handle.0.load(Ordering::SeqCst), action != 0);
+    }
+}

@@ -114,8 +114,8 @@
   （`tun/mod.rs`，含压力 trim）都在用。
 - **全局 copy buffer pool：已实现（细节批 4）。**
   `crates/common/src/buffer_pool.rs` 4/16/64KiB 三档、
-  驻留上限 Android 896KiB / 其他 1.75MiB、超限与
-  长大缓冲丢弃（peak release）、30s idle 降到 cap/4、
+  空闲池载荷上限 Android 640KiB / 其他 1280KiB，丢弃超量或
+  容量与档位不符的缓冲，空闲 30s 后在下次借还时按档回收到 cap/4，
   `trim_buffer_pool` 分级 trim 已接 Android active
   trim（细节批 6）。接线范围：relay copy 缓冲、sniff
   chunk。

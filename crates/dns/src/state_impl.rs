@@ -441,9 +441,9 @@ fn cache_key_heap(key: &CacheKey) -> usize {
             .map_or(0, |subnet| subnet.capacity())
 }
 
-fn message_estimate(message: &Message) -> usize {
-    let mut total = std::mem::size_of::<Message>()
-        + message.questions.capacity() * std::mem::size_of::<Question>()
+// Message and its optional EDNS value are inline in the cache node.
+fn message_heap(message: &Message) -> usize {
+    let mut total = message.questions.capacity() * std::mem::size_of::<Question>()
         + message
             .questions
             .iter()
@@ -457,8 +457,7 @@ fn message_estimate(message: &Message) -> usize {
                 .sum::<usize>();
     }
     if let Some(edns) = &message.edns {
-        total += std::mem::size_of::<Edns>()
-            + edns.options.capacity() * std::mem::size_of::<(u16, Vec<u8>)>()
+        total += edns.options.capacity() * std::mem::size_of::<(u16, Vec<u8>)>()
             + edns
                 .options
                 .iter()
@@ -469,32 +468,21 @@ fn message_estimate(message: &Message) -> usize {
 }
 
 fn dns_cache_estimate(cache: &LruCache<CacheKey, CachedEntry>) -> usize {
-    // Hash bucket array (entry + control byte per bucket).
-    let mut total = cache.map.capacity()
-        * (std::mem::size_of::<(CacheKey, (CachedEntry, u64))>() + 1)
+    cache.storage_estimate()
         + cache
             .map
             .iter()
-            .map(|(key, (entry, _))| cache_key_heap(key) + message_estimate(&entry.message))
-            .sum::<usize>();
-    // LRU order queue holds a cloned key per touch.
-    total += cache.order.capacity() * std::mem::size_of::<(CacheKey, u64)>()
-        + cache
-            .order
-            .iter()
-            .map(|(key, _)| cache_key_heap(key))
-            .sum::<usize>();
-    total
+            .map(|(key, entry)| cache_key_heap(key) + message_heap(&entry.message))
+            .sum::<usize>()
 }
 
 fn reverse_estimate(reverse: &LruCache<IpAddr, ReverseEntry>) -> usize {
-    reverse.map.capacity() * (std::mem::size_of::<(IpAddr, (ReverseEntry, u64))>() + 1)
+    reverse.storage_estimate()
         + reverse
             .map
             .values()
-            .map(|(entry, _)| entry.domain.capacity())
+            .map(|entry| entry.domain.capacity())
             .sum::<usize>()
-        + reverse.order.capacity() * std::mem::size_of::<(IpAddr, u64)>()
 }
 
 impl DnsState {
@@ -586,16 +574,12 @@ impl DnsState {
             report.cache_entries = cache.map.len();
             report.released_bytes_estimate += dns_cache_estimate(&cache);
             cache.clear();
-            cache.map.shrink_to_fit();
-            cache.order.shrink_to_fit();
         }
         {
             let mut reverse = self.reverse.lock().unwrap();
             report.reverse_entries = reverse.map.len();
             report.released_bytes_estimate += reverse_estimate(&reverse);
             reverse.clear();
-            reverse.map.shrink_to_fit();
-            reverse.order.shrink_to_fit();
         }
         {
             let mut ech = self.ech.lock().unwrap();

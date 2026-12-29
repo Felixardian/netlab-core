@@ -4719,6 +4719,7 @@ dependencies = [
  "h2",
  "h3",
  "h3-quinn",
+ "hashlink",
  "http",
  "libc",
  "quinn",

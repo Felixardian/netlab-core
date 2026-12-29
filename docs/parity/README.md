@@ -2088,13 +2088,15 @@ guarantee holds. Service CountingStream is replaced by
 common::counting_stream; proto prefixed() delegates to
 common::prefixed_stream (snell direct Prefixed remains,
 its poll_read no longer allocates). Non-splice relay is
-a manual poll loop over pooled 64KiB buffers (streams
-stay usable, same half-close/error semantics).
+a manual poll loop. Cold directions probe with 4 KiB of
+temporary stack space. After data arrives, they hold a
+4 or 64 KiB slab until EOF and flush at most eight chunks
+or 512 KiB per batch. Streams stay usable after the relay.
 Global buffer pool (crates/common/src/buffer_pool.rs):
-4/16/64KiB classes, per-class caps (resident ceiling
-896KiB Android / 1.75MiB elsewhere regardless of
-connection count), return-beyond-cap and grown-past-
-class buffers dropped (peak release), idle entries
+4/16/64KiB classes, per-class caps (idle payload ceiling
+640KiB Android / 1280KiB elsewhere, excluding in-use
+slabs), over-cap and wrong-capacity buffers dropped,
+idle entries
 evicted to cap/4 low-water after 30s on next
 acquire/return, explicit trim_buffer_pool(). Wired into
 relay copy buffers and the sniff chunk; contents are
@@ -2382,7 +2384,7 @@ streams 4/s -> 0 idle, watchers/watchdog 1/s -> 0.1/s
 steady; tokio timers ride CLOCK_MONOTONIC and do not
 fire during device suspend, so the saving is awake-idle
 CPU/scheduler churn, not claimed battery life. Trim
-reclaim is bounded and honest: pool <=896KiB on Android
+reclaim is bounded and honest: pool <=640KiB on Android
 caps, caches are the measured clear_memory_caches set,
 mi_collect returns mimalloc's retained free pages (size
 depends on fragmentation history, unmeasured); Moderate
