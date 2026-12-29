@@ -53,7 +53,7 @@ pub struct TcpEngineStats {
     pub acks_sent: u64,
     /// ACKs advertising a zero receive window.
     pub zero_window_acks: u64,
-    /// Window-update ACKs after application drain.
+    /// ACKs (including piggybacked ones) that carry new drain credit.
     pub window_update_acks: u64,
     /// Packets dropped at the bounded engine output
     /// queue (egress channel stalled); TCP loss recovery
@@ -124,6 +124,7 @@ pub(crate) struct Conn {
     pub(crate) ack_pending: usize,
     pub(crate) ack_deadline_ms: Option<u64>,
     pub(crate) force_ack: bool,
+    pub(crate) window_update_pending: bool,
     // Scoreboard / recovery.
     pub(crate) sacked: Vec<(i64, i64)>,
     pub(crate) dup_acks: u32,
@@ -187,6 +188,29 @@ impl Conn {
     pub(crate) fn advertised_window(&self) -> u64 {
         (self.published_edge - self.rcv_nxt).max(0) as u64
     }
+    /// Bytes represented by one non-SYN receive window unit.
+    pub(crate) fn window_unit(&self) -> u64 {
+        if self.ws_enabled {
+            1 << LOCAL_WINDOW_SHIFT
+        } else {
+            1
+        }
+    }
+
+    pub(crate) fn schedule_ack(&mut self, due: u64) {
+        // New data must never postpone the first outstanding deadline.
+        self.ack_deadline_ms = Some(self.ack_deadline_ms.map_or(due, |old| old.min(due)));
+    }
+
+    /// Only a successful enqueue commits a pure or piggybacked ACK.
+    pub(crate) fn ack_enqueued(&mut self, stats: &mut TcpEngineStats) {
+        stats.window_update_acks += u64::from(self.window_update_pending);
+        self.window_update_pending = false;
+        self.ack_pending = 0;
+        self.ack_deadline_ms = None;
+        self.force_ack = false;
+    }
+
     pub(crate) fn seq_of(&self, off: usize) -> u32 {
         self.send_isn
             .wrapping_add(1)

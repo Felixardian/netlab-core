@@ -81,7 +81,7 @@ fn wake_pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), CoreError
 /// the whole speed test / session lifetime after stop.
 struct WakeGuard {
     write: std::os::fd::OwnedFd,
-    writer_wake: std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
+    writer_wake: Option<tokio::sync::mpsc::OwnedPermit<Vec<u8>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -89,9 +89,11 @@ impl Drop for WakeGuard {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Wake recv even if a flow still owns a sender. A full queue
-        // already makes recv ready. Never block teardown on queue space.
-        let _ = self.writer_wake.try_send(None);
+        // A sender can reserve every free slot without sending a
+        // frame. Our private slot always wakes the blocking receiver.
+        if let Some(slot) = self.writer_wake.take() {
+            slot.send(Vec::new());
+        }
         let byte = [1u8; 1];
         // SAFETY: write end is owned and nonblocking; a full
         // pipe (already woken) just errors, which is fine.
@@ -155,10 +157,14 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
     let nonblocking = set_nonblocking(read_half.as_raw_fd());
     let (wake_read, wake_write) = wake_pipe()?;
     let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (egress_tx, egress_rx) = std::sync::mpsc::sync_channel(1024);
+    let writer_wake = host
+        .tx
+        .clone()
+        .try_reserve_owned()
+        .map_err(|_| msg("tun: cannot reserve writer shutdown slot"))?;
     host.close_guard = Some(Box::new(WakeGuard {
         write: wake_write,
-        writer_wake: egress_tx.clone(),
+        writer_wake: Some(writer_wake),
         closed: closed.clone(),
     }));
     let reader_closed = closed.clone();
@@ -272,8 +278,14 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                     // when the stack drops its receiver during shutdown, so
                     // the packet is preserved without a retry loop or a
                     // periodic latency tax.
-                    if tx.blocking_send(packet).is_err() {
-                        break 'outer;
+                    match tx.try_send(packet) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(packet)) => {
+                            if tx.blocking_send(packet).is_err() {
+                                break 'outer;
+                            }
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break 'outer,
                     }
                 }
             }
@@ -281,23 +293,9 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         // Dropping read_half closes the kernel's dup of the VPN
         // fd; the host closes its original separately.
     });
-    // Egress forwarder: blocking_recv on the tokio channel
-    // returns None only when EVERY sender clone drops, and
-    // spawned flow/UDP/DNS tasks hold clones past stack
-    // abort. The forwarder holds no fd; the writer below
-    // owns write_half and exits on the guard's closed flag
-    // or the guard's explicit queue wake. No periodic timeout.
-    std::thread::spawn(move || {
-        while let Some(packet) = rx.blocking_recv() {
-            // Official sing-tun frame-drop: full egress
-            // queue drops the frame (errGoFrameDropped).
-            match egress_tx.try_send(Some(packet)) {
-                Ok(()) => {}
-                Err(std::sync::mpsc::TrySendError::Full(_)) => continue,
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
-            }
-        }
-    });
+    // A single bounded queue carries frames to the writer. On stop
+    // the guard wakes recv_many directly, even with live flow clones.
+    // The closed flag is checked before processing any wake sentinel.
     let writer_closed = closed.clone();
     std::thread::spawn(move || {
         // Batch drain: one wakeup writes up to
@@ -340,16 +338,11 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
             if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
-            let Ok(Some(first)) = egress_rx.recv() else {
+            let mut batch = Vec::new();
+            if rx.blocking_recv_many(&mut batch, PACKET_BATCH_SIZE) == 0
+                || writer_closed.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 break;
-            };
-            let mut batch = vec![first];
-            while batch.len() < PACKET_BATCH_SIZE {
-                match egress_rx.try_recv() {
-                    Ok(Some(packet)) => batch.push(packet),
-                    Ok(None) => break 'outer,
-                    Err(_) => break,
-                }
             }
             for packet in common::egress_schedule::reorder_batch(batch) {
                 if !write_packet(&mut write_half, &packet) {
@@ -522,7 +515,13 @@ mod fd_tests {
         // outlives stop (speed-test stop regression).
         let (peer, kernel_end) = std::os::unix::net::UnixStream::pair().unwrap();
         let host = super::packet_channel_from_fd(kernel_end.as_raw_fd()).unwrap();
-        let _sender_clone = host.tx.clone();
+        let sender_clone = host.tx.clone();
+        // No queued messages, but no capacity for try_send either.
+        // Keep the permits and the sender alive through the EOF check.
+        let _held = sender_clone
+            .try_reserve_many(sender_clone.capacity())
+            .unwrap();
+        assert_eq!(sender_clone.capacity(), 0);
         drop(host);
         drop(kernel_end);
         peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
