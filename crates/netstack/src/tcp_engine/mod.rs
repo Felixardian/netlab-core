@@ -131,6 +131,9 @@ impl std::ops::Deref for TcpReadChunk {
     }
 }
 
+// sing-tun stack_go_tcp_input.go: flush each ingress turn during startup.
+const ACK_RAMP_BYTES: i64 = 256 * 1024;
+
 pub struct TcpEngine {
     config: TcpEngineConfig,
     params: ProfileParams,
@@ -147,6 +150,8 @@ pub struct TcpEngine {
     reset_burst: u32,
     reset_burst_window_ms: u64,
     started_ms: u64,
+    burst_acks: bool,
+    retry_emit: bool,
 }
 
 impl TcpEngine {
@@ -168,7 +173,17 @@ impl TcpEngine {
             reset_burst: 0,
             reset_burst_window_ms: 0,
             started_ms: 0,
+            burst_acks: false,
+            retry_emit: false,
         }
+    }
+
+    /// For TUN owners that call poll after each bounded ingress
+    /// batch, combine ordinary cumulative ACKs with drain credit.
+    /// Before the ramp, even a short tail is due at the next poll.
+    /// Endpoints retain the per-segment delayed-ACK policy.
+    pub fn enable_burst_acks(&mut self) {
+        self.burst_acks = true;
     }
 
     pub fn stats(&self) -> TcpEngineStats {
@@ -200,8 +215,8 @@ impl TcpEngine {
     /// egress channel was full: poll/input kept emitting
     /// ACKs, retransmits and data for every flow into a
     /// Vec nobody drained. Packets over the cap drop and
-    /// count; loss recovery re-emits (data/FIN/SYN-ACK
-    /// via their timers, ACKs on peer retransmit).
+    /// count. New data and FIN stay unsent, a failed pure
+    /// ACK arms a retry, and retransmissions retain their timers.
     pub fn output_capacity_bytes(&self) -> usize {
         self.params.transmit_max as usize
     }
@@ -369,6 +384,7 @@ impl TcpEngine {
             ack_pending: 0,
             ack_deadline_ms: None,
             force_ack: false,
+            window_update_pending: false,
             sacked: Vec::new(),
             dup_acks: 0,
             recover_off: None,
@@ -583,19 +599,15 @@ impl TcpEngine {
         if !conn.sack_permitted {
             return Vec::new();
         }
-        let mut blocks: Vec<(i64, i64)> = conn
-            .rx_ooo
-            .iter()
-            .map(|(&a, d)| (a, a + d.len() as i64))
-            .collect();
-        if blocks.is_empty() {
+        // BTreeMap is ordered by offset. Keep the same highest
+        // ranges without sorting and allocating the whole scoreboard.
+        let count = conn.rx_ooo.len().min(if conn.ts_enabled { 3 } else { 4 });
+        if count == 0 {
             return Vec::new();
         }
-        // Most recent block first (RFC 2018), at most 3 with TS.
-        blocks.sort_by_key(|b| std::cmp::Reverse(b.0));
-        blocks.truncate(if conn.ts_enabled { 3 } else { 4 });
-        let mut opts = vec![1, 1, 5, (2 + blocks.len() * 8) as u8];
-        for (a, b) in blocks {
+        let mut opts = vec![1, 1, 5, (2 + count * 8) as u8];
+        for (&a, data) in conn.rx_ooo.iter().rev().take(count) {
+            let b = a + data.len() as i64;
             let base = conn.peer_isn.wrapping_add(1);
             opts.extend_from_slice(&base.wrapping_add(a as u32).to_be_bytes());
             opts.extend_from_slice(&base.wrapping_add(b as u32).to_be_bytes());
@@ -618,18 +630,23 @@ impl TcpEngine {
         let ack =
             conn.ack_seq() + u32::from(conn.peer_fin.map(|f| f <= conn.rcv_nxt).unwrap_or(false));
         let opts = self.sack_options(conn);
-        let zero_window = conn.advertised_window() == 0;
+        let zero_window = conn.advertised_window() < conn.window_unit();
         let packet = self.build_packet(conn, seq, ack, flags, &opts, &[], 0, now_ms);
-        if self.push_out(packet) {
-            self.stats.acks_sent += 1;
-            if zero_window {
-                self.stats.zero_window_acks += 1;
+        if !self.push_out(packet) {
+            // No ACK was enqueued. Keep the latest state and retry
+            // without spinning on an expired timer under backpressure.
+            if let Some(c) = self.conns.get_mut(&id) {
+                c.ack_deadline_ms = Some(now_ms.saturating_add(DELAYED_ACK_MS));
+                c.force_ack = false;
             }
+            return;
+        }
+        self.stats.acks_sent += 1;
+        if zero_window {
+            self.stats.zero_window_acks += 1;
         }
         if let Some(conn) = self.conns.get_mut(&id) {
-            conn.ack_pending = 0;
-            conn.ack_deadline_ms = None;
-            conn.force_ack = false;
+            conn.ack_enqueued(&mut self.stats);
         }
     }
 
@@ -643,14 +660,24 @@ impl TcpEngine {
     /// put two ACK-bearing packets on the wire for one
     /// receive event.
     fn ack_decision(&mut self, id: ConnId, now_ms: u64) {
-        let Some(conn) = self.conns.get(&id) else {
+        let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
-        if conn.force_ack || conn.ack_pending >= ack_threshold(conn) {
+        let due = conn.ack_pending >= ack_threshold(conn);
+        let closing_window = self.burst_acks
+            && conn.ack_pending > 0
+            && conn.advertised_window() < conn.window_unit();
+        if conn.force_ack || closing_window || (!self.burst_acks && due) {
             self.send_ack(id, now_ms);
-        } else if conn.ack_pending > 0 && conn.ack_deadline_ms.is_none() {
-            let conn = self.conns.get_mut(&id).unwrap();
-            conn.ack_deadline_ms = Some(now_ms + DELAYED_ACK_MS);
+        } else if conn.ack_pending > 0 {
+            // Due now means the end of this bounded TUN turn. A
+            // piggyback or a forced ACK may still cover the batch.
+            let deadline = if self.burst_acks && (conn.rcv_nxt < ACK_RAMP_BYTES || due) {
+                now_ms
+            } else {
+                now_ms.saturating_add(DELAYED_ACK_MS)
+            };
+            conn.schedule_ack(deadline);
         }
     }
 
@@ -1595,6 +1622,11 @@ impl TcpEngine {
             conn.rx_ready_len += len;
             conn.rcv_nxt += len as i64;
             conn.ack_pending += len;
+            // Immediately acknowledge a repaired gap, even when
+            // only a short prefix of the missing range arrived.
+            if self.burst_acks && !conn.rx_ooo.is_empty() {
+                conn.force_ack = true;
+            }
             // Drain contiguous out-of-order data.
             while let Some((&off, _)) = conn.rx_ooo.iter().next() {
                 if off > conn.rcv_nxt {
@@ -1604,11 +1636,12 @@ impl TcpEngine {
                 conn.rx_ooo_len -= chunk.len();
                 let skip = (conn.rcv_nxt - off).max(0) as usize;
                 if skip < chunk.len() {
-                    let part = chunk[skip..].to_vec();
+                    let end = chunk.len();
+                    let part = TcpReadChunk::from_packet(Cow::Owned(chunk), skip..end);
                     conn.ack_pending += part.len();
                     conn.rcv_nxt += part.len() as i64;
                     conn.rx_ready_len += part.len();
-                    conn.rx_ready.push_back(part.into());
+                    conn.rx_ready.push_back(part);
                 }
             }
             if conn.peer_fin.map(|f| f <= conn.rcv_nxt).unwrap_or(false) {
@@ -1673,19 +1706,16 @@ impl TcpEngine {
             ecn_bits,
             now_ms,
         );
-        if packet.is_empty() {
+        // A few free bytes need not fit the entire packet. A
+        // rejected packet did not go on the wire: it cannot consume
+        // ACK state or sequence space, hide a future repair retry,
+        // or move the RACK transmission clock.
+        if packet.is_empty() || !self.push_out(packet) {
             return false;
         }
-        let queued = self.push_out(packet);
-        if queued {
-            self.stats.bytes_sent += len as u64;
-            if retransmit {
-                self.stats.retransmits += 1;
-            }
-        } else if retransmit {
-            // A rejected repair did not go on the wire. Do not let it
-            // hide a future retry or move the RACK transmission clock.
-            return false;
+        self.stats.bytes_sent += len as u64;
+        if retransmit {
+            self.stats.retransmits += 1;
         }
         let conn = self.conns.get_mut(&id).unwrap();
         conn.cwr_pending = false;
@@ -1696,9 +1726,7 @@ impl TcpEngine {
             // is outstanding), not only ACK advance.
             conn.tlp_armed = true;
         }
-        conn.ack_pending = 0;
-        conn.ack_deadline_ms = None;
-        conn.force_ack = false;
+        conn.ack_enqueued(&mut self.stats);
         // RTT send-marks: pure ACKs (len 0) and retransmits
         // of the same tail share the end offset of the mark
         // already queued, so coalesce instead of pushing
@@ -1741,20 +1769,13 @@ impl TcpEngine {
         if conn.rto_deadline_ms.is_none() {
             conn.rto_deadline_ms = Some(now_ms + conn.rto_ms);
         }
-        queued
+        true
     }
 
     /// Send new data within cwnd / peer window / pacing, then
     /// FIN when queued and drained.
     fn emit(&mut self, id: ConnId, now_ms: u64) {
         loop {
-            // Output queue full (egress stalled): keep the
-            // data unsent instead of advancing tx_sent
-            // into packets that would drop at the queue;
-            // poll re-runs emit once the queue drains.
-            if self.out_bytes >= self.output_capacity_bytes() {
-                return;
-            }
             let Some(conn) = self.conns.get(&id) else {
                 return;
             };
@@ -1769,6 +1790,10 @@ impl TcpEngine {
                 return;
             }
             let unsent = conn.tx.len() - conn.tx_sent;
+            if self.out_bytes >= self.output_capacity_bytes() {
+                self.retry_emit |= unsent > 0 || (conn.fin_queued && !conn.fin_sent);
+                return;
+            }
             if unsent == 0 {
                 if conn.pacing_deadline_ms.is_some() {
                     self.conns.get_mut(&id).unwrap().pacing_deadline_ms = None;
@@ -1836,7 +1861,7 @@ impl TcpEngine {
                 break;
             }
             let conn = self.conns.get(&id).unwrap();
-            let mut len = unsent.min(room).min(conn.mss);
+            let len = unsent.min(room).min(conn.mss);
             // Nagle: hold a small tail while data is unacked.
             if conn.nagle && len < conn.mss && conn.flight() > 0 && unsent < conn.mss {
                 break;
@@ -1845,14 +1870,15 @@ impl TcpEngine {
                 break;
             }
             let start = conn.tx_sent;
-            let mss = conn.mss;
+            if !self.emit_segment(id, start, len, now_ms, false) {
+                self.retry_emit = true;
+                return;
+            }
             let conn = self.conns.get_mut(&id).unwrap();
             conn.tx_sent += len;
             if pacing_rate.is_some() {
                 conn.cong.pacing_tokens -= len as f64;
             }
-            len = len.min(mss);
-            self.emit_segment(id, start, len, now_ms, false);
         }
         // FIN after all data is sent.
         let conn = self.conns.get(&id).unwrap();
@@ -1866,14 +1892,13 @@ impl TcpEngine {
             }
             let opts = self.sack_options(conn);
             let packet = self.build_packet(conn, seq, ack, flags, &opts, &[], 0, now_ms);
-            if !packet.is_empty() {
-                self.push_out(packet);
+            if !self.push_out(packet) {
+                self.retry_emit = true;
+                return;
             }
             let conn = self.conns.get_mut(&id).unwrap();
             conn.fin_sent = true;
-            conn.ack_pending = 0;
-            conn.ack_deadline_ms = None;
-            conn.force_ack = false;
+            conn.ack_enqueued(&mut self.stats);
             conn.last_send_ms = now_ms;
             conn.rto_deadline_ms = Some(now_ms + conn.rto_ms);
             conn.state = match conn.state {
@@ -1914,37 +1939,49 @@ impl TcpEngine {
 
     /// Read contiguous received data as standalone payload vectors.
     pub fn read_chunks(&mut self, id: ConnId, max_bytes: usize, now_ms: u64) -> Vec<Vec<u8>> {
-        self.drain_chunks(id, max_bytes, now_ms, TcpReadChunk::into_vec)
+        self.drain_chunks(id, max_bytes, usize::MAX, now_ms, TcpReadChunk::into_vec)
     }
 
-    /// Forward complete chunks as payload views. A read that splits a
-    /// chunk still copies both pieces to keep their lifetimes independent.
+    /// Forward complete chunks as payload views. Split reads own
+    /// their prefix and retain a bounded view of the remaining bytes.
     pub fn read_payloads(
         &mut self,
         id: ConnId,
         max_bytes: usize,
         now_ms: u64,
     ) -> Vec<TcpReadChunk> {
-        self.drain_chunks(id, max_bytes, now_ms, std::convert::identity)
+        self.read_payload_batch(id, max_bytes, usize::MAX, now_ms)
+    }
+
+    /// Transfer only what fits in a reserved bridge message. Bound
+    /// metadata for tiny segments independently of the byte budget.
+    pub fn read_payload_batch(
+        &mut self,
+        id: ConnId,
+        max_bytes: usize,
+        max_chunks: usize,
+        now_ms: u64,
+    ) -> Vec<TcpReadChunk> {
+        self.drain_chunks(id, max_bytes, max_chunks, now_ms, std::convert::identity)
     }
 
     fn drain_chunks<T>(
         &mut self,
         id: ConnId,
         max_bytes: usize,
+        max_chunks: usize,
         now_ms: u64,
         convert: impl Fn(TcpReadChunk) -> T,
     ) -> Vec<T> {
         let mut out = Vec::new();
         let mut total = 0usize;
-        let mut window_update = false;
         let params = self.params;
         let pressure = self.pressure;
         {
             let Some(conn) = self.conns.get_mut(&id) else {
                 return out;
             };
-            while total < max_bytes {
+            while total < max_bytes && out.len() < max_chunks {
                 let Some(chunk) = conn.rx_ready.pop_front() else {
                     break;
                 };
@@ -1954,9 +1991,17 @@ impl TcpEngine {
                 } else {
                     let take = max_bytes - total;
                     out.push(convert(chunk[..take].to_vec().into()));
-                    conn.rx_ready.push_front(chunk[take..].to_vec().into());
+                    // Avoid copying the entire remaining out-of-order
+                    // run at each 64 KiB cut. Reuse only within the same
+                    // 1/8 retention bound as a newly received packet.
+                    let rest = chunk.start + take..chunk.storage.len();
+                    conn.rx_ready
+                        .push_front(TcpReadChunk::from_packet(Cow::Owned(chunk.storage), rest));
                     total += take;
                 }
+            }
+            if total == 0 {
+                return out;
             }
             conn.rx_ready_len -= total;
             conn.rx_consumed += total as i64;
@@ -1987,17 +2032,29 @@ impl TcpEngine {
             }
             // Publish a larger edge (never shrink the edge).
             let edge = conn.rx_consumed + conn.receive_capacity as i64;
-            let threshold = (conn.mss as i64).min(conn.receive_capacity as i64 / 2);
-            if edge > conn.published_edge
-                && (conn.advertised_window() == 0 || edge - conn.published_edge >= threshold)
-            {
-                conn.published_edge = edge;
-                conn.force_ack = true;
-                window_update = true;
+            let unit = conn.window_unit();
+            let window = conn.advertised_window();
+            // A scaled field can encode zero with 1..127 bytes
+            // remaining. Reopen as soon as a whole unit fits.
+            let reopen = window < unit && edge - conn.rcv_nxt >= unit as i64;
+            let mut threshold = (conn.mss as i64).min(conn.receive_capacity as i64 / 2);
+            let ample = window > conn.receive_capacity / 2;
+            if self.burst_acks && conn.ack_pending == 0 && ample {
+                // Only standalone credit on a roomy window uses this
+                // higher threshold, never the cumulative data ACK.
+                threshold = threshold.max((conn.receive_capacity / 4).min(256 * 1024) as i64);
             }
-        }
-        if window_update {
-            self.stats.window_update_acks += 1;
+            if edge > conn.published_edge && (reopen || edge - conn.published_edge >= threshold) {
+                conn.published_edge = edge;
+                conn.window_update_pending = true;
+                if !self.burst_acks || reopen {
+                    conn.force_ack = true;
+                } else if !ample || conn.ack_deadline_ms.is_none() {
+                    // Up to four bridge drains can share this poll.
+                    // Keep an existing data deadline on a roomy window.
+                    conn.schedule_ack(now_ms);
+                }
+            }
         }
         // A queued data segment advertises the reopened
         // window itself; pure window-update ACK only when
@@ -2109,8 +2166,14 @@ impl TcpEngine {
 
     /// Earliest timer deadline, for the caller's sleep.
     pub fn next_deadline_ms(&self) -> Option<u64> {
+        // The last drain can leave no in-flight bytes and hence no
+        // RTO to wake a rejected data/FIN write. Retry once empty.
+        if self.retry_emit && self.out.is_empty() {
+            return Some(0);
+        }
         self.conns
             .values()
+            .filter(|c| c.state != TcpState::Closed)
             .flat_map(|c| {
                 [
                     c.syn_deadline_ms,
@@ -2124,7 +2187,10 @@ impl TcpEngine {
                     c.persist_deadline_ms.filter(|_| c.tx.len() > c.tx_sent),
                     c.keepalive_deadline_ms,
                     c.rack_deadline_ms,
-                    c.pacing_deadline_ms,
+                    // A full output queue is woken by its consumer.
+                    // A past pacing deadline cannot create space.
+                    c.pacing_deadline_ms
+                        .filter(|_| self.out_bytes < self.output_capacity_bytes()),
                     Self::tlp_deadline_ms(c),
                 ]
             })
@@ -2135,6 +2201,7 @@ impl TcpEngine {
     /// Drive timers: SYN/SYN-ACK retransmit, RTO, delayed
     /// ACK, persist probe, TLP, keepalive, state expiry.
     pub fn poll(&mut self, now_ms: u64) {
+        self.retry_emit = false;
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
         for id in ids {
             let Some(conn) = self.conns.get(&id) else {
@@ -2142,6 +2209,7 @@ impl TcpEngine {
             };
             // State expiry.
             match conn.state {
+                TcpState::Closed => continue,
                 TcpState::TimeWait
                     if now_ms.saturating_sub(conn.state_since_ms) >= TIME_WAIT_MS =>
                 {
@@ -2283,11 +2351,13 @@ impl TcpEngine {
             if let Some(deadline) = conn.persist_deadline_ms {
                 if now_ms >= deadline && conn.tx.len() > conn.tx_sent {
                     let start = conn.tx_sent;
+                    let queued = self.emit_segment(id, start, 1, now_ms, false);
                     let conn = self.conns.get_mut(&id).unwrap();
-                    conn.tx_sent += 1;
-                    conn.persist_backoff_ms = (conn.persist_backoff_ms * 2).min(RTO_MAX_MS);
+                    if queued {
+                        conn.tx_sent += 1;
+                        conn.persist_backoff_ms = (conn.persist_backoff_ms * 2).min(RTO_MAX_MS);
+                    }
                     conn.persist_deadline_ms = Some(now_ms + conn.persist_backoff_ms);
-                    self.emit_segment(id, start, 1, now_ms, false);
                     continue;
                 }
             }
@@ -2443,7 +2513,19 @@ mod tests {
 
     /// Handshake; returns (engine, id, server_isn).
     fn established() -> (TcpEngine, ConnId, u32) {
-        let mut e = engine();
+        establish(engine())
+    }
+
+    fn tun_established() -> (TcpEngine, ConnId, u32) {
+        let mut e = TcpEngine::new(TcpEngineConfig {
+            profile: BufferProfile::Android,
+            ..Default::default()
+        });
+        e.enable_burst_acks();
+        establish(e)
+    }
+
+    fn establish(mut e: TcpEngine) -> (TcpEngine, ConnId, u32) {
         let syn = client_packet(
             1000,
             0,
@@ -2674,6 +2756,281 @@ mod tests {
         let ack = client_packet(1006, isn + 1 + 2896, FLAG_ACK, 65535, &[], &[], 0);
         e.input(&ack, 70);
         assert!(e.cwnd_bytes(id) > before, "slow start growth");
+    }
+
+    #[test]
+    fn tun_burst_combines_ack_and_drain_without_delaying_tail() {
+        let (mut e, id, isn) = tun_established();
+        for i in 0..32 {
+            e.input_owned(
+                client_packet(
+                    1001 + i * 1448,
+                    isn.wrapping_add(1),
+                    FLAG_ACK,
+                    65535,
+                    &[],
+                    &[7; 1448],
+                    0,
+                ),
+                20,
+            );
+        }
+        assert_eq!(e.output_len(), 0);
+        assert_eq!(e.next_deadline_ms(), Some(20));
+        let chunks = e.read_payload_batch(id, 65536, 32, 20);
+        assert_eq!(chunks.len(), 32);
+        e.poll(20);
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        let ack = parse_segment(&out[0]).unwrap();
+        assert_eq!(ack.ack, 1001 + 32 * 1448);
+        assert!(ack.window >= 512);
+        assert_eq!(e.next_deadline_ms(), None);
+        assert_eq!(e.stats().acks_sent, 1);
+        e.input(
+            &client_packet(
+                1001 + 32 * 1448,
+                isn.wrapping_add(1),
+                FLAG_ACK,
+                65535,
+                &[],
+                b"x",
+                0,
+            ),
+            21,
+        );
+        e.poll(21);
+        assert_eq!(e.take_output().len(), 1);
+    }
+
+    #[test]
+    fn tun_burst_preserves_sack_and_retries_full_output() {
+        let (mut e, id, isn) = tun_established();
+        for i in 1..=3 {
+            e.input(
+                &client_packet(
+                    1001 + i * 100,
+                    isn.wrapping_add(1),
+                    FLAG_ACK,
+                    65535,
+                    &[],
+                    &[7; 100],
+                    0,
+                ),
+                20,
+            );
+            let out = e.take_output();
+            assert_eq!(out.len(), 1);
+            let seg = parse_segment(&out[0]).unwrap();
+            assert_eq!(seg.ack, 1001);
+            assert_eq!(seg.sack_blocks, vec![(1101, 1101 + i * 100)]);
+        }
+        assert_eq!(e.conns[&id].rx_ooo_len, 300);
+        assert!(e.push_out(vec![0; e.output_capacity_bytes()]));
+        e.input(
+            &client_packet(
+                1001,
+                isn.wrapping_add(1),
+                FLAG_ACK,
+                65535,
+                &[],
+                &[9; 100],
+                0,
+            ),
+            21,
+        );
+        assert_eq!(e.stats().out_dropped, 1);
+        e.take_output();
+        assert_eq!(e.next_deadline_ms(), Some(21 + DELAYED_ACK_MS));
+        e.poll(21 + DELAYED_ACK_MS);
+        let out = e.take_output();
+        assert_eq!(parse_segment(&out[0]).unwrap().ack, 1401);
+        assert_eq!(e.read(id, 400, 50), [vec![9; 100], vec![7; 300]].concat());
+    }
+
+    #[test]
+    fn tun_scaled_zero_reopens_only_with_consumed_credit() {
+        let (mut e, id, isn) = tun_established();
+        e.conns.get_mut(&id).unwrap().published_edge = 65536;
+        e.input(
+            &client_packet(
+                1001,
+                isn.wrapping_add(1),
+                FLAG_ACK,
+                65535,
+                &[],
+                &[2; 65500 - 40],
+                0,
+            ),
+            20,
+        );
+        let out = e.take_output();
+        assert_eq!(parse_segment(&out[0]).unwrap().window, 0);
+        assert!(e.read_payload_batch(id, 1024, 0, 20).is_empty());
+        assert_eq!(e.conns[&id].rx_consumed, 0);
+        assert_eq!(e.stats().zero_window_acks, 1);
+        // 76 raw bytes remained. 51 more still round to zero.
+        assert_eq!(e.read_payload_batch(id, 51, 1, 21)[0].len(), 51);
+        assert!(e.take_output().is_empty());
+        assert_eq!(e.read_payload_batch(id, 1, 1, 22)[0].len(), 1);
+        let out = e.take_output();
+        assert_eq!(parse_segment(&out[0]).unwrap().window, 1);
+        assert_eq!(e.conns[&id].rx_consumed, 52);
+        assert_eq!(e.stats().window_update_acks, 1);
+    }
+
+    #[test]
+    fn tun_four_drains_publish_one_final_window_and_keep_tail_deadline() {
+        let (mut e, id, isn) = tun_established();
+        e.set_read_buffer(id, 1 << 20);
+        let mut seq = 1001;
+        let ack = isn.wrapping_add(1);
+        for _ in 0..8 {
+            e.input_owned(
+                client_packet(seq, ack, FLAG_ACK, 65535, &[], &[7; 32768], 0),
+                20,
+            );
+            seq += 32768;
+        }
+        for _ in 0..4 {
+            assert_eq!(e.read_payload_batch(id, 65536, 64, 20).len(), 2);
+            assert_eq!(e.output_len(), 0);
+        }
+        e.poll(20);
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        let seg = parse_segment(&out[0]).unwrap();
+        assert_eq!(seg.ack, seq);
+        assert_eq!(seg.window as u64 * 128, e.receive_capacity(id));
+        assert_eq!(e.stats().window_update_acks, 1);
+        // Once past startup, a second small packet cannot extend
+        // the deadline of the first, even when both are drained.
+        for now in [21, 39] {
+            e.input(&client_packet(seq, ack, FLAG_ACK, 65535, &[], b"x", 0), now);
+            seq += 1;
+            assert_eq!(e.read(id, 1, now), b"x");
+            assert_eq!(e.next_deadline_ms(), Some(21 + DELAYED_ACK_MS));
+        }
+        e.poll(21 + DELAYED_ACK_MS - 1);
+        assert!(e.take_output().is_empty());
+        e.poll(21 + DELAYED_ACK_MS);
+        assert_eq!(parse_segment(&e.take_output()[0]).unwrap().ack, seq);
+        // A blocked bridge must not suppress a due cumulative ACK.
+        e.input(
+            &client_packet(seq, ack, FLAG_ACK, 65535, &[], &[8; 2896], 0),
+            50,
+        );
+        assert_eq!(e.next_deadline_ms(), Some(50));
+        e.poll(50);
+        assert_eq!(parse_segment(&e.take_output()[0]).unwrap().ack, seq + 2896);
+        assert_eq!(e.read_ready_len(id), 2896);
+    }
+
+    #[test]
+    fn tun_window_only_credit_accumulates_without_delaying_data_ack() {
+        let (mut e, id, isn) = tun_established();
+        e.set_read_buffer(id, 256 * 1024);
+        for i in 0..4 {
+            e.input_owned(
+                client_packet(
+                    1001 + i * 16384,
+                    isn.wrapping_add(1),
+                    FLAG_ACK,
+                    65535,
+                    &[],
+                    &[3; 16384],
+                    0,
+                ),
+                20,
+            );
+        }
+        // The bridge was full when the original data ACK went out.
+        e.poll(20);
+        let initial = e.take_output();
+        assert_eq!(initial.len(), 1);
+        let ack = parse_segment(&initial[0]).unwrap();
+        assert_eq!(ack.ack, 1001 + 65536);
+        assert_eq!(ack.window as usize * 128, 192 * 1024);
+        for now in 21..=24 {
+            assert_eq!(e.read_payload_batch(id, 16384, 1, now)[0].len(), 16384);
+            e.poll(now);
+            if now < 24 {
+                assert_eq!(e.output_len(), 0);
+            }
+        }
+        let updates = e.take_output();
+        assert_eq!(updates.len(), 1);
+        let update = parse_segment(&updates[0]).unwrap();
+        assert_eq!(update.ack, ack.ack);
+        assert_eq!(update.window as usize * 128, 256 * 1024);
+        assert_eq!(e.stats().window_update_acks, 1);
+        assert_eq!(e.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn tun_rejected_piggyback_keeps_sequence_and_ack_until_retry() {
+        for fin in [false, true] {
+            let (mut e, id, isn) = tun_established();
+            e.input(
+                &client_packet(1001, isn.wrapping_add(1), FLAG_ACK, 65535, &[], b"x", 0),
+                21,
+            );
+            // A nonempty queue with room for one byte cannot fit
+            // even a header. No successful send, no RTO or ACK commit.
+            assert!(e.push_out(vec![0; e.output_capacity_bytes() - 1]));
+            if fin {
+                e.close_write(id, 21);
+            } else {
+                assert_eq!(e.write(id, b"reply", 21), 5);
+            }
+            let c = &e.conns[&id];
+            assert_eq!(c.tx_sent, 0);
+            assert!(!c.fin_sent);
+            assert_eq!(c.ack_pending, 1);
+            assert_eq!(c.rto_deadline_ms, None);
+            assert_eq!(e.take_output().len(), 1);
+            assert_eq!(e.next_deadline_ms(), Some(0));
+            e.poll(22);
+            let out = e.take_output();
+            assert_eq!(out.len(), 1);
+            let seg = parse_segment(&out[0]).unwrap();
+            assert_eq!(seg.ack, 1002);
+            assert_eq!(seg.flags & FLAG_FIN != 0, fin);
+            assert_eq!(seg.payload_len(), if fin { 0 } else { 5 });
+            assert_eq!(e.conns[&id].ack_deadline_ms, None);
+            assert_eq!(e.stats().acks_sent, 0);
+        }
+    }
+
+    #[test]
+    fn tun_chunk_limit_retains_fin_and_order_through_split_reads() {
+        let (mut e, id, isn) = tun_established();
+        let ack = isn.wrapping_add(1);
+        for i in 0..65u8 {
+            let flags = if i == 64 {
+                FLAG_ACK | FLAG_FIN
+            } else {
+                FLAG_ACK
+            };
+            e.input_owned(
+                client_packet(1001 + u32::from(i), ack, flags, 65535, &[], &[i], 0),
+                20,
+            );
+        }
+        let chunks = e.read_payload_batch(id, 65536, 64, 20);
+        assert_eq!(chunks.len(), 64);
+        assert!(chunks
+            .iter()
+            .enumerate()
+            .all(|(i, chunk)| **chunk == [i as u8]));
+        assert_eq!(e.read_ready_len(id), 1);
+        assert!(!e.peer_eof(id));
+        assert_eq!(e.read(id, 1, 21), [64]);
+        assert!(e.peer_eof(id));
+        assert_eq!(e.conns[&id].rx_consumed, 65);
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        assert_eq!(parse_segment(&out[0]).unwrap().ack, 1067);
     }
 
     #[test]

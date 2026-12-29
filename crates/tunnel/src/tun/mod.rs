@@ -197,6 +197,20 @@ pub struct TunStats {
     pub tcp_dropped_capacity: u64,
     /// Half-open flows evicted/expired to admit new SYNs.
     pub tcp_evicted: u64,
+    /// Pure ACKs enqueued by the TCP engines, before host IO.
+    pub tcp_acks_sent: u64,
+    /// Subset of pure ACKs with a zero window on the wire.
+    pub tcp_zero_window_acks: u64,
+    /// ACKs carrying new drain credit, including piggybacks.
+    pub tcp_window_update_acks: u64,
+    /// Packets rejected by the engine byte cap, including retries.
+    pub tcp_output_rejected: u64,
+    /// Nonempty batches handed to the upstream writers.
+    pub tcp_upload_batches: u64,
+    /// Payload bytes in those batches, before upstream writes.
+    pub tcp_upload_bytes: u64,
+    /// Data reservations that found a full per-flow bridge channel.
+    pub tcp_upload_full: u64,
     pub udp_dropped: u64,
     /// Packets dropped at the per-inbound UDP dispatch gate
     /// (256 in flight + engine-global 1024).
@@ -248,6 +262,13 @@ pub(crate) struct StatsInner {
     tcp_rejected: AtomicU64,
     tcp_dropped_capacity: AtomicU64,
     tcp_evicted: AtomicU64,
+    tcp_acks_sent: AtomicU64,
+    tcp_zero_window_acks: AtomicU64,
+    tcp_window_update_acks: AtomicU64,
+    tcp_output_rejected: AtomicU64,
+    tcp_upload_batches: AtomicU64,
+    tcp_upload_bytes: AtomicU64,
+    tcp_upload_full: AtomicU64,
     udp_dropped: AtomicU64,
     /// Per-inbound UDP dispatch gate (runtime::UdpGate):
     /// bounds per-packet spawn concurrency for DNS hijack
@@ -276,6 +297,43 @@ impl StatsInner {
             .clone()
     }
 
+    fn merge_tcp(
+        &self,
+        last: &mut netstack::tcp_engine::TcpEngineStats,
+        current: netstack::tcp_engine::TcpEngineStats,
+    ) {
+        // Each queue owns one engine for its lifetime. Avoid atomic
+        // writes for unchanged counters on every idle service pass.
+        for (counter, delta) in [
+            (
+                &self.tcp_dropped_capacity,
+                current.syn_dropped_capacity - last.syn_dropped_capacity,
+            ),
+            (
+                &self.tcp_evicted,
+                current.flows_evicted - last.flows_evicted,
+            ),
+            (&self.tcp_acks_sent, current.acks_sent - last.acks_sent),
+            (
+                &self.tcp_zero_window_acks,
+                current.zero_window_acks - last.zero_window_acks,
+            ),
+            (
+                &self.tcp_window_update_acks,
+                current.window_update_acks - last.window_update_acks,
+            ),
+            (
+                &self.tcp_output_rejected,
+                current.out_dropped - last.out_dropped,
+            ),
+        ] {
+            if delta != 0 {
+                counter.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+        *last = current;
+    }
+
     fn snapshot(&self) -> TunStats {
         let (dispatcher, dispatcher_udp_sessions, dispatcher_udp_state_estimate) = self
             .dispatcher
@@ -299,6 +357,13 @@ impl StatsInner {
             tcp_rejected: self.tcp_rejected.load(Ordering::Relaxed) + dispatcher.rejected_tcp,
             tcp_dropped_capacity: self.tcp_dropped_capacity.load(Ordering::Relaxed),
             tcp_evicted: self.tcp_evicted.load(Ordering::Relaxed),
+            tcp_acks_sent: self.tcp_acks_sent.load(Ordering::Relaxed),
+            tcp_zero_window_acks: self.tcp_zero_window_acks.load(Ordering::Relaxed),
+            tcp_window_update_acks: self.tcp_window_update_acks.load(Ordering::Relaxed),
+            tcp_output_rejected: self.tcp_output_rejected.load(Ordering::Relaxed),
+            tcp_upload_batches: self.tcp_upload_batches.load(Ordering::Relaxed),
+            tcp_upload_bytes: self.tcp_upload_bytes.load(Ordering::Relaxed),
+            tcp_upload_full: self.tcp_upload_full.load(Ordering::Relaxed),
             udp_dropped: self.udp_dropped.load(Ordering::Relaxed),
             udp_gate_dropped: self.udp_gate.get().map(|gate| gate.dropped()).unwrap_or(0),
             udp_forwarded: self.udp_forwarded.load(Ordering::Relaxed),
@@ -364,10 +429,70 @@ enum FlowMsg {
     Abort,
 }
 
+// Bound both tiny-packet metadata and payload. A full upload
+// channel backpressures this flow inside its TCP receive window.
+const UPLOAD_BATCH_BYTES: usize = 64 * 1024;
+const UPLOAD_BATCH_CHUNKS: usize = 64;
+const UPLOAD_SLOTS: usize = 4;
+type UploadBatch = Vec<TcpReadChunk>;
+
+/// Only transfer bytes for which the bridge has granted a slot.
+/// A zero-length message is reserved for EOF, after the last byte.
+fn queue_upload(
+    engine: &mut TcpEngine,
+    conn: ConnId,
+    tx: &mpsc::Sender<UploadBatch>,
+    budget: &mut TurnBudget,
+    now_ms: u64,
+    stats: &StatsInner,
+) -> bool {
+    // Cap the work even when the writer releases slots concurrently.
+    for _ in 0..UPLOAD_SLOTS {
+        if engine.read_ready_len(conn) == 0 || budget.exhausted() {
+            break;
+        }
+        let slot = match tx.try_reserve() {
+            Ok(slot) => slot,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                stats.tcp_upload_full.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        };
+        let batch = engine.read_payload_batch(
+            conn,
+            UPLOAD_BATCH_BYTES.min(budget.remaining),
+            UPLOAD_BATCH_CHUNKS,
+            now_ms,
+        );
+        debug_assert!(!batch.is_empty());
+        let bytes = batch.iter().map(|chunk| chunk.len()).sum();
+        budget.charge(bytes);
+        slot.send(batch);
+        stats.tcp_upload_batches.fetch_add(1, Ordering::Relaxed);
+        stats
+            .tcp_upload_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+    engine.peer_eof(conn) && tx.try_send(Vec::new()).is_ok()
+}
+
+/// A swap pairs with the writer's post-receive swap. If a release
+/// raced ahead of arming, the second capacity read observes it.
+fn upload_ready(tx: &mpsc::Sender<UploadBatch>, space_wanted: &AtomicBool) -> bool {
+    if tx.is_closed() {
+        return false;
+    }
+    if tx.capacity() == 0 {
+        space_wanted.swap(true, Ordering::SeqCst);
+    }
+    tx.capacity() > 0
+}
+
 struct Flow {
     src: (IpAddr, u16),
     dst: (IpAddr, u16),
-    to_bridge: mpsc::Sender<TcpReadChunk>,
+    to_bridge: mpsc::Sender<UploadBatch>,
     from_bridge: mpsc::Receiver<FlowMsg>,
     /// Bridge -> engine chunks, moved as-is: the previous
     /// byte queue copied every chunk in (`extend`) and
@@ -385,8 +510,6 @@ struct Flow {
     /// (multi-queue flow hashing, batch 4).
     queue: usize,
     close_write_sent: bool,
-    /// Read chunks waiting for bridge channel room (own engine).
-    pending_read: VecDeque<TcpReadChunk>,
     created: Instant,
     /// Handshake completed; half-open flows expire after the
     /// transitory timeout.
@@ -657,17 +780,27 @@ fn drain_engine(
     stats: &Arc<StatsInner>,
 ) {
     if let Some(engine) = tcp_engine.as_mut() {
-        // Drain only what the egress channel can take; the
-        // rest stays queued in the engine for the next loop
-        // pass (pending-work keeps the loop hot). try_send
-        // into a full channel silently dropped burst tails
-        // while the engine counted them in flight — the
-        // device bulk-download stall.
-        for packet in engine.take_output_up_to(host_tx.capacity()) {
-            if host_tx.try_send(packet).is_ok() {
-                stats.packets_out.fetch_add(1, Ordering::Relaxed);
-            } else {
-                stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+        // Other senders (DNS/UDP) share this channel. A capacity
+        // snapshot alone cannot guarantee that a drained ACK fits.
+        if engine.output_len() > 0 {
+            let count = engine.output_len().min(host_tx.capacity());
+            if host_tx.is_closed() {
+                // A permanently lost receiver cannot grant capacity.
+                // Count these frames and avoid polling a closed sender.
+                let dropped = engine.take_output().len();
+                stats
+                    .egress_dropped
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+            } else if count > 0 {
+                if let Ok(slots) = host_tx.try_reserve_many(count) {
+                    let packets = engine.take_output_up_to(count);
+                    stats
+                        .packets_out
+                        .fetch_add(packets.len() as u64, Ordering::Relaxed);
+                    for (slot, packet) in slots.zip(packets) {
+                        slot.send(packet);
+                    }
+                }
             }
         }
         let _ = engine.take_events();
@@ -805,7 +938,7 @@ async fn bridge_flow(
     tag: String,
     src: (IpAddr, u16),
     dst: (IpAddr, u16),
-    from_stack: mpsc::Receiver<TcpReadChunk>,
+    from_stack: mpsc::Receiver<UploadBatch>,
     to_stack: mpsc::Sender<FlowMsg>,
     wake: Arc<tokio::sync::Notify>,
     space_wanted: Arc<AtomicBool>,
@@ -834,12 +967,12 @@ async fn bridge_flow(
 ///
 /// Half-close: upstream EOF sends `FlowMsg::Eof` (FIN to
 /// the client) but the writer keeps forwarding client data
-/// until the stack signals EOF (empty chunk) or the flow
+/// until the stack signals EOF (empty batch) or the flow
 /// is removed (channel closed); a writer error aborts the
 /// flow (RST) instead of silently dropping client data.
 async fn bridge_pump(
     upstream: common::BoxStream,
-    mut from_stack: mpsc::Receiver<TcpReadChunk>,
+    mut from_stack: mpsc::Receiver<UploadBatch>,
     to_stack: mpsc::Sender<FlowMsg>,
     wake: Arc<tokio::sync::Notify>,
     space_wanted: Arc<AtomicBool>,
@@ -849,41 +982,15 @@ async fn bridge_pump(
         let to_stack = to_stack.clone();
         let wake = wake.clone();
         runtime::spawn_scoped(async move {
-            let mut stack_eof = false;
-            while !stack_eof {
+            loop {
                 let chunk = from_stack.recv().await;
-                // Freed a channel slot: if the stack loop is
-                // asleep waiting for bridge channel space
-                // (pending_read behind a full to_bridge), wake
-                // it. The flag is only set in that state, so
-                // the common path costs one atomic swap.
-                if space_wanted.swap(false, Ordering::Relaxed) {
+                // Every released batch slot participates in the wake
+                // protocol. The stack rechecks capacity after arming.
+                if space_wanted.swap(false, Ordering::SeqCst) {
                     wake.notify_one();
                 }
                 match chunk {
-                    Some(data) if !data.is_empty() => {
-                        // Coalesce already-queued chunks into
-                        // one vectored upstream write (up to
-                        // 256 KiB) instead of copying them
-                        // into a merged buffer. Wrappers that
-                        // do not forward write_vectored fall
-                        // back to per-chunk writes via the
-                        // advance loop, still copy-free.
-                        let mut batch = vec![data];
-                        let mut batch_len = batch[0].len();
-                        while batch_len < 256 * 1024 {
-                            match from_stack.try_recv() {
-                                Ok(more) if !more.is_empty() => {
-                                    batch_len += more.len();
-                                    batch.push(more);
-                                }
-                                Ok(_) => {
-                                    stack_eof = true;
-                                    break;
-                                }
-                                Err(_) => break,
-                            }
-                        }
+                    Some(batch) if !batch.is_empty() => {
                         let mut slice_storage: Vec<std::io::IoSlice<'_>> = batch
                             .iter()
                             .map(|chunk| std::io::IoSlice::new(chunk))
@@ -904,12 +1011,16 @@ async fn bridge_pump(
                             }
                         }
                         if write_failed {
+                            // Do not let a blocked download queue keep
+                            // granting upload credit to a failed writer.
+                            drop(from_stack);
+                            wake.notify_one();
                             let _ = to_stack.send(FlowMsg::Abort).await;
                             wake.notify_one();
                             return;
                         }
                     }
-                    _ => stack_eof = true,
+                    _ => break,
                 }
             }
             let _ = upstream_write.shutdown().await;
@@ -1227,11 +1338,15 @@ async fn run_stack(
     let mut tcp_engines: Vec<Option<TcpEngine>> = (0..queue_count)
         .map(|_| {
             own_engine.then(|| {
-                TcpEngine::new(TcpEngineConfig {
+                let mut tcp = TcpEngine::new(TcpEngineConfig {
                     mtu,
                     profile,
                     ..Default::default()
-                })
+                });
+                if stack_runtime.kind == StackKind::Go {
+                    tcp.enable_burst_acks();
+                }
+                tcp
             })
         })
         .collect();
@@ -1241,11 +1356,7 @@ async fn run_stack(
     let mut fragments = FragmentCache::with_max_sets(profile_params.reassembly_entries);
     let mut last_sweep = Instant::now();
     let wake = Arc::new(tokio::sync::Notify::new());
-    // Set by the stack loop when a flow's pending_read (or
-    // EOF notice) is stuck behind a full bridge channel;
-    // the bridge writer clears it and wakes the loop when
-    // it consumes a chunk. Without this the deadline-driven
-    // sleep could park that data until an unrelated event.
+    // Shared wake: released capacity causes a fresh scan of all flows.
     let space_wanted = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     // Turn-budget round-robin cursor over own_flows keys,
@@ -1282,7 +1393,7 @@ async fn run_stack(
                     continue;
                 };
                 let Some(conn) = flow.conn else { continue };
-                let mut abort = false;
+                let mut abort = !flow.notified_eof && flow.to_bridge.is_closed();
                 // Backpressure: do not drain the bridge channel
                 // into an unbounded inbound queue while the
                 // engine transmit buffer / peer window is full.
@@ -1308,7 +1419,6 @@ async fn run_stack(
                     engine_tcp.abort(conn, now_ms);
                     if let Some(flow) = own_flows.remove(&key) {
                         flow_index.remove(&(flow.src, flow.dst));
-                        let _ = flow.to_bridge.try_send(TcpReadChunk::default());
                     }
                     continue;
                 }
@@ -1354,36 +1464,15 @@ async fn run_stack(
                     engine_tcp.close_write(conn, now_ms);
                     flow.close_write_sent = true;
                 }
-                // Engine -> bridge. Read up to 1 MiB: receive
-                // capacity autotuning doubles only when one
-                // drain reaches half the capacity, so a 256 KiB
-                // read cap froze the advertised window near
-                // 1 MiB and capped throughput at window/RTT on
-                // high-latency Wi-Fi (device iperf3: 19.7 vs
-                // 50.5 Mbps bare). Chunks move to the bridge
-                // as-is (no merged copy); the bridge coalesces
-                // queued chunks with one vectored write.
-                if flow.pending_read.is_empty() && engine_tcp.read_ready_len(conn) > 0 {
-                    let chunks = engine_tcp.read_payloads(conn, 1024 * 1024, now_ms);
-                    budget.charge(chunks.iter().map(|chunk| chunk.len()).sum());
-                    flow.pending_read.extend(chunks);
-                }
-                while let Some(chunk) = flow.pending_read.pop_front() {
-                    match flow.to_bridge.try_send(chunk) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(chunk)) => {
-                            flow.pending_read.push_front(chunk);
-                            break;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
-                    }
-                }
-                if !flow.notified_eof
-                    && engine_tcp.peer_eof(conn)
-                    && flow.pending_read.is_empty()
-                    && flow.to_bridge.try_send(TcpReadChunk::default()).is_ok()
-                {
-                    flow.notified_eof = true;
+                if !flow.notified_eof {
+                    flow.notified_eof = queue_upload(
+                        engine_tcp,
+                        conn,
+                        &flow.to_bridge,
+                        &mut budget,
+                        now_ms,
+                        &stats,
+                    );
                 }
                 let dead = engine_tcp.state(conn).is_none()
                     || engine_tcp.is_reset(conn)
@@ -1393,7 +1482,6 @@ async fn run_stack(
                     engine_tcp.forget(conn);
                     if let Some(flow) = own_flows.remove(&key) {
                         flow_index.remove(&(flow.src, flow.dst));
-                        let _ = flow.to_bridge.try_send(TcpReadChunk::default());
                     }
                 }
             }
@@ -1401,18 +1489,7 @@ async fn run_stack(
             for queue in 0..queue_count {
                 if let Some(engine_tcp) = tcp_engines[queue].as_mut() {
                     engine_tcp.poll(now_ms);
-                    // Merge engine counters into tun stats.
-                    let engine_stats = engine_tcp.stats();
-                    stats.tcp_dropped_capacity.fetch_add(
-                        engine_stats.syn_dropped_capacity
-                            - last_engine_stats[queue].syn_dropped_capacity,
-                        Ordering::Relaxed,
-                    );
-                    stats.tcp_evicted.fetch_add(
-                        engine_stats.flows_evicted - last_engine_stats[queue].flows_evicted,
-                        Ordering::Relaxed,
-                    );
-                    last_engine_stats[queue] = engine_stats;
+                    stats.merge_tcp(&mut last_engine_stats[queue], engine_tcp.stats());
                 }
                 drain_engine(&mut tcp_engines[queue], &host_txs[queue], &stats);
             }
@@ -1433,7 +1510,6 @@ async fn run_stack(
                             }
                         }
                         flow_index.remove(&(flow.src, flow.dst));
-                        let _ = flow.to_bridge.try_send(TcpReadChunk::default());
                         stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -1520,39 +1596,22 @@ async fn run_stack(
                 );
             }
         }
-        if own_flows.values().any(|flow| {
-            flow.to_bridge.capacity() == 0
-                && (!flow.pending_read.is_empty()
-                    || (!flow.notified_eof
-                        && flow
-                            .conn
-                            .map(|conn| {
-                                tcp_engines[flow.queue]
-                                    .as_ref()
-                                    .is_some_and(|engine_tcp| engine_tcp.peer_eof(conn))
-                            })
-                            .unwrap_or(false)))
-        }) {
-            space_wanted.store(true, Ordering::Relaxed);
+        // Arm before rechecking capacity. If a consumer races with
+        // this scan, either the slot is visible or Notify has a permit.
+        let mut pending = service_deferred || !judged_pending.is_empty();
+        for flow in own_flows.values() {
+            let Some(conn) = flow.conn else { continue };
+            let Some(tcp) = tcp_engines[flow.queue].as_ref() else {
+                continue;
+            };
+            pending |= flow.inbound_len > 0 && tcp.write_space(conn) > 0;
+            // The 256 KiB cap may have delayed an EOF/Abort whose
+            // notification was already consumed before this drain.
+            pending |= flow.inbound_len < 256 * 1024 && !flow.from_bridge.is_empty();
+            if !flow.notified_eof && (tcp.read_ready_len(conn) > 0 || tcp.peer_eof(conn)) {
+                pending |= upload_ready(&flow.to_bridge, &space_wanted);
+            }
         }
-        // Do not sleep while bridge data is waiting for the
-        // engine, engine data is waiting for the bridge, or
-        // budgeted work was deferred to the next turn.
-        let pending = service_deferred
-            || !judged_pending.is_empty()
-            || own_flows.values().any(|flow| {
-                (flow.inbound_len > 0
-                    && flow
-                        .conn
-                        .map(|conn| {
-                            tcp_engines[flow.queue]
-                                .as_ref()
-                                .map(|engine_tcp| engine_tcp.write_space(conn) > 0)
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false))
-                    || (!flow.pending_read.is_empty() && flow.to_bridge.capacity() > 0)
-            });
         // Engine output backpressured behind a full egress
         // channel: wait for channel capacity (reserve)
         // instead of pacing retries on a 1ms timer. One
@@ -1586,6 +1645,7 @@ async fn run_stack(
         let delay: Option<std::time::Duration> = if pending {
             Some(std::time::Duration::ZERO)
         } else {
+            let now_ms = started.elapsed().as_millis() as u64;
             let engine_delay = if own_engine {
                 tcp_engines
                     .iter()
@@ -1648,6 +1708,8 @@ async fn run_stack(
                     .ingress_batch_packets
                     .fetch_add(batch_buffers.len() as u64, Ordering::Relaxed);
                 last_ingress = Instant::now();
+                // Do not timestamp a fresh burst with the pre-sleep clock.
+                let now_ms = started.elapsed().as_millis() as u64;
                 for packet in batch_buffers.drain(..) {
                     stats.packets_in.fetch_add(1, Ordering::Relaxed);
                     handle_packet(
@@ -1676,6 +1738,7 @@ async fn run_stack(
             } => {}
             _ = async {
                 match delay {
+                    Some(delay) if delay.is_zero() => tokio::task::yield_now().await,
                     Some(delay) => tokio::time::sleep(delay).await,
                     None => std::future::pending::<()>().await,
                 }
@@ -2019,7 +2082,7 @@ fn execute_outputs(
                             // (counted in engine stats).
                             continue;
                         };
-                        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
+                        let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
                         let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(8);
                         flow_index.insert(key, queue);
                         own_flows.insert(
@@ -2037,7 +2100,6 @@ fn execute_outputs(
                                 conn: Some(conn),
                                 queue,
                                 close_write_sent: false,
-                                pending_read: VecDeque::new(),
                                 created: Instant::now(),
                                 established: false,
                             },
@@ -2660,11 +2722,128 @@ mod dns_hijack_tests {
 
 #[cfg(test)]
 mod bridge_pump_tests {
-    use super::{bridge_pump, FlowMsg, TcpReadChunk};
+    use super::{
+        bridge_pump, drain_engine, queue_upload, upload_ready, FlowMsg, StatsInner, TcpEngine,
+        TurnBudget, UploadBatch, UPLOAD_SLOTS,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn reserved_upload_space_guards_data_credit_and_eof() {
+        let mut client = TcpEngine::new(Default::default());
+        let mut server = TcpEngine::new(Default::default());
+        server.enable_burst_acks();
+        let src = ([192, 0, 2, 10].into(), 41000);
+        let dst = ([192, 0, 2, 20].into(), 443);
+        let c = client.connect(src, dst, 0).unwrap();
+        let s = server.accept_syn(&client.take_output()[0], 1).unwrap();
+        client.input_owned(server.take_output().pop().unwrap(), 2);
+        server.input_owned(client.take_output().pop().unwrap(), 3);
+        let data: Vec<_> = (0..2 * client.mss(c)).map(|i| i as u8).collect();
+        assert_eq!(client.write(c, &data, 4), data.len());
+        client.close_write(c, 4);
+        for packet in client.take_output() {
+            server.input_owned(packet, 5);
+        }
+        let (tx, mut rx) = mpsc::channel(1);
+        let wanted = AtomicBool::new(false);
+        let stats = StatsInner::default();
+        let held = tx.try_reserve().unwrap();
+        let cut = data.len() / 2 + 1;
+        let mut budget = TurnBudget::new(cut);
+        assert!(!queue_upload(&mut server, s, &tx, &mut budget, 6, &stats));
+        assert_eq!(budget.remaining, cut);
+        assert_eq!(server.read_ready_len(s), data.len());
+        assert!(!upload_ready(&tx, &wanted));
+        assert!(wanted.load(Ordering::SeqCst));
+        drop(held);
+        assert!(upload_ready(&tx, &wanted));
+        assert!(!queue_upload(&mut server, s, &tx, &mut budget, 7, &stats));
+        assert!(budget.exhausted());
+        assert_eq!(server.read_ready_len(s), data.len() - cut);
+        assert!(!server.peer_eof(s));
+        let mut actual = Vec::new();
+        for chunk in rx.try_recv().unwrap() {
+            actual.extend_from_slice(&chunk);
+        }
+        let mut budget = TurnBudget::new(data.len());
+        assert!(!queue_upload(&mut server, s, &tx, &mut budget, 8, &stats));
+        assert!(server.peer_eof(s));
+        for chunk in rx.try_recv().unwrap() {
+            actual.extend_from_slice(&chunk);
+        }
+        assert_eq!(actual, data);
+        assert!(queue_upload(&mut server, s, &tx, &mut budget, 9, &stats));
+        assert!(rx.try_recv().unwrap().is_empty());
+        let mut last = Default::default();
+        stats.merge_tcp(&mut last, server.stats());
+        stats.merge_tcp(&mut last, server.stats());
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.tcp_upload_full, 1);
+        assert_eq!(snapshot.tcp_upload_batches, 2);
+        assert_eq!(snapshot.tcp_upload_bytes, data.len() as u64);
+        assert_eq!(snapshot.tcp_acks_sent, server.stats().acks_sent);
+        assert!(snapshot.tcp_acks_sent > 0);
+        drop(rx);
+        assert!(!upload_ready(&tx, &wanted));
+    }
+
+    #[test]
+    fn reserved_host_slot_keeps_engine_output_until_capacity_returns() {
+        let mut engine = TcpEngine::new(Default::default());
+        let src = ([192, 0, 2, 10].into(), 41000);
+        let dst = ([192, 0, 2, 20].into(), 443);
+        engine.connect(src, dst, 0).unwrap();
+        let mut engine = Some(engine);
+        let stats = Arc::new(StatsInner::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        let other = tx.try_reserve().unwrap();
+        drain_engine(&mut engine, &tx, &stats);
+        assert_eq!(engine.as_ref().unwrap().output_len(), 1);
+        assert_eq!(stats.packets_out.load(Ordering::Relaxed), 0);
+        drop(other);
+        drain_engine(&mut engine, &tx, &stats);
+        assert!(!rx.try_recv().unwrap().is_empty());
+        assert_eq!(stats.packets_out.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.egress_dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(engine.as_ref().unwrap().output_bytes(), 0);
+        drop(rx);
+        engine.as_mut().unwrap().poll(2000);
+        assert!(engine.as_ref().unwrap().output_len() > 0);
+        drain_engine(&mut engine, &tx, &stats);
+        assert_eq!(engine.as_ref().unwrap().output_len(), 0);
+        assert_eq!(stats.egress_dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_vectored_writes_preserve_batch_order_before_eof() {
+        let (upstream, mut peer) = tokio::io::duplex(3);
+        let (tx, rx) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
+        let (to_stack, _from_bridge) = mpsc::channel(1);
+        let pump = tokio::spawn(bridge_pump(
+            Box::pin(upstream),
+            rx,
+            to_stack,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        tx.send(vec![b"first".to_vec().into(), b"second".to_vec().into()])
+            .await
+            .unwrap();
+        tx.send(vec![b"last".to_vec().into()]).await.unwrap();
+        tx.send(Vec::new()).await.unwrap();
+        let mut data = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(data, b"firstsecondlast");
+        pump.abort();
+    }
 
     /// A blocked stack -> upstream write (upstream not
     /// reading) must not stop upstream -> stack delivery.
@@ -2673,7 +2852,7 @@ mod bridge_pump_tests {
     #[tokio::test]
     async fn blocked_upstream_write_does_not_block_upstream_read() {
         let (upstream, mut peer) = tokio::io::duplex(1024);
-        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
+        let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
         let wake = Arc::new(tokio::sync::Notify::new());
         let pump = tokio::spawn(bridge_pump(
@@ -2685,7 +2864,10 @@ mod bridge_pump_tests {
         ));
         // 64 KiB into a 1 KiB duplex nobody drains: the
         // writer task blocks inside write_all.
-        to_bridge.send(vec![0xAB; 64 * 1024].into()).await.unwrap();
+        to_bridge
+            .send(vec![vec![0xAB; 64 * 1024].into()])
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         peer.write_all(b"hello").await.unwrap();
         let msg = tokio::time::timeout(Duration::from_secs(2), from_bridge.recv())
@@ -2705,7 +2887,7 @@ mod bridge_pump_tests {
     #[tokio::test]
     async fn blocked_stack_send_does_not_block_stack_forwarding() {
         let (upstream, mut peer) = tokio::io::duplex(64 * 1024);
-        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
+        let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         // Capacity 1: first upstream chunk fills it, the
         // second blocks the reader task on send.
         let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(1);
@@ -2729,7 +2911,7 @@ mod bridge_pump_tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         // Reader is now blocked sending "second"; the
         // writer direction must still forward.
-        to_bridge.send(b"ping".to_vec().into()).await.unwrap();
+        to_bridge.send(vec![b"ping".to_vec().into()]).await.unwrap();
         let mut buf = [0u8; 4];
         tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut buf))
             .await
@@ -2740,13 +2922,13 @@ mod bridge_pump_tests {
     }
 
     /// When the stack loop marks bridge channel space as
-    /// wanted (pending_read behind a full channel, loop
+    /// wanted (received data behind a full channel, loop
     /// asleep with no deadline), the writer consuming a
     /// chunk must wake it.
     #[tokio::test]
     async fn writer_consumption_wakes_space_wanted_stack() {
         let (upstream, _peer) = tokio::io::duplex(64 * 1024);
-        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
+        let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         let (to_stack, _from_bridge) = mpsc::channel::<FlowMsg>(8);
         let wake = Arc::new(tokio::sync::Notify::new());
         let space_wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2757,7 +2939,7 @@ mod bridge_pump_tests {
             wake.clone(),
             space_wanted.clone(),
         ));
-        to_bridge.send(b"data".to_vec().into()).await.unwrap();
+        to_bridge.send(vec![b"data".to_vec().into()]).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), wake.notified())
             .await
             .expect("writer woke the stack loop");
@@ -2774,7 +2956,7 @@ mod bridge_pump_tests {
     #[tokio::test]
     async fn upstream_eof_half_close_keeps_writer_alive() {
         let (upstream, mut peer) = tokio::io::duplex(64 * 1024);
-        let (to_bridge, from_stack) = mpsc::channel::<TcpReadChunk>(64);
+        let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
         let wake = Arc::new(tokio::sync::Notify::new());
         let pump = tokio::spawn(bridge_pump(
@@ -2791,7 +2973,7 @@ mod bridge_pump_tests {
             .expect("channel open");
         assert!(matches!(msg, FlowMsg::Eof));
         // Client data still flows upstream after the FIN.
-        to_bridge.send(b"late".to_vec().into()).await.unwrap();
+        to_bridge.send(vec![b"late".to_vec().into()]).await.unwrap();
         let mut buf = [0u8; 4];
         tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut buf))
             .await
@@ -2800,7 +2982,7 @@ mod bridge_pump_tests {
         assert_eq!(&buf, b"late");
         // Stack EOF ends the writer (upstream write shutdown
         // is observed as EOF by the peer).
-        to_bridge.send(TcpReadChunk::default()).await.unwrap();
+        to_bridge.send(Vec::new()).await.unwrap();
         let mut byte = [0u8; 1];
         let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte))
             .await

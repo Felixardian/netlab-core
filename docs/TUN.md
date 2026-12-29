@@ -10,7 +10,8 @@ Reference: official sing-box `option/tun.go`,
 `flow.go`, `flow_dispatch.go`, `flow_nat.go`, `flow_reject.go`,
 `flow_dns.go`, `flow_parse.go`, `flow_fragment.go`,
 `nfqueue_linux.go`, `stack_go_profile.go`,
-`stack_go_tcp_input.go`, `tun_offload.go`,
+`stack_go_tcp_input.go`, `stack_go_conn.go`, `stack_go_engine.go`,
+`tun_offload.go`,
 `tun_offload_linux.go`, `tun_linux_flags.go`,
 `stack_go_io_linux.go`, `stack_go_ring.go`,
 `stack_go_memory.go`, `stack.go`, `stack_system.go`,
@@ -63,11 +64,12 @@ oom-killer memory-pressure callback) and
   FakeIP/override destinations resolve for DNAT.
   Loadbalance peek/commit
   is approximated by one pick + handoff.
-- Stack: own TCP engine (`crates/transport/src/tcp_engine.rs`,
+- Stack: own TCP engine (`crates/netstack/src/tcp_engine/mod.rs`,
   batch 2) behind the dispatcher — SYN flow table,
   state machine, SACK scoreboard + fast retransmit,
   RTO (initial 1s, floor 300ms, max 60s, Karn + TS echo),
-  delayed ACK 25ms / ack threshold min(2*MSS, cap/2),
+  delayed ACK 25ms, data threshold min(2*MSS, cap/2)
+  (TUN burst scheduling below),
   cubic default with reno/BBR selection
   (`CongestionControl::parse`, "" = cubic, IW10),
   timestamps + PAWS, window scaling (local shift 7),
@@ -252,6 +254,47 @@ oom-killer memory-pressure callback) and
     handleLoopbackHairpin / system+gVisor rewrite).
     Checksums are fixed on rewrite (go hairpin leaves
     them to the write path).
+
+### TCP uploads through TUN
+
+- Only the default and `go` TUN stacks opt into burst ACKs. They
+  process a bounded set of already available packets, service the
+  bridge, and poll each engine. Ordinary cumulative ACKs due this
+  turn can include the final drain credit or ride on outgoing data.
+  No wait to fill a batch. While the contiguous receive offset is
+  below 256 KiB, even a short segment is due this turn. Afterwards
+  the data threshold above or the earliest 25 ms deadline applies.
+  Recovery, FIN, negotiated CE and a window rounding down to zero
+  can still force an immediate ACK. A whole window unit of renewed
+  credit reopens a zero window immediately (128 bytes with shift 7).
+- The data ACK threshold stays unchanged across loads. The
+  busy multi-flow heuristic from sing-tun is omitted to avoid
+  delaying small congestion windows. With more than half the window
+  free and no pending data ACK, the standalone credit threshold is
+  max(usual update threshold, min(capacity/4, 256 KiB)). This
+  avoids a second ACK for small drains after a previous ACK.
+- The own-engine bridge reserves space before reading. A flow queues
+  at most four batches of 64 KiB and 64 chunks each, plus one batch
+  being written. These are payload bounds, excluding packet headers,
+  allocator overhead, engine buffers and any upstream buffering.
+  An empty batch signals EOF after all readable bytes are handed off.
+  A full queue keeps unread payload in the receive window. The writer
+  wakes a waiting stack when it consumes a batch.
+- A rejected engine enqueue leaves ACK state pending. Pure ACKs retry
+  on a timer. New data and FIN consume sequence space only on success.
+  TCP output reserves host channel slots before draining. For borrowed
+  host fds a single bounded writer channel replaces the forwarding
+  queue. One of its 1024 slots is reserved for shutdown. The kernel
+  write is still one frame per call with the existing frame-drop
+  policy. Channel admission cannot confirm device delivery.
+- `TunHandle::stats()` reports aggregate pure and zero-window ACKs,
+  window updates (including piggybacks), engine queue rejections,
+  upload batches, handed-off bytes and full data reservations.
+  These counters overlap and should be compared as deltas. No
+  payload, addresses or per-flow identifiers are exported.
+
+### Packet IO and scheduling
+
 - Packet IO (batch 4, `crates/net/src/packet_io.rs`):
   ingress drains in profile `readBatch` batches, one
   TCP engine per device

@@ -162,6 +162,16 @@ pub(crate) fn insert_range(ranges: &mut Vec<(i64, i64)>, new: (i64, i64)) -> usi
 }
 
 pub(crate) fn insert_ooo(conn: &mut Conn, start: i64, data: &[u8]) {
+    // Loss in a device burst often leaves a long consecutive tail
+    // beyond the first gap. Extend it amortized-linearly. Overlaps
+    // and gap bridging still use the general merge below.
+    if let Some(mut tail) = conn.rx_ooo.last_entry() {
+        if *tail.key() + tail.get().len() as i64 == start {
+            tail.get_mut().extend_from_slice(data);
+            conn.rx_ooo_len += data.len();
+            return;
+        }
+    }
     // Merge with overlapping/adjacent buffered ranges.
     let mut start = start;
     let mut end = start + data.len() as i64;
