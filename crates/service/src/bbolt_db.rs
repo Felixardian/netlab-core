@@ -138,14 +138,15 @@ fn read_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result
     }
 }
 
-fn read_exact_at(file: &std::fs::File, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+fn read_exact_at(file: &std::fs::File, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     let mut filled = 0;
     while filled < len {
         match read_at(file, offset + filled as u64, &mut buf[filled..]) {
-            Ok(0) => return Err("unexpected end of file".into()),
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => filled += n,
-            Err(e) => return Err(e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
     Ok(buf)
@@ -224,9 +225,10 @@ impl Drop for Mmap {
     }
 }
 
+#[derive(Clone)]
 enum Source {
     #[cfg(unix)]
-    Mmap(Mmap),
+    Mmap(Arc<Mmap>),
     /// Positioned-read fallback (non-unix, mmap failure,
     /// or a snapshot adopted from an in-memory image in
     /// tests). Holds its own handle so page reads never
@@ -248,7 +250,9 @@ impl Source {
                 .get(offset..offset + len)
                 .map(Cow::Borrowed)
                 .ok_or_else(|| "page out of bounds".to_string()),
-            Source::File(file) => read_exact_at(file, offset as u64, len).map(Cow::Owned),
+            Source::File(file) => read_exact_at(file, offset as u64, len)
+                .map(Cow::Owned)
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -286,7 +290,7 @@ fn parse_meta_bytes(header_and_meta: &[u8], page_id: u64) -> Option<MetaInfo> {
         return None;
     }
     let page_size = u32_at(meta, 8)? as usize;
-    if page_size < 1024 || !page_size.is_power_of_two() {
+    if page_size < 1024 || !page_size.is_power_of_two() || u64_at(meta, 48)? % 2 != page_id {
         return None;
     }
     if fnv64a(meta.get(..56)?) != u64_at(meta, 56)? {
@@ -324,82 +328,93 @@ fn validate_meta(meta: &MetaInfo, len: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Pick the newest meta that validates against the file
-/// length. A torn newest transaction (meta flipped but
-/// its pages truncated) falls back to the previous
-/// meta instead of declaring the whole database
-/// corrupt; the fallback is reported so the caller can
-/// log it (silently serving an older transaction would
-/// hide the tear).
-fn select_meta(mut metas: Vec<MetaInfo>, len: u64) -> Result<(MetaInfo, Option<String>), String> {
+/// Probe both slots the same way for files and test images. Never
+/// trust a torn slot's page size or txid, even for diagnostics.
+fn meta_candidates<E>(
+    len: u64,
+    mut read: impl FnMut(u64) -> Result<Vec<u8>, E>,
+) -> Result<Vec<MetaInfo>, E> {
+    if len < 4 * 1024 {
+        return Ok(Vec::new());
+    }
+    let mut metas = Vec::with_capacity(2);
+    if let Some(first) = parse_meta_bytes(&read(0)?, 0) {
+        metas.push(first);
+    }
+    // bbolt probes powers of two when slot zero cannot locate slot one.
+    // Check the physical offset against slot one's own page size.
+    let known = metas.first().map(|m| m.page_size as u64);
+    let mut offset = known.unwrap_or(1024);
+    while offset <= len / 4 {
+        if let Some(second) = parse_meta_bytes(&read(offset)?, 1) {
+            if second.page_size as u64 == offset {
+                metas.push(second);
+                break;
+            }
+        }
+        if known.is_some() || offset >= 1 << 31 {
+            break;
+        }
+        offset *= 2;
+    }
     metas.sort_by_key(|meta| std::cmp::Reverse(meta.txid));
-    let mut newest_error: Option<String> = None;
-    for (index, meta) in metas.iter().enumerate() {
-        match validate_meta(meta, len) {
-            Ok(()) => {
-                let fallback = if index == 0 {
-                    None
-                } else {
-                    Some(format!(
-                        "newest meta txid {} invalid ({}): fell back to txid {}",
-                        metas[0].txid,
-                        newest_error.as_deref().unwrap_or("invalid"),
+    Ok(metas)
+}
+
+/// A valid checksum only protects the meta itself. At open, try the
+/// previous transaction when the newest root or freelist was torn as
+/// well. The pre-write identity probe deliberately stays O(1).
+fn select_meta<T>(
+    metas: &[MetaInfo],
+    len: u64,
+    mut open: impl FnMut(MetaInfo) -> Result<T, String>,
+) -> Result<(T, Option<String>), String> {
+    let mut rejected = None;
+    for &meta in metas {
+        match validate_meta(&meta, len).and_then(|()| open(meta)) {
+            Ok(value) => {
+                let note = match rejected {
+                    Some(reason) => Some(format!(
+                        "newest meta txid {} invalid ({reason}): fell back to txid {}",
+                        metas[0].txid, meta.txid
+                    )),
+                    None if metas.len() == 1 => Some(format!(
+                        "meta slot {} invalid or missing: only txid {} is usable",
+                        1 - meta.txid % 2,
                         meta.txid
-                    ))
+                    )),
+                    None => None,
                 };
-                return Ok((*meta, fallback));
+                return Ok((value, note));
             }
             Err(error) => {
-                if newest_error.is_none() {
-                    newest_error = Some(error);
-                }
+                rejected.get_or_insert(error);
             }
         }
     }
-    Err(newest_error.unwrap_or_else(|| "invalid database".into()))
+    Err(rejected.unwrap_or_else(|| "invalid database: no valid meta".into()))
 }
 
-/// Read the newest valid meta from a file without
-/// mapping it: meta 0 at offset 0 (its page-size field
-/// locates meta 1). A torn/corrupt meta falls back to
-/// the other, like bbolt.
 pub fn probe_meta(file: &std::fs::File) -> Result<MetaInfo, String> {
     Ok(probe_meta_report(file)?.0)
 }
 
-/// [`probe_meta`] plus a human-readable note when the
-/// newest meta was unusable and an older one was
-/// selected, for the caller's log.
 pub fn probe_meta_report(file: &std::fs::File) -> Result<(MetaInfo, Option<String>), String> {
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len < 2 * 1024 {
-        return Err("invalid database".into());
-    }
-    let head = read_exact_at(file, 0, HEADER + 64)?;
-    let mut metas = Vec::new();
-    if let Some(meta) = parse_meta_bytes(&head, 0) {
-        let page_size = meta.page_size;
-        metas.push(meta);
-        if let Ok(second) = read_exact_at(file, page_size as u64, HEADER + 64) {
-            if let Some(second) = parse_meta_bytes(&second, 1) {
-                if second.page_size == page_size {
-                    metas.push(second);
-                }
-            }
-        }
-    } else {
-        // Meta 0 torn: meta 1 sits at the unknown page
-        // size; try the common sizes.
-        for page_size in [4096usize, 8192, 16384, 32768, 65536] {
-            if let Ok(second) = read_exact_at(file, page_size as u64, HEADER + 64) {
-                if let Some(second) = parse_meta_bytes(&second, 1) {
-                    metas.push(second);
-                    break;
-                }
-            }
-        }
-    }
-    select_meta(metas, len)
+    let (metas, len) = file_metas(file).map_err(|e| e.to_string())?;
+    select_meta(&metas, len, Ok)
+}
+
+fn file_metas(file: &std::fs::File) -> std::io::Result<(Vec<MetaInfo>, u64)> {
+    let len = file.metadata()?.len();
+    let metas = meta_candidates(len, |offset| read_exact_at(file, offset, HEADER + 64))?;
+    Ok((metas, len))
+}
+
+/// A failed read is not evidence of corruption. Propagate I/O errors
+/// without taking a destructive migration/reset path.
+pub(crate) fn checked_meta(file: &std::fs::File) -> std::io::Result<Result<MetaInfo, String>> {
+    let (metas, len) = file_metas(file)?;
+    Ok(select_meta(&metas, len, Ok).map(|(meta, _)| meta))
 }
 
 struct DbInner {
@@ -465,39 +480,51 @@ impl Db {
     /// only (plus the header walk a NoFreelistSync file
     /// forces, like bbolt). The tree stays on disk.
     pub fn open(file: &std::fs::File) -> Result<Db, String> {
-        let (meta, meta_fallback) = probe_meta_report(file)?;
-        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+        Self::open_checked(file).map_err(|e| e.to_string())?
+    }
+
+    pub(crate) fn open_checked(file: &std::fs::File) -> std::io::Result<Result<Db, String>> {
+        let file_len = file.metadata()?.len();
+        let len = usize::try_from(file_len)
+            .map_err(|_| std::io::Error::other("cache file exceeds address space"))?;
         #[cfg(unix)]
-        let source = match Mmap::map(file, file_len as usize) {
-            Some(mmap) => Source::Mmap(mmap),
-            None => Source::File(Arc::new(file.try_clone().map_err(|e| e.to_string())?)),
+        let source = match Mmap::map(file, len) {
+            Some(mmap) => Source::Mmap(Arc::new(mmap)),
+            None => Source::File(Arc::new(file.try_clone()?)),
         };
         #[cfg(not(unix))]
-        let source = Source::File(Arc::new(file.try_clone().map_err(|e| e.to_string())?));
-        Self::from_source(source, meta, meta_fallback, file_len)
+        let source = Source::File(Arc::new(file.try_clone()?));
+        Ok(Self::open_source(source, len as u64))
     }
 
     /// Snapshot an in-memory image (tests, migration
     /// verification). Same lazy reads as a mapped file.
     pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Db, String> {
-        // Probe through a cursor file substitute: parse
-        // metas directly from the slice.
-        let (meta, meta_fallback) = probe_meta_bytes(&bytes)?;
         let file_len = bytes.len() as u64;
-        Self::from_source(Source::Bytes(bytes), meta, meta_fallback, file_len)
+        Self::open_source(Source::Bytes(bytes), file_len)
     }
 
-    fn from_source(
-        source: Source,
-        meta: MetaInfo,
-        meta_fallback: Option<String>,
-        file_len: u64,
-    ) -> Result<Db, String> {
+    fn open_source(source: Source, file_len: u64) -> Result<Db, String> {
+        let metas = meta_candidates(file_len, |offset| {
+            source
+                .slice(offset as usize, HEADER + 64)
+                .map(Cow::into_owned)
+        })?;
+        let (mut db, note) = select_meta(&metas, file_len, |meta| {
+            Self::from_source(source.clone(), meta, file_len)
+        })?;
+        Arc::get_mut(&mut db.inner)
+            .expect("fresh snapshot")
+            .meta_fallback = note;
+        Ok(db)
+    }
+
+    fn from_source(source: Source, meta: MetaInfo, file_len: u64) -> Result<Db, String> {
         let mut db = Db {
             inner: Arc::new(DbInner {
                 source,
                 meta,
-                meta_fallback,
+                meta_fallback: None,
                 file_len,
                 free: Vec::new(),
                 freelist_run: 0,
@@ -511,6 +538,27 @@ impl Db {
         let flags = u16_at(&root_page, 8).unwrap_or(0);
         if flags != LEAF_FLAG && flags != BRANCH_FLAG {
             return Err(format!("invalid database: root page flags {flags:#x}"));
+        }
+        let root_run = meta.root..meta.root + (root_page.len() / meta.page_size) as u64;
+        let count = u16_at(&root_page, 10).unwrap_or(0) as usize;
+        if flags == BRANCH_FLAG && count == 0 {
+            return Err("invalid database: empty root branch".into());
+        }
+        // Validate just the root page we already fetched. A damaged
+        // element table must not turn an entire cache into a reset.
+        for i in 0..count {
+            if flags == BRANCH_FLAG {
+                let (key, child) = branch_element(&root_page, i)?;
+                if key.is_empty()
+                    || child < 2
+                    || child >= meta.high_water
+                    || root_run.contains(&child)
+                {
+                    return Err("invalid database: root branch child".into());
+                }
+            } else {
+                leaf_element(&root_page, i)?;
+            }
         }
         let (free, freelist_run) = if meta.freelist == NO_FREELIST {
             // Official NoFreelistSync shape: reconstruct
@@ -531,20 +579,37 @@ impl Db {
             let run = (page.len() / meta.page_size) as u64;
             let count = u16_at(&page, 10).unwrap_or(0) as usize;
             let (count, first) = if count == 0xFFFF {
-                (u64_at(&page, HEADER).unwrap_or(0) as usize, 1)
+                (
+                    usize::try_from(u64_at(&page, HEADER).ok_or("freelist count truncated")?)
+                        .map_err(|_| "freelist count overflow")?,
+                    1,
+                )
             } else {
                 (count, 0)
             };
+            let list_run = meta.freelist..meta.freelist + run;
+            if (list_run.start < root_run.end && root_run.start < list_run.end)
+                || count > (page.len() - HEADER) / 8 - first
+            {
+                return Err("invalid database: freelist bounds".into());
+            }
             let mut free = Vec::with_capacity(count.min(1 << 20));
             for i in 0..count {
                 let id = u64_at(&page, HEADER + (first + i) * 8)
                     .ok_or("invalid database: freelist truncated")?;
-                if id >= 2 && id < meta.high_water {
-                    free.push(id);
+                if id < 2
+                    || id >= meta.high_water
+                    || root_run.contains(&id)
+                    || list_run.contains(&id)
+                {
+                    return Err("invalid database: freelist references reserved page".into());
                 }
+                free.push(id);
             }
             free.sort_unstable();
-            free.dedup();
+            if free.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err("invalid database: duplicate free page".into());
+            }
             (free, run)
         };
         let inner = Arc::get_mut(&mut db.inner).expect("fresh snapshot");
@@ -608,14 +673,17 @@ impl Db {
             return Err("page out of bounds".into());
         }
         self.inner.pages_touched.fetch_add(1, Ordering::Relaxed);
-        let base = id as usize * page_size;
+        let base = (id as usize)
+            .checked_mul(page_size)
+            .ok_or("page offset overflow")?;
         let header = self.inner.source.slice(base, HEADER)?;
         if u64_at(&header, 0) != Some(id) {
             return Err("page id mismatch".into());
         }
         let overflow = u32_at(&header, 12).unwrap_or(0) as usize;
-        let run_len = (overflow + 1)
-            .checked_mul(page_size)
+        let run_len = overflow
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(page_size))
             .ok_or("page overflow out of bounds")?;
         if id + overflow as u64 >= self.inner.meta.high_water {
             return Err("page overflow out of bounds".into());
@@ -825,39 +893,6 @@ impl Db {
     }
 }
 
-fn probe_meta_bytes(bytes: &[u8]) -> Result<(MetaInfo, Option<String>), String> {
-    if bytes.len() < 2 * 1024 {
-        return Err("invalid database".into());
-    }
-    let mut metas = Vec::new();
-    if let Some(meta) = bytes
-        .get(..HEADER + 64)
-        .and_then(|head| parse_meta_bytes(head, 0))
-    {
-        let page_size = meta.page_size;
-        metas.push(meta);
-        if let Some(second) = bytes
-            .get(page_size..page_size + HEADER + 64)
-            .and_then(|head| parse_meta_bytes(head, 1))
-        {
-            if second.page_size == page_size {
-                metas.push(second);
-            }
-        }
-    } else {
-        for page_size in [4096usize, 8192, 16384, 32768, 65536] {
-            if let Some(second) = bytes
-                .get(page_size..page_size + HEADER + 64)
-                .and_then(|head| parse_meta_bytes(head, 1))
-            {
-                metas.push(second);
-                break;
-            }
-        }
-    }
-    select_meta(metas, bytes.len() as u64)
-}
-
 /// One leaf element: (flags, key, value) borrowed from
 /// the page/inline leaf slice, bounds-checked.
 fn leaf_element(page: &[u8], i: usize) -> Result<(u32, &[u8], &[u8]), String> {
@@ -1045,13 +1080,12 @@ pub struct CommitStats {
     pub total_pages: u64,
 }
 
-/// One planned copy-on-write transaction. Apply
-/// `writes`, sync, apply `meta_write`, sync, then set
-/// the file length to `image_len` (the caller owns the
-/// locked handle and the mmap/msync ordering). Until
-/// the meta lands the previous transaction is fully
-/// readable.
+/// One planned copy-on-write transaction. The previous root
+/// remains readable until dirty pages are synced and meta flips.
 pub struct CommitPlan {
+    /// Invalidate a rejected slot before file growth or page reuse
+    /// could make its stale transaction appear valid again.
+    pub retire_meta: bool,
     pub txid: u64,
     pub writes: Vec<(u64, Vec<u8>)>,
     pub meta_write: (u64, Vec<u8>),
@@ -1215,7 +1249,10 @@ impl WriteTx {
             meta.page_size,
         );
         spiller.set_page_run(freelist_page, freelist_bytes);
-        let txid = meta.txid + 1;
+        let txid = meta
+            .txid
+            .checked_add(1)
+            .ok_or("cache transaction id exhausted")?;
         let meta_id = txid % 2;
         let meta_bytes = meta_page_bytes(
             meta_id,
@@ -1238,6 +1275,7 @@ impl WriteTx {
             .map(|(id, chunk)| (id * meta.page_size as u64, chunk))
             .collect();
         Ok(Some(CommitPlan {
+            retire_meta: self.base.meta_fallback().is_some(),
             txid,
             writes,
             meta_write: (meta_id * meta.page_size as u64, meta_bytes),
@@ -2384,6 +2422,65 @@ mod tests {
         // A healthy image reports no fallback.
         let db = Db::from_bytes(Arc::from(image)).unwrap();
         assert!(db.meta_fallback().is_none());
+    }
+
+    #[test]
+    fn batch80_torn_root_and_freelist_keep_the_last_good_transaction() {
+        for size in [1024, 2048, 4096, 16384, 65536] {
+            let image = fresh_image(size);
+            let db = Db::from_bytes(Arc::from(image.clone())).unwrap();
+            let (old, image, _) = commit(&db, &image, |tx| {
+                tx.put_path(&[b"selected"], b"group", b"old").unwrap();
+            });
+            let (latest, image, _) = commit(&old, &image, |tx| {
+                tx.put_path(&[b"selected"], b"group", b"new").unwrap();
+            });
+            let meta = latest.meta();
+            let root = meta.root as usize * size;
+            let list = meta.freelist as usize * size;
+            for fault in 0..7 {
+                let mut damaged = image.clone();
+                match fault {
+                    0 => damaged[root] ^= 1,
+                    1 => damaged[list + 8] = 0,
+                    2 => damaged[root + 10..root + 12].fill(0xff),
+                    3 => damaged[list + 10..list + 20].fill(0xff),
+                    4 | 5 => {
+                        let page = if fault == 4 { meta.root } else { meta.freelist };
+                        damaged[list + 10..list + 12].copy_from_slice(&1u16.to_le_bytes());
+                        damaged[list + HEADER..list + HEADER + 8]
+                            .copy_from_slice(&page.to_le_bytes());
+                    }
+                    _ => damaged[size + HEADER + 56] ^= 1,
+                }
+                let recovered = Db::from_bytes(Arc::from(damaged.clone())).unwrap();
+                assert_eq!(recovered.meta(), old.meta(), "{size} fault={fault}");
+                assert!(recovered.meta_fallback().is_some());
+                assert_eq!(
+                    recovered
+                        .get_path(&[b"selected"], b"group")
+                        .unwrap()
+                        .unwrap(),
+                    b"old"
+                );
+                let (next, _, _) = commit(&recovered, &damaged, |tx| {
+                    tx.put_path(&[b"selected"], b"group", b"next").unwrap();
+                });
+                assert!(next.meta_fallback().is_none());
+                assert_eq!(
+                    next.get_path(&[b"selected"], b"group").unwrap().unwrap(),
+                    b"next"
+                );
+            }
+            // Slot zero torn. Discover slot one at its actual offset.
+            let mut damaged = image;
+            damaged[0] = b'{';
+            let db = Db::from_bytes(Arc::from(damaged.clone())).unwrap();
+            assert_eq!(db.meta(), meta);
+            assert!(db.meta_fallback().is_some());
+            damaged[size + HEADER + 56] ^= 1;
+            assert!(Db::from_bytes(Arc::from(damaged)).is_err());
+        }
     }
 
     #[test]

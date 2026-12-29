@@ -1778,6 +1778,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn batch80_fakeip_replacement_never_acks_or_overwrites_another_file() {
+        let (cache, dir) = test_cache("replaced-inode");
+        let epoch = cache.fakeip_barrier_epoch();
+        let lease = |name| {
+            cache
+                .commit_lease_batch(&[request(name)], epoch)
+                .pop()
+                .unwrap()
+        };
+        let owner = lease("first.example").unwrap();
+        let txid = cache.db_txid();
+        let path = dir.join("cache.db");
+        let held = dir.join("held.db");
+        std::fs::rename(&path, &held).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(lease("second.example").is_err());
+        assert_eq!(cache.db_txid(), txid);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        std::fs::rename(&held, &path).unwrap();
+        let (map, _, _) = cache.load_fakeip();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["first.example#4"], owner.to_string());
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn queue_full_refuses_and_batch_caps() {
         let (cache, dir) = test_cache("queue-full");

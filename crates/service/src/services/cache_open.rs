@@ -37,8 +37,16 @@ impl CacheFile {
         // stays on disk however large the cache is.
         if let Some(parent) = std::path::Path::new(&path).parent() {
             if !parent.as_os_str().is_empty() {
+                // Persist each newly created directory's name too.
+                let missing = parent
+                    .ancestors()
+                    .take_while(|p| !p.exists())
+                    .collect::<Vec<_>>();
                 std::fs::create_dir_all(parent)
                     .map_err(|e| msg(format!("cache_file {path}: {e}")))?;
+                for dir in missing.into_iter().rev() {
+                    sync_parent_dir(dir, store_fakeip, &logger)?;
+                }
             }
         }
         let mut db = Db::empty();
@@ -71,7 +79,7 @@ impl CacheFile {
                         logger.log_tagged(
                             LogLevel::Warn,
                             "cache-file",
-                            format!("{note}; serving previous transaction"),
+                            format!("{note}; serving txid {}", snapshot.meta().txid),
                         );
                     }
                     // One parent-directory sync per open:
@@ -83,7 +91,7 @@ impl CacheFile {
                     // our durable-lease ack does, so the
                     // entry is synced here instead of on
                     // every commit.
-                    sync_parent_dir(&path, &logger);
+                    sync_parent_dir(std::path::Path::new(&path), store_fakeip, &logger)?;
                     db = snapshot;
                     lock_file = Some(file);
                     last_error = None;
@@ -167,7 +175,7 @@ impl CacheFile {
         let mut first = [0u8; 1];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut first)?;
-        if first[0] == b'{' {
+        if first[0] == b'{' && crate::bbolt_db::checked_meta(file)?.is_err() {
             // Pre-bbolt JSON cache.db written by this
             // kernel: migrate namespaces into the official
             // bucket shape instead of wiping
@@ -199,7 +207,7 @@ impl CacheFile {
             file.sync_all()?;
             return Db::open(file).map_err(std::io::Error::other);
         }
-        match Db::open(file) {
+        match Db::open_checked(file)? {
             Ok(db) => Ok(db),
             Err(error) => {
                 logger.log_tagged(
@@ -394,75 +402,55 @@ impl CacheFile {
     /// check itself is O(1) (meta identity + inode, no
     /// whole-file scan).
     pub(crate) fn prepare_locked(&self, state: &mut CacheState) -> Result<bool, CoreError> {
-        if let Some(error) = state.db_corrupt.take() {
-            self.reset_locked(state, Some(&error))?;
-            state.pending = PendingWrites::default();
-            state.writing = None;
-            return Ok(false);
-        }
-        // Deleted or replaced path: writes through the held
-        // handle would land in an unlinked inode. The
-        // snapshot image is rewritten into the recreated
-        // file (tree kept), then the transaction proceeds.
-        if matches!(std::fs::metadata(&self.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        {
-            self.replaced_locked(state)?;
-            return Ok(true);
-        }
-        #[cfg(unix)]
-        {
-            let guard = self.lock_file.lock().unwrap();
-            let replaced = match guard.as_ref() {
-                Some(file) => {
-                    use std::os::unix::fs::MetadataExt;
-                    match (file.metadata(), std::fs::metadata(&self.path)) {
-                        (Ok(held), Ok(on_disk)) => held.ino() != on_disk.ino(),
-                        (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => true,
-                        _ => false,
-                    }
-                }
-                None => true,
-            };
-            drop(guard);
-            if replaced {
-                self.replaced_locked(state)?;
-                return Ok(true);
-            }
-        }
+        // A missing name can be recreated from our locked snapshot.
+        // A different inode may belong to another live writer. Neither
+        // delete nor overwrite it, even on the corruption-reset path.
         let mut guard = self.lock_file.lock().unwrap();
         let Some(file) = guard.as_mut() else {
             drop(guard);
             self.replaced_locked(state)?;
             return Ok(true);
         };
-        match crate::bbolt_db::probe_meta(file) {
+        match check_path(file, &self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                drop(guard);
+                self.replaced_locked(state)?;
+                return Ok(true);
+            }
+            Err(error) => return Err(msg(format!("cache_file {}: {error}", self.path))),
+            Ok(()) => {}
+        }
+        if let Some(error) = state.db_corrupt.take() {
+            drop(guard);
+            self.reset_locked(state, Some(&error))?;
+            state.pending = PendingWrites::default();
+            state.writing = None;
+            return Ok(false);
+        }
+        match crate::bbolt_db::checked_meta(file)
+            .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?
+        {
             Ok(meta) if meta == state.db.meta() => Ok(true),
-            Ok(_external) => {
-                // Changed-but-valid image (the lifetime
-                // flock should prevent another writer):
-                // adopt the on-disk snapshot; pending
-                // entries still apply on top. The former
-                // whole-tree engine overwrote it instead;
-                // adopting cannot mix pages from two
-                // transactions.
-                self.logger.log_tagged(
-                    LogLevel::Warn,
-                    "cache-file",
-                    "cache file changed externally: adopting on-disk state",
-                );
-                match Db::open(file) {
-                    Ok(db) => {
-                        state.db = db;
-                        Ok(true)
+            Ok(_) => {
+                // A length-valid but torn root/freelist may still win
+                // the cheap meta probe. Reopen through full selection
+                // before deciding whether the locked image changed.
+                let db = Db::open(file).map_err(msg)?;
+                if db.meta() != state.db.meta() {
+                    if self.store_fakeip {
+                        // This includes an uncertain final sync. Do not
+                        // adopt an unacknowledged generation under live
+                        // DNS mappings. Recovery must run again at open.
+                        return Err(msg("cache_file: durable snapshot changed; reopen required"));
                     }
-                    Err(error) => {
-                        drop(guard);
-                        self.reset_locked(state, Some(&error))?;
-                        state.pending = PendingWrites::default();
-                        state.writing = None;
-                        Ok(false)
-                    }
+                    self.logger.log_tagged(
+                        LogLevel::Warn,
+                        "cache-file",
+                        "cache file changed externally: adopting on-disk state",
+                    );
+                    state.db = db;
                 }
+                Ok(true)
             }
             Err(error) => {
                 drop(guard);
@@ -526,39 +514,26 @@ impl CacheFile {
         Ok(())
     }
 
-    /// Deleted/replaced path recovery: recreate the file
-    /// under the lifetime flock and rewrite the snapshot
-    /// image into it (streamed from the mapping, heap
-    /// bounded), keeping the tree.
+    /// Restore a missing path without releasing the old lock or
+    /// dropping the only snapshot until the new image is durable.
     fn replaced_locked(&self, state: &mut CacheState) -> Result<(), CoreError> {
-        // Never silent: this deletes the file at the path
-        // and rewrites this process's snapshot. If the
-        // deleted file was newer (another process, FUSE
-        // inode instability), that is a whole-database
-        // rollback and the device log must show it.
         self.logger.log_tagged(
             LogLevel::Warn,
             "cache-file",
             format!(
-                "cache file at {} was deleted or replaced (inode changed): rewriting this process's snapshot (txid {}) over it",
-                self.path,
+                "cache path missing: restoring locked txid {}",
                 state.db.meta().txid
             ),
         );
-        let old_db = state.db.clone();
-        state.db = Db::empty();
         let mut guard = self.lock_file.lock().unwrap();
-        drop(guard.take());
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(msg(format!("cache_file {}: {e}", self.path))),
+        if state.db_corrupt.is_some() {
+            return Err(msg("cache_file: cannot restore a corrupt snapshot"));
         }
+        let old_db = &state.db;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
+            .create_new(true)
             .open(&self.path)
             .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
         if !try_flock(&file, Duration::from_secs(1)) {
@@ -578,32 +553,34 @@ impl CacheFile {
         }
         file.sync_all()
             .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
-        // The path was just recreated (remove + create):
-        // sync the directory entry like at open.
-        sync_parent_dir(&self.path, &self.logger);
-        state.db = Db::open(&file).map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
+        sync_parent_dir(
+            std::path::Path::new(&self.path),
+            self.store_fakeip,
+            &self.logger,
+        )?;
+        let restored = Db::open(&file).map_err(msg)?;
+        if old_db.file_len() != 0 && restored.meta() != old_db.meta() {
+            return Err(msg("cache_file: restored snapshot mismatch"));
+        }
+        check_path(&file, &self.path).map_err(|e| msg(e.to_string()))?;
+        state.db = restored;
         *guard = Some(file);
         Ok(())
     }
 
     /// Apply a planned commit through the locked handle
     /// (caller holds commit_lock, not the state lock),
-    /// then swap in the new snapshot. On apply failure
-    /// the old snapshot stays current and the file still
-    /// describes it (dirty pages landed only in pages
-    /// the old transaction freed; the meta never flipped).
+    /// then publish only the verified snapshot. After a failed
+    /// final sync the on-disk outcome can be uncertain.
     pub(crate) fn apply_plan(&self, plan: &crate::bbolt_db::CommitPlan) -> Result<(), CoreError> {
-        if let Some(parent) = std::path::Path::new(&self.path).parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
-            }
-        }
         let mut guard = self.lock_file.lock().unwrap();
         let Some(file) = guard.as_mut() else {
             return Err(msg(format!("cache_file {}: no locked handle", self.path)));
         };
-        apply_commit(file, plan).map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
+        check_path(file, &self.path)
+            .and_then(|_| apply_commit(file, plan, self.store_fakeip))
+            .and_then(|_| check_path(file, &self.path))
+            .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
         let db = Db::open(file).map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
         // Verify the commit actually landed before acking
         // it: on Android external-storage FUSE, msync/fsync
@@ -615,11 +592,10 @@ impl CacheFile {
         // transaction (lease callers SERVFAIL) instead of
         // acking durability that did not happen.
         if let Some(note) = db.meta_fallback() {
-            self.logger.log_tagged(
-                LogLevel::Warn,
-                "cache-file",
-                format!("{note}; after commit txid {}", plan.txid),
-            );
+            return Err(msg(format!(
+                "cache_file: {note}; refusing to ack txid {}",
+                plan.txid
+            )));
         }
         if db.meta().txid != plan.txid {
             return Err(msg(format!(
@@ -652,110 +628,154 @@ impl CacheFile {
     }
 }
 
-/// Apply a bbolt commit plan to the locked handle: grow
-/// first (extra pages past the old high-water mark are
-/// ignored by the old meta), write dirty/freelist pages,
-/// sync, write the meta page, sync, then set the exact
-/// length (shrink only after the meta flip). Renaming a
-/// tmp file over the path would replace the locked inode
-/// and silently drop the lifetime lock, so writes stay
-/// on this handle.
+/// Match both device and inode. A replacement is never ours to unlink.
+fn check_path(file: &std::fs::File, path: &str) -> std::io::Result<()> {
+    let current = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = file.metadata()?;
+        if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+            return Err(std::io::Error::other(
+                "locked cache file was replaced; reopen required",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, current);
+    Ok(())
+}
+
+/// Verify only dirty bytes through the locked descriptor. This catches
+/// a stale read after a reported successful write, not a device that
+/// lies about stable storage. Scratch space is bounded per commit.
+fn verify_write(
+    file: &mut std::fs::File,
+    offset: u64,
+    bytes: &[u8],
+    scratch: &mut [u8],
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))?;
+    for chunk in bytes.chunks(scratch.len()) {
+        file.read_exact(&mut scratch[..chunk.len()])?;
+        if chunk != &scratch[..chunk.len()] {
+            return Err(std::io::Error::other("cache commit read-back mismatch"));
+        }
+    }
+    Ok(())
+}
+
+/// Keep the lifetime lock on the same inode. Use ordered writes on
+/// every platform, including Android FUSE. A failed sync is terminal
+/// for this call. Never retry it through a second write mechanism.
 fn apply_commit(
     file: &mut std::fs::File,
     plan: &crate::bbolt_db::CommitPlan,
+    durable: bool,
 ) -> std::io::Result<()> {
-    let len = plan.image_len;
-    if file.metadata()?.len() < len {
-        file.set_len(len)?;
-    }
-    // Android: the cache lives on external-storage FUSE
-    // (SBR working dir), where MAP_SHARED msync can ack
-    // without the pages becoming durable/visible to the
-    // next process. Positioned writes + sync_all go
-    // through the FUSE daemon's write path instead.
-    #[cfg(all(unix, not(target_os = "android")))]
-    if apply_commit_mmap(file, plan).is_ok() {
-        file.set_len(len)?;
-        return file.sync_all();
-    }
     use std::io::{Seek, SeekFrom, Write};
+    let len = stage_pages(file, plan, durable)?;
+    let (slot, meta) = &plan.meta_write;
+    file.seek(SeekFrom::Start(*slot))?;
+    file.write_all(meta)?;
+    file.sync_all()?;
+    verify_write(file, *slot, meta, &mut [0; 4096])?;
+    if len > plan.image_len {
+        file.set_len(plan.image_len)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Keep staging separate so a second interruption before publication
+/// can be exercised against the same writes as production.
+fn stage_pages(
+    file: &mut std::fs::File,
+    plan: &crate::bbolt_db::CommitPlan,
+    durable: bool,
+) -> std::io::Result<u64> {
+    use std::io::{Seek, SeekFrom, Write};
+    let (slot, _) = &plan.meta_write;
+    if plan.retire_meta {
+        // An older snapshot may only be winning because the newest
+        // transaction is truncated. Invalidate its magic *before*
+        // growing/reusing pages, so another crash cannot revive it.
+        file.seek(SeekFrom::Start(*slot + 16))?;
+        file.write_all(&[0; 4])?;
+        file.sync_all()?;
+    }
+    let len = file.metadata()?.len();
+    if len < plan.image_len {
+        file.set_len(plan.image_len)?;
+    }
     for (offset, chunk) in &plan.writes {
         file.seek(SeekFrom::Start(*offset))?;
         file.write_all(chunk)?;
     }
     file.sync_all()?;
-    file.seek(SeekFrom::Start(plan.meta_write.0))?;
-    file.write_all(&plan.meta_write.1)?;
-    file.sync_all()?;
-    file.set_len(len)?;
-    file.sync_all()
+    let mut scratch = [0; 4096];
+    if durable {
+        for (offset, chunk) in &plan.writes {
+            verify_write(file, *offset, chunk, &mut scratch)?;
+        }
+    }
+    Ok(len)
 }
 
-/// mmap apply (unix): MAP_SHARED over the whole file,
-/// copy dirty pages, msync, copy the meta page, msync
-/// it, munmap. Any failure falls back to positioned
-/// writes in the caller (the plan is idempotent until
-/// the meta lands, and re-applying the same meta is
-/// harmless). Only dirty pages are copied; the mapping
-/// itself faults in nothing else.
-#[cfg(all(unix, not(target_os = "android")))]
-fn apply_commit_mmap(
-    file: &mut std::fs::File,
-    plan: &crate::bbolt_db::CommitPlan,
-) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
-        fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
-        fn munmap(addr: *mut u8, len: usize) -> i32;
-    }
-    const PROT_READ: i32 = 1;
-    const PROT_WRITE: i32 = 2;
-    const MAP_SHARED: i32 = 1;
-    #[cfg(target_os = "macos")]
-    const MS_SYNC: i32 = 0x10;
-    #[cfg(not(target_os = "macos"))]
-    const MS_SYNC: i32 = 4;
-    let len = plan.image_len as usize;
-    // SAFETY: fd is owned by `file`; the mapping is
-    // unmapped before returning and never aliased by a
-    // Rust reference that outlives it. Writes stay inside
-    // the mapping (plan offsets are within the image).
-    unsafe {
-        let base = mmap(
-            std::ptr::null_mut(),
-            len,
-            PROT_READ | PROT_WRITE,
-            MAP_SHARED,
-            file.as_raw_fd(),
-            0,
-        );
-        if base.is_null() || base as isize == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let result = (|| -> std::io::Result<()> {
-            for (offset, chunk) in &plan.writes {
-                std::ptr::copy_nonoverlapping(
-                    chunk.as_ptr(),
-                    base.add(*offset as usize),
-                    chunk.len(),
-                );
-            }
-            if msync(base, len, MS_SYNC) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let (meta_offset, meta) = &plan.meta_write;
-            std::ptr::copy_nonoverlapping(
-                meta.as_ptr(),
-                base.add(*meta_offset as usize),
-                meta.len(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch80_power_loss_during_recovery_cannot_resurrect_a_torn_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "cache-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        file.write_all(&crate::bbolt_db::fresh_image(4096)).unwrap();
+        let plan = |file: &std::fs::File, value: &[u8]| {
+            let db = Db::open(file).unwrap();
+            let mut tx = db.begin_write();
+            tx.put_path(&[b"selected"], b"g", value).unwrap();
+            tx.plan_commit().unwrap().unwrap()
+        };
+        let old = plan(&file, b"retained");
+        apply_commit(&mut file, &old, true).unwrap();
+        let torn = plan(&file, &[3; 65536]);
+        apply_commit(&mut file, &torn, true).unwrap();
+        file.set_len(old.image_len + 32).unwrap();
+        let retry = plan(&file, &[4; 131072]);
+        assert!(retry.retire_meta && retry.image_len >= torn.image_len);
+        stage_pages(&mut file, &retry, true).unwrap();
+        {
+            let reopened = Db::open(&file).unwrap();
+            assert_eq!(reopened.meta().txid, old.txid);
+            assert_eq!(
+                reopened.get_path(&[b"selected"], b"g").unwrap().unwrap(),
+                b"retained"
             );
-            if msync(base.add(*meta_offset as usize), meta.len(), MS_SYNC) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        })();
-        munmap(base, len);
-        result
+            assert!(verify_write(&mut file, 0, b"bad", &mut [0; 8]).is_err());
+        }
+        apply_commit(&mut file, &retry, true).unwrap();
+        let reopened = Db::open(&file).unwrap();
+        assert_eq!(reopened.meta().txid, retry.txid);
+        assert!(reopened.meta_fallback().is_none());
+        drop(reopened);
+        drop(file);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
