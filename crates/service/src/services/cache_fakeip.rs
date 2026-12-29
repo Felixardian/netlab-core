@@ -681,6 +681,11 @@ impl CacheFile {
         let epoch = self.begin_fakeip_barrier("clear");
         match self.reset_fakeip_storage() {
             Ok(()) => {
+                self.logger.log_tagged(
+                    LogLevel::Warn,
+                    "cache-file",
+                    "fakeip mappings cleared (clash api flush)",
+                );
                 self.bump_fakeip_mapping_epoch();
                 self.finish_fakeip_barrier(epoch, Ok(()))
             }
