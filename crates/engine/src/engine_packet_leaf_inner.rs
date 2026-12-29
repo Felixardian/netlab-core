@@ -863,7 +863,7 @@ impl Engine {
                 let conn = client
                     .listen_packet(dst, move || async move {
                         let stream = engine
-                            .connect_server(
+                            .connect_naive_server(
                                 &server,
                                 server_port,
                                 detour.as_deref(),

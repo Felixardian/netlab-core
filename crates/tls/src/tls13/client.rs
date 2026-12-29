@@ -286,6 +286,11 @@ pub(crate) async fn dial_tls13_inner(
         .flush()
         .await
         .map_err(|e| msg(format!("tls13 write: {e}")))?;
+    if reality.is_some() {
+        // Only after flushing the outer hello. Vision's server_hello
+        // flag describes the *inner* connection and cannot tell us this.
+        common::dialer::DialStage::RealityHello.mark();
+    }
     let mut transcript = client_hello.clone();
 
     // ServerHello, with one HelloRetryRequest round (RFC 8446
@@ -460,6 +465,9 @@ pub(crate) async fn dial_tls13_inner(
         current_hello = hello2;
     };
 
+    if reality.is_some() {
+        common::dialer::DialStage::RealityHandshake.mark();
+    }
     let share_index = shares
         .iter()
         .position(|s| s.group == server_share_group)

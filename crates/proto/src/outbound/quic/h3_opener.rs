@@ -77,7 +77,7 @@ pub async fn http3_open(
             logger: None,
             log_tag: String::new(),
         };
-        let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound)
+        let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound, false)
             .await
             .map_err(Http3OpenError::Unavailable)?;
         let mut builder = h3::client::builder();

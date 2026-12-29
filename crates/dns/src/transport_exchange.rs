@@ -13,7 +13,7 @@ impl DnsRouter {
     ) -> Result<Message, CoreError> {
         match kind {
             DnsServerKind::Udp(remote) => {
-                let addr = self.remote_addr(remote, 53, ctx).await?;
+                let addr = self.remote_packet_destination(remote, 53, ctx).await?;
                 // Shared multiplexing socket / detour packet
                 // connection (conn_pool.rs): concurrent queries
                 // ride one connection with remapped IDs instead
@@ -337,28 +337,40 @@ impl DnsRouter {
     pub async fn pooled_udp_exchange(
         self: &Arc<Self>,
         remote: &RemoteDns,
-        addr: SocketAddr,
+        addr: impl Into<common::UdpAddr>,
         query: &Message,
         timeout: Duration,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        let key = format!("{}:{addr}", self.dns_pool_key(remote, 53, "udp"));
+        let addr = addr.into();
+        let key = format!(
+            "{}:[{}]:{}",
+            self.dns_pool_key(remote, 53, "udp"),
+            addr.host,
+            addr.port
+        );
         let deadline = tokio::time::Instant::now() + timeout;
         let mut last_err = msg("dns: udp exchange failed");
         for attempt in 0..2 {
             let router = self.clone();
             let remote_owned = remote.clone();
+            let dst = addr.clone();
             let inbound = ctx.inbound.to_string();
             let dial = move || async move {
                 match &remote_owned.detour {
                     Some(detour) => {
                         let leaf = router.ctx().resolve_group_network(detour, "udp")?;
-                        let dst = common::UdpAddr::new(addr.ip().to_string(), addr.port());
                         let conn = Box::pin(router.ctx().listen_packet_leaf(&leaf, &dst, &inbound))
                             .await?;
                         Ok(UdpMux::new(UdpMuxTransport::Detour { conn, dst }))
                     }
                     None => {
+                        let addr = SocketAddr::new(
+                            dst.host.parse().map_err(|_| {
+                                msg("dns udp: expected a resolved direct destination")
+                            })?,
+                            dst.port,
+                        );
                         let bind: SocketAddr = if addr.is_ipv6() {
                             "[::]:0".parse().unwrap()
                         } else {
@@ -524,6 +536,31 @@ impl DnsRouter {
         Err(last_err)
     }
 
+    /// dns/transport_dialer.go: without a named resolver the detour
+    /// owns the DNS server's domain. The direct branch always needs an IP.
+    pub(crate) async fn remote_packet_destination(
+        self: &Arc<Self>,
+        remote: &RemoteDns,
+        default_port: u16,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<common::UdpAddr, CoreError> {
+        if remote.detour.is_some()
+            && !common::is_ip(&remote.server)
+            && !remote
+                .domain_resolver
+                .as_ref()
+                .is_some_and(|r| r.explicit_for_detour())
+        {
+            let port = remote
+                .server_port
+                .filter(|&p| p != 0)
+                .unwrap_or(default_port);
+            return Ok(common::UdpAddr::new(remote.server.clone(), port));
+        }
+        let addr = self.remote_addr(remote, default_port, ctx).await?;
+        Ok(common::UdpAddr::new(addr.ip().to_string(), addr.port()))
+    }
+
     /// Resolve a remote DNS server address. Domain servers need a
     /// domain_resolver (official: DialerOptions.domain_resolver) or detour.
     pub async fn remote_addr(
@@ -592,7 +629,7 @@ impl DnsRouter {
             // selected outbound. Keep the original name for TLS and HTTP.
             let addresses = match remote.domain_resolver.as_ref() {
                 Some(resolver)
-                    if resolver.server_tag().is_some()
+                    if resolver.explicit_for_detour()
                         && remote.server.parse::<IpAddr>().is_err() =>
                 {
                     self.resolve_detour_server(&remote.server, resolver, ctx.inbound)

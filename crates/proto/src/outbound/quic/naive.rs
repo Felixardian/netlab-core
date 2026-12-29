@@ -67,7 +67,8 @@ pub async fn naive_quic_dial(
             logger: None,
             log_tag: String::new(),
         };
-        let (endpoint, conn, _accepted) = connect(engine, cache, &dial, &target.inbound).await?;
+        let (endpoint, conn, _accepted) =
+            connect(engine, cache, &dial, &target.inbound, true).await?;
         let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(|e| msg(format!("naive http3: {e}")))?;

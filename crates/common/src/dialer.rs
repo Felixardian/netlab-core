@@ -8,6 +8,59 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+/// Last observed dial step, scoped to one URLTest attempt. No tag,
+/// destination, request data or error string can enter this channel.
+#[derive(Clone, Copy, Default)]
+pub enum DialStage {
+    #[default]
+    Leaf,
+    Resolve,
+    Socket,
+    Detour,
+    ConnectWrite,
+    ConnectResponse,
+    Transport,
+    RealityHello,
+    RealityHandshake,
+    VlessRequest,
+    Ready,
+}
+
+#[derive(Clone, Default)]
+pub struct DialProgress(std::sync::Arc<std::sync::Mutex<DialStage>>);
+
+tokio::task_local! {
+    static DIAL_PROGRESS: DialProgress;
+}
+
+impl DialProgress {
+    pub async fn scope<F: std::future::Future>(&self, dial: F) -> F::Output {
+        DIAL_PROGRESS.scope(self.clone(), dial).await
+    }
+
+    pub fn label(&self) -> &'static str {
+        match *self.0.lock().unwrap() {
+            DialStage::Leaf => "leaf",
+            DialStage::Resolve => "resolve",
+            DialStage::Socket => "socket",
+            DialStage::Detour => "detour",
+            DialStage::ConnectWrite => "connect-write",
+            DialStage::ConnectResponse => "connect-response",
+            DialStage::Transport => "transport",
+            DialStage::RealityHello => "reality-server-hello",
+            DialStage::RealityHandshake => "reality-handshake",
+            DialStage::VlessRequest => "vless-request",
+            DialStage::Ready => "ready",
+        }
+    }
+}
+
+impl DialStage {
+    pub fn mark(self) {
+        let _ = DIAL_PROGRESS.try_with(|progress| *progress.0.lock().unwrap() = self);
+    }
+}
+
 /// option/outbound.go BindAddress (beta.4): an exact source
 /// address, or a prefix meaning "pick a host source address
 /// inside this prefix at dial time" (common/sourceaddr

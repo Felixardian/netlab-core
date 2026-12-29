@@ -180,7 +180,6 @@ impl Engine {
                 | Naive {
                     server,
                     domain_resolver,
-                    detour: None,
                     ..
                 }
                 | Hysteria {
@@ -319,9 +318,7 @@ impl adapter::DnsContext for Engine {
     ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
         self.scoped_box(async move {
             let engine = self.arc_self()?;
-            DNS_OR_PACKET_DIAL
-                .scope((), engine.dial_leaf(tag, target, 0))
-                .await
+            engine.dial_leaf(tag, target, 0).await
         })
     }
 

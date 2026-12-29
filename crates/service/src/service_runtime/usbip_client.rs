@@ -12,6 +12,23 @@ pub(crate) async fn usbip_client_connect(
 ) -> Result<BoxStream, CoreError> {
     let server = service.server.clone().unwrap_or_default();
     let port = service.server_port.unwrap_or(3240);
+    if let Some(detour) = service.detour.as_deref() {
+        if !service
+            .domain_resolver
+            .as_ref()
+            .is_some_and(|r| r.explicit_for_detour())
+            || common::is_ip(&server)
+        {
+            let target = common::Target {
+                host: server,
+                port,
+                network: "tcp".into(),
+                inbound: service.tag.clone(),
+                meta: Default::default(),
+            };
+            return engine.host().dial_detour(Some(detour), &target).await;
+        }
+    }
     let resolver = &service.domain_resolver;
     let default_resolver = engine.options.route.default_domain_resolver.as_ref();
     let server_tag = resolver

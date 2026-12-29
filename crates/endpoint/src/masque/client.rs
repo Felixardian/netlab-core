@@ -716,14 +716,11 @@ async fn dial_h3(
     tag: &str,
     options: &MasqueClientOptions,
 ) -> Result<PooledH3, CoreError> {
-    let resolver = options.common.domain_resolver.as_ref();
     let ips = engine
-        .resolve_domain(
+        .resolve_server(
             &options.server,
-            resolver.and_then(|r| r.server_tag()),
-            resolver.and_then(|r| r.strategy.as_deref()),
+            options.common.domain_resolver.as_ref(),
             tag,
-            false,
         )
         .await?;
     let ip = ips.first().copied().ok_or_else(|| {
@@ -755,7 +752,7 @@ async fn dial_h3(
     let runtime = quinn::default_runtime().ok_or_else(|| msg("masque-client: no runtime"))?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(detour) = &options.common.detour {
         let leaf = engine.resolve_group_network(detour, 0, "udp")?;
-        let dst = common::UdpAddr::new(options.server.clone(), options.server_port);
+        let dst = common::UdpAddr::new(ip.to_string(), options.server_port);
         let conn = Box::pin(engine.listen_packet_leaf(&leaf, &dst, tag, 0)).await?;
         Arc::new(quic::quic::PacketConnSocket::new(conn, bind))
     } else {
@@ -1049,7 +1046,11 @@ async fn dial_h2(
         meta: Default::default(),
     };
     let stream = engine
-        .dial_detour(options.common.detour.as_deref(), &target)
+        .dial_resolved_server(
+            options.common.detour.as_deref(),
+            options.common.domain_resolver.as_ref(),
+            &target,
+        )
         .await?;
     let tls_stream = tls::tls::tls_wrap(stream, &tls, &options.server).await?;
     let mut builder = h2::client::Builder::new();
@@ -1294,7 +1295,11 @@ pub(super) async fn connect_client_http1(
         meta: Default::default(),
     };
     let stream = engine
-        .dial_detour(options.common.detour.as_deref(), &target)
+        .dial_resolved_server(
+            options.common.detour.as_deref(),
+            options.common.domain_resolver.as_ref(),
+            &target,
+        )
         .await?;
     // Plain HTTP/1.1 when TLS is not configured/enabled.
     let mut tls_stream: common::BoxStream = match options.tls.clone().filter(|tls| tls.enabled) {

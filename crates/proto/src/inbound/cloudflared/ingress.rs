@@ -277,11 +277,18 @@ pub(super) async fn dial_origin(
     let target = target_for(shared, host, port);
     let dial = async {
         match &dialer.detour {
-            Some(detour) => shared.ctx.dial_detour(Some(detour), &target).await,
+            Some(detour) => {
+                shared
+                    .ctx
+                    .dial_resolved_server(Some(detour), dialer.domain_resolver.as_ref(), &target)
+                    .await
+            }
             None => {
                 net::with_dialer_options(
                     dialer.dialer.clone(),
-                    shared.ctx.dial_detour(None, &target),
+                    shared
+                        .ctx
+                        .dial_resolved_server(None, dialer.domain_resolver.as_ref(), &target),
                 )
                 .await
             }

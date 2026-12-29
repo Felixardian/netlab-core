@@ -123,7 +123,11 @@ async fn connect_tls(
         meta: Default::default(),
     };
     let stream = engine
-        .dial_detour(options.common.detour.as_deref(), &target)
+        .dial_resolved_server(
+            options.common.detour.as_deref(),
+            options.common.domain_resolver.as_ref(),
+            &target,
+        )
         .await?;
     let tls = common::TlsOptions {
         enabled: true,

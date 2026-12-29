@@ -205,6 +205,56 @@ impl Engine {
                 inner_domain_resolver,
                 ..
             }) => {
+                // protocol/socks/outbound.go: SOCKS4 needs an application
+                // IPv4 address BEFORE dialing the proxy. Its resolver must
+                // not inherit the proxy server's domain_resolver. Each
+                // candidate gets a new tunnel, always on the same detour.
+                if version == "4" {
+                    common::dialer::DialStage::Resolve.mark();
+                    let addresses = if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
+                        vec![ip]
+                    } else {
+                        let resolver = inner_domain_resolver.as_ref();
+                        self.resolve_domain(
+                            &target.host,
+                            resolver.and_then(|r| r.server_tag()),
+                            resolver.and_then(|r| r.strategy.as_deref()),
+                            &target.inbound,
+                            true,
+                        )
+                        .await?
+                    };
+                    let mut last = msg("socks4: no IPv4 address for target");
+                    for ip in addresses.into_iter().filter(std::net::IpAddr::is_ipv4) {
+                        let result = async {
+                            let mut stream = self
+                                .connect_server(
+                                    &server,
+                                    server_port,
+                                    detour.as_deref(),
+                                    domain_resolver.as_ref(),
+                                    target,
+                                    depth,
+                                )
+                                .await?;
+                            proto::outbound::socks::socks4_client_handshake(
+                                &mut stream,
+                                username.as_deref(),
+                                &ip.to_string(),
+                                target.port,
+                                false,
+                            )
+                            .await?;
+                            Ok(stream)
+                        }
+                        .await;
+                        match result {
+                            Ok(stream) => return Ok(stream),
+                            Err(error) => last = error,
+                        }
+                    }
+                    return Err(last);
+                }
                 let mut stream = self
                     .connect_server(
                         &server,
@@ -215,43 +265,7 @@ impl Engine {
                         depth,
                     )
                     .await?;
-                // protocol/socks/outbound.go: version 4 resolves
-                // the target locally, 4a sends the domain, 5 is
-                // SOCKS5. UDP is v5/UoT only (explicit below).
                 match version.as_str() {
-                    "4" => {
-                        let host = if target.host.parse::<std::net::Ipv4Addr>().is_ok() {
-                            target.host.clone()
-                        } else {
-                            // SOCKS4 inner_domain_resolver wins
-                            // for the target (option/simple.go).
-                            let resolver = inner_domain_resolver
-                                .as_ref()
-                                .or(domain_resolver.as_ref())
-                                .or(self.options.route.default_domain_resolver.as_ref());
-                            let ips = self
-                                .resolve_domain(
-                                    &target.host,
-                                    resolver.and_then(|r| r.server_tag()),
-                                    resolver.and_then(|r| r.strategy.as_deref()),
-                                    &target.inbound,
-                                    true,
-                                )
-                                .await?;
-                            ips.iter()
-                                .find(|ip| ip.is_ipv4())
-                                .map(|ip| ip.to_string())
-                                .ok_or_else(|| msg("socks4: no IPv4 address for target"))?
-                        };
-                        proto::outbound::socks::socks4_client_handshake(
-                            &mut stream,
-                            username.as_deref(),
-                            &host,
-                            target.port,
-                            false,
-                        )
-                        .await?;
-                    }
                     "4a" => {
                         proto::outbound::socks::socks4_client_handshake(
                             &mut stream,
@@ -389,6 +403,7 @@ impl Engine {
                             depth,
                         )
                         .await?;
+                    common::dialer::DialStage::VlessRequest.mark();
                     let stream = match self.vless_encryption_client(tag, encryption.as_deref())? {
                         Some(client) => client.handshake(stream).await?,
                         None => stream,
@@ -781,7 +796,7 @@ impl Engine {
                 client
                     .dial(target, move || async move {
                         let stream = engine
-                            .connect_server(
+                            .connect_naive_server(
                                 &server,
                                 server_port,
                                 detour.as_deref(),

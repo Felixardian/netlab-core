@@ -171,7 +171,7 @@ pub(super) fn build_stun_requests(servers: &[SocketAddr]) -> Result<Vec<StunRequ
 }
 
 pub(super) async fn transmit_stun(
-    socket: &tokio::net::UdpSocket,
+    socket: &dyn super::RealmDatagram,
     requests: &[StunRequest],
     pending: &HashSet<[u8; 12]>,
 ) -> Result<(), CoreError> {
@@ -181,7 +181,10 @@ pub(super) async fn transmit_stun(
         if !pending.contains(&request.message.transaction_id) {
             continue;
         }
-        match socket.send_to(&request.message.raw, request.server).await {
+        match socket
+            .send_packet(&request.message.raw, request.server)
+            .await
+        {
             Ok(_) => sent += 1,
             Err(e) => send_err = Some(msg(format!("send STUN request to {}: {e}", request.server))),
         }
@@ -197,7 +200,7 @@ pub(super) async fn transmit_stun(
 
 /// runDiscoveryAttempts: 500ms / 2s / 4s retransmits.
 pub(super) async fn discovery_attempts<F, Fut>(
-    socket: &tokio::net::UdpSocket,
+    socket: &dyn super::RealmDatagram,
     requests: &[StunRequest],
     mut run_attempt: F,
 ) -> Result<Vec<SocketAddr>, CoreError>
@@ -241,7 +244,7 @@ where
 /// Discover: STUN binding on a raw socket (client side, before
 /// QUIC owns it).
 pub async fn stun_discover(
-    socket: &tokio::net::UdpSocket,
+    socket: &dyn super::RealmDatagram,
     servers: &[SocketAddr],
 ) -> Result<Vec<SocketAddr>, CoreError> {
     if servers.is_empty() {
@@ -253,7 +256,7 @@ pub async fn stun_discover(
         let mut addresses = Vec::new();
         let mut buffer = vec![0u8; 1500];
         while tokio::time::Instant::now() < deadline && !pending.is_empty() {
-            match tokio::time::timeout_at(deadline, socket.recv_from(&mut buffer)).await {
+            match tokio::time::timeout_at(deadline, socket.read_packet(&mut buffer)).await {
                 Ok(Ok((n, _))) => {
                     let Ok(message) = stun_decode(&buffer[..n]) else {
                         continue;

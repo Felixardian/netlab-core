@@ -113,6 +113,45 @@ impl DialContext for Engine {
     fn logger(&self) -> Option<std::sync::Arc<common::Logger>> {
         Some(self.logger.clone())
     }
+    fn resolve_server<'a>(
+        &'a self,
+        host: &'a str,
+        resolver: Option<&'a common::DomainResolver>,
+        inbound: &'a str,
+    ) -> adapter::BoxFuture<'a, Result<Vec<std::net::IpAddr>, CoreError>> {
+        self.scoped_box(async move {
+            if let Ok(ip) = host.parse() {
+                return Ok(vec![ip]);
+            }
+            let engine = self.arc_self()?;
+            let default = engine.options.route.default_domain_resolver.as_ref();
+            let selected = resolver.filter(|r| r.explicit_for_detour()).or(default);
+            let Some(mut effective) = selected.cloned() else {
+                return engine
+                    .resolve_domain(
+                        host,
+                        None,
+                        resolver.and_then(|r| r.strategy.as_deref()),
+                        inbound,
+                        true,
+                    )
+                    .await;
+            };
+            if effective.strategy.is_none() {
+                effective.strategy = resolver.and_then(|r| r.strategy.clone());
+            }
+            if effective.server_tag().is_some() {
+                engine
+                    .dns
+                    .resolve_detour_server(host, &effective, inbound)
+                    .await
+            } else {
+                engine
+                    .resolve_domain(host, None, effective.strategy.as_deref(), inbound, true)
+                    .await
+            }
+        })
+    }
     fn resolve_domain<'a>(
         &'a self,
         host: &'a str,

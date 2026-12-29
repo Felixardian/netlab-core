@@ -94,14 +94,17 @@ pub(super) async fn hysteria2_conn(
         early_data: true,
     };
     let (endpoint, conn, zero_rtt_accepted) = if let Some(realm) = params.realm {
-        if params.detour.is_some() {
-            return Err(msg(
-                "hysteria2 realm with dialer detour is unimplemented (official ListenPacket rides the detour; no stable local address for STUN/punch here)",
-            ));
-        }
         // offerNewRealm: STUN + control connect + punch, then
         // QUIC over the winning socket (obfs outside).
-        let realm_dial = crate::realm::realm_dial(engine, realm, &params.log_tag).await?;
+        let realm_dial = crate::realm::realm_dial(
+            engine,
+            realm,
+            &params.log_tag,
+            params.detour,
+            inbound,
+            params.domain_resolver,
+        )
+        .await?;
         let server_name = quic_server_name(params.tls, params.server)?;
         let resolved_ech = tls::tls::resolve_ech_query(dial.tls, dial.server).await?;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config_resolved(
@@ -112,8 +115,7 @@ pub(super) async fn hysteria2_conn(
         .map_err(|e| msg(format!("quic tls config: {e}")))?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
         client_config.transport_config(Arc::new(transport_config(&dial)?));
-        let base: Arc<dyn quinn::AsyncUdpSocket> =
-            Arc::new(quic::quic::UdpSocketWrapper::new(realm_dial.socket));
+        let base: Arc<dyn quinn::AsyncUdpSocket> = realm_dial.socket;
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
             if let Some(password) = dial.salamander_password {
                 Arc::new(SalamanderSocket::new(
@@ -151,7 +153,7 @@ pub(super) async fn hysteria2_conn(
         }
         (endpoint, conn, accepted)
     } else {
-        connect(engine, cache, &dial, inbound).await?
+        connect(engine, cache, &dial, inbound, false).await?
     };
     let (send, udp_enabled) = match hysteria2_auth(&conn, params).await {
         Ok(pair) => pair,
@@ -421,7 +423,7 @@ pub(super) async fn hysteria1_conn(
         logger: None,
         log_tag: String::new(),
     };
-    let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound).await?;
+    let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound, false).await?;
     // Control stream: ClientHello -> ServerHello (10s timeout,
     // protocol.go ProtocolTimeout).
     let handshake = async {

@@ -4,9 +4,8 @@
 //! realmRacePunch; sing-box `protocol/hysteria2/{inbound,
 //! outbound}.go` realm wiring).
 //!
-//! Deviations: realm + dialer detour errors explicitly
-//! (official ListenPacket rides the detour; our detour packet
-//! relay has no stable local address for STUN/punch); control
+//! The outbound keeps a single UDP association per address family through
+//! discovery, punch and QUIC. A relay cannot map a local router port. Control
 //! HTTP is HTTP/1.1 (see transport::realm), so an http_client
 //! with version 2/3 and disable_version_fallback, or engine
 //! "apple", errors explicitly instead of speaking h2/h3;
@@ -106,7 +105,10 @@ pub fn control_client(
                 }
                 // Detour with a domain_resolver resolves first,
                 // then dials the IP through the detour.
-                let resolver = client.domain_resolver.as_ref();
+                let resolver = client
+                    .domain_resolver
+                    .as_ref()
+                    .filter(|r| r.explicit_for_detour());
                 if let Some(server) = resolver.and_then(|r| r.server_tag()) {
                     let strategy = resolver.and_then(|r| r.strategy.as_deref());
                     let ips = engine
@@ -223,7 +225,7 @@ fn port_mapping_options(realm: &Hy2Realm) -> Option<PortMappingOptions> {
 // ---- client (offerNewRealm) ----
 
 pub struct RealmDial {
-    pub socket: Arc<tokio::net::UdpSocket>,
+    pub socket: Arc<dyn quinn::AsyncUdpSocket>,
     pub peer: SocketAddr,
     pub port_mapper: Option<Arc<PortMapper>>,
 }
@@ -231,13 +233,37 @@ pub struct RealmDial {
 struct Family {
     name: &'static str,
     ipv4: bool,
-    socket: Arc<tokio::net::UdpSocket>,
+    socket: FamilySocket,
+}
+
+enum FamilySocket {
+    Direct(Arc<tokio::net::UdpSocket>),
+    Relay(common::PacketConn, SocketAddr),
+}
+
+impl FamilySocket {
+    fn io(&self) -> &dyn transport::realm::RealmDatagram {
+        match self {
+            Self::Direct(socket) => &**socket,
+            Self::Relay(packet, _) => packet,
+        }
+    }
+
+    fn into_quic(self) -> Arc<dyn quinn::AsyncUdpSocket> {
+        match self {
+            Self::Direct(socket) => Arc::new(quic::quic::UdpSocketWrapper::new(socket)),
+            Self::Relay(packet, bind) => Arc::new(quic::quic::PacketConnSocket::new(packet, bind)),
+        }
+    }
 }
 
 pub async fn realm_dial(
     engine: &Arc<dyn DialContext>,
     realm: &Hy2Realm,
     log_tag: &str,
+    detour: Option<&str>,
+    inbound: &str,
+    resolver: Option<&common::DomainResolver>,
 ) -> Result<RealmDial, CoreError> {
     // realmOpenFamilies.
     let mut specs: Vec<(&'static str, bool, SocketAddr)> = vec![
@@ -251,10 +277,38 @@ pub async fn realm_dial(
         }
         _ => {}
     };
+    if detour.is_some() && realm.port_mapping_enabled {
+        return Err(msg("realm: port mapping requires a local UDP socket"));
+    }
+    let mut effective = realm.clone();
+    if effective.stun_domain_resolver.is_none() {
+        effective.stun_domain_resolver = resolver
+            .cloned()
+            .or_else(|| engine.default_domain_resolver());
+    }
+    let stun_servers = resolve_stun(
+        engine,
+        &effective,
+        specs.iter().any(|f| f.1),
+        specs.iter().any(|f| !f.1),
+    )
+    .await?;
     let mut families = Vec::new();
     let mut errs = Vec::new();
     for (name, ipv4, addr) in specs {
-        match bind_family(addr).await {
+        let socket = if let Some(tag) = detour {
+            let Some(first) = stun_servers.iter().find(|s| s.is_ipv4() == ipv4) else {
+                continue;
+            };
+            let leaf = engine.resolve_group_network(tag, 0, "udp")?;
+            engine
+                .listen_packet_leaf(&leaf, &(*first).into(), inbound, 0)
+                .await
+                .map(|packet| FamilySocket::Relay(packet, addr))
+        } else {
+            bind_family(addr).await.map(FamilySocket::Direct)
+        };
+        match socket {
             Ok(socket) => families.push(Family { name, ipv4, socket }),
             Err(e) => errs.push(format!("{name}: {e}")),
         }
@@ -267,7 +321,10 @@ pub async fn realm_dial(
     let mut mapped_family: Option<&'static str> = None;
     if let Some(options) = port_mapping_options(realm) {
         if let Some(family) = families.iter().find(|f| f.ipv4) {
-            let local_port = family.socket.local_addr().map(|a| a.port()).unwrap_or(0);
+            let FamilySocket::Direct(socket) = &family.socket else {
+                return Err(msg("realm: missing local mapping socket"));
+            };
+            let local_port = socket.local_addr()?.port();
             match PortMapper::new(local_port, options).await {
                 Ok(mapper) => {
                     mapped_family = Some(family.name);
@@ -282,11 +339,6 @@ pub async fn realm_dial(
         }
     }
     // realmDiscoverFamilies.
-    let need_v4 = families.iter().any(|f| f.ipv4);
-    let need_v6 = families.iter().any(|f| !f.ipv4);
-    let stun_servers = resolve_stun(engine, realm, need_v4, need_v6)
-        .await
-        .map_err(|e| msg(format!("resolve STUN servers: {e}")))?;
     let mut surviving: Vec<Family> = Vec::new();
     let mut local_addresses: Vec<SocketAddr> = Vec::new();
     let mut errs = Vec::new();
@@ -298,7 +350,7 @@ pub async fn realm_dial(
             .copied()
             .filter(|s| s.is_ipv4() == family.ipv4)
             .collect();
-        match stun_discover(&family.socket, &servers).await {
+        match stun_discover(family.socket.io(), &servers).await {
             Ok(addrs) => {
                 local_addresses.extend(addrs);
                 surviving.push(family);
@@ -339,7 +391,7 @@ pub async fn realm_dial(
             .collect();
         let metadata = response.metadata;
         join_set.spawn(async move {
-            let result = punch(&family.socket, &peers, &metadata).await;
+            let result = punch(family.socket.io(), &peers, &metadata).await;
             (family, result)
         });
     }
@@ -363,7 +415,7 @@ pub async fn realm_dial(
         None
     };
     Ok(RealmDial {
-        socket: family.socket,
+        socket: family.socket.into_quic(),
         peer,
         port_mapper: mapper,
     })

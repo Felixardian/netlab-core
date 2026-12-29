@@ -4,6 +4,15 @@
 #[allow(unused_imports)]
 use super::*;
 
+fn unspecified_bind(ip: IpAddr) -> SocketAddr {
+    let ip = if ip.is_ipv6() {
+        std::net::Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    };
+    SocketAddr::new(ip, 0)
+}
+
 /// One-shot DNS QUIC connection: close on drop so exchange
 /// end, timeout, and outer cancellation all terminate the
 /// connection (and with it the endpoint keepalive and h3
@@ -177,17 +186,6 @@ impl DnsRouter {
         force_alpn: bool,
         ctx: &QueryCtx<'_>,
     ) -> Result<quinn::Connection, CoreError> {
-        if let Some(detour) = &remote.detour {
-            // QUIC cannot ride a TCP detour stream; only direct
-            // leaves work (same deviation as UDP detour).
-            let leaf = self.ctx().resolve_group(detour)?;
-            if !self.ctx().outbound_is_direct(&leaf) {
-                return Err(msg(format!(
-                    "dns quic/h3 detour {detour}: only direct detour supported"
-                )));
-            }
-        }
-        let addr = self.remote_addr(remote, default_port, ctx).await?;
         // D5: full OutboundTLSOptions through the shared
         // rustls client config (certificate*/client cert/
         // pin/ech/cipher/curve/disable_sni/insecure).
@@ -263,27 +261,54 @@ impl DnsRouter {
         transport.datagram_receive_buffer_size(Some(65_536));
         transport.datagram_send_buffer_size(65_536);
         client_config.transport_config(Arc::new(transport));
-        let bind: SocketAddr = if addr.is_ipv6() {
-            "[::]:0".parse().unwrap()
-        } else {
-            "0.0.0.0:0".parse().unwrap()
-        };
-        // Self-built socket so fd protection (Android
-        // VpnService.protect) and the server's dialer options
-        // apply before any packet leaves; Endpoint::client
-        // would create an unprotected socket that loops into
-        // the tun.
-        let socket =
-            net::with_dialer_options(
-                remote.dialer.clone(),
-                async move { net::bind_udp_std(bind) },
+        // dns/transport/quic/{quic,http3}.go: a detour is a packet
+        // dial, never a reason to bind an independent direct socket.
+        let dst = self
+            .remote_packet_destination(remote, default_port, ctx)
+            .await?;
+        let runtime = quinn::default_runtime().ok_or_else(|| msg("dns quic: no async runtime"))?;
+        let (mut endpoint, addr) = if let Some(tag) = &remote.detour {
+            let leaf = self.ctx().resolve_group_network(tag, "udp")?;
+            let packet = self
+                .ctx()
+                .listen_packet_leaf(&leaf, &dst, ctx.inbound)
+                .await?;
+            // The documentation address exists only inside Quinn. The fixed
+            // socket always transmits to the original domain or chosen IP.
+            let ip = dst
+                .host
+                .parse::<IpAddr>()
+                .unwrap_or_else(|_| std::net::Ipv4Addr::new(192, 0, 2, 1).into());
+            let addr = SocketAddr::new(ip, dst.port);
+            let socket = ::quic::quic::PacketConnSocket::new_fixed_destination(
+                packet,
+                unspecified_bind(ip),
+                dst,
+                addr,
+            );
+            let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                Arc::new(socket),
+                runtime,
             )
+            .map_err(|e| msg(format!("dns quic endpoint: {e}")))?;
+            (endpoint, addr)
+        } else {
+            let ip = dst
+                .host
+                .parse::<IpAddr>()
+                .map_err(|_| msg("dns quic: expected a resolved direct destination"))?;
+            let socket = net::with_dialer_options(remote.dialer.clone(), async move {
+                net::bind_udp_std(unspecified_bind(ip))
+            })
             .await
             .map_err(|e| msg(format!("dns quic socket: {e}")))?;
-        let runtime = quinn::default_runtime().ok_or_else(|| msg("dns quic: no async runtime"))?;
-        let mut endpoint =
-            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)
-                .map_err(|e| msg(format!("dns quic endpoint: {e}")))?;
+            let endpoint =
+                quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)
+                    .map_err(|e| msg(format!("dns quic endpoint: {e}")))?;
+            (endpoint, SocketAddr::new(ip, dst.port))
+        };
         endpoint.set_default_client_config(client_config);
         let server_name = remote
             .tls_server_name()

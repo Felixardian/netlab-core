@@ -356,11 +356,64 @@ fn quic_server_name(tls: &TlsOptions, server: &str) -> Result<String, CoreError>
         .unwrap_or_else(|| server.to_string()))
 }
 
+/// A QUIC path always needs an IP in Quinn. With remote resolution
+/// the packet relay owns the actual domain. The bookkeeping address
+/// must never reach a socket. Preserve the port on each packet (hopping).
+struct DomainRelay {
+    inner: common::PacketConn,
+    host: String,
+}
+
+impl common::PacketConnection for DomainRelay {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> common::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.inner
+                .send_to(payload, &UdpAddr::new(self.host.clone(), dst.port))
+                .await
+        })
+    }
+    fn recv_from<'a>(&'a self) -> common::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            let (src, data) = self.inner.recv_from().await?;
+            Ok((UdpAddr::new(RELAY_IP.to_string(), src.port), data))
+        })
+    }
+}
+
+// Same non-routed bookkeeping address as http-client/src/http3.rs.
+pub const RELAY_IP: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+
+pub fn remote_domain<'a>(
+    server: &'a str,
+    detour: Option<&str>,
+    resolver: Option<&DomainResolver>,
+) -> Option<&'a str> {
+    (detour.is_some()
+        && !common::is_ip(server)
+        && !resolver.is_some_and(DomainResolver::explicit_for_detour))
+    .then_some(server)
+}
+
+pub fn relay_packet(packet: common::PacketConn, host: Option<&str>) -> common::PacketConn {
+    match host {
+        Some(host) => Arc::new(DomainRelay {
+            inner: packet,
+            host: host.into(),
+        }),
+        None => packet,
+    }
+}
+
 async fn connect(
     engine: &Arc<dyn DialContext>,
     cache: &Arc<QuicCache>,
     p: &DialParams<'_>,
     inbound: &str,
+    resolve_on_detour: bool,
 ) -> Result<
     (
         quinn::Endpoint,
@@ -369,17 +422,18 @@ async fn connect(
     ),
     CoreError,
 > {
-    let default_resolver = engine.default_domain_resolver();
-    let resolver = p.domain_resolver.or(default_resolver.as_ref());
-    let ips = engine
-        .resolve_domain(
-            p.server,
-            resolver.and_then(|r| r.server_tag()),
-            resolver.and_then(|r| r.strategy.as_deref()),
-            inbound,
-            true,
-        )
-        .await?;
+    let domain = if resolve_on_detour {
+        None
+    } else {
+        remote_domain(p.server, p.detour, p.domain_resolver)
+    };
+    let ips = if domain.is_some() {
+        vec![RELAY_IP]
+    } else {
+        engine
+            .resolve_server(p.server, p.domain_resolver, inbound)
+            .await?
+    };
     let server_name = quic_server_name(p.tls, p.server)?;
     let resolved_ech = tls::tls::resolve_ech_query(p.tls, p.server).await?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config_resolved(
@@ -395,9 +449,12 @@ async fn connect(
         let remote = SocketAddr::new(ip, p.server_port);
         let packet = match p.detour {
             Some(detour) => {
-                let dst = common::UdpAddr::new(ip.to_string(), p.server_port);
+                let dst = common::UdpAddr::new(
+                    domain.map_or_else(|| ip.to_string(), str::to_owned),
+                    p.server_port,
+                );
                 match engine.listen_packet_leaf(detour, &dst, inbound, 0).await {
-                    Ok(packet) => Some(packet),
+                    Ok(packet) => Some(relay_packet(packet, domain)),
                     Err(e) => {
                         last_err = e;
                         continue;
@@ -1062,5 +1119,52 @@ mod tests {
         );
         assert!(debug.contains("stream_receive_window: 8388608"), "{debug}");
         assert!(debug.contains("receive_window: 20971520"), "{debug}");
+    }
+}
+
+#[cfg(test)]
+mod detour_regressions {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch98_remote_domain_hopping_keeps_the_wire_destination() {
+        let (packet, inject, mut sent) = common::channel_pair();
+        let relay = relay_packet(packet, Some("relay.invalid"));
+        for port in [9000, 9001] {
+            relay
+                .send_to(b"probe", &UdpAddr::new(RELAY_IP.to_string(), port))
+                .await
+                .unwrap();
+            let (dst, data) = sent.recv().await.unwrap();
+            assert_eq!(dst.host, "relay.invalid");
+            assert_eq!(dst.port, port);
+            inject.send((dst, data)).await.unwrap();
+            let (src, response) = relay.recv_from().await.unwrap();
+            assert_eq!(src.ip(), Some(RELAY_IP));
+            assert_eq!(src.port, port);
+            assert_eq!(response, b"probe");
+        }
+    }
+
+    #[test]
+    fn batch98_inherited_server_is_not_an_explicit_detour_resolver() {
+        let mut r = DomainResolver {
+            explicit_server: false,
+            server: Some("default".into()),
+            strategy: Some("ipv4_only".into()),
+            timeout: None,
+            disable_cache: false,
+            disable_optimistic_cache: false,
+            rewrite_ttl: None,
+            client_subnet: None,
+        };
+        assert_eq!(
+            remote_domain("relay.invalid", Some("via"), Some(&r)),
+            Some("relay.invalid")
+        );
+        assert_eq!(remote_domain("::1", Some("via"), Some(&r)), None);
+        assert_eq!(remote_domain("relay.invalid", None, None), None);
+        r.explicit_server = true;
+        assert_eq!(remote_domain("relay.invalid", Some("via"), Some(&r)), None);
     }
 }

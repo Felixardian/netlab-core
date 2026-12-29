@@ -46,15 +46,8 @@ pub(super) async fn establish_dtls(
     if !offered {
         return Ok(None);
     }
-    let resolver = options.common.domain_resolver.as_ref();
     let ips = engine
-        .resolve_domain(
-            server_host,
-            resolver.and_then(|r| r.server_tag()),
-            resolver.and_then(|r| r.strategy.as_deref()),
-            tag,
-            false,
-        )
+        .resolve_server(server_host, options.common.domain_resolver.as_ref(), tag)
         .await?;
     let server_ip = ips
         .first()
@@ -66,7 +59,7 @@ pub(super) async fn establish_dtls(
             let leaf = engine.resolve_group_network(detour, 0, "udp")?;
             let conn = Box::pin(engine.listen_packet_leaf(
                 &leaf,
-                &common::UdpAddr::new(server_host.to_string(), port),
+                &common::UdpAddr::new(server_ip.to_string(), port),
                 tag,
                 0,
             ))

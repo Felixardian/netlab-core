@@ -55,7 +55,7 @@ pub(super) async fn tuic_conn(
         logger: None,
         log_tag: String::new(),
     };
-    let (endpoint, conn, accepted) = connect(engine, cache, &dial, inbound).await?;
+    let (endpoint, conn, accepted) = connect(engine, cache, &dial, inbound, false).await?;
     tuic_handshake(&conn, params, accepted);
     spawn_datagram_loop(cache, conn.clone(), QuicUdpKind::Tuic);
     spawn_tuic_uni_loop(cache, conn.clone());

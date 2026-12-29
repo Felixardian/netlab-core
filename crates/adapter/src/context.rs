@@ -117,6 +117,60 @@ pub trait DialContext: Send + Sync {
         inbound: &'a str,
         tcp: bool,
     ) -> BoxFuture<'a, Result<Vec<IpAddr>, CoreError>>;
+    /// Resolve the server of a ResolverOnDetour dialer. Never substitute
+    /// these addresses for the application destination or TLS name.
+    fn resolve_server<'a>(
+        &'a self,
+        host: &'a str,
+        resolver: Option<&'a common::DomainResolver>,
+        inbound: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<IpAddr>, CoreError>> {
+        Box::pin(async move {
+            if let Ok(ip) = host.parse() {
+                return Ok(vec![ip]);
+            }
+            let default = self.default_domain_resolver();
+            let r = resolver.or(default.as_ref());
+            self.resolve_domain(
+                host,
+                r.and_then(|r| r.server_tag()),
+                r.and_then(|r| r.strategy.as_deref()),
+                inbound,
+                true,
+            )
+            .await
+        })
+    }
+
+    /// common/dialer/resolve.go: serial candidates through the same named
+    /// detour. An exhausted or failed lookup must never trigger a direct dial.
+    fn dial_resolved_server<'a>(
+        &'a self,
+        detour: Option<&'a str>,
+        resolver: Option<&'a common::DomainResolver>,
+        target: &'a Target,
+    ) -> BoxFuture<'a, Result<BoxStream, CoreError>> {
+        Box::pin(async move {
+            if common::is_ip(&target.host) || (detour.is_none() && resolver.is_none()) {
+                return self.dial_detour(detour, target).await;
+            }
+            let ips = self
+                .resolve_server(&target.host, resolver, &target.inbound)
+                .await?;
+            let mut last = common::msg("server did not resolve");
+            for ip in ips {
+                let hop = Target {
+                    host: ip.to_string(),
+                    ..target.clone()
+                };
+                match self.dial_detour(detour, &hop).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => last = error,
+                }
+            }
+            Err(last)
+        })
+    }
     fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BoxStream, CoreError>>;
     /// Consume the terminal plan for an already rewritten target.
     /// Detour and test contexts can continue using their own dialer.

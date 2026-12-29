@@ -84,20 +84,16 @@ pub(crate) async fn http_dial_tcp(
     alpn: Option<&[&str]>,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
     let dial_start = std::time::Instant::now();
-    let detour_desc = http_detour_tag(&**ctx, client)
-        .map(|tag| {
-            let leaf = ctx.resolve_group(&tag).unwrap_or_else(|_| tag.clone());
-            format!("detour {tag} leaf {leaf}")
-        })
-        .unwrap_or_else(|| "direct".to_string());
-    let stream: BoxStream = match http_detour_tag(&**ctx, client) {
+    // Resolving a group for logging can advance a load balancer.
+    let detour = http_detour_tag(&**ctx, client);
+    let detour_desc = if detour.is_some() { "detour" } else { "direct" };
+    let stream: BoxStream = match detour {
         Some(detour_tag) => {
             let leaf = http_detour_leaf(&**ctx, client, &detour_tag)?;
             let has_resolver = client
                 .domain_resolver
                 .as_ref()
-                .and_then(|r| r.server_tag())
-                .is_some();
+                .is_some_and(|r| r.explicit_for_detour());
             if has_resolver {
                 // ResolveDialer on the detour: resolve with
                 // the client's resolver, dial IPs through it.
@@ -151,7 +147,7 @@ pub(crate) async fn http_dial_tcp(
         common::LogLevel::Info,
         "httpclient",
         format!(
-            "fetch dial {host}:{port} via {detour_desc} tcp {}ms",
+            "fetch dial via {detour_desc} tcp {}ms",
             dial_start.elapsed().as_millis()
         ),
     );

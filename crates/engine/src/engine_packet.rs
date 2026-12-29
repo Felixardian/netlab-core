@@ -140,15 +140,36 @@ impl Engine {
         let inbound = inbound.to_string();
         Box::pin(async move {
             if let Some(detour) = detour.as_deref() {
-                let leaf = engine.resolve_group_network(detour, 0, "udp")?;
-                let server_addr = UdpAddr::new(server.clone(), server_port);
-                let conn =
-                    Box::pin(engine.listen_packet_leaf(&leaf, &server_addr, &inbound, depth + 1))
+                // common/dialer/resolve.go ListenPacketWithDestination +
+                // sing/common/network/multi.go ListenSerial. Keep the chosen
+                // address for every send, not only for opening the relay.
+                let candidates = if let Some(resolver) = domain_resolver
+                    .as_ref()
+                    .filter(|r| r.explicit_for_detour() && !common::is_ip(&server))
+                {
+                    engine
+                        .dns
+                        .resolve_detour_server(&server, resolver, &inbound)
+                        .await?
+                        .into_iter()
+                        .map(|ip| ip.to_string())
+                        .collect()
+                } else {
+                    vec![server]
+                };
+                let mut last = msg("datagram detour: server did not resolve");
+                for host in candidates {
+                    let leaf = engine.resolve_group_network(detour, 0, "udp")?;
+                    let addr = UdpAddr::new(host, server_port);
+                    match engine
+                        .listen_packet_leaf(&leaf, &addr, &inbound, depth + 1)
                         .await
-                        .map_err(|e| {
-                            msg(format!("detour {leaf} -> {server}:{server_port}: {e}"))
-                        })?;
-                return Ok(adapter::DatagramTransport::Packet(conn, server_addr));
+                    {
+                        Ok(conn) => return Ok(adapter::DatagramTransport::Packet(conn, addr)),
+                        Err(error) => last = msg(format!("datagram detour: {error}")),
+                    }
+                }
+                return Err(last);
             }
             let resolver =
                 domain_resolver
@@ -199,10 +220,7 @@ impl Engine {
         Box::pin(async move {
             adapter::with_exchange_dial_guard(
                 &format!("listen_packet {tag}"),
-                DNS_OR_PACKET_DIAL.scope(
-                    (),
-                    Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
-                ),
+                Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
             )
             .await?
         })

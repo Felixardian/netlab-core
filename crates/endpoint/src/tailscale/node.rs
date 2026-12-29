@@ -801,36 +801,19 @@ pub async fn start_endpoint(
                         inbound: inbound.clone(),
                         meta: Default::default(),
                     };
-                    let upstream = match &detour {
-                        Some(detour) => engine.dial_detour(Some(detour), &target).await,
-                        None => {
-                            // domain_resolver only: resolve
-                            // through it, then dial directly.
-                            let server = resolver.as_ref().and_then(|r| r.server_tag());
-                            let strategy = resolver.as_ref().and_then(|r| r.strategy.as_deref());
-                            match engine
-                                .resolve_domain(&target.host, server, strategy, &inbound, true)
-                                .await
-                            {
-                                Ok(ips) if !ips.is_empty() => {
-                                    let direct = Target {
-                                        host: ips[0].to_string(),
-                                        ..target.clone()
-                                    };
-                                    engine.dial_detour(None, &direct).await
-                                }
-                                Ok(_) => Err(msg("no addresses")),
-                                Err(error) => Err(error),
-                            }
-                        }
-                    };
+                    let upstream = engine
+                        .dial_resolved_server(detour.as_deref(), resolver.as_ref(), &target)
+                        .await;
                     match upstream {
                         Ok(upstream) => proxy_stream(stream, upstream).await,
                         Err(error) => {
                             engine.log_tagged(
                                 LogLevel::Warn,
                                 &common::instance_log_tag("endpoint", "tailscale", &inbound),
-                                format!("system dial {address}: {error}"),
+                                format!(
+                                    "system dial failed class={}",
+                                    common::error_class(&error.to_string())
+                                ),
                             );
                         }
                     }
