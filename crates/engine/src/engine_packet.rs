@@ -166,7 +166,12 @@ impl Engine {
                         .await
                     {
                         Ok(conn) => return Ok(adapter::DatagramTransport::Packet(conn, addr)),
-                        Err(error) => last = msg(format!("datagram detour: {error}")),
+                        Err(error) => {
+                            last = msg(format!(
+                                "detour {leaf} -> {}:{server_port}: {error}",
+                                addr.host
+                            ))
+                        }
                     }
                 }
                 return Err(last);
