@@ -472,10 +472,11 @@ pub async fn shadowsocks_dial(
 
 // Classic SS client streams only. Keep the existing frame boundaries,
 // little-endian per-direction counters and empty associated data. The
-// existing ring dependency selects its AES-GCM implementation at runtime.
+// existing ring dependency handles AES-128/256-GCM and IETF ChaCha20.
 // UDP, server streams and SIP022 still use Cipher directly.
 enum ClassicClientCipher {
     Gcm(Box<ring::aead::LessSafeKey>),
+    ChaCha(Box<ring::aead::LessSafeKey>),
     Other(Box<Cipher>),
 }
 
@@ -485,47 +486,64 @@ impl ClassicClientCipher {
         let algorithm = match method {
             "aes-128-gcm" => &aead::AES_128_GCM,
             "aes-256-gcm" => &aead::AES_256_GCM,
+            "chacha20-ietf-poly1305" => &aead::CHACHA20_POLY1305,
             _ => return Self::Other(Box::new(ss_cipher(method, subkey))),
         };
         let key = aead::UnboundKey::new(algorithm, subkey)
             .expect("ss_subkey uses the validated method key length");
-        Self::Gcm(Box::new(aead::LessSafeKey::new(key)))
+        let key = Box::new(aead::LessSafeKey::new(key));
+        if method == "chacha20-ietf-poly1305" {
+            Self::ChaCha(key)
+        } else {
+            Self::Gcm(key)
+        }
     }
 
+    #[cfg(test)]
     fn nonce_len(&self) -> usize {
         match self {
-            Self::Gcm(_) => ring::aead::NONCE_LEN,
+            Self::Gcm(_) | Self::ChaCha(_) => ring::aead::NONCE_LEN,
             Self::Other(cipher) => cipher.nonce_len(),
         }
     }
 
+    #[cfg(test)]
     fn encrypt(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
         use ring::aead;
         let key = match self {
-            Self::Gcm(key) => key,
+            Self::Gcm(key) | Self::ChaCha(key) => key,
             Self::Other(cipher) => return cipher.encrypt(nonce, plaintext),
         };
-        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).expect("SS GCM nonce length");
+        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).expect("SS nonce length");
         let mut out = Vec::with_capacity(plaintext.len() + key.algorithm().tag_len());
         out.extend_from_slice(plaintext);
         key.seal_in_place_append_tag(nonce, aead::Aad::empty(), &mut out)
-            .expect("bounded SS GCM record");
+            .expect("bounded SS record");
         out
     }
 
-    fn decrypt(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        use ring::aead;
-        let key = match self {
-            Self::Gcm(key) => key,
-            Self::Other(cipher) => return cipher.decrypt(nonce, ciphertext),
-        };
-        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).expect("SS GCM nonce length");
+    // Open only a complete length or body. A failed record terminates
+    // the read side; its storage must never be published to the caller.
+    fn open_record(&self, counter: u64, record: &mut [u8]) -> Result<(), CoreError> {
+        match self {
+            Self::Gcm(key) | Self::ChaCha(key) => {
+                key.open_in_place(classic_nonce(counter), ring::aead::Aad::empty(), record)
+                    .map_err(|_| msg("shadowsocks: AEAD decrypt failed"))?;
+            }
+            Self::Other(cipher) => {
+                let body = cipher.decrypt(&nonce(counter, cipher.nonce_len()), record)?;
+                record[..body.len()].copy_from_slice(&body);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn decrypt(&self, iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, CoreError> {
+        assert_eq!(iv.len(), self.nonce_len());
         let mut out = ciphertext.to_vec();
-        let len = key
-            .open_in_place(nonce, aead::Aad::empty(), &mut out)
-            .map_err(|_| msg("shadowsocks: AEAD decrypt failed"))?
-            .len();
-        out.truncate(len);
+        self.open_record(u64::from_le_bytes(iv[..8].try_into().unwrap()), &mut out)?;
+        out.truncate(out.len() - CLASSIC_TAG);
         Ok(out)
     }
 }
@@ -575,40 +593,16 @@ async fn shadowsocks_dial_inner(
         if send.wr.write_all(&send.frame[written..]).await.is_err() {
             return;
         }
-        // Leave space on either side of the existing read buffer for the
-        // authenticated length and payload tag. Keep the same read limit.
-        let mut buf = [0u8; CLASSIC_HEADER + 0x3fff + CLASSIC_TAG];
+        // Once the socket stalls, this task owns all later writes.
+        // Drain only what is already available, never wait to fill a batch.
+        let mut buf = vec![0; CLASSIC_BATCH];
         loop {
-            let data = &mut buf[CLASSIC_HEADER..CLASSIC_HEADER + 0x3fff];
-            let n = match app_rd.read(data).await {
+            match app_rd.read(&mut buf).await {
                 Ok(0) if send.first.is_none() => break,
-                Ok(n) => n,
+                Ok(n) => send.prepare(&buf[..n]),
                 Err(_) => break,
-            };
-            if let Some(mut header) = send.first.take() {
-                // The destination may push the first write across a frame
-                // boundary. Even an empty request must send the address.
-                header.extend_from_slice(&data[..n]);
-                for chunk in header.chunks(0x3fff) {
-                    send.seal(chunk);
-                    if send.wr.write_all(&send.frame).await.is_err() {
-                        return;
-                    }
-                }
-                continue;
             }
-            let frame = match &send.enc {
-                ClassicClientCipher::Gcm(key) => {
-                    let frame = &mut buf[..CLASSIC_HEADER + n + CLASSIC_TAG];
-                    seal_gcm_frame(key, &mut send.counter, frame);
-                    &frame[..]
-                }
-                ClassicClientCipher::Other(_) => {
-                    send.seal(&data[..n]);
-                    &send.frame[..]
-                }
-            };
-            if send.wr.write_all(frame).await.is_err() {
+            if send.wr.write_all(&send.frame).await.is_err() {
                 return;
             }
         }
@@ -621,34 +615,65 @@ async fn shadowsocks_dial_inner(
             return;
         }
         let dec = ClassicClientCipher::new(&method_w, &ss_subkey(&master, &salt, key_len));
-        // Amortize socket reads across classic AEAD records. A short read is
-        // available immediately; each length and body still authenticates separately.
-        let mut rd = tokio::io::BufReader::with_capacity(64 * 1024, rd);
+        // Keep the scoped reader and its cancellation boundary. A single
+        // read can contain several records, a split tag or just one byte.
+        let mut buf = vec![0; 64 * 1024];
+        let mut used = 0;
         let mut counter = 0u64;
+        let mut pending_len = None;
         loop {
-            let mut len_ct = [0u8; 18];
-            if rd.read_exact(&mut len_ct).await.is_err() {
+            match rd.read(&mut buf[used..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => used += n,
+            }
+            let mut pos = 0;
+            let mut ready = 0;
+            let mut failed = false;
+            loop {
+                if pending_len.is_none() {
+                    if used - pos < CLASSIC_HEADER {
+                        break;
+                    }
+                    let header = &mut buf[pos..pos + CLASSIC_HEADER];
+                    if dec.open_record(counter, header).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    counter += 1;
+                    let len = u16::from_be_bytes([header[0], header[1]]) as usize;
+                    if len > CLASSIC_MAX {
+                        failed = true;
+                        break;
+                    }
+                    pending_len = Some(len);
+                    pos += CLASSIC_HEADER;
+                }
+                let len = pending_len.expect("authenticated length");
+                let end = pos + len + CLASSIC_TAG;
+                if used < end {
+                    break;
+                }
+                if dec.open_record(counter, &mut buf[pos..end]).is_err() {
+                    failed = true;
+                    break;
+                }
+                counter += 1;
+                // Only compact authenticated bytes, before the unread tail.
+                buf.copy_within(pos..pos + len, ready);
+                ready += len;
+                pos = end;
+                pending_len = None;
+            }
+            // A valid prefix survives a bad following record. Publish it
+            // before reading again, even when the sender stays open.
+            if ready != 0 && app_wr.write_all(&buf[..ready]).await.is_err() {
                 break;
             }
-            let Ok(len_pt) = dec.decrypt(&nonce(counter, dec.nonce_len()), &len_ct) else {
-                break;
-            };
-            counter += 1;
-            let len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
-            if len > 0x3FFF {
+            if failed {
                 break;
             }
-            let mut body_ct = vec![0u8; len + 16];
-            if rd.read_exact(&mut body_ct).await.is_err() {
-                break;
-            }
-            let Ok(body) = dec.decrypt(&nonce(counter, dec.nonce_len()), &body_ct) else {
-                break;
-            };
-            counter += 1;
-            if app_wr.write_all(&body).await.is_err() {
-                break;
-            }
+            buf.copy_within(pos..used, 0);
+            used -= pos;
         }
         let _ = app_wr.shutdown().await;
     });
@@ -658,12 +683,23 @@ async fn shadowsocks_dial_inner(
     }))
 }
 
+const CLASSIC_MAX: usize = 0x3fff;
+// Match one relay slab and one bridge window. Four full records
+// leave a four-byte tail on a 64 KiB read. Include that last record
+// in the same carrier write, without changing the per-record limit.
+const CLASSIC_BATCH: usize = 64 * 1024;
 const CLASSIC_TAG: usize = 16;
 const CLASSIC_HEADER: usize = 2 + CLASSIC_TAG;
 
+fn classic_nonce(counter: u64) -> ring::aead::Nonce {
+    let mut iv = [0; ring::aead::NONCE_LEN];
+    iv[..8].copy_from_slice(&counter.to_le_bytes());
+    ring::aead::Nonce::assume_unique_for_key(iv)
+}
+
 // The body is already in its final wire position. Seal the two records
 // separately, in wire order, before handing the frame to write_all.
-fn seal_gcm_frame(key: &ring::aead::LessSafeKey, counter: &mut u64, frame: &mut [u8]) {
+fn seal_ring_frame(key: &ring::aead::LessSafeKey, counter: &mut u64, frame: &mut [u8]) {
     use ring::aead;
     let (header, body) = frame.split_at_mut(CLASSIC_HEADER);
     let len = body.len() - CLASSIC_TAG;
@@ -671,12 +707,10 @@ fn seal_gcm_frame(key: &ring::aead::LessSafeKey, counter: &mut u64, frame: &mut 
     header[..2].copy_from_slice(&(len as u16).to_be_bytes());
     for record in [header, body] {
         let (plain, tag) = record.split_at_mut(record.len() - CLASSIC_TAG);
-        let mut iv = [0; aead::NONCE_LEN];
-        iv[..8].copy_from_slice(&counter.to_le_bytes());
-        let nonce = aead::Nonce::assume_unique_for_key(iv);
+        let nonce = classic_nonce(*counter);
         let auth = key
             .seal_in_place_separate_tag(nonce, aead::Aad::empty(), plain)
-            .expect("bounded SS GCM record");
+            .expect("bounded SS record");
         tag.copy_from_slice(auth.as_ref());
         *counter += 1;
     }
@@ -691,26 +725,52 @@ struct ClassicSend {
 }
 
 impl ClassicSend {
-    fn seal(&mut self, chunk: &[u8]) {
-        let enc = &self.enc;
-        let len_ct = enc.encrypt(
-            &nonce(self.counter, enc.nonce_len()),
-            &(chunk.len() as u16).to_be_bytes(),
-        );
-        self.counter += 1;
-        let body_ct = enc.encrypt(&nonce(self.counter, enc.nonce_len()), chunk);
-        self.counter += 1;
+    fn prepare(&mut self, mut data: &[u8]) {
         self.frame.clear();
-        self.frame.extend_from_slice(&len_ct);
-        self.frame.extend_from_slice(&body_ct);
+        // One allocation even for a first burst spanning the destination.
+        let head = self.first.as_ref().map_or(0, Vec::len);
+        let frames = data.len().div_ceil(CLASSIC_MAX) + usize::from(head != 0);
+        self.frame
+            .reserve(data.len() + head + frames * (CLASSIC_HEADER + CLASSIC_TAG));
+        // Keep the old first-read boundary: the address can overflow
+        // the first record and must precede all later payload chunks.
+        if let Some(mut header) = self.first.take() {
+            let n = data.len().min(CLASSIC_MAX);
+            header.extend_from_slice(&data[..n]);
+            for chunk in header.chunks(CLASSIC_MAX) {
+                self.append(chunk);
+            }
+            data = &data[n..];
+        }
+        for chunk in data.chunks(CLASSIC_MAX) {
+            self.append(chunk);
+        }
+    }
+
+    fn append(&mut self, chunk: &[u8]) {
+        match &self.enc {
+            ClassicClientCipher::Gcm(key) | ClassicClientCipher::ChaCha(key) => {
+                let start = self.frame.len();
+                self.frame.extend_from_slice(&[0; CLASSIC_HEADER]);
+                self.frame.extend_from_slice(chunk);
+                self.frame.extend_from_slice(&[0; CLASSIC_TAG]);
+                seal_ring_frame(key, &mut self.counter, &mut self.frame[start..]);
+            }
+            ClassicClientCipher::Other(enc) => {
+                for record in [&(chunk.len() as u16).to_be_bytes()[..], chunk] {
+                    let iv = nonce(self.counter, enc.nonce_len());
+                    self.frame.extend(enc.encrypt(&iv, record));
+                    self.counter += 1;
+                }
+            }
+        }
     }
 }
 
 type SendHandoff = tokio::sync::oneshot::Sender<(ClassicSend, usize)>;
 
-// Small request/response exchanges need not wake a task for every
-// request. Transfer sole ownership to the original scoped sender on
-// the first bulk write, backpressure, shutdown or drop.
+// A ready socket accepts a bounded batch inline. Transfer sole ownership
+// to the scoped sender on the first short write, stall, shutdown or drop.
 struct ClassicClient {
     app: tokio::io::DuplexStream,
     direct: Option<(SendHandoff, ClassicSend)>,
@@ -749,20 +809,13 @@ impl tokio::io::AsyncWrite for ClassicClient {
         use std::pin::Pin;
         use std::task::Poll;
 
-        // Bound work in the caller. Larger writes keep the existing chunking.
-        const SHORT: usize = 2048;
         if let Some((start, send)) = self.direct.as_mut() {
             if data.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            let header_len = send.first.as_ref().map_or(0, Vec::len);
-            if data.len() <= SHORT && header_len <= 0x3fff - data.len() && !start.is_closed() {
-                if let Some(mut header) = send.first.take() {
-                    header.extend_from_slice(data);
-                    send.seal(&header);
-                } else {
-                    send.seal(data);
-                }
+            if !start.is_closed() {
+                let data = &data[..data.len().min(CLASSIC_BATCH)];
+                send.prepare(data);
                 match Pin::new(&mut send.wr).poll_write(cx, &send.frame) {
                     Poll::Ready(Ok(n)) if n == send.frame.len() => send.frame.clear(),
                     Poll::Ready(Ok(0)) => {
@@ -1620,7 +1673,7 @@ mod classic_client_tests {
                     let data = random_bytes(n);
                     buf[18..18 + n].copy_from_slice(&data);
                     let expected = ss_chunk_encrypt(&reference, &mut expected_counter, &data);
-                    seal_gcm_frame(&key, &mut counter, &mut buf[..n + 34]);
+                    seal_ring_frame(&key, &mut counter, &mut buf[..n + 34]);
                     assert_eq!(counter, expected_counter);
                     assert_eq!(&buf[..n + 34], expected, "{method} {start} {n}");
                 }
@@ -1704,6 +1757,95 @@ mod classic_client_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(got, expected, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn classic_fragmented_header_body_and_invalid_successor() {
+        for method in [
+            "aes-128-gcm",
+            "aes-192-gcm",
+            "aes-256-gcm",
+            "chacha20-ietf-poly1305",
+            "xchacha20-ietf-poly1305",
+        ] {
+            let size = ss_key_len(method).unwrap();
+            let (mut app, mut peer, master, _) = request_pair(method, 128 * 1024).await;
+            let salt = random_bytes(size);
+            let cipher = ss_cipher(method, &ss_subkey(&master, &salt, size));
+            peer.write_all(&salt).await.unwrap();
+            let mut counter = 0;
+            let mut frame = |data: &[u8]| {
+                let mut encoded = Vec::new();
+                for part in [&(data.len() as u16).to_be_bytes()[..], data] {
+                    encoded.extend(cipher.encrypt(&nonce(counter, cipher.nonce_len()), part));
+                    counter += 1;
+                }
+                encoded
+            };
+            let mut wire = frame(b"");
+            wire.extend(frame(b"one"));
+            for byte in wire {
+                peer.write_all(&[byte]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            let mut got = [0; 3];
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&got, b"one");
+            let tail = random_bytes(CLASSIC_MAX);
+            let mut wire = frame(&tail);
+            let mut bad = frame(b"hidden");
+            bad[CLASSIC_HEADER - 1] ^= 1;
+            wire.extend(bad);
+            wire.extend(frame(b"later"));
+            peer.write_all(&wire).await.unwrap();
+            let mut plain = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                app.read_to_end(&mut plain),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(plain, tail, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn classic_full_batch_short_wire_then_drop() {
+        for method in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"] {
+            let size = ss_key_len(method).unwrap();
+            for spare in [0, 7, CLASSIC_HEADER + CLASSIC_MAX + CLASSIC_TAG + 3] {
+                let (mut app, mut peer, master, mut addr) =
+                    request_pair(method, size + spare).await;
+                let payload = random_bytes(64 * 1024);
+                // A full relay read is accepted once even if the wire stalls.
+                assert_eq!(app.write(&payload).await.unwrap(), payload.len());
+                drop(app);
+                let mut wire = Vec::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    peer.read_to_end(&mut wire),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let (salt, body) = wire.split_at(size);
+                let cipher = ss_cipher(method, &ss_subkey(&master, salt, size));
+                addr.extend_from_slice(&payload[..CLASSIC_MAX]);
+                let mut counter = 0;
+                let mut expected = Vec::new();
+                for chunk in addr
+                    .chunks(CLASSIC_MAX)
+                    .chain(payload[CLASSIC_MAX..].chunks(CLASSIC_MAX))
+                {
+                    expected.extend(ss_chunk_encrypt(&cipher, &mut counter, chunk));
+                }
+                assert_eq!(expected, body, "{method} {spare}");
+            }
         }
     }
 
