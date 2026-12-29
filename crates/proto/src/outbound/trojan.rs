@@ -33,6 +33,7 @@ async fn trojan_dial_inner(
     password: &str,
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
+    common::addr::check_socks_host(&target.host)?;
     let mut header = trojan_key_hex(password).into_bytes();
     header.extend_from_slice(b"\r\n");
     header.push(0x01); // CommandTCP, transport/trojan/protocol.go

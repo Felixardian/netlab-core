@@ -25,6 +25,7 @@ pub(super) async fn tuic_conn(
     params: &TuicParams<'_>,
     inbound: &str,
 ) -> Result<quinn::Connection, CoreError> {
+    let uuid = common::parse_uuid(params.uuid).ok_or_else(|| msg("tuic: invalid uuid"))?;
     let mut guard = cache.established.lock().await;
     if let Some(conn) = guard
         .as_ref()
@@ -56,7 +57,7 @@ pub(super) async fn tuic_conn(
         log_tag: String::new(),
     };
     let (endpoint, conn, accepted) = connect(engine, cache, &dial, inbound, false).await?;
-    tuic_handshake(&conn, params, accepted);
+    tuic_handshake(&conn, params, uuid, accepted);
     spawn_datagram_loop(cache, conn.clone(), QuicUdpKind::Tuic);
     spawn_tuic_uni_loop(cache, conn.clone());
     *guard = Some(Established {
@@ -68,18 +69,8 @@ pub(super) async fn tuic_conn(
     Ok(conn)
 }
 
-pub async fn tuic_dial(
-    engine: &Arc<dyn DialContext>,
-    cache: &Arc<QuicCache>,
-    params: &TuicParams<'_>,
-    target: &Target,
-) -> Result<BoxStream, CoreError> {
-    let conn = tuic_conn(engine, cache, params, &target.inbound).await?;
-    let (mut send, recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| msg(format!("tuic open stream: {e}")))?;
-    // sing-quic tuic/client.go clientConn.Write header +
+fn connect_request(target: &Target) -> Result<Vec<u8>, CoreError> {
+    common::addr::check_socks_host(&target.host)?;
     // tuic/address.go serializer.
     let mut request = vec![5u8, 1u8];
     if let Ok(ip) = target.host.parse::<std::net::Ipv4Addr>() {
@@ -94,6 +85,22 @@ pub async fn tuic_dial(
         request.extend_from_slice(target.host.as_bytes());
     }
     request.extend_from_slice(&target.port.to_be_bytes());
+    Ok(request)
+}
+
+pub async fn tuic_dial(
+    engine: &Arc<dyn DialContext>,
+    cache: &Arc<QuicCache>,
+    params: &TuicParams<'_>,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let request = connect_request(target)?;
+    let conn = tuic_conn(engine, cache, params, &target.inbound).await?;
+    let (mut send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| msg(format!("tuic open stream: {e}")))?;
+    // sing-quic tuic/client.go clientConn.Write header +
     send.write_all(&request)
         .await
         .map_err(|e| msg(format!("tuic write connect request: {e}")))?;
@@ -105,9 +112,9 @@ pub async fn tuic_dial(
 pub(super) fn tuic_handshake(
     conn: &quinn::Connection,
     params: &TuicParams<'_>,
+    uuid: [u8; 16],
     zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
 ) {
-    let uuid = common::parse_uuid(params.uuid).unwrap_or([0u8; 16]);
     let password = params.password.to_string();
     let heartbeat = params
         .heartbeat
@@ -208,4 +215,23 @@ pub(super) fn tuic_handshake(
             }
         }
     });
+}
+
+#[test]
+fn batch101_tuic_connect_width() {
+    let mut t = Target {
+        host: "::1".into(),
+        port: 443,
+        network: "tcp".into(),
+        inbound: String::new(),
+        meta: Default::default(),
+    };
+    let ip = connect_request(&t).unwrap();
+    assert_eq!(&ip[..3], &[5, 1, 2]);
+    assert_eq!(&ip[19..], &t.port.to_be_bytes());
+    t.host = "x".repeat(255);
+    let name = connect_request(&t).unwrap();
+    assert_eq!(&name[..4], &[5, 1, 0, 255]);
+    t.host.push('x');
+    assert!(connect_request(&t).is_err());
 }

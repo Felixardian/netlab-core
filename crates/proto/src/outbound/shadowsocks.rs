@@ -554,6 +554,7 @@ async fn shadowsocks_dial_inner(
     password: &str,
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
+    common::addr::check_socks_host(&target.host)?;
     let addr = socksaddr(&target.host, target.port);
     if method == "none" {
         stream.write_all(&addr).await?;
@@ -609,9 +610,13 @@ async fn shadowsocks_dial_inner(
         let _ = send.wr.shutdown().await;
     });
     // encrypted chunks -> app; first reads server salt.
+    let failure = super::handshake::ReadFailure::default();
+    let response = failure.clone();
     runtime::spawn_scoped(async move {
         let mut salt = vec![0u8; key_len];
-        if rd.read_exact(&mut salt).await.is_err() {
+        if let Err(e) = rd.read_exact(&mut salt).await {
+            response.set(e.kind(), "shadowsocks: read response salt");
+            let _ = app_wr.shutdown().await;
             return;
         }
         let dec = ClassicClientCipher::new(&method_w, &ss_subkey(&master, &salt, key_len));
@@ -623,6 +628,17 @@ async fn shadowsocks_dial_inner(
         let mut pending_len = None;
         loop {
             match rd.read(&mut buf[used..]).await {
+                Ok(0) if counter < 2 => {
+                    response.set(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "shadowsocks: short first record",
+                    );
+                    break;
+                }
+                Err(e) if counter < 2 => {
+                    response.set(e.kind(), "shadowsocks: read first record");
+                    break;
+                }
                 Ok(0) | Err(_) => break,
                 Ok(n) => used += n,
             }
@@ -670,6 +686,12 @@ async fn shadowsocks_dial_inner(
                 break;
             }
             if failed {
+                if counter < 2 {
+                    response.set(
+                        std::io::ErrorKind::InvalidData,
+                        "shadowsocks: invalid first record",
+                    );
+                }
                 break;
             }
             buf.copy_within(pos..used, 0);
@@ -677,7 +699,7 @@ async fn shadowsocks_dial_inner(
         }
         let _ = app_wr.shutdown().await;
     });
-    Ok(Box::pin(ClassicClient {
+    Ok(failure.wrap(ClassicClient {
         app,
         direct: Some((start, send)),
     }))
@@ -1092,44 +1114,54 @@ async fn shadowsocks2022_dial(
         let _ = wr.shutdown().await;
     });
     let method_owned = method.to_string();
+    let failure = super::handshake::ReadFailure::default();
+    let response = failure.clone();
     runtime::spawn_scoped(async move {
-        // readResponse validation.
-        let mut resp_salt = vec![0u8; key_len];
-        if rd.read_exact(&mut resp_salt).await.is_err() {
-            return;
-        }
-        let dec = ss2022_cipher(&method_owned, &session_key(&resp_salt));
-        let mut fixed_ct = vec![0u8; 1 + 8 + key_len + 2 + 16];
-        if rd.read_exact(&mut fixed_ct).await.is_err() {
-            return;
-        }
-        let Ok(fixed) = dec.decrypt(&nonce(0, 12), &fixed_ct) else {
-            return;
+        use std::io::ErrorKind;
+        let header = async {
+            // readResponse validation.
+            let mut resp_salt = vec![0u8; key_len];
+            rd.read_exact(&mut resp_salt).await.map_err(|e| e.kind())?;
+            let dec = ss2022_cipher(&method_owned, &session_key(&resp_salt));
+            let mut fixed_ct = vec![0u8; 1 + 8 + key_len + 2 + 16];
+            rd.read_exact(&mut fixed_ct).await.map_err(|e| e.kind())?;
+            let fixed = dec
+                .decrypt(&nonce(0, 12), &fixed_ct)
+                .map_err(|_| ErrorKind::InvalidData)?;
+            if fixed.len() != 1 + 8 + key_len + 2 || fixed[0] != 1 {
+                return Err(ErrorKind::InvalidData); // bad header type
+            }
+            let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
+            let now = runtime::unix_now_secs();
+            if now.abs_diff(epoch) > 30 {
+                return Err(ErrorKind::InvalidData); // bad timestamp
+            }
+            if fixed[9..9 + key_len] != salt[..] {
+                return Err(ErrorKind::InvalidData); // bad request salt
+            }
+            let var_len =
+                u16::from_be_bytes(fixed[9 + key_len..11 + key_len].try_into().unwrap()) as usize;
+            let mut variable_ct = vec![0u8; var_len + 16];
+            rd.read_exact(&mut variable_ct)
+                .await
+                .map_err(|e| e.kind())?;
+            let variable = dec
+                .decrypt(&nonce(1, 12), &variable_ct)
+                .map_err(|_| ErrorKind::InvalidData)?;
+            if variable.len() != var_len {
+                return Err(ErrorKind::InvalidData);
+            }
+            // Response variable header carries initial payload.
+            Ok((dec, variable))
         };
-        if fixed.len() != 1 + 8 + key_len + 2 || fixed[0] != 1 {
-            return; // bad header type
-        }
-        let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
-        let now = runtime::unix_now_secs();
-        if now.abs_diff(epoch) > 30 {
-            return; // bad timestamp
-        }
-        if fixed[9..9 + key_len] != salt[..] {
-            return; // bad request salt
-        }
-        let var_len =
-            u16::from_be_bytes(fixed[9 + key_len..11 + key_len].try_into().unwrap()) as usize;
-        let mut variable_ct = vec![0u8; var_len + 16];
-        if rd.read_exact(&mut variable_ct).await.is_err() {
-            return;
-        }
-        let Ok(variable) = dec.decrypt(&nonce(1, 12), &variable_ct) else {
-            return;
+        let (dec, variable) = match header.await {
+            Ok(v) => v,
+            Err(kind) => {
+                response.set(kind, "shadowsocks 2022: read response header");
+                let _ = app_wr.shutdown().await;
+                return;
+            }
         };
-        if variable.len() != var_len {
-            return;
-        }
-        // Response variable header carries initial payload.
         if !variable.is_empty() && app_wr.write_all(&variable).await.is_err() {
             return;
         }
@@ -1141,7 +1173,7 @@ async fn shadowsocks2022_dial(
         }
         let _ = app_wr.shutdown().await;
     });
-    Ok(Box::pin(app))
+    Ok(failure.wrap(app))
 }
 
 // ---- Shadowsocks classic UDP (shadowaead clientPacketConn) ----
@@ -1157,6 +1189,7 @@ pub fn ss_udp_encode(
     dst: &common::UdpAddr,
     payload: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
+    common::addr::check_socks_host(&dst.host)?;
     if let Some((key_len, iv_len)) = ss_stream_params(method) {
         let master = evp_bytes_to_key(password, key_len);
         let iv = random_bytes(iv_len);

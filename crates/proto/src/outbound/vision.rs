@@ -597,33 +597,27 @@ fn wrap_vless(
         }
         let _ = wr.shutdown().await;
     });
+    let failure = super::handshake::ReadFailure::default();
+    let response = failure.clone();
     runtime::spawn_scoped(async move {
         if consume_response {
-            // ReadResponse: version + addons length + addons.
-            // Byte-by-byte with per-byte ack: the TLS bridge
-            // hands over one record and waits for its ack, so
-            // read_exact on a short first record deadlocked
-            // against the bridge waiting to deliver the next.
-            let mut head = [0u8; 2];
-            for byte in head.iter_mut() {
-                if rd.read_exact(std::slice::from_mut(byte)).await.is_err() {
-                    let _ = app_wr.shutdown().await;
-                    return;
-                }
+            if let Err(e) = super::vless::read_response(&mut rd, || {
                 if let Some(splice) = &splice {
                     splice.ack(1);
                 }
-            }
-            let addons_len = head[1] as usize;
-            for _ in 0..addons_len {
-                let mut byte = [0u8; 1];
-                if rd.read_exact(&mut byte).await.is_err() {
-                    let _ = app_wr.shutdown().await;
-                    return;
-                }
-                if let Some(splice) = &splice {
-                    splice.ack(1);
-                }
+            })
+            .await
+            {
+                response.set(
+                    e.kind(),
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        "vless: unknown version"
+                    } else {
+                        "vless: read response header"
+                    },
+                );
+                let _ = app_wr.shutdown().await;
+                return;
             }
         }
         let Some(uuid) = vision_uuid else {
@@ -831,7 +825,11 @@ fn wrap_vless(
         }
         let _ = app_wr.shutdown().await;
     });
-    Box::pin(app)
+    if consume_response {
+        failure.wrap(app)
+    } else {
+        Box::pin(app)
+    }
 }
 
 #[cfg(test)]

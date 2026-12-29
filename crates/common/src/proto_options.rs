@@ -253,7 +253,7 @@ pub fn base64_decode_strict(s: &str) -> Option<Vec<u8>> {
 /// accepts in protocol/tuic/outbound.go.
 pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 || (s.contains('-') && s.len() != 36) {
+    if !hex.is_ascii() || hex.len() != 32 || (s.contains('-') && s.len() != 36) {
         return None;
     }
     let mut out = [0u8; 16];

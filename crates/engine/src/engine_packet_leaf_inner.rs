@@ -658,6 +658,7 @@ impl Engine {
                         depth,
                     )
                     .await?;
+                common::addr::check_socks_host(&dst.host)?;
                 let mut header = protocol::trojan_key_hex(&password).into_bytes();
                 header.extend_from_slice(b"\r\n");
                 header.push(0x03); // CommandUDP
