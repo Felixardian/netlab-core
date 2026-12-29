@@ -165,8 +165,8 @@ fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> Result<(Vec<u8>, Vec<u8>), rustls
                 continue;
             }
             let secret = p384::SecretKey::from_slice(&candidate).expect("valid scalar");
-            use p384::elliptic_curve::sec1::ToEncodedPoint;
-            let pk = secret.public_key().to_encoded_point(false);
+            use p384::elliptic_curve::sec1::ToSec1Point;
+            let pk = secret.public_key().to_sec1_point(false);
             return Ok((candidate, pk.as_bytes().to_vec()));
         }
         unreachable!("P-384 DeriveKeyPair counter exhausted");
@@ -186,8 +186,8 @@ fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> Result<(Vec<u8>, Vec<u8>), rustls
                 continue;
             }
             let secret = p256::SecretKey::from_slice(&candidate).expect("valid scalar");
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
-            let pk = secret.public_key().to_encoded_point(false);
+            use p256::elliptic_curve::sec1::ToSec1Point;
+            let pk = secret.public_key().to_sec1_point(false);
             return Ok((candidate, pk.as_bytes().to_vec()));
         }
         unreachable!("P-256 DeriveKeyPair counter exhausted");
@@ -246,22 +246,14 @@ pub(crate) fn public_from_secret(kem_id: u16, sk: &[u8]) -> Result<Vec<u8>, rust
     if kem_id == KEM_P384 {
         let secret = p384::SecretKey::from_slice(sk)
             .map_err(|_| rustls::Error::General("hpke: bad secret key".into()))?;
-        use p384::elliptic_curve::sec1::ToEncodedPoint;
-        return Ok(secret
-            .public_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec());
+        use p384::elliptic_curve::sec1::ToSec1Point;
+        return Ok(secret.public_key().to_sec1_point(false).as_bytes().to_vec());
     }
     if kem_id == KEM_P256 {
         let secret = p256::SecretKey::from_slice(sk)
             .map_err(|_| rustls::Error::General("hpke: bad secret key".into()))?;
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        return Ok(secret
-            .public_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec());
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        return Ok(secret.public_key().to_sec1_point(false).as_bytes().to_vec());
     }
     if kem_id != KEM_X25519 {
         return Err(unsupported("kem", kem_id));

@@ -451,13 +451,9 @@ pub(crate) fn p521_secret() -> Result<p521::SecretKey, rustls::Error> {
 
 impl rustls::crypto::SupportedKxGroup for Secp521r1KxGroup {
     fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
-        use p521::elliptic_curve::sec1::ToEncodedPoint;
+        use p521::elliptic_curve::sec1::ToSec1Point;
         let secret = p521_secret()?;
-        let public = secret
-            .public_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec();
+        let public = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
         Ok(Box::new(Secp521r1Active { secret, public }))
     }
 

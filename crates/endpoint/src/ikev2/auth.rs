@@ -324,10 +324,10 @@ impl SignKey {
         match (self, public) {
             (SignKey::Rsa { n, e, .. }, PublicKey::Rsa { n: pn, e: pe }) => n == pn && e == pe,
             (SignKey::EcP256(key), PublicKey::EcP256(point)) => {
-                key.verifying_key().to_encoded_point(false).as_bytes() == point.as_slice()
+                key.verifying_key().to_sec1_point(false).as_bytes() == point.as_slice()
             }
             (SignKey::EcP384(key), PublicKey::EcP384(point)) => {
-                key.verifying_key().to_encoded_point(false).as_bytes() == point.as_slice()
+                key.verifying_key().to_sec1_point(false).as_bytes() == point.as_slice()
             }
             (SignKey::Ed25519(key), PublicKey::Ed25519(bytes)) => {
                 key.verifying_key().to_bytes() == *bytes
@@ -347,7 +347,7 @@ impl SignKey {
     }
 
     fn sign_scheme(&self, scheme: u16, data: &[u8]) -> Result<Vec<u8>, CoreError> {
-        use signature2::hazmat::PrehashSigner as _;
+        use signature3::hazmat::PrehashSigner as _;
         use signature3::Signer as _;
         match (self, scheme) {
             (SignKey::Rsa { n, d, .. }, 0x0401) => Ok(rsa_pkcs1_sign(
@@ -428,7 +428,7 @@ impl SignKey {
                 Ok(body)
             }
             SignKey::EcP256(key) => {
-                use signature2::hazmat::PrehashSigner as _;
+                use signature3::hazmat::PrehashSigner as _;
                 let signature: p256::ecdsa::Signature = key
                     .sign_prehash(&sha2::Sha256::digest(signed_octets))
                     .map_err(|_| msg("ikev2: ECDSA sign failed"))?;
@@ -437,7 +437,7 @@ impl SignKey {
                 Ok(body)
             }
             SignKey::EcP384(key) => {
-                use signature2::hazmat::PrehashSigner as _;
+                use signature3::hazmat::PrehashSigner as _;
                 let signature: p384::ecdsa::Signature = key
                     .sign_prehash(&sha2::Sha384::digest(signed_octets))
                     .map_err(|_| msg("ikev2: ECDSA sign failed"))?;
@@ -959,7 +959,7 @@ fn verify_signed(
             Ok(rsa_pss_sha256_verify(n, e, data, signature, salt_len))
         }
         (PublicKey::EcP256(point), "1.2.840.10045.4.3.2") => {
-            use signature2::hazmat::PrehashVerifier as _;
+            use signature3::hazmat::PrehashVerifier as _;
             let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(point)
                 .map_err(|_| msg("ikev2: invalid P-256 public key"))?;
             let signature = p256::ecdsa::Signature::from_der(signature)
@@ -969,7 +969,7 @@ fn verify_signed(
                 .is_ok())
         }
         (PublicKey::EcP384(point), "1.2.840.10045.4.3.3") => {
-            use signature2::hazmat::PrehashVerifier as _;
+            use signature3::hazmat::PrehashVerifier as _;
             let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(point)
                 .map_err(|_| msg("ikev2: invalid P-384 public key"))?;
             let signature = p384::ecdsa::Signature::from_der(signature)
@@ -1013,7 +1013,7 @@ fn verify_auth_signature(
             data,
         )),
         (9, PublicKey::EcP256(point)) => {
-            use signature2::hazmat::PrehashVerifier as _;
+            use signature3::hazmat::PrehashVerifier as _;
             let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(point)
                 .map_err(|_| msg("ikev2: invalid P-256 public key"))?;
             let signature = p256::ecdsa::Signature::from_slice(data)
@@ -1023,7 +1023,7 @@ fn verify_auth_signature(
                 .is_ok())
         }
         (10, PublicKey::EcP384(point)) => {
-            use signature2::hazmat::PrehashVerifier as _;
+            use signature3::hazmat::PrehashVerifier as _;
             let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(point)
                 .map_err(|_| msg("ikev2: invalid P-384 public key"))?;
             let signature = p384::ecdsa::Signature::from_slice(data)
@@ -1064,7 +1064,7 @@ fn verify_auth_signature(
                     Ok(rsa_pss_sha256_verify(n, e, signed_octets, signature, 32))
                 }
                 (0x0403, PublicKey::EcP256(point)) => {
-                    use signature2::hazmat::PrehashVerifier as _;
+                    use signature3::hazmat::PrehashVerifier as _;
                     let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(point)
                         .map_err(|_| msg("ikev2: invalid P-256 public key"))?;
                     let signature = p256::ecdsa::Signature::from_der(signature)
@@ -1074,7 +1074,7 @@ fn verify_auth_signature(
                         .is_ok())
                 }
                 (0x0503, PublicKey::EcP384(point)) => {
-                    use signature2::hazmat::PrehashVerifier as _;
+                    use signature3::hazmat::PrehashVerifier as _;
                     let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(point)
                         .map_err(|_| msg("ikev2: invalid P-384 public key"))?;
                     let signature = p384::ecdsa::Signature::from_der(signature)

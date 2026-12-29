@@ -661,13 +661,9 @@ pub(crate) fn gen_key_share_with_x25519(
             })
         }
         25 => {
-            use p521::elliptic_curve::sec1::ToEncodedPoint;
+            use p521::elliptic_curve::sec1::ToSec1Point;
             let secret = crate::tls::p521_secret().map_err(|e| msg(format!("tls13: {e}")))?;
-            let public = secret
-                .public_key()
-                .to_encoded_point(false)
-                .as_bytes()
-                .to_vec();
+            let public = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
             Ok(KeyShare {
                 group,
                 private: SharePrivate::P521(secret),

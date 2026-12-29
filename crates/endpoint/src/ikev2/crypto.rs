@@ -136,7 +136,7 @@ pub(super) fn dh_generate(group: u16) -> Result<DhKeypair, CoreError> {
         DH_P256 => {
             let secret = p256::SecretKey::from_slice(&random_bytes(32))
                 .map_err(|e| msg(format!("ikev2: p256 key: {e}")))?;
-            let point = secret.public_key().to_encoded_point(false);
+            let point = secret.public_key().to_sec1_point(false);
             let public = point.as_bytes()[1..].to_vec(); // x||y, no 0x04
             Ok(DhKeypair {
                 public,

@@ -470,12 +470,8 @@ fn ephemeral(group: u16) -> Result<Ephemeral, CoreError> {
                 }
             }
             let secret = secret.ok_or_else(|| msg("tls: key generation failed"))?;
-            use p521::elliptic_curve::sec1::ToEncodedPoint;
-            let public = secret
-                .public_key()
-                .to_encoded_point(false)
-                .as_bytes()
-                .to_vec();
+            use p521::elliptic_curve::sec1::ToSec1Point;
+            let public = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
             Ok(Ephemeral {
                 group,
                 private: EphemeralPrivate::P521(secret),

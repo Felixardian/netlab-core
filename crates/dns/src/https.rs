@@ -3,6 +3,8 @@
 
 #[allow(unused_imports)]
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::time::{timeout_at, Instant as Deadline};
 
 /// One acquired DoH connection for an exchange attempt.
 enum DohAcquired {
@@ -22,6 +24,185 @@ impl DohAcquired {
             DohAcquired::H1 { from_pool, .. } | DohAcquired::H2 { from_pool, .. } => *from_pool,
         }
     }
+}
+
+// Preserve the failure's scope until the pool decision has been made.
+// CoreError's display string is for callers, not a transport classifier.
+enum H2Failure {
+    Connection(CoreError),
+    Reset(CoreError),
+    Stream(CoreError),
+    Timeout,
+}
+
+impl H2Failure {
+    fn transport(stage: &str, error: h2::Error) -> Self {
+        let detail = msg(format!("dns: https h2 {stage}: {error}"));
+        if error.is_go_away() || error.is_io() {
+            Self::Connection(detail)
+        } else if error.is_reset()
+            && error.is_remote()
+            && matches!(
+                error.reason(),
+                Some(h2::Reason::REFUSED_STREAM | h2::Reason::CANCEL)
+            )
+        {
+            Self::Reset(detail)
+        } else {
+            Self::Stream(detail)
+        }
+    }
+
+    fn into_core(self) -> CoreError {
+        match self {
+            Self::Connection(e) | Self::Reset(e) | Self::Stream(e) => e,
+            Self::Timeout => msg("dns: https timeout"),
+        }
+    }
+}
+
+// CANCEL/REFUSED_STREAM are scoped to one stream. Preserve the existing
+// one-shot fresh retry without evicting an otherwise reusable generation.
+#[derive(Clone, Copy)]
+enum DohRetry {
+    Initial,
+    Fresh,
+    Bypass(u64),
+    Recover(u64),
+}
+
+impl DohRetry {
+    fn excluded(self) -> Option<u64> {
+        match self {
+            Self::Bypass(id) | Self::Recover(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+struct DohRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    host: &'a str,
+    headers: &'a [(String, String)],
+    body: &'a [u8],
+}
+
+impl DohRequest<'_> {
+    async fn h2(
+        &self,
+        send: h2::client::SendRequest<bytes::Bytes>,
+        deadline: Deadline,
+        headers_received: &AtomicBool,
+    ) -> Result<Message, H2Failure> {
+        let Self {
+            method,
+            path,
+            host,
+            headers,
+            body,
+        } = *self;
+        let uri = if method == "GET" {
+            format!("https://{host}{path}?dns={}", base64url(body))
+        } else {
+            format!("https://{host}{path}")
+        };
+        let mut builder = http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("accept", "application/dns-message");
+        if method != "GET" {
+            builder = builder
+                .header("content-type", "application/dns-message")
+                .header("content-length", body.len().to_string());
+        }
+        for (name, value) in headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let request = builder
+            .body(())
+            .map_err(|e| H2Failure::Stream(msg(format!("dns: https request: {e}"))))?;
+        let exchange = async {
+            let mut ready = send
+                .ready()
+                .await
+                .map_err(|e| H2Failure::Connection(msg(format!("dns: https h2 ready: {e}"))))?;
+            let (response, mut send_stream) = ready
+                .send_request(request, method == "GET")
+                .map_err(|e| H2Failure::transport("send", e))?;
+            if method != "GET" {
+                send_stream
+                    .send_data(bytes::Bytes::copy_from_slice(body), true)
+                    .map_err(|e| H2Failure::transport("body", e))?;
+            }
+            let response = response
+                .await
+                .map_err(|e| H2Failure::transport("response", e))?;
+            headers_received.store(true, Ordering::Relaxed);
+            if response.status() != http::StatusCode::OK {
+                return Err(H2Failure::Stream(msg(format!(
+                    "dns: https status: {}",
+                    response.status().as_u16()
+                ))));
+            }
+            let mut body_stream = response.into_body();
+            let mut raw = Vec::new();
+            while let Some(chunk) = body_stream.data().await {
+                let chunk = chunk.map_err(|e| H2Failure::transport("data", e))?;
+                let _ = body_stream.flow_control().release_capacity(chunk.len());
+                raw.extend_from_slice(&chunk);
+                if raw.len() > 1024 * 1024 {
+                    return Err(H2Failure::Stream(msg("dns: https response too large")));
+                }
+            }
+            Message::decode(&raw).map_err(H2Failure::Stream)
+        };
+        timeout_at(deadline, exchange)
+            .await
+            .map_err(|_| H2Failure::Timeout)?
+    }
+}
+
+// A failed recovery must never cancel a healthy late reply. Conversely,
+// a definitive response error on the original request must still surface.
+// Both futures borrow the same exchange and are dropped on cancellation.
+async fn race_silent_stream(
+    original: impl std::future::Future<Output = Result<Message, H2Failure>>,
+    rescue: impl std::future::Future<Output = Result<Message, CoreError>>,
+) -> Result<Message, CoreError> {
+    tokio::pin!(original, rescue);
+    tokio::select! {
+        biased;
+        result = &mut original => match result {
+            Err(H2Failure::Connection(_) | H2Failure::Reset(_)) => rescue.await,
+            other => other.map_err(H2Failure::into_core),
+        },
+        result = &mut rescue => match result {
+            Ok(reply) => Ok(reply),
+            Err(_) => original.await.map_err(H2Failure::into_core),
+        },
+    }
+}
+
+fn check_doh_response(wire: &Message, message: Message) -> Result<Message, CoreError> {
+    let matches = message.id == wire.id
+        && message.flags & 0x8000 != 0
+        && message.questions.len() == wire.questions.len()
+        && message
+            .questions
+            .iter()
+            .zip(&wire.questions)
+            .all(|(q, expected)| {
+                q.qtype == expected.qtype
+                    && q.qclass == expected.qclass
+                    && q.name
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(expected.name.trim_end_matches('.'))
+            });
+    if !matches {
+        return Err(msg("dns: https response does not match query"));
+    }
+    Ok(message)
 }
 
 impl DnsRouter {
@@ -150,84 +331,107 @@ impl DnsRouter {
         // http.Transport); only HTTP/1.1 keeps exclusive
         // checkout. Establishment is single-flighted per pool
         // key so a cold burst dials once.
-        let mut exclude_h2: Option<u64> = None;
+        let deadline = ctx
+            .deadline
+            .unwrap_or_else(|| Deadline::now() + self.ctx_remaining(ctx));
+        let ctx = &ctx.with_deadline(deadline);
+        let h2_request = DohRequest {
+            method,
+            path,
+            host: &host,
+            headers,
+            body: &body,
+        };
+        let mut policy = DohRetry::Initial;
         for attempt in 0..2 {
-            let acquired = self
-                .acquire_doh(&pool_key, &dial, ctx, attempt > 0, exclude_h2)
-                .await?;
-            let from_pool = acquired.is_from_pool();
-            // Reserve one fresh dial for a half-open pooled connection
-            // (pre-9ce28c0). A healthy but slow h2 stream must not be
-            // replayed on a very short budget. Allow at least 350ms per
-            // leg for h2. Never cut the replacement attempt short.
-            let remaining = self.ctx_remaining(ctx);
-            let window = (remaining / 2).min(Duration::from_secs(2));
-            let pooled_deadline = (from_pool
-                && attempt == 0
-                && (matches!(acquired, DohAcquired::H1 { .. })
-                    || window >= Duration::from_millis(350)))
-            .then(|| tokio::time::Instant::now() + window);
-            let attempt_ctx;
-            let attempt_ctx = match pooled_deadline {
-                Some(deadline) => {
-                    attempt_ctx = ctx.with_deadline(deadline);
-                    &attempt_ctx
-                }
-                None => ctx,
-            };
-            let mut acquired = acquired;
-            let round_trip = async {
-                match &mut acquired {
-                    DohAcquired::H1 { stream, .. } => {
-                        self.https_round_trip(stream, &request, attempt_ctx).await
-                    }
-                    DohAcquired::H2 { session, .. } => self
-                        .https_h2_round_trip(
-                            session.0.send.clone(),
-                            method,
-                            path,
-                            &host,
-                            headers,
-                            &body,
-                            attempt_ctx,
-                        )
+            let mut acquired = self.acquire_doh(&pool_key, &dial, ctx, policy).await?;
+            let retry = attempt == 0 && acquired.is_from_pool();
+            let result = match &mut acquired {
+                DohAcquired::H1 { stream, .. } => {
+                    // Keep the exclusive H1 stale-connection policy, including
+                    // the bound on a write which doesn't have its own timeout.
+                    let end = if retry {
+                        Deadline::now() + (self.ctx_remaining(ctx) / 2).min(Duration::from_secs(2))
+                    } else {
+                        deadline
+                    };
+                    let leg = ctx.with_deadline(end);
+                    let result = timeout_at(end, self.https_round_trip(stream, &request, &leg))
                         .await
-                        .map(|message| (message, true)),
+                        .map_err(|_| msg("dns: https pooled connection timeout"))
+                        .and_then(|result| result);
+                    if let Err(error) = &result {
+                        if retry && !self.ctx_remaining(ctx).is_zero() {
+                            if error_class(&error.to_string()) == "timeout" {
+                                self.dns_state.doh_pool.lock().unwrap().remove(&pool_key);
+                            }
+                            policy = DohRetry::Fresh;
+                            continue;
+                        }
+                    }
+                    result
                 }
-            };
-            let result = match pooled_deadline {
-                // Also bounds the h1 write, which has no
-                // internal timeout.
-                Some(deadline) => tokio::time::timeout_at(deadline, round_trip)
-                    .await
-                    .map_err(|_| msg("dns: https pooled connection timeout"))
-                    .and_then(|result| result),
-                None => round_trip.await,
+                DohAcquired::H2 { session, .. } => {
+                    let id = session.0.id;
+                    let received = AtomicBool::new(false);
+                    let original =
+                        self.doh_h2_attempt(&pool_key, session, &h2_request, deadline, &received);
+                    tokio::pin!(original);
+                    let remaining = self.ctx_remaining(ctx);
+                    let outcome = if retry && remaining >= Duration::from_millis(700) {
+                        // Reserve a small tail for a silent stream, never a
+                        // hard timeout on the original request. No 2s cap.
+                        let reserve = (remaining / 6).min(Duration::from_millis(300));
+                        match timeout_at(deadline - reserve, &mut original).await {
+                            Ok(result) => result,
+                            Err(_) if received.load(Ordering::Relaxed) => original.await,
+                            Err(_) => {
+                                let rescue = async {
+                                    let mut fresh = self
+                                        .acquire_doh(&pool_key, &dial, ctx, DohRetry::Recover(id))
+                                        .await?;
+                                    let answer = match &mut fresh {
+                                        DohAcquired::H1 { stream, .. } => self
+                                            .https_round_trip(stream, &request, ctx)
+                                            .await
+                                            .map(|(msg, _)| msg),
+                                        DohAcquired::H2 { session, .. } => self
+                                            .doh_h2_attempt(
+                                                &pool_key,
+                                                session,
+                                                &h2_request,
+                                                deadline,
+                                                &AtomicBool::new(false),
+                                            )
+                                            .await
+                                            .map_err(H2Failure::into_core),
+                                    }?;
+                                    check_doh_response(&wire, answer)
+                                };
+                                let answer = race_silent_stream(original, rescue).await?;
+                                return check_doh_response(&wire, answer);
+                            }
+                        }
+                    } else {
+                        original.await
+                    };
+                    match outcome {
+                        Ok(message) => Ok((message, true)),
+                        Err(failure) if retry && !self.ctx_remaining(ctx).is_zero() => {
+                            policy = match failure {
+                                H2Failure::Connection(_) => DohRetry::Fresh,
+                                H2Failure::Reset(_) => DohRetry::Bypass(id),
+                                other => return Err(other.into_core()),
+                            };
+                            continue;
+                        }
+                        Err(failure) => return Err(failure.into_core()),
+                    }
+                }
             };
             match result {
                 Ok((message, reusable)) => {
-                    // A pooled connection with a leftover response
-                    // would otherwise answer this query with
-                    // another name's (often empty) result.
-                    let question_matches =
-                        message.id == wire.id
-                            && message.flags & 0x8000 != 0
-                            && message.questions.len() == wire.questions.len()
-                            && message.questions.iter().zip(&wire.questions).all(
-                                |(q, expected)| {
-                                    q.qtype == expected.qtype
-                                        && q.qclass == expected.qclass
-                                        && q.name.trim_end_matches('.').eq_ignore_ascii_case(
-                                            expected.name.trim_end_matches('.'),
-                                        )
-                                },
-                            );
-                    if !question_matches {
-                        if let DohAcquired::H2 { session, .. } = &acquired {
-                            self.evict_doh_h2(&pool_key, session.0.id);
-                        }
-                        return Err(msg("dns: https response does not match query"));
-                    }
+                    let message = check_doh_response(&wire, message)?;
                     if reusable {
                         if let DohAcquired::H1 { stream, .. } = acquired {
                             let mut pool = self.dns_state.doh_pool.lock().unwrap();
@@ -260,52 +464,43 @@ impl DnsRouter {
                     }
                     return Ok(message);
                 }
-                Err(error) => {
-                    let is_timeout = error_class(&error.to_string()) == "timeout";
-                    // Remove just this generation, even if several streams
-                    // stalled. Existing streams hold their own Arc and can
-                    // finish. Late failures cannot unpool the replacement.
-                    if let DohAcquired::H2 { session, .. } = &acquired {
-                        exclude_h2 = Some(session.0.id);
-                        self.evict_doh_h2(&pool_key, session.0.id);
-                    }
-                    if from_pool
-                        && attempt == 0
-                        && (!is_timeout || pooled_deadline.is_some())
-                        && !self.ctx_remaining(ctx).is_zero()
-                    {
-                        // A pooled h1 connection that stalls
-                        // (not a clean idle close) means the
-                        // detour path died: drain the rest of
-                        // the pool so each query does not burn
-                        // one; the fresh retry dials again.
-                        if is_timeout && matches!(acquired, DohAcquired::H1 { .. }) {
-                            self.dns_state.doh_pool.lock().unwrap().remove(&pool_key);
-                        }
-                        continue;
-                    }
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
         }
         Err(msg("dns: https exchange failed"))
     }
 
-    /// Check out a DoH connection: shared h2 session clone
-    /// first, then an idle h1 stream (unless `skip_h1`, the
-    /// fresh-retry path), else single-flight establishment
-    /// under the per-key gate (followers re-check the pools
-    /// after the leader dials and reuse its h2 session).
-    /// `exclude_h2` keeps a retry off the session it just
-    /// evicted if a concurrent query reinserted it.
+    async fn doh_h2_attempt(
+        &self,
+        key: &str,
+        session: &DohInFlight,
+        request: &DohRequest<'_>,
+        deadline: Deadline,
+        received: &AtomicBool,
+    ) -> Result<Message, H2Failure> {
+        let result = request.h2(session.0.send.clone(), deadline, received).await;
+        // A local request, HTTP status, malformed DNS message or RST_STREAM
+        // says nothing about other streams. Only evict the failed generation.
+        if matches!(result, Err(H2Failure::Connection(_)))
+            || (matches!(result, Err(H2Failure::Timeout)) && !received.load(Ordering::Relaxed))
+            || session.0.task.is_finished()
+        {
+            self.evict_doh_h2(key, session.0.id);
+        }
+        result
+    }
+
+    /// Check both pools before and after waiting for the per-key gate.
+    /// A retry skips idle H1 and may reuse a newer H2 generation.
     async fn acquire_doh(
         self: &Arc<Self>,
         pool_key: &str,
         remote: &RemoteDns,
         ctx: &QueryCtx<'_>,
-        skip_h1: bool,
-        exclude_h2: Option<u64>,
+        policy: DohRetry,
     ) -> Result<DohAcquired, CoreError> {
+        let exclude_h2 = policy.excluded();
+        let skip_h1 = !matches!(policy, DohRetry::Initial);
         if let Some(session) = self.doh_h2_checkout(pool_key, exclude_h2) {
             return Ok(DohAcquired::H2 {
                 session: DohInFlight::new(session),
@@ -322,21 +517,21 @@ impl DnsRouter {
         }
         // Capped + idle-pruned gate map (batch 2).
         let gate = gate_for(&self.dns_state.doh_gates, pool_key);
-        // Preserve single establishment on a healthy cold burst. If the
-        // owner stalls in CONNECT/TLS, allow one additional establishment
-        // per key, under the same exchange budget and exchange permits.
-        // All waiters still recheck both pools before sending any bytes.
-        let remaining = self.ctx_remaining(ctx);
-        let _guard = tokio::time::timeout(remaining, async {
-            tokio::select! {
-                biased;
-                guard = gate.lock_owned() => guard,
-                guard = async {
-                    tokio::time::sleep((remaining / 2).min(Duration::from_secs(1))).await;
-                    gate_for(&self.dns_state.doh_gates, &format!("spare:{pool_key}")).lock_owned().await
-                } => guard,
+        // A rescue waiting behind another dial may consume its result,
+        // but must not start a cascade of near-deadline replacement dials
+        // if that dial fails. Normal cold waiters can still take over.
+        let (guard, waited) = match gate.clone().try_lock_owned() {
+            Ok(guard) => {
+                drop(gate);
+                (guard, false)
             }
-        }).await.map_err(|_| msg("dns: https timeout"))?;
+            Err(_) => {
+                let guard = tokio::time::timeout(self.ctx_remaining(ctx), gate.lock_owned())
+                    .await
+                    .map_err(|_| msg("dns: https timeout"))?;
+                (guard, true)
+            }
+        };
         if let Some(session) = self.doh_h2_checkout(pool_key, exclude_h2) {
             return Ok(DohAcquired::H2 {
                 session: DohInFlight::new(session),
@@ -351,7 +546,14 @@ impl DnsRouter {
                 });
             }
         }
-        let stream = self.dial_remote(remote, 443, ctx).await?;
+        if waited && matches!(policy, DohRetry::Recover(_)) {
+            return Err(msg("dns: https recovery unavailable"));
+        }
+        let (stream, _guard) = if remote.detour.is_some() {
+            self.doh_detour_connect(remote, ctx, guard).await?
+        } else {
+            (self.dial_remote(remote, 443, ctx).await?, guard)
+        };
         // https.go NewHTTPS: ALPN h2 + http/1.1 only when the
         // user configured none (D5).
         let (tls, alpn) = tokio::time::timeout(
@@ -382,12 +584,23 @@ impl DnsRouter {
             let mut pool = self.dns_state.doh_h2_pool.lock().unwrap();
             if let Some(current) = pool
                 .get(pool_key)
-                .filter(|s| Some(s.id) != exclude_h2 && !s.idle_expired())
+                .filter(|s| Some(s.id) != exclude_h2 && !s.idle_expired() && !s.task.is_finished())
             {
                 return Ok(DohAcquired::H2 {
                     session: DohInFlight::new(current.clone()),
                     from_pool: true,
                 });
+            }
+            if let DohRetry::Bypass(id) = policy {
+                if pool
+                    .get(pool_key)
+                    .is_some_and(|s| s.id == id && !s.idle_expired())
+                {
+                    return Ok(DohAcquired::H2 {
+                        session: DohInFlight::new(session),
+                        from_pool: false,
+                    });
+                }
             }
             // Insert before releasing the gate so followers
             // multiplex over this session. Capped keys
@@ -399,9 +612,7 @@ impl DnsRouter {
                 pool_key.to_string(),
                 session.clone(),
                 DNS_DOH_POOL_CAP,
-                |session: &Arc<DohH2Session>| {
-                    session.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
-                },
+                |session: &Arc<DohH2Session>| session.in_flight.load(Ordering::SeqCst) == 0,
                 |session: &Arc<DohH2Session>| *session.last_used.lock().unwrap(),
             );
             Ok(DohAcquired::H2 {
@@ -416,6 +627,79 @@ impl DnsRouter {
         }
     }
 
+    // Only an unresponsive detour CONNECT may yield to a queued
+    // exchange. Drop that dial *before* releasing the same gate. TLS,
+    // H2 and direct dials never race a timer-triggered second dial.
+    async fn doh_detour_connect(
+        self: &Arc<Self>,
+        remote: &RemoteDns,
+        ctx: &QueryCtx<'_>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(DohStream, tokio::sync::OwnedMutexGuard<()>), CoreError> {
+        let owned = OwnedQueryCtx::from_ctx(ctx);
+        let router = self.clone();
+        let remote = remote.clone();
+        let dial =
+            Box::pin(async move { router.dial_remote(&remote, 443, &owned.query_ctx()).await });
+        // Poll on the caller's task to inherit the DNS recursion path,
+        // dialer and engine scopes. A suspended owner need not be polled
+        // for its queued peers to make progress.
+        let slot = Arc::new(Mutex::new(Some((dial, guard))));
+        let weak = Arc::downgrade(&slot);
+        let mut watch = runtime::spawn_scoped(async move {
+            // Avoid penalizing a lone slow proxy. With a waiting peer,
+            // one CONNECT gets a 1.5s head start before handing off.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            loop {
+                let Some(slot) = weak.upgrade() else {
+                    return;
+                };
+                let yielded = {
+                    let mut state = slot.lock().unwrap();
+                    let Some((_, guard)) = state.as_ref() else {
+                        return;
+                    };
+                    // The gate map and the owner hold one reference each.
+                    if Arc::strong_count(tokio::sync::OwnedMutexGuard::mutex(guard)) > 2 {
+                        state.take()
+                    } else {
+                        None
+                    }
+                };
+                // Drop the CONNECT future outside the slot lock and
+                // before waking anyone blocked on the gate.
+                if let Some((dial, guard)) = yielded {
+                    drop(dial);
+                    drop(guard);
+                    return;
+                }
+                drop(slot);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _abort = AbortOnDrop(watch.abort_handle());
+        let poll = std::future::poll_fn(|cx| {
+            let mut state = slot.lock().unwrap();
+            let Some((dial, _)) = state.as_mut() else {
+                return std::task::Poll::Ready(Err(msg("dns: detour connect timeout")));
+            };
+            let result = std::task::ready!(std::future::Future::poll(dial.as_mut(), cx));
+            let (_, guard) = state.take().unwrap();
+            std::task::Poll::Ready(result.map(|stream| (stream, guard)))
+        });
+        tokio::select! {
+            biased;
+            result = poll => result,
+            _ = &mut watch => Err(msg("dns: detour connect timeout")),
+        }
+    }
+
     fn doh_h2_checkout(
         &self,
         pool_key: &str,
@@ -423,10 +707,14 @@ impl DnsRouter {
     ) -> Option<Arc<DohH2Session>> {
         let mut pool = self.dns_state.doh_h2_pool.lock().unwrap();
         match pool.get(pool_key) {
-            Some(session) if Some(session.id) != exclude_h2 && !session.idle_expired() => {
+            Some(session)
+                if Some(session.id) != exclude_h2
+                    && !session.idle_expired()
+                    && !session.task.is_finished() =>
+            {
                 Some(session.clone())
             }
-            Some(session) if session.idle_expired() => {
+            Some(session) if session.idle_expired() || session.task.is_finished() => {
                 pool.remove(pool_key);
                 None
             }
@@ -472,63 +760,20 @@ impl DnsRouter {
         body: &[u8],
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        let uri = if method == "GET" {
-            format!("https://{host}{path}?dns={}", base64url(body))
-        } else {
-            format!("https://{host}{path}")
-        };
-        let mut builder = http::Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("accept", "application/dns-message");
-        if method != "GET" {
-            builder = builder
-                .header("content-type", "application/dns-message")
-                .header("content-length", body.len().to_string());
+        let received = AtomicBool::new(false);
+        let deadline = ctx
+            .deadline
+            .unwrap_or_else(|| Deadline::now() + self.ctx_remaining(ctx));
+        DohRequest {
+            method,
+            path,
+            host,
+            headers,
+            body,
         }
-        for (name, value) in headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        let request = builder
-            .body(())
-            .map_err(|e| msg(format!("dns: https request: {e}")))?;
-        let exchange = async {
-            let mut ready = send
-                .ready()
-                .await
-                .map_err(|e| msg(format!("dns: https h2 ready: {e}")))?;
-            let (response, mut send_stream) = ready
-                .send_request(request, method == "GET")
-                .map_err(|e| msg(format!("dns: https h2 send: {e}")))?;
-            if method != "GET" {
-                send_stream
-                    .send_data(bytes::Bytes::copy_from_slice(body), true)
-                    .map_err(|e| msg(format!("dns: https h2 body: {e}")))?;
-            }
-            let response = response
-                .await
-                .map_err(|e| msg(format!("dns: https h2 response: {e}")))?;
-            if response.status() != http::StatusCode::OK {
-                return Err(msg(format!(
-                    "dns: https status: {}",
-                    response.status().as_u16()
-                )));
-            }
-            let mut body_stream = response.into_body();
-            let mut raw = Vec::new();
-            while let Some(chunk) = body_stream.data().await {
-                let chunk = chunk.map_err(|e| msg(format!("dns: https h2 data: {e}")))?;
-                let _ = body_stream.flow_control().release_capacity(chunk.len());
-                raw.extend_from_slice(&chunk);
-                if raw.len() > 1024 * 1024 {
-                    return Err(msg("dns: https response too large"));
-                }
-            }
-            Message::decode(&raw)
-        };
-        tokio::time::timeout(self.ctx_remaining(ctx), exchange)
-            .await
-            .map_err(|_| msg("dns: https timeout"))?
+        .h2(send, deadline, &received)
+        .await
+        .map_err(H2Failure::into_core)
     }
 
     /// One HTTP/1.1 request/response on a DoH connection.
@@ -552,14 +797,14 @@ impl DnsRouter {
         let mut raw = Vec::new();
         let read_deadline = ctx
             .deadline
-            .unwrap_or_else(|| tokio::time::Instant::now() + self.ctx_remaining(ctx));
+            .unwrap_or_else(|| Deadline::now() + self.ctx_remaining(ctx));
         let mut eof = false;
         loop {
             if http_response_complete(&raw) {
                 break;
             }
             let mut chunk = [0u8; 8192];
-            match tokio::time::timeout_at(read_deadline, tls.read(&mut chunk)).await {
+            match timeout_at(read_deadline, tls.read(&mut chunk)).await {
                 Err(_) => return Err(msg("dns: https timeout")),
                 Ok(Ok(0)) => {
                     eof = true;

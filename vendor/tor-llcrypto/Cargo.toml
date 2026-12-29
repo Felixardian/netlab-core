@@ -1,0 +1,228 @@
+[package]
+edition = "2024"
+rust-version = "1.92"
+name = "tor-llcrypto"
+version = "0.49.0"
+authors = [
+    "The Tor Project, Inc.",
+    "Nick Mathewson <nickm@torproject.org>",
+]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Low level cryptography wrappers used by Tor"
+homepage = "https://gitlab.torproject.org/tpo/core/arti/-/wikis/home"
+readme = "README.md"
+keywords = [
+    "tor",
+    "arti",
+    "cryptography",
+]
+categories = ["cryptography"]
+license = "MIT OR Apache-2.0"
+repository = "https://gitlab.torproject.org/tpo/core/arti.git/"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+__is_experimental = []
+__is_nonadditive = []
+cvt-x25519 = []
+default = []
+experimental = [
+    "relay",
+    "hsv3-client",
+    "hsv3-service",
+    "keymgr",
+    "testing",
+]
+full = [
+    "memquota-memcost",
+    "rng-compat",
+    "safelog/full",
+    "tor-memquota-cost?/full",
+    "tor-error/full",
+]
+hsv3-client = ["__is_experimental"]
+hsv3-service = ["__is_experimental"]
+keymgr = [
+    "cvt-x25519",
+    "__is_experimental",
+]
+memquota-memcost = ["tor-memquota-cost"]
+relay = [
+    "cvt-x25519",
+    "__is_experimental",
+]
+rng-compat = []
+testing = ["__is_experimental"]
+with-openssl = [
+    "openssl",
+    "typenum",
+    "cipher",
+    "__is_nonadditive",
+]
+
+[lib]
+name = "tor_llcrypto"
+path = "src/lib.rs"
+
+[dependencies.aes]
+version = "0.9"
+features = ["zeroize"]
+
+[dependencies.base64ct]
+version = "1.8.3"
+
+[dependencies.cipher]
+version = "0.5.2"
+features = ["zeroize"]
+optional = true
+
+[dependencies.ctr]
+version = "0.10"
+features = ["zeroize"]
+
+[dependencies.curve25519-dalek]
+version = "5.0"
+
+[dependencies.der-parser]
+version = "10"
+features = ["serialize"]
+
+[dependencies.derive-deftly]
+version = "~1.14.0"
+
+[dependencies.derive_more]
+version = "2.1.1"
+features = ["full"]
+
+[dependencies.digest]
+version = "0.11.3"
+
+[dependencies.ed25519-dalek]
+version = "3.0"
+features = [
+    "batch",
+    "hazmat",
+]
+
+[dependencies.educe]
+version = "0.4.23"
+
+[dependencies.hex]
+version = "0.4"
+
+[dependencies.openssl]
+version = "0.10.81"
+optional = true
+
+[dependencies.rand]
+version = "0.10.3"
+
+[dependencies.rand_core]
+version = "0.10.1"
+
+[dependencies.rand_core_06]
+version = "0.6"
+default-features = false
+package = "rand_core"
+
+[dependencies.rand_jitter]
+version = "0.6"
+features = ["std"]
+
+[dependencies.reseeding_rng]
+version = "0.10.7"
+
+[dependencies.rsa]
+version = "0.10"
+
+[dependencies.safelog]
+version = "0.10.1"
+
+[dependencies.serde]
+version = "1.0.229"
+
+[dependencies.sha1]
+version = "0.11.0"
+
+[dependencies.sha2]
+version = "0.11.1"
+features = ["oid"]
+
+[dependencies.sha3]
+version = "0.12.0"
+
+[dependencies.shake]
+version = "0.1"
+
+[dependencies.signature]
+version = "3"
+
+[dependencies.subtle]
+version = "2"
+
+[dependencies.thiserror]
+version = "2"
+
+[dependencies.tor-error]
+version = "0.49.0"
+
+[dependencies.tor-memquota-cost]
+version = "0.49.0"
+optional = true
+default-features = false
+
+[dependencies.typenum]
+version = "1.20.1"
+optional = true
+
+[dependencies.visibility]
+version = "0.1.1"
+
+[dependencies.x25519-dalek]
+version = "3.0.0"
+features = ["static_secrets"]
+
+[dependencies.zeroize]
+version = "1"
+
+[dev-dependencies.cipher]
+version = "0.5.2"
+
+[dev-dependencies.hex-literal]
+version = "1.1"
+
+[dev-dependencies.rand]
+version = "0.10.3"
+
+[dev-dependencies.serde_test]
+version = "1.0.177"
+
+[dev-dependencies.tor-basic-utils]
+version = "0.49.0"
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))'.dependencies.rdrand]
+version = "0.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.rand_chacha]
+version = "0.10.0"
+
+[target.wasm32-unknown-unknown.dependencies.getrandom]
+version = "0.4.3"
+features = ["wasm_js"]
+
+[target.wasm32-unknown-unknown.dependencies.getrandom_02]
+version = "0.2.17"
+features = ["js"]
+package = "getrandom"
+
+[target.wasm32-unknown-unknown.dependencies.getrandom_03]
+version = "0.3.4"
+features = ["wasm_js"]
+package = "getrandom"
