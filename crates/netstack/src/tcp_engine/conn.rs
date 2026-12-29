@@ -132,6 +132,9 @@ pub(crate) struct Conn {
     /// Per-segment send records for RACK (RFC 8985):
     /// (start off, end off, sent ms, retransmitted).
     pub(crate) tx_segments: VecDeque<(usize, usize, u64, bool)>,
+    /// Number of entries through the last retransmission or backwards
+    /// clock step. The suffix is sequential first sends in time order.
+    pub(crate) rack_unordered_prefix: usize,
     /// Latest send time of a segment known delivered
     /// (cumulatively ACKed or SACKed), RACK's xmit clock.
     pub(crate) rack_delivered_ms: Option<u64>,

@@ -28,26 +28,39 @@ pub(crate) fn ack_threshold(conn: &Conn) -> usize {
 /// Candidates inside the reordering window arm
 /// `rack_deadline_ms` instead of being declared lost.
 pub(crate) fn rack_detect(conn: &mut Conn, now_ms: u64, force: bool) -> Vec<(usize, usize)> {
-    // Update the delivered xmit clock and prune ACKed
-    // segment records.
+    // Cumulative ACKs retire the front in amortized constant time per
+    // original segment. Account for their send times even after compaction.
+    while let Some(&(_, end, sent_ms, _)) = conn.tx_segments.front() {
+        if end > conn.tx_una {
+            break;
+        }
+        conn.rack_delivered_ms = Some(conn.rack_delivered_ms.unwrap_or(0).max(sent_ms));
+        conn.tx_segments.pop_front();
+        conn.rack_unordered_prefix = conn.rack_unordered_prefix.saturating_sub(1);
+    }
+    // No SACK, no retry record behind an unacked segment, and every
+    // remaining send is at least as recent as the delivery clock. No
+    // packet can be lost by RACK's strict send-time rule in this case.
+    if conn.sacked.is_empty()
+        && conn.rack_unordered_prefix == 0
+        && conn
+            .tx_segments
+            .front()
+            .is_none_or(|&(_, _, ms, _)| ms >= conn.rack_delivered_ms.unwrap_or(0))
+    {
+        conn.rack_deadline_ms = None;
+        return Vec::new();
+    }
+    // Retransmits may be ACKed behind a hole. Keep the full evidence
+    // path, including newer copies of an earlier sequence number.
     for &(start, end, sent_ms, _) in &conn.tx_segments {
-        let delivered = end <= conn.tx_una
+        if end <= conn.tx_una
             || conn
                 .sacked
                 .iter()
-                .any(|&(a, b)| a <= start as i64 && end as i64 <= b);
-        if delivered {
-            conn.rack_delivered_ms = Some(
-                conn.rack_delivered_ms
-                    .map_or(sent_ms, |d: u64| d.max(sent_ms)),
-            );
-        }
-    }
-    while let Some(&(_, end, _, _)) = conn.tx_segments.front() {
-        if end <= conn.tx_una {
-            conn.tx_segments.pop_front();
-        } else {
-            break;
+                .any(|&(a, b)| a <= start as i64 && end as i64 <= b)
+        {
+            conn.rack_delivered_ms = Some(conn.rack_delivered_ms.unwrap_or(0).max(sent_ms));
         }
     }
     let Some(delivered_ms) = conn.rack_delivered_ms else {
@@ -58,31 +71,49 @@ pub(crate) fn rack_detect(conn: &mut Conn, now_ms: u64, force: bool) -> Vec<(usi
         return Vec::new();
     }
     let reo_ms = (conn.min_rtt_ms.unwrap_or(20.0) / 4.0).clamp(1.0, 100.0);
-    // Latest transmission per segment start.
-    let mut latest: std::collections::BTreeMap<usize, (usize, u64)> = Default::default();
-    for &(start, end, sent_ms, _) in &conn.tx_segments {
-        if start < conn.tx_una || end > conn.tx_sent {
-            continue;
-        }
-        let entry = latest.entry(start).or_insert((end, sent_ms));
-        if sent_ms >= entry.1 {
-            *entry = (end, sent_ms);
-        }
-    }
     let mut lost = Vec::new();
     let mut pending = false;
-    for (start, (end, sent_ms)) in latest {
-        let sacked = conn
+    let mut inspect = |start: usize, end: usize, sent_ms: u64| {
+        if sent_ms >= delivered_ms || start < conn.tx_una || end > conn.tx_sent {
+            return;
+        }
+        if conn
             .sacked
             .iter()
-            .any(|&(a, b)| (start as i64) < b && a < end as i64);
-        if sacked || sent_ms >= delivered_ms {
-            continue;
+            .any(|&(a, b)| (start as i64) < b && a < end as i64)
+        {
+            return;
         }
         if force || (sent_ms as f64) + reo_ms < delivered_ms as f64 {
             lost.push((start, end));
         } else {
             pending = true;
+        }
+    };
+    if conn.rack_unordered_prefix == 0 {
+        // First sends already have unique, increasing offsets. Once
+        // their times catch up with the delivery clock, no later entry
+        // can qualify, even on the RACK timer.
+        for &(start, end, sent_ms, _) in &conn.tx_segments {
+            if sent_ms >= delivered_ms {
+                break;
+            }
+            inspect(start, end, sent_ms);
+        }
+    } else {
+        // Select the newest copy before comparing to the delivery clock.
+        let mut latest: std::collections::BTreeMap<usize, (usize, u64)> = Default::default();
+        for &(start, end, sent_ms, _) in &conn.tx_segments {
+            if start < conn.tx_una || end > conn.tx_sent {
+                continue;
+            }
+            let entry = latest.entry(start).or_insert((end, sent_ms));
+            if sent_ms >= entry.1 {
+                *entry = (end, sent_ms);
+            }
+        }
+        for (start, (end, sent_ms)) in latest {
+            inspect(start, end, sent_ms);
         }
     }
     conn.rack_deadline_ms = if pending && lost.is_empty() {
