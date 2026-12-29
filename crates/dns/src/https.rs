@@ -819,11 +819,10 @@ pub fn decode_chunked(body: &[u8]) -> Vec<u8> {
 /// (1-2s) and skip the cut entirely under 3s remaining.
 fn pooled_window(remaining: Duration, is_h2: bool) -> Option<Duration> {
     if is_h2 {
-        if remaining < Duration::from_secs(3) {
+        if remaining < Duration::from_millis(700) {
             return None;
         }
-        let reserve = (remaining / 3).clamp(Duration::from_secs(1), Duration::from_secs(2));
-        Some(remaining - reserve)
+        Some(remaining * 3 / 4)
     } else {
         Some((remaining / 2).min(Duration::from_secs(2)))
     }
@@ -863,7 +862,7 @@ mod https_budget_tests {
             pooled_window(Duration::from_secs(3), true),
             Some(Duration::from_secs(2))
         );
-        assert_eq!(pooled_window(Duration::from_millis(2900), true), None);
+        assert_eq!(pooled_window(Duration::from_millis(600), true), None);
         assert_eq!(
             pooled_window(Duration::from_secs(10), false),
             Some(Duration::from_secs(2))
@@ -872,7 +871,7 @@ mod https_budget_tests {
 
     #[test]
     fn spare_hedge_needs_budget_and_patience() {
-        assert_eq!(spare_delay(Duration::from_secs(2)), None);
+        assert_eq!(spare_delay(Duration::from_secs(1)), None);
         assert_eq!(
             spare_delay(Duration::from_secs(3)),
             Some(Duration::from_secs(2))
