@@ -141,7 +141,14 @@ impl DnsRouter {
         // Boundedness batch 2: a leader already exchanging
         // this key upstream will store the fresh response,
         // so a parallel refresh is a duplicate exchange.
-        if self.dns_state.inflight.lock().unwrap().contains_key(&key) {
+        if self
+            .dns_state
+            .inflight
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(pending, _)| pending == &key)
+        {
             self.dns_state.bounded.note_refresh_skipped_inflight();
             return;
         }
@@ -215,7 +222,8 @@ impl DnsRouter {
                     .inflight
                     .lock()
                     .unwrap()
-                    .contains_key(&refresh_key)
+                    .keys()
+                    .any(|(pending, _)| pending == &refresh_key)
                 {
                     router.dns_state.bounded.note_refresh_skipped_inflight();
                     return;

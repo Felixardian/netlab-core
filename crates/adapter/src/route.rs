@@ -197,8 +197,8 @@ pub struct ReplySinkStats {
     pub socks_send_failed: u64,
     pub socks_batch_failed: u64,
     pub socks_batch_failed_packets: u64,
-    /// DNS hijack exchange failures (answered SERVFAIL, never
-    /// silently dropped or fallen back to forwarding).
+    /// DNS hijack exchange failures. TCP closes on exchange errors;
+    /// packet paths may generate SERVFAIL. Never forward on failure.
     pub dns_hijack_failed: u64,
     /// Shadowsocks UDP forward_udp failures by class.
     pub ss_udp_forward_rejected: u64,

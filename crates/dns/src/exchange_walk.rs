@@ -34,10 +34,11 @@ impl DnsRouter {
         // exchange, below any rule-action strategy.
         strategy_override: Option<String>,
     ) -> Result<Message, CoreError> {
-        let question = query
-            .questions
-            .first()
-            .ok_or_else(|| msg("dns: no question"))?;
+        let [question] = query.questions.as_slice() else {
+            // dns/router.go prepareExchange rejects the whole message
+            // before inspecting rules or consulting any upstream.
+            return Ok(router_response(query, 0x8001));
+        };
         // SBR dns/router.go: resolver discovery (_dns. SVCB)
         // rejected with empty success unless allowed.
         if !self.options.dns.allow_resolver_discovery
@@ -48,7 +49,7 @@ impl DnsRouter {
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case("_dns."))
         {
-            return Ok(query.response_to(0));
+            return Ok(router_response(query, 0x8080 | (query.flags & 0x0100)));
         }
         if let Some(tag) = ctx.server {
             // Forced transport (domain_resolver / route
@@ -81,6 +82,7 @@ impl DnsRouter {
         // route/evaluate launches ahead of that drain), and
         // route-options accumulates query options.
         let mut state = DnsWalkState {
+            query: DnsQueryMetadata::from_query(query),
             flow: ctx.flow.clone(),
             ..Default::default()
         };
@@ -336,6 +338,7 @@ impl DnsRouter {
     ) -> Result<Message, CoreError> {
         let question = &query.questions[0];
         let is_address_query = matches!(question.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS);
+        let metadata = DnsQueryMetadata::from_query(query);
         let rules = &self.options.dns.rules;
         let mut idx = 0;
         loop {
@@ -354,6 +357,7 @@ impl DnsRouter {
                 continue;
             }
             let state = DnsWalkState {
+                query: metadata,
                 flow: ctx.flow.clone(),
                 ..Default::default()
             };
@@ -400,6 +404,7 @@ impl DnsRouter {
                         let flow = ctx.flow.clone();
                         sub.response_checker = Some(Arc::new(move |response: &Message| {
                             let state = DnsWalkState {
+                                query: metadata,
                                 flow: flow.clone(),
                                 ..Default::default()
                             };
@@ -497,7 +502,7 @@ impl DnsRouter {
         Box::pin(async move {
             let qtype = query.questions.first().map_or(0, |question| question.qtype);
             if strategy_rejects(strategy.as_deref(), qtype) {
-                return Ok(query.response_to(0));
+                return Ok(fixed_response(&query, 0));
             }
             if server.is_none() {
                 // Implicit local transport (box.go dns/local).
@@ -777,6 +782,9 @@ impl DnsRouter {
         let mut rcode = rcode.or(self.options.dns.default_reject_rcode).unwrap_or(5);
         if query.edns.is_none() && rcode > 0x0f {
             rcode = 5;
+        }
+        if rcode == 5 {
+            return Ok(router_response(query, 0x8005));
         }
         Ok(query.response_to(rcode))
     }

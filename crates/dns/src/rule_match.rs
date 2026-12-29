@@ -47,9 +47,21 @@ impl DnsRouter {
         match rule {
             DnsRule::Default {
                 conditions,
+                query_dnssec,
+                query_client_subnet,
                 response,
                 ..
             } => {
+                // route/rule/rule_item_query_{dnssec,client_subnet}.go
+                // These are AND conditions, evaluated before rule inversion.
+                if (*query_dnssec && !state.query.dnssec)
+                    || (!query_client_subnet.is_empty()
+                        && !state.query.subnet.is_some_and(|subnet| {
+                            query_client_subnet.iter().any(|rule| rule.contains(subnet))
+                        }))
+                {
+                    return conditions.invert;
+                }
                 // route/rule/rule_dns.go matchForMatch: a
                 // match_response rule matches against its bound
                 // evaluated response; a missing/failed response

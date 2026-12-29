@@ -1238,7 +1238,7 @@ fn bounded_stats_reports_depths_and_drops() {
     let _permit = state.bounded.try_acquire_exchange("a").unwrap();
     let (sender, _rx) = tokio::sync::broadcast::channel(1);
     state.inflight.lock().unwrap().insert(
-        bounded_test_key("x.test"),
+        (bounded_test_key("x.test"), None),
         FlightEntry {
             sender,
             followers: 3,
@@ -1318,7 +1318,7 @@ fn optimistic_refresh_skips_inflight_and_caps() {
     // Leader in flight for the same key: skip.
     let (sender, _rx) = tokio::sync::broadcast::channel(1);
     router.dns_state.inflight.lock().unwrap().insert(
-        bounded_test_key("x.test"),
+        (bounded_test_key("x.test"), None),
         FlightEntry {
             sender,
             followers: 0,

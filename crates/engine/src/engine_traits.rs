@@ -585,20 +585,10 @@ impl DialContext for Engine {
                             common::LogLevel::Warn,
                             format!("dns hijack exchange failed in {inbound}: {error}"),
                         );
-                        // SERVFAIL reply, keep the TCP session:
-                        // one failed query must not kill it.
-                        let mut servfail = query.clone();
-                        servfail.flags = (servfail.flags | 0x8080) & !0x000f | 2;
-                        servfail.answers.clear();
-                        servfail.authority.clear();
-                        servfail.additional.clear();
-                        if tcp_keepalive {
-                            dns::set_tcp_keepalive(
-                                &mut servfail,
-                                std::time::Duration::from_secs(10),
-                            );
-                        }
-                        servfail.encode()
+                        // protocol/dns/handle.go closes the TCP stream
+                        // on an exchange error (including reject/drop).
+                        // A wire SERVFAIL is an Ok response, sent above.
+                        return Err(error);
                     }
                 };
                 stream
