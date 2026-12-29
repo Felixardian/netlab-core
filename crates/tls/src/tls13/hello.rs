@@ -1079,6 +1079,10 @@ pub(crate) fn build_client_hello_hrr(
                 built.push(Some(entry));
             }
             ExtSpec::Type(21) => built.push(None), // padding slot
+            // The real ECH offer replaces this slot before any write.
+            ExtSpec::Type(65037) if shape.grease_ech.is_none() => {
+                built.push(Some(vec![0xfe, 0x0d, 0, 0]));
+            }
             ExtSpec::Type(type_id) => {
                 built.push(build_extension(*type_id, &ctx).map(|data| {
                     let mut entry = Vec::new();
@@ -1161,7 +1165,7 @@ pub(crate) fn build_client_hello_hrr(
 /// ciphers and extension order/values (GREASE included),
 /// except the key_share extension is replaced with
 /// `share_entries` (group, public; a GREASE entry present in
-/// the first hello is preserved in front), any padding
+/// the first hello is kept unless ECH selects a single group), any padding
 /// extension is dropped (the length changed) and the HRR
 /// cookie extension is appended when the server sent one.
 /// Rebuilding from the shape instead would re-randomize
@@ -1171,6 +1175,7 @@ pub(crate) fn hello_retry_hello(
     first: &[u8],
     share_entries: &[(u16, Vec<u8>)],
     cookie: Option<&[u8]>,
+    retain_grease: bool,
 ) -> Result<Vec<u8>, CoreError> {
     let mut r = Reader::new(first);
     if r.u8()? != 1 {
@@ -1196,7 +1201,8 @@ pub(crate) fn hello_retry_hello(
             51 => {
                 replaced_share = true;
                 let mut list = Vec::new();
-                // Preserve a GREASE key-share entry verbatim.
+                // For a selected group the ECH inner must carry exactly
+                // that share. Preserve the original shape on other paths.
                 let mut lr = Reader::new(&data);
                 if let Ok(entries) = lr.vec16() {
                     let entries = entries.to_vec();
@@ -1204,7 +1210,7 @@ pub(crate) fn hello_retry_hello(
                     while er2.pos < entries.len() {
                         let Ok(group) = er2.u16() else { break };
                         let Ok(share) = er2.vec16() else { break };
-                        if group & 0x0f0f == 0x0a0a {
+                        if retain_grease && group & 0x0f0f == 0x0a0a {
                             list.extend_from_slice(&group.to_be_bytes());
                             list.extend_from_slice(&(share.len() as u16).to_be_bytes());
                             list.extend_from_slice(share);
@@ -1247,3 +1253,241 @@ pub(crate) fn hello_retry_hello(
 }
 
 // ---- certificate helpers (DER) ----
+
+/// A static, usable ECHConfig. Keep the original encoding for HPKE info.
+/// This is private handshake state, never exposed by the diagnostic API.
+pub(crate) struct ChromeEchConfig {
+    pub_name: String,
+    max_name: usize,
+    config_id: u8,
+    suite: &'static dyn rustls::crypto::hpke::Hpke,
+    info: Vec<u8>,
+    key: rustls::crypto::hpke::HpkePublicKey,
+}
+
+pub(crate) fn chrome_ech_config(tls: &TlsOptions) -> Result<ChromeEchConfig, CoreError> {
+    use rustls::internal::msgs::{codec::Codec, handshake::EchConfigPayload};
+    let list =
+        crate::ech_query::ech_config_list(tls)?.ok_or_else(|| msg("tls ech: missing config"))?;
+    let configs = Vec::<EchConfigPayload>::read_bytes(&list)
+        .map_err(|_| msg("tls ech: invalid ECHConfigList"))?;
+    if configs.get_encoding() != list {
+        return Err(msg("tls ech: malformed ECHConfigList"));
+    }
+    for config in configs {
+        let EchConfigPayload::V18(c) = &config else {
+            continue;
+        };
+        let name: &str = c.public_name.as_ref();
+        let mut seen = std::collections::HashSet::new();
+        if name.parse::<std::net::IpAddr>().is_ok()
+            || name.ends_with('.')
+            || name.contains('_')
+            || c.extensions.iter().any(|x| {
+                let b = x.get_encoding();
+                b[0] & 0x80 != 0 || !seen.insert([b[0], b[1]])
+            })
+        {
+            continue;
+        }
+        for sym in &c.key_config.symmetric_cipher_suites {
+            if let Some(&suite) = crate::hpke::ALL_SUITES.iter().find(|h| {
+                let s = h.suite();
+                s.kem == c.key_config.kem_id && &s.sym == sym
+            }) {
+                let mut info = b"tls ech\0".to_vec();
+                config.encode(&mut info);
+                let encoded = c.key_config.public_key.get_encoding();
+                return Ok(ChromeEchConfig {
+                    pub_name: name.to_owned(),
+                    max_name: c.maximum_name_length.into(),
+                    config_id: c.key_config.config_id,
+                    suite,
+                    info,
+                    key: rustls::crypto::hpke::HpkePublicKey(encoded[2..].to_vec()),
+                });
+            }
+        }
+    }
+    Err(msg("tls ech: UNUSABLE_ECH_CONFIG_LIST"))
+}
+
+/// RFC 9849 sections 5-6. The inner transcript is reconstructed with the
+/// same codec as the server. Only the public template ever reaches the wire.
+pub(crate) struct ChromeEch {
+    pub(crate) public_name: String,
+    max_name: usize,
+    prefix: Vec<u8>,
+    enc: Vec<u8>,
+    sealer: Box<dyn rustls::crypto::hpke::HpkeSealer>,
+    inner_random: Vec<u8>,
+    inner_log: Vec<u8>,
+    hrr_suite: Option<Suite>,
+}
+
+impl ChromeEch {
+    pub(crate) fn new(c: ChromeEchConfig) -> Result<Self, CoreError> {
+        let (enc, sealer) = c
+            .suite
+            .setup_sealer(&c.info, &c.key)
+            .map_err(|_| msg("tls ech: invalid HPKE public key"))?;
+        let mut prefix = vec![0];
+        let sym = c.suite.suite().sym;
+        prefix.extend(u16::from(sym.kdf_id).to_be_bytes());
+        prefix.extend(u16::from(sym.aead_id).to_be_bytes());
+        prefix.push(c.config_id);
+        Ok(Self {
+            public_name: c.pub_name,
+            max_name: c.max_name,
+            prefix,
+            enc: enc.0,
+            sealer,
+            inner_random: rand_bytes(32),
+            inner_log: Vec::new(),
+            hrr_suite: None,
+        })
+    }
+
+    pub(crate) fn seal(
+        &mut self,
+        hello: &mut Vec<u8>,
+        name: &str,
+        alpn: &[String],
+    ) -> Result<(), CoreError> {
+        const ECH: u16 = 0xfe0d;
+        let outer = crate::ech_server::parse_hello_body(&hello[4..])?;
+        let mut inner_exts = Vec::new();
+        let mut sni = ((name.len() + 3) as u16).to_be_bytes().to_vec();
+        sni.push(0);
+        sni.extend((name.len() as u16).to_be_bytes());
+        sni.extend(name.as_bytes());
+        ext(&mut inner_exts, 0, &sni);
+        ext(&mut inner_exts, 18, &[]);
+        ext(&mut inner_exts, ECH, &[1]);
+        if !alpn.is_empty() {
+            ext(&mut inner_exts, 16, &protocol_list(alpn));
+        }
+        ext(&mut inner_exts, 43, &[2, 3, 4]);
+        let mut refs = vec![0];
+        for e in &outer.extensions {
+            if matches!(e.ext_type, 5 | 10 | 13 | 51 | 44) {
+                refs.extend(e.ext_type.to_be_bytes());
+            }
+        }
+        refs[0] = (refs.len() - 1) as u8;
+        ext(&mut inner_exts, 0xfd00, &refs);
+        let mut inner = vec![3, 3];
+        inner.extend(&self.inner_random);
+        // Empty legacy session ID, TLS 1.3 ciphers only, null compression.
+        inner.extend([0, 0, 6, 0x13, 1, 0x13, 2, 0x13, 3, 1, 0]);
+        inner.extend((inner_exts.len() as u16).to_be_bytes());
+        inner.extend(inner_exts);
+        let padded = (inner.len() + self.max_name.saturating_sub(name.len())).next_multiple_of(32);
+        inner.resize(padded, 0);
+        let (full, _) = crate::ech_server::reconstruct_inner(&inner, &outer)?;
+        self.inner_log.extend(full);
+
+        let mut extension = self.prefix.clone();
+        extension.extend((self.enc.len() as u16).to_be_bytes());
+        extension.append(&mut self.enc); // CH2 uses the same context and empty enc
+        let payload_size = inner.len() + 16;
+        extension.extend((payload_size as u16).to_be_bytes());
+        let mut head = Reader::new(hello);
+        head.take(4 + 2 + 32)?;
+        head.vec8()?;
+        head.vec16()?;
+        head.vec8()?;
+        let start = head.pos;
+        let mut extensions = Vec::new();
+        let mut slot = None;
+        for e in &outer.extensions {
+            if e.ext_type == ECH {
+                slot = Some(start + 2 + extensions.len() + 4 + extension.len());
+                extension.resize(extension.len() + payload_size, 0);
+                ext(&mut extensions, ECH, &extension);
+            } else {
+                extensions.extend(&e.raw);
+            }
+        }
+        let slot = slot.ok_or_else(|| msg("tls ech: no ECH slot in profile"))?;
+        if start + 2 + extensions.len() - 4 > MAX_PLAINTEXT {
+            return Err(msg("tls ech: oversized ClientHello"));
+        }
+        hello.truncate(start);
+        hello.extend((extensions.len() as u16).to_be_bytes());
+        hello.extend(extensions);
+        let len = (hello.len() - 4) as u32;
+        hello[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
+        let payload = self
+            .sealer
+            .seal(&hello[4..], &inner)
+            .map_err(|_| msg("tls ech: HPKE sealing failed"))?;
+        if payload.len() != payload_size {
+            return Err(msg("tls ech: invalid HPKE payload length"));
+        }
+        hello[slot..slot + payload_size].copy_from_slice(&payload);
+        Ok(())
+    }
+
+    /// Check confirmation over the actual ServerHello, with just the signal
+    /// zeroed. A rejected HRR cannot safely be answered with the inner hello.
+    pub(crate) fn confirm(
+        &mut self,
+        sh: &[u8],
+        suite: Suite,
+        hrr: bool,
+        transcript: &mut Vec<u8>,
+    ) -> Result<bool, CoreError> {
+        let mut r = Reader::new(sh);
+        r.take(4 + 2 + 32)?;
+        r.vec8()?;
+        r.take(3)?;
+        let start = r.pos + 2;
+        let mut exts = Reader::new(r.vec16()?);
+        let mut signal = None;
+        while exts.pos < exts.data.len() {
+            let id = exts.u16()?;
+            let bytes = exts.vec16()?;
+            if id == 0xfe0d {
+                if !hrr || bytes.len() != 8 || signal.is_some() {
+                    return Err(msg("tls ech: unexpected ServerHello extension"));
+                }
+                signal = Some(start + exts.pos - 8);
+            }
+        }
+        let (label, offset) = if hrr {
+            let hash = suite.hash(&self.inner_log);
+            self.inner_log = vec![254, 0, 0, hash.len() as u8];
+            self.inner_log.extend(hash);
+            self.hrr_suite = Some(suite);
+            (
+                "hrr ech accept confirmation",
+                signal.ok_or_else(|| msg("tls ech: HRR did not accept ECH"))?,
+            )
+        } else {
+            if self.hrr_suite.is_some_and(|s| s != suite) {
+                return Err(msg("tls ech: cipher changed after HRR"));
+            }
+            ("ech accept confirmation", 4 + 2 + 24)
+        };
+        let mut log = self.inner_log.clone();
+        log.extend(sh);
+        let pos = self.inner_log.len() + offset;
+        log[pos..pos + 8].fill(0);
+        let secret = suite.hkdf_extract(&vec![0; suite.hash_len()], &self.inner_random);
+        let expected = suite.expand_label(&secret, label, &suite.hash(&log), 8);
+        if ring::constant_time::verify_slices_are_equal(&sh[offset..offset + 8], &expected).is_err()
+        {
+            if hrr || self.hrr_suite.is_some() {
+                return Err(msg("tls ech: invalid HRR confirmation"));
+            }
+            return Ok(false);
+        }
+        if hrr {
+            self.inner_log.extend(sh);
+        } else {
+            *transcript = std::mem::take(&mut self.inner_log);
+        }
+        Ok(true)
+    }
+}

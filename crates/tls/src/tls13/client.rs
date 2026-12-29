@@ -57,11 +57,42 @@ pub(crate) fn alert_error(stage: &str, payload: &[u8]) -> CoreError {
 /// `roots_der`: custom roots from certificate/certificate_path.
 /// `client_cert`: (chain DER, PKCS#8 key DER) if configured.
 pub async fn dial_tls13(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+    roots_der: &[Vec<u8>],
+    client_cert: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
+) -> Result<(BoxStream, crate::tls_dispatch::NegotiatedTls), CoreError> {
+    let chrome_ech = if tls.ech.as_ref().is_some_and(|e| e.enabled) {
+        let (_, prepared) = crate::tls_dispatch::resolve_for_handshake(
+            tls,
+            server,
+            &crate::tls_dispatch::ResolveContext::tcp(common::current_vision_splice().is_some()),
+        )?;
+        Some(prepared.ok_or_else(|| msg("tls ech: wrong backend"))?)
+    } else {
+        None
+    };
+    dial_tls13_inner(
+        stream,
+        tls,
+        server,
+        roots_der,
+        client_cert,
+        chrome_ech,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn dial_tls13_inner(
     mut stream: BoxStream,
     tls: &TlsOptions,
     server: &str,
     roots_der: &[Vec<u8>],
     client_cert: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
+    chrome_ech: Option<ChromeEchConfig>,
+    retry: Option<&mut Option<Vec<u8>>>,
 ) -> Result<(BoxStream, crate::tls_dispatch::NegotiatedTls), CoreError> {
     let utls_enabled = tls.utls.as_ref().is_some_and(|u| u.enabled);
     // kernel_tx/kernel_rx without uTLS/REALITY/Vision lands
@@ -144,8 +175,35 @@ pub async fn dial_tls13(
 
     let mut session_id_arr = [0u8; 32];
     session_id_arr.copy_from_slice(&rand_bytes(32));
-    let (mut client_hello, random) =
-        build_client_hello(tls, server, &shape, &shares, &session_id_arr);
+    let mut ech = if let Some(config) = chrome_ech {
+        shape.grease_ech = None;
+        if !tls.alpn.is_empty() && !tls.alpn.iter().any(|s| s == "h2") {
+            shape.alps = None;
+        }
+        Some(ChromeEch::new(config)?)
+    } else {
+        None
+    };
+    let inner_name = tls
+        .server_name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(server);
+    let (mut client_hello, random) = if let Some(state) = &mut ech {
+        let public = TlsOptions {
+            server_name: Some(state.public_name.clone()),
+            alpn: tls.alpn.clone(),
+            ..Default::default()
+        };
+        let (mut hello, random) =
+            build_client_hello(&public, server, &shape, &shares, &session_id_arr);
+        state.seal(&mut hello, inner_name, &tls.alpn)?;
+        (hello, random)
+    } else {
+        build_client_hello(tls, server, &shape, &shares, &session_id_arr)
+    };
+    let mut rejected = false;
+    let mut retry_configs = None;
 
     // REALITY session-ID authentication (reality_client.go).
     let mut reality_auth_key: Option<Vec<u8>> = None;
@@ -296,6 +354,12 @@ pub async fn dial_tls13(
         if session_id != current_hello[39..71] {
             return Err(msg("tls13: server did not echo ClientHello session_id"));
         }
+        if let Some(state) = ech.as_mut() {
+            if message.len() != payload.len() {
+                return Err(msg("tls ech: trailing ServerHello data"));
+            }
+            rejected = !state.confirm(&message, suite, is_hrr, &mut transcript)?;
+        }
         if !is_hrr {
             transcript.extend_from_slice(&message);
             break (message, suite, group, share);
@@ -347,7 +411,15 @@ pub async fn dial_tls13(
         }
         let share_entries: Vec<(u16, Vec<u8>)> =
             shares.iter().map(|s| (s.group, s.public.clone())).collect();
-        let mut hello2 = hello_retry_hello(&client_hello, &share_entries, cookie.as_deref())?;
+        let mut hello2 = hello_retry_hello(
+            &client_hello,
+            &share_entries,
+            cookie.as_deref(),
+            ech.is_none() || group == 0,
+        )?;
+        if let Some(state) = ech.as_mut() {
+            state.seal(&mut hello2, inner_name, &tls.alpn)?;
+        }
         if let (Some(auth_key), Some(plain)) = (&reality_auth_key, &reality_plain) {
             let sid_offset = 39;
             for b in &mut hello2[sid_offset..sid_offset + 32] {
@@ -366,7 +438,8 @@ pub async fn dial_tls13(
                 .map_err(|_| msg("reality: re-seal session id after HelloRetryRequest failed"))?;
             hello2[sid_offset..sid_offset + 32].copy_from_slice(&sealed);
         }
-        let mut record = vec![HANDSHAKE, 0x03, 0x01];
+        // Only the initial ClientHello may use record version 0x0301.
+        let mut record = vec![HANDSHAKE, 0x03, if ech.is_some() { 0x03 } else { 0x01 }];
         record.extend_from_slice(&(hello2.len() as u16).to_be_bytes());
         record.extend_from_slice(&hello2);
         stream
@@ -433,6 +506,8 @@ pub async fn dial_tls13(
     let pinning = reality_auth_key.is_none() && (!cert_pins.is_empty() || !spki_pins.is_empty());
     let mut certs: Vec<Vec<u8>> = Vec::new();
     let mut negotiated_alpn: Option<String> = None;
+    let mut saw_extensions = false;
+    let mut saw_request = false;
     let mut cert_request: Option<(Vec<u8>, Vec<u16>)> = None;
     let mut pending: Vec<u8> = Vec::new();
     let mut seq: u64 = 0;
@@ -484,27 +559,64 @@ pub async fn dial_tls13(
             } else {
                 (msg_type, &message[4..])
             };
+            if ech.is_some() {
+                let allowed = match msg_type {
+                    8 => !saw_extensions,
+                    13 => saw_extensions && certs.is_empty() && !saw_request,
+                    11 => saw_extensions && certs.is_empty() && (message[0] != 25 || rejected),
+                    15 => !certs.is_empty() && !cv_verified,
+                    20 => cv_verified,
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(msg("tls ech: unexpected server handshake sequence"));
+                }
+            }
             match msg_type {
                 8 => {
+                    saw_extensions = true;
                     // EncryptedExtensions: extensions vec16;
                     // ALPN (16) carries the negotiated protocol
                     // as a one-entry ProtocolNameList.
                     let mut r = Reader::new(body);
                     let extensions = r.vec16()?.to_vec();
+                    if ech.is_some() && r.pos != body.len() {
+                        return Err(msg("tls ech: trailing EncryptedExtensions data"));
+                    }
                     let mut er = Reader::new(&extensions);
                     while er.pos < extensions.len() {
                         let ext_type = er.u16()?;
                         let data = er.vec16()?.to_vec();
-                        if ext_type == 16 {
+                        if ext_type == 0xfe0d && ech.is_some() {
+                            if !rejected || retry_configs.is_some() {
+                                return Err(msg("tls ech: unexpected retry configs"));
+                            }
+                            retry_configs = Some(data);
+                        } else if ext_type == 16 {
                             let mut sr = Reader::new(&data);
                             let list = sr.vec16()?.to_vec();
                             let mut lr = Reader::new(&list);
-                            negotiated_alpn =
-                                Some(String::from_utf8_lossy(lr.vec8()?).into_owned());
+                            let proto = lr.vec8()?;
+                            if ech.is_some()
+                                && (negotiated_alpn.is_some()
+                                    || lr.pos != list.len()
+                                    || sr.pos != data.len()
+                                    || !(if rejected && tls.alpn.is_empty() {
+                                        &shape.default_alpn
+                                    } else {
+                                        &tls.alpn
+                                    })
+                                    .iter()
+                                    .any(|s| s.as_bytes() == proto))
+                            {
+                                return Err(msg("tls ech: invalid negotiated ALPN"));
+                            }
+                            negotiated_alpn = Some(String::from_utf8_lossy(proto).into_owned());
                         }
                     }
                 }
                 13 => {
+                    saw_request = true;
                     // CertificateRequest: context vec8, extensions vec16
                     let mut r = Reader::new(body);
                     // F-T5: context must be echoed in the
@@ -569,6 +681,15 @@ pub async fn dial_tls13(
                                 )));
                             }
                         }
+                    } else if let Some(state) = &ech {
+                        // Outer authentication authorizes retry_configs only.
+                        let name = if rejected {
+                            &state.public_name
+                        } else {
+                            inner_name
+                        };
+                        verify_chain(&TlsOptions::default(), name, &certs, roots_der)
+                            .map_err(|e| msg(format!("tls ech: CERTIFICATE_VERIFY_FAILED: {e}")))?;
                     } else if !tls.insecure && !pinning && tls.certificate_pin_sha256.is_empty() {
                         verify_chain(tls, server, &certs, roots_der)?;
                     }
@@ -627,6 +748,31 @@ pub async fn dial_tls13(
         )));
     }
 
+    if rejected {
+        // No application stream on rejection. Publish only after the public
+        // certificate, CertificateVerify and server Finished all succeeded.
+        // Fatal ech_required (121), protected with the client handshake
+        // keys. As with rustls, failure to deliver the alert cannot undo
+        // authentication. Do not publish a retry while a write is pending.
+        let key = suite.expand_label(&client_hs, "key", &[], suite.key_len());
+        let iv = suite.expand_label(&client_hs, "iv", &[], 12);
+        let header = record_header(APPLICATION_DATA, 3 + 16);
+        let mut alert = header.to_vec();
+        alert.extend(suite.aead(&key, &iv, 0, &header, &[2, 121, ALERT], true)?);
+        if stream.write_all(&alert).await.is_ok() {
+            let _ = stream.flush().await;
+        }
+        let list = retry_configs.unwrap_or_default();
+        let len = list.len();
+        if let Some(slot) = retry {
+            if slot.is_none() && len > 2 {
+                *slot = Some(list);
+            }
+        }
+        return Err(msg(format!(
+            "tls ech: ECH_REJECTED retry_config_bytes={len}"
+        )));
+    }
     // Client flight: [Certificate, CertificateVerify,] Finished.
     let derived = suite.derive_secret(&handshake_secret, "derived", &[]);
     let master = suite.hkdf_extract(&derived, &zeros);
