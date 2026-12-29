@@ -13,7 +13,7 @@
 //! extension order). ALPS and trust_anchors are asserted
 //! on the captured BoringSSL hello too (batch 3 FFI seam).
 //! None-conclusion parrots assert the explicit-error
-//! contract instead. REALITY/Vision legacy shapes are
+//! contract instead. REALITY profiles and Vision-only legacy shapes are
 //! pinned by regression tests here.
 //!
 //! Structure consistency is not real-browser equivalence
@@ -625,11 +625,7 @@ fn tls_with_fingerprint(fingerprint: &str, reality: bool) -> TlsOptions {
 }
 
 #[test]
-fn reality_and_vision_keep_legacy_shapes() {
-    // Batch 2 must not change REALITY/Vision fingerprint
-    // handling: select_shape returns the legacy shape
-    // verbatim for every fingerprint under REALITY or
-    // Vision, including 360/android (dispatch-exempt).
+fn vision_without_reality_keeps_legacy_shapes() {
     for fingerprint in [
         "chrome",
         "chrome_psk",
@@ -643,45 +639,40 @@ fn reality_and_vision_keep_legacy_shapes() {
         "randomized",
     ] {
         let legacy = shape_for(fingerprint);
-        for (tls, vision) in [
-            (tls_with_fingerprint(fingerprint, true), false),
-            (tls_with_fingerprint(fingerprint, false), true),
-        ] {
-            let selected = select_shape(&tls, vision);
-            if fingerprint == "randomized" {
-                // Generated shape shuffles per call; the
-                // cipher/extension sets are the legacy ones.
-                let mut selected_ciphers = selected.ciphers.clone();
-                let mut legacy_ciphers = legacy.ciphers.clone();
-                selected_ciphers.sort_unstable();
-                legacy_ciphers.sort_unstable();
-                assert_eq!(selected_ciphers, legacy_ciphers, "randomized cipher set");
-            } else {
-                assert_eq!(selected.ciphers, legacy.ciphers, "{fingerprint} ciphers");
-            }
-            assert_eq!(selected.groups, legacy.groups, "{fingerprint} groups");
-            assert_eq!(selected.sigalgs, legacy.sigalgs, "{fingerprint} sigalgs");
-            if fingerprint != "randomized" {
-                assert_eq!(
-                    selected.extensions, legacy.extensions,
-                    "{fingerprint} extensions"
-                );
-            }
-            assert_eq!(
-                selected.key_shares, legacy.key_shares,
-                "{fingerprint} key shares"
-            );
-            assert_eq!(selected.versions, legacy.versions, "{fingerprint} versions");
-            assert_eq!(
-                selected.compress_certificate, legacy.compress_certificate,
-                "{fingerprint} compress"
-            );
-            assert_eq!(selected.alps, legacy.alps, "{fingerprint} alps");
+        let selected = select_shape(&tls_with_fingerprint(fingerprint, false), true);
+        if fingerprint == "randomized" {
+            // Generated shape shuffles per call; the
+            // cipher/extension sets are the legacy ones.
+            let mut selected_ciphers = selected.ciphers.clone();
+            let mut legacy_ciphers = legacy.ciphers.clone();
+            selected_ciphers.sort_unstable();
+            legacy_ciphers.sort_unstable();
+            assert_eq!(selected_ciphers, legacy_ciphers, "randomized cipher set");
+        } else {
+            assert_eq!(selected.ciphers, legacy.ciphers, "{fingerprint} ciphers");
         }
+        assert_eq!(selected.groups, legacy.groups, "{fingerprint} groups");
+        assert_eq!(selected.sigalgs, legacy.sigalgs, "{fingerprint} sigalgs");
+        if fingerprint != "randomized" {
+            assert_eq!(
+                selected.extensions, legacy.extensions,
+                "{fingerprint} extensions"
+            );
+        }
+        assert_eq!(
+            selected.key_shares, legacy.key_shares,
+            "{fingerprint} key shares"
+        );
+        assert_eq!(selected.versions, legacy.versions, "{fingerprint} versions");
+        assert_eq!(
+            selected.compress_certificate, legacy.compress_certificate,
+            "{fingerprint} compress"
+        );
+        assert_eq!(selected.alps, legacy.alps, "{fingerprint} alps");
     }
     // Legacy chrome markers on the wire: ALPS old
     // codepoint, no compress_certificate, GREASE ECH.
-    let shape = select_shape(&tls_with_fingerprint("chrome", true), false);
+    let shape = select_shape(&tls_with_fingerprint("chrome", false), true);
     let shares: Vec<_> = shape
         .share_groups()
         .iter()
@@ -696,20 +687,74 @@ fn reality_and_vision_keep_legacy_shapes() {
     );
     let parsed = parse_hello(&hello);
     assert!(parsed.ext(17513).is_some(), "legacy ALPS 17513");
-    assert!(parsed.ext(17613).is_none(), "no ALPS 17613 on REALITY path");
+    assert!(parsed.ext(17613).is_none(), "no ALPS 17613 on Vision alone");
     assert!(
         parsed.ext(27).is_none(),
-        "no compress_certificate on REALITY path"
+        "no compress_certificate on Vision alone"
     );
     assert!(parsed.ext(65037).is_some(), "GREASE ECH on REALITY path");
 }
 
 #[test]
+fn batch99_reality_profiles_match_catalogue_even_with_vision() {
+    for fp in [
+        "",
+        "chrome",
+        "chrome_psk",
+        "chrome_psk_shuffle",
+        "chrome_padding_psk_shuffle",
+        "chrome_pq",
+        "chrome_pq_psk",
+        "firefox",
+        "safari",
+        "ios",
+        "qq",
+        "edge",
+        "random",
+    ] {
+        let parrot = crate::tls13::official_parrot(fp).unwrap();
+        let tls = tls_with_fingerprint(fp, true);
+        for vision in [false, true] {
+            let shape = select_shape(&tls, vision);
+            let shares: Vec<_> = shape
+                .share_groups()
+                .into_iter()
+                .map(|g| gen_key_share(g).unwrap())
+                .collect();
+            let (hello, _) = build_client_hello(&tls, "example.com", &shape, &shares, &[0; 32]);
+            let parsed = parse_hello(&hello);
+            assert_hello_matches_parrot(parrot, &hello, &parsed, false);
+            if matches!(fp, "edge" | "ios" | "qq") {
+                assert_eq!(shape.share_groups(), [29]);
+                assert_eq!(hello.len(), 512);
+            }
+        }
+    }
+}
+
+#[test]
+fn batch99_reality_sni_matches_wire_and_detour_server() {
+    let mut tls = tls_with_fingerprint("chrome", true);
+    let shape = select_shape(&tls, true);
+    for (explicit, expected) in [
+        ("", Some("exit.test")),
+        ("cover.test.", Some("cover.test")),
+        ("127.0.0.1", None),
+        ("[::1]", None),
+        ("fe80::1%lo0", None),
+    ] {
+        tls.server_name = Some(explicit.into());
+        let (hello, _) = build_client_hello(&tls, "exit.test", &shape, &[], &[0; 32]);
+        let parsed = parse_hello(&hello);
+        assert_eq!(
+            parsed.ext(0).map(|sni| &sni[5..]),
+            expected.map(str::as_bytes)
+        );
+    }
+}
+
+#[test]
 fn plain_utls_uses_catalogue_shape() {
-    // Plain chrome (hand-written fallback) is the
-    // chrome_133 parrot: ALPS new codepoint and
-    // compress_certificate brotli, unlike the legacy
-    // REALITY shape.
     let shape = select_shape(&tls_with_fingerprint("chrome", false), false);
     assert_eq!(
         shape.alps.as_ref().map(|(codepoint, _)| *codepoint),

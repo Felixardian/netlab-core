@@ -26,8 +26,8 @@
 //! deviations aside) or resolution errors before any byte
 //! — a none-conclusion parrot (official `360`/`android`)
 //! is an explicit error listing the missing elements,
-//! never an approximate shape. REALITY/Vision keep their
-//! legacy shapes and are exempt from the matrix.
+//! never an approximate shape. Only Vision without REALITY
+//! retains legacy shapes outside the matrix.
 //! TLS 1.0/1.1 support was removed (user decision): an
 //! explicit `min_version`/`max_version` of 1.0/1.1 (either
 //! bound, below TLS 1.2) is an explicit resolver error on
@@ -397,6 +397,23 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|name| !name.is_empty())
 }
 
+/// Resolve the wire name separately from the verification name, as in
+/// common/tls/client.go and uTLS hostnameInSNI. An explicit empty name
+/// means the original server, including on a domain handed to a detour.
+pub(crate) fn client_sni(tls: &TlsOptions, server: &str) -> Option<String> {
+    let name = non_empty(&tls.server_name).unwrap_or(server);
+    let host = name
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(name);
+    let host = host.split_once('%').map_or(host, |(ip, _)| ip);
+    if tls.disable_sni || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let name = name.trim_end_matches('.');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// Limited TLS 1.2 full handshake on the existing handwritten TCP path.
 /// Only these two fixed hellos have matching wire profiles for this ALPN.
 /// Keep default ALPN, version-limited profiles and special transports separate.
@@ -555,9 +572,8 @@ pub(crate) fn resolve_for_handshake(
     // Batch 2: resolve the fingerprint to its catalogue
     // parrot and capability-matrix conclusion. A parrot no
     // backend fully expresses errors here, before any
-    // byte, listing the missing elements — except under
-    // REALITY/Vision, whose legacy fingerprint handling is
-    // unchanged.
+    // byte, listing the missing elements. Only Vision without
+    // REALITY still uses legacy shapes outside the catalogue.
     let parrot = fingerprint
         .as_deref()
         .and_then(crate::tls13::official_parrot);
@@ -565,7 +581,7 @@ pub(crate) fn resolve_for_handshake(
     if let (Some(parrot), Some(crate::utls_matrix::Conclusion::NoneFullyExpressible)) =
         (parrot, parrot_conclusion)
     {
-        if !reality && !vision {
+        if reality || !vision {
             problems.push(crate::utls_matrix::none_error(
                 parrot,
                 fingerprint.as_deref().unwrap_or_default(),
@@ -864,11 +880,7 @@ pub(crate) fn resolve_for_handshake(
     } else {
         tls.certificate_server_name.clone()
     };
-    let sni = if tls.disable_sni || server_name.parse::<std::net::IpAddr>().is_ok() {
-        None
-    } else {
-        Some(server_name.to_string())
-    };
+    let sni = client_sni(tls, server);
     // ECH validates against the inner list (no implicit ALPN). Other
     // fingerprint backends offer the parrot default ALPN when
     // none is configured (tls13 shape default / boring chrome);
@@ -879,11 +891,11 @@ pub(crate) fn resolve_for_handshake(
         && (utls || reality || vision)
     {
         // Catalogue ALPN for the parrot; legacy default for
-        // REALITY/Vision/randomized shapes.
+        // Vision-only/randomized shapes.
         match parrot.and_then(|parrot| {
             parrot.extension(|ext| matches!(ext, common::utls_catalog::Extension::Alpn(_)))
         }) {
-            Some(common::utls_catalog::Extension::Alpn(protocols)) if !reality && !vision => {
+            Some(common::utls_catalog::Extension::Alpn(protocols)) if reality || !vision => {
                 protocols.iter().map(|proto| proto.to_string()).collect()
             }
             _ => vec!["h2".to_string(), "http/1.1".to_string()],
@@ -1018,17 +1030,23 @@ mod tests {
         assert!(err.contains("TLS 1.2-only"), "{err}");
         let err = resolve_tcp(&utls("android")).unwrap_err().to_string();
         assert!(err.contains("TLS 1.2-only"), "{err}");
-        // REALITY/Vision keep their legacy fingerprint
-        // handling and are exempt from the matrix error.
+        // A TLS 1.2-only parrot cannot authenticate REALITY. Vision
+        // without REALITY keeps its previous legacy handling.
         let mut reality = utls("360");
         reality.reality = Some(RealityOptions {
             enabled: true,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             short_id: "0123456789abcdef".into(),
         });
-        let resolved = resolve_tcp(&reality).expect("reality+360 legacy path");
-        assert_eq!(resolved.backend, TlsBackend::CustomTls13);
-        assert_eq!(resolved.parrot, Some("360_7_5"));
+        for fingerprint in ["360", "android"] {
+            reality.utls.as_mut().unwrap().fingerprint = fingerprint.into();
+            for vision in [false, true] {
+                let error = resolve(&reality, "example.test", &ResolveContext::tcp(vision))
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("TLS 1.2-only"), "{fingerprint}: {error}");
+            }
+        }
         let resolved = resolve(&utls("android"), "example.com", &ResolveContext::tcp(true))
             .expect("vision+android legacy path");
         assert_eq!(resolved.backend, TlsBackend::CustomTls13);

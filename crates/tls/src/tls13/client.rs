@@ -19,12 +19,42 @@ pub(crate) enum ServerHelloKind {
 }
 
 pub(crate) async fn read_record(stream: &mut BoxStream) -> Result<(u8, Vec<u8>), CoreError> {
+    read_record_inner(stream, false).await
+}
+
+// Only track the outer REALITY server flight. A first partial header
+// must be visible even when the caller cancels inside read_exact.
+async fn read_record_inner(
+    stream: &mut BoxStream,
+    track_hello: bool,
+) -> Result<(u8, Vec<u8>), CoreError> {
+    use common::dialer::DialStage;
     let mut header = [0u8; 5];
+    let read_error = |e| msg(format!("tls13 read: {e}"));
+    let mut filled = 0;
+    if track_hello {
+        filled = stream.read(&mut header).await.map_err(read_error)?;
+        if filled == 0 {
+            return Err(msg("tls13 read: early eof"));
+        }
+        DialStage::RealityHeader.mark();
+    }
     stream
-        .read_exact(&mut header)
+        .read_exact(&mut header[filled..])
         .await
-        .map_err(|e| msg(format!("tls13 read: {e}")))?;
+        .map_err(read_error)?;
     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    if track_hello {
+        // Do not wait for the declared body of a non-TLS proxy response.
+        if header[1] != 3
+            || !matches!(header[0], HANDSHAKE | CHANGE_CIPHER_SPEC | ALERT)
+            || len == 0
+            || len > MAX_PLAINTEXT
+        {
+            return Err(msg("tls13: invalid record before ServerHello"));
+        }
+        DialStage::RealityBody.mark();
+    }
     if len > MAX_PLAINTEXT + 2048 {
         return Err(msg("tls13: record too large"));
     }
@@ -34,6 +64,49 @@ pub(crate) async fn read_record(stream: &mut BoxStream) -> Result<(u8, Vec<u8>),
         .await
         .map_err(|e| msg(format!("tls13 read: {e}")))?;
     Ok((header[0], payload))
+}
+
+/// TLS record boundaries need not match handshake boundaries (uTLS
+/// conn.go readHandshake). A ServerHello must end at a record boundary
+/// before changing keys. Never concatenate alerts, CCS or ciphertext.
+async fn read_server_hello(
+    stream: &mut BoxStream,
+    reality: bool,
+) -> Result<(u8, Vec<u8>), CoreError> {
+    const MAX_HELLO: usize = 65536; // uTLS maxHandshake, excluding the header
+    let mut message = Vec::new();
+    loop {
+        let (ty, payload) = read_record_inner(stream, reality).await?;
+        if ty == ALERT || (ty != HANDSHAKE && message.is_empty()) {
+            return Ok((ty, payload));
+        }
+        if ty != HANDSHAKE || payload.is_empty() || payload.len() > MAX_PLAINTEXT {
+            return Err(msg("tls13: invalid ServerHello fragment"));
+        }
+        if message.is_empty() {
+            message = payload;
+        } else {
+            message.extend_from_slice(&payload);
+        }
+        if message[0] != 2 {
+            return Err(msg("tls13: expected ServerHello"));
+        }
+        if message.len() >= 4 {
+            let n = u32::from_be_bytes([0, message[1], message[2], message[3]]) as usize;
+            if n > MAX_HELLO {
+                return Err(msg("tls13: ServerHello too large"));
+            }
+            if message.len() > 4 + n {
+                return Err(msg("tls13: trailing bytes after ServerHello"));
+            }
+            if message.len() == 4 + n {
+                return Ok((HANDSHAKE, message));
+            }
+        }
+        if reality {
+            common::dialer::DialStage::RealityFragment.mark();
+        }
+    }
 }
 
 pub(crate) fn record_header(content_type: u8, len: usize) -> [u8; 5] {
@@ -63,13 +136,17 @@ pub async fn dial_tls13(
     roots_der: &[Vec<u8>],
     client_cert: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
 ) -> Result<(BoxStream, crate::tls_dispatch::NegotiatedTls), CoreError> {
-    let chrome_ech = if tls.ech.as_ref().is_some_and(|e| e.enabled) {
+    let use_ech = tls.ech.as_ref().is_some_and(|e| e.enabled);
+    let chrome_ech = if use_ech || tls.reality.as_ref().is_some_and(|r| r.enabled) {
         let (_, prepared) = crate::tls_dispatch::resolve_for_handshake(
             tls,
             server,
             &crate::tls_dispatch::ResolveContext::tcp(common::current_vision_splice().is_some()),
         )?;
-        Some(prepared.ok_or_else(|| msg("tls ech: wrong backend"))?)
+        if use_ech && prepared.is_none() {
+            return Err(msg("tls ech: wrong backend"));
+        }
+        prepared
     } else {
         None
     };
@@ -110,10 +187,11 @@ pub(crate) async fn dial_tls13_inner(
     let vision = common::current_vision_splice().is_some();
     let reality = tls.reality.as_ref().filter(|r| r.enabled);
     let mut shape = select_shape(tls, vision);
-    // Keep the catalogue offer unchanged. Only a verified subset of plain
-    // uTLS can complete a TLS 1.2 selection on this same connection.
+    // Preserve the catalogue offer within configured bounds. Only a
+    // verified subset of plain uTLS can complete a TLS 1.2 selection.
+    // REALITY still rejects any selection other than TLS 1.3.
     let allow12 = crate::tls_dispatch::handwritten_tls12(tls, vision);
-    if reality.is_some() || vision || !utls_enabled {
+    if (vision && reality.is_none()) || !utls_enabled {
         shape.versions = if shape
             .versions
             .contains(&common::utls_catalog::GREASE_PLACEHOLDER)
@@ -141,23 +219,14 @@ pub(crate) async fn dial_tls13_inner(
             ));
         }
     }
-    if reality.is_some() && !shape.groups.contains(&4588) {
-        shape.groups.insert(0, 4588);
-    }
-    let mut share_groups = shape.share_groups();
-    if reality.is_some() {
-        // Current XTLS REALITY servers reject hellos without an
-        // X25519MLKEM768 share before X25519 (XTLS/REALITY tls.go).
-        if !share_groups.contains(&29) {
-            share_groups.insert(0, 29);
-        }
-        if !share_groups.contains(&4588) {
-            share_groups.insert(0, 4588);
-        }
+    // Preserve the profile's key_share list. In particular, iOS, QQ and
+    // Edge offer X25519 on its own. Injecting a hybrid share adds more
+    // than a kilobyte and changes both the offer and the first flight.
+    let share_groups = shape.share_groups();
+    if reality.is_some() && !share_groups.iter().any(|g| matches!(g, 29 | 4588)) {
+        return Err(msg("reality: fingerprint has no X25519 key share"));
     }
     let mut shares: Vec<KeyShare> = Vec::new();
-    // REALITY: one X25519 keypair across standalone + hybrid
-    // shares and the auth ECDH (see gen_key_share_with_x25519).
     // REALITY: one X25519 keypair across standalone +
     // hybrid shares and the auth ECDH. A parrot with
     // reuse_hybrid_classical (firefox_148) shares the key
@@ -175,11 +244,16 @@ pub(crate) async fn dial_tls13_inner(
 
     let mut session_id_arr = [0u8; 32];
     session_id_arr.copy_from_slice(&rand_bytes(32));
+    // Keep explicit protocol restrictions. Do not offer HTTP/2 settings
+    // when the permitted ALPN list excludes HTTP/2.
+    if (reality.is_some() || chrome_ech.is_some())
+        && !tls.alpn.is_empty()
+        && !tls.alpn.iter().any(|s| s == "h2")
+    {
+        shape.alps = None;
+    }
     let mut ech = if let Some(config) = chrome_ech {
         shape.grease_ech = None;
-        if !tls.alpn.is_empty() && !tls.alpn.iter().any(|s| s == "h2") {
-            shape.alps = None;
-        }
         Some(ChromeEch::new(config)?)
     } else {
         None
@@ -242,14 +316,14 @@ pub(crate) async fn dial_tls13_inner(
         let now = runtime::unix_now_secs() as u32;
         plain[4..8].copy_from_slice(&now.to_be_bytes());
         plain[8..8 + short_id.len()].copy_from_slice(&short_id);
-        // Standalone and hybrid shares carry the same X25519
-        // key (above), so either server auth choice matches.
+        // If the profile carries both shares, they share one X25519
+        // key so either server authentication choice matches.
         let secret = shares
             .iter()
             .find(|s| s.group == 29)
             .and_then(|s| s.x25519_secret())
             .or_else(|| shares.iter().find_map(|s| s.x25519_secret()))
-            .expect("x25519 share for reality");
+            .ok_or_else(|| msg("reality: missing X25519 key share"))?;
         let peer: [u8; 32] = public_key.as_slice().try_into().unwrap();
         let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
         let auth_key = hkdf_sha256(shared.as_bytes(), &random[..20], b"REALITY", 32);
@@ -272,6 +346,9 @@ pub(crate) async fn dial_tls13_inner(
     let mut record = vec![HANDSHAKE, 0x03, 0x01];
     record.extend_from_slice(&(client_hello.len() as u16).to_be_bytes());
     record.extend_from_slice(&client_hello);
+    if reality.is_some() {
+        common::dialer::DialProgress::reality_write(record.len());
+    }
     stream
         .write_all(&record)
         .await
@@ -340,12 +417,15 @@ pub(crate) async fn dial_tls13_inner(
                 (ty, bytes)
             }
         } else {
-            read_record(&mut stream).await?
+            read_server_hello(&mut stream, reality.is_some()).await?
         };
         let parsed = match content_type {
             HANDSHAKE => parse_server_hello(&payload)?,
             ALERT => return Err(alert_error("before ServerHello", &payload)),
             CHANGE_CIPHER_SPEC => {
+                if early_ccs || payload != [1] {
+                    return Err(msg("tls13: invalid ChangeCipherSpec before ServerHello"));
+                }
                 early_ccs = true;
                 continue;
             }
@@ -373,6 +453,9 @@ pub(crate) async fn dial_tls13_inner(
             return Err(msg("tls13: second HelloRetryRequest (RFC 8446 allows one)"));
         }
         hrr_done = true;
+        if reality.is_some() {
+            common::dialer::DialStage::RealityRetry.mark();
+        }
         if group != 0 {
             if ![4588u16, 29, 23, 24, 25].contains(&group) {
                 return Err(msg(format!(
@@ -444,7 +527,7 @@ pub(crate) async fn dial_tls13_inner(
             hello2[sid_offset..sid_offset + 32].copy_from_slice(&sealed);
         }
         // Only the initial ClientHello may use record version 0x0301.
-        let mut record = vec![HANDSHAKE, 0x03, if ech.is_some() { 0x03 } else { 0x01 }];
+        let mut record = vec![HANDSHAKE, 0x03, 0x03];
         record.extend_from_slice(&(hello2.len() as u16).to_be_bytes());
         record.extend_from_slice(&hello2);
         stream
@@ -2159,6 +2242,58 @@ impl AsyncWrite for Stream12 {
             }
         }
         s.inner.as_mut().poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod server_hello_tests {
+    use super::*;
+
+    async fn receive(records: &[(u8, &[u8])]) -> Result<(u8, Vec<u8>), CoreError> {
+        let (mut wire, peer) = tokio::io::duplex(256);
+        let mut stream: BoxStream = Box::pin(peer);
+        for (ty, body) in records {
+            wire.write_all(&record_header(*ty, body.len()))
+                .await
+                .unwrap();
+            wire.write_all(body).await.unwrap();
+        }
+        drop(wire);
+        read_server_hello(&mut stream, true).await
+    }
+
+    #[tokio::test]
+    async fn batch99_fragmented_server_hello_envelope() {
+        // Exercise only the framing layer. Parsing and authentication
+        // remain mandatory in the caller.
+        let hello = [2, 0, 0, 3, 1, 2, 3];
+        for cut in 1..hello.len() {
+            let (_, body) = receive(&[(HANDSHAKE, &hello[..cut]), (HANDSHAKE, &hello[cut..])])
+                .await
+                .unwrap();
+            assert_eq!(body, hello);
+        }
+        assert_eq!(
+            receive(&[(HANDSHAKE, &hello[..2]), (ALERT, &[2, 40])])
+                .await
+                .unwrap()
+                .0,
+            ALERT
+        );
+        for bad in [
+            &[][..],
+            &[2, 1, 0, 1],
+            &[2, 0, 0, 0, 1],
+            &[2, 0],
+            &[1, 0, 0, 0],
+        ] {
+            assert!(receive(&[(HANDSHAKE, bad)]).await.is_err());
+        }
+        for other in [CHANGE_CIPHER_SPEC, APPLICATION_DATA] {
+            assert!(receive(&[(HANDSHAKE, &hello[..3]), (other, &[1])])
+                .await
+                .is_err());
+        }
     }
 }
 

@@ -8,15 +8,14 @@
 //! approach already used for ShadowTLS v3
 //! (`crates/proto/src/outbound/shadowtls_v3.rs`), generalized here.
 //!
-//! Plain uTLS fingerprint shapes are catalogue-driven
+//! Plain uTLS and REALITY fingerprint shapes are catalogue-driven
 //! (utls_catalog parrots via hello::parrot_shape, batch 2):
 //! cipher-suite list/order, supported groups, signature
 //! algorithms, extension set/order, GREASE positions, ALPN
 //! defaults, ALPS, compress_certificate and padding match
 //! the parrot modulo the registered deviations in
-//! utls_matrix. REALITY/Vision keep the legacy hand-tuned
-//! shapes byte-for-byte. Deviations (explicit, not
-//! equivalent to utls):
+//! utls_matrix. Only Vision without REALITY keeps legacy shapes.
+//! Deviations from uTLS include the following.
 //! - TLS 1.3 only; a TLS 1.2-only server is rejected (utls parrots
 //!   also offer TLS 1.2). HelloRetryRequest (RFC 8446 4.1.4) is
 //!   answered for every generatable group (x25519, X25519MLKEM768,
@@ -34,18 +33,17 @@
 //!   HelloRetryRequest aborts, as RFC 8446 requires. Chrome shapes
 //!   send a real X25519MLKEM768 key share (draft-ietf-tls-
 //!   ecdhe-mlkem: ek||x25519pk, ct||x25519pk, ss=mlkem||x25519),
-//!   which current XTLS REALITY servers require before X25519.
+//!   before X25519. Profiles without this offer keep their own share list.
 //! - No PSK/session resumption (chrome_psk* shapes omit the PSK
 //!   extension). Verified TCP Chrome supports static ECH. Other shapes
 //!   retain catalogue GREASE. No delegated credentials /
 //!   record-size-limit handling beyond advertising, extension
 //!   payloads for SCT/OCSP/status_request are the common forms.
 //! - compress_certificate (27) follows the parrot catalogue
-//!   on the plain uTLS path (batch 2) and zlib/brotli/zstd
+//!   on the uTLS and REALITY paths and zlib/brotli/zstd
 //!   CompressedCertificate decompression is wired
 //!   (client.rs), so no advertised algorithm can break the
-//!   handshake. The legacy REALITY/Vision shapes still omit
-//!   it, unchanged.
+//!   handshake. Vision alone retains the previous omission.
 //! - `random` picks chrome/firefox/safari at process start like
 //!   official; `randomized` shuffles extension order and cipher
 //!   order per connection (utls uses weighted generation).
@@ -826,7 +824,7 @@ mod grease_tests {
         // Batch 2: plain uTLS shapes advertise the parrot's
         // compress_certificate algorithms and every one of
         // them decodes (zlib/brotli/zstd); the legacy
-        // REALITY/Vision shapes still omit the extension.
+        // Vision-only shapes still omit the extension.
         for fingerprint in ["chrome", "edge", "firefox", "safari", "qq"] {
             let tls = TlsOptions {
                 enabled: true,

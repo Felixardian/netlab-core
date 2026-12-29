@@ -7,11 +7,8 @@
 //! key shares, GREASE placeholder positions, ALPS codepoint,
 //! compress_certificate algorithms, GREASE ECH suites);
 //! GREASE placeholders (0x0a0a) in the lists are substituted
-//! with per-hello GREASE values at build time. The legacy
-//! hand-tuned shapes (`shape_for`) are kept byte-for-byte
-//! for the REALITY/Vision paths, whose fingerprint handling
-//! must not change (docs/tls-parity.md batch 2); plain
-//! (kernel-only) and randomized shapes are legacy too.
+//! with per-hello GREASE values at build time. REALITY and plain uTLS
+//! share catalogue profiles. Vision alone retains the legacy shapes.
 
 #[allow(unused_imports)]
 use super::*;
@@ -122,10 +119,7 @@ fn exts(types: &[u16]) -> Vec<ExtSpec> {
         .collect()
 }
 
-/// Legacy Chrome shape, kept byte-for-byte for REALITY /
-/// Vision (batch 2 must not change those paths): ALPS old
-/// codepoint 17513, no compress_certificate, GREASE ECH,
-/// extension shuffle with GREASE pinned first/last.
+/// Legacy Vision and randomized Chrome base.
 pub(crate) fn chrome_shape(pq: bool) -> Shape {
     let _ = pq;
     // Modern Chrome (and current REALITY servers) require the
@@ -191,7 +185,7 @@ pub(crate) fn chrome_shape(pq: bool) -> Shape {
     }
 }
 
-/// Legacy Firefox shape (REALITY/Vision only; the plain
+/// Legacy Firefox shape (Vision only; the plain
 /// firefox fingerprint uses the firefox_148 parrot).
 pub(crate) fn firefox_shape() -> Shape {
     Shape {
@@ -223,7 +217,7 @@ pub(crate) fn firefox_shape() -> Shape {
     }
 }
 
-/// Legacy Safari/iOS shape (REALITY/Vision only; the plain
+/// Legacy Safari/iOS shape (Vision only; the plain
 /// safari/ios fingerprints use the safari_26_3 / ios_14
 /// parrots). Current Safari hello as sent by official
 /// sing-box uTLS (GREASE, X25519MLKEM768 + X25519 shares,
@@ -301,10 +295,7 @@ pub(crate) fn plain_shape() -> Shape {
     }
 }
 
-/// Legacy shape by official fingerprint name. REALITY and
-/// Vision keep exactly this handling (batch 2 regression
-/// tests pin it); plain uTLS fingerprints go through
-/// `parrot_shape` instead.
+/// Vision without REALITY keeps its legacy handling.
 pub(crate) fn shape_for(fingerprint: &str) -> Shape {
     match fingerprint {
         "chrome_pq" | "chrome_pq_psk" => chrome_shape(true),
@@ -325,7 +316,7 @@ pub(crate) fn shape_for(fingerprint: &str) -> Shape {
         "ios" => safari_shape(true),
         "android" => Shape {
             // HelloAndroid_11_OkHttp approximation (legacy
-            // REALITY/Vision only; plain android is an
+            // Vision only; plain android is an
             // explicit dispatch error, batch 2).
             ciphers: vec![
                 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
@@ -346,7 +337,7 @@ pub(crate) fn shape_for(fingerprint: &str) -> Shape {
         },
         "360" | "qq" => Shape {
             // Older Chromium-based parrots: TLS1.3 ciphers first,
-            // fewer extensions, no GREASE (legacy REALITY/Vision
+            // fewer extensions, no GREASE (legacy Vision
             // only; plain qq uses the qq_11_1 parrot, plain 360
             // is an explicit dispatch error, batch 2).
             ciphers: vec![
@@ -535,10 +526,8 @@ pub(crate) fn parrot_shape(parrot: &Parrot) -> Shape {
     shape
 }
 
-/// Shape selection for one dial (client.rs): plain hello
-/// for kernel-only configs, legacy shapes for REALITY /
-/// Vision (fingerprint handling unchanged, batch 2), and
-/// the catalogue parrot shape for plain uTLS fingerprints.
+/// The outer REALITY handshake uses the requested uTLS profile even
+/// with Vision. The splice belongs to a different (inner) TLS stream.
 pub(crate) fn select_shape(tls: &TlsOptions, vision: bool) -> Shape {
     let utls_enabled = tls.utls.as_ref().is_some_and(|u| u.enabled);
     let reality = tls.reality.as_ref().is_some_and(|r| r.enabled);
@@ -550,7 +539,7 @@ pub(crate) fn select_shape(tls: &TlsOptions, vision: bool) -> Shape {
         .as_ref()
         .map(|u| u.fingerprint.as_str())
         .unwrap_or("");
-    if reality || vision {
+    if vision && !reality {
         return shape_for(fingerprint);
     }
     match official_parrot(fingerprint) {
@@ -1005,19 +994,7 @@ pub(crate) fn build_client_hello_hrr(
         Some(r) => random = r,
         None => random.copy_from_slice(&rand_bytes(32)),
     }
-    let server_name = if tls.disable_sni {
-        None
-    } else {
-        let name = tls
-            .server_name
-            .clone()
-            .unwrap_or_else(|| server.to_string());
-        if name.parse::<std::net::IpAddr>().is_ok() {
-            None
-        } else {
-            Some(name)
-        }
-    };
+    let server_name = crate::tls_dispatch::client_sni(tls, server);
     let alpn = if tls.alpn.is_empty() {
         shape.default_alpn.clone()
     } else {

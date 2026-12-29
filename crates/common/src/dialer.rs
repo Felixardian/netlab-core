@@ -19,15 +19,33 @@ pub enum DialStage {
     Detour,
     ConnectWrite,
     ConnectResponse,
+    ConnectOk,
     Transport,
+    RealityWrite,
     RealityHello,
+    RealityHeader,
+    RealityBody,
+    RealityFragment,
+    RealityRetry,
     RealityHandshake,
     VlessRequest,
     Ready,
 }
 
 #[derive(Clone, Default)]
-pub struct DialProgress(std::sync::Arc<std::sync::Mutex<DialStage>>);
+pub struct DialProgress(std::sync::Arc<std::sync::Mutex<DialState>>);
+
+#[derive(Default)]
+struct DialState {
+    stage: DialStage,
+    start: Option<std::time::Instant>,
+    connect_ok: Option<u128>,
+    hello_size: Option<&'static str>,
+    flush: Option<u128>,
+    first: Option<u128>,
+    server_hello: Option<u128>,
+    retry: bool,
+}
 
 tokio::task_local! {
     static DIAL_PROGRESS: DialProgress;
@@ -35,11 +53,15 @@ tokio::task_local! {
 
 impl DialProgress {
     pub async fn scope<F: std::future::Future>(&self, dial: F) -> F::Output {
+        *self.0.lock().unwrap() = DialState {
+            start: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
         DIAL_PROGRESS.scope(self.clone(), dial).await
     }
 
     pub fn label(&self) -> &'static str {
-        match *self.0.lock().unwrap() {
+        match self.0.lock().unwrap().stage {
             DialStage::Leaf => "leaf",
             DialStage::Resolve => "resolve",
             DialStage::Socket => "socket",
@@ -47,17 +69,68 @@ impl DialProgress {
             DialStage::ConnectWrite => "connect-write",
             DialStage::ConnectResponse => "connect-response",
             DialStage::Transport => "transport",
+            DialStage::ConnectOk => "connect-ok",
+            DialStage::RealityWrite => "reality-write",
             DialStage::RealityHello => "reality-server-hello",
+            DialStage::RealityHeader => "reality-header",
+            DialStage::RealityBody => "reality-body",
+            DialStage::RealityFragment => "reality-fragment",
+            DialStage::RealityRetry => "reality-retry",
             DialStage::RealityHandshake => "reality-handshake",
             DialStage::VlessRequest => "vless-request",
             DialStage::Ready => "ready",
         }
     }
+
+    /// Relative to this probe's dial start. First byte is a TLS record
+    /// byte, not evidence of a valid ServerHello or of authentication.
+    pub fn reality_summary(&self) -> String {
+        let s = self.0.lock().unwrap();
+        let Some(size) = s.hello_size else {
+            return String::new();
+        };
+        let ms = |v: Option<u128>| v.map_or_else(|| "-".into(), |v| v.to_string());
+        format!(
+            " connect_ok_ms={} hello_size={} hello_flush_ms={} peer_first_ms={} outer_hello_ms={} outer_hrr={}",
+            ms(s.connect_ok), size, ms(s.flush), ms(s.first), ms(s.server_hello), s.retry
+        )
+    }
+
+    /// Length of the initial TLS record before any fragmentation. No
+    /// endpoint, handshake bytes, fingerprint name or exact length.
+    pub fn reality_write(len: usize) {
+        let _ = DIAL_PROGRESS.try_with(|progress| {
+            let mut s = progress.0.lock().unwrap();
+            s.stage = DialStage::RealityWrite;
+            s.hello_size = Some(match len {
+                ..=1024 => "small",
+                1025..=1460 => "medium",
+                _ => "large",
+            });
+            s.flush = None;
+            s.first = None;
+            s.server_hello = None;
+            s.retry = false;
+        });
+    }
 }
 
 impl DialStage {
     pub fn mark(self) {
-        let _ = DIAL_PROGRESS.try_with(|progress| *progress.0.lock().unwrap() = self);
+        let _ = DIAL_PROGRESS.try_with(|progress| {
+            let mut s = progress.0.lock().unwrap();
+            s.stage = self;
+            let now = || s.start.map(|t| t.elapsed().as_millis());
+            match self {
+                Self::ConnectWrite => s.connect_ok = None,
+                Self::ConnectOk => s.connect_ok = now(),
+                Self::RealityHello => s.flush = now(),
+                Self::RealityHeader if s.first.is_none() => s.first = now(),
+                Self::RealityRetry => s.retry = true,
+                Self::RealityHandshake => s.server_hello = now(),
+                _ => {}
+            }
+        });
     }
 }
 

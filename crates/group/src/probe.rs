@@ -368,7 +368,7 @@ impl ProbeMarks {
     pub fn summary(&self) -> String {
         let ms = |v: Option<u128>| v.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
         format!(
-            "marks conn={} terminal={} dial_ms={} tls_ms={} head_write_ms={} head_write_done_at_ms={} head_read_first_byte_at_ms={} head_read_ms={} req_bytes={} resp_bytes={} alpn={} cancelled={} dial_stage={} budget_ms={}",
+            "marks conn={} terminal={} dial_ms={} tls_ms={} head_write_ms={} head_write_done_at_ms={} head_read_first_byte_at_ms={} head_read_ms={} req_bytes={} resp_bytes={} alpn={} cancelled={} dial_stage={} budget_ms={}{}",
             self.conn_id,
             self.terminal_phase.unwrap_or("-"),
             ms(self.dial_ms),
@@ -382,7 +382,8 @@ impl ProbeMarks {
             self.alpn.as_deref().unwrap_or("-"),
             self.cancelled,
             self.progress.label(),
-            self.budget_ms
+            self.budget_ms,
+            self.progress.reality_summary()
         )
     }
 }
@@ -1922,6 +1923,41 @@ mod shape_tests {
         );
         assert_eq!(port_kind(443), "https-default");
         assert_eq!(address_kind("::1"), "ipv6");
+    }
+
+    #[tokio::test]
+    async fn batch99_outer_hello_progress_isolated_and_reset() {
+        use common::dialer::{DialProgress, DialStage};
+        let progress = DialProgress::default();
+        let other = DialProgress::default();
+        progress
+            .scope(async {
+                DialStage::ConnectOk.mark();
+                DialProgress::reality_write(1500);
+                DialStage::RealityHello.mark();
+                assert!(progress.reality_summary().contains("peer_first_ms=-"));
+                DialStage::RealityHeader.mark();
+                DialStage::RealityBody.mark();
+                DialStage::RealityFragment.mark();
+                assert_eq!(progress.label(), "reality-fragment");
+                assert!(!progress.reality_summary().contains("peer_first_ms=-"));
+                assert!(progress.reality_summary().contains("outer_hello_ms=-"));
+                other
+                    .scope(async {
+                        DialStage::Ready.mark();
+                    })
+                    .await;
+                assert!(other.reality_summary().is_empty());
+                DialStage::RealityRetry.mark();
+                DialStage::RealityHandshake.mark();
+                let report = progress.reality_summary();
+                assert!(report.contains("outer_hrr=true"));
+                assert!(report.contains("hello_size=large"));
+                assert!(!report.contains("outer_hello_ms=-"));
+            })
+            .await;
+        progress.scope(async {}).await;
+        assert!(progress.reality_summary().is_empty());
     }
 
     #[tokio::test]

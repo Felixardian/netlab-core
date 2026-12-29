@@ -36,10 +36,9 @@
 //! elements (`missing_elements`) — no approximate shape,
 //! no silent downgrade. That makes the official `360`
 //! and `android` names explicit errors (their parrots are
-//! TLS 1.2-era hellos no backend completes). REALITY and
-//! Vision are exempt: they keep the legacy hand-written
-//! shapes byte-for-byte regardless of this matrix
-//! (boring cannot do REALITY, see boring_utls.rs).
+//! TLS 1.2-era hellos no backend completes). Only Vision without
+//! REALITY keeps legacy shapes. REALITY requires a TLS 1.3 profile
+//! with a usable X25519 share on the hand-written backend.
 //!
 //! Capability facts are stated against the pinned
 //! `boring` 5.6.1 safe wrapper plus the batch 3 boring-sys
