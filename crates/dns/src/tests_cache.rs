@@ -528,12 +528,16 @@ fn cache_lru_order_survives_compaction_and_reinsertion() {
         lru.insert(key, key);
     }
 
-    // Cross the compaction threshold repeatedly. The same two keys stay
-    // live, even when the callers update their values through the borrow.
+    // Alternate keys across repeated explicit compactions and mutate
+    // the values through the returned borrow.
     for i in 0..5000 {
         *lru.get_mut(&(i % 2)).unwrap() += 1;
         assert!(lru.get_mut(&3).is_none());
-        assert!(lru.order.len() <= lru.len() * 4 + 1024);
+        if i % 257 == 0 {
+            lru.compact();
+        }
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.map.back().unwrap().0, &(i % 2));
     }
     assert_eq!(lru.peek(&0), Some(&2500));
     assert_eq!(lru.peek(&1), Some(&2501));
@@ -601,18 +605,144 @@ fn cache_consecutive_hits_reuse_the_last_order_record() {
     lru.insert(1, "one");
     lru.insert(2, "two");
     lru.touch(&1);
-    let records = lru.order.len();
+    let storage = lru.storage_estimate();
     for _ in 0..100 {
         assert_eq!(lru.get_mut(&1).as_deref(), Some(&"one"));
         lru.touch(&1);
     }
-    assert_eq!(lru.order.len(), records);
+    assert_eq!(lru.storage_estimate(), storage);
+    assert_eq!(lru.map.back(), Some((&1, &"one")));
     lru.insert(3, "three");
     assert_eq!(lru.peek(&1), Some(&"one"));
     assert!(lru.peek(&2).is_none());
     lru.set_capacity(1);
     assert_eq!(lru.len(), 1);
     assert_eq!(lru.peek(&3), Some(&"three"));
+}
+
+#[test]
+fn cache_hits_relink_without_cloning_or_retaining_removed_keys() {
+    // A non-Clone key catches accidental per-hit copies at compile time.
+    #[derive(PartialEq, Eq, Hash)]
+    struct Key(Arc<String>);
+    let a = Key(Arc::new("a.test".into()));
+    let b = Key(Arc::new("b.test".into()));
+    let mut cache = LruCache::new(8);
+    cache.insert(Key(a.0.clone()), 1);
+    cache.insert(Key(b.0.clone()), 2);
+    let bytes = cache.storage_estimate();
+    for _ in 0..8192 {
+        cache.touch(&a);
+        assert_eq!(*cache.get_mut(&b).unwrap(), 2);
+        assert_eq!(cache.peek(&a), Some(&1));
+    }
+    assert_eq!(cache.storage_estimate(), bytes);
+    assert_eq!(Arc::strong_count(&a.0), 2);
+    cache.set_capacity(0);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(Arc::strong_count(&a.0), 1);
+    assert_eq!(cache.remove(&b), Some(2));
+    assert_eq!(Arc::strong_count(&b.0), 1);
+    cache.clear();
+    assert_eq!(cache.storage_estimate(), 0);
+    assert_eq!(cache.capacity, 1);
+}
+
+#[test]
+fn cache_lru_matches_reference_during_churn() {
+    let mut lru = LruCache::new(12);
+    let mut order = Vec::<(u32, u32)>::new();
+    let mut seed = 82u32;
+    let mut capacity = 12;
+    for i in 0..16384 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let key = (seed >> 16) % 29;
+        let at = order.iter().position(|&(k, _)| k == key);
+        match seed % 19 {
+            0 => {
+                capacity = ((seed >> 8) % 24) as usize;
+                lru.set_capacity(capacity);
+                capacity = capacity.max(1);
+            }
+            1 => lru.compact(),
+            2 | 3 => assert_eq!(lru.remove(&key), at.map(|p| order.remove(p).1)),
+            4 => assert_eq!(lru.peek(&key).copied(), at.map(|p| order[p].1)),
+            5..=10 => {
+                if seed & 1 == 0 {
+                    lru.touch(&key);
+                } else {
+                    assert_eq!(
+                        lru.get_mut(&key).as_deref().copied(),
+                        at.map(|p| order[p].1)
+                    );
+                }
+                if let Some(p) = at {
+                    let pair = order.remove(p);
+                    order.push(pair);
+                }
+            }
+            _ => {
+                if let Some(p) = at {
+                    order.remove(p);
+                }
+                lru.insert(key, i);
+                order.push((key, i));
+            }
+        }
+        if order.len() > capacity {
+            order.drain(..order.len() - capacity);
+        }
+        assert!(lru
+            .map
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .eq(order.iter().copied()));
+    }
+}
+
+#[test]
+fn cache_expiration_wave_releases_spare_nodes() {
+    let mut lru = LruCache::new(1024);
+    for i in 0..1024 {
+        lru.insert(i, i);
+    }
+    let peak = lru.map.capacity();
+    for i in 0..1000 {
+        assert_eq!(lru.remove(&i), Some(i));
+    }
+    assert!(lru.map.capacity() <= peak / 4);
+    assert_eq!(lru.map.front(), Some((&1000, &1000)));
+    assert_eq!(lru.map.back(), Some((&1023, &1023)));
+    assert_eq!(lru.capacity, 1024);
+}
+
+#[test]
+fn cache_clear_releases_response_and_reverse_storage() {
+    let state = DnsState::new();
+    let now = Instant::now();
+    for i in 1..128 {
+        let name = format!("fill-{i}.test");
+        state.cache_store(
+            &test_key("h", &name),
+            a_response(&name, 60, &[(192, 0, 2, i)]),
+            60,
+            1024,
+            now,
+        );
+        state.reverse.lock().unwrap().insert(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, i)),
+            ReverseEntry {
+                domain: name,
+                expiry: now + Duration::from_secs(60),
+            },
+        );
+    }
+    let before = state.memory_stats();
+    assert!(before.cache_bytes_estimate > 0);
+    let report = state.clear_memory_caches();
+    assert_eq!((report.cache_entries, report.reverse_entries), (127, 127));
+    assert_eq!(report.released_bytes_estimate, before.cache_bytes_estimate);
+    assert_eq!(state.memory_stats().cache_bytes_estimate, 0);
 }
 
 #[tokio::test]

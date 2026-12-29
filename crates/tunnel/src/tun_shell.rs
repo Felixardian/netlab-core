@@ -23,8 +23,8 @@ pub use adapter::PacketChannel as TunPacketChannel;
 /// handle — the host hands the fd over for the kernel's
 /// exclusive packet IO (libbox-style: the Go runtime likewise
 /// puts the TUN fd into nonblocking mode for its poller),
-/// and the writer pump already handles `WouldBlock` by
-/// waiting for `POLLOUT`. If the flag cannot be set the
+/// and the writer drops a frame on `WouldBlock`.
+/// If the flag cannot be set the
 /// reader falls back to one blocking read per poll.
 fn set_nonblocking(fd: std::os::fd::RawFd) -> bool {
     // SAFETY: fcntl on a valid fd; F_GETFL/F_SETFL take no
@@ -81,6 +81,7 @@ fn wake_pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), CoreError
 /// the whole speed test / session lifetime after stop.
 struct WakeGuard {
     write: std::os::fd::OwnedFd,
+    writer_wake: std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -88,6 +89,9 @@ impl Drop for WakeGuard {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake recv even if a flow still owns a sender. A full queue
+        // already makes recv ready. Never block teardown on queue space.
+        let _ = self.writer_wake.try_send(None);
         let byte = [1u8; 1];
         // SAFETY: write end is owned and nonblocking; a full
         // pipe (already woken) just errors, which is fine.
@@ -115,7 +119,7 @@ impl Drop for WakeGuard {
 /// batch-drains the egress channel and reorders each batch
 /// control-first (common::egress_schedule) so ACKs are not stuck
 /// behind a bulk burst already queued in the channel. Both
-/// pumps sleep indefinitely when idle (wake pipe on channel
+/// pumps sleep indefinitely when idle (pipe and queue wake on
 /// close; the reader only arms a timer while its slab pool
 /// holds buffers above the low-water mark to trim).
 pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, CoreError> {
@@ -151,8 +155,10 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
     let nonblocking = set_nonblocking(read_half.as_raw_fd());
     let (wake_read, wake_write) = wake_pipe()?;
     let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (egress_tx, egress_rx) = std::sync::mpsc::sync_channel(1024);
     host.close_guard = Some(Box::new(WakeGuard {
         write: wake_write,
+        writer_wake: egress_tx.clone(),
         closed: closed.clone(),
     }));
     let reader_closed = closed.clone();
@@ -160,11 +166,6 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
         let profile = netstack::tcp_engine::BufferProfile::platform_default().params();
         let mut slab = SlabPool::new(profile.slab_pool_low_water);
         let mut last_read = std::time::Instant::now();
-        // After a wake with the channel not yet observed
-        // closed (teardown race), fall back to a short poll
-        // cadence instead of spinning on the level-triggered
-        // wake pipe.
-        let mut wake_fallback = false;
         'outer: loop {
             if reader_closed.load(std::sync::atomic::Ordering::SeqCst) || tx.is_closed() {
                 break;
@@ -172,12 +173,13 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
             // Idle buffer release (profile readBufferIdle) is
             // the only reason to wake on a timer, and only
             // while the pool holds buffers worth trimming.
-            let timeout_ms = if wake_fallback {
-                200
-            } else if slab.pooled() > slab.low_water() {
+            let timeout_ms = if slab.pooled() > slab.low_water() {
                 let idle = std::time::Duration::from_millis(profile.read_buffer_idle_ms);
+                // Round up a fractional millisecond. Rounding down to
+                // poll(0) busy-spins until the idle threshold is reached.
                 idle.saturating_sub(last_read.elapsed())
-                    .as_millis()
+                    .as_nanos()
+                    .div_ceil(1_000_000)
                     .min(i32::MAX as u128) as i32
             } else {
                 -1
@@ -211,14 +213,10 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
                 }
                 continue;
             }
-            if pfds[1].revents & libc::POLLIN != 0 {
-                if reader_closed.load(std::sync::atomic::Ordering::SeqCst) || tx.is_closed() {
-                    break;
-                }
-                wake_fallback = true;
-                if pfds[0].revents & libc::POLLIN == 0 {
-                    continue;
-                }
+            // The guard is the sole writer. Readability and hangup
+            // both mean permanent shutdown, including a coalesced wake.
+            if pfds[1].revents != 0 {
+                break;
             }
             if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
                 && pfds[0].revents & libc::POLLIN == 0
@@ -288,15 +286,12 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
     // spawned flow/UDP/DNS tasks hold clones past stack
     // abort. The forwarder holds no fd; the writer below
     // owns write_half and exits on the guard's closed flag
-    // (recv_timeout wakes instantly on a packet, so egress
-    // latency is unchanged; the timeout only bounds how
-    // long stop waits for the dup to close).
-    let (egress_tx, egress_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+    // or the guard's explicit queue wake. No periodic timeout.
     std::thread::spawn(move || {
         while let Some(packet) = rx.blocking_recv() {
             // Official sing-tun frame-drop: full egress
             // queue drops the frame (errGoFrameDropped).
-            match egress_tx.try_send(packet) {
+            match egress_tx.try_send(Some(packet)) {
                 Ok(()) => {}
                 Err(std::sync::mpsc::TrySendError::Full(_)) => continue,
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
@@ -345,15 +340,14 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> Result<PacketChannel, C
             if writer_closed.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
-            let first = match egress_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(packet) => packet,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            let Ok(Some(first)) = egress_rx.recv() else {
+                break;
             };
             let mut batch = vec![first];
             while batch.len() < PACKET_BATCH_SIZE {
                 match egress_rx.try_recv() {
-                    Ok(packet) => batch.push(packet),
+                    Ok(Some(packet)) => batch.push(packet),
+                    Ok(None) => break 'outer,
                     Err(_) => break,
                 }
             }
@@ -541,6 +535,30 @@ mod fd_tests {
             Ok(n) => panic!("unexpected {n} bytes from idle fd channel"),
             Err(error) => panic!("writer dup not closed with live sender clone: {error}"),
         }
+    }
+
+    #[test]
+    fn idle_writer_wakes_for_egress_and_stops_with_live_senders() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixDatagram;
+        use std::time::Duration;
+        let (peer, kernel) = UnixDatagram::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let host = super::packet_channel_from_fd(kernel.as_raw_fd()).unwrap();
+        let clone = host.tx.clone();
+        for n in [7, 8] {
+            host.tx.blocking_send(vec![n; 16]).unwrap();
+            let mut data = [0; 32];
+            assert_eq!(peer.recv(&mut data).unwrap(), 16);
+            assert_eq!(&data[..16], &[n; 16]);
+        }
+        drop(host);
+        // The host retains ownership of its original descriptor.
+        drop(clone);
+        kernel.send(b"owned").unwrap();
+        let mut data = [0; 8];
+        assert_eq!(peer.recv(&mut data).unwrap(), 5);
+        assert_eq!(&data[..5], b"owned");
     }
 
     #[test]

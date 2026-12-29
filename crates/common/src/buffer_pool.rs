@@ -1,11 +1,7 @@
 //! Global bounded buffer pool (detail batch 4).
 //!
-//! Principle-level comparison: official sing keeps a
-//! `sync.Pool` of copy buffers (`common/buf`, 16KiB class
-//! with larger classes for UDP), FlClash/mihomo does the
-//! same in its core, and honk pools packet buffers with a
-//! cap. None of that code or model is taken here; this is
-//! the same principle sized for this kernel: three size
+//! Official sing uses sync.Pool (common/buf/alloc.go).
+//! Here checked-out and idle slabs are separate: three size
 //! classes, a hard per-class cap so a burst cannot pin
 //! unbounded resident memory, idle expiry down to a
 //! low-water mark so peak buffers are released after the
@@ -20,15 +16,14 @@ use std::time::{Duration, Instant};
 
 /// Size classes in bytes.
 const CLASSES: [usize; 3] = [4 * 1024, 16 * 1024, 64 * 1024];
-/// Per-class pooled-count caps. Android caps halve the
-/// resident ceiling (memory governance, same direction as
-/// BufferProfile::Android's slab low-water): worst-case
-/// pooled resident is 896KiB on Android, 1.75MiB elsewhere,
-/// regardless of connection count.
+/// Keep small slabs for short relays and sniffing. Eight desktop
+/// (four Android) bulk slabs cover four (two) full-duplex relays.
+/// Idle payload caps are 1280 KiB and 640 KiB respectively. These
+/// limits never constrain checked-out buffers or connection counts.
 #[cfg(target_os = "android")]
-const CAPS: [usize; 3] = [32, 16, 8];
+const CAPS: [usize; 3] = [32, 16, 4];
 #[cfg(not(target_os = "android"))]
-const CAPS: [usize; 3] = [64, 32, 16];
+const CAPS: [usize; 3] = [64, 32, 8];
 /// Entries idle longer than this are evicted down to the
 /// low-water mark (cap/4) on the next acquire/return, so a
 /// peak burst releases its buffers without a timer task.
@@ -108,9 +103,10 @@ impl Pool {
             self.dropped_peak += 1;
             return;
         };
-        // A buffer that grew past its class is peak memory;
-        // drop it instead of pinning the larger allocation.
-        if buf.capacity() > CLASSES[class] || self.entries[class].len() >= self.caps[class] {
+        // The caller can grow, shrink or replace the Vec. Only a
+        // class-sized allocation can satisfy the next checkout and
+        // keep the byte accounting accurate.
+        if buf.capacity() != CLASSES[class] || self.entries[class].len() >= self.caps[class] {
             self.dropped_peak += 1;
             return;
         }
@@ -121,7 +117,7 @@ impl Pool {
     /// Graded trim (detail batch 6): Moderate keeps the
     /// low-water marks so the next burst still reuses
     /// buffers; Low/Critical empty the pool entirely —
-    /// under real pressure the retained ≤896KiB (Android
+    /// under real pressure the retained ≤640KiB (Android
     /// caps) matters more than one reallocation round.
     fn trim_level(&mut self, level: crate::memory_trim::MemoryTrimLevel) -> usize {
         use crate::memory_trim::MemoryTrimLevel;
@@ -265,6 +261,33 @@ mod tests {
         assert_eq!(class, None);
         pool.release(buf, class, now);
         assert_eq!(pool.dropped_peak, 6);
+    }
+
+    #[test]
+    fn pool_rejects_replaced_storage_and_bounds_idle_payload() {
+        let now = Instant::now();
+        let mut pool = Pool::new(CAPS);
+        let (mut buf, class) = pool.acquire(4096, now);
+        // A PooledBuffer dereferences to a Vec, so a caller can take it.
+        let _taken = std::mem::take(&mut buf);
+        pool.release(buf, class, now);
+        assert_eq!(pool.pooled(), (0, 0));
+        for (i, size) in CLASSES.iter().copied().enumerate() {
+            let held: Vec<_> = (0..=CAPS[i]).map(|_| pool.acquire(size, now)).collect();
+            for (buf, class) in held {
+                assert!(buf.capacity() >= size);
+                pool.release(buf, class, now);
+            }
+        }
+        let max = if cfg!(target_os = "android") {
+            640
+        } else {
+            1280
+        } * 1024;
+        assert_eq!(pool.pooled().1, max);
+        assert_eq!(pool.dropped_peak, 1 + CLASSES.len() as u64);
+        pool.trim_level(crate::memory_trim::MemoryTrimLevel::Moderate);
+        assert_eq!(pool.pooled().1, max / 4);
     }
 
     #[test]

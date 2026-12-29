@@ -2068,9 +2068,14 @@ impl TcpEngine {
             .flat_map(|c| {
                 [
                     c.syn_deadline_ms,
-                    c.rto_deadline_ms,
+                    // Match poll's eligibility. A completed persist byte
+                    // may still have a backed-off deadline while its ACK
+                    // advertises a zero window. With no unsent byte it
+                    // cannot make progress, so don't wake on it forever.
+                    c.rto_deadline_ms
+                        .filter(|_| c.flight() > 0 || (c.fin_sent && !c.fin_acked)),
                     c.ack_deadline_ms,
-                    c.persist_deadline_ms,
+                    c.persist_deadline_ms.filter(|_| c.tx.len() > c.tx_sent),
                     c.keepalive_deadline_ms,
                     c.rack_deadline_ms,
                     c.pacing_deadline_ms,
@@ -3011,6 +3016,39 @@ mod tests {
         if !out.is_empty() {
             assert_ne!(parse_segment(&out[0]).unwrap().flags & FLAG_CWR, 0);
         }
+    }
+
+    #[test]
+    fn drained_persist_does_not_keep_waking_idle_stack() {
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        e.input(&client_packet(1001, base, FLAG_ACK, 0, &[], &[], 0), 20);
+        e.take_output();
+        assert_eq!(e.write(id, &[1], 21), 1);
+        let first = e.next_deadline_ms().expect("persist armed");
+        e.poll(first);
+        assert_eq!(e.take_output().len(), 1);
+        // ACK the last probe, still advertising zero. There is no
+        // outstanding or unsent byte. No due deadline may recur.
+        e.input(
+            &client_packet(1001, base.wrapping_add(1), FLAG_ACK, 0, &[], &[], 0),
+            first + 1,
+        );
+        let later = first + 5_000;
+        e.poll(later);
+        assert!(e.next_deadline_ms().is_none_or(|d| d > later));
+        // A later write still allows a probe and a window update still
+        // sends the remaining data.
+        e.take_output();
+        assert_eq!(e.write(id, &[2, 3], later + 1), 2);
+        let next = e.next_deadline_ms().unwrap().max(later + 1);
+        e.poll(next);
+        assert_eq!(e.take_output().len(), 1);
+        e.input(
+            &client_packet(1001, base.wrapping_add(2), FLAG_ACK, 65535, &[], &[], 0),
+            next + 1,
+        );
+        assert!(!e.take_output().is_empty());
     }
 
     #[test]
