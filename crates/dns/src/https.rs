@@ -831,14 +831,10 @@ fn pooled_window(remaining: Duration, is_h2: bool) -> Option<Duration> {
 /// Delay before a waiter may hedge with a spare establishment.
 /// None when the budget cannot pay for two dials.
 fn spare_delay(remaining: Duration) -> Option<Duration> {
-    if remaining < Duration::from_secs(3) {
+    if remaining < Duration::from_millis(1400) {
         return None;
     }
-    Some(
-        (remaining / 2)
-            .max(Duration::from_secs(2))
-            .min(remaining - Duration::from_secs(1)),
-    )
+    Some((remaining / 2).clamp(Duration::from_millis(700), Duration::from_secs(2)))
 }
 
 /// Whether an h2 round-trip error proves the shared session is
@@ -856,11 +852,11 @@ mod https_budget_tests {
     fn h2_window_reserves_dial_not_half_budget() {
         assert_eq!(
             pooled_window(Duration::from_secs(10), true),
-            Some(Duration::from_secs(8))
+            Some(Duration::from_millis(7500))
         );
         assert_eq!(
-            pooled_window(Duration::from_secs(3), true),
-            Some(Duration::from_secs(2))
+            pooled_window(Duration::from_secs(2), true),
+            Some(Duration::from_millis(1500))
         );
         assert_eq!(pooled_window(Duration::from_millis(600), true), None);
         assert_eq!(
