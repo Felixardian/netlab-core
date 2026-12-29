@@ -35,7 +35,7 @@
 //!   ecdhe-mlkem: ek||x25519pk, ct||x25519pk, ss=mlkem||x25519),
 //!   before X25519. Profiles without this offer keep their own share list.
 //! - No PSK/session resumption (chrome_psk* shapes omit the PSK
-//!   extension). Verified TCP Chrome supports static ECH. Other shapes
+//!   extension). Verified TCP Chrome and Firefox support static ECH. Other shapes
 //!   retain catalogue GREASE. No delegated credentials /
 //!   record-size-limit handling beyond advertising, extension
 //!   payloads for SCT/OCSP/status_request are the common forms.
@@ -45,8 +45,8 @@
 //!   (client.rs), so no advertised algorithm can break the
 //!   handshake. Vision alone retains the previous omission.
 //! - `random` picks chrome/firefox/safari at process start like
-//!   official; `randomized` shuffles extension order and cipher
-//!   order per connection (utls uses weighted generation).
+//!   official; `randomized` generates a process-wide weighted template
+//!   within this backend's version, cipher and signature policy.
 //!
 //! Profile tables, GREASE ECH and Chrome extension shuffle
 //! follow meow-rs reality_hello.rs principles; the unified
@@ -99,7 +99,7 @@ pub(crate) const HANDSHAKE: u8 = 22;
 pub(crate) const APPLICATION_DATA: u8 = 23;
 pub(crate) const ALERT: u8 = 21;
 pub(crate) const CHANGE_CIPHER_SPEC: u8 = 20;
-const MAX_PLAINTEXT: usize = 16384;
+pub(crate) const MAX_PLAINTEXT: usize = 16384;
 
 pub fn rand_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];

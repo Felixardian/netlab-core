@@ -397,11 +397,24 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|name| !name.is_empty())
 }
 
+/// An empty override has the same meaning as an omitted one for the
+/// transport, certificate verifier and inner ECH name.
+pub(crate) fn client_name<'a>(tls: &'a TlsOptions, server: &'a str) -> &'a str {
+    non_empty(&tls.server_name).unwrap_or(server)
+}
+
+/// Require a fixed profile with an actual ECH extension slot. Looking at
+/// the resolved template also covers aliases and the process-wide random pick.
+pub(crate) fn utls_ech_profile(fingerprint: &str) -> bool {
+    crate::tls13::official_parrot(fingerprint)
+        .is_some_and(|p| matches!(p.name, "chrome_133" | "firefox_148"))
+}
+
 /// Resolve the wire name separately from the verification name, as in
 /// common/tls/client.go and uTLS hostnameInSNI. An explicit empty name
 /// means the original server, including on a domain handed to a detour.
 pub(crate) fn client_sni(tls: &TlsOptions, server: &str) -> Option<String> {
-    let name = non_empty(&tls.server_name).unwrap_or(server);
+    let name = client_name(tls, server);
     let host = name
         .strip_prefix('[')
         .and_then(|v| v.strip_suffix(']'))
@@ -431,23 +444,26 @@ pub(crate) fn handwritten_tls12(tls: &TlsOptions, vision: bool) -> bool {
         && matches!(tls.max_version.as_str(), "" | "1.3")
 }
 
-/// Shared trust restrictions for BoringSSL and the strict Chrome ECH path.
+/// Shared trust restrictions for BoringSSL and verified static uTLS ECH.
 /// For ordinary uTLS, a replacement CA pool or valid leaf pins give us
 /// an explicit trust source. Keep store overrides, SBR-only policies,
 /// unsupported key configurations and unrecognised pins on the original
 /// backend. As in common/tls/utls_client.go, uTLS ignores curve_preferences.
 fn profile_eligible(tls: &TlsOptions) -> bool {
+    // As in verify::effective_roots, an outbound CA replaces the store.
+    // Without that override, keep the existing global store restriction.
+    let roots = !tls.certificate.is_empty() || !tls.certificate_path.is_empty();
     if tls.kernel_tx
         || tls.kernel_rx
-        || crate::cert_store::current_certificate_store()
-            .is_some_and(|store| !store.is_plain_system())
+        || (!roots
+            && crate::cert_store::current_certificate_store()
+                .is_some_and(|store| !store.is_plain_system()))
         || !tls.certificate_pin_sha256.is_empty()
         || !tls.certificate_server_name.is_empty()
         || !tls.cipher_suites.is_empty()
     {
         return false;
     }
-    let roots = !tls.certificate.is_empty() || !tls.certificate_path.is_empty();
     let pins = !tls.certificate_sha256.is_empty() || !tls.certificate_public_key_sha256.is_empty();
     let cert = !tls.client_certificate.is_empty() || !tls.client_certificate_path.is_empty();
     let key = !tls.client_key.is_empty() || !tls.client_key_path.is_empty();
@@ -708,13 +724,13 @@ pub(crate) fn resolve_for_handshake(
     } else {
         TlsBackend::Rustls
     };
-    // beta.6 uTLSClientHelloID maps both names to Chrome Auto. ECH needs
-    // independent inner / outer ALPN and the chrome_133 signature list,
+    // ECH needs independent inner/outer ALPN and the selected profile's
+    // signature list. Use the same verified path for all accepted aliases,
     // even with boring-utls compiled in. No backend switch on rejection.
     if ech && utls {
-        let name = non_empty(&tls.server_name).unwrap_or(server);
+        let name = client_name(tls, server);
         if backend != TlsBackend::CustomTls13
-            || !matches!(fingerprint.as_deref(), Some("" | "chrome"))
+            || !fingerprint.as_deref().is_some_and(utls_ech_profile)
             || !profile_eligible(tls)
             || !tls
                 .ech
@@ -727,7 +743,7 @@ pub(crate) fn resolve_for_handshake(
             || name.parse::<std::net::IpAddr>().is_ok()
         {
             problems.push(
-                "ech with utls fingerprint requires verified TCP chrome, static config and DNS SNI"
+                "ech with utls fingerprint requires verified TCP chrome or firefox, static config and DNS SNI"
                     .into(),
             );
         } else if tls.alpn.iter().map(|s| s.len() + 1).sum::<usize>() > 12 * 1024 {
@@ -776,6 +792,14 @@ pub(crate) fn resolve_for_handshake(
         }
     }
     if backend == TlsBackend::CustomTls13 {
+        // Bound variable-length fields before encoding their u16 lengths.
+        // The final serialized size is checked again on both flights.
+        if tls.alpn.iter().map(|p| p.len() + 1).sum::<usize>() > crate::tls13::MAX_PLAINTEXT {
+            problems.push("oversized ClientHello ALPN list".into());
+        }
+        if client_sni(tls, server).is_some_and(|s| s.len() > u16::MAX as usize - 5) {
+            problems.push("oversized ClientHello server name".into());
+        }
         if versions.max.is_some_and(|max| max < TlsVersion::V13) {
             problems.push(format!(
                 "max_version {} with {} backend (TLS 1.3 only; fingerprint/reality/vision cannot move to another backend)",
@@ -874,7 +898,7 @@ pub(crate) fn resolve_for_handshake(
         )));
     }
 
-    let server_name = non_empty(&tls.server_name).unwrap_or(server);
+    let server_name = client_name(tls, server);
     let verify_name = if tls.certificate_server_name.is_empty() {
         server_name.to_string()
     } else {
@@ -890,13 +914,15 @@ pub(crate) fn resolve_for_handshake(
         && matches!(backend, TlsBackend::CustomTls13 | TlsBackend::BoringUtls)
         && (utls || reality || vision)
     {
-        // Catalogue ALPN for the parrot; legacy default for
-        // Vision-only/randomized shapes.
+        // Catalogue ALPN for the parrot; legacy default for Vision alone.
         match parrot.and_then(|parrot| {
             parrot.extension(|ext| matches!(ext, common::utls_catalog::Extension::Alpn(_)))
         }) {
             Some(common::utls_catalog::Extension::Alpn(protocols)) if reality || !vision => {
                 protocols.iter().map(|proto| proto.to_string()).collect()
+            }
+            _ if fingerprint.as_deref() == Some("randomized") && (reality || !vision) => {
+                crate::tls13::randomized_shape().default_alpn.clone()
             }
             _ => vec!["h2".to_string(), "http/1.1".to_string()],
         }
@@ -1333,14 +1359,28 @@ mod tests {
             config: vec![config],
             ..Default::default()
         });
-        for name in ["chrome", ""] {
+        for name in [
+            "chrome",
+            "",
+            "chrome_psk",
+            "chrome_psk_shuffle",
+            "chrome_padding_psk_shuffle",
+            "chrome_pq",
+            "chrome_pq_psk",
+            "firefox",
+        ] {
             for alpn in [vec!["h2".to_string()], vec![]] {
                 let mut valid = options.clone();
                 valid.utls.as_mut().unwrap().fingerprint = name.into();
                 valid.alpn = alpn.clone();
                 let resolved = resolve_tcp(&valid).unwrap();
                 assert_eq!(resolved.backend, TlsBackend::CustomTls13);
-                assert_eq!(resolved.parrot, Some("chrome_133"));
+                let template = if name == "firefox" {
+                    "firefox_148"
+                } else {
+                    "chrome_133"
+                };
+                assert_eq!(resolved.parrot, Some(template));
                 assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
                 assert_eq!(resolved.verify_policy, VerifyPolicy::Roots);
                 assert_eq!(resolved.alpn, alpn);

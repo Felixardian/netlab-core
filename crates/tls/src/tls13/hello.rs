@@ -363,17 +363,14 @@ pub(crate) fn shape_for(fingerprint: &str) -> Shape {
                 _ => chrome_shape(false),
             }
         }
-        "randomized" => randomized_shape(),
+        "randomized" => vision_randomized_shape(),
         _ => chrome_shape(false),
     }
 }
 
-/// Generated `randomized` shape: legacy chrome base with
-/// shuffled extension/cipher order. Registered deviation:
-/// upstream weighted generation (cipher removal, version
-/// weights, random groups/shares) is not implemented
-/// (utls_matrix::assess_generated).
-pub(crate) fn randomized_shape() -> Shape {
+/// Legacy Vision-only template. Ordinary uTLS and REALITY use the
+/// process-wide generated profile below.
+fn vision_randomized_shape() -> Shape {
     let mut shape = chrome_shape(false);
     // Shuffle non-GREASE extension slots in place and the
     // non-GREASE ciphers (GREASE cipher stays first, as
@@ -393,6 +390,73 @@ pub(crate) fn randomized_shape() -> Shape {
     }
     shuffle(&mut shape.ciphers[1..]);
     shape
+}
+
+/// BoringPaddingStyle accounts for the four-byte extension header
+/// and requires a nonempty body even at lengths 508 through 511.
+pub(crate) fn hello_padding(len: usize) -> Option<usize> {
+    (256..512)
+        .contains(&len)
+        .then(|| 508usize.saturating_sub(len).max(1))
+}
+
+/// common/tls/utls_client.go fixes the generator seed per process.
+/// Store only the public template. Randoms, key shares and session IDs
+/// are generated separately for each connection.
+pub(crate) fn randomized_shape() -> &'static Shape {
+    static PROFILE: std::sync::OnceLock<Shape> = std::sync::OnceLock::new();
+    PROFILE.get_or_init(|| {
+        // u_parrots.go generateRandomizedSpec, with this backend's
+        // existing cipher/signature set and TLS 1.2 minimum.
+        let pick = |pct: usize| (rand_bytes(1)[0] as usize) * 100 < pct * 256;
+        let mut shape = Shape {
+            groups: vec![4588, 29, 23, 24],
+            key_shares: vec![4588, 29, 23],
+            versions: vec![0x0304, 0x0303],
+            sigalgs: vec![0x0403, 0x0401, 0x0503, 0x0501, 0x0601, 0x0804],
+            ec_point_formats: vec![0],
+            psk_modes: vec![1],
+            // Keep an ALPN slot for an explicit list even if this
+            // process has drawn the no-ALPN default.
+            extensions: exts(&[0, 35, 13, 11, 10, 16, 21, 51, 45, 43]),
+            ..Default::default()
+        };
+        if pick(46) {
+            shape.groups.push(25);
+        }
+        if pick(59) {
+            shape.sigalgs.push(0x0603);
+        }
+        if pick(90) {
+            shape.sigalgs.extend([0x0805, 0x0806]);
+        }
+        shuffle(&mut shape.sigalgs);
+        if pick(70) {
+            shape.default_alpn = vec!["h2".into(), "http/1.1".into()];
+            if pick(33) {
+                shape.alps = Some((17513, vec!["h2".into()]));
+                shape.extensions.push(ExtSpec::Type(17513));
+            }
+        }
+        for (kind, pct) in [(5, 74), (18, 46), (65281, 75), (23, 77)] {
+            if pick(pct) {
+                shape.extensions.push(ExtSpec::Type(kind));
+            }
+        }
+        shuffle(&mut shape.extensions);
+        let mut ciphers = chrome_shape(false).ciphers;
+        ciphers.remove(0); // generated profiles do not use GREASE
+        shuffle(&mut ciphers[..3]);
+        shuffle(&mut ciphers[3..]);
+        let total = ciphers.len();
+        for cipher in ciphers {
+            // removeRandomCiphers always retains the leading TLS 1.3 suite.
+            if !pick(40 * shape.ciphers.len() / total) {
+                shape.ciphers.push(cipher);
+            }
+        }
+        shape
+    })
 }
 
 /// `random` official target: picked once per process among
@@ -544,7 +608,7 @@ pub(crate) fn select_shape(tls: &TlsOptions, vision: bool) -> Shape {
     }
     match official_parrot(fingerprint) {
         Some(parrot) => parrot_shape(parrot),
-        None if fingerprint == "randomized" => randomized_shape(),
+        None if fingerprint == "randomized" => randomized_shape().clone(),
         // Unknown names error in dispatch before any dial;
         // direct callers keep the legacy fallback.
         None => shape_for(fingerprint),
@@ -924,11 +988,15 @@ pub(crate) fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u
         }
         13172 => Some(Vec::new()), // next_protocol_negotiation (fake, as upstream)
         17513 | 17613 => {
-            // application_settings (ALPS): protocol list from
-            // the parrot (Chrome advertises only h2 here,
-            // whatever the ALPN list carries).
+            // utlsALPNWrapper intersects both ALPS codepoints with the
+            // offered ALPN list, dropping the extension if nothing remains.
             let (_, protocols) = shape.alps.as_ref()?;
-            Some(protocol_list(protocols))
+            let offered: Vec<_> = protocols
+                .iter()
+                .filter(|p| ctx.alpn.contains(p))
+                .cloned()
+                .collect();
+            (!offered.is_empty()).then(|| protocol_list(&offered))
         }
         30031 | 30032 => Some(Vec::new()), // channel_id (fake, as upstream)
         65037 => {
@@ -1078,13 +1146,7 @@ pub(crate) fn build_client_hello_hrr(
     // version(2) + random(32) + session_id(1+32) +
     // ciphers(2+2n) + compression(2) + extensions(2+n).
     let approx = 4 + 2 + 32 + 1 + 32 + 2 + shape.ciphers.len() * 2 + 2 + 2 + extensions_len;
-    let padding = if (256..512).contains(&approx) {
-        // Padding extension header is 4 bytes; body fills
-        // the hello to exactly 512.
-        Some(512 - approx - 4)
-    } else {
-        None
-    };
+    let padding = hello_padding(approx);
     let mut extensions = Vec::new();
     for (ext_spec, entry) in extension_order.iter().zip(built.iter()) {
         if *ext_spec == ExtSpec::Type(21) {
@@ -1138,8 +1200,8 @@ pub(crate) fn build_client_hello_hrr(
 /// ciphers and extension order/values (GREASE included),
 /// except the key_share extension is replaced with
 /// `share_entries` (group, public; a GREASE entry present in
-/// the first hello is kept unless ECH selects a single group), any padding
-/// extension is dropped (the length changed) and the HRR
+/// the first hello is kept for cookie-only retries and REALITY), a
+/// padding slot is resized for the new length and the HRR
 /// cookie extension is appended when the server sent one.
 /// Rebuilding from the shape instead would re-randomize
 /// GREASE/shuffle/GREASE-ECH, which strict servers reject as
@@ -1166,6 +1228,7 @@ pub(crate) fn hello_retry_hello(
     let mut out_exts = Vec::new();
     let mut er = Reader::new(&extensions);
     let mut replaced_share = false;
+    let mut padding_slot = None;
     while er.pos < extensions.len() {
         let start = er.pos;
         let ext_type = er.u16()?;
@@ -1201,7 +1264,8 @@ pub(crate) fn hello_retry_hello(
             }
             // Padding (length changed) and any stale cookie
             // are dropped; the fresh cookie is appended.
-            21 | 44 => {}
+            21 => padding_slot = Some(out_exts.len()),
+            44 => {}
             _ => out_exts.extend_from_slice(&extensions[start..er.pos]),
         }
     }
@@ -1212,6 +1276,16 @@ pub(crate) fn hello_retry_hello(
         let mut data = (cookie.len() as u16).to_be_bytes().to_vec();
         data.extend_from_slice(cookie);
         ext(&mut out_exts, 44, &data);
+    }
+    if let Some(pos) = padding_slot {
+        if let Some(n) = hello_padding(4 + head_len + 2 + out_exts.len()) {
+            let mut padding = Vec::new();
+            ext(&mut padding, 21, &vec![0; n]);
+            out_exts.splice(pos..pos, padding);
+        }
+    }
+    if out_exts.len() > u16::MAX as usize {
+        return Err(msg("tls13: oversized retry extensions"));
     }
     let mut new_body = body[..head_len].to_vec();
     // head_len already covers version/random/session/ciphers/
@@ -1383,7 +1457,7 @@ impl ChromeEch {
             }
         }
         let slot = slot.ok_or_else(|| msg("tls ech: no ECH slot in profile"))?;
-        if start + 2 + extensions.len() - 4 > MAX_PLAINTEXT {
+        if start + 2 + extensions.len() > MAX_PLAINTEXT {
             return Err(msg("tls ech: oversized ClientHello"));
         }
         hello.truncate(start);

@@ -216,9 +216,7 @@ pub(crate) fn verify_chain(
     let name_str = if !tls.certificate_server_name.is_empty() {
         tls.certificate_server_name.clone()
     } else {
-        tls.server_name
-            .clone()
-            .unwrap_or_else(|| server.to_string())
+        crate::tls_dispatch::client_name(tls, server).to_owned()
     };
     let server_name = rustls::pki_types::ServerName::try_from(name_str.as_str())
         .map_err(|_| msg(format!("invalid tls server_name {name_str}")))?;

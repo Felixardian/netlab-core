@@ -531,9 +531,8 @@ pub fn assess_generated(generated: &'static GeneratedFingerprint) -> (Conclusion
             ),
             Blocker::fatal("rustls: fixed ClientHello shape"),
             Blocker::deviation(
-                "handwritten: randomized-spec weights (cipher removal, version \
-                 weights, random groups/shares) not implemented; today \
-                 `randomized` shuffles the chrome shape only",
+                "handwritten: process-wide weighted profile with a restricted cipher and \
+                 signature set, TLS 1.2 floor and explicit ALPN precedence",
             ),
         ],
     )

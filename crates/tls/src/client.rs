@@ -204,7 +204,7 @@ fn can_retry_ech(tls: &TlsOptions) -> bool {
         && tls.client_key_path.is_empty()
         && tls.utls.as_ref().is_none_or(|u| {
             !u.enabled
-                || (matches!(u.fingerprint.as_str(), "" | "chrome")
+                || (crate::tls_dispatch::utls_ech_profile(&u.fingerprint)
                     && tls
                         .ech
                         .as_ref()
@@ -350,7 +350,7 @@ async fn tls_wrap_alpn_inner(
     let vision = common::current_vision_splice().is_some();
     let context = crate::tls_dispatch::ResolveContext::tcp(vision);
     let (resolved, chrome_ech) = crate::tls_dispatch::resolve_for_handshake(tls, server, &context)?;
-    // Chrome ECH is already frozen. Do not re-open a rotating file or
+    // The static uTLS ECH configuration is frozen. Do not re-open a rotating file or
     // accidentally turn it into a DNS request during this handshake.
     let resolved_tls = if chrome_ech.is_some() {
         None
@@ -957,9 +957,7 @@ fn tls_server_name(
     let name_str = if tls.disable_sni {
         "127.0.0.1".to_string()
     } else {
-        tls.server_name
-            .clone()
-            .unwrap_or_else(|| server.to_string())
+        crate::tls_dispatch::client_name(tls, server).to_owned()
     };
     Ok(rustls::pki_types::ServerName::try_from(name_str.as_str())
         .map_err(|_| msg(format!("invalid tls server_name {name_str}")))?
@@ -1339,6 +1337,48 @@ mod h23_tests {
 #[cfg(test)]
 mod config_cache_tests {
     use super::*;
+
+    #[test]
+    fn batch100_empty_server_name_and_ech_retry_templates() {
+        let mut t = TlsOptions {
+            server_name: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(
+            tls_server_name(&t, "inside.test").unwrap().to_str(),
+            "inside.test"
+        );
+        assert_eq!(
+            crate::tls_dispatch::client_sni(&t, "inside.test.").as_deref(),
+            Some("inside.test")
+        );
+        t.ech = Some(common::EchOptions {
+            enabled: true,
+            config_path: "fixture.test".into(),
+            ..Default::default()
+        });
+        for name in [
+            "",
+            "chrome",
+            "chrome_psk",
+            "chrome_psk_shuffle",
+            "chrome_padding_psk_shuffle",
+            "chrome_pq",
+            "chrome_pq_psk",
+            "firefox",
+            "edge",
+            "randomized",
+        ] {
+            t.utls = Some(common::UtlsOptions {
+                enabled: true,
+                fingerprint: name.to_owned(),
+            });
+            assert_eq!(
+                can_retry_static_ech(&t),
+                !matches!(name, "edge" | "randomized")
+            );
+        }
+    }
 
     #[test]
     fn static_ech_requires_a_typed_nonempty_rejection() {
