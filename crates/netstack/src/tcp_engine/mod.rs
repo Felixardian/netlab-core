@@ -374,6 +374,7 @@ impl TcpEngine {
             recover_off: None,
             sent_marks: VecDeque::new(),
             tx_segments: VecDeque::new(),
+            rack_unordered_prefix: 0,
             rack_delivered_ms: None,
             rack_deadline_ms: None,
             undo: None,
@@ -1156,6 +1157,7 @@ impl TcpEngine {
     fn process_ack(&mut self, id: ConnId, seg: &Segment, now_ms: u64) {
         let mut fast_retransmit = false;
         let mut hole_retransmit = false;
+        let mut partial_ack = false;
         let mut ecn_reduce = false;
         let mut rack_lost: Vec<(usize, usize)> = Vec::new();
         let mut undo_restore = false;
@@ -1324,6 +1326,7 @@ impl TcpEngine {
                         // of waiting for the RTO (bulk-download
                         // stall: one hole per RTO otherwise).
                         hole_retransmit = true;
+                        partial_ack = true;
                     }
                 }
                 // Compact acked prefix occasionally.
@@ -1428,11 +1431,11 @@ impl TcpEngine {
         }
         if fast_retransmit {
             self.enter_recovery(id, false, None);
+        }
+        if (fast_retransmit || hole_retransmit)
+            && self.retransmit_holes_from(id, now_ms, 8, fast_retransmit || partial_ack, &rack_lost)
+        {
             self.stats.fast_retransmits += 1;
-            self.retransmit_holes(id, now_ms);
-        } else if hole_retransmit {
-            self.stats.fast_retransmits += 1;
-            self.retransmit_holes(id, now_ms);
         }
         if !rack_lost.is_empty() {
             // RACK loss: one cwnd reduction per recovery
@@ -1472,45 +1475,73 @@ impl TcpEngine {
 
     /// Retransmit the oldest unsacked hole (scoreboard).
     fn retransmit_hole(&mut self, id: ConnId, now_ms: u64) -> bool {
-        self.retransmit_holes_from(id, now_ms, 1)
+        self.retransmit_holes_from(id, now_ms, 1, true, &[])
     }
 
-    /// Retransmit up to `max_segments` scoreboard holes in one
-    /// pass. Burst loss (egress channel overflow on device)
-    /// punches several holes per window; filling one hole per
-    /// ACK epoch/RTO collapses bulk throughput to a stall.
-    fn retransmit_holes(&mut self, id: ConnId, now_ms: u64) -> bool {
-        self.retransmit_holes_from(id, now_ms, 8)
-    }
-
-    fn retransmit_holes_from(&mut self, id: ConnId, now_ms: u64, max_segments: usize) -> bool {
+    /// SACK growth beyond the same gap does not mean that the repair
+    /// itself was lost. Respect in-flight repairs and the RACK decision
+    /// from this ACK. Still probe the head on entry, partial ACK or RTO.
+    fn retransmit_holes_from(
+        &mut self,
+        id: ConnId,
+        now_ms: u64,
+        max_segments: usize,
+        retry_head: bool,
+        rack_lost: &[(usize, usize)],
+    ) -> bool {
         let Some(conn) = self.conns.get(&id) else {
             return false;
         };
-        // Collect hole starts: gaps between tx_una..tx_sent not
-        // covered by SACK ranges. Without SACK evidence the
-        // oldest unacked segment is the single hole.
-        let mut holes: Vec<usize> = Vec::new();
-        let mut cursor = conn.tx_una as i64;
-        for &(a, b) in &conn.sacked {
-            if a > cursor {
-                holes.push(cursor as usize);
+        // Preserve the burst limit even for a fragmented scoreboard.
+        // Decide on the first eight gaps before searching retry records.
+        let mut holes = [(0, 0); 8];
+        let max_segments = max_segments.clamp(1, holes.len());
+        let mut count = 0;
+        let mut cursor = conn.tx_una;
+        for &(left, right) in &conn.sacked {
+            let left = (left.max(0) as usize).min(conn.tx_sent);
+            if cursor < left {
+                holes[count] = (cursor, left);
+                count += 1;
+                if count == max_segments {
+                    break;
+                }
             }
-            cursor = cursor.max(b);
+            cursor = cursor.max(right.max(0) as usize);
         }
-        if holes.is_empty() && cursor < conn.tx_sent as i64 {
-            holes.push(cursor as usize);
+        // No SACK beyond a hole: probe only the oldest unsacked bytes.
+        if count == 0 && cursor < conn.tx_sent {
+            holes[0] = (cursor, conn.tx_sent);
+            count = 1;
         }
-        let mss = conn.mss;
-        let tx_sent = conn.tx_sent;
-        let mut sent_any = false;
-        for start in holes.into_iter().take(max_segments) {
-            if start >= tx_sent {
+        let mut repairs = 0;
+        for i in 0..count {
+            let (start, limit) = holes[i];
+            // RACK returns ranges sorted by start. If it owns part of
+            // this gap, leave that part to RACK without hiding the prefix.
+            let mut end = (start + conn.mss).min(limit);
+            if let Some(&(a, _)) = rack_lost.iter().find(|&&(_, b)| b > start) {
+                end = end.min(a);
+            }
+            if end <= start {
                 continue;
             }
-            let len = mss.min(tx_sent - start);
-            self.emit_segment(id, start, len, now_ms, true);
-            sent_any = true;
+            if !(retry_head && i == 0)
+                && conn
+                    .tx_segments
+                    .iter()
+                    .take(conn.rack_unordered_prefix)
+                    .rev()
+                    .any(|&(a, b, _, retry)| retry && a <= start && start < b)
+            {
+                continue;
+            }
+            holes[repairs] = (start, end - start);
+            repairs += 1;
+        }
+        let mut sent_any = false;
+        for &(start, len) in &holes[..repairs] {
+            sent_any |= self.emit_segment(id, start, len, now_ms, true);
         }
         sent_any
     }
@@ -1613,9 +1644,9 @@ impl TcpEngine {
         len: usize,
         now_ms: u64,
         retransmit: bool,
-    ) {
+    ) -> bool {
         let Some(conn) = self.conns.get(&id) else {
-            return;
+            return false;
         };
         let mut flags = FLAG_ACK | FLAG_PSH;
         if conn.cwr_pending {
@@ -1643,13 +1674,18 @@ impl TcpEngine {
             now_ms,
         );
         if packet.is_empty() {
-            return;
+            return false;
         }
-        if self.push_out(packet) {
+        let queued = self.push_out(packet);
+        if queued {
             self.stats.bytes_sent += len as u64;
             if retransmit {
                 self.stats.retransmits += 1;
             }
+        } else if retransmit {
+            // A rejected repair did not go on the wire. Do not let it
+            // hide a future retry or move the RACK transmission clock.
+            return false;
         }
         let conn = self.conns.get_mut(&id).unwrap();
         conn.cwr_pending = false;
@@ -1685,17 +1721,27 @@ impl TcpEngine {
             }
         }
         if len > 0 {
+            let reordered = retransmit
+                || conn
+                    .tx_segments
+                    .back()
+                    .is_some_and(|&(_, _, ms, _)| ms > now_ms);
             conn.tx_segments
                 .push_back((start, start + len, now_ms, retransmit));
+            if reordered {
+                conn.rack_unordered_prefix = conn.tx_segments.len();
+            }
             // Bound RACK bookkeeping under retransmit storms;
             // the flight itself is cwnd-bounded well below.
             while conn.tx_segments.len() > 16384 {
                 conn.tx_segments.pop_front();
+                conn.rack_unordered_prefix = conn.rack_unordered_prefix.saturating_sub(1);
             }
         }
         if conn.rto_deadline_ms.is_none() {
             conn.rto_deadline_ms = Some(now_ms + conn.rto_ms);
         }
+        queued
     }
 
     /// Send new data within cwnd / peer window / pacing, then
@@ -3082,6 +3128,148 @@ mod tests {
             opts.extend_from_slice(&b.to_be_bytes());
         }
         opts
+    }
+
+    #[test]
+    fn download_ordered_ack_retires_prefix_without_losing_rack_evidence() {
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let m = 1448u32;
+        for t in [20, 21, 22] {
+            e.write(id, &[1; 1448], t);
+            e.take_output();
+        }
+        e.input(
+            &client_packet(1001, base + m, FLAG_ACK, 65535, &[], &[], 0),
+            25,
+        );
+        let c = &e.conns[&id];
+        assert_eq!(c.tx_segments.len(), 2);
+        assert_eq!(c.rack_delivered_ms, Some(20));
+        assert_eq!(c.rack_deadline_ms, None);
+        // A new SACK must still arm RACK for the missing second segment.
+        let opt = sack_options(&[(base + 2 * m, base + 3 * m)]);
+        e.input(
+            &client_packet(1001, base + m, FLAG_ACK, 65535, &opt, &[], 0),
+            26,
+        );
+        assert!(e.conns[&id].rack_deadline_ms.is_some());
+        e.poll(35);
+        assert_eq!(e.stats().rack_retransmits, 1);
+        assert_ne!(e.conns[&id].rack_unordered_prefix, 0);
+        e.input(
+            &client_packet(1001, base + 3 * m, FLAG_ACK, 65535, &[], &[], 0),
+            36,
+        );
+        assert_eq!(e.conns[&id].rack_unordered_prefix, 0);
+        assert_eq!(e.conns[&id].rack_deadline_ms, None);
+    }
+
+    #[test]
+    fn download_growing_sack_repairs_each_gap_once_and_keeps_timeout() {
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let m = 1448u32;
+        e.write(id, &[1; 1448 * 10], 40);
+        e.take_output();
+        for j in 4..=8 {
+            let opt = sack_options(&[(base + m, base + j * m)]);
+            e.input(
+                &client_packet(1001, base, FLAG_ACK, 65535, &opt, &[], 0),
+                50 + j as u64,
+            );
+        }
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        assert_eq!(parse_segment(&out[0]).unwrap().seq, base);
+        let opt = sack_options(&[(base + m, base + 8 * m), (base + 9 * m, base + 10 * m)]);
+        e.input(
+            &client_packet(1001, base, FLAG_ACK, 65535, &opt, &[], 0),
+            60,
+        );
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        assert_eq!(parse_segment(&out[0]).unwrap().seq, base + 8 * m);
+        e.poll(1100);
+        let retry = e.take_output();
+        assert!(retry.iter().any(|p| parse_segment(p).unwrap().seq == base));
+        assert_eq!(e.stats().rto_timeouts, 1);
+    }
+
+    #[test]
+    fn download_sack_boundary_and_partial_ack_keep_the_repair_bounded() {
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let m = 1448u32;
+        e.write(id, &[8; 1448 * 8], 40);
+        e.take_output();
+        // Both holes end inside an original MSS, and the second
+        // must be retried when the cumulative ACK reaches it.
+        let blocks = [
+            (base + 300, base + 4 * m),
+            (base + 4 * m + 200, base + 8 * m),
+        ];
+        e.input(
+            &client_packet(1001, base, FLAG_ACK, 65535, &sack_options(&blocks), &[], 0),
+            50,
+        );
+        let out = e.take_output();
+        let sizes: Vec<_> = out
+            .iter()
+            .map(|p| parse_segment(p).unwrap().payload_len())
+            .collect();
+        assert_eq!(sizes, [300, 200]);
+        e.input(
+            &client_packet(
+                1001,
+                base + 4 * m,
+                FLAG_ACK,
+                65535,
+                &sack_options(&blocks[1..]),
+                &[],
+                0,
+            ),
+            60,
+        );
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        let retry = parse_segment(&out[0]).unwrap();
+        assert_eq!((retry.seq, retry.payload_len()), (base + 4 * m, 200));
+    }
+
+    #[test]
+    fn download_rejected_repair_does_not_mask_the_next_attempt() {
+        let (mut e, id, _) = established();
+        e.write(id, &[5; 1448], 40);
+        e.take_output();
+        let cap = e.output_capacity_bytes();
+        assert!(e.push_out(vec![0; cap]));
+        assert!(!e.retransmit_hole(id, 50));
+        assert_eq!(e.stats().retransmits, 0);
+        assert_eq!(e.conns[&id].rack_unordered_prefix, 0);
+        assert_eq!(e.conns[&id].tx_segments.len(), 1);
+        e.take_output();
+        assert!(e.retransmit_hole(id, 51));
+        assert_eq!(e.stats().retransmits, 1);
+    }
+
+    #[test]
+    fn download_same_ack_rack_and_fast_do_not_double_send() {
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let m = 1448u32;
+        e.write(id, &[2; 1448], 40);
+        e.write(id, &[3; 1448 * 4], 140);
+        e.take_output();
+        let opt = sack_options(&[(base + m, base + 5 * m)]);
+        e.input(
+            &client_packet(1001, base, FLAG_ACK, 65535, &opt, &[], 0),
+            150,
+        );
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        assert_eq!(parse_segment(&out[0]).unwrap().seq, base);
+        assert_eq!(e.stats().retransmits, 1);
     }
 
     #[test]
