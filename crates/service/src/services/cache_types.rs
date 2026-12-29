@@ -197,38 +197,31 @@ pub(crate) const BUCKET_NAME_LIST: &[&[u8]] = &[
     BUCKET_DNS_CACHE,
 ];
 
-/// Sync the cache file's parent directory once at open
-/// so a newly created file's directory entry survives
-/// power loss before any commit ack relies on it.
-/// Best-effort with a warning: some filesystems reject
-/// directory sync, and failing startup over it would be
-/// worse than the (logged) weaker guarantee. Windows
-/// has no directory-fsync equivalent in this shape;
-/// NTFS metadata journaling covers the entry there.
-pub(crate) fn sync_parent_dir(path: &str, logger: &Arc<Logger>) {
+/// A durable FakeIP lease must not be acknowledged if the file's
+/// directory entry could be lost. Keep best-effort sync for ordinary
+/// cache files. Windows has no directory fsync in this interface.
+pub(crate) fn sync_parent_dir(
+    path: &std::path::Path,
+    durable: bool,
+    logger: &Arc<Logger>,
+) -> Result<(), CoreError> {
     #[cfg(unix)]
     {
-        let parent = std::path::Path::new(path)
+        let parent = path
             .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(|parent| parent.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let result = std::fs::File::open(&parent).and_then(|dir| dir.sync_all());
-        if let Err(error) = result {
-            logger.log_tagged(
-                LogLevel::Warn,
-                "cache-file",
-                format!(
-                    "parent directory sync failed for {path}: {error}; \
-                     new-file durability is filesystem-dependent"
-                ),
-            );
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            let detail = format!("cache_file parent directory sync failed: {error}");
+            if durable {
+                return Err(msg(detail));
+            }
+            logger.log_tagged(LogLevel::Warn, "cache-file", detail);
         }
     }
     #[cfg(not(unix))]
-    {
-        let _ = (path, logger);
-    }
+    let _ = (path, durable, logger);
+    Ok(())
 }
 
 /// bbolt lifetime lock with timeout: unix flock(2)

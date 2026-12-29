@@ -219,19 +219,30 @@ pub fn parse_probe_url(url: &str) -> Result<ProbeUrl, CoreError> {
     })
 }
 
+/// Return the length of the first complete head. Start at most two
+/// bytes before the last read so fragmented responses stay linear.
+fn head_len(buf: &[u8], scanned: usize) -> Option<usize> {
+    (scanned.saturating_sub(2)..buf.len()).find_map(|i| {
+        let rest = &buf[i..];
+        if rest.starts_with(b"\n\r\n") {
+            Some(i + 3)
+        } else if rest.starts_with(b"\n\n") {
+            Some(i + 2)
+        } else {
+            None
+        }
+    })
+}
+
 /// Validate a probe response head like Go's http.Transport
-/// (status line + complete headers; any status counts,
+/// (status line + complete headers; any final status counts,
 /// redirects not followed). The old `HTTP/` prefix check
 /// accepted a truncated/garbage head that Go would error
 /// on, and EOF before the header terminator is an error,
 /// not a success.
-pub(crate) fn validate_probe_response(buf: &[u8]) -> Result<(), CoreError> {
-    let head_end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
-        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|i| i + 2))
-        .ok_or_else(|| msg("head-read: incomplete HTTP response head"))?;
+pub(crate) fn validate_probe_response(buf: &[u8]) -> Result<bool, CoreError> {
+    let head_end =
+        head_len(buf, 0).ok_or_else(|| msg("head-read: incomplete HTTP response head"))?;
     let head = &buf[..head_end];
     let status_line_end = head
         .windows(2)
@@ -251,7 +262,9 @@ pub(crate) fn validate_probe_response(buf: &[u8]) -> Result<(), CoreError> {
     if !valid {
         return Err(msg("head-read: invalid HTTP response status line"));
     }
-    Ok(())
+    // Go waits past interim responses (including 103 Early Hints).
+    // Switching Protocols is the one terminal 1xx response.
+    Ok(status[9] != b'1' || &status[9..12] == b"101")
 }
 
 /// Per-attempt probe marks, readable after the timeout
@@ -896,7 +909,8 @@ impl GroupManager {
                             Task::Leaf(member) => {
                                 // Queueing counts toward the
                                 // overall deadline.
-                                let Some(budget) = probe_budget(deadline, Instant::now()) else {
+                                let now = Instant::now();
+                                let Some(budget) = probe_budget(deadline, now) else {
                                     return (
                                         member,
                                         ProbeOutcome::Skipped(None),
@@ -904,7 +918,7 @@ impl GroupManager {
                                         None,
                                     );
                                 };
-                                match manager.probe_timeout(&member, &url, budget).await {
+                                match manager.probe_until(&member, &url, now + budget).await {
                                     Ok(delay) => (
                                         member,
                                         ProbeOutcome::Delay(delay),
@@ -969,10 +983,9 @@ impl GroupManager {
                             }
                             Task::Nested(group) => {
                                 if probe_budget(deadline, Instant::now()).is_none() {
-                                    let delay = history_delay(&manager, &group);
                                     return (
                                         group,
-                                        ProbeOutcome::Skipped(delay),
+                                        ProbeOutcome::Skipped(None),
                                         ProbeOutcomes::new(),
                                         None,
                                     );
@@ -1298,18 +1311,25 @@ impl GroupManager {
         url: &str,
         timeout: Duration,
     ) -> Result<u16, CoreError> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| msg("dial: invalid urltest probe timeout"))?;
+        self.probe_until(member, url, deadline).await
+    }
+
+    async fn probe_until(
+        self: &Arc<Self>,
+        member: &str,
+        url: &str,
+        deadline: Instant,
+    ) -> Result<u16, CoreError> {
         let parsed = parse_probe_url(url)?;
         let leaf = self.resolve_group(member, 0)?;
-        let start = Instant::now();
         if member_multiplex_enabled(self, member, &leaf) {
-            self.probe_once(member, &leaf, &parsed, timeout, "warmup")
+            self.probe_once(member, &leaf, &parsed, deadline, "warmup")
                 .await?;
         }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Err(msg("dial: urltest probe timeout"));
-        }
-        self.probe_once(member, &leaf, &parsed, remaining, "measured")
+        self.probe_once(member, &leaf, &parsed, deadline, "measured")
             .await
     }
 
@@ -1383,9 +1403,12 @@ impl GroupManager {
         member: &str,
         leaf: &str,
         parsed: &ProbeUrl,
-        timeout: Duration,
+        deadline: Instant,
         attempt: &str,
     ) -> Result<u16, CoreError> {
+        if Instant::now() >= deadline {
+            return Err(msg("dial: urltest probe timeout"));
+        }
         let target = Target {
             host: parsed.host.clone(),
             port: parsed.port,
@@ -1410,12 +1433,16 @@ impl GroupManager {
         let probe_marks = marks.clone();
         let leaf_owned = leaf.to_string();
         let probe = async {
-            let mut stream = common::with_vision_splice_capture(
+            let stream = common::with_vision_splice_capture(
                 probe_capture,
                 self.host().dial_leaf(&leaf_owned, &target),
             )
             .await
-            .map_err(|e| msg(format!("dial: {e}")))?;
+            .map_err(|e| msg(format!("dial: {e}")));
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(error) => return Some(Err(error)),
+            };
             let dial_ms = attempt_start.elapsed().as_millis();
             probe_marks.lock().unwrap().dial_ms = Some(dial_ms);
             // NeedHandshakeForWrite start reset (urltest.go):
@@ -1429,21 +1456,26 @@ impl GroupManager {
             } else {
                 attempt_start
             };
-            if parsed.scheme == "https" {
-                *probe_phase.lock().unwrap() = "tls";
-                let tls = probe_tls_options();
-                let (wrapped, negotiated) = self
-                    .host()
-                    .tls_wrap_probe(stream, &tls, &parsed.host)
-                    .await
-                    .map_err(|e| msg(format!("tls: {e}")))?;
-                stream = wrapped;
-                probe_marks.lock().unwrap().alpn = negotiated;
-            }
-            let tls_ms = attempt_start.elapsed().as_millis() - dial_ms;
-            probe_marks.lock().unwrap().tls_ms = Some(tls_ms);
-            let req = probe_head_request(parsed);
-            let result = async {
+            // common/urltest: the HTTP client's own TCPTimeout
+            // starts after dial (TLS included). A shorter caller
+            // deadline still wins, including across both passes.
+            let http_deadline = deadline.min(Instant::now() + Duration::from_secs(15));
+            let exchange = async {
+                let mut stream = stream;
+                if parsed.scheme == "https" {
+                    *probe_phase.lock().unwrap() = "tls";
+                    let tls = probe_tls_options();
+                    let (wrapped, negotiated) = self
+                        .host()
+                        .tls_wrap_probe(stream, &tls, &parsed.host)
+                        .await
+                        .map_err(|e| msg(format!("tls: {e}")))?;
+                    stream = wrapped;
+                    probe_marks.lock().unwrap().alpn = negotiated;
+                }
+                let tls_ms = attempt_start.elapsed().as_millis() - dial_ms;
+                probe_marks.lock().unwrap().tls_ms = Some(tls_ms);
+                let req = probe_head_request(parsed);
                 async fn head_round_trip(
                     stream: &mut common::BoxStream,
                     req: &str,
@@ -1474,91 +1506,107 @@ impl GroupManager {
                     let read_start = Instant::now();
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 1024];
-                    loop {
+                    let mut start = 0;
+                    'read: loop {
+                        let previous = buf.len();
                         let n = stream
                             .read(&mut chunk)
                             .await
                             .map_err(|e| msg(format!("head-read: {e}")))?;
                         if n == 0 {
-                            break;
+                            return Err(msg("head-read: incomplete HTTP response head"));
                         }
-                        if buf.is_empty() {
+                        if previous == 0 {
                             marks.lock().unwrap().head_read_first_byte_at_ms =
                                 Some(attempt_start.elapsed().as_millis());
                         }
                         buf.extend_from_slice(&chunk[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n")
-                            || buf.windows(2).any(|w| w == b"\n\n")
-                        {
-                            break;
-                        }
                         if buf.len() > 64 * 1024 {
                             return Err(msg("head-read: response head too large"));
                         }
+                        while let Some(len) =
+                            head_len(&buf[start..], previous.saturating_sub(start))
+                        {
+                            if validate_probe_response(&buf[start..start + len])? {
+                                break 'read;
+                            }
+                            // Do not reset the size limit or timer on a 1xx.
+                            start += len;
+                        }
                     }
-                    {
-                        let mut marks = marks.lock().unwrap();
-                        marks.head_read_ms = Some(read_start.elapsed().as_millis());
-                        marks.resp_bytes += buf.len();
-                    }
-                    validate_probe_response(&buf)
+                    let mut marks = marks.lock().unwrap();
+                    marks.head_read_ms = Some(read_start.elapsed().as_millis());
+                    marks.resp_bytes += buf.len();
+                    Ok(())
                 }
-                head_round_trip(&mut stream, &req, &probe_phase, &probe_marks, attempt_start)
-                    .await?;
-                let unified_ms = if unified {
-                    let second_start = Instant::now();
-                    match head_round_trip(
-                        &mut stream,
-                        &req,
-                        &probe_phase,
-                        &probe_marks,
-                        attempt_start,
-                    )
-                    .await
-                    {
-                        Ok(()) => Some(second_start.elapsed().as_millis()),
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                };
-                Ok::<(u128, u128, Option<u128>, u128), CoreError>((
-                    dial_ms,
-                    tls_ms,
-                    unified_ms,
-                    measure_start.elapsed().as_millis(),
-                ))
-            }
-            .await;
-            // Explicit shutdown after measuring: sends TLS
-            // close_notify instead of dropping the stream
-            // (Go defers instance.Close()).
-            let _ = stream.shutdown().await;
-            result
-        };
-        let (dial_ms, tls_ms, unified_ms, measured_ms) =
-            match tokio::time::timeout(timeout, probe).await {
-                Ok(Ok(values)) => values,
-                Ok(Err(error)) => {
-                    marks.lock().unwrap().terminal_phase = Some(*phase.lock().unwrap());
-                    let summary = probe_error_summary(&error.to_string());
-                    self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
-                    return Err(error);
+                let result = async {
+                    head_round_trip(&mut stream, &req, &probe_phase, &probe_marks, attempt_start)
+                        .await?;
+                    let unified_ms = if unified {
+                        let second_start = Instant::now();
+                        match head_round_trip(
+                            &mut stream,
+                            &req,
+                            &probe_phase,
+                            &probe_marks,
+                            attempt_start,
+                        )
+                        .await
+                        {
+                            Ok(()) => Some(second_start.elapsed().as_millis()),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    Ok::<(u128, u128, Option<u128>, u128), CoreError>((
+                        dial_ms,
+                        tls_ms,
+                        unified_ms,
+                        measure_start.elapsed().as_millis(),
+                    ))
                 }
-                Err(_) => {
-                    {
-                        let mut m = marks.lock().unwrap();
-                        m.cancelled = true;
-                        m.terminal_phase = Some(*phase.lock().unwrap());
-                    }
-                    let summary = format!("phase={} class=timeout", phase.lock().unwrap());
-                    self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
-                    return Err(msg(format!(
-                        "{}: urltest probe timeout",
-                        phase.lock().unwrap()
-                    )));
-                }
+                .await;
+                // Give TLS a chance to send close_notify, but never let a
+                // stalled close turn a completed HEAD into a failed sample.
+                let mut close = std::pin::pin!(stream.shutdown());
+                std::future::poll_fn(|cx| {
+                    let _ = std::future::Future::poll(close.as_mut(), cx);
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                result
             };
+            match tokio::time::timeout_at(http_deadline.into(), exchange).await {
+                Ok(result) if Instant::now() < http_deadline => Some(result),
+                _ => None,
+            }
+        };
+        // timeout_at polls a ready future first. Reject late completions
+        // even if the timer and I/O became ready on the same wakeup.
+        let result = tokio::time::timeout_at(deadline.into(), probe).await;
+        let (dial_ms, tls_ms, unified_ms, measured_ms) = match result {
+            Ok(Some(Ok(values))) if Instant::now() < deadline => values,
+            Ok(Some(Err(error))) => {
+                marks.lock().unwrap().terminal_phase = Some(*phase.lock().unwrap());
+                let summary = probe_error_summary(&error.to_string());
+                self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
+                return Err(error);
+            }
+            _ => {
+                {
+                    let mut m = marks.lock().unwrap();
+                    m.cancelled = true;
+                    m.terminal_phase = Some(*phase.lock().unwrap());
+                }
+                let summary = format!("phase={} class=timeout", phase.lock().unwrap());
+                self.log_probe_vision_diag(member, attempt, &summary, &capture, &marks);
+                return Err(msg(format!(
+                    "{}: urltest probe timeout",
+                    phase.lock().unwrap()
+                )));
+            }
+        };
         let total_ms = attempt_start.elapsed().as_millis();
         marks.lock().unwrap().terminal_phase = Some("done");
         let vision = capture
@@ -1681,6 +1729,12 @@ mod probe_diag_tests {
         assert!(validate_probe_response(b"HTTP/garbage\r\n\r\n").is_err());
         assert!(validate_probe_response(b"HTTP/1.1 abc\r\n\r\n").is_err());
         assert!(validate_probe_response(b"").is_err());
+        assert!(!validate_probe_response(b"HTTP/1.1 103 Early Hints\r\n\r\n").unwrap());
+        assert!(validate_probe_response(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap());
+        let head = b"HTTP/1.1 200 OK\r\n\r\n";
+        for split in 0..head.len() {
+            assert_eq!(head_len(head, split), Some(head.len()));
+        }
     }
 
     #[test]

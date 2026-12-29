@@ -28,6 +28,124 @@ async fn probe_server() -> SocketAddr {
     addr
 }
 
+/// One budget includes every interim response. A cancelled run
+/// neither publishes a partial result nor evicts the old sample.
+#[tokio::test]
+async fn batch80_urltest_interim_deadline_preserves_history() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        for step in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            let hints = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+            let final_head = b"HTTP/1.1 204 No Content\r\n\r\n";
+            match step {
+                0 => stream.write_all(final_head).await.unwrap(),
+                1 => {
+                    stream.write_all(hints).await.unwrap();
+                    // No final response. The client must close on timeout.
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    stream.write_all(hints).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    stream.write_all(final_head).await.unwrap();
+                }
+            }
+        }
+    });
+    let config = format!(
+        r#"{{"log":{{"disabled":true}},"outbounds":[
+        {{"type":"direct","tag":"leaf"}},
+        {{"type":"urltest","tag":"auto","outbounds":["leaf"],
+          "url":"http://{addr}/","interval":"1h","idle_timeout":"2h"}}
+    ]}}"#
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let first = engine
+        .group_delay_check("auto", "", Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(first.contains_key("leaf"));
+    let prior = engine.urltest_latencies("auto");
+    let selected = engine.urltest_selected("auto");
+    for budget in [Duration::ZERO, Duration::from_millis(200)] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.group_delay_check("auto", "", budget),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.is_empty(), "{result:?}");
+        assert_eq!(engine.urltest_latencies("auto"), prior);
+        assert_eq!(engine.urltest_selected("auto"), selected);
+    }
+    let next = engine
+        .group_delay_check("auto", "", Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(next["leaf"] >= 30, "{next:?}");
+    tokio::time::timeout(Duration::from_secs(2), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn batch80_urltest_unified_second_head_shares_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for i in 0..2 {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"HEAD "));
+            if i == 0 {
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut buf = [0; 1];
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+    });
+    let config = format!(
+        r#"{{"log":{{"disabled":true}},
+        "experimental":{{"urltest_unified_delay":true}},
+        "outbounds":[{{"type":"direct","tag":"leaf"}},
+        {{"type":"urltest","tag":"auto","outbounds":["leaf"],"url":"http://{addr}/"}}]}}"#
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let result = engine
+        .group_delay_check("auto", "", Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert!(result.is_empty(), "{result:?}");
+    assert!(engine.urltest_latencies("auto").is_empty());
+    tokio::time::timeout(Duration::from_secs(2), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// Minimal SOCKS5 server that delays the connect reply, to make its
 /// member measurably slower.
 async fn slow_socks_server(delay: Duration) -> SocketAddr {
