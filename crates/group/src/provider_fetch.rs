@@ -28,6 +28,10 @@ use std::time::{Duration, SystemTime};
 // existing provider-facing path.
 #[allow(unused_imports)]
 use crate::provider::{ProviderCancel, ProviderState, SubscriptionInfo};
+use crate::{
+    provider_apply::{ApplyMode, RestartRequired},
+    provider_cache::CacheTarget,
+};
 #[allow(unused_imports)]
 use http_client::parse_subscription_info;
 
@@ -143,7 +147,16 @@ impl GroupManager {
                         Ok::<(), CoreError>(())
                     }));
                 }
-                ProviderKind::Remote { .. } => {
+                ProviderKind::Remote { url, path, .. } => {
+                    // Resolve pending candidates before spawning any bounded
+                    // initial fetch. They cannot race the startup deadline.
+                    if self.restore_pending(&CacheTarget {
+                        tag: &provider.tag,
+                        url,
+                        path: path.as_deref(),
+                    }) {
+                        continue;
+                    }
                     let manager = self.clone();
                     let host = self.host();
                     let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
@@ -271,7 +284,7 @@ impl GroupManager {
                         "load outbound provider cache file failed: validation failed",
                     );
                 } else {
-                    match self.load_cached_remote(tag, &content) {
+                    match self.load_cached_remote(tag, &content, false) {
                         Ok(is_raw) => {
                             loaded_from_cache = true;
                             cache_is_raw = is_raw;
@@ -287,7 +300,7 @@ impl GroupManager {
         } else if let Some(saved) = &saved {
             if !saved.content.is_empty() {
                 let content = String::from_utf8_lossy(&saved.content).into_owned();
-                match self.load_cached_remote(tag, &content) {
+                match self.load_cached_remote(tag, &content, false) {
                     Ok(is_raw) => {
                         loaded_from_cache = true;
                         cache_is_raw = is_raw;
@@ -331,7 +344,7 @@ impl GroupManager {
             match std::fs::read_to_string(seed)
                 .map_err(|e| e.to_string())
                 .and_then(|content| {
-                    self.load_cached_remote(tag, &content)
+                    self.load_cached_remote(tag, &content, false)
                         .map_err(|e| e.to_string())
                 }) {
                 Ok(_) => {
@@ -438,7 +451,12 @@ impl GroupManager {
         self.spawn_health_loop(tag.clone(), health_check.clone());
     }
 
-    pub(crate) fn load_cached_remote(&self, tag: &str, content: &str) -> Result<bool, CoreError> {
+    pub(crate) fn load_cached_remote(
+        &self,
+        tag: &str,
+        content: &str,
+        pending: bool,
+    ) -> Result<bool, CoreError> {
         let Some(ProviderKind::Remote {
             exclude,
             include,
@@ -465,6 +483,11 @@ impl GroupManager {
             &overrides,
             exclude.as_deref(),
             include.as_deref(),
+            if pending {
+                ApplyMode::Pending
+            } else {
+                ApplyMode::Normal
+            },
         )?;
         let mut states = self.providers_state.lock().unwrap();
         let state = states.entry(tag.to_string()).or_default();
@@ -876,26 +899,21 @@ impl GroupManager {
         if cancel.is_cancelled() {
             return Err(msg(format!("provider {tag} update cancelled")));
         }
-        match response.status {
+        let now = SystemTime::now();
+        let not_modified = response.status == 304;
+        let (body, info, etag) = match response.status {
             304 => {
                 // A validator alone is not evidence of a cached representation.
-                let (raw, info) = {
-                    let mut states = self.providers_state.lock().unwrap();
-                    let state = states.entry(tag.to_string()).or_default();
-                    let raw = state
-                        .last_raw_content
-                        .clone()
-                        .ok_or_else(|| msg("unexpected status: 304 Not Modified"))?;
-                    (raw, response.subscription.or(state.subscription))
-                };
-                let now = SystemTime::now();
-                // Commit the timestamp only after writing a consistent body and fingerprint.
-                self.save_remote_cache(tag, url, cache_path, &etag, info, &raw, now)?;
-                let mut states = self.providers_state.lock().unwrap();
-                let state = states.entry(tag.to_string()).or_default();
-                state.subscription = info;
-                state.updated_at = Some(now);
-                Ok(())
+                let states = self.providers_state.lock().unwrap();
+                let state = states
+                    .get(tag)
+                    .filter(|s| s.last_raw_content.is_some())
+                    .ok_or_else(|| msg("unexpected status: 304 Not Modified"))?;
+                (
+                    state.last_raw_content.clone().unwrap().to_string(),
+                    response.subscription.or(state.subscription),
+                    state.etag.clone(),
+                )
             }
             200 => {
                 let text = String::from_utf8_lossy(&response.body);
@@ -913,70 +931,54 @@ impl GroupManager {
                         },
                     )
                 };
-                self.apply_subscription(tag, &raw, overrides, exclude, include)?;
-                let now = SystemTime::now();
-                {
-                    let mut states = self.providers_state.lock().unwrap();
-                    let state = states.entry(tag.to_string()).or_default();
-                    state.etag = response.etag.clone();
-                    state.last_raw_content = Some(Arc::from(raw.as_ref()));
-                    // 200 replaces the entire representation, including missing metadata.
-                    state.subscription = info;
-                    state.updated_at = Some(now);
-                }
-                self.save_remote_cache(tag, url, cache_path, &response.etag, info, &raw, now)
+                (raw.into_owned(), info, response.etag)
             }
-            _ => Err(msg(format!(
-                "unexpected status: {} {}",
-                response.status, response.reason
-            ))),
+            _ => {
+                return Err(msg(format!(
+                    "unexpected status: {} {}",
+                    response.status, response.reason
+                )))
+            }
+        };
+        let cached = cache_content(info, &body);
+        let value = adapter::SavedBinary {
+            content: cached.into_bytes(),
+            last_updated_unix: now
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+            last_etag: etag.clone(),
+            url_hash: common::sha256_hash(url.as_bytes()).to_vec(),
+            ..Default::default()
+        };
+        let target = CacheTarget {
+            tag,
+            url,
+            path: cache_path,
+        };
+        if !not_modified {
+            if let Err(error) =
+                self.apply_subscription(tag, &body, overrides, exclude, include, ApplyMode::Refresh)
+            {
+                if matches!(&error,CoreError::Io(e) if e.get_ref().is_some_and(|cause|cause.is::<RestartRequired>()))
+                {
+                    self.save_remote_result(&target, value, true, false)
+                        .map_err(|e| msg(format!("{error}; save pending provider cache: {e}")))?;
+                }
+                return Err(error);
+            }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn save_remote_cache(
-        &self,
-        tag: &str,
-        url: &str,
-        path: Option<&str>,
-        etag: &str,
-        info: Option<SubscriptionInfo>,
-        raw: &str,
-        updated: SystemTime,
-    ) -> Result<(), CoreError> {
-        let host = self.host();
-        if path.is_none() && !host.cache_file_exists() {
-            return Ok(());
+        {
+            let mut states = self.providers_state.lock().unwrap();
+            let state = states.entry(tag.to_owned()).or_default();
+            state.etag = etag;
+            state.last_raw_content = Some(Arc::from(body.as_str()));
+            // 200 replaces the entire representation, including missing
+            // metadata; 304 already merged response/state info above.
+            state.subscription = info;
+            state.updated_at = Some(now);
         }
-        let cached = cache_content(info, raw);
-        if let Some(path) = path {
-            replace_cache(std::path::Path::new(path), cached.as_bytes())
-                .map_err(|e| msg(format!("save outbound provider cache file: {e}")))?;
-        }
-        if host.cache_file_exists() {
-            host.cache_save_subscription(
-                tag,
-                &adapter::SavedBinary {
-                    last_updated_unix: updated
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64,
-                    last_etag: etag.to_owned(),
-                    url_hash: common::sha256_hash(url.as_bytes()).to_vec(),
-                    hash: if path.is_some() {
-                        common::md5_hash(cached.as_bytes())
-                    } else {
-                        [0; 16]
-                    },
-                    content: if path.is_none() {
-                        cached.into_bytes()
-                    } else {
-                        Vec::new()
-                    },
-                },
-            );
-        }
-        Ok(())
+        self.save_remote_result(&target, value, false, not_modified)
     }
 }
 

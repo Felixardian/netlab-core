@@ -18,6 +18,7 @@ char *SbTsnetVersion(void);
 /* config JSON -> status JSON including "handle" */
 char *SbTsnetStart(const char *config_json);
 char *SbTsnetStatus(int64_t handle);
+char *SbTsnetRebind(int64_t handle);
 /* {"network":"tcp|udp","address":"host:port","timeout_ms":N}
  * -> {"loopback":"127.0.0.1:port","token":"hex"} */
 char *SbTsnetDial(int64_t handle, const char *request_json);

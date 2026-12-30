@@ -172,6 +172,22 @@ impl CacheFile {
         self.save_branch_binary(BUCKET_OUTBOUND_PROVIDER, tag, value);
     }
 
+    /// Pending promotion may clear the candidate only after the DB commit.
+    pub fn save_subscription_checked(
+        &self,
+        tag: &str,
+        value: &SavedBinary,
+    ) -> Result<(), CoreError> {
+        if !value.within_caps() {
+            return Err(msg("provider cache record exceeds limit"));
+        }
+        let data = marshal_branch_binary(value);
+        let mut path = self.bucket_path(BUCKET_BRANCH);
+        path.push(BUCKET_OUTBOUND_PROVIDER.to_vec());
+        self.transact(|tx, _| tx.put_path(&Self::path_refs(&path), tag.as_bytes(), &data))?
+            .ok_or_else(|| msg("provider cache reset before commit"))
+    }
+
     pub fn load_external_ui(&self, tag: &str) -> Option<SavedBinary> {
         let path = self.bucket_path(BUCKET_EXTERNAL_UI);
         let refs = Self::path_refs(&path);

@@ -48,6 +48,11 @@ pub(crate) struct GroupConnection {
 /// manager weakly, exactly as they held the engine
 /// weakly before.
 pub struct GroupManager {
+    // Keep a temporarily absent preferred tag private. Public selections
+    // still expose only members that can currently be used.
+    network_paused: tokio::sync::watch::Sender<bool>,
+    pub(crate) provider_selectors: Vec<String>,
+    pub(crate) dormant: Mutex<HashMap<String, String>>,
     pub(crate) selections: Mutex<HashMap<String, String>>,
     // Keep the user preference separate from the live selection while
     // a provider member is absent. Serialize swaps with cache persistence.
@@ -71,6 +76,7 @@ pub struct GroupManager {
     /// update path is synchronous and cannot take the
     /// engine's endpoint client table).
     pub(crate) stale_endpoints: Mutex<HashSet<String>>,
+    pub(crate) promotions: Mutex<HashMap<String, crate::provider_cache::Promotion>>,
     pub(crate) providers_state: Mutex<HashMap<String, ProviderState>>,
     pub(crate) providers_updating: Mutex<HashMap<String, std::time::Instant>>,
     pub(crate) providers_started: AtomicBool,
@@ -110,6 +116,19 @@ impl GroupManager {
     /// is not stored).
     pub fn new(outbounds: &[common::Outbound], urltest_unified_delay: bool) -> Arc<Self> {
         Arc::new(Self {
+            network_paused: tokio::sync::watch::Sender::new(false),
+            provider_selectors: outbounds
+                .iter()
+                .filter_map(|o| match &o.kind {
+                    OutboundKind::Selector { group, .. }
+                        if group.use_all_providers || !group.providers.is_empty() =>
+                    {
+                        Some(o.tag.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            dormant: Mutex::new(HashMap::new()),
             selections: Mutex::new(HashMap::new()),
             selector_change: Mutex::new(HashMap::new()),
             manual_delays: Mutex::new(HashMap::new()),
@@ -118,6 +137,7 @@ impl GroupManager {
             loadbalance: Self::build_loadbalance_states(outbounds),
             group_connections: Mutex::new(HashMap::new()),
             stale_endpoints: Mutex::new(HashSet::new()),
+            promotions: Mutex::new(HashMap::new()),
             providers_state: Mutex::new(HashMap::new()),
             providers_updating: Mutex::new(HashMap::new()),
             providers_started: AtomicBool::new(false),
@@ -130,6 +150,34 @@ impl GroupManager {
             urltest_unified_delay,
             host: Mutex::new(None),
         })
+    }
+
+    pub fn set_network_paused(&self, paused: bool) {
+        self.network_paused.send_if_modified(|current| {
+            let changed = *current != paused;
+            *current = paused;
+            changed
+        });
+    }
+
+    pub fn network_paused(&self) -> bool {
+        *self.network_paused.borrow()
+    }
+
+    /// Subscribe before checking so a concurrent wake cannot be missed.
+    /// Capture this scope's stop token so a later restart won't revive
+    /// a dial parked on an earlier engine generation.
+    pub async fn wait_network(&self) -> Result<(), CoreError> {
+        if !self.network_paused() {
+            return Ok(());
+        }
+        let cancel = self.host().scope().cancellation_token();
+        let mut paused = self.network_paused.subscribe();
+        tokio::select! {
+            biased;
+            _=cancel.cancelled()=>Err(common::msg("network wait cancelled")),
+            wake=paused.wait_for(|paused| !*paused)=>wake.map(|_|()).map_err(|_|common::msg("network gate closed")),
+        }
     }
 
     /// Install the host contract. Called by the engine
@@ -314,18 +362,22 @@ impl GroupManager {
                 // member returns without interrupting; a real
                 // change interrupts existing connections (external
                 // only with interrupt_exist_connections).
-                let previous = self
-                    .selection(group)
-                    .filter(|m| members.contains(m))
-                    .or_else(|| default.clone().filter(|d| members.contains(d)))
-                    .or_else(|| members.first().cloned());
-                missing.remove(group);
-                self.selections
-                    .lock()
-                    .unwrap()
-                    .insert(group.to_string(), member.to_string());
-                if previous.as_deref() == Some(member) {
-                    return Ok(());
+                {
+                    let mut selections = self.selections.lock().unwrap();
+                    let previous = selections
+                        .get(group)
+                        .filter(|m| members.contains(m))
+                        .or_else(|| default.as_ref().filter(|d| members.contains(d)))
+                        .or_else(|| members.first());
+                    let same = previous.is_some_and(|tag| tag == member);
+                    selections.insert(group.to_string(), member.to_string());
+                    self.dormant.lock().unwrap().remove(group);
+                    missing.remove(group);
+                    if same {
+                        // reF1nd sets preferredTag even on a no-op, but never
+                        // persists, interrupts or sends a change notification.
+                        return Ok(());
+                    }
                 }
                 if !group.is_empty() {
                     host.cache_store_selected(group, member);
@@ -539,6 +591,7 @@ impl GroupManager {
         }
         let mut missing = self.selector_change.lock().unwrap();
         missing.clear();
+        self.dormant.lock().unwrap().clear();
         *self.selections.lock().unwrap() = selections;
         Ok(())
     }

@@ -62,23 +62,95 @@ impl Engine {
         ),
         CoreError,
     > {
-        // Fresh task generation when restarting after a stop
-        // closed the previous one (new spawns rejected while
-        // closed). Before entering the scope: the task-local
-        // binding captures the generation at install time,
-        // so resetting inside would leave startup spawns
-        // bound to the closed previous generation.
+        if self
+            .startup_claimed
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(msg("engine already started"));
+        }
+        let result = self
+            .start_generation(platform, &runtime::CancellationToken::new())
+            .await;
+        self.finish_provider_start(result.is_ok()).await;
+        if let Err(error) = result {
+            // Box.Start closes the scope even when failure follows successful
+            // early binds. CLI and direct Engine users have no FFI stop guard.
+            self.close_providers();
+            self.close_rule_sets();
+            self.close_ntp();
+            self.close_all_connections();
+            self.stop_system_proxies();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+            self.close_tasks();
+            let providers = self.close_providers_joined(remaining()).await;
+            let endpoints = tokio::time::timeout_at(deadline, self.close_endpoints())
+                .await
+                .is_ok();
+            let tasks = self.wait_tasks(remaining()).await;
+            self.shutdown_bridges();
+            if !(providers && endpoints && tasks) {
+                return Err(msg(format!("{error}; rollback timed out (providers={providers}, endpoints={endpoints}, tasks={tasks})")));
+            }
+            return Err(error);
+        }
+        result
+    }
+
+    /// The managed caller also checks host cancellation before committing.
+    pub async fn finish_provider_start(&self, success: bool) {
+        self.scoped(Box::pin(async {
+            self.group.finish_provider_start(success);
+            if success {
+                self.log(common::LogLevel::Info, "sing-box started");
+            }
+        }))
+        .await
+    }
+
+    /// The caller owns teardown on both success and error. Used by the
+    /// FFI lifecycle guard to close callback gates before draining resources.
+    pub async fn start_managed(
+        self: &Arc<Self>,
+        platform: Option<Arc<dyn adapter::TunPlatform>>,
+        cancel: &runtime::CancellationToken,
+    ) -> Result<
+        (
+            HashMap<String, SocketAddr>,
+            HashMap<String, tunnel::tun_shell::TunHandle>,
+        ),
+        CoreError,
+    > {
+        if self
+            .startup_claimed
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(msg("engine already started"));
+        }
+        self.start_generation(platform, cancel).await
+    }
+
+    async fn start_generation(
+        self: &Arc<Self>,
+        platform: Option<Arc<dyn adapter::TunPlatform>>,
+        cancel: &runtime::CancellationToken,
+    ) -> Result<
+        (
+            HashMap<String, SocketAddr>,
+            HashMap<String, tunnel::tun_shell::TunHandle>,
+        ),
+        CoreError,
+    > {
+        // Install the new task generation before capturing the scoped binding.
         self.scope.reset_tasks();
-        // Whole startup (services/providers/endpoints/
-        // inbounds and everything they spawn via
-        // spawn_scoped) runs in this engine's scope.
-        self.scoped(Box::pin(self.start_with_platform_entry(platform)))
+        self.scoped(Box::pin(self.start_with_platform_entry(platform, cancel)))
             .await
     }
 
     async fn start_with_platform_entry(
         self: &Arc<Self>,
         platform: Option<Arc<dyn adapter::TunPlatform>>,
+        cancel: &runtime::CancellationToken,
     ) -> Result<
         (
             HashMap<String, SocketAddr>,
@@ -118,7 +190,11 @@ impl Engine {
             "router",
             "startup stage services: begin".to_string(),
         );
-        let result = self.start_services().await;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(msg("service start interrupted")),
+            result = self.start_services() => result,
+        };
         self.log_startup_stage("services", stage, &result);
         result?;
         // Providers before rule-sets: a remote rule-set's
@@ -137,7 +213,11 @@ impl Engine {
             "router",
             "startup stage providers: begin".to_string(),
         );
-        let result = self.group.start_required_providers().await;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(msg("service start interrupted")),
+            result = self.group.start_required_providers() => result,
+        };
         self.log_startup_stage("providers", stage, &result);
         result?;
         let stage = std::time::Instant::now();
@@ -146,7 +226,11 @@ impl Engine {
             "router",
             "startup stage rule-sets: begin".to_string(),
         );
-        let result = self.start_rule_sets().await;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(msg("service start interrupted")),
+            result = self.start_rule_sets() => result,
+        };
         self.log_startup_stage("rule-sets", stage, &result);
         result?;
         // DNS legacy mode resolves with rule-set metadata
@@ -165,6 +249,10 @@ impl Engine {
         // Bridge backends (protocol/bridge Start stage) before
         // TUN inbounds judge flows towards them.
         let stage = std::time::Instant::now();
+        // Do not drop a partially acquired TUN or endpoint future.
+        if cancel.is_cancelled() {
+            return Err(msg("service start interrupted"));
+        }
         let result = self.start_bridges();
         self.log_startup_stage("bridge", stage, &result);
         result?;
@@ -260,10 +348,6 @@ impl Engine {
         // PostStart: mark urltest/loadbalance groups started
         // (no initial probe by user decision 2026-12-23).
         self.urltest_post_start();
-        // Official box.go logs started only after every stage
-        // (services/endpoints/inbounds) is bound; readiness
-        // probes key on this line.
-        self.log(common::LogLevel::Info, "sing-box started");
         // C-level measurement: periodic resource sample log
         // (60s INFO, default on; docs/perf-c-measurement.md).
         // Scope-registered, aborted on engine stop.

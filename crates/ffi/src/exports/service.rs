@@ -56,6 +56,7 @@ pub(crate) unsafe fn impl_service_create_with_code(
                 tun_handles: HashMap::new(),
                 listen_addrs: HashMap::new(),
                 started_at: None,
+                network_paused: false,
                 host_environment: HostEnvironment::default(),
                 working_directory: None,
                 previous_cwd: None,
@@ -91,7 +92,7 @@ pub(crate) unsafe fn impl_service_start_with_generation(
     // an explicit error, not a deadlock.
     let mut generation = 0;
     let code = guard(err_out, || {
-        let _lifecycle = match crate::service::acquire_lifecycle("start") {
+        let _lifecycle = match crate::service::acquire_lifecycle("start", service) {
             Ok(guard) => guard,
             Err(message) => return fail(err_out, SBFFI_ERROR, message),
         };
@@ -99,7 +100,11 @@ pub(crate) unsafe fn impl_service_start_with_generation(
             service,
             err_out,
             |inner| {
-                inner.start(::platform::host::VpnStartIntent::capture(), None)?;
+                inner.start(
+                    ::platform::host::VpnStartIntent::capture(),
+                    None,
+                    &_lifecycle.cancel,
+                )?;
                 generation = inner.generation;
                 Ok(None)
             },
@@ -125,7 +130,7 @@ pub(crate) unsafe fn impl_service_stop_with_generation(
 ) -> (i32, u64) {
     let mut generation = 0;
     let code = guard(err_out, || {
-        let _lifecycle = match crate::service::acquire_lifecycle("stop") {
+        let _lifecycle = match crate::service::acquire_lifecycle("stop", service) {
             Ok(guard) => guard,
             Err(message) => return fail(err_out, SBFFI_ERROR, message),
         };
@@ -169,6 +174,18 @@ pub(crate) unsafe fn impl_service_reload_with_generation(
     config: *const c_char,
     err_out: *mut *mut c_char,
 ) -> (i32, u64) {
+    // The C ABI explicitly promises preflight with the old listener live.
+    unsafe { impl_configured_start(service, config, err_out, true) }
+}
+
+/// reF1nd daemon/started_service.go StartOrReloadService serializes the
+/// whole replacement and retires the previous instance before construction.
+pub(crate) unsafe fn impl_configured_start(
+    service: *mut SbService,
+    config: *const c_char,
+    err_out: *mut *mut c_char,
+    preflight: bool,
+) -> (i32, u64) {
     // Whole body inside guard: config conversion and parse used
     // to run outside it, so a panic there would unwind across
     // the C boundary.
@@ -180,12 +197,12 @@ pub(crate) unsafe fn impl_service_reload_with_generation(
             Ok(config) => config,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
-        let config = match precheck_config(&config) {
-            Ok(config) => config,
+        let prepared = match preflight.then(|| precheck_config(&config)).transpose() {
+            Ok(prepared) => prepared,
             Err(error) => return fail(err_out, SBFFI_ERROR, error),
         };
         // One guard across stop+start (see impl_service_start).
-        let _lifecycle = match crate::service::acquire_lifecycle("reload") {
+        let _lifecycle = match crate::service::acquire_lifecycle("reload", service) {
             Ok(guard) => guard,
             Err(message) => return fail(err_out, SBFFI_ERROR, message),
         };
@@ -193,7 +210,13 @@ pub(crate) unsafe fn impl_service_reload_with_generation(
             service,
             err_out,
             |inner| {
-                let timeouts = inner.stop_for_reload(Some(intent));
+                // A first configured start must keep the host environment
+                // and any adopted descriptors supplied before launch.
+                let timeouts = if preflight || inner.started_at.is_some() || inner.engine_preview {
+                    inner.stop_for_reload(Some(intent))
+                } else {
+                    Vec::new()
+                };
                 if !timeouts.is_empty() {
                     return Err(format!(
                         "reload aborted: incomplete teardown (timed out): {}",
@@ -201,7 +224,11 @@ pub(crate) unsafe fn impl_service_reload_with_generation(
                     )
                     .into());
                 }
-                inner.start(intent, Some(config))?;
+                let config = match prepared {
+                    Some(config) => config,
+                    None => precheck_config(&config)?,
+                };
+                inner.start(intent, Some(config), &_lifecycle.cancel)?;
                 generation = inner.generation;
                 Ok(None)
             },
@@ -227,7 +254,7 @@ pub(crate) unsafe fn destroy_retired_service(service: *mut SbService) -> Result<
     if service.is_null() {
         return Ok(());
     }
-    let _lifecycle = crate::service::acquire_lifecycle("destroy")?;
+    let _lifecycle = crate::service::acquire_lifecycle("destroy", service)?;
     // SAFETY: retirement drained every reference and assigned a sole owner.
     let service = unsafe { Box::from_raw(service) };
     let timeouts = service

@@ -40,10 +40,12 @@ static ACTIVE_ENGINE: Mutex<Option<std::sync::Weak<Engine>>> = Mutex::new(None);
 /// thread, which would otherwise deadlock; reload's
 /// stop+start run under a single guard and never re-enter.
 struct LifecycleState {
+    starting: Option<(usize, runtime::CancellationToken)>,
     owner: Option<std::thread::ThreadId>,
     waiting: std::collections::VecDeque<std::thread::ThreadId>,
 }
 static LIFECYCLE: Mutex<LifecycleState> = Mutex::new(LifecycleState {
+    starting: None,
     owner: None,
     waiting: std::collections::VecDeque::new(),
 });
@@ -63,17 +65,30 @@ pub(crate) fn check_lifecycle_reentry() -> Result<(), String> {
 }
 
 pub(crate) struct LifecycleGuard {
+    pub(crate) cancel: runtime::CancellationToken,
     operation: &'static str,
     acquired: std::time::Instant,
     queued_ms: u128,
 }
 
-pub(crate) fn acquire_lifecycle(operation: &'static str) -> Result<LifecycleGuard, String> {
+pub(crate) fn acquire_lifecycle(
+    operation: &'static str,
+    service: *mut SbService,
+) -> Result<LifecycleGuard, String> {
     let queued = std::time::Instant::now();
     let me = std::thread::current().id();
     let mut state = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     if state.owner == Some(me) {
         return Err(REENTRANT.into());
+    }
+    // daemon/started_service.go interruptStart runs before locking.
+    // Only the specific instance being replaced or stopped is eligible.
+    if operation != "start" {
+        if let Some((id, cancel)) = &state.starting {
+            if *id == service as usize {
+                cancel.cancel();
+            }
+        }
     }
     state.waiting.push_back(me);
     while state.owner.is_some() || state.waiting.front() != Some(&me) {
@@ -92,8 +107,13 @@ pub(crate) fn acquire_lifecycle(operation: &'static str) -> Result<LifecycleGuar
     }
     state.waiting.pop_front();
     state.owner = Some(me);
+    let cancel = runtime::CancellationToken::new();
+    if matches!(operation, "start" | "reload") {
+        state.starting = Some((service as usize, cancel.clone()));
+    }
     let acquired = std::time::Instant::now();
     Ok(LifecycleGuard {
+        cancel,
         operation,
         acquired,
         queued_ms: acquired.duration_since(queued).as_millis(),
@@ -104,6 +124,7 @@ impl Drop for LifecycleGuard {
     fn drop(&mut self) {
         let mut state = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
         state.owner = None;
+        state.starting = None;
         drop(state);
         RELEASED.notify_all();
         eprintln!(
@@ -228,6 +249,7 @@ impl ServiceInner {
         &mut self,
         intent: VpnStartIntent,
         config: Option<ServiceConfig>,
+        cancel: &runtime::CancellationToken,
     ) -> Result<(), String> {
         // Already-started is checked before reopening the
         // operation gate or claiming globals (E20): a
@@ -254,15 +276,28 @@ impl ServiceInner {
         // with_running_engine still refuses until started_at
         // is set at the end of a successful start.
         self.running_ops.reopen();
-        if let Err(error) = self.start_attempt(intent) {
-            self.rollback_failed_start(intent);
+        if let Err(mut error) = self.start_attempt(intent, cancel) {
+            // Keep ownership until every stage, including global state,
+            // adopted fds, endpoints and the working directory, is unwound.
+            let engine = self.engine.clone();
+            if let Some(engine) = &engine {
+                engine.group_manager().finish_provider_start(false);
+            }
+            let timeouts = self.stop_for_reload(Some(intent));
+            clear_gate_logger(engine.as_ref());
+            if !timeouts.is_empty() {
+                error.push_str(&format!("; teardown incomplete: {}", timeouts.join("; ")));
+            }
             return Err(error);
         }
         // A stop may arrive inside an engine/platform callback after
         // the claim. Drain the started engine without publishing a
         // successful start or replacing the host's terminal state.
-        if !intent.is_current(self.generation) {
+        if cancel.is_cancelled() || !intent.is_current(self.generation) {
             let engine = self.engine.clone();
+            if let Some(engine) = &engine {
+                engine.group_manager().finish_provider_start(false);
+            }
             let timeouts = self.stop_for_reload(Some(intent));
             clear_gate_logger(engine.as_ref());
             let mut reason = "VPN start cancelled during startup".to_string();
@@ -271,57 +306,17 @@ impl ServiceInner {
             }
             return Err(reason);
         }
+        if let (Some(runtime), Some(engine)) = (&self.runtime, &self.engine) {
+            runtime.block_on(engine.finish_provider_start(true));
+        }
         Ok(())
     }
 
-    /// Uniform rollback for every start failure stage
-    /// (E20): working-directory, engine-create, runtime
-    /// and engine-start failures all leave the same
-    /// stopped state — gate closed, no engine/runtime/
-    /// listen state, protector and owned globals cleared,
-    /// host gate closed, cwd restored — so a retry starts
-    /// from a clean slate. Idempotent over the engine-
-    /// start teardown, which already did most of this.
-    pub(super) fn rollback_failed_start(&mut self, intent: VpnStartIntent) {
-        let engine = self.engine.clone();
-        clear_active_engine(self.engine.as_ref());
-        self.running_ops.close();
-        // Residual work from the failed attempt must not
-        // call the host or borrow the protector from here
-        // on (same early close as stop).
-        if let Some(gate) = &self.host_gate {
-            gate.close();
-        }
-        self.clear_own_protector();
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(Duration::from_secs(2));
-        }
-        self.clear_own_protector();
-        if self.owns_globals() {
-            vpn_teardown(self.generation, VpnLifecycle::Stopped, Some(intent));
-            ::platform::set_auto_detect_interface(false);
-            ::platform::set_bind_interface(None);
-            ::platform::set_default_mark(0);
-            ::platform::set_default_interface(::platform::DefaultInterface::default());
-        }
-        self.listen_addrs.clear();
-        self.tun_handles.clear();
-        self.started_at = None;
-        // Network environment stays: it was just refreshed
-        // for this attempt and a retry re-derives/overwrites
-        // it; only stop clears it (see stop()).
-        self.engine = None;
-        self.engine_preview = false;
-        if let Some(gate) = &self.host_gate {
-            gate.close();
-        }
-        self.release_globals();
-        self.restore_cwd();
-        // After the teardown write above, not at entry.
-        clear_gate_logger(engine.as_ref());
-    }
-
-    pub(super) fn start_attempt(&mut self, intent: VpnStartIntent) -> Result<(), String> {
+    pub(super) fn start_attempt(
+        &mut self,
+        intent: VpnStartIntent,
+        cancel: &runtime::CancellationToken,
+    ) -> Result<(), String> {
         // libbox SetupOptions.WorkingPath (filemanager.BasePath):
         // relative cache paths (./source/*.json provider/rule-set
         // caches, cache.db) resolve under it. Android process cwd
@@ -402,7 +397,7 @@ impl ServiceInner {
             return Err("VPN start cancelled during platform refresh".to_string());
         }
         let start_stage = std::time::Instant::now();
-        let result = runtime.block_on(engine.start_with_platform(Some(platform)));
+        let result = runtime.block_on(engine.start_managed(Some(platform), cancel));
         engine.logger().log_tagged(
             common::LogLevel::Info,
             "ffi",
@@ -418,83 +413,14 @@ impl ServiceInner {
                 self.tun_handles = tun_handles;
                 self.runtime = Some(runtime);
                 self.started_at = Some(unix_now());
-                if intent.is_current(self.generation) {
+                if !cancel.is_cancelled() && intent.is_current(self.generation) {
                     register_active_engine(&engine);
                 }
                 Ok(())
             }
             Err(error) => {
-                // R5: failed start fails closed. Routes are
-                // only as withdrawn as the host last confirmed
-                // (a TUN established before the failure keeps
-                // capturing until the host closes it and
-                // reports Stopped + withdrawn).
-                let owned_globals = self.owns_globals();
-                if owned_globals {
-                    vpn_teardown(self.generation, VpnLifecycle::Stopped, Some(intent));
-                }
-                self.clear_own_protector();
-                if owned_globals {
-                    ::platform::set_auto_detect_interface(false);
-                    ::platform::set_bind_interface(None);
-                    ::platform::set_default_mark(0);
-                }
-                // A start that failed after binding clash_api/TUN
-                // (e.g. a later inbound failed) must release the
-                // controller port before returning, or the next
-                // start attempt fails Address already in use
-                // against this half-started instance.
-                let mut held: Vec<std::net::SocketAddr> =
-                    engine.clash_api_addr().into_iter().collect();
-                held.extend(engine.service_addrs());
-                engine.close_ntp();
-                // E7: bounded-wait timeouts are reported in
-                // the start error, never silently ignored.
-                let mut timeouts: Vec<String> = Vec::new();
-                let (providers_joined, tasks_drained) = runtime.block_on(async {
-                    // Join provider loops, then cancel + drain
-                    // every registered task before the runtime
-                    // goes away.
-                    let providers_joined =
-                        engine.close_providers_joined(Duration::from_secs(2)).await;
-                    engine.close_tasks();
-                    let tasks_drained = engine.wait_tasks(Duration::from_secs(2)).await;
-                    (providers_joined, tasks_drained)
-                });
-                if !providers_joined {
-                    timeouts.push("provider loops timed out joining (2s)".to_string());
-                }
-                if !tasks_drained {
-                    timeouts.push(format!(
-                        "engine tasks timed out draining (2s, {} still registered: {})",
-                        engine.task_count(),
-                        engine.scope().residual_task_labels().join(", ")
-                    ));
-                }
-                runtime.shutdown_timeout(Duration::from_secs(3));
-                if !wait_listen_ports_free(&held, Duration::from_secs(2)) {
-                    timeouts.push("listen ports timed out freeing (2s)".to_string());
-                }
-                // Residual work must not call the host after
-                // this failed start returns (E7).
-                if let Some(gate) = &self.host_gate {
-                    gate.close();
-                }
-                // A failed start leaves a half-started engine;
-                // drop it so the next start is clean (libbox
-                // StartOrReloadService builds a new instance).
-                self.engine = None;
-                self.engine_preview = false;
-                self.release_globals();
-                self.restore_cwd();
-                if timeouts.is_empty() {
-                    Err(error.to_string())
-                } else {
-                    Err(format!(
-                        "{error}; teardown incomplete: {}",
-                        timeouts.join("; ")
-                    ))
-                }
+                self.runtime = Some(runtime);
+                Err(error.to_string())
             }
         }
     }
@@ -597,6 +523,8 @@ impl ServiceInner {
             engine.close_providers();
             engine.close_rule_sets();
             engine.close_ntp();
+            engine.close_all_connections();
+            engine.stop_system_proxies();
         }
         if let Some(runtime) = self.runtime.take() {
             // TUN first: closing the kernel's dup of the TUN fd
@@ -697,6 +625,9 @@ impl ServiceInner {
                 }
             }
             mark("tasks_final");
+            if let Some(engine) = &self.engine {
+                engine.shutdown_bridges();
+            }
             // TaskTracker zero is not silence: spawn_blocking
             // and detached-thread work (local-DNS callbacks,
             // DNS optimistic refresh, xhttp packet-up, TUN
@@ -770,6 +701,7 @@ impl ServiceInner {
         // start / host pushes) instead of matching rules
         // against the previous network, and adopted TUN
         // descriptors never survive into a later start.
+        self.network_paused = false;
         self.host_environment.clear_network_fields();
         #[cfg(unix)]
         self.adopted_tun_fds.clear();
@@ -836,6 +768,76 @@ mod lifecycle_tests {
         // SAFETY: service from create, err valid.
         assert_eq!(unsafe { impl_service_start(service, &mut err) }, SBFFI_OK);
         service
+    }
+
+    #[test]
+    fn batch109_no_network_waits_wakes_and_cancels() {
+        let service = started_service(SbPlatformCallbacks::default());
+        let engine = unsafe { &*service }
+            .inner
+            .lock()
+            .unwrap()
+            .engine
+            .clone()
+            .unwrap();
+        let mut err = std::ptr::null_mut();
+        let update = |index, err: &mut *mut c_char| {
+            let name = CString::new("synthetic").unwrap();
+            assert_eq!(
+                unsafe {
+                    impl_update_default_interface(service, name.as_ptr(), index, 0, 0, 0, err)
+                },
+                SBFFI_OK
+            );
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = common::Target {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            network: "tcp".into(),
+            inbound: "fixture".into(),
+            meta: Default::default(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        update(2, &mut err);
+        update(-1, &mut err);
+        update(-1, &mut err);
+        let mut dial = Box::pin(engine.dial_via("direct", &target));
+        let wait = Duration::from_millis(80);
+        let blocked = rt.block_on(async { tokio::time::timeout(wait, &mut dial).await.is_err() });
+        eprintln!("offline tcp_wait={blocked}");
+        update(4, &mut err);
+        if blocked {
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), &mut dial)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+        }
+        update(-1, &mut err);
+        let mut udp = target.clone();
+        udp.network = "udp".into();
+        let mut packet = Box::pin(engine.listen_packet_via("direct", &udp));
+        let waiting = rt.block_on(async { tokio::time::timeout(wait, &mut packet).await.is_err() });
+        assert_eq!(unsafe { impl_service_stop(service, &mut err) }, SBFFI_OK);
+        if waiting {
+            assert!(rt
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), &mut packet)
+                        .await
+                        .unwrap()
+                })
+                .is_err());
+        }
+        unsafe { impl_service_destroy(service) };
+        assert!(
+            blocked && waiting,
+            "network loss must gate new TCP and UDP work"
+        );
     }
 
     /// E7: work that outlives stop/destroy (spawn_blocking,
@@ -1460,5 +1462,167 @@ mod lifecycle_tests {
         drop(inner);
         // SAFETY: service destroyed once.
         unsafe { impl_service_destroy(service) };
+    }
+}
+
+#[cfg(test)]
+mod batch109 {
+    use super::*;
+
+    #[test]
+    fn managed_pending_commits_only_on_success() {
+        for fail in [false, true] {
+            let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let file = std::env::temp_dir().join(format!(
+                "batch109-managed-{}-{}.cache",
+                std::process::id(),
+                busy.local_addr().unwrap().port()
+            ));
+            let pending = file.with_extension("cache.pending");
+            let url = "http://127.0.0.1:1/fixture";
+            let body = |name: &str| {
+                format!("# sing-box-provider-raw: v1\n{{\"outbounds\":[{{\"type\":\"socks\",\"tag\":\"{name}\",\"server\":\"127.0.0.1\",\"server_port\":1080}}]}}")
+            };
+            let digest = |s: &str| {
+                common::sha256_hash(s.as_bytes())
+                    .iter()
+                    .map(|v| format!("{v:02x}"))
+                    .collect::<String>()
+            };
+            std::fs::write(&file, body("old")).unwrap();
+            std::fs::write(
+                &pending,
+                format!(
+                    "# sing-box-provider-pending: v1 {} {}\n{}",
+                    digest("p"),
+                    digest(url),
+                    body("new")
+                ),
+            )
+            .unwrap();
+            let mut config = serde_json::json!({"outbounds":[{"type":"direct","tag":"direct"}],"providers":[{"type":"remote","tag":"p","url":url,"path":file,"update_interval":"-1s","download_detour":"direct","health_check":{"enabled":false}}]});
+            if fail {
+                config["inbounds"] = serde_json::json!([{"type":"mixed","tag":"fixture","listen":"127.0.0.1","listen_port":busy.local_addr().unwrap().port()}]);
+            }
+            let config = CString::new(config.to_string()).unwrap();
+            let mut err = std::ptr::null_mut();
+            let service =
+                unsafe { impl_service_create(config.as_ptr(), std::ptr::null(), &mut err) };
+            assert!(!service.is_null());
+            let code = unsafe { impl_service_start(service, &mut err) };
+            if !err.is_null() {
+                unsafe { impl_free_string(err) };
+            }
+            unsafe { impl_service_destroy(service) };
+            assert_eq!(code, if fail { SBFFI_ERROR } else { SBFFI_OK });
+            assert!(!pending.exists());
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                body(if fail { "old" } else { "new" })
+            );
+        }
+    }
+
+    #[test]
+    fn bind_failure_clears_network_and_allows_same_handle_retry() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let config = CString::new(format!(
+            r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":{port}}}],"outbounds":[{{"type":"direct","tag":"local"}}]}}"#
+        )).unwrap();
+        let mut err = std::ptr::null_mut();
+        let service = unsafe { impl_service_create(config.as_ptr(), std::ptr::null(), &mut err) };
+        assert!(!service.is_null());
+        let handle = unsafe { &*service };
+        handle.inner.lock().unwrap().host_environment.network_type = Some("wifi".into());
+        assert_eq!(
+            unsafe { impl_service_start(service, &mut err) },
+            SBFFI_ERROR
+        );
+        assert!(!err.is_null());
+        unsafe { impl_free_string(err) };
+        err = std::ptr::null_mut();
+        let (stale, generation) = {
+            let inner = handle.inner.lock().unwrap();
+            assert!(inner.engine.is_none() && inner.runtime.is_none() && !inner.globals_claimed);
+            assert!(inner.listen_addrs.is_empty() && inner.started_at.is_none());
+            (
+                inner.host_environment.network_type.clone(),
+                inner.generation,
+            )
+        };
+        drop(busy);
+        let (code, next) = unsafe { impl_service_start_with_generation(service, &mut err) };
+        assert_eq!(code, SBFFI_OK);
+        assert!(next > generation);
+        unsafe { impl_service_destroy(service) };
+        let _rebound = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert_eq!(stale, None, "failed generation kept host network fields");
+    }
+}
+
+#[cfg(test)]
+mod batch109_interrupt {
+    use super::*;
+
+    #[test]
+    fn stop_interrupts_blocked_rule_set_start() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config=CString::new(format!(r#"{{
+            "outbounds":[{{"type":"direct","tag":"local"}}],
+            "route":{{"rule_set":[{{"type":"remote","tag":"set","format":"source","url":"http://{addr}/set"}}],
+            "rules":[{{"rule_set":"set","outbound":"local"}}],"final":"local"}}
+        }}"#)).unwrap();
+        let mut err = std::ptr::null_mut();
+        let service = unsafe { impl_service_create(config.as_ptr(), std::ptr::null(), &mut err) };
+        assert!(!service.is_null());
+        let handle = service as usize;
+        let starting = std::thread::spawn(move || {
+            let mut err = std::ptr::null_mut();
+            let code = unsafe { impl_service_start(handle as *mut SbService, &mut err) };
+            unsafe { impl_free_string(err) };
+            code
+        });
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "no loopback request");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert!(stream.read(&mut [0u8; 1024]).unwrap() > 0);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(4));
+            let _ = stream
+                .write_all(b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let now = std::time::Instant::now();
+        let code = unsafe { impl_service_stop(service, &mut err) };
+        let elapsed = now.elapsed();
+        let _ = release.send(());
+        peer.join().unwrap();
+        assert_eq!(starting.join().unwrap(), SBFFI_ERROR);
+        assert_eq!(code, SBFFI_OK);
+        unsafe { impl_service_destroy(service) };
+        eprintln!(
+            "stop during startup took {:.6} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stop waited for peer: {elapsed:?}"
+        );
     }
 }

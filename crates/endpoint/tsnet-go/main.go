@@ -179,6 +179,15 @@ func SbTsnetSetSuspended(handle int64, requestJSON *C.char) *C.char {
 	return replyJSON(map[string]any{"ok": true}, nil)
 }
 
+//export SbTsnetRebind
+func SbTsnetRebind(handle int64) *C.char {
+	n, err := lookup(handle)
+	if err == nil {
+		err = n.interfaceUpdated()
+	}
+	return replyJSON(map[string]bool{"ok": err == nil}, err)
+}
+
 //export SbTsnetClose
 func SbTsnetClose(handle int64) *C.char {
 	registryMu.Lock()

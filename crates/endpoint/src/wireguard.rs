@@ -226,6 +226,7 @@ struct Peer {
 
 enum Cmd {
     Datagram {
+        generation: u64,
         peer: usize,
         src: Option<SocketAddr>,
         data: Vec<u8>,
@@ -236,7 +237,135 @@ enum Cmd {
     },
 }
 
+/// All peer views share the same transport. A watch update cancels a
+/// blocked recv and serializes socket changes on its owning runtime.
+struct DeviceSocket {
+    requested: SocketAddr,
+    live: tokio::sync::RwLock<Option<UdpSocket>>,
+}
+
+impl DeviceSocket {
+    async fn open(addr: SocketAddr) -> std::io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            requested: addr,
+            live: tokio::sync::RwLock::new(Some(net::bind_udp(addr).await?)),
+        }))
+    }
+    async fn rebind(&self) -> std::io::Result<()> {
+        let mut live = self.live.write().await;
+        // Fixed ports require dropping the old fd first. For ephemeral
+        // binds retain it until the new protected socket is ready.
+        if self.requested.port() != 0 {
+            *live = None;
+        }
+        *live = Some(net::bind_udp(self.requested).await?);
+        Ok(())
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        let live = self.live.read().await;
+        match &*live {
+            Some(s) => s.recv_from(buf).await,
+            None => std::future::pending().await,
+        }
+    }
+    async fn send_to(&self, data: &[u8], dst: SocketAddr) {
+        if let Some(socket) = self.live.read().await.as_ref() {
+            let _ = socket.send_to(data, dst).await;
+        }
+    }
+}
+
+struct TransportBinding {
+    changes: tokio::sync::watch::Receiver<bool>,
+    dialer: common::DialerOptions,
+    detour: Option<String>,
+    tag: String,
+    commands: mpsc::Sender<Cmd>,
+    pumps: Vec<tokio::task::AbortHandle>,
+    generation: u64,
+}
+
+impl Drop for TransportBinding {
+    fn drop(&mut self) {
+        for pump in self.pumps.drain(..) {
+            pump.abort();
+        }
+    }
+}
+
+impl TransportBinding {
+    fn pump(&mut self, index: usize, conn: Arc<PacketConn>) {
+        let cmd_tx = self.commands.clone();
+        let generation = self.generation;
+        self.pumps.push(
+            runtime::spawn_scoped(async move {
+                while let Ok((src, data)) = conn.recv_from().await {
+                    let src = src
+                        .host
+                        .parse::<IpAddr>()
+                        .ok()
+                        .map(|ip| SocketAddr::new(ip, src.port));
+                    if cmd_tx
+                        .send(Cmd::Datagram {
+                            generation,
+                            peer: index,
+                            src,
+                            data,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .abort_handle(),
+        );
+    }
+
+    async fn rebind(&mut self, shared: &Shared) -> Result<(), CoreError> {
+        if let Some(socket) = &shared.socket {
+            net::with_dialer_options(self.dialer.clone(), socket.rebind()).await?;
+            return Ok(());
+        }
+        let Some(detour) = &self.detour else {
+            return Err(msg("missing wireguard detour"));
+        };
+        let leaf = shared.engine.resolve_group_network(detour, 0, "udp")?;
+        let mut replacements = Vec::with_capacity(shared.peers.len());
+        for peer in &shared.peers {
+            let addr = peer
+                .lock()
+                .unwrap()
+                .endpoint_addr
+                .clone()
+                .ok_or_else(|| msg("missing wireguard detour address"))?;
+            let conn = net::with_dialer_options(
+                self.dialer.clone(),
+                shared.engine.listen_packet_leaf(&leaf, &addr, &self.tag, 0),
+            )
+            .await?;
+            replacements.push(Arc::new(conn));
+        }
+        // Keep the old set if any dial failed. Queued datagrams from
+        // retired pumps cannot enter the new receive path.
+        if self.changes.has_changed().unwrap_or(true) {
+            return Ok(());
+        }
+        self.generation = self.generation.wrapping_add(1);
+        for pump in self.pumps.drain(..) {
+            pump.abort();
+        }
+        for (index, conn) in replacements.into_iter().enumerate() {
+            shared.peers[index].lock().unwrap().detour_conn = Some(conn.clone());
+            self.pump(index, conn);
+        }
+        Ok(())
+    }
+}
+
 pub struct WgEndpoint {
+    network: tokio::sync::watch::Sender<bool>,
     tag: String,
     handle: Arc<StackHandle>,
     addresses: Vec<IpAddr>,
@@ -325,6 +454,12 @@ impl adapter::PacketConnection for LeasePacketConn {
 }
 
 impl WgEndpoint {
+    /// Only the base endpoint is registered with the engine. Repeated
+    /// online notifications are meaningful even when the flag is unchanged.
+    pub fn interface_updated(&self, paused: bool) {
+        self.network.send_replace(paused);
+    }
+
     pub fn addresses(&self) -> &[IpAddr] {
         &self.addresses
     }
@@ -562,7 +697,7 @@ pub async fn start_endpoint(
         } else {
             format!("0.0.0.0:{}", options.listen_port).parse().unwrap()
         };
-        Some(Arc::new(net::bind_udp(bind).await?))
+        Some(DeviceSocket::open(bind).await?)
     };
 
     let addresses: Vec<IpAddr> = options
@@ -605,31 +740,19 @@ pub async fn start_endpoint(
             });
         }
     }
-    // Detour receive pumps feed datagrams into the transport task.
+    let (network, changes) = tokio::sync::watch::channel(false);
+    let mut binding = TransportBinding {
+        changes,
+        dialer: net::current_dialer_options(),
+        detour: options.detour.clone(),
+        tag: tag.clone(),
+        commands: cmd_tx,
+        pumps: Vec::new(),
+        generation: 0,
+    };
     for (index, peer) in peers.iter().enumerate() {
         if let Some(conn) = &peer.detour_conn {
-            let conn = conn.clone();
-            let cmd_tx = cmd_tx.clone();
-            runtime::spawn_scoped(async move {
-                while let Ok((src, data)) = conn.recv_from().await {
-                    let src = src
-                        .host
-                        .parse::<IpAddr>()
-                        .ok()
-                        .map(|ip| SocketAddr::new(ip, src.port));
-                    if cmd_tx
-                        .send(Cmd::Datagram {
-                            peer: index,
-                            src,
-                            data,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
+            binding.pump(index, conn.clone());
         }
     }
     // Generic endpoint stack (own TCP engine + UDP NAT +
@@ -781,6 +904,7 @@ pub async fn start_endpoint(
         peer_views.insert(
             peer.tag.clone(),
             Arc::new(WgEndpoint {
+                network: network.clone(),
                 tag: format!("{tag}[peer={}]", peer.tag),
                 handle: handles[stack].clone(),
                 addresses: addresses.clone(),
@@ -812,6 +936,7 @@ pub async fn start_endpoint(
                 peers,
                 rate_limiter,
                 socket,
+                binding,
                 mtu,
                 workers,
                 cmd_rx,
@@ -826,6 +951,7 @@ pub async fn start_endpoint(
         ));
     });
     Ok(Arc::new(WgEndpoint {
+        network,
         tag,
         handle,
         addresses,
@@ -935,7 +1061,8 @@ struct Shared {
     /// reply dispatch), bounded and expiring.
     flows: Mutex<std::collections::HashMap<FlowKey, (usize, std::time::Instant)>>,
     rate_limiter: Arc<RateLimiter>,
-    socket: Option<Arc<UdpSocket>>,
+    socket: Option<Arc<DeviceSocket>>,
+    paused: std::sync::atomic::AtomicBool,
     mtu: usize,
 }
 
@@ -993,6 +1120,9 @@ impl Shared {
         mut data: Vec<u8>,
         dst_override: Option<SocketAddr>,
     ) {
+        if self.paused.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         // client_bind.go: reserved bytes patched at the bind layer.
         if target.reserved != [0; 3] && data.len() > 3 {
             data[1..4].copy_from_slice(&target.reserved);
@@ -1004,7 +1134,7 @@ impl Shared {
         } else if let (Some(socket), Some(endpoint)) =
             (&self.socket, dst_override.or(target.endpoint))
         {
-            let _ = socket.send_to(&data, endpoint).await;
+            socket.send_to(&data, endpoint).await;
         }
     }
 
@@ -1311,7 +1441,8 @@ async fn run_transport(
     log_tag: String,
     peers: Vec<Peer>,
     rate_limiter: Arc<RateLimiter>,
-    socket: Option<Arc<UdpSocket>>,
+    socket: Option<Arc<DeviceSocket>>,
+    mut binding: TransportBinding,
     mtu: usize,
     workers: usize,
     mut cmd_rx: mpsc::Receiver<Cmd>,
@@ -1338,6 +1469,7 @@ async fn run_transport(
         flows: Mutex::new(std::collections::HashMap::new()),
         rate_limiter,
         socket: socket.clone(),
+        paused: Default::default(),
         mtu,
     });
     let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1346,20 +1478,41 @@ async fn run_transport(
     let shard = |peer: usize| peer % workers;
     let mut recv_buf = vec![0u8; 65536];
     let mut timer = tokio::time::interval(Duration::from_millis(200));
-    // The command senders (domain re-resolution / detour
-    // pumps) may all be gone for a plain socket endpoint;
-    // that must not stop the transport loop.
-    let mut cmd_open = true;
+    let mut retry = None;
+    let mut wake = binding.changes.clone();
     loop {
         if dead.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
         tokio::select! {
-            cmd = cmd_rx.recv(), if cmd_open => {
-                let Some(cmd) = cmd else {
-                    cmd_open = false;
-                    continue;
+            changed=wake.changed()=>{
+                if changed.is_err(){break;}
+                let paused=*wake.borrow_and_update();
+                shared.paused.store(paused,std::sync::atomic::Ordering::Release);
+                retry=(!paused).then(tokio::time::Instant::now);
+            }
+            _=async {if let Some(at)=retry{tokio::time::sleep_until(at).await}else{std::future::pending().await}}, if !is_suspended()=>{
+                retry=None;
+                binding.changes.borrow_and_update();
+                if *binding.changes.borrow() {continue;}
+                // A new publication cancels a slow detour rebuild. Keep
+                // transport work bounded even if a detour never answers.
+                let result=tokio::select!{
+                    biased;
+                    changed=wake.changed()=>{
+                        if changed.is_err(){break;}
+                        wake.mark_changed();
+                        continue;
+                    }
+                    result=tokio::time::timeout(Duration::from_secs(5),binding.rebind(&shared))=>result,
                 };
+                if !matches!(result,Ok(Ok(()))){
+                    shared.engine.log_tagged_lazy(common::LogLevel::Warn,&shared.log_tag,&||format!("wireguard rebind failed: {result:?}"));
+                    retry=Some(tokio::time::Instant::now()+Duration::from_secs(1));
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else {break};
                 match cmd {
                     Cmd::UpdatePeerEndpoint { peer, endpoint } => {
                         // Through the peer's decryption shard
@@ -1370,7 +1523,8 @@ async fn run_transport(
                             endpoint,
                         });
                     }
-                    Cmd::Datagram { peer, src, data } => {
+                    Cmd::Datagram { generation,peer, src, data } => {
+                        if generation!=binding.generation || *wake.borrow() {continue;}
                         // Inbound packet wakes a suspended device
                         // (WakeForPacket) and arms the grace window.
                         on_demand.touch_packet(is_suspended());
@@ -1386,7 +1540,7 @@ async fn run_transport(
                 let Some((stack, packet)) = packet else { break };
                 // Suspended (device Down): inner packets drop
                 // until a lease/packet wake resumes.
-                if is_suspended() || packet.len() > mtu {
+                if *wake.borrow() || is_suspended() || packet.len() > mtu {
                     continue;
                 }
                 // Peer stacks force their peer; the primary
@@ -1414,6 +1568,7 @@ async fn run_transport(
                     None => std::future::pending().await,
                 }
             } => {
+                if *wake.borrow(){continue;}
                 if let Ok((n, src)) = recv {
                     on_demand.touch_packet(is_suspended());
                     if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
@@ -1456,7 +1611,7 @@ async fn run_transport(
                 }
             }
             _ = timer.tick() => {
-                if is_suspended() {
+                if *wake.borrow() || is_suspended() {
                     continue;
                 }
                 for peer in 0..shared.peers.len() {
@@ -1482,6 +1637,52 @@ mod tests {
         assert_eq!(resolve_workers(100_000).unwrap(), MAX_WORKERS);
         // Negative: explicit error, not upstream's panic.
         assert!(resolve_workers(-1).is_err());
+    }
+
+    #[tokio::test]
+    async fn batch109_wireguard_udp_rebind_bidirectional() {
+        for fixed in [false, true] {
+            let addr = if fixed {
+                std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+            } else {
+                "127.0.0.1:0".parse().unwrap()
+            };
+            let device = DeviceSocket::open(addr).await.unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let local = || async {
+                device
+                    .live
+                    .read()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+            };
+            let old = local().await;
+            device.rebind().await.unwrap();
+            let new = local().await;
+            eprintln!("wg UDP fixed={fixed} old={old} new={new}");
+            assert_eq!(old == new, fixed);
+            if !fixed {
+                let _released = UdpSocket::bind(old).await.unwrap();
+            }
+            let dst = peer.local_addr().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut buf = [0; 32];
+                device.send_to(b"sent", dst).await;
+                assert_eq!(peer.recv_from(&mut buf).await.unwrap(), (4, new));
+                assert_eq!(&buf[..4], b"sent");
+                peer.send_to(b"received", new).await.unwrap();
+                assert_eq!(device.recv_from(&mut buf).await.unwrap(), (8, dst));
+                assert_eq!(&buf[..8], b"received");
+            })
+            .await
+            .unwrap();
+        }
     }
 
     struct NullContext;
@@ -1688,6 +1889,7 @@ mod tests {
                 .collect(),
             rate_limiter: a_rate,
             socket: None,
+            paused: Default::default(),
             mtu: 1408,
         });
 
@@ -1734,6 +1936,7 @@ mod tests {
                 .collect(),
             rate_limiter: b_rate,
             socket: None,
+            paused: Default::default(),
             mtu: 1408,
         });
 

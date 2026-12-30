@@ -182,6 +182,11 @@ impl ServiceManager {
     pub fn reset_services_for_restart(&self) {
         *self.services_started.lock().unwrap() = false;
         *self.clash_api_addr.lock().unwrap() = None;
+        self.service_addrs.lock().unwrap().clear();
+        // A stopped engine can outlive its runtime (diagnostics, callbacks).
+        // Release its file ownership without holding the slot during flush.
+        let cache = self.cache_file.lock().unwrap().take();
+        drop(cache);
     }
 
     /// B-S3: listen addresses of started services, so stop

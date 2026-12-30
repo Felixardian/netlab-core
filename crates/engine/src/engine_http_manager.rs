@@ -31,12 +31,12 @@ impl Engine {
     /// instead of reusing one pinned to the old network
     /// (the blackhole this fixes). Tailcat clients keep
     /// their identity and only close their node.
-    /// WireGuard/tailscale endpoints have no rebind/reset
-    /// entry point yet (recorded deviation): their
-    /// sockets stay and rely on roaming/re-handshake.
+    /// Only active base endpoints own transport sockets. A derived
+    /// peer or exit-node view must not rebind the same transport twice.
     /// Tor clients and VLESS encryption/decryption state
     /// are not network-pinned sockets and stay.
     pub fn reset_network(&self) {
+        self.invalidate_owner_cache();
         self.log_tagged(
             common::LogLevel::Info,
             "route",
@@ -46,7 +46,66 @@ impl Engine {
         http_client::close_idle_transports(&self.http_client);
         self.dns.dns_state.reset_network();
         self.reset_proto_pools();
+        if self.scope.tasks_closed() {
+            return;
+        }
+        let paused = self.group.network_paused();
+        for node in self.proto_cache.wg_nodes.lock().unwrap().values() {
+            node.interface_updated(paused);
+        }
+        if paused {
+            return;
+        }
+        self.rebind_endpoints();
         self.group.check_outbounds_force();
+    }
+
+    /// An explicitly missing default interface is different from a host
+    /// that does not publish interface information at all.
+    pub fn set_network_paused(&self, paused: bool) {
+        self.group.set_network_paused(paused);
+    }
+
+    fn rebind_endpoints(&self) {
+        let nodes: Vec<_> = self
+            .proto_cache
+            .tailscale_nodes
+            .lock()
+            .unwrap()
+            .values()
+            .map(Arc::downgrade)
+            .collect();
+        for node in nodes {
+            let logger = self.logger.clone();
+            let group = self.group.clone();
+            let _task = self.scope.spawn_scoped(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    if group.network_paused() {
+                        return Ok(());
+                    }
+                    let Some(node) = node.upgrade() else {
+                        return Ok(());
+                    };
+                    node.interface_updated()
+                })
+                .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    logger.log_tagged(
+                        common::LogLevel::Warn,
+                        "endpoint/tailscale",
+                        format!("interface rebind failed: {result:?}"),
+                    );
+                }
+            });
+        }
+    }
+
+    pub(crate) fn invalidate_owner_cache(&self) {
+        let mut cache = self.platform.owner_cache.lock().unwrap();
+        self.platform
+            .owner_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        cache.clear();
     }
 
     fn reset_proto_pools(&self) {

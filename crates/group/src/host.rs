@@ -105,6 +105,9 @@ pub trait DynamicNodeRegistry {
     /// Unchanged-detection fingerprint of the installed
     /// dynamic endpoint, if any.
     fn endpoint_fingerprint(&self, tag: &str) -> Option<String>;
+    fn endpoint_state_directory(&self, _tag: &str) -> Option<String> {
+        None
+    }
     /// A static (configured) outbound with this tag
     /// exists.
     fn static_outbound_exists(&self, tag: &str) -> bool;
@@ -210,6 +213,22 @@ pub trait GroupHost: adapter::GroupContext + DynamicNodeFactory {
     /// Store the cache_file outbound_provider record
     /// (remote.go saveCacheFile).
     fn cache_save_subscription(&self, tag: &str, value: &adapter::SavedBinary);
+    /// A pending promotion must observe a failed write.
+    fn cache_save_subscription_checked(
+        &self,
+        tag: &str,
+        value: &adapter::SavedBinary,
+    ) -> Result<(), CoreError> {
+        self.cache_save_subscription(tag, value);
+        if self
+            .cache_load_subscription(tag)
+            .is_some_and(|v| v.marshal() == value.marshal())
+        {
+            Ok(())
+        } else {
+            Err(common::msg("provider cache write failed"))
+        }
+    }
     /// Persist a selector selection to cache_file when
     /// present (selector.go SelectOutbound).
     fn cache_store_selected(&self, group: &str, member: &str);

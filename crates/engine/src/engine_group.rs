@@ -58,6 +58,12 @@ impl group::DynamicNodeRegistry for DynamicRegistrySession<'_> {
     fn endpoint_fingerprint(&self, tag: &str) -> Option<String> {
         self.endpoints.get(tag).map(|node| format!("{node:?}"))
     }
+    fn endpoint_state_directory(&self, tag: &str) -> Option<String> {
+        match &self.endpoints.get(tag)?.kind {
+            option::EndpointKind::Tailscale(options) => Some(options.state_directory.clone()),
+            _ => None,
+        }
+    }
     fn static_outbound_exists(&self, tag: &str) -> bool {
         self.engine.options.outbounds.iter().any(|o| o.tag == tag)
     }
@@ -569,6 +575,16 @@ impl group::GroupHost for Engine {
         if let Some(cache) = self.cache_file() {
             cache.save_subscription(tag, value);
         }
+    }
+
+    fn cache_save_subscription_checked(
+        &self,
+        tag: &str,
+        value: &adapter::SavedBinary,
+    ) -> Result<(), CoreError> {
+        self.cache_file()
+            .ok_or_else(|| common::msg("provider cache closed"))?
+            .save_subscription_checked(tag, value)
     }
 
     fn cache_store_selected(&self, group_tag: &str, member: &str) {

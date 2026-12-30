@@ -36,6 +36,7 @@ pub(super) struct Sidecar {
     pub(super) free: FnFree,
     // Optional ABI v1 extensions; None when the loaded
     // library predates them.
+    pub(super) rebind: Option<FnHandle>,
     pub(super) peers: Option<FnHandle>,
     pub(super) ssh: Option<FnHandleReq>,
     pub(super) taildrop_send: Option<FnHandleReq>,
@@ -155,6 +156,7 @@ impl Sidecar {
             set_suspended: symbol!("SbTsnetSetSuspended", FnHandleReq),
             close: symbol!("SbTsnetClose", FnHandle),
             free: symbol!("SbTsnetFree", FnFree),
+            rebind: optional_symbol!("SbTsnetRebind", FnHandle),
             peers: optional_symbol!("SbTsnetPeers", FnHandle),
             ssh: optional_symbol!("SbTsnetSSH", FnHandleReq),
             taildrop_send: optional_symbol!("SbTsnetTaildropSend", FnHandleReq),
@@ -268,6 +270,17 @@ impl Drop for TailscaleEndpoint {
 impl TailscaleEndpoint {
     pub fn tag(&self) -> &str {
         &self.tag
+    }
+
+    /// Called from the engine's blocking pool, never under the endpoint
+    /// registry lock. Older ABI v1 libraries lack this optional operation.
+    pub fn interface_updated(&self) -> Result<(), CoreError> {
+        let rebind = self.require_symbol(self.sidecar.rebind, "SbTsnetRebind")?;
+        let reply = self.sidecar.call_handle(rebind, self.handle)?;
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(msg("tsnet rebind was not acknowledged"));
+        }
+        Ok(())
     }
 
     pub fn cached_status(&self) -> TailscaleStatus {

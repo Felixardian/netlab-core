@@ -72,8 +72,13 @@ pub(super) fn service_reload(params: &Value, ctx: &CallCtx) -> HubResult {
     let config = p_cstring(params, "config")?;
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
-    let (code, generation) =
-        unsafe { impl_service_reload_with_generation(service, config.as_ptr(), &mut err) };
+    let (code, generation) = unsafe {
+        if ctx.raw_service != 0 {
+            impl_service_reload_with_generation(service, config.as_ptr(), &mut err)
+        } else {
+            impl_configured_start(service, config.as_ptr(), &mut err, false)
+        }
+    };
     finish_generation(code, err, generation)
 }
 
@@ -150,6 +155,9 @@ pub(super) fn service_set_working_directory(params: &Value, ctx: &CallCtx) -> Hu
 }
 
 pub(super) fn service_start(params: &Value, ctx: &CallCtx) -> HubResult {
+    if params.get("config").is_some() {
+        return service_reload(params, ctx);
+    }
     let (service, _guard) = resolve_service(params, ctx)?;
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: args converted above; out/err are local slots.
@@ -414,7 +422,7 @@ mod lifecycle_tests {
         )
         .unwrap();
         let params = json!({"service": created["service"]});
-        let outer = crate::service::acquire_lifecycle("test").unwrap();
+        let outer = crate::service::acquire_lifecycle("test", std::ptr::null_mut()).unwrap();
         let error = dispatch("service.destroy", &params, &ctx).unwrap_err();
         assert!(error.message.contains("reentrant"));
         drop(outer);

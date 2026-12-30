@@ -207,7 +207,15 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                             group.providers.iter().collect()
                         };
                         if bound.is_empty() {
-                            problems.push(format!("default outbound not found: {d}"));
+                            // Static selector validation must see LoadSelected first.
+                            if !options
+                                .experimental
+                                .cache_file
+                                .as_ref()
+                                .is_some_and(|cache| cache.enabled)
+                            {
+                                problems.push(format!("default outbound not found: {d}"));
+                            }
                         } else if outbounds.is_empty() && d == "Compatible" {
                             // Implicit fallback member.
                         } else if !bound.iter().any(|provider| {

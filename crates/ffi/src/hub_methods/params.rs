@@ -64,7 +64,7 @@ pub(super) fn allowed_params(method: &str) -> Option<&'static [&'static str]> {
         "service.setClashMode" => &["service", "mode"],
         "service.setVpnLifecycle" => &["service", "state", "routes_withdrawn", "generation"],
         "service.setWorkingDirectory" => &["service", "directory"],
-        "service.start" => &["service"],
+        "service.start" => &["service", "config"],
         "service.startedAt" => &["service"],
         "service.status" => &["service"],
         "service.stunTest" => &["service", "server", "outbound"],
@@ -894,5 +894,88 @@ mod removed_advertisement_tests {
             status.as_str().unwrap().contains("\"active\":false"),
             "{status}"
         );
+    }
+}
+
+#[cfg(test)]
+mod batch109 {
+    use super::*;
+
+    #[test]
+    fn configured_start_replaces_instance_and_rejects_old_terminal() {
+        let ctx = CallCtx::default();
+        let config = r#"{"outbounds":[{"type":"direct","tag":"local"}]}"#;
+        let service = dispatch(
+            "service.create",
+            &json!({"config": config, "platform":"none"}),
+            &ctx,
+        )
+        .unwrap()["service"]
+            .as_u64()
+            .unwrap();
+        let call = |method| dispatch(method, &json!({"service":service}), &ctx);
+        let start = || {
+            dispatch(
+                "service.start",
+                &json!({"service":service,"config":config}),
+                &ctx,
+            )
+        };
+        let result = (|| {
+            let first = start()?["generation"].as_u64().unwrap();
+            let next = start()?["generation"].as_u64().unwrap();
+            assert!(next > first && first > 0);
+            for lifecycle in [
+                ::platform::VpnLifecycle::Stopping,
+                ::platform::VpnLifecycle::Stopped,
+                ::platform::VpnLifecycle::Revoked,
+            ] {
+                assert!(!::platform::set_vpn_lifecycle(
+                    ::platform::VpnProtectState {
+                        generation: first,
+                        routes_withdrawn: true,
+                        lifecycle
+                    }
+                ));
+                assert_eq!(::platform::vpn_generation(), next);
+            }
+            assert!(call("service.startedAt")?["started_at"].as_i64().unwrap() > 0);
+            call("service.stop")?;
+            call("service.stop")?;
+            assert_eq!(call("service.startedAt")?["started_at"], 0);
+            assert!(call("service.start")?["generation"].as_u64().unwrap() > next);
+            Ok::<(), HubError>(())
+        })();
+        call("service.destroy").unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn daemon_reload_invalid_config_stops_old_instance_before_parse() {
+        let ctx = CallCtx::default();
+        let config = r#"{"outbounds":[{"type":"direct","tag":"local"}]}"#;
+        let service = dispatch(
+            "service.create",
+            &json!({"config":config,"platform":"none"}),
+            &ctx,
+        )
+        .unwrap()["service"]
+            .as_u64()
+            .unwrap();
+        let call = |method| dispatch(method, &json!({"service":service}), &ctx).unwrap();
+        let first = call("service.start")["generation"].as_u64().unwrap();
+        let reload = |config| {
+            dispatch(
+                "service.reload",
+                &json!({"service":service,"config":config}),
+                &ctx,
+            )
+        };
+        assert!(reload("{").is_err());
+        let after = call("service.startedAt");
+        let new = reload(config).unwrap()["generation"].as_u64().unwrap();
+        call("service.destroy");
+        assert_eq!(after["started_at"], 0);
+        assert!(new > first);
     }
 }

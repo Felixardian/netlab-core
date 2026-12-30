@@ -298,7 +298,7 @@ impl Engine {
 
     pub fn set_owner_finder(&self, finder: Option<adapter::OwnerFinder>) {
         *self.platform.owner_finder.lock().unwrap() = finder;
-        self.platform.owner_cache.lock().unwrap().clear();
+        self.invalidate_owner_cache();
     }
 
     pub(crate) fn fire_clash_mode_hook(&self, mode: &str) {

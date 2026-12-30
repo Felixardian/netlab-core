@@ -315,17 +315,18 @@ pub(crate) unsafe fn impl_update_default_interface(
             // index -1 (or an empty name) is the host's
             // "no default network" publication: clear the
             // network identity instead of keeping the last
-            // network's type. Deviation (explicit): no
-            // Pause semantics — dials are not suspended,
-            // they just stop matching network_type rules
-            // until a default network returns.
+            // network's type. Retain this explicit pause across a
+            // pre-start publication until a default interface returns.
             let no_network = interface_index < 0 || name.is_empty();
             let (name, interface_index) = if no_network {
                 (String::new(), -1)
             } else {
                 (name, interface_index)
             };
-            let interface_changed = previous.name != name || previous.index != interface_index;
+            let interface_changed = inner.network_paused != no_network
+                || previous.name != name
+                || previous.index != interface_index;
+            inner.network_paused = no_network;
             ::platform::sync_default_host_interface(&name, network_type, &previous.name);
             ::platform::set_default_interface(::platform::DefaultInterface {
                 name,
@@ -351,6 +352,7 @@ pub(crate) unsafe fn impl_update_default_interface(
             let network_changed = interface_changed || previous_env.network_identity_changed(&env);
             if let Some(engine) = &inner.engine {
                 engine.set_host_environment(env);
+                engine.set_network_paused(no_network);
                 if network_changed && inner.started_at.is_some() {
                     // notifyInterfaceUpdate -> ResetNetwork.
                     engine.reset_network();

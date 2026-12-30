@@ -97,6 +97,13 @@ impl Engine {
     /// Graceful endpoint teardown on shutdown.
     pub async fn close_endpoints(&self) {
         self.tunnel.close_endpoints().await;
+        // Release both the erased registry (including derived views)
+        // and the concrete transports. No reset can pick up a stopped
+        // device on a later generation.
+        let mut clients = self.proto_cache.wg_clients.lock().await;
+        clients.clear();
+        self.proto_cache.wg_nodes.lock().unwrap().clear();
+        self.proto_cache.tailscale_nodes.lock().unwrap().clear();
     }
 
     pub(crate) fn start_bridges(&self) -> Result<(), CoreError> {
@@ -252,11 +259,11 @@ impl Engine {
             endpoint::wireguard::start_endpoint(ctx, tag.to_string(), (**options).clone()),
         )
         .await?;
-        self.proto_cache
-            .wg_nodes
-            .lock()
-            .unwrap()
-            .insert(tag.to_string(), node.clone());
+        let mut nodes = self.proto_cache.wg_nodes.lock().unwrap();
+        nodes.insert(tag.to_string(), node.clone());
+        if self.group.network_paused() {
+            node.interface_updated(true);
+        }
         Ok(node)
     }
 

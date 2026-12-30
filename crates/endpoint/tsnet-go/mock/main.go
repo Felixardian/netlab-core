@@ -40,6 +40,7 @@ const abiVersion = 1
 type mockNode struct {
 	mu        sync.Mutex
 	state     string
+	rebinds   int
 	authURL   string
 	exitNode  string
 	listeners map[int64]func()
@@ -185,15 +186,31 @@ func udpProxy(tailnet net.PacketConn, loopback *net.UDPConn, token string, done 
 	}
 }
 
+//export SbTsnetRebind
+func SbTsnetRebind(handle int64) *C.char {
+	n, err := lookup(handle)
+	if err != nil {
+		return reply(nil, err)
+	}
+	n.mu.Lock()
+	n.rebinds++
+	n.mu.Unlock()
+	return reply(map[string]bool{"ok": true}, nil)
+}
+
 func (n *mockNode) status(handle int64) map[string]any {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	name := "mock.ts.net"
+	if n.rebinds > 0 {
+		name = fmt.Sprintf("rebound-%d.invalid", n.rebinds)
+	}
 	return map[string]any{
 		"handle":            handle,
 		"state":             n.state,
 		"auth_url":          n.authURL,
 		"ips":               []string{"127.0.0.1"},
-		"dns_name":          "mock.ts.net",
+		"dns_name":          name,
 		"magic_dns_suffix":  "ts.net",
 		"cert_domains":      []string{"mock.ts.net"},
 		"dns_resolvers":     []string{},

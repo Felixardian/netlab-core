@@ -143,6 +143,9 @@ impl GroupManager {
         on_result: Option<&ProbeCallback>,
         visited: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) -> Result<(HashMap<String, u16>, ProbeOutcomes), CoreError> {
+        if self.network_paused() {
+            return Ok((HashMap::new(), HashMap::new()));
+        }
         if !matches!(
             self.host().kind_clone(group),
             Some(OutboundKind::LoadBalance { .. })

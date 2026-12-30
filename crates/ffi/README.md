@@ -267,7 +267,7 @@ a working migration transform and stays advertised.
 | `service.refreshPlatformState` | `service` | {} | `sbffi_refresh_platform_state` |
 | `service.refreshProvider` | `service, tag` | {} | `sbffi_refresh_provider` |
 | `service.refreshRuleSet` | `service, tag` | {} | `sbffi_refresh_rule_set` |
-| `service.reload` | `service, config` | {} | `sbffi_service_reload` |
+| `service.reload` | `service, config` | {generation} | Hub follows reF1nd StartOrReloadService. Retires the previous instance before parse. The legacy C entry `sbffi_service_reload` prechecks first. |
 | `service.resetNetwork` | `service` | {} | (hub-native) |
 | `service.ruleSets` | `service` | string (JSON text) | `sbffi_rule_sets` |
 | `service.runScriptTask` | `service, kind, index` | {} | `sbffi_run_script_task` |
@@ -278,7 +278,7 @@ a working migration transform and stays advertised.
 | `service.setProcessingDirectory` | `service, directory` | {} | `sbffi_service_set_processing_directory` |
 | `service.setVpnLifecycle` | `service, state, routes_withdrawn` | {} | `sbffi_set_vpn_lifecycle` |
 | `service.setWorkingDirectory` | `service, directory` | {} | `sbffi_service_set_working_directory` |
-| `service.start` | `service` | {} | `sbffi_service_start` |
+| `service.start` | `service, config?` | {generation} | With config, same as hub reload. Without config, strict start from the stored snapshot (`sbffi_service_start`). |
 | `service.startedAt` | `service` | {started_at} | `sbffi_service_started_at` |
 | `service.status` | `service` | string (JSON text) | `sbffi_status` |
 | `service.stunTest` | `service, server?, outbound?` | string (JSON text) | (hub-native) |

@@ -41,6 +41,7 @@ pub struct Engine {
     /// via `runtime::spawn_scoped`; never shared with another
     /// engine in the same process.
     pub(crate) scope: runtime::EngineScope,
+    pub(crate) startup_claimed: std::sync::atomic::AtomicBool,
     /// Certificate store construction error from Engine::new
     /// (box.New eager-load gate), surfaced at start_services
     /// like `logger_error` because `new` is infallible.
@@ -121,6 +122,7 @@ pub(crate) struct PlatformState {
     /// IN-17); restored in reverse order on stop/drop.
     pub(crate) system_proxies: Mutex<Vec<platform::system_proxy::SystemProxyGuard>>,
     pub(crate) owner_finder: Mutex<Option<adapter::OwnerFinder>>,
+    pub(crate) owner_generation: std::sync::atomic::AtomicU64,
     pub(crate) owner_cache: Mutex<HashMap<adapter::OwnerCacheKey, adapter::OwnerCacheValue>>,
 }
 
