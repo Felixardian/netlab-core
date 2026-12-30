@@ -39,6 +39,16 @@ impl Engine {
         problems.extend(self.inbound_construction_problems());
         problems.extend(self.outbound_ech_problems());
         for (index, outbound) in self.options.outbounds.iter().enumerate() {
+            // common/dialer/{dialer,default}.go: only NewDefault applies
+            // the socket mark. A detour builds a different dialer.
+            if !cfg!(any(target_os = "linux", target_os = "android"))
+                && outbound.dialer.routing_mark != 0
+                && outbound.kind.detour().is_none()
+            {
+                problems.push(format!(
+                    "initialize outbound[{index}]: `routing_mark` is only supported on Linux"
+                ));
+            }
             // protocol/shadowsocks/outbound.go creates SIP003 transports
             // at construction, before any selector can dial a member.
             if let common::OutboundKind::Shadowsocks {
