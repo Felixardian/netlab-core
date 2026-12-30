@@ -16,7 +16,8 @@
 //! see `udp.rs`. Deviations (explicit, until ported): loadbalance
 //! is round-robin only.
 
-use super::server::{basic_auth_user, prefixed, relay_routed, relay_routed_full, target_of};
+use super::relay::relay_with_failure;
+use super::server::{basic_auth_user, prefixed, relay_routed_full, target_of};
 use adapter::{DialContext, NatBehavior, ReplySink, RouteDecision};
 use common::{msg, socks_udp_decode, socks_udp_encode, BoxStream, CoreError, Target};
 use std::net::{IpAddr, SocketAddr};
@@ -134,10 +135,21 @@ async fn handle_socks4(
     };
     let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), None);
     set_domain_resolver(&mut target, domain_resolver);
-    relay_routed(engine, stream, target, Vec::new(), |mut s| async move {
-        s.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
-        Ok(s)
-    })
+    relay_routed_full(
+        engine,
+        stream,
+        target,
+        Vec::new(),
+        |mut s| async move {
+            s.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
+            Ok(s)
+        },
+        |mut s| async move {
+            // Keep the same complete response as the unsupported-command path.
+            s.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await?;
+            Ok(s)
+        },
+    )
     .await
 }
 
@@ -159,18 +171,28 @@ fn set_domain_resolver(target: &mut Target, resolver: Option<&common::DomainReso
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_socks5(
-    engine: Arc<dyn DialContext>,
-    mut stream: BoxStream,
-    inbound_tag: &str,
+// sing protocol/socks/socks5/protocol.go ReplyCodeForError. A proxy
+// refusal is a protocol error, distinct from a refused TCP connect.
+fn socks5_failure(error: &CoreError) -> u8 {
+    use std::io::ErrorKind;
+    let CoreError::Io(io) = error else { return 1 };
+    match io.kind() {
+        ErrorKind::NetworkUnreachable => 3,
+        ErrorKind::HostUnreachable => 4,
+        ErrorKind::ConnectionRefused => 5,
+        ErrorKind::PermissionDenied
+            if io.raw_os_error().is_none() || io.raw_os_error() == Some(libc::EPERM) =>
+        {
+            2
+        }
+        _ => 1,
+    }
+}
+
+async fn read_socks5_request(
+    stream: &mut BoxStream,
     users: &[common::User],
-    udp_timeout: std::time::Duration,
-    source: SocketAddr,
-    local: SocketAddr,
-    domain_resolver: Option<&common::DomainResolver>,
-    listen_dialer: &common::DialerOptions,
-) -> Result<(), CoreError> {
+) -> Result<(u8, String, [u8; 2], Option<String>), CoreError> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
     if head[0] != 0x05 {
@@ -250,6 +272,25 @@ async fn handle_socks5(
     };
     let mut port = [0u8; 2];
     stream.read_exact(&mut port).await?;
+    Ok((command, host, port, auth_user))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_socks5(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    inbound_tag: &str,
+    users: &[common::User],
+    udp_timeout: std::time::Duration,
+    source: SocketAddr,
+    local: SocketAddr,
+    domain_resolver: Option<&common::DomainResolver>,
+    listen_dialer: &common::DialerOptions,
+) -> Result<(), CoreError> {
+    // Reset only negotiation errors, before a lazy reply is possible.
+    let (command, host, port, auth_user) = read_socks5_request(&mut stream, users)
+        .await
+        .inspect_err(|_| common::stream::reset_tcp_on_drop(&stream))?;
     if command == 0x03 {
         // UDP ASSOCIATE (sing protocol/socks/handshake.go): listen
         // on the TCP connection's local address, port 0, and relay
@@ -275,7 +316,7 @@ async fn handle_socks5(
         auth_user,
     );
     set_domain_resolver(&mut target, domain_resolver);
-    relay_routed_full(
+    relay_with_failure(
         engine,
         stream,
         target,
@@ -285,11 +326,14 @@ async fn handle_socks5(
                 .await?;
             Ok(s)
         },
-        |mut s| async move {
-            let _ = s
-                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await;
-            Ok(s)
+        |mut s, error, sent| {
+            let code = socks5_failure(error);
+            async move {
+                if !sent {
+                    s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                }
+                Ok(s)
+            }
         },
     )
     .await
@@ -335,11 +379,11 @@ async fn handle_socks5_udp_associate(
     stream.write_all(&reply).await?;
 
     let disable_gso = net::udp_gso_disabled(listen_dialer.udp_gso);
+    // The association owns the receive loop. Dropping the control future
+    // also drops the loop, including when the inbound is cancelled.
     let relay = {
-        let engine = engine.clone();
-        let socket = socket.clone();
-        let inbound_tag = inbound_tag.to_string();
-        runtime::spawn_scoped(async move {
+        let inbound_tag = inbound_tag.to_owned();
+        async move {
             // Batch receive (recvmmsg on Linux/Android):
             // one syscall drains already-queued datagrams
             // (packetConnectionCopy batch) into one session
@@ -442,18 +486,32 @@ async fn handle_socks5_udp_associate(
                     return;
                 }
             }
-        })
-    };
-    // Hold until the control connection closes.
-    let mut sink = [0u8; 64];
-    loop {
-        match stream.read(&mut sink).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
         }
+    };
+    // One read, including an unexpected control byte, ends the association.
+    // Conversely, rejection or first-packet timeout closes the control TCP.
+    let mut byte = [0];
+    tokio::select! {
+        _ = stream.read(&mut byte) => {}
+        _ = Box::pin(relay) => {}
     }
-    relay.abort();
     Ok(())
+}
+
+// transport/http/server_conn.go writeReject. This reader handles one
+// request per connection, so make the close explicit even on HTTP/1.1.
+async fn http_reject(stream: &mut BoxStream, version: &str, status: http::StatusCode, head: bool) {
+    let reason = status.canonical_reason().unwrap_or_default();
+    let body = if head {
+        String::new()
+    } else {
+        format!("{reason}\n")
+    };
+    let reply = format!(
+        "{version} {status}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+        reason.len() + 1,
+    );
+    let _ = stream.write_all(reply.as_bytes()).await;
 }
 
 async fn handle_http(
@@ -473,10 +531,21 @@ async fn handle_http(
             return Err(msg("http inbound: empty request"));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+        // Only rescan the possible overlap with the preceding read.
+        let start = (buf.len() - n).saturating_sub(3);
+        if let Some(pos) = buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            if start + pos + 4 <= 64 * 1024 {
+                break start + pos + 4;
+            }
         }
-        if buf.len() > 64 * 1024 {
+        if buf.len() >= 64 * 1024 {
+            http_reject(
+                &mut stream,
+                "HTTP/1.1",
+                http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                false,
+            )
+            .await;
             return Err(msg("http inbound: head too large"));
         }
     };
@@ -488,6 +557,20 @@ async fn handle_http(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let uri = parts.next().unwrap_or("");
+    let version = match parts.next() {
+        Some(v @ ("HTTP/1.0" | "HTTP/1.1")) if !uri.is_empty() && parts.next().is_none() => v,
+        _ => {
+            http_reject(
+                &mut stream,
+                "HTTP/1.1",
+                http::StatusCode::BAD_REQUEST,
+                false,
+            )
+            .await;
+            return Err(msg("http inbound: invalid request line"));
+        }
+    };
+    let head_only = method == "HEAD";
     let mut auth_user: Option<String> = None;
     if !users.is_empty() {
         let ok = lines.any(|line| {
@@ -512,14 +595,39 @@ async fn handle_http(
             return Err(msg("http inbound: auth required"));
         }
     }
-    let (host, port, leftover) = if method.eq_ignore_ascii_case("CONNECT") {
+    let connect = method.eq_ignore_ascii_case("CONNECT");
+    let (host, port, leftover) = if connect {
+        let Ok(authority) = uri.parse::<http::uri::Authority>() else {
+            http_reject(&mut stream, version, http::StatusCode::BAD_REQUEST, false).await;
+            return Err(msg("http inbound: invalid CONNECT target"));
+        };
+        if authority.host().is_empty()
+            || uri.contains('@')
+            || (uri
+                .rsplit_once(':')
+                .is_some_and(|(_, port)| !port.contains(']') && !port.is_empty())
+                && authority.port_u16().is_none())
+        {
+            http_reject(&mut stream, version, http::StatusCode::BAD_REQUEST, false).await;
+            return Err(msg("http inbound: invalid CONNECT authority"));
+        }
         let (h, p) = split_host_port(uri, 443);
-        (h, p, Vec::new())
+        (h, if p == 0 { 443 } else { p }, Vec::new())
     } else {
         // absolute-form: http://host[:port]/path -> origin-form rewrite
-        let rest = uri
+        let Some(rest) = uri
             .strip_prefix("http://")
-            .ok_or_else(|| msg("http inbound: expected absolute-form or CONNECT"))?;
+            .filter(|s| !s.is_empty() && !s.starts_with('/'))
+        else {
+            http_reject(
+                &mut stream,
+                version,
+                http::StatusCode::BAD_REQUEST,
+                head_only,
+            )
+            .await;
+            return Err(msg("http inbound: expected absolute-form or CONNECT"));
+        };
         let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
@@ -542,24 +650,24 @@ async fn handle_http(
     if buf.len() > head_end {
         prefix.extend_from_slice(&buf[head_end..]);
     }
-    let connect = method.eq_ignore_ascii_case("CONNECT");
-    relay_routed_full(
+    if connect {
+        // transport/http/server_conn.go serveConnect acknowledges the tunnel
+        // before routing. Later failures close it without an HTTP error body.
+        stream
+            .write_all(format!("{version} 200 Connection established\r\n\r\n").as_bytes())
+            .await?;
+    }
+    relay_with_failure(
         engine,
         stream,
         target,
         prefix,
-        move |mut s| async move {
+        |s| async move { Ok(s) },
+        move |mut s, _, _| async move {
             if connect {
-                s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-            }
-            Ok(s)
-        },
-        move |mut s| async move {
-            if connect {
-                let _ = s
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await;
+                common::stream::reset_tcp_on_drop(&s);
+            } else {
+                http_reject(&mut s, version, http::StatusCode::BAD_GATEWAY, head_only).await;
             }
             Ok(s)
         },
@@ -582,5 +690,37 @@ pub(crate) fn split_host_port(s: &str, default_port: u16) -> (String, u16) {
             (host.to_string(), port.parse().unwrap_or(default_port))
         }
         _ => (s.to_string(), default_port),
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn socks5_maps_typed_errors_only() {
+        for (kind, code) in [
+            (ErrorKind::PermissionDenied, 2),
+            (ErrorKind::NetworkUnreachable, 3),
+            (ErrorKind::HostUnreachable, 4),
+            (ErrorKind::ConnectionRefused, 5),
+            (ErrorKind::TimedOut, 1),
+            (ErrorKind::UnexpectedEof, 1),
+        ] {
+            assert_eq!(socks5_failure(&Error::from(kind).into()), code);
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                socks5_failure(&Error::from_raw_os_error(libc::EPERM).into()),
+                2
+            );
+            assert_eq!(
+                socks5_failure(&Error::from_raw_os_error(libc::EACCES).into()),
+                1
+            );
+        }
+        assert_eq!(socks5_failure(&msg("connection refused")), 1);
     }
 }

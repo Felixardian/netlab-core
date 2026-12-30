@@ -183,10 +183,16 @@ impl Engine {
                         }
                         Ok(stream)
                     }
-                    Err(e) => Err(msg(format!("direct: {e}"))),
+                    // Keep the OS error for the inbound handshake (notably ECONNREFUSED).
+                    Err(e) => Err(e.into()),
                 }
             }
-            Some(OutboundKind::Block) => Err(msg("blocked by block outbound")),
+            // protocol/block/outbound.go returns EPERM, distinct from a route reject.
+            Some(OutboundKind::Block) => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "blocked by block outbound",
+            )
+            .into()),
             Some(OutboundKind::Pass) => Err(msg("pass outbound cannot dial")),
             Some(OutboundKind::Socks {
                 server,
