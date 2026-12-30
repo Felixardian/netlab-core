@@ -290,3 +290,23 @@ fn headless_strategy_affects_source_matching_and_blocks_lossy_binary_output() {
             .unwrap();
     route::srs::write_srs(&[plain]).unwrap();
 }
+
+#[test]
+fn rule_set_source_key_and_missing_references() {
+    let mut config = json!({"route":{"rule_set":[{"tag":"s","rules":[{"ip_cidr":"192.0.2.0/24"}]}],
+ "rules":[{"rule_set":"s","rule_set_ipcidr_match_source":true,"action":"reject"}]}});
+    let msg = error(config.clone());
+    assert!(
+        msg.contains("rule_set_ipcidr_match_source") && msg.contains("deprecated"),
+        "{msg}"
+    );
+    config["route"]["rules"][0] =
+        json!({"rule_set":"s","rule_set_ip_cidr_match_source":true,"action":"reject"});
+    let e = engine(config);
+    assert_eq!(
+        e.route_decision(&target("lab.test", 443)).unwrap(),
+        RouteDecision::reject_default()
+    );
+    let msg = error(json!({"route":{"rules":[{"rule_set":"missing","action":"reject"}]}}));
+    assert!(msg.contains("unknown rule-set: missing"), "{msg}");
+}

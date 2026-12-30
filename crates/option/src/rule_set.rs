@@ -277,6 +277,13 @@ pub(crate) fn parse_conditions(
         }
         Some(single) => query_type.push(query_type_code(single)?),
     }
+    let rule_set = get_str_list(obj, "rule_set");
+    // route/rule/rule_default.go NewDefaultRule only consults the
+    // removed spelling when the route rule actually references a set.
+    if what == "route rule" && !rule_set.is_empty() && get_bool(obj, "rule_set_ipcidr_match_source")
+    {
+        return Err(invalid("rule_set_ipcidr_match_source is deprecated in sing-box 1.10.0 and removed in sing-box 1.11.0"));
+    }
     let mut conditions = Conditions {
         inbound: get_str_list(obj, "inbound"),
         ip_version,
@@ -313,7 +320,7 @@ pub(crate) fn parse_conditions(
         gateway_mac_address: get_str_list(obj, "gateway_mac_address"),
         source_mac_address: get_str_list(obj, "source_mac_address"),
         source_hostname: get_str_list(obj, "source_hostname"),
-        rule_set: get_str_list(obj, "rule_set"),
+        rule_set,
         rule_set_ip_cidr_match_source: get_bool(obj, "rule_set_ip_cidr_match_source")
             || get_bool(obj, "rule_set_ipcidr_match_source"),
         rule_set_ip_cidr_accept_empty: what == "dns rule"
