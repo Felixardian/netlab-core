@@ -53,7 +53,7 @@
 //!   mapping mode: endpoint-independent = source only,
 //!   address-dependent = + destination address,
 //!   address-and-port-dependent = + destination port; filtering
-//!   modes gate reply peers; LRU cap udp_nat_max, default 16384;
+//!   modes gate reply peers; LRU cap udp_nat_max, default 16384, iOS 4096;
 //!   session lifetime = udp_timeout refreshed by activity),
 //!   `stack.go` StackOptions, `protocol/tun/inbound.go`
 //!   (udp_timeout default UDPTimeout).
@@ -109,6 +109,9 @@ pub use adapter::{NatBehavior as NatBehaviorAlias, ReplySink as ReplySinkAlias};
 pub use common::UdpAddr as UdpAddrAlias;
 
 use tokio::sync::Notify;
+
+// sing-tun/udp_nat.go NewUDPNAT: iOS has a smaller default.
+const DEFAULT_NAT_MAX: usize = if cfg!(target_os = "ios") { 4096 } else { 16384 };
 
 /// constant/timeout.go UDPTimeout.
 pub const UDP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -301,11 +304,19 @@ pub struct UdpNatStats {
 /// (~208KiB per session, 32MiB global); host memory
 /// pressure (oom-killer state, when wired) halves both
 /// at warning and zeroes them at critical.
-pub const UDP_SESSION_INGRESS_BUDGET: usize = 208 * 1024;
-pub const UDP_GLOBAL_INGRESS_BUDGET: usize = 32 * 1024 * 1024;
+pub const UDP_SESSION_INGRESS_BUDGET: usize = if cfg!(target_os = "ios") {
+    104 * 1024
+} else {
+    208 * 1024
+};
+pub const UDP_GLOBAL_INGRESS_BUDGET: usize = if cfg!(target_os = "ios") {
+    4 << 20
+} else {
+    32 << 20
+};
 
 pub struct UdpSessions {
-    map: Mutex<HashMap<SessionKey, Arc<UdpSession>>>,
+    map: Mutex<hashlink::LinkedHashMap<SessionKey, Arc<UdpSession>>>,
     evicted_expired: std::sync::atomic::AtomicU64,
     evicted_lru: std::sync::atomic::AtomicU64,
     evicted_per_inbound_quota: std::sync::atomic::AtomicU64,
@@ -475,7 +486,7 @@ async fn deliver_reply_batch(reply: &ReplySink, packets: &[(UdpAddr, Vec<u8>)]) 
 impl UdpSessions {
     pub fn new() -> Self {
         Self {
-            map: Mutex::new(HashMap::new()),
+            map: Mutex::new(hashlink::LinkedHashMap::new()),
             evicted_expired: std::sync::atomic::AtomicU64::new(0),
             evicted_lru: std::sync::atomic::AtomicU64::new(0),
             evicted_per_inbound_quota: std::sync::atomic::AtomicU64::new(0),
@@ -743,7 +754,7 @@ impl UdpSessions {
             session.sent.lock().unwrap().record(dst);
             match session.conn.send_to(payload, dst).await {
                 Ok(()) => {
-                    session.touch();
+                    self.touch_session(&key, &session);
                     return Ok(());
                 }
                 Err(e) => {
@@ -857,7 +868,7 @@ impl UdpSessions {
             }
             return match session.conn.send_batch(packets).await {
                 Ok(()) => {
-                    session.touch();
+                    self.touch_session(&key, &session);
                     Ok(())
                 }
                 Err(e) => {
@@ -869,85 +880,16 @@ impl UdpSessions {
         unreachable!("retry loop returns on second attempt")
     }
 
-    /// A failed send means the packet conn is dead (session
-    /// torn down, stream FIN): evict instead of touching, or
-    /// retransmits keep a blackhole session alive forever
-    /// (official packet copy ends the session on write
-    /// error).
-    /// Enforce global + per-inbound session caps after an
-    /// insert. Per-inbound quota is the global cap itself:
-    /// one inbound may use the whole table (single-TUN
-    /// deployments keep sing-tun behaviour), but when the
-    /// table is over cap, sessions of the inbound holding
-    /// the most entries are evicted first so one inbound
-    /// cannot starve the others. All evictions counted.
-    fn enforce_caps(
-        &self,
-        map: &mut HashMap<SessionKey, Arc<UdpSession>>,
-        _new_key: &SessionKey,
-        new_session: &Arc<UdpSession>,
-        max: usize,
-    ) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if map.len() <= max {
-            return;
-        }
-        let target = max - max / 16;
-        // 1. Expired sessions first (cheap wins, no live loss).
-        let expired: Vec<SessionKey> = map
-            .iter()
-            .filter(|(_, s)| !Arc::ptr_eq(s, new_session) && s.expired())
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in expired {
-            if map.len() <= target {
-                break;
-            }
-            if let Some(s) = map.remove(&k) {
-                s.close();
-                self.evicted_expired.fetch_add(1, Relaxed);
-            }
-        }
-        if map.len() <= target {
-            return;
-        }
-        // 2. Oldest-first candidates, but sessions belonging
-        // to an inbound over its fair share (max / distinct
-        // inbounds, at least the new session's inbound share)
-        // go first.
-        let mut per_inbound: HashMap<&str, usize> = HashMap::new();
-        for k in map.keys() {
-            *per_inbound.entry(k.inbound.as_str()).or_default() += 1;
-        }
-        let distinct = per_inbound.len().max(1);
-        let fair_share = (max / distinct).max(1);
-        let mut candidates: Vec<(bool, Instant, SessionKey)> = map
-            .iter()
-            .filter(|(_, s)| !Arc::ptr_eq(s, new_session))
-            .map(|(k, s)| {
-                // 143: current writer's inbound counts too;
-                // only the just-created session is exempt
-                // (filtered above).
-                let over_quota = per_inbound
-                    .get(k.inbound.as_str())
-                    .is_some_and(|count| *count > fair_share);
-                (over_quota, *s.last_active.lock().unwrap(), k.clone())
-            })
-            .collect();
-        // Over-quota first, then least-recently-active.
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for (over_quota, _, k) in candidates {
-            if map.len() <= target {
-                break;
-            }
-            if let Some(s) = map.remove(&k) {
-                s.close();
-                if over_quota {
-                    self.evicted_per_inbound_quota.fetch_add(1, Relaxed);
-                } else {
-                    self.evicted_lru.fetch_add(1, Relaxed);
-                }
-            }
+    // Keep successful traffic in access order. Stale replies must never
+    // promote a replacement session that happens to share its key.
+    fn touch_session(&self, key: &SessionKey, session: &Arc<UdpSession>) {
+        let mut map = self.map.lock().unwrap();
+        if map
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            session.touch();
+            map.to_back(key);
         }
     }
 
@@ -1068,17 +1010,23 @@ impl UdpSessions {
                             if let Some(old) = map.insert(key.clone(), session.clone()) {
                                 old.close();
                             }
-                            // Caps (sing-tun freelru MaxSize
-                            // for the global bound): expired
-                            // first, then per-inbound quota,
-                            // then LRU. Eviction is batched
-                            // down to 15/16 of the cap so the
-                            // O(n) scan amortizes instead of
-                            // running per insert under churn
-                            // (the old min-scan per evicted
-                            // session was O(n^2) at the cap).
-                            let max = if nat_max == 0 { 16384 } else { nat_max } as usize;
-                            self.enforce_caps(&mut map, &key, &session, max);
+                            // Exact LRU like sing-tun freelru. One overflow
+                            // retires one mapping without sorting the table.
+                            let max = if nat_max == 0 {
+                                DEFAULT_NAT_MAX
+                            } else {
+                                nat_max as usize
+                            };
+                            while map.len() > max {
+                                let (_, old) = map.pop_front().expect("over capacity");
+                                let counter = if old.expired() {
+                                    &self.evicted_expired
+                                } else {
+                                    &self.evicted_lru
+                                };
+                                counter.fetch_add(1, Ordering::Relaxed);
+                                old.close();
+                            }
                         }
                         self.spawn_reply_loop(key.clone(), session.clone());
                         session
@@ -1134,7 +1082,7 @@ impl UdpSessions {
                                     session.sent.lock().unwrap().allow(source, session.filtering)
                                 });
                                 if !batch.is_empty() {
-                                    session.touch();
+                                    sessions.touch_session(&key,&session);
                                     let reply = session.reply.lock().unwrap().clone();
                                     deliver_reply_batch(&reply, &batch).await;
                                 }
@@ -1798,9 +1746,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch114_nat_single_overflow_recycles_one_mapping() {
+        let sessions = Arc::new(UdpSessions::new());
+        let (reply_tx, _reply_rx) = mpsc::channel(16);
+        let mut peers = Vec::new();
+        for i in 0..17u16 {
+            let (conn, inject, sent) = channel_pair();
+            peers.push((inject, sent));
+            let conn = std::sync::Mutex::new(Some(conn));
+            sessions
+                .forward(
+                    "tun-in",
+                    ("192.0.2.2".parse().unwrap(), 20000 + i),
+                    &UdpAddr::new("192.0.2.53", 53),
+                    b"x",
+                    Duration::from_secs(300),
+                    NatBehavior::EndpointIndependent,
+                    NatBehavior::EndpointIndependent,
+                    16,
+                    || ReplySink::Channel(reply_tx.clone()),
+                    || {
+                        let conn = conn.lock().unwrap().take().unwrap();
+                        async move { Ok(conn) }
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(sessions.count(), 16);
+        let key = |port| {
+            UdpSessions::key(
+                "tun-in",
+                ("192.0.2.2".parse().unwrap(), port),
+                &UdpAddr::new("192.0.2.53", 53),
+                NatBehavior::EndpointIndependent,
+            )
+        };
+        assert!(!sessions.map.lock().unwrap().contains_key(&key(20000)));
+        assert!(sessions.map.lock().unwrap().contains_key(&key(20001)));
+        let stats = sessions.stats();
+        assert_eq!(stats.evicted_lru + stats.evicted_per_inbound_quota, 1);
+        sessions.close_all();
+        assert_eq!(sessions.count(), 0);
+    }
+
+    #[tokio::test]
     async fn nat_cap_evicts_lru_and_counts() {
         // External review 39: over-cap inserts evict oldest
-        // (batched to 15/16) and count the evictions.
+        // and count the evictions.
         let sessions = Arc::new(UdpSessions::new());
         let (reply_tx, _reply_rx) = mpsc::channel(16);
         for i in 0..20u16 {
@@ -1987,6 +1980,38 @@ mod tests {
             &UdpAddr::new(format!("10.{}.{}.1", last / 256, last % 256), 53),
             NatBehavior::AddressAndPortDependent
         ));
+    }
+
+    #[tokio::test]
+    async fn batch114_dial_limit_refuses_before_create_and_releases_bytes() {
+        let sessions = Arc::new(UdpSessions::new());
+        sessions
+            .dial_inflight
+            .store(UDP_DIAL_INFLIGHT_MAX, Ordering::SeqCst);
+        let (tx, _rx) = mpsc::channel(1);
+        let err = sessions
+            .forward(
+                "s",
+                ("192.0.2.1".parse().unwrap(), 10000),
+                &UdpAddr::new("192.0.2.2", 53),
+                b"x",
+                UDP_TIMEOUT,
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                16,
+                || ReplySink::Channel(tx.clone()),
+                || async { panic!("overload must not dial") },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("dial admission"));
+        assert_eq!(sessions.stats().dial_dropped, 1);
+        assert_eq!(sessions.inflight_global.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            sessions.dial_inflight.load(Ordering::SeqCst),
+            UDP_DIAL_INFLIGHT_MAX
+        );
+        assert!(sessions.create_locks.lock().unwrap().is_empty());
     }
 
     #[test]
