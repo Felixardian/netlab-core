@@ -310,3 +310,53 @@ fn rule_set_source_key_and_missing_references() {
     let msg = error(json!({"route":{"rules":[{"rule_set":"missing","action":"reject"}]}}));
     assert!(msg.contains("unknown rule-set: missing"), "{msg}");
 }
+
+#[test]
+fn reports_independent_rule_failures_by_original_path() {
+    let config = json!({"route":{"final":"nowhere","rules":[
+ {"ip_version":5,"action":"bad"},
+ {"action":"reject","wifi_bssid":42},
+ {"type":"logical","mode":"and","action":"reject","rules":[{},
+ {"type":"logical","mode":"or","rules":[{"action":"sniff"},{"port":-1}]}]},
+ {"outbound":"gone"},{"rule_set":"ok","action":"reject"}],
+ "rule_set":[{"tag":"ok","rules":[{"port":1}]},{"tag":"empty","rules":[]},{"tag":"bad","rules":42}]}});
+    let message = error(config.clone());
+    for problem in [
+        "route.rules[0]",
+        "ip_version must be 4 or 6",
+        "unknown rule action: bad",
+        "route.rules[1]",
+        "wifi_bssid: wrong type",
+        "route.rules[2].rules[0]: nested route rule: missing conditions",
+        "route.rules[2].rules[1].rules[0]: rule action is not supported in nested rules",
+        "route.rules[2].rules[1].rules[1]: port out of range",
+        "route.rule_set[1]: empty inline rule-set",
+        "route.rule_set[2]: inline rule_set: rules must be an array",
+        "rule outbound references unknown outbound: gone",
+        "default outbound not found: nowhere",
+    ] {
+        assert!(
+            message.contains(problem),
+            "missing {problem:?} in {message}"
+        );
+    }
+    assert_eq!(message.matches("empty inline rule-set").count(), 1);
+    assert!(!message.contains("unknown rule-set: ok"), "{message}");
+    let fragment = option::check_fragment(&config.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        fragment.contains("route.rules[2].rules[1].rules[1]"),
+        "{fragment}"
+    );
+    assert!(!fragment.contains("unknown outbound"), "{fragment}");
+    // A broken section header must not hide structural rule errors.
+    let msg = error(json!({"route":{"bad_key":false,"rules":[{"action":"bad"}],"rule_set":false}}));
+    for needle in [
+        "bad_key",
+        "unknown rule action: bad",
+        "route.rule_set must be an array",
+    ] {
+        assert!(msg.contains(needle), "{msg}");
+    }
+}
