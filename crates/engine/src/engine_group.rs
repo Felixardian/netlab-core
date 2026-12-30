@@ -543,12 +543,15 @@ impl group::GroupHost for Engine {
             .upgrade()
             .expect("provider fetch after engine dropped");
         let url = url.to_string();
-        let user_agent = user_agent.map(str::to_string);
+        let user_agent = user_agent
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(service::services::clash_version);
         let etag = etag.to_string();
         let transport = transport.clone();
         Box::pin(async move {
             engine
-                .http_get(&url, user_agent.as_deref(), &etag, &transport)
+                .http_get(&url, Some(&user_agent), &etag, &transport)
                 .await
         })
     }

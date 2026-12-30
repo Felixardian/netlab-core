@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, Weak};
 /// weak-engine exit behavior.
 pub struct ServiceManager {
     pub(crate) clash_mode: Mutex<String>,
+    pub(crate) mode_change: Mutex<()>,
     pub(crate) mode_list: Vec<String>,
     pub(crate) cache_file: Mutex<Option<Arc<CacheFile>>>,
     pub(crate) services_started: Mutex<bool>,
@@ -95,6 +96,7 @@ impl ServiceManager {
     ) -> Arc<Self> {
         let manager = Arc::new(Self {
             clash_mode: Mutex::new(clash_mode),
+            mode_change: Mutex::new(()),
             mode_list,
             cache_file: Mutex::new(None),
             services_started: Mutex::new(false),

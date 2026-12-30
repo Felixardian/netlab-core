@@ -371,6 +371,26 @@ impl GroupManager {
                 .filter(|old| !new_nodes.contains(old))
                 .cloned()
                 .collect();
+            {
+                let mut missing = self.selector_change.lock().unwrap();
+                let mut live = self.selections.lock().unwrap();
+                live.retain(|group, member| {
+                    if removed.contains(member) {
+                        missing.insert(group.clone(), member.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                missing.retain(|group, member| {
+                    if new_nodes.contains(member) {
+                        live.entry(group.clone()).or_insert_with(|| member.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             if !removed.is_empty() {
                 self.cleanup_removed_provider_nodes(&removed);
             }
@@ -392,10 +412,6 @@ impl GroupManager {
     /// the removed outbound object alive for them.
     pub(crate) fn cleanup_removed_provider_nodes(&self, removed: &[String]) {
         let is_removed = |tag: &str| removed.iter().any(|r| r == tag);
-        self.selections
-            .lock()
-            .unwrap()
-            .retain(|_, member| !is_removed(member));
         for delays in self.manual_delays.lock().unwrap().values_mut() {
             delays.retain(|member, _| !is_removed(member));
         }

@@ -2201,3 +2201,154 @@ async fn clash_ws_traffic_answers_ping_and_close() {
     );
     engine.close_tasks();
 }
+
+#[tokio::test]
+async fn batch108_requests_selection_and_modes() {
+    let cfg = r#"{"outbounds":[{"type":"direct","tag":"d1"},{"type":"direct","tag":"d2"},
+        {"type":"selector","tag":"sel","outbounds":["d1","d2"]}],
+        "route":{"rules":[{"clash_mode":"Global","outbound":"d1"}],"final":"sel"},
+        "experimental":{"clash_api":{"external_controller":"127.0.0.1:0"}}}"#;
+    let engine = Engine::new(option::parse(cfg).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().unwrap();
+    let (status, config) = http(api, "GET", "/configs", None, None).await;
+    assert_eq!(status, 200);
+    assert!(config.starts_with("{\"port\":0,\"socks-port\":0,"));
+    assert!(config.ends_with("\"tun\":null}\n"));
+    for (method, path, body) in [
+        ("PATCH", "/configs", r#"{"mode":"Global","port":"bad"}"#),
+        ("PATCH", "/configs", r#"{"mode":false}"#),
+        ("PATCH", "/configs", r#"{"modes":[1]}"#),
+        ("PATCH", "/configs", "[]"),
+        ("PUT", "/proxies/sel", r#"{"name":7}"#),
+    ] {
+        let (status, text) = http(api, method, path, None, Some(body)).await;
+        assert_eq!(
+            (status, text.as_str()),
+            (400, "{\"message\":\"Body invalid\"}\n")
+        );
+    }
+    assert_eq!(engine.clash_mode(), "Rule");
+    for (body, want) in [
+        (r#"{"MODE":"global"}"#, "Global"),
+        (r#"{"mode":"absent"}"#, "Global"),
+        ("null", "Global"),
+    ] {
+        assert_eq!(
+            http(api, "PATCH", "/configs", None, Some(body)).await.0,
+            204
+        );
+        assert_eq!(engine.clash_mode(), want);
+    }
+    assert_eq!(
+        http(api, "GET", "/providers/rules/missing", None, None)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        http(api, "POST", "/providers/rules", None, None).await.0,
+        405
+    );
+    assert_eq!(
+        http(api, "DELETE", "/connections/missing", None, None)
+            .await
+            .0,
+        204
+    );
+    for (body, status) in [(r#"{"NAME":"d2"}"#, 204), (r#"{"name":"unknown"}"#, 400)] {
+        assert_eq!(
+            http(api, "PUT", "/proxies/sel", None, Some(body)).await.0,
+            status
+        );
+    }
+    let (_, body) = http(api, "GET", "/proxies/sel", None, None).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["now"],
+        "d2"
+    );
+    assert!(!body.ends_with('\n'));
+    assert_eq!(
+        http(api, "GET", "/connections?interval=0", None, None)
+            .await
+            .0,
+        200
+    );
+    let mut stream = TcpStream::connect(api).await.unwrap();
+    stream.write_all(b"GET /connections?interval=0&interval=1 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+    let mut data = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream.read_to_end(&mut data),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(data.starts_with(b"HTTP/1.1 400 "));
+    assert!(data.ends_with(b"{\"message\":\"Body invalid\"}\n"));
+    engine.close_tasks();
+    assert!(engine.wait_tasks(std::time::Duration::from_secs(3)).await);
+}
+
+#[tokio::test]
+async fn batch108_ws_first_frames_and_peer_close() {
+    let cfg = r#"{"outbounds":[{"type":"direct","tag":"d"}],
+       "experimental":{"clash_api":{"external_controller":"127.0.0.1:0"}}}"#;
+    let engine = Engine::new(option::parse(cfg).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().unwrap();
+    for endpoint in ["connections", "memory", "traffic", "logs?level="] {
+        let mut stream = TcpStream::connect(api).await.unwrap();
+        let req=format!("GET /{endpoint} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: <websocket-placeholder!>\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+                assert!(head.len() < 8192);
+            }
+            assert!(head.starts_with(b"HTTP/1.1 101 "));
+            if endpoint.starts_with("logs") {
+                engine.logger().log(singbox::LogLevel::Info, "batch108");
+            }
+            assert_eq!(stream.read_u8().await.unwrap(), 0x81);
+            let n = match stream.read_u8().await.unwrap() {
+                126 => stream.read_u16().await.unwrap() as usize,
+                127 => panic!("oversized first frame"),
+                n => n as usize,
+            };
+            let mut line = vec![0; n];
+            stream.read_exact(&mut line).await.unwrap();
+            assert_eq!(line.last(), Some(&b'\n'));
+            let obj: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            match endpoint {
+                "memory" => assert_eq!(line, b"{\"inuse\":0,\"oslimit\":0}\n"),
+                "traffic" => assert_eq!(line, b"{\"up\":0,\"down\":0}\n"),
+                "connections" => {
+                    assert!(obj["connections"].is_array());
+                    assert!(obj["uploadTotal"].is_number());
+                    assert!(obj["downloadTotal"].is_number());
+                    assert!(obj["memory"].is_number());
+                }
+                _ => {
+                    assert_eq!(obj["type"], "info");
+                    assert!(obj["payload"].as_str().unwrap().contains("batch108"));
+                }
+            }
+            stream
+                .write_all(&[0x88, 0x82, 0, 0, 0, 0, 3, 233])
+                .await
+                .unwrap();
+            let mut reply = [0; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [0x88, 2, 3, 233]);
+            assert_eq!(
+                stream.read_u8().await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        })
+        .await
+        .unwrap();
+    }
+    engine.close_tasks();
+}

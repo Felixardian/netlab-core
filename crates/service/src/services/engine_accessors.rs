@@ -87,11 +87,17 @@ impl ServiceManager {
         let canonical = self
             .mode_list
             .iter()
-            .find(|m| m.eq_ignore_ascii_case(new_mode))
+            .find(|m| m.as_str() == new_mode)
+            .or_else(|| {
+                self.mode_list
+                    .iter()
+                    .find(|m| m.eq_ignore_ascii_case(new_mode))
+            })
             .cloned();
         let Some(canonical) = canonical else {
             return;
         };
+        let change = self.mode_change.lock().unwrap();
         {
             let mut mode = self.clash_mode.lock().unwrap();
             if *mode == canonical {
@@ -103,6 +109,7 @@ impl ServiceManager {
         if let Some(cache) = self.cache_file() {
             cache.store_mode(&canonical);
         }
+        drop(change);
         self.log_tagged(
             LogLevel::Info,
             "clash-mode",

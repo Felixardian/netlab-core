@@ -137,7 +137,7 @@ impl Engine {
             "router",
             "startup stage providers: begin".to_string(),
         );
-        let result = self.start_providers().await;
+        let result = self.group.start_required_providers().await;
         self.log_startup_stage("providers", stage, &result);
         result?;
         let stage = std::time::Instant::now();

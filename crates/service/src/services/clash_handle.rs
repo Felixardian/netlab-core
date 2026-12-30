@@ -51,7 +51,7 @@ impl ServiceManager {
         status: u16,
         value: Value,
     ) {
-        let body = serde_json::to_vec(&value).unwrap_or_default();
+        let body = json_line(&value);
         self.respond(stream, api, status, "application/json", &body, "")
             .await;
     }
@@ -76,13 +76,17 @@ impl ServiceManager {
         let Some(request) = read_request(&mut stream).await else {
             return;
         };
+        if request.websocket() && !request.origin_allowed(api) {
+            self.respond_error(&mut stream, api, 403, "Forbidden").await;
+            return;
+        }
         if request.method == "OPTIONS" {
             self.respond(&mut stream, api, 204, "text/plain", b"", "")
                 .await;
             return;
         }
         // External UI is mounted outside the auth group upstream.
-        if request.path == "/ui" {
+        if api.external_ui.is_some() && request.path == "/ui" {
             self.respond(
                 &mut stream,
                 api,
@@ -94,20 +98,21 @@ impl ServiceManager {
             .await;
             return;
         }
-        if let Some(rest) = request.path.strip_prefix("/ui/") {
+        if let Some(rest) = request
+            .path
+            .strip_prefix("/ui/")
+            .filter(|_| api.external_ui.is_some())
+        {
             self.serve_external_ui(&mut stream, api, rest).await;
             return;
         }
         // authentication() in server.go.
-        if let Some(secret) = &api.secret {
+        if let Some(secret) = api.secret.as_ref().filter(|value| !value.is_empty()) {
             // server.go authentication: websocket upgrade with
             // a non-empty token query checks the token,
             // everything else checks the Bearer header.
             let token = request.query.get("token").filter(|t| !t.is_empty());
-            let websocket = request
-                .headers
-                .get("upgrade")
-                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+            let websocket = request.websocket();
             let authorized = if websocket && token.is_some() {
                 token == Some(secret)
             } else {
@@ -167,29 +172,26 @@ impl ServiceManager {
                     level if level < LogLevel::Error => LogLevel::Error,
                     level => level,
                 };
-                self.respond_json(
-                    &mut stream,
-                    api,
-                    200,
-                    json!({
-                        "port": 0,
-                        "socks-port": 0,
-                        "redir-port": 0,
-                        "tproxy-port": 0,
-                        "mixed-port": 0,
-                        "allow-lan": true,
-                        "bind-address": "*",
-                        "mode": self.clash_mode(),
-                        "mode-list": self.mode_list,
-                        "modes": self.mode_list,
-                        "log-level": level.name(),
-                        "ipv6": false,
-                        "tun": null,
-                    }),
-                )
-                .await;
+                // configSchema is a struct. Its field order is observable on the wire.
+                let body = ordered_line(&[
+                    ("port", json!(0)),
+                    ("socks-port", json!(0)),
+                    ("redir-port", json!(0)),
+                    ("tproxy-port", json!(0)),
+                    ("mixed-port", json!(0)),
+                    ("allow-lan", json!(true)),
+                    ("bind-address", json!("*")),
+                    ("mode", json!(self.clash_mode())),
+                    ("mode-list", json!(self.mode_list)),
+                    ("modes", json!(self.mode_list)),
+                    ("log-level", json!(level.name())),
+                    ("ipv6", json!(false)),
+                    ("tun", json!(null)),
+                ]);
+                self.respond(&mut stream, api, 200, "application/json", &body, "")
+                    .await;
             }
-            ("PATCH", "/configs") => match serde_json::from_slice::<Value>(&request.body) {
+            ("PATCH", "/configs") => match decode_clash_body(&request.body, BodyKind::Config) {
                 Ok(body) => {
                     if let Some(mode) = body.get("mode").and_then(Value::as_str) {
                         if !mode.is_empty() {
@@ -222,7 +224,7 @@ impl ServiceManager {
                     let parsed = if request.body.iter().all(|b| b.is_ascii_whitespace()) {
                         Ok(Value::Object(Map::new()))
                     } else {
-                        serde_json::from_slice::<Value>(&request.body)
+                        decode_clash_body(&request.body, BodyKind::Reload)
                     };
                     match parsed {
                         Err(_) => {
@@ -278,7 +280,9 @@ impl ServiceManager {
                                 Ok(Some(Ok(()))) => {
                                     self.respond(&mut stream, api, 204, "text/plain", b"", "")
                                         .await;
-                                    let _ = stream.flush().await;
+                                    if stream.flush().await.is_err() {
+                                        return;
+                                    }
                                     self.log_tagged(
                                         LogLevel::Warn,
                                         "clash-api",
@@ -293,7 +297,7 @@ impl ServiceManager {
             }
             ("GET", "/proxies") => {
                 let value = self.proxies_json();
-                self.respond_json(&mut stream, api, 200, value).await;
+                self.respond_proxy_json(&mut stream, api, value).await;
             }
             ("GET", "/rules") => {
                 let value = self.rules_json();
@@ -312,46 +316,28 @@ impl ServiceManager {
                 }
             }
             ("GET", "/connections") => {
-                if self.websocket_upgrade(&mut stream, api, &request).await {
-                    // api_meta.go getConnections: interval query
-                    // in milliseconds, default 1000.
-                    // Clamp: a huge interval delays disconnect
-                    // detection to the next write; a tiny one
-                    // spins JSON serialization.
-                    let interval = match request.query.get("interval") {
-                        None => Some(1000u64),
-                        Some(text) => text
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|v| *v > 0)
-                            .map(|v| v.clamp(100, 30_000)),
-                    };
-                    let Some(interval) = interval else {
-                        let frame = websocket_frame(br#"{"message":"invalid interval"}"#);
-                        let _ = write_bounded(&mut stream, &frame).await;
+                if request.websocket() {
+                    let Some(interval) = request.connection_interval() else {
+                        self.respond_error(&mut stream, api, 400, "Body invalid")
+                            .await;
                         return;
                     };
+                    if self.websocket_upgrade(&mut stream, api, &request).await != Some(true) {
+                        return;
+                    }
                     let mut peer = StreamPeer::new(true, &request.leftover);
                     loop {
-                        let frame = websocket_frame(
-                            serde_json::to_string(&self.connections_json())
-                                .unwrap_or_default()
-                                .as_bytes(),
-                        );
+                        let frame = websocket_frame(&json_line(&self.connections_json()));
                         if !write_bounded(&mut stream, &frame).await {
                             break;
                         }
                         // Read the peer during the interval
                         // wait: a close frame / hangup ends
                         // the stream now, not one interval
-                        // (up to 30s) later at a failed write.
-                        if await_peer(
-                            &mut stream,
-                            &mut peer,
-                            tokio::time::sleep(Duration::from_millis(interval)),
-                        )
-                        .await
-                        .is_none()
+                        // later at a failed write.
+                        if await_peer(&mut stream, &mut peer, tokio::time::sleep(interval))
+                            .await
+                            .is_none()
                         {
                             break;
                         }
@@ -362,13 +348,10 @@ impl ServiceManager {
                 }
             }
             ("GET", "/memory") => {
-                // api_meta.go getMemory: one frame per second,
-                // the first frame reports inuse 0. Websocket
-                // when upgraded, chunked JSON lines otherwise;
-                // either way the peer is read during the tick
-                // wait so a close/hangup ends the stream at
-                // once.
-                let websocket = self.websocket_upgrade(&mut stream, api, &request).await;
+                let Some(websocket) = self.websocket_upgrade(&mut stream, api, &request).await
+                else {
+                    return;
+                };
                 if !websocket {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n{}Connection: close\r\n\r\n",
@@ -396,7 +379,7 @@ impl ServiceManager {
                     first = false;
                     let line = format!("{{\"inuse\":{inuse},\"oslimit\":{oslimit}}}");
                     let payload = if websocket {
-                        websocket_frame(line.as_bytes())
+                        stream_payload(true, &line)
                     } else {
                         format!("{:x}\r\n{line}\n\r\n", line.len() + 1).into_bytes()
                     };
@@ -584,7 +567,10 @@ impl ServiceManager {
                         .await;
                 } else if let Some(rest) = path.strip_prefix("/providers/proxies/") {
                     self.handle_provider(&mut stream, api, &request, rest).await;
-                } else if let Some(rest) = path.strip_prefix("/providers/") {
+                } else if let Some(rest) = path
+                    .strip_prefix("/providers/")
+                    .filter(|rest| !matches!(*rest, "rules" | "proxies"))
+                {
                     // Compatibility alias (deviation from
                     // upstream, which only mounts
                     // /providers/proxies/{name}): older panels
@@ -659,4 +645,76 @@ impl ServiceManager {
             }
         }
     }
+}
+
+impl ServiceManager {
+    // proxies.go writes MarshalJSON directly, unlike render.JSON.
+    pub(super) async fn respond_proxy_json(
+        &self,
+        stream: &mut TcpStream,
+        api: &common::ClashApiOptions,
+        value: Value,
+    ) {
+        let body = escape_json(value.to_string());
+        self.respond(stream, api, 200, "application/json", body.as_bytes(), "")
+            .await;
+    }
+}
+
+pub(super) enum BodyKind {
+    Config,
+    Reload,
+    Selector,
+}
+
+// Go decodes into a typed struct. Missing and null fields keep zero values.
+// Unknown fields are ignored but a mistyped known field fails the whole request.
+pub(super) fn decode_clash_body(raw: &[u8], kind: BodyKind) -> Result<Value, ()> {
+    let parsed: Value = serde_json::from_slice(raw).map_err(|_| ())?;
+    let fields = match parsed {
+        Value::Null => return Ok(json!({})),
+        Value::Object(map) => map,
+        _ => return Err(()),
+    };
+    let mut out = Map::new();
+    for (name, value) in fields {
+        if value.is_null() {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        let valid = match (&kind, key.as_str()) {
+            (BodyKind::Selector, "name")
+            | (BodyKind::Reload, "path" | "payload")
+            | (BodyKind::Config, "mode" | "log-level" | "bind-address") => value.is_string(),
+            (
+                BodyKind::Config,
+                "port" | "socks-port" | "redir-port" | "tproxy-port" | "mixed-port",
+            ) => value.is_i64(),
+            (BodyKind::Config, "allow-lan" | "ipv6") => value.is_boolean(),
+            (BodyKind::Config, "mode-list" | "modes") => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(|v| v.is_string() || v.is_null())),
+            (BodyKind::Config, "tun") => value.is_object(),
+            _ => continue,
+        };
+        if !valid {
+            return Err(());
+        }
+        out.insert(key, value);
+    }
+    Ok(Value::Object(out))
+}
+
+fn ordered_line(fields: &[(&str, Value)]) -> Vec<u8> {
+    let mut line = String::from("{");
+    for (i, (name, value)) in fields.iter().enumerate() {
+        if i > 0 {
+            line.push(',');
+        }
+        line.push_str(&json!(name).to_string());
+        line.push(':');
+        line.push_str(&value.to_string());
+    }
+    line.push_str("}\n");
+    escape_json(line).into_bytes()
 }

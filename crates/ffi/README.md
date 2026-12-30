@@ -330,6 +330,13 @@ a working migration transform and stays advertised.
 | `tun.adoptFd` | `service, tag, fd_handle` | `{tag, replaced}` | (hub-native; with `sbffi_hub_adopt_fd`) |
 | `tun.releaseFd` | `fd_handle` | `{released}` | (hub-native) |
 
+`ui.applyProviderSubscription` accepts two JSON forms in the `groups` string.
+A name array replaces membership for this tag. The editor uses
+`{"selected":["group"]}` to add missing references without rewriting unchecked
+groups. Removing a provider still removes all of its references. Deploy the
+matching core before using this editor form.
+
+
 `service.memoryStats` returns a JSON object read from live
 engine state: `connections` (tracked active), `natSlots`
 (UDP NAT sessions), `dnsCacheEntries`/`dnsCacheCapacity`

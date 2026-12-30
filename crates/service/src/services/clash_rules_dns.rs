@@ -49,7 +49,11 @@ impl ServiceManager {
             }
             rules.push(Value::Object(entry));
         }
-        json!({ "rules": rules })
+        if rules.is_empty() {
+            json!({"rules":null})
+        } else {
+            json!({"rules":rules})
+        }
     }
 
     pub(crate) fn rule_providers_json(&self) -> Value {
@@ -70,24 +74,17 @@ impl ServiceManager {
                 common::RuleSetKind::Inline { .. } => ("INLINE".to_string(), "SOURCE".to_string()),
             };
             for tag in &set.tags {
-                let updated = self
-                    .host()
-                    .rule_set_last_updated(tag)
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
+                let updated = self.host().rule_set_last_updated(tag);
                 providers.insert(
                     tag.clone(),
                     json!({
-                        "name": tag,
-                        "type": "Rule",
-                        "vehicleType": vehicle,
-                        "behavior": behavior,
-                        "ruleCount": self.host().rule_set_rule_count(tag),
-                        "updatedAt": jiff::Timestamp::from_second(updated)
-                            .map(|t| t.to_string())
-                            .unwrap_or_default(),
-                    }),
+                                           "name": tag,
+                                           "type": "Rule",
+                                           "vehicleType": vehicle,
+                                           "behavior": behavior,
+                                           "ruleCount": self.host().rule_set_rule_count(tag),
+                    "updatedAt": rule_updated_at(updated),
+                                       }),
                 );
             }
         }
@@ -142,21 +139,9 @@ impl ServiceManager {
                 if !is_remote {
                     self.respond(stream, api, 204, "text/plain", b"", "").await;
                 } else {
-                    // Bounded handler wait, same as provider
-                    // refresh: a stalled rule-set fetch must
-                    // not pin the connection indefinitely.
-                    match tokio::time::timeout(
-                        Duration::from_secs(30),
-                        self.host().refresh_rule_set(name),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => self.respond(stream, api, 204, "text/plain", b"", "").await,
-                        Ok(Err(e)) => self.respond_error(stream, api, 500, &e.to_string()).await,
-                        Err(_) => {
-                            self.respond_error(stream, api, 500, "rule provider refresh timeout")
-                                .await
-                        }
+                    match self.host().refresh_rule_set(name).await {
+                        Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
+                        Err(e) => self.respond_error(stream, api, 500, &e.to_string()).await,
                     }
                 }
             }
@@ -201,7 +186,7 @@ impl ServiceManager {
         .await
         {
             Err(_) => {
-                self.respond_error(stream, api, 504, "dns query timeout")
+                self.respond_error(stream, api, 500, "context deadline exceeded")
                     .await;
             }
             Ok(Ok(response)) => {
@@ -299,7 +284,7 @@ impl ServiceManager {
                         "type": inbound_name(info),
                         "sourceIP": info.source_ip.map(|ip| ip.to_string()).unwrap_or_default(),
                         "destinationIP": info.destination_ip.map(|ip| ip.to_string()).unwrap_or_default(),
-                        "sourcePort": info.source_port.map(|port| port.to_string()).unwrap_or_default(),
+ "sourcePort": info.source_port.unwrap_or_default().to_string(),
                         "destinationPort": info.destination_port.to_string(),
                         "host": if !info.domain.is_empty() { info.domain.clone() } else { info.host.clone() },
                         "sniffHost": info.sniff_host,
@@ -487,4 +472,11 @@ pub(crate) fn dns_rdata_string(record: &common::Record) -> String {
         _ => {}
     }
     rdata.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn rule_updated_at(updated: Option<std::time::SystemTime>) -> String {
+    updated
+        .and_then(|time| jiff::Timestamp::try_from(time).ok())
+        .map(|stamp| format!("{}+00:00", stamp.to_string().trim_end_matches('Z')))
+        .unwrap_or_else(|| "0001-01-01T00:00:00+00:00".to_string())
 }
