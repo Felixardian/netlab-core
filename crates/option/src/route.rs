@@ -105,8 +105,7 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
     // Network strategy/type selection (constant/network.go):
     // "default" strategy with no type restriction is the no-op
     // default; anything else needs interface-type inventory.
-    let default_network_strategy =
-        get_str(obj, "default_network_strategy").filter(|v| !v.is_empty());
+    let default_network_strategy = get_str(obj, "default_network_strategy");
     if let Some(strategy) = &default_network_strategy {
         if !matches!(strategy.as_str(), "default" | "fallback" | "hybrid") {
             return Err(invalid(format!("unknown network strategy: {strategy}")));
@@ -164,11 +163,18 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
             "`default_interface` is only supported on Linux, Windows and macOS",
         ));
     }
-    if obj
-        .get("default_mark")
-        .is_some_and(|v| !v.is_null() && v != &Value::from(0) && v != &Value::String("0".into()))
-        && !is_linux
-    {
+    // option/tun.go FwMark: number or base-0 string ("0x...").
+    let default_mark = match obj.get("default_mark") {
+        None => 0,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| invalid("route: invalid default_mark"))?,
+        Some(Value::String(text)) => crate::parse_fwmark(text)
+            .ok_or_else(|| invalid(format!("route: invalid default_mark: {text}")))?,
+        Some(_) => return Err(invalid("route: invalid default_mark")),
+    };
+    if default_mark != 0 && !is_linux {
         return Err(invalid("`default_mark` is only supported on linux"));
     }
     if default_network_strategy.is_some() {
@@ -189,17 +195,6 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
             unimplemented.join(", ")
         )));
     }
-    // option/tun.go FwMark: number or base-0 string ("0x...").
-    let default_mark = match obj.get("default_mark") {
-        None | Some(Value::Null) => 0,
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| invalid("route: invalid default_mark"))?,
-        Some(Value::String(text)) => crate::parse_fwmark(text)
-            .ok_or_else(|| invalid(format!("route: invalid default_mark: {text}")))?,
-        Some(_) => return Err(invalid("route: invalid default_mark")),
-    };
     let mut route = Route {
         final_outbound: get_ref(obj, "final").filter(|v| !v.is_empty()),
         find_process: get_bool(obj, "find_process"),
@@ -307,14 +302,14 @@ fn parse_action(obj: &serde_json::Map<String, Value>) -> Result<RuleAction, Conf
         |obj: &serde_json::Map<String, Value>| -> Result<RouteOptionsFields, ConfigError> {
             let duration = |key: &str| -> Result<Option<std::time::Duration>, ConfigError> {
                 match obj.get(key) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::String(text)) if text.is_empty() => Ok(None),
+                    None => Ok(None),
+                    Some(Value::Null) if key == "fallback_delay" => Ok(None),
                     Some(Value::String(text)) => parse_duration(text).map(Some).ok_or_else(|| {
                         invalid(format!("route rule action: invalid {key}: {text}"))
                     }),
-                    // badoption.Duration / FallbackDelayCompat numeric
-                    // form is nanoseconds (option/rule_action.go).
-                    Some(Value::Number(number)) => {
+                    // Only FallbackDelayCompat accepts legacy numeric
+                    // nanoseconds (option/rule_action.go).
+                    Some(Value::Number(number)) if key == "fallback_delay" => {
                         let nanos = number.as_u64().ok_or_else(|| {
                             invalid(format!("route rule action: invalid {key}: {number}"))
                         })?;
@@ -326,7 +321,7 @@ fn parse_action(obj: &serde_json::Map<String, Value>) -> Result<RuleAction, Conf
                     Some(_) => Err(invalid(format!("route rule action: invalid {key}"))),
                 }
             };
-            let network_strategy = get_str(obj, "network_strategy").filter(|v| !v.is_empty());
+            let network_strategy = get_str(obj, "network_strategy");
             if let Some(strategy) = &network_strategy {
                 if !matches!(strategy.as_str(), "default" | "fallback" | "hybrid") {
                     return Err(invalid(format!("unknown network strategy: {strategy}")));
@@ -494,7 +489,7 @@ fn parse_action(obj: &serde_json::Map<String, Value>) -> Result<RuleAction, Conf
                 disable_cache: get_bool(obj, "disable_cache"),
                 disable_optimistic_cache: get_bool(obj, "disable_optimistic_cache"),
                 rewrite_ttl: get_u32_opt(obj, "rewrite_ttl", "resolve action")?,
-                client_subnet: get_str(obj, "client_subnet").filter(|s| !s.is_empty()),
+                client_subnet: parse_client_subnet(obj, "resolve action")?,
             })
         }
         Some(other) => Err(invalid(format!("unknown rule action: {other}"))),
@@ -506,7 +501,9 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
     if nested && ROUTE_ACTION_KEYS.iter().any(|k| obj.contains_key(*k)) {
         return Err(invalid("rule action is not supported in nested rules"));
     }
-    let ty = get_str(obj, "type").unwrap_or_else(|| "default".into());
+    let ty = get_str(obj, "type")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "default".into());
     match ty.as_str() {
         "logical" => {
             check_keys(

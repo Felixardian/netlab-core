@@ -39,28 +39,7 @@ pub(crate) fn parse_http_client_object(
         // option/http.go unmarshalHTTPVersionOptions.
         return Err(invalid(format!("unknown HTTP version: {version}")));
     }
-    // option/http.go unmarshalHTTPVersionOptions: version 1
-    // takes no HTTP2/QUIC tuning fields, version 0/2 no
-    // QUIC-only fields; setting one is an unknown-field error
-    // upstream (presence counts, even at the zero value).
-    let tuning: &[&str] = match version {
-        1 => &[
-            "idle_timeout",
-            "keep_alive_period",
-            "stream_receive_window",
-            "connection_receive_window",
-            "max_concurrent_streams",
-            "initial_packet_size",
-            "disable_path_mtu_discovery",
-        ],
-        0 | 2 => &["initial_packet_size", "disable_path_mtu_discovery"],
-        _ => &[],
-    };
-    for field in tuning {
-        if obj.get(*field).is_some_and(|v| !v.is_null()) {
-            return Err(invalid(format!("{what}: unknown field \"{field}\"")));
-        }
-    }
+    check_http_tuning(obj, version, what)?;
     let connection_rotation_interval =
         crate::parse_duration_field(obj, "connection_rotation_interval", what)?;
     if version == 1
@@ -81,7 +60,7 @@ pub(crate) fn parse_http_client_object(
         headers: parse_headers(obj, what)?,
         connection_rotation_interval,
         quic: parse_quic(obj, what)?,
-        tls: parse_tls(obj, what)?,
+        tls: parse_http_client_tls(obj, version, what)?,
         detour: get_ref(obj, "detour").filter(|s| !s.is_empty()),
         domain_resolver: opt_resolver(obj)?,
         dialer: parse_dialer_options(obj, what)?,

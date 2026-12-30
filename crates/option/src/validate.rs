@@ -12,23 +12,14 @@ fn defined_rule_sets(tags: &HashSet<String>) -> String {
     sorted.join(", ")
 }
 
-pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
+pub(crate) fn collect_tags(
+    options: &Options,
+    problems: &mut Vec<String>,
+) -> (HashSet<String>, HashSet<String>) {
     let mut inbound_tags = HashSet::new();
     for inbound in &options.inbounds {
         if !inbound_tags.insert(inbound.tag.clone()) {
             problems.push(format!("duplicate inbound tag: {}", inbound.tag));
-        }
-    }
-    for inbound in &options.inbounds {
-        if let Some(detour) = inbound.listen().and_then(|l| l.detour.as_deref()) {
-            if !inbound_tags.contains(detour) {
-                problems.push(format!(
-                    "inbound detour references unknown inbound: {detour}"
-                ));
-            }
-            if detour == inbound.tag {
-                problems.push(format!("inbound detour loop: {detour}"));
-            }
         }
     }
     let mut outbound_tags = HashSet::new();
@@ -42,6 +33,23 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     for endpoint in &options.endpoints {
         if !outbound_tags.insert(endpoint.tag.clone()) {
             problems.push(format!("duplicate outbound tag: {}", endpoint.tag));
+        }
+    }
+    (inbound_tags, outbound_tags)
+}
+
+pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
+    let (inbound_tags, outbound_tags) = collect_tags(options, problems);
+    for inbound in &options.inbounds {
+        if let Some(detour) = inbound.listen().and_then(|l| l.detour.as_deref()) {
+            if !inbound_tags.contains(detour) {
+                problems.push(format!(
+                    "inbound detour references unknown inbound: {detour}"
+                ));
+            }
+            if detour == inbound.tag {
+                problems.push(format!("inbound detour loop: {detour}"));
+            }
         }
     }
     // adapter/service/manager.go Create: duplicate service

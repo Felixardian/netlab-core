@@ -50,15 +50,9 @@ pub(crate) fn parse_acme_dns01(
         return Ok(None);
     };
     let dns = obj_of(value, "certificate_providers[].dns01_challenge")?;
-    // option/acme.go ACMEProviderDNS01ChallengeOptions
-    // UnmarshalJSON: provider is required when the object is
-    // present, unknown values error at parse time. The legacy
-    // tls.acme form (option/tls_acme.go) defaults an absent
-    // provider to none instead of erroring.
+    // Both option/acme.go and option/tls_acme.go require a known
+    // provider when the challenge object is present.
     let provider = get_str(dns, "provider").unwrap_or_default();
-    if provider.is_empty() && legacy {
-        return Ok(None);
-    }
     let credential_keys: &[&str] = match provider.as_str() {
         "" => return Err(invalid("missing provider type")),
         "alidns" => &[
@@ -239,7 +233,7 @@ pub(crate) fn parse_certificate_provider(
     check_keys(obj, &allowed, "certificate_providers[]")?;
     let mut out = CertificateProvider {
         provider_type: provider_type.clone(),
-        tag: get_str(obj, "tag").unwrap_or_else(|| index.to_string()),
+        tag: tag_of(obj, index),
         data_directory: get_str(obj, "data_directory").unwrap_or_default(),
         ..Default::default()
     };
@@ -271,6 +265,9 @@ pub(crate) fn parse_certificate_provider_ref(
         Value::Object(obj) => {
             if get_str(obj, "type").is_none_or(|t| t.is_empty()) {
                 return Err(invalid("missing certificate provider type"));
+            }
+            if obj.contains_key("tag") {
+                return Err(invalid("inline certificate provider: unknown field: tag"));
             }
             let mut provider = parse_certificate_provider(v, 0)?;
             // Inline providers have no tag upstream
@@ -308,9 +305,8 @@ pub(crate) fn parse_legacy_acme(v: &Value) -> Result<Option<CertificateProvider>
     let obj = obj_of(v, "tls.acme")?;
     check_keys(obj, LEGACY_ACME_KEYS, "tls.acme")?;
     let domain = get_str_list(obj, "domain");
-    if domain.is_empty() {
-        return Ok(None);
-    }
+    // Unmarshal every supplied field before deciding whether ACME
+    // is active. Empty domains do not waive nested decode errors.
     let mut out = CertificateProvider {
         provider_type: "acme".to_string(),
         domain,
@@ -339,5 +335,5 @@ pub(crate) fn parse_legacy_acme(v: &Value) -> Result<Option<CertificateProvider>
             SecretString(get_str(external, "mac_key").unwrap_or_default());
     }
     out.dns01 = parse_acme_dns01(obj, true)?;
-    Ok(Some(out))
+    Ok((!out.domain.is_empty()).then_some(out))
 }

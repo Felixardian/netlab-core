@@ -1,6 +1,29 @@
 use crate::*;
 use serde_json::{Map, Value};
 
+/// option/http.go unmarshalVersionOptions decodes an explicit HTTP/1
+/// client twice, reusing the TLS pointer. The first pass merges legacy
+/// record_fragment into fragment. On the second pass only an explicit
+/// empty string clears it (false and null leave the method unchanged).
+pub(crate) fn parse_http_client_tls(
+    obj: &Map<String, Value>,
+    version: i64,
+    what: &str,
+) -> Result<Option<TlsOptions>, ConfigError> {
+    let tls = parse_tls(obj, what)?;
+    if version == 1
+        && obj.get("tls").is_some_and(|t| {
+            t.get("record_fragment").and_then(Value::as_bool) == Some(true)
+                && t.get("fragment").and_then(Value::as_str) != Some("")
+        })
+    {
+        return Err(invalid(format!(
+            "{what} tls: `fragment` and `record_fragment` are mutually exclusive in HTTP/1"
+        )));
+    }
+    Ok(tls)
+}
+
 /// OutboundTLSOptions (option/tls.go): every field modeled.
 /// Validation mirrors common/tls client constructors: unknown
 /// engine/fingerprint/spoof_method/curve/version rejected, reality
@@ -99,7 +122,7 @@ pub(crate) fn parse_tls(
     let mut fragment_method = "";
     match tls.get("fragment") {
         Some(Value::Bool(true)) => fragment_method = "segment",
-        Some(Value::Bool(false)) | None => {}
+        Some(Value::Bool(false)) | Some(Value::Null) | None => {}
         Some(Value::String(method)) => match method.as_str() {
             "" => {}
             "segment" => fragment_method = "segment",
@@ -144,14 +167,7 @@ pub(crate) fn parse_tls(
             )));
         }
     }
-    for curve in &out.curve_preferences {
-        if !["P256", "P384", "P521", "X25519", "X25519MLKEM768"]
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(curve))
-        {
-            return Err(invalid(format!("{what} tls: unknown curve name: {curve}")));
-        }
-    }
+    validate_curves(&out.curve_preferences, what)?;
     if !out.spoof_method.is_empty()
         && ![
             "wrong-sequence",
@@ -842,7 +858,7 @@ pub(crate) fn parse_multiplex(
     obj: &Map<String, Value>,
     what: &str,
 ) -> Result<Option<MultiplexOptions>, ConfigError> {
-    let Some(m) = obj.get("multiplex") else {
+    let Some(m) = obj.get("multiplex").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let m = obj_of(m, "multiplex")?;
@@ -877,7 +893,7 @@ pub(crate) fn parse_multiplex(
         padding: get_bool(m, "padding"),
         ..Default::default()
     };
-    if let Some(brutal) = m.get("brutal") {
+    if let Some(brutal) = m.get("brutal").filter(|v| !v.is_null()) {
         let brutal = obj_of(brutal, "multiplex.brutal")?;
         check_keys(
             brutal,
@@ -948,3 +964,16 @@ pub use common::parse_duration;
 /// Parse `addr/prefix` (moved to common in Phase 3e;
 /// re-exported for the existing path).
 pub use common::parse_cidr;
+
+/// option/tls.go CurvePreference is decoded before backend selection.
+pub(crate) fn validate_curves(curves: &[String], what: &str) -> Result<(), ConfigError> {
+    for curve in curves {
+        if !["P256", "P384", "P521", "X25519", "X25519MLKEM768"]
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(curve))
+        {
+            return Err(invalid(format!("{what} tls: unknown curve name: {curve}")));
+        }
+    }
+    Ok(())
+}

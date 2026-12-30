@@ -171,7 +171,7 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
         "dns",
     )?;
     // option/dns.go: legacy fakeip section removed in 1.14.0.
-    if obj.get("fakeip").is_some_and(|v| !v.is_null()) {
+    if obj.contains_key("fakeip") {
         return Err(invalid(
             "legacy DNS fakeip options are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0, checkout migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-to-new-dns-server-formats",
         ));
@@ -386,6 +386,12 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
     // (bind_interface, network_type, routing_mark, ...) are
     // honored via parse_dialer_options into RemoteDns.dialer,
     // same keys as an outbound's dialer.
+    // option/dns.go LocalDNSServerOptions embeds DialerOptions, even
+    // for transports which do not use every socket setting at runtime.
+    if matches!(ty.as_str(), "local" | "dhcp" | "mdns") {
+        parse_dialer_options(obj, "local dns server")?;
+        opt_resolver(obj)?;
+    }
     let mut remote_keys = vec![
         "type",
         "tag",
@@ -590,8 +596,8 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
                 &["type", "tag", "inet4_range", "inet6_range"],
                 "fakeip dns server",
             )?;
-            let inet4_range = get_str(obj, "inet4_range").filter(|range| !range.is_empty());
-            let inet6_range = get_str(obj, "inet6_range").filter(|range| !range.is_empty());
+            let inet4_range = get_str(obj, "inet4_range");
+            let inet6_range = get_str(obj, "inet6_range");
             // dns/transport/fakeip NewTransport + NewStore:
             // at least one range, each with >= 2 host bits
             // (network + reserved +1 + broadcast excluded
@@ -954,7 +960,9 @@ fn validate_dns_race(rule: &DnsRule) -> Result<(), ConfigError> {
 
 pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigError> {
     let obj = obj_of(v, "dns rule")?;
-    let ty = get_str(obj, "type").unwrap_or_else(|| "default".into());
+    let ty = get_str(obj, "type")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "default".into());
     match ty.as_str() {
         "logical" => {
             check_keys(

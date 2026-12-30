@@ -2,9 +2,7 @@
 //!
 //! Official decode (option/inbound.go, option/outbound.go via
 //! sing/common/json badjson): unknown fields are a decode
-//! error (DisallowUnknownFields; only the http inbound/
-//! outbound custom decoders ignore them, handled by the
-//! parsers' check_keys), a known field with the wrong JSON
+//! error (including HTTP version-specific options); a wrong JSON
 //! type is a decode error, and `badoption.Duration` is the
 //! sing badoption duration (Go units plus `d` = 24h, sign
 //! allowed, bare "0" allowed; no `w`/`y`).
@@ -48,6 +46,7 @@ enum Kind {
     Int,
     U16,
     U32,
+    U64,
     /// badoption.Listable[string] / NetworkList: string or list.
     StrList,
     /// Plain []string: list only.
@@ -224,8 +223,8 @@ fn inbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
             ("down_mbps", Int),
             ("obfs", Str),
             ("users", ArrObj),
-            ("recv_window_conn", NumOrStr),
-            ("recv_window_client", NumOrStr),
+            ("recv_window_conn", U64),
+            ("recv_window_client", U64),
             ("max_conn_client", Int),
             ("disable_mtu_discovery", Bool),
             ("tls", Obj),
@@ -511,8 +510,8 @@ fn outbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
                 ("obfs", Str),
                 ("auth", Str),
                 ("auth_str", Str),
-                ("recv_window_conn", NumOrStr),
-                ("recv_window", NumOrStr),
+                ("recv_window_conn", U64),
+                ("recv_window", U64),
                 ("disable_mtu_discovery", Bool),
                 ("network", StrList),
                 ("tls", Obj),
@@ -710,40 +709,7 @@ fn outbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
 
 /// badoption.Duration syntax (Go units plus `d`); returns the sign.
 pub(crate) fn go_duration_sign(s: &str) -> Option<bool> {
-    let mut rest = s;
-    let mut negative = false;
-    if let Some(r) = rest.strip_prefix('-') {
-        negative = true;
-        rest = r;
-    } else if let Some(r) = rest.strip_prefix('+') {
-        rest = r;
-    }
-    if rest == "0" {
-        return Some(negative);
-    }
-    if rest.is_empty() {
-        return None;
-    }
-    while !rest.is_empty() {
-        let split = rest
-            .find(|c: char| c.is_ascii_alphabetic() || c == 'µ' || c == 'μ')
-            .unwrap_or(rest.len());
-        let (num, tail) = rest.split_at(split);
-        // Go: decimal with optional fraction, at least one digit.
-        let digits = num.chars().filter(|c| c.is_ascii_digit()).count();
-        if digits == 0
-            || num.matches('.').count() > 1
-            || !num.chars().all(|c| c.is_ascii_digit() || c == '.')
-        {
-            return None;
-        }
-        let (unit, next) = ["ms", "us", "µs", "μs", "ns", "s", "m", "h", "d"]
-            .iter()
-            .find_map(|u| tail.strip_prefix(u).map(|n| (*u, n)))?;
-        let _ = unit;
-        rest = next;
-    }
-    Some(negative)
+    crate::wire::duration_nanos(s).map(|(negative, _)| negative)
 }
 
 pub(crate) fn type_name(v: &Value) -> &'static str {
@@ -758,12 +724,12 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
 }
 
 fn is_int(v: &Value) -> bool {
-    v.as_i64().is_some() || v.as_u64().is_some()
+    v.as_i64().is_some()
 }
 
 fn check_kind(kind: Kind, value: &Value, path: &str, problems: &mut Vec<String>) -> bool {
-    // Go JSON null is a no-op for every field type here.
-    if value.is_null() || kind == Any {
+    // Custom duration decoders still receive null.
+    if (value.is_null() && kind != Dur) || kind == Any {
         return true;
     }
     let ok = match kind {
@@ -771,6 +737,7 @@ fn check_kind(kind: Kind, value: &Value, path: &str, problems: &mut Vec<String>)
         Bool => value.is_boolean(),
         Int => is_int(value),
         U16 => value.as_u64().is_some_and(|n| u16::try_from(n).is_ok()),
+        U64 => value.is_u64(),
         U32 => value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
         StrList => {
             value.is_string()

@@ -358,7 +358,10 @@ pub(crate) fn parse_conditions(
 /// Headless rule (option/rule_set.go HeadlessRule): match-only, no
 /// action, no inbound/rule_set nesting.
 pub fn parse_headless_rule(v: &Value) -> Result<HeadlessRule, ConfigError> {
-    parse_headless_rule_depth(v, 0)
+    // Also called independently for source rule sets and binary rule
+    // conversion. Without a local scope, typed getter errors disappear.
+    let (result, errors) = with_type_error_scope(|| parse_headless_rule_depth(v, 0));
+    merge_type_errors(result, errors)
 }
 
 fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, ConfigError> {
@@ -370,7 +373,9 @@ fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, Co
         return Err(invalid("logical rule nested too deep"));
     }
     let obj = obj_of(v, "headless rule")?;
-    let ty = get_str(obj, "type").unwrap_or_else(|| "default".into());
+    let ty = get_str(obj, "type")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "default".into());
     match ty.as_str() {
         "logical" => {
             check_keys(
@@ -441,20 +446,18 @@ pub fn parse_plain_rule_set(bytes: &[u8]) -> Result<Vec<HeadlessRule>, ConfigErr
 
 pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
     let obj = obj_of(v, "rule_set")?;
-    let ty = get_str(obj, "type").unwrap_or_else(|| "inline".into());
+    let ty = get_str(obj, "type")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "inline".into());
     let tags = get_str_list(obj, "tag");
     if tags.is_empty() || tags.iter().any(|t| t.is_empty()) {
         return Err(invalid("missing tag"));
     }
-    let format = get_str(obj, "format");
+    let format = get_str(obj, "format").filter(|v| !v.is_empty());
     let kind = match ty.as_str() {
         "inline" => {
-            // option/rule_set.go: inline clears format/path, both accepted.
-            check_keys(
-                obj,
-                &["type", "tag", "format", "path", "rules"],
-                "inline rule_set",
-            )?;
+            // option/rule_set.go: inline clears format, but path belongs to local.
+            check_keys(obj, &["type", "tag", "format", "rules"], "inline rule_set")?;
             if tags.len() > 1 {
                 return Err(invalid("inline rule-set does not support multiple tags"));
             }

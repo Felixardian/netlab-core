@@ -77,6 +77,10 @@ pub use common::{
 pub(crate) fn parse_log(v: &Value) -> Result<LogOptions, ConfigError> {
     let obj = obj_of(v, "log")?;
     check_keys(obj, &["disabled", "level", "output", "timestamp"], "log")?;
+    // Decoding precedes the disabled logger short circuit in log/log.go.
+    let level = get_str(obj, "level").filter(|s| !s.is_empty());
+    let output = get_str(obj, "output").filter(|s| !s.is_empty());
+    let timestamp = get_bool(obj, "timestamp");
     if get_bool(obj, "disabled") {
         // log/log.go New: disabled returns the NOP factory before
         // parsing level or opening output.
@@ -85,7 +89,6 @@ pub(crate) fn parse_log(v: &Value) -> Result<LogOptions, ConfigError> {
             ..Default::default()
         });
     }
-    let level = get_str(obj, "level").filter(|s| !s.is_empty());
     if let Some(level) = &level {
         if !LOG_LEVELS.contains(&level.as_str()) {
             // log/level.go ParseLevel error text.
@@ -95,8 +98,8 @@ pub(crate) fn parse_log(v: &Value) -> Result<LogOptions, ConfigError> {
     Ok(LogOptions {
         disabled: false,
         level,
-        output: get_str(obj, "output").filter(|s| !s.is_empty()),
-        timestamp: get_bool(obj, "timestamp"),
+        output,
+        timestamp,
     })
 }
 
@@ -367,7 +370,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             if listen.listen.is_none() {
                 listen.listen = Some("127.0.0.53".into());
             }
-            if listen.listen_port == 0 && !obj.contains_key("listen_port") {
+            if listen.listen_port == 0 {
                 listen.listen_port = 53;
             }
         }
@@ -408,17 +411,22 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                         http_client: None,
                     }),
                     Value::Object(o) => {
-                        check_keys(
-                            o,
-                            &["url", "http_client"],
-                            "services[derp].verify_client_url",
-                        )?;
-                        let http_client = match o.get("http_client") {
-                            Some(v) => parse_http_client_ref(
-                                v,
-                                "services[derp].verify_client_url http_client",
-                            )?,
-                            None => None,
+                        // option/tailscale.go DERPVerifyClientURLOptions embeds
+                        // the HTTP client next to url. Keep the SBR wrapper
+                        // only as a separate, unambiguous input form.
+                        let what = "services[derp].verify_client_url";
+                        let http_client = if let Some(v) = o.get("http_client") {
+                            check_keys(o, &["url", "http_client"], what)?;
+                            parse_http_client_ref(v, what)?
+                        } else {
+                            let mut fields = o.clone();
+                            fields.remove("url");
+                            let tag = get_str(&fields, "tag").filter(|v| !v.is_empty());
+                            let client = parse_http_client_ref(&Value::Object(fields), what)?;
+                            match tag {
+                                Some(tag) => Some(HttpClientRef::Tag(tag)),
+                                None => client,
+                            }
                         };
                         service.verify_client_url.push(DerpVerifyClientUrl {
                             url: get_str(o, "url").unwrap_or_default(),
@@ -462,7 +470,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                 if stun_listen.listen.is_none() {
                     stun_listen.listen = Some("::".into());
                 }
-                if stun_listen.listen_port == 0 && !stun.contains_key("listen_port") {
+                if stun_listen.listen_port == 0 {
                     stun_listen.listen_port = 3478;
                 }
                 service.stun_listen = Some(stun_listen);
@@ -499,7 +507,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                 ("memory_limit", &mut service.memory_limit),
                 ("safety_margin", &mut service.safety_margin),
             ] {
-                if let Some(v) = obj.get(field) {
+                if let Some(v) = obj.get(field).filter(|v| !v.is_null()) {
                     *slot = Some(
                         parse_memory_bytes(v)
                             .ok_or_else(|| invalid(format!("oom-killer: invalid {field}")))?,
@@ -538,7 +546,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             }
             // service/usbip/server.go default port 3240.
             let listen = service.listen.get_or_insert_with(Default::default);
-            if listen.listen_port == 0 && !obj.contains_key("listen_port") {
+            if listen.listen_port == 0 {
                 listen.listen_port = 3240;
             }
         }

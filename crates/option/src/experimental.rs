@@ -169,6 +169,12 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
                 &["enabled", "inbounds", "outbounds", "users"],
                 "experimental.v2ray_api.stats",
             )?;
+            // option/experimental.go: []string, not badoption.Listable.
+            for key in ["inbounds", "outbounds", "users"] {
+                if let Some(v) = stats.get(key).filter(|v| !v.is_null() && !v.is_array()) {
+                    crate::record_type_error(key, "array of strings", v);
+                }
+            }
             stats_enabled = get_bool(stats, "enabled");
             stats_inbounds = get_str_list(stats, "inbounds");
             stats_outbounds = get_str_list(stats, "outbounds");

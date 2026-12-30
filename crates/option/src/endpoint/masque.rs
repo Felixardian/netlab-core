@@ -175,7 +175,7 @@ pub(crate) fn parse_masque_client(
         Ok(headers) => out.headers = headers,
         Err(e) => problems.push(e.to_string()),
     }
-    match parse_tls(obj, what) {
+    match parse_http_client_tls(obj, resolved_version, what) {
         Ok(tls) => out.tls = tls,
         Err(e) => problems.push(e.to_string()),
     }
