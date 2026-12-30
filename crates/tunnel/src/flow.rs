@@ -243,6 +243,7 @@ impl TunnelManager {
                     verdict.target = Some(target);
                     verdict.matched_rule = matched_rule;
                     verdict.dns_hijack_address = request.dns_hijack_address;
+                    verdict.hijack_dns = true;
                     Ok(verdict)
                 } else {
                     // TCP/ICMP hijack-dns: accept; the stream
@@ -252,6 +253,7 @@ impl TunnelManager {
                     verdict.target = Some(target);
                     verdict.matched_rule = matched_rule;
                     verdict.dns_hijack_address = request.dns_hijack_address;
+                    verdict.hijack_dns = true;
                     verdict.local_stack = request.network == "icmp"
                         && (request.local_address || request.dns_hijack_address);
                     Ok(verdict)

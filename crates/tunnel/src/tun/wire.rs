@@ -252,9 +252,8 @@ pub(crate) fn checksum_sum(a: &[u8], b: &[u8]) -> u16 {
 
 /// Validate one ingress packet before dispatch and trim it to
 /// its IP total/payload length (and UDP length). `None` drops
-/// the packet. Fragmented packets never reach here (counted
-/// and dropped by the caller), so transport checksums are
-/// always over a complete segment.
+/// the packet. Fragments are reassembled before reaching this
+/// point, so transport checksums cover a complete segment.
 pub(crate) fn validate_ingress_packet(
     mut packet: Vec<u8>,
     parsed: &netstack::stack::ParsedPacket,
@@ -321,25 +320,34 @@ pub(crate) fn validate_ingress_packet(
             } else {
                 false
             };
-            if checksum_ok {
-                packet.truncate(header_len + udp_len);
+            if checksum_ok && header_len + udp_len < packet.len() {
+                // Trim in-IP padding as well as link padding. Relays must
+                // not forward an IP length larger than the resulting buffer.
+                let len = header_len + udp_len;
+                packet.truncate(len);
+                if parsed.src.is_ipv4() {
+                    packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+                    packet[10..12].fill(0);
+                    let sum = packet_checksum(&packet[..header_len]);
+                    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+                } else {
+                    packet[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+                }
             }
             checksum_ok
         }
-        // Echo requests need the full 8-byte header
-        // (id/sequence) and code 0; other ICMP types keep the
-        // 4-byte minimum so e.g. Packet Too Big still reaches
-        // the stack for PMTU.
+        // Echo and error types both require the complete eight-byte
+        // header. Echo replies and requests must use code zero.
         PROTO_ICMPV4 => {
             parsed.src.is_ipv4()
-                && payload.len() >= 4
-                && (payload[0] != 8 || (payload.len() >= 8 && payload[1] == 0))
+                && payload.len() >= 8
+                && (!matches!(payload[0], 0 | 8) || payload[1] == 0)
                 && packet_checksum(payload) == 0
         }
         PROTO_ICMPV6 => {
             parsed.src.is_ipv6()
-                && payload.len() >= 4
-                && (payload[0] != 128 || (payload.len() >= 8 && payload[1] == 0))
+                && payload.len() >= 8
+                && (!matches!(payload[0], 128 | 129) || payload[1] == 0)
                 && transport_checksum_valid(parsed.src, parsed.dst, PROTO_ICMPV6, payload)
         }
         _ => true,
@@ -367,6 +375,7 @@ pub(crate) fn validate_ingress_packet(
 pub(crate) struct FragmentCache {
     pub(crate) sets: HashMap<FragKey, FragSet>,
     max_sets: usize,
+    pub(crate) expired: u64,
 }
 
 impl Default for FragmentCache {
@@ -401,6 +410,7 @@ impl FragmentCache {
         Self {
             sets: HashMap::new(),
             max_sets: max_sets.max(1),
+            expired: 0,
         }
     }
 
@@ -411,6 +421,7 @@ impl FragmentCache {
     /// their first fragment expire silently.
     pub(crate) fn sweep(&mut self) -> Vec<Vec<u8>> {
         let mut expired_first = Vec::new();
+        let before = self.sets.len();
         self.sets.retain(|_, set| {
             if set.created.elapsed() < FRAG_TIMEOUT {
                 true
@@ -421,20 +432,29 @@ impl FragmentCache {
                 false
             }
         });
+        self.expired += (before - self.sets.len()) as u64;
         expired_first
     }
 
-    /// Feed one fragmented packet; `Some(packet)` when the set
-    /// completes. `None` = held, overlap, or unsupported.
+    #[cfg(test)]
     pub(crate) fn push(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
-        let (key, header, offset, more, data) = parse_fragment(packet)?;
+        self.ingest(packet, |_| {}).ok().flatten()
+    }
+
+    /// Ok(None) holds a valid fragment, Err rejects a piece or set.
+    pub(crate) fn ingest(
+        &mut self,
+        packet: &[u8],
+        mut on_expiry: impl FnMut(Vec<u8>),
+    ) -> Result<Option<Vec<u8>>, ()> {
+        let (key, header, offset, more, data) = parse_fragment(packet).ok_or(())?;
         if data.is_empty() || offset + data.len() > 65535 {
-            return None;
+            return Err(());
         }
         // Non-final fragments carry a multiple of 8 bytes
         // (RFC 791 / RFC 8200 section 4.5).
         if more && data.len() % 8 != 0 {
-            return None;
+            return Err(());
         }
         // An expired set under this key must not merge
         // with a new datagram reusing the identification.
@@ -443,12 +463,17 @@ impl FragmentCache {
             .get(&key)
             .is_some_and(|set| set.created.elapsed() >= FRAG_TIMEOUT)
         {
-            self.sets.remove(&key);
+            if let Some(first) = self.sets.remove(&key).and_then(|set| set.first_fragment) {
+                on_expiry(first);
+            }
+            self.expired += 1;
         }
         if !self.sets.contains_key(&key) && self.sets.len() >= self.max_sets {
-            self.sweep();
+            for first in self.sweep() {
+                on_expiry(first);
+            }
             if self.sets.len() >= self.max_sets {
-                return None;
+                return Err(());
             }
         }
         let end = offset + data.len();
@@ -472,7 +497,7 @@ impl FragmentCache {
             match set.total {
                 Some(existing) if existing != end => {
                     self.sets.remove(&key);
-                    return None;
+                    return Err(());
                 }
                 _ => Some(end),
             }
@@ -485,7 +510,21 @@ impl FragmentCache {
                     .any(|(piece_offset, piece)| piece_offset + piece.len() > total)
         }) {
             self.sets.remove(&key);
-            return None;
+            return Err(());
+        }
+        // Overlap (including exact retransmit of a piece with
+        // different bytes) discards the set.
+        for (piece_offset, piece) in &set.pieces {
+            if offset < piece_offset + piece.len() && *piece_offset < offset + data.len() {
+                if *piece_offset == offset
+                    && piece.as_slice() == data
+                    && more == (set.total != Some(end))
+                {
+                    return Ok(None); // exact duplicate: keep waiting
+                }
+                self.sets.remove(&key);
+                return Err(());
+            }
         }
         if offset == 0 {
             set.header = header;
@@ -494,26 +533,17 @@ impl FragmentCache {
         if !more {
             set.total = Some(end);
         }
-        // Overlap (including exact retransmit of a piece with
-        // different bytes) discards the set.
-        for (piece_offset, piece) in &set.pieces {
-            if offset < piece_offset + piece.len() && *piece_offset < offset + data.len() {
-                if *piece_offset == offset && piece.as_slice() == data {
-                    return None; // exact duplicate: keep waiting
-                }
-                self.sets.remove(&key);
-                return None;
-            }
-        }
         set.bytes += data.len();
         if set.bytes > 65535 {
             self.sets.remove(&key);
-            return None;
+            return Err(());
         }
         set.pieces.push((offset, data.to_vec()));
-        let total = set.total?;
+        let Some(total) = set.total else {
+            return Ok(None);
+        };
         if set.bytes != total || set.header.is_empty() {
-            return None;
+            return Ok(None);
         }
         // Reassembly requires exact continuous coverage of
         // [0, total), not merely a matching byte sum, and the
@@ -528,12 +558,12 @@ impl FragmentCache {
         for (start, end) in ranges {
             if start != covered || end > total {
                 self.sets.remove(&key);
-                return None;
+                return Err(());
             }
             covered = end;
         }
         if covered != total {
-            return None;
+            return Err(());
         }
         let header_len = set.header.len();
         let length_fits = match key.0 {
@@ -542,9 +572,9 @@ impl FragmentCache {
         };
         if !length_fits {
             self.sets.remove(&key);
-            return None;
+            return Err(());
         }
-        let set = self.sets.remove(&key)?;
+        let set = self.sets.remove(&key).ok_or(())?;
         let mut payload = vec![0u8; total];
         for (piece_offset, piece) in &set.pieces {
             payload[*piece_offset..*piece_offset + piece.len()].copy_from_slice(piece);
@@ -572,7 +602,7 @@ impl FragmentCache {
             }
         }
         out.extend_from_slice(&payload);
-        Some(out)
+        Ok(Some(out))
     }
 }
 
@@ -586,7 +616,7 @@ pub(crate) fn parse_fragment(packet: &[u8]) -> Option<(FragKey, Vec<u8>, usize, 
                 return None;
             }
             let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-            if total < ihl || total > packet.len() {
+            if total < ihl || total > packet.len() || packet_checksum(&packet[..ihl]) != 0 {
                 return None;
             }
             let field = u16::from_be_bytes([packet[6], packet[7]]);
