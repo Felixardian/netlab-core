@@ -646,10 +646,24 @@ impl DnsRouter {
         // for its queued peers to make progress.
         let slot = Arc::new(Mutex::new(Some((dial, guard))));
         let weak = Arc::downgrade(&slot);
+        // A fixed 1.5s turn consumes the entire budget on short timeouts.
+        // Share the remaining CONNECT time with already queued callers.
+        // Never interrupt a lone proxy or a TLS handshake.
+        let remaining = self.ctx_remaining(ctx);
         let mut watch = runtime::spawn_scoped(async move {
-            // Avoid penalizing a lone slow proxy. With a waiting peer,
-            // one CONNECT gets a 1.5s head start before handing off.
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let peers = weak
+                .upgrade()
+                .and_then(|slot| {
+                    let state = slot.lock().unwrap();
+                    let (_, guard) = state.as_ref()?;
+                    Some(
+                        Arc::strong_count(tokio::sync::OwnedMutexGuard::mutex(guard))
+                            .saturating_sub(1),
+                    )
+                })
+                .unwrap_or(1);
+            let turn = (remaining / (peers.max(2) as u32)).min(Duration::from_millis(1500));
+            tokio::time::sleep(turn).await;
             loop {
                 let Some(slot) = weak.upgrade() else {
                     return;
