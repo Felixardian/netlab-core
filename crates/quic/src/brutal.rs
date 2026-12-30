@@ -5,8 +5,11 @@
 //! `window = rate * rtt / ack_rate`, ack_rate clamped to
 //! [0.8, 1.0], pacing rate = configured rate. Deviation: ACK
 //! rate is an EWMA of acked/(acked+lost) bytes rather than
-//! sing-quic's per-RTT sampling buckets; the window formula
-//! and clamps follow upstream.
+//! sing-quic's time buckets. Original window and clamps are
+//! unchanged for unpaced callers. Hy2 outbound uses
+//! a separate datagram clock and a two-BDP congestion window.
+
+mod pacing;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -28,6 +31,7 @@ pub struct BrutalConfig {
 
 #[derive(Clone)]
 struct Brutal {
+    socket_paced: bool,
     bps: u64,
     mtu: u16,
     rtt: Duration,
@@ -71,7 +75,14 @@ impl Brutal {
     fn window_bytes(&self) -> u64 {
         let rate_bytes = self.bps as f64 / 8.0;
         let window = rate_bytes * self.rtt.as_secs_f64() / self.ack_rate.clamp(0.8, 1.0);
-        (window as u64).max(self.mtu as u64 * 2)
+        if self.socket_paced {
+            // sing-quic hysteria/congestion/brutal.go keeps two BDPs.
+            // Quinn blocks at >= cwnd, so exactly two MTUs can stall on
+            // delayed ACKs. Allow one Quinn batch even for a tiny RTT.
+            ((window * 2.0) as u64).max(u64::from(self.mtu) * 11)
+        } else {
+            (window as u64).max(self.mtu as u64 * 2)
+        }
     }
 }
 
@@ -82,6 +93,7 @@ impl quinn::congestion::ControllerFactory for BrutalConfig {
         current_mtu: u16,
     ) -> Box<dyn quinn::congestion::Controller> {
         Box::new(Brutal {
+            socket_paced: false,
             bps: self.bps,
             mtu: current_mtu,
             // sing-quic starts from a 100ms RTT estimate until
@@ -160,20 +172,20 @@ impl quinn::congestion::Controller for Brutal {
     }
 }
 
-/// Per-connection Brutal switch for the hysteria2 server
-/// (sing-quic `hysteria2/server.go`): the congestion controller
-/// is fixed when quinn accepts the connection, but the rate is
-/// only known after the auth request carries the client's
-/// `Hysteria-CC-RX`. The server therefore installs
-/// `DynamicBrutalConfig` (fallback = BBR profile sender) with a
-/// fresh handle per accepted connection and calls
-/// `set_brutal` from the auth handler; from then on this
-/// connection's sender is Brutal at that rate, with
-/// `brutal_debug` logging through the inbound logger. Other
-/// connections keep their own handles (逐连接).
-#[derive(Clone, Default)]
+#[derive(Debug, Default, Clone, Copy)]
+struct Switch {
+    rate: Option<(u64, bool)>,
+    socket_paced: bool,
+}
+
+/// Per-connection Brutal switch for hysteria2 clients and servers
+/// (sing-quic `hysteria2/client.go` and `hysteria2/service.go`).
+/// Quinn fixes the factory before the HTTP/3 exchange. Install a
+/// fresh handle with a BBR fallback and switch only that connection
+/// after a successful auth with a negotiated rate.
+#[derive(Debug, Clone, Default)]
 pub struct DynamicBrutalHandle {
-    state: Arc<std::sync::Mutex<Option<(u64, bool)>>>,
+    state: Arc<std::sync::Mutex<Switch>>,
 }
 
 impl DynamicBrutalHandle {
@@ -184,11 +196,11 @@ impl DynamicBrutalHandle {
     /// Switch this connection to Brutal at `bps` bits/s;
     /// `debug` is the inbound `brutal_debug` flag.
     pub fn set_brutal(&self, bps: u64, debug: bool) {
-        *self.state.lock().unwrap() = Some((bps, debug));
+        self.state.lock().unwrap().rate = Some((bps, debug));
     }
 
     pub fn brutal_rate(&self) -> Option<(u64, bool)> {
-        *self.state.lock().unwrap()
+        self.state.lock().unwrap().rate
     }
 }
 
@@ -214,7 +226,8 @@ impl DynamicBrutal {
     /// Materialize/update the Brutal sender from the handle;
     /// returns true when Brutal is active.
     fn sync(&self) -> bool {
-        let Some((bps, debug)) = self.handle.brutal_rate() else {
+        let switch = *self.handle.state.lock().unwrap();
+        let Some((bps, debug)) = switch.rate else {
             return false;
         };
         let mut slot = self.brutal.lock().unwrap();
@@ -225,6 +238,7 @@ impl DynamicBrutal {
             }
             None => {
                 *slot = Some(Brutal {
+                    socket_paced: switch.socket_paced,
                     bps,
                     mtu: self.mtu,
                     rtt: Duration::from_millis(100),
@@ -381,6 +395,7 @@ mod tests {
     fn brutal_window_formula() {
         // 100 Mbps, 100ms RTT, ack_rate 1.0 -> 1.25 MB window.
         let brutal = Brutal {
+            socket_paced: false,
             bps: 100_000_000,
             mtu: 1200,
             rtt: Duration::from_millis(100),
@@ -406,6 +421,13 @@ mod tests {
             ..brutal
         };
         assert_eq!(tiny.window_bytes(), 2400);
+        let mut paced = tiny;
+        paced.socket_paced = true;
+        assert_eq!(paced.window_bytes(), 11 * 1200);
+        paced.rtt = Duration::from_millis(100);
+        paced.bps = 100_000_000;
+        paced.ack_rate = 1.0;
+        assert_eq!(paced.window_bytes(), 2_500_000);
     }
 
     #[test]

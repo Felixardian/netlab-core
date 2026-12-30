@@ -597,6 +597,10 @@ async fn make_endpoint(
             (random_port_offset()) % p.server_ports.len(),
         ))
     };
+    let socket = match &p.hy2_upload {
+        Some(upload) => upload.handle.pace_socket(socket),
+        None => socket,
+    };
     Ok(quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,

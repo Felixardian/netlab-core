@@ -168,6 +168,10 @@ pub(super) async fn hysteria2_conn(
             } else {
                 base
             };
+        let socket = match &dial.hy2_upload {
+            Some(upload) => upload.handle.pace_socket(socket),
+            None => socket,
+        };
         let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
