@@ -308,6 +308,29 @@ impl Conn {
         false
     }
 
+    fn can_combine_ack(&self) -> bool {
+        let cap = (self.receive_capacity as usize / 4)
+            .min(128 * 1024)
+            .min(if self.mss < 1024 {
+                64 * self.mss
+            } else {
+                usize::MAX
+            });
+        self.ack_pending >= ack_threshold(self)
+            && self.ack_pending < cap
+            && self.rcv_nxt - self.ack_pending as i64 >= ACK_RAMP_BYTES
+            && self.ws_enabled
+            && self.advertised_window() > self.receive_capacity / 2
+            && (self.rx_ready_len < self.ack_pending || self.ack_pending >= 32 * 1024)
+            && self.rx_ooo.is_empty()
+            && self.state == TcpState::Established
+            && !self.force_ack
+            && !self.ece_pending
+            && self.peer_fin.is_none()
+            && !self.fin_queued
+            && self.tx.is_empty()
+    }
+
     fn append_contiguous(&mut self, packet: Cow<'_, [u8]>, data: std::ops::Range<usize>) {
         let len = data.len();
         if len > 0 {
@@ -2574,25 +2597,15 @@ impl TcpEngine {
                     continue;
                 }
             }
-            // Only an in-order upload with ample credit can use a ready
-            // batch after forward progress. Leave both the timer and credit armed. An empty
-            // queue, a tick boundary or a quarter window ends the run.
+            // Never hold back a small blocked upload. With a large
+            // continuous train, permit a further ready turn even if
+            // earlier packets are still with the bridge. Stop at one
+            // frame batch for small MSS, and before exhausting the
+            // receive window. Leave the earliest deadline armed.
             let combine = queued
                 && self.burst_acks
                 && conn.ack_deadline_ms == Some(now_ms)
-                && conn.ack_pending >= ack_threshold(conn)
-                && conn.ack_pending < (conn.receive_capacity / 4).min(256 * 1024) as usize
-                && conn.rcv_nxt - conn.ack_pending as i64 >= ACK_RAMP_BYTES
-                && conn.ws_enabled
-                && conn.advertised_window() > conn.receive_capacity / 2
-                && conn.rx_ready_len < conn.ack_pending
-                && conn.rx_ooo.is_empty()
-                && conn.state == TcpState::Established
-                && !conn.force_ack
-                && !conn.ece_pending
-                && conn.peer_fin.is_none()
-                && !conn.fin_queued
-                && conn.tx.is_empty();
+                && conn.can_combine_ack();
             // Delayed ACK. When data is queued, defer to
             // the emit at the end of this poll pass so the
             // segment piggybacks the ACK instead of a pure
@@ -3099,6 +3112,33 @@ mod tests {
         let ack = client_packet(1006, isn + 1 + 2896, FLAG_ACK, 65535, &[], &[], 0);
         e.input(&ack, 70);
         assert!(e.cwnd_bytes(id) > before, "slow start growth");
+    }
+
+    #[test]
+    fn tun_coalescing_respects_window_pressure_and_segment_budget() {
+        let (mut e, id, _) = tun_established();
+        let c = e.conns.get_mut(&id).unwrap();
+        c.receive_capacity = 1 << 20;
+        c.rcv_nxt = 1 << 20;
+        c.published_edge = 2 << 20;
+        c.ack_pending = 32768;
+        c.rx_ready_len = 65536;
+        assert!(c.can_combine_ack());
+        c.mss = 512;
+        assert!(!c.can_combine_ack());
+        c.mss = 1460;
+        c.ack_pending = 128 * 1024;
+        assert!(!c.can_combine_ack());
+        c.ack_pending = 32768;
+        c.published_edge = c.rcv_nxt + (1 << 19);
+        assert!(!c.can_combine_ack());
+        c.published_edge += 1;
+        assert!(c.can_combine_ack());
+        c.ece_pending = true;
+        assert!(!c.can_combine_ack());
+        c.ece_pending = false;
+        c.force_ack = true;
+        assert!(!c.can_combine_ack());
     }
 
     #[test]
