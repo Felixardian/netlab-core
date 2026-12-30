@@ -243,6 +243,9 @@ pub struct TcpEngine {
     params: ProfileParams,
     conns: HashMap<ConnId, Conn>,
     index: HashMap<FlowKey, ConnId>,
+    // A run of packets from one flow needs only a tuple comparison.
+    // The index remains authoritative on every miss.
+    last_tun_flow: Option<(FlowKey, ConnId)>,
     next_id: ConnId,
     isn_counter: u64,
     ip_id: std::cell::Cell<u16>,
@@ -325,6 +328,7 @@ impl TcpEngine {
             params,
             conns: HashMap::new(),
             index: HashMap::new(),
+            last_tun_flow: None,
             next_id: 1,
             isn_counter: 0x9e3779b97f4a7c15,
             ip_id: std::cell::Cell::new(1),
@@ -598,6 +602,7 @@ impl TcpEngine {
             delivered_bytes: 0,
             delivered_stamp_ms: now_ms,
         };
+        self.last_tun_flow = None;
         self.index.insert(key, id);
         self.conns.insert(id, conn);
         self.stats.flows_created += 1;
@@ -606,6 +611,7 @@ impl TcpEngine {
 
     fn remove_conn(&mut self, id: ConnId) {
         if let Some(conn) = self.conns.remove(&id) {
+            self.last_tun_flow = None;
             self.index.remove(&conn.key);
         }
     }
@@ -1075,7 +1081,15 @@ impl TcpEngine {
 
     fn dispatch_segment(&mut self, packet: Cow<'_, [u8]>, seg: Segment, now_ms: u64) {
         let key = (seg.src, seg.dst);
-        let Some(&id) = self.index.get(&key) else {
+        let id = match self.last_tun_flow {
+            Some((last, id)) if last == key => Some(id),
+            _ => self.index.get(&key).copied().inspect(|&id| {
+                if self.burst_acks {
+                    self.last_tun_flow = Some((key, id));
+                }
+            }),
+        };
+        let Some(id) = id else {
             if seg.flags & FLAG_RST != 0 {
                 return;
             }
@@ -3165,6 +3179,28 @@ mod tests {
         assert_eq!(&*third[0], &[2; 500]);
         assert_eq!(e.read(id, 2000, 24), vec![2; 960]);
         assert_eq!(e.read_ready_len(id), 0);
+    }
+
+    #[test]
+    fn tun_flow_hint_is_invalidated_before_tuple_reuse() {
+        let (mut e, id, isn) = tun_established();
+        let old = client_packet(1001, isn.wrapping_add(1), FLAG_ACK, 65535, &[], b"x", 0);
+        e.input(&old, 20);
+        assert_eq!(e.last_tun_flow.unwrap().1, id);
+        e.forget(id);
+        assert!(e.last_tun_flow.is_none());
+        e.input(&old, 21);
+        assert_ne!(
+            parse_segment(&e.take_output()[0]).unwrap().flags & FLAG_RST,
+            0
+        );
+        let (mut e, next, isn) = establish(e);
+        assert_ne!(next, id);
+        e.input(
+            &client_packet(1001, isn.wrapping_add(1), FLAG_ACK, 65535, &[], b"new", 0),
+            22,
+        );
+        assert_eq!(e.read(next, 3, 23), b"new");
     }
 
     #[test]
