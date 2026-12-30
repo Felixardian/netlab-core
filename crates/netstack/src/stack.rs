@@ -152,8 +152,10 @@ mod word_sum_tests {
                 for len in (0..=257).chain([511, 512, 1459, 1460, 8192, 65534, 65535, 65536]) {
                     let input = &bytes[start..start + len];
                     let reference = input
-                        .chunks_exact(2)
-                        .map(|x| u32::from(u16::from_be_bytes([x[0], x[1]])))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|x| u32::from(u16::from_be_bytes(*x)))
                         .sum();
                     assert_eq!(
                         fold(super::ip_word_sum(input)),
