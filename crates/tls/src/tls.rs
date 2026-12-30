@@ -77,8 +77,8 @@ use tokio::io::ReadBuf;
 pub(crate) use crate::client::p521_secret;
 pub use crate::client::{
     below_tls12_requested, client_cert, tls_backend_capabilities, tls_client_config,
-    tls_handshake_raw, tls_wrap, tls_wrap_alpn, tls_wrap_exporter, tls_wrap_peer_certificate,
-    unsupported_tls_version_error, TlsBackendCapability,
+    tls_handshake_raw, tls_tcp_client_config, tls_wrap, tls_wrap_alpn, tls_wrap_exporter,
+    tls_wrap_peer_certificate, unsupported_tls_version_error, TlsBackendCapability,
 };
 #[cfg(test)]
 pub(crate) use crate::client::{curve_kx_groups, rustls_cipher_suites, SECP521R1};

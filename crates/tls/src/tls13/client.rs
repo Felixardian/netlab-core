@@ -240,11 +240,9 @@ pub(crate) async fn dial_tls13_inner(
         return Err(msg("reality: fingerprint has no X25519 key share"));
     }
     let mut shares: Vec<KeyShare> = Vec::new();
-    // REALITY: one X25519 keypair across standalone +
-    // hybrid shares and the auth ECDH. A parrot with
-    // reuse_hybrid_classical (firefox_148) shares the key
-    // the same way, per upstream.
-    let reality_x25519 = if reality.is_some() || shape.reuse_hybrid_classical {
+    // uTLS ApplyPreset reuses the classical component only when the
+    // template requests it (Firefox 148). REALITY does not override it.
+    let shared_x25519 = if shape.reuse_hybrid_classical {
         let mut secret = [0u8; 32];
         secret.copy_from_slice(&rand_bytes(32));
         Some(secret)
@@ -252,7 +250,7 @@ pub(crate) async fn dial_tls13_inner(
         None
     };
     for group in &share_groups {
-        shares.push(gen_key_share_with_x25519(*group, reality_x25519)?);
+        shares.push(gen_key_share_with_x25519(*group, shared_x25519)?);
     }
 
     let mut session_id_arr = [0u8; 32];
@@ -317,8 +315,8 @@ pub(crate) async fn dial_tls13_inner(
         let now = runtime::unix_now_secs() as u32;
         plain[4..8].copy_from_slice(&now.to_be_bytes());
         plain[8..8 + short_id.len()].copy_from_slice(&short_id);
-        // If the profile carries both shares, they share one X25519
-        // key so either server authentication choice matches.
+        // reF1nd uses KeyShareKeys.Ecdhe, the standalone X25519 share.
+        // Use the hybrid component only for a profile with no standalone X.
         let secret = shares
             .iter()
             .find(|s| s.group == 29)
@@ -477,14 +475,19 @@ pub(crate) async fn dial_tls13_inner(
             }
         }
         if group != 0 {
-            let new_share = gen_key_share_with_x25519(
-                group,
-                if matches!(group, 29 | 4588) {
-                    reality_x25519
-                } else {
-                    None
-                },
-            )?;
+            // A cookie retry can reselect the original auth share. Preserve
+            // that share's classical component without coupling X and H.
+            let retry_x25519 = if reality_auth_key.is_some() && matches!(group, 29 | 4588) {
+                shares
+                    .iter()
+                    .find(|s| s.group == group)
+                    .and_then(KeyShare::x25519_secret)
+                    .map(|key| key.to_bytes())
+                    .or(shared_x25519)
+            } else {
+                shared_x25519
+            };
+            let new_share = gen_key_share_with_x25519(group, retry_x25519)?;
             let mut next = vec![new_share];
             if reality_auth_key.is_some() && !matches!(group, 29 | 4588) {
                 // Retain the x25519 share for REALITY auth;

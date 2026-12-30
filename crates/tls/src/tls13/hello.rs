@@ -88,7 +88,38 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
-    #[cfg(test)]
+    /// Fixed REALITY presets bypass the ordinary utlsALPNWrapper. Generated
+    /// profiles take NextProtos when the generator selected an ALPN slot.
+    pub(crate) fn effective_alpn<'a>(&'a self, tls: &'a TlsOptions) -> &'a [String] {
+        let generated = tls
+            .utls
+            .as_ref()
+            .is_some_and(|u| u.enabled && u.fingerprint == "randomized");
+        if !self.has_ext(16) || (generated && self.default_alpn.is_empty()) {
+            return &[];
+        }
+        let reality = tls.reality.as_ref().is_some_and(|r| r.enabled);
+        if tls.alpn.is_empty() || (reality && !generated) {
+            &self.default_alpn
+        } else {
+            &tls.alpn
+        }
+    }
+
+    // Only the ordinary wrapper filters the preset's ALPS protocols,
+    // and only when NextProtos is nonempty. REALITY keeps both codepoints.
+    fn effective_alps(&self, tls: &TlsOptions) -> Vec<String> {
+        let Some((_, protocols)) = &self.alps else {
+            return Vec::new();
+        };
+        let filter = !tls.alpn.is_empty() && !tls.reality.as_ref().is_some_and(|r| r.enabled);
+        protocols
+            .iter()
+            .filter(|p| !filter || tls.alpn.contains(p))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn has_ext(&self, type_id: u16) -> bool {
         self.extensions
             .iter()
@@ -416,8 +447,7 @@ pub(crate) fn randomized_shape() -> &'static Shape {
             sigalgs: vec![0x0403, 0x0401, 0x0503, 0x0501, 0x0601, 0x0804],
             ec_point_formats: vec![0],
             psk_modes: vec![1],
-            // Keep an ALPN slot for an explicit list even if this
-            // process has drawn the no-ALPN default.
+            // The encoder suppresses this slot on a no-ALPN draw.
             extensions: exts(&[0, 35, 13, 11, 10, 16, 21, 51, 45, 43]),
             ..Default::default()
         };
@@ -655,13 +685,8 @@ pub(crate) fn gen_key_share(group: u16) -> Result<KeyShare, CoreError> {
     gen_key_share_with_x25519(group, None)
 }
 
-/// `x25519_secret`: reuse one X25519 keypair for the standalone
-/// share and the X25519MLKEM768 hybrid half (clash-rs rustls
-/// fork RealityHybridKeyExchange principle): whichever share a
-/// REALITY server authenticates on, it derives the same auth
-/// key. meow-rs/uTLS keep the two apart and authenticate on the
-/// standalone share; unifying is compatible with both server
-/// behaviours.
+/// Supply classical material only for an explicit template reuse marker
+/// or to preserve the same share on a cookie retry.
 pub(crate) fn gen_key_share_with_x25519(
     group: u16,
     x25519_secret: Option<[u8; 32]>,
@@ -803,8 +828,6 @@ impl KeyShare {
     pub(crate) fn x25519_secret(&self) -> Option<&x25519_dalek::StaticSecret> {
         match &self.private {
             SharePrivate::X25519(secret) => Some(secret),
-            // Hybrid half: same key as the standalone share
-            // under REALITY (gen_key_share_with_x25519).
             SharePrivate::X25519MlKem768 { x25519, .. } => Some(x25519),
             _ => None,
         }
@@ -854,7 +877,8 @@ impl Grease {
 
 pub(crate) struct HelloContext<'a> {
     pub(crate) server_name: Option<String>,
-    pub(crate) alpn: Vec<String>,
+    pub(crate) alpn: &'a [String],
+    pub(crate) alps: Vec<String>,
     pub(crate) shape: &'a Shape,
     pub(crate) shares: &'a [KeyShare],
     pub(crate) grease: Grease,
@@ -913,7 +937,7 @@ pub(crate) fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u
             if ctx.alpn.is_empty() {
                 return None;
             }
-            Some(protocol_list(&ctx.alpn))
+            Some(protocol_list(ctx.alpn))
         }
         18 => Some(Vec::new()), // SCT
         23 => Some(Vec::new()), // extended_master_secret
@@ -987,17 +1011,7 @@ pub(crate) fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u
             Some(data)
         }
         13172 => Some(Vec::new()), // next_protocol_negotiation (fake, as upstream)
-        17513 | 17613 => {
-            // utlsALPNWrapper intersects both ALPS codepoints with the
-            // offered ALPN list, dropping the extension if nothing remains.
-            let (_, protocols) = shape.alps.as_ref()?;
-            let offered: Vec<_> = protocols
-                .iter()
-                .filter(|p| ctx.alpn.contains(p))
-                .cloned()
-                .collect();
-            (!offered.is_empty()).then(|| protocol_list(&offered))
-        }
+        17513 | 17613 => (!ctx.alps.is_empty()).then(|| protocol_list(&ctx.alps)),
         30031 | 30032 => Some(Vec::new()), // channel_id (fake, as upstream)
         65037 => {
             // GREASE ECH (draft-ietf-tls-esni): outer hello,
@@ -1063,15 +1077,11 @@ pub(crate) fn build_client_hello_hrr(
         None => random.copy_from_slice(&rand_bytes(32)),
     }
     let server_name = crate::tls_dispatch::client_sni(tls, server);
-    let alpn = if tls.alpn.is_empty() {
-        shape.default_alpn.clone()
-    } else {
-        tls.alpn.clone()
-    };
     let grease = Grease::new();
     let ctx = HelloContext {
         server_name,
-        alpn,
+        alpn: shape.effective_alpn(tls),
+        alps: shape.effective_alps(tls),
         shape,
         shares,
         grease,

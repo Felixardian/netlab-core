@@ -625,6 +625,73 @@ fn tls_with_fingerprint(fingerprint: &str, reality: bool) -> TlsOptions {
 }
 
 #[test]
+fn batch111_catalogue_classical_reuse() {
+    let mut dual = Vec::new();
+    for parrot in common::utls_catalog::PARROTS {
+        let shape = parrot_shape(parrot);
+        let both = shape.key_shares.contains(&4588) && shape.key_shares.contains(&29);
+        if both {
+            dual.push(parrot.name);
+        }
+        assert_eq!(
+            shape.reuse_hybrid_classical,
+            parrot.name == "firefox_148",
+            "{}",
+            parrot.name
+        );
+    }
+    assert_eq!(
+        dual,
+        [
+            "chrome_131",
+            "chrome_133",
+            "chrome_155",
+            "firefox_148",
+            "safari_26_3"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn batch111_dual_shares_follow_profile() {
+    use crate::tls13::{dial_tls13, parse_client_hello, read_record, HANDSHAKE};
+    let mut mismatches = Vec::new();
+    for (profile, reuse) in [("safari", false), ("chrome", false), ("firefox", true)] {
+        for reality in [false, true] {
+            let mut tls = tls_with_fingerprint(profile, reality);
+            if let Some(options) = &mut tls.reality {
+                options.public_key = common::base64_encode(&[7; 32])
+                    .trim_end_matches('=')
+                    .to_owned();
+            }
+            let shape = select_shape(&tls, false);
+            assert_eq!(shape.reuse_hybrid_classical, reuse, "{profile} catalogue");
+            for _ in 0..2 {
+                let (client, server) = tokio::io::duplex(65536);
+                let mut server: common::BoxStream = Box::pin(server);
+                let dial = dial_tls13(Box::pin(client), &tls, "cover.test", &[], None);
+                tokio::pin!(dial);
+                let (kind, hello) = tokio::select! {
+                    result=read_record(&mut server)=>result.unwrap(),
+                    _=&mut dial=>panic!("client ended before the first flight"),
+                };
+                assert_eq!(kind, HANDSHAKE);
+                let info = parse_client_hello(&hello).unwrap();
+                let find = |g| &info.key_shares.iter().find(|(id, _)| *id == g).unwrap().1;
+                let (x, h) = (find(29), find(4588));
+                assert_eq!((x.len(), h.len()), (32, 1216));
+                let same = x[..] == h[1184..];
+                eprintln!("{profile} reality={reality} H/X reuse={same} expected={reuse}");
+                if same != reuse {
+                    mismatches.push((profile, reality, same));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "H/X reuse mismatch: {mismatches:?}");
+}
+
+#[test]
 fn vision_without_reality_keeps_legacy_shapes() {
     for fingerprint in [
         "chrome",
@@ -818,11 +885,19 @@ fn batch100_alps_follows_user_alpn_on_both_codepoints() {
                 let (hello, _) =
                     build_client_hello(&tls, "inside.test", &shape, &shares, &Default::default());
                 let parsed = parse_hello(&hello);
-                assert_eq!(protocol_list(parsed.ext(16).unwrap()), [proto]);
-                assert_eq!(
-                    parsed.ext(code).map(protocol_list),
-                    (proto == "h2").then(|| vec![proto.to_owned()])
-                );
+                if reality {
+                    // REALITY builds a UConn directly, bypassing utlsALPNWrapper.
+                    assert_eq!(protocol_list(parsed.ext(16).unwrap()), ["h2", "http/1.1"]);
+                    assert_eq!(protocol_list(parsed.ext(code).unwrap()), ["h2"]);
+                } else {
+                    assert_eq!(protocol_list(parsed.ext(16).unwrap()), [proto]);
+                    assert_eq!(
+                        parsed.ext(code).map(protocol_list),
+                        (proto == "h2").then(|| vec![proto.to_owned()])
+                    );
+                }
+                let other = if code == 17513 { 17613 } else { 17513 };
+                assert!(parsed.ext(other).is_none());
             }
         }
     }
@@ -861,5 +936,110 @@ fn batch100_padding_and_selected_group_retry() {
             assert_eq!(retry.len(), 512);
             assert!(!parsed.ext(21).unwrap().is_empty());
         }
+    }
+}
+
+#[test]
+fn batch111_protocols_match_wire_and_validation() {
+    use crate::tls_dispatch::{resolve, ResolveContext};
+    for (name, code) in [
+        ("chrome", Some(17613)),
+        ("qq", Some(17513)),
+        ("safari", None),
+        ("firefox", None),
+    ] {
+        for reality in [false, true] {
+            for configured in [
+                &[][..],
+                &["http/1.1"],
+                &["h2"],
+                &["lab", "http/1.1"],
+                &["http/1.1", "h2"],
+            ] {
+                let mut tls = tls_with_fingerprint(name, reality);
+                if let Some(options) = &mut tls.reality {
+                    options.public_key = common::base64_encode(&[7; 32])
+                        .trim_end_matches('=')
+                        .to_owned();
+                }
+                tls.alpn = configured.iter().map(|p| p.to_string()).collect();
+                let expected = if reality || configured.is_empty() {
+                    &["h2", "http/1.1"][..]
+                } else {
+                    configured
+                };
+                let shape = select_shape(&tls, false);
+                let shares: Vec<_> = shape
+                    .share_groups()
+                    .into_iter()
+                    .map(|g| gen_key_share(g).unwrap())
+                    .collect();
+                let (hello, _) = build_client_hello(&tls, "cover.test", &shape, &shares, &[0; 32]);
+                let wire = parse_hello(&hello);
+                assert_eq!(
+                    protocol_list(wire.ext(16).unwrap()),
+                    expected,
+                    "{name} reality={reality} config={configured:?}"
+                );
+                for ext in [17513, 17613] {
+                    let has_h2 = Some(ext) == code && expected.contains(&"h2");
+                    assert_eq!(
+                        wire.ext(ext).map(protocol_list),
+                        has_h2.then(|| vec!["h2".to_owned()])
+                    );
+                }
+                for vision in [false, true] {
+                    if vision && !reality {
+                        continue;
+                    }
+                    let resolved =
+                        resolve(&tls, "cover.test", &ResolveContext::tcp(vision)).unwrap();
+                    assert_eq!(
+                        resolved.alpn, expected,
+                        "resolver {name} reality={reality} vision={vision}"
+                    );
+                    use crate::tls_dispatch::{NegotiatedTls, TlsVersion, VerificationOutcome};
+                    for protocol in ["h2", "http/1.1", "lab", "not-offered"] {
+                        let negotiated = NegotiatedTls {
+                            version: TlsVersion::V13,
+                            cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                            alpn: Some(protocol.into()),
+                            verification: if reality {
+                                VerificationOutcome::RealityVerified
+                            } else {
+                                VerificationOutcome::Verified
+                            },
+                        };
+                        assert_eq!(
+                            resolved.validate_handshake_result(&negotiated).is_ok(),
+                            expected.contains(&protocol)
+                        );
+                    }
+                }
+                eprintln!(
+                    "{name} reality={reality} config={configured:?} offer={expected:?} ALPS={:?}",
+                    code.filter(|_| expected.contains(&"h2"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn batch111_protocol_slots_and_generated_profiles() {
+    for reality in [false, true] {
+        let mut tls = tls_with_fingerprint("randomized", reality);
+        tls.alpn = vec!["http/1.1".into()];
+        let mut shape = select_shape(&tls_with_fingerprint("chrome", false), false);
+        assert_eq!(shape.effective_alpn(&tls), ["http/1.1"]);
+        let (hello, _) = build_client_hello(&tls, "cover.test", &shape, &[], &[0; 32]);
+        let wire = parse_hello(&hello);
+        assert_eq!(wire.ext(17613).is_some(), reality);
+        shape.default_alpn.clear();
+        shape.alps = None;
+        assert!(shape.effective_alpn(&tls).is_empty());
+        tls.utls.as_mut().unwrap().fingerprint = "chrome".into();
+        shape.extensions.retain(|e| e.type_id() != Some(16));
+        assert!(shape.effective_alpn(&tls).is_empty());
     }
 }
