@@ -223,11 +223,8 @@ async fn read_socks5_request(
     stream.read_exact(&mut methods).await?;
     let mut auth_user: Option<String> = None;
     if users.is_empty() {
-        // D-13: only select no-auth when the client offered it.
-        if !methods.contains(&0x00) {
-            stream.write_all(&[0x05, 0xFF]).await?;
-            return Err(msg("socks5 inbound: no acceptable auth method"));
-        }
+        // sing/protocol/socks/handshake.go selects 0 unconditionally
+        // when the listener has no authenticator.
         stream.write_all(&[0x05, 0x00]).await?;
     } else {
         if !methods.contains(&0x02) {
@@ -235,12 +232,10 @@ async fn read_socks5_request(
             return Err(msg("socks5 inbound: auth required"));
         }
         stream.write_all(&[0x05, 0x02]).await?;
-        let mut auth_head = [0u8; 2];
-        stream.read_exact(&mut auth_head).await?;
-        if auth_head[0] != 0x01 {
+        if stream.read_u8().await? != 0x01 {
             return Err(msg("socks5 inbound: bad auth version"));
         }
-        let mut user = vec![0u8; auth_head[1] as usize];
+        let mut user = vec![0u8; stream.read_u8().await? as usize];
         stream.read_exact(&mut user).await?;
         let mut plen = [0u8; 1];
         stream.read_exact(&mut plen).await?;
@@ -257,21 +252,14 @@ async fn read_socks5_request(
         };
         auth_user = (!matched.username.is_empty()).then(|| matched.username.clone());
     }
-    let mut req = [0u8; 4];
-    stream.read_exact(&mut req).await?;
-    // sing/socks5.ReadRequest consumes RSV without inspecting it.
-    // Match UDP ASSOCIATE while keeping the existing CONNECT checks.
-    if req[0] != 0x05 || (req[1] != 0x03 && req[2] != 0x00) {
-        return Err(msg("socks5 inbound: bad request version/reserved"));
+    // ReadRequest validates the version immediately and consumes the
+    // entire address (including port) before dispatching the command.
+    if stream.read_u8().await? != 5 {
+        return Err(msg("socks5 inbound: bad request version"));
     }
-    if req[1] != 0x01 && req[1] != 0x03 {
-        stream
-            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        return Err(msg("socks5 inbound: only CONNECT/UDP ASSOCIATE supported"));
-    }
-    let command = req[1];
-    let host = match req[3] {
+    let command = stream.read_u8().await?;
+    let _reserved = stream.read_u8().await?;
+    let host = match stream.read_u8().await? {
         0x01 => {
             let mut ip = [0u8; 4];
             stream.read_exact(&mut ip).await?;
@@ -293,6 +281,10 @@ async fn read_socks5_request(
     };
     let mut port = [0u8; 2];
     stream.read_exact(&mut port).await?;
+    if !matches!(command, 1 | 3) {
+        stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        return Err(msg("socks5 inbound: only CONNECT/UDP ASSOCIATE supported"));
+    }
     Ok((command, host, port, auth_user))
 }
 

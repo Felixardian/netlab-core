@@ -176,3 +176,20 @@ async fn socks4_boundaries_and_early_failure() {
         [0, 91, 0, 0]
     );
 }
+
+#[tokio::test]
+async fn socks5_method_and_request_order() {
+    let (_engine, addr) = start("").await;
+    for greeting in [vec![5, 0], vec![5, 1, 1], vec![5, 1, 2], vec![5, 1, 128]] {
+        let req = [greeting, vec![5, 1, 77, 1, 127, 0, 0, 1, 0, 7]].concat();
+        assert_eq!(
+            exchange(addr, &req, false).await,
+            [5, 0, 5, 2, 0, 1, 0, 0, 0, 0, 0, 0]
+        );
+    }
+    assert_eq!(exchange(addr, &[5, 1, 0, 5, 2, 0, 9], true).await, [5, 0]);
+    assert_eq!(
+        exchange(addr, &[5, 1, 0, 5, 2, 0, 1, 127, 0, 0, 1, 0, 7], true).await,
+        [5, 0, 5, 7, 0, 1, 0, 0, 0, 0, 0, 0]
+    );
+}
