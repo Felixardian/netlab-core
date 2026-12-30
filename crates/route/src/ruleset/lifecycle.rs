@@ -396,19 +396,17 @@ impl RouteManager {
         let url = url.replace("{tag}", tag);
         let url_hash = common::sha256_hash(url.as_bytes());
         let mut seeded = false;
-        let saved = self.host().cache_load_rule_set(tag).filter(|saved| {
-            if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
-                self.log_tagged(
-                    common::LogLevel::Info,
-                    "router",
-                    "cached rule-set was downloaded from another URL, will refetch",
-                );
-                false
-            } else {
-                true
-            }
-        });
-        if let Some(path) = path.as_ref().map(|p| p.replace("{tag}", tag)) {
+        let saved = self.host().cache_load_rule_set(tag);
+        let changed_url = saved
+            .as_ref()
+            .is_some_and(|record| !record.url_hash.is_empty() && record.url_hash != url_hash);
+        if changed_url {
+            self.log_tagged(
+                common::LogLevel::Info,
+                "router",
+                "cached rule-set was downloaded from another URL, will refetch",
+            );
+        } else if let Some(path) = path.as_ref().map(|p| p.replace("{tag}", tag)) {
             if let Ok(content) = self.read_rule_set_file_counted(&path) {
                 let valid = match &saved {
                     Some(saved) => common::md5_hash(&content) == saved.hash,

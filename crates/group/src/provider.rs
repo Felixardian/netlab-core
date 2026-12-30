@@ -157,6 +157,9 @@ impl GroupManager {
     /// afterwards installs a fresh generation.
     pub fn close_providers(&self) {
         self.providers_cancel_token().cancel();
+        // A simple Close before Started is not a failed startup. Leave
+        // the candidate on disk for the next full engine generation.
+        self.promotions.lock().unwrap().clear();
         self.providers_started.store(false, Ordering::SeqCst);
         self.providers_initial_loaded.store(false, Ordering::SeqCst);
     }

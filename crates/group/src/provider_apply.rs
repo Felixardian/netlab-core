@@ -31,6 +31,41 @@ use crate::provider::{ProviderCancel, ProviderState};
 #[allow(unused_imports)]
 use http_client::parse_subscription_info;
 
+// reF1nd adapter/provider/update.go: a stateful node cannot hot-replace
+// another endpoint using the same state directory. Keep this typed so a
+// parse error containing the same text never becomes a pending update.
+#[derive(Debug)]
+pub(crate) struct RestartRequired;
+impl std::fmt::Display for RestartRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "restart is required to replace a tailscale endpoint using the same state_directory",
+        )
+    }
+}
+impl std::error::Error for RestartRequired {}
+
+fn state_path(dir: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(if dir.is_empty() { "tailscale" } else { dir });
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut result = std::path::PathBuf::new();
+    for part in absolute.components() {
+        if part == std::path::Component::ParentDir {
+            result.pop();
+        } else {
+            result.push(part);
+        }
+    }
+    result.canonicalize().unwrap_or(result)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ApplyMode {
+    Normal,
+    Pending,
+    Refresh,
+}
+
 impl GroupManager {
     /// Name and install a provider's nodes per node
     /// (adapter/provider/update.go UpdateNodes +
@@ -56,6 +91,7 @@ impl GroupManager {
         nodes: Vec<Outbound>,
         endpoints: Vec<Endpoint>,
         failed: Vec<FailedSubscriptionNode>,
+        mode: ApplyMode,
     ) -> Result<Vec<String>, CoreError> {
         let host = self.host();
         let resolve = |raw: &str, index: usize, endpoint: bool, seen: &mut HashSet<String>| {
@@ -123,6 +159,16 @@ impl GroupManager {
             .into_iter()
             .map(|node| host.prepare_outbound(node))
             .collect();
+        let mut stateful = HashMap::new();
+        for endpoint in &named_endpoints {
+            if let common::EndpointKind::Tailscale(options) = &endpoint.kind {
+                let dir = state_path(&options.state_directory);
+                if stateful.values().any(|seen| seen == &dir) {
+                    return Err(msg("duplicate tailscale state_directory"));
+                }
+                stateful.insert(endpoint.tag.clone(), dir);
+            }
+        }
         let prepared_ep: Vec<PreparedDynamicNode> = named_endpoints
             .into_iter()
             .map(|endpoint| host.prepare_endpoint(endpoint))
@@ -201,6 +247,34 @@ impl GroupManager {
         // validation reject (no reference update, as
         // before) from an applied update with aggregated
         // per-node errors (reference update still runs).
+        // Snapshot effective members before the registry changes. Never
+        // acquire the dynamic registry recursively while applying nodes.
+        let affected: Vec<_> = self
+            .provider_selectors
+            .iter()
+            .filter_map(|tag| {
+                let OutboundKind::Selector {
+                    group,
+                    default,
+                    interrupt_exist_connections,
+                    ..
+                } = host.kind_clone(tag)?
+                else {
+                    return None;
+                };
+                if !group.use_all_providers && !group.providers.iter().any(|p| p == provider_tag) {
+                    return None;
+                }
+                let members = self.group_members(tag);
+                let previous = self
+                    .selection(tag)
+                    .filter(|m| members.contains(m))
+                    .or_else(|| default.clone().filter(|m| members.contains(m)))
+                    .or_else(|| members.first().cloned());
+                Some((tag, previous, default, interrupt_exist_connections))
+            })
+            .collect();
+        let mut replaced = HashSet::new();
         let mut applied = false;
         let result = host.with_dynamic_registry(Box::new(|registry| {
             {
@@ -223,6 +297,41 @@ impl GroupManager {
                         &mut visiting,
                         &mut visited,
                     )?;
+                }
+            }
+            let restart = mode == ApplyMode::Refresh
+                && !stateful.is_empty()
+                && prepared_ep.iter().any(|ep| {
+                    let Some(dir) = stateful.get(ep.tag()) else {
+                        return false;
+                    };
+                    let unchanged = old_nodes.iter().any(|old| old == ep.tag())
+                        && registry
+                            .endpoint_fingerprint(ep.tag())
+                            .is_some_and(|old| old == ep.fingerprint());
+                    !unchanged
+                        && old_nodes.iter().any(|old| {
+                            registry
+                                .endpoint_state_directory(old)
+                                .is_some_and(|old_dir| state_path(&old_dir) == *dir)
+                        })
+                });
+            if restart || mode == ApplyMode::Pending {
+                if !failed.is_empty() {
+                    return Err(msg("invalid provider candidate node"));
+                }
+                for node in prepared_out.iter().chain(&prepared_ep) {
+                    if !old_nodes.iter().any(|old| old == node.tag())
+                        && registry.node_exists(node.tag())
+                    {
+                        return Err(msg(format!(
+                            "provider node tag conflicts with existing node: {}",
+                            node.tag()
+                        )));
+                    }
+                }
+                if restart {
+                    return Err(std::io::Error::other(RestartRequired).into());
                 }
             }
             applied = true;
@@ -271,6 +380,9 @@ impl GroupManager {
                     kept_out.push(tag);
                     continue;
                 }
+                if owned_out || owned_ep {
+                    replaced.insert(tag.clone());
+                }
                 registry.install_outbound(node);
                 if owned_ep && registry.remove_endpoint(&tag) {
                     stale.insert(tag.clone());
@@ -293,6 +405,9 @@ impl GroupManager {
                     // Unchanged endpoint: not restarted.
                     kept_ep.push(tag);
                     continue;
+                }
+                if owned_ep || owned_out {
+                    replaced.insert(tag.clone());
                 }
                 if registry.install_endpoint(endpoint) {
                     // A replaced endpoint restarts on next dial.
@@ -397,6 +512,29 @@ impl GroupManager {
             // Reference manager: provider nodes changed the
             // reference graph (route/reference.go
             // UpdateDomainResolvers / provider update hook).
+            for (tag, previous, default, interrupt_external) in affected {
+                let members = self.group_members(tag);
+                let next = {
+                    let mut active = self.selections.lock().unwrap();
+                    let mut dormant = self.dormant.lock().unwrap();
+                    if !active.contains_key(tag)
+                        && dormant.get(tag).is_some_and(|m| members.contains(m))
+                    {
+                        if let Some(preferred) = dormant.remove(tag) {
+                            active.insert(tag.clone(), preferred);
+                        }
+                    }
+                    active
+                        .get(tag)
+                        .filter(|m| members.contains(m))
+                        .cloned()
+                        .or_else(|| default.filter(|m| members.contains(m)))
+                        .or_else(|| members.first().cloned())
+                };
+                if previous != next || next.as_ref().is_some_and(|m| replaced.contains(m)) {
+                    self.interrupt_group_connections(tag, interrupt_external);
+                }
+            }
             host.update_references();
         }
         result
@@ -407,11 +545,22 @@ impl GroupManager {
     /// history, provider health and urltest/loadbalance
     /// latencies naming a removed node are dropped, and
     /// urltest groups reselect from surviving members
-    /// (performUpdateCheck). Existing connections through a
-    /// removed node are left to finish, as upstream keeps
-    /// the removed outbound object alive for them.
+    /// (performUpdateCheck). A selector retains its private preference.
+    /// The update caller interrupts connections by group policy.
     pub(crate) fn cleanup_removed_provider_nodes(&self, removed: &[String]) {
         let is_removed = |tag: &str| removed.iter().any(|r| r == tag);
+        {
+            let mut selections = self.selections.lock().unwrap();
+            let mut dormant = self.dormant.lock().unwrap();
+            selections.retain(|tag, member| {
+                if is_removed(member) {
+                    dormant.insert(tag.clone(), member.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         for delays in self.manual_delays.lock().unwrap().values_mut() {
             delays.retain(|member, _| !is_removed(member));
         }
@@ -450,7 +599,7 @@ impl GroupManager {
         for endpoint in &mut endpoint_nodes {
             rewrite_inline_endpoint_detour(endpoint, tag, &node_tags);
         }
-        self.apply_provider_nodes(tag, nodes, endpoint_nodes, Vec::new())?;
+        self.apply_provider_nodes(tag, nodes, endpoint_nodes, Vec::new(), ApplyMode::Normal)?;
         self.providers_state
             .lock()
             .unwrap()
@@ -483,6 +632,7 @@ impl GroupManager {
         overrides: &common::ProviderOverrides,
         exclude: Option<&str>,
         include: Option<&str>,
+        mode: ApplyMode,
     ) -> Result<Vec<String>, CoreError> {
         let parsed = self.host().parse_subscription_nodes(content).map_err(msg)?;
         let mut nodes = parsed.outbounds;
@@ -553,7 +703,7 @@ impl GroupManager {
                 }
             }
         }
-        self.apply_provider_nodes(provider_tag, nodes, endpoints, failed)
+        self.apply_provider_nodes(provider_tag, nodes, endpoints, failed, mode)
     }
 
     pub(crate) fn load_local_provider(
@@ -596,7 +746,7 @@ impl GroupManager {
             .or_default()
             .updated_at = Some(mtime);
         let text = String::from_utf8_lossy(&content).into_owned();
-        self.apply_subscription(tag, &text, overrides, None, None)?;
+        self.apply_subscription(tag, &text, overrides, None, None, ApplyMode::Normal)?;
         self.providers_state
             .lock()
             .unwrap()

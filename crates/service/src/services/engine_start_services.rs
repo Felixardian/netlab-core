@@ -65,6 +65,26 @@ impl ServiceManager {
         self.start_certificate_providers().await?;
         self.start_observability();
         self.start_cache_file()?;
+        for outbound in &self.options.outbounds {
+            if let OutboundKind::Selector {
+                default: Some(default),
+                outbounds,
+                group,
+                ..
+            } = &outbound.kind
+            {
+                if group.providers.is_empty()
+                    && (!group.use_all_providers || self.options.providers.is_empty())
+                    && !outbounds.contains(default)
+                    && !self
+                        .host()
+                        .selection(&outbound.tag)
+                        .is_some_and(|tag| outbounds.contains(&tag))
+                {
+                    return Err(msg(format!("default outbound not found: {default}")));
+                }
+            }
+        }
         self.start_debug_http().await?;
         self.ensure_geo_databases().await?;
         self.start_service_runtimes().await?;
@@ -314,8 +334,18 @@ impl ServiceManager {
         // avoid). Concurrent opens of different paths
         // serialize behind a slow open; starts are already
         // serialized by the host lifecycle lock in practice.
+        let buffer_size = options
+            .buffer_size
+            .filter(|v| *v != 0)
+            .unwrap_or(1024 * 1024);
+        let flush_interval = options
+            .flush_interval
+            .as_deref()
+            .and_then(common::parse_duration)
+            .unwrap_or(Duration::ZERO);
         let (cache, fresh_cache) = {
             let mut registry = cache_registry().lock().unwrap();
+            registry.retain(|_, entry| entry.strong_count() != 0);
             match registry.get(&registry_key).and_then(|weak| weak.upgrade()) {
                 Some(cache) => {
                     // Reuse keeps the first opener's cache_id /
@@ -323,22 +353,20 @@ impl ServiceManager {
                     // instead of silently serving another
                     // profile's namespace settings.
                     let cache_id = options.cache_id.clone().unwrap_or_default();
-                    if cache.cache_id != cache_id
+                    let same_pool = !options.store_fakeip || {
+                        let state = cache.state.lock().unwrap();
+                        state.fakeip_range4 == fakeip_range4 && state.fakeip_range6 == fakeip_range6
+                    };
+                    if !same_pool
+                        || cache.cache_id != cache_id
                         || cache.store_fakeip != options.store_fakeip
                         || cache.store_dns != options.store_dns
                         || cache.store_rdrc != options.store_rdrc
+                        || cache.rdrc_timeout != rdrc_timeout
+                        || cache.buffer_size != buffer_size as i64
+                        || cache.flush_interval != flush_interval
                     {
-                        self.log_tagged(
-                            LogLevel::Warn,
-                            "cache-file",
-                            "reusing in-process cache_file with different cache_id/store options than configured; first opener's options win until it is dropped",
-                        );
-                    } else {
-                        self.log_tagged(
-                            LogLevel::Info,
-                            "cache-file",
-                            "reusing in-process cache_file instance (previous engine still holds the file lock)",
-                        );
+                        return Err(msg("cache_file is already open with a different cache_id or storage options"));
                     }
                     (cache, false)
                 }
@@ -350,14 +378,11 @@ impl ServiceManager {
                         options.store_dns,
                         options.store_rdrc,
                         rdrc_timeout,
-                        options.buffer_size.unwrap_or(0),
-                        options
-                            .flush_interval
-                            .as_deref()
-                            .and_then(common::parse_duration)
-                            .unwrap_or(Duration::ZERO),
+                        buffer_size,
+                        flush_interval,
                         self.logger.clone(),
                     )?);
+                    cache.set_fakeip_ranges(fakeip_range4, fakeip_range6);
                     registry.insert(registry_key.clone(), Arc::downgrade(&cache));
                     (cache, true)
                 }
@@ -404,7 +429,6 @@ impl ServiceManager {
             cache.begin_fakeip_barrier("startup recovery");
         }
         *self.cache_file.lock().unwrap() = Some(cache.clone());
-        cache.set_fakeip_ranges(fakeip_range4, fakeip_range6);
         cache.stamp_migrated_fakeip();
         // clashmode Manager.Start: restore mode if still
         // listed (case-insensitive, cached spelling kept).
@@ -421,10 +445,18 @@ impl ServiceManager {
         // membership, so a truly stale entry is inert.
         let mut restored = HashMap::new();
         for (group, member) in cache.load_selected() {
-            if matches!(
-                self.host().kind_clone(&group),
-                Some(OutboundKind::Selector { .. })
-            ) {
+            if let Some(OutboundKind::Selector {
+                outbounds,
+                group: sources,
+                ..
+            }) = self.host().kind_clone(&group)
+            {
+                if !sources.use_all_providers
+                    && sources.providers.is_empty()
+                    && !outbounds.contains(&member)
+                {
+                    continue;
+                }
                 // An explicit selection made while stopped
                 // (carried over the preview rebuild) is newer
                 // than the cache: keep it and persist it now
@@ -484,7 +516,6 @@ impl ServiceManager {
         // loops into this generation. On reuse the previous
         // generation's loops were aborted by its stop, and
         // pending writes would otherwise never flush.
-        let _ = fresh_cache;
         cache.ensure_cache_loops();
         Ok(())
     }

@@ -240,11 +240,13 @@ impl Engine {
                 netns_started: Mutex::new(false),
                 system_proxies: Mutex::new(Vec::new()),
                 owner_finder: Mutex::new(None),
+                owner_generation: std::sync::atomic::AtomicU64::new(0),
                 owner_cache: Mutex::new(HashMap::new()),
             },
             weak: Mutex::new(std::sync::Weak::new()),
             options,
             scope,
+            startup_claimed: AtomicBool::new(false),
             cert_store_error: Mutex::new(cert_store_error),
             logger,
             logger_error: Mutex::new(logger_error),
@@ -445,6 +447,9 @@ impl Engine {
         // capture the addresses before close_tasks.
         self.service.reset_services_for_restart();
         self.scope.close_tasks();
+        self.group.set_network_paused(false);
+        self.startup_claimed
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     pub async fn wait_tasks(&self, timeout: std::time::Duration) -> bool {
@@ -691,6 +696,7 @@ impl Engine {
                         target.port,
                         find_level,
                     );
+                    let generation = self.platform.owner_generation.load(Ordering::Acquire);
                     let cached = self
                         .platform
                         .owner_cache
@@ -713,13 +719,18 @@ impl Engine {
                                 )
                             });
                             let mut cache = self.platform.owner_cache.lock().unwrap();
-                            cache.retain(|_, (at, _)| {
-                                at.elapsed() <= std::time::Duration::from_millis(200)
-                            });
-                            if cache.len() >= 256 {
-                                cache.clear();
+                            // Check under the cache lock so a reset racing the
+                            // host callback cannot repopulate a newer network.
+                            if self.platform.owner_generation.load(Ordering::Acquire) == generation
+                            {
+                                cache.retain(|_, (at, _)| {
+                                    at.elapsed() <= std::time::Duration::from_millis(200)
+                                });
+                                if cache.len() >= 256 {
+                                    cache.clear();
+                                }
+                                cache.insert(key, (std::time::Instant::now(), owner.clone()));
                             }
-                            cache.insert(key, (std::time::Instant::now(), owner.clone()));
                             owner
                         }
                     };

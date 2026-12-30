@@ -22,6 +22,7 @@ pub(crate) struct ServiceInner {
     pub(crate) tun_handles: HashMap<String, tunnel::tun_shell::TunHandle>,
     pub(crate) listen_addrs: HashMap<String, std::net::SocketAddr>,
     pub(crate) started_at: Option<i64>,
+    pub(crate) network_paused: bool,
     pub(crate) host_environment: HostEnvironment,
     pub(crate) working_directory: Option<String>,
     /// Process cwd before start switched into

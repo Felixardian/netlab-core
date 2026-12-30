@@ -42,8 +42,8 @@ impl ServiceConfig {
 /// Config precheck shared by CheckConfig and reload: parse +
 /// strict validation + construction-time validation (box.New:
 /// netns manager, DNS transport-manager checks), without
-/// starting anything. A reload runs this before stopping the
-/// old instance, so a bad new config never kills it.
+/// starting anything. The C shim prechecks with the old listener
+/// alive. Configured hub starts retire the old instance first.
 pub(crate) fn precheck_config(config: &str) -> Result<ServiceConfig, String> {
     let config = ServiceConfig::parse(config)?;
     let engine = Engine::from_prepared(config.prepared.clone());

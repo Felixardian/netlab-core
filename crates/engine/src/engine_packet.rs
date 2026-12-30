@@ -263,6 +263,7 @@ impl Engine {
         inbound: &str,
         depth: usize,
     ) -> Result<PacketConn, CoreError> {
+        self.group.wait_network().await?;
         // A6 Touch, same as dial_leaf_scoped.
         self.urltest_touch_groups(&adapter::group_chain_snapshot());
         // Query-only ECH handler, same as dial_leaf_scoped:

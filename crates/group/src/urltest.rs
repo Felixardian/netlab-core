@@ -306,6 +306,9 @@ impl GroupManager {
     /// run instead of dying on the checking conflict, so
     /// the final selection always reflects the last network.
     pub fn check_outbounds_force(self: &Arc<Self>) {
+        if self.network_paused() {
+            return;
+        }
         for (tag, state) in &self.urltest {
             if state.recheck_pending.swap(true, Ordering::SeqCst) {
                 continue;
@@ -511,6 +514,9 @@ impl GroupManager {
         on_result: Option<&ProbeCallback>,
         visited: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) -> Result<(HashMap<String, u16>, ProbeOutcomes), CoreError> {
+        if self.network_paused() {
+            return Ok((HashMap::new(), HashMap::new()));
+        }
         if !matches!(
             self.host().kind_clone(group),
             Some(OutboundKind::UrlTest { .. })

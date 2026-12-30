@@ -44,6 +44,7 @@ impl Engine {
         target: &Target,
         depth: usize,
     ) -> Result<BoxStream, CoreError> {
+        self.group.wait_network().await?;
         // A6 Touch: groups resolved for this dial so far
         // (route chain; detour groups touch at their own
         // inner leaf dial entry).

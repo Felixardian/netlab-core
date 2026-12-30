@@ -1,6 +1,8 @@
 use super::config::{precheck_reload, read_merged_options, read_merged_options_with_stdin};
 use super::{fatal, Global};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -25,6 +27,8 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
     }
     let runtime = builder.enable_all().build().map_err(|e| e.to_string())?;
     let global_owned = global.clone();
+    let mut close_done = None;
+    let monitor = &mut close_done;
     let result = runtime.block_on(async move {
         // An inherited blocked SIGTERM survives exec and is inherited by
         // every worker. Install the listener before unblocking it on the
@@ -84,6 +88,26 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
             term,
         )
         .await;
+        // reF1nd cmd/sing-box/cmd_run.go closeMonitor. The watchdog must
+        // also run when an executor worker or synchronous teardown blocks.
+        let (done, closed) = std::sync::mpsc::channel::<()>();
+        *monitor = Some(done);
+        std::thread::Builder::new()
+            .name("cli-close-monitor".into())
+            .spawn(move || {
+                if matches!(
+                    closed.recv_timeout(std::time::Duration::from_secs(5)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    eprintln!("sing-box did not close!");
+                    std::process::exit(1);
+                }
+            })
+            .map_err(|e| format!("start close monitor: {e}"))?;
+        engine.close_all_connections();
+        engine.close_rule_sets();
+        engine.close_providers();
+        engine.close_ntp();
         // Graceful endpoint teardown first (IKEv2 Delete on
         // the current SA): the runtime drop below would
         // otherwise kill the client pump mid-session and the
@@ -109,6 +133,7 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
     // Dropping the runtime cancels listener/service tasks and
     // releases ports; bound the wait like closeMonitor.
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    drop(close_done);
     result
 }
 

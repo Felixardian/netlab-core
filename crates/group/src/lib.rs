@@ -45,6 +45,7 @@ pub mod manager;
 pub mod probe;
 pub mod provider;
 pub mod provider_apply;
+mod provider_cache;
 pub mod provider_fetch;
 pub mod urltest;
 

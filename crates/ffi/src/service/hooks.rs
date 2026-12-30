@@ -340,6 +340,7 @@ impl ServiceInner {
     /// sbffi_update_default_interface for the monitor event).
     pub(crate) fn refresh_platform_state_locked(&mut self, engine: &Arc<Engine>) {
         let previous_default = ::platform::default_interface();
+        let was_paused = self.network_paused;
         let mut env = self.host_environment.clone();
         if let Some(read_wifi) = self.callbacks.read_wifi_state {
             let mut ssid = vec![0u8; 256];
@@ -431,6 +432,7 @@ impl ServiceInner {
                     // matches network_type rules.
                     match default_network_from_interfaces(&interfaces) {
                         Some(Some(default)) if default.index >= 0 || !default.name.is_empty() => {
+                            self.network_paused = false;
                             env.network_type = Some(default.network_type);
                             if let Some(metered) = default.metered {
                                 env.network_is_expensive = Some(metered);
@@ -449,8 +451,8 @@ impl ServiceInner {
                             // Markers present but no default
                             // (or index -1/none): the default
                             // network is gone — clear the
-                            // identity. No Pause semantics
-                            // (recorded deviation).
+                            // identity and pause work until wake.
+                            self.network_paused = true;
                             env.network_type = None;
                             env.network_is_expensive = None;
                             env.network_is_constrained = None;
@@ -470,9 +472,11 @@ impl ServiceInner {
         // name/index itself (same type+SSID on a
         // different interface is still a switch).
         let network_changed = self.host_environment.network_identity_changed(&env)
-            || previous_default != ::platform::default_interface();
+            || previous_default != ::platform::default_interface()
+            || was_paused != self.network_paused;
         self.host_environment = env.clone();
         engine.set_host_environment(env);
+        engine.set_network_paused(self.network_paused);
         // ResetNetwork only while running: the pre-start
         // refresh (cold start) has no connections to close,
         // and its urltest force-recheck would read as a

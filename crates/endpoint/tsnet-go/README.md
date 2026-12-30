@@ -150,3 +150,10 @@ Evidence layers: the mock proves host loading/proxying/
 framing/callback/DNS/cert plumbing only. Real tailnet
 interop needs a real auth key / control server and is not
 covered by the mock.
+
+### Network changes
+
+The optional ABI v1 symbol `SbTsnetRebind(handle)` invokes the pinned
+tsnet server's MagicSock.Rebind and ReSTUN. A successful reply confirms
+dispatch only. MagicSock logs UDP bind errors internally. Older libraries
+remain loadable and report a missing capability on interface changes.

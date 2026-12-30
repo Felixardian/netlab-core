@@ -700,6 +700,23 @@ func (n *node) setSuspended(suspended bool) error {
 	return nil
 }
 
+// interfaceUpdated follows protocol/tailscale/endpoint.go. Serialize with
+// close. Sys is specific to the tsnet version pinned in this module.
+func (n *node) interfaceUpdated() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed || n.server == nil || n.server.Sys() == nil {
+		return fmt.Errorf("tailscale node is not started")
+	}
+	conn, ok := n.server.Sys().MagicSock.GetOK()
+	if !ok || conn == nil {
+		return fmt.Errorf("tailscale magicsock unavailable")
+	}
+	conn.Rebind()
+	conn.ReSTUN("interface-update")
+	return nil
+}
+
 func (n *node) close() {
 	n.mu.Lock()
 	if n.closed {
