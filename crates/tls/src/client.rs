@@ -496,6 +496,35 @@ impl rustls::crypto::ActiveKeyExchange for Secp521r1Active {
 
 pub(crate) static SECP521R1: Secp521r1KxGroup = Secp521r1KxGroup;
 
+#[cfg(test)]
+#[path = "client_groups.rs"]
+mod client_groups;
+
+/// Go crypto/tls sends the first enabled group. The only additional
+/// share for X25519MLKEM768 is its X25519 component, when enabled.
+/// An unrelated classical group (e.g. P-521) must wait for HRR.
+#[derive(Debug)]
+struct TcpKeyShares;
+
+impl rustls::client::KeyShareSelector for TcpKeyShares {
+    fn select_key_shares(
+        &self,
+        _hint: Option<usize>,
+        groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    ) -> rustls::client::KeyShareSelection {
+        use rustls::NamedGroup::{X25519, X25519MLKEM768};
+        let first = rustls::client::KeyShareSelection::new().with(0);
+        match groups {
+            [hybrid, classical, ..]
+                if hybrid.name() == X25519MLKEM768 && classical.name() == X25519 =>
+            {
+                first.with(1)
+            }
+            _ => first,
+        }
+    }
+}
+
 /// Map official curve_preferences names to rustls kx groups in
 /// configured order (duplicates dropped, first occurrence
 /// wins). Shared by the client and server rustls paths so both
@@ -861,8 +890,32 @@ fn tls_client_config_build(
     if !tls.cipher_suites.is_empty() {
         provider.cipher_suites = rustls_cipher_suites(&tls.cipher_suites)?;
     }
+    let mut tcp_shares = false;
     if !tls.curve_preferences.is_empty() {
         provider.kx_groups = curve_kx_groups(&tls.curve_preferences)?;
+        use rustls::NamedGroup::{secp256r1, secp384r1, secp521r1, X25519, X25519MLKEM768};
+        tcp_shares = entry == crate::tls_dispatch::EntryKind::Tcp
+            && ech_list.is_none()
+            && resolved
+                .offered_versions
+                .contains(&crate::tls_dispatch::TlsVersion::V13)
+            && provider
+                .kx_groups
+                .iter()
+                .any(|group| matches!(group.name(), secp521r1 | X25519MLKEM768));
+        if tcp_shares {
+            // Go crypto/tls/common.go treats CurvePreferences as a set.
+            // Apply defaults.go order only on this client path. Leave the
+            // shared parser, server preferences and QUIC untouched.
+            provider.kx_groups.sort_by_key(|group| match group.name() {
+                X25519MLKEM768 => 0,
+                X25519 => 1,
+                secp256r1 => 2,
+                secp384r1 => 3,
+                secp521r1 => 4,
+                _ => 5,
+            });
+        }
     } else if !provider
         .kx_groups
         .iter()
@@ -961,6 +1014,9 @@ fn tls_client_config_build(
     // QUIC+ECH+disable_sni stays an explicit error in quic.rs).
     if tls.disable_sni && ech_list.is_none() {
         config.enable_sni = false;
+    }
+    if tcp_shares {
+        config.kx_selector = &TcpKeyShares;
     }
     Ok(config)
 }
