@@ -1114,6 +1114,7 @@ async fn tun_malformed_packets_dropped_and_valid_still_passes() {
 
     let stats = wait_for_stats(&handle, "valid udp forwarded", |s| s.udp_forwarded >= 1).await;
     assert_eq!(stats.fragments_dropped, 1);
+    assert!(stats.malformed_dropped >= 12, "{stats:?}");
     assert_eq!(stats.tcp_flows, 1, "malformed SYNs must not create flows");
     assert!(stats.udp_dropped >= 1, "malformed UDP counted: {stats:?}");
     assert_eq!(stats.udp_forwarded, 1);
@@ -1817,6 +1818,8 @@ async fn tun_fragmented_udp_reassembled_and_syn_burst() {
         s.udp_forwarded + s.udp_rejected >= 1
     })
     .await;
+    assert_eq!(stats.fragments_dropped, 0, "held fragments are not drops");
+    assert_eq!(stats.fragments_reassembled, 1);
     if stats.udp_forwarded >= 1 {
         let reply = parse_udp(&recv_packet(&mut host).await).expect("valid UDP reply");
         assert_eq!(reply.payload, b"fragmented-udp-payload");
@@ -2301,4 +2304,116 @@ async fn tun_hijacked_dns_owner_uses_original_udp_socket() {
     );
     assert_eq!(resp.answers.len(), 1);
     assert_eq!(resp.answers[0].ip(), Some("192.0.2.12".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn tun_tcp_dns_rule_on_non_synthetic_destination() {
+    check_tcp_dns_hijack("go").await;
+}
+
+#[tokio::test]
+async fn tun_system_and_mixed_tcp_dns_via_loopback_listener() {
+    for stack in ["system", "mixed"] {
+        check_tcp_dns_hijack(stack).await;
+    }
+}
+
+async fn check_tcp_dns_hijack(stack: &str) {
+    // A real DNS-over-TCP exchange, including the two-byte length prefix.
+    // Block by default: a fallback dial cannot reach any resolver.
+    let json = r#"{
+      "dns": {"servers": [{"type": "hosts", "tag": "hosts",
+              "predefined": {"tcp.test": ["192.0.2.12"]}}], "final": "hosts"},
+      "inbounds": [{"type":"tun", "tag":"tun-in", "stack":"go",
+                     "address":["172.19.0.1/24"], "dns_mode":"hijack"}],
+      "outbounds": [{"type":"block", "tag":"blocked"}],
+      "route": {"rules": [{"network":"tcp", "port":53, "action":"hijack-dns"}],
+                "final":"blocked"}
+    }"#;
+    let json = json
+        .replace(r#""stack":"go""#, &format!(r#""stack":"{stack}""#))
+        .replace("172.19.0.1/24", "127.0.0.1/24");
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    let client = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 3));
+    let server = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
+    let send = |seq, ack, flags, data: &[u8]| {
+        tcp_segment_ip(client, 43001, server, 53, seq, ack, flags, data)
+    };
+    host.tx.send(send(1000, 0, 0x02, &[])).await.unwrap();
+    let syn_ack = recv_tcp(&mut host).await;
+    let query = singbox::dns::Message::query(37, "tcp.test", 1).encode();
+    let mut request = (query.len() as u16).to_be_bytes().to_vec();
+    request.extend_from_slice(&query);
+    let mut frame = Vec::new();
+    if stack == "go" {
+        assert_eq!(syn_ack.flags & 0x12, 0x12);
+        assert_eq!(syn_ack.ack, 1001);
+        let mut ack = syn_ack.seq.wrapping_add(1);
+        host.tx.send(send(1001, ack, 0x18, &request)).await.unwrap();
+        for _ in 0..10 {
+            let part = recv_tcp(&mut host).await;
+            assert_eq!(
+                (part.src, part.src_port, part.dst, part.dst_port),
+                (server, 53, client, 43001)
+            );
+            assert_eq!(part.flags & 0x04, 0);
+            if part.payload.is_empty() {
+                continue;
+            }
+            assert_eq!(part.seq, ack);
+            ack = ack.wrapping_add(part.payload.len() as u32);
+            frame.extend_from_slice(&part.payload);
+            host.tx
+                .send(send(1001 + request.len() as u32, ack, 0x10, &[]))
+                .await
+                .unwrap();
+            if frame.len() >= 2
+                && frame.len() >= 2 + u16::from_be_bytes([frame[0], frame[1]]) as usize
+            {
+                break;
+            }
+        }
+    } else {
+        // Exercise the original NAT rewrite. macOS lacks a 127.0.0.2
+        // alias, so emulate the kernel leg from localhost using the
+        // rewritten source port (the listener's actual lookup key).
+        assert_eq!(syn_ack.src, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+        assert_eq!(syn_ack.dst, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(syn_ack.flags & 0x12, 0x02);
+        assert_eq!(syn_ack.src_port, 10000);
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket
+            .bind(SocketAddr::new(
+                Ipv4Addr::LOCALHOST.into(),
+                syn_ack.src_port,
+            ))
+            .unwrap();
+        let mut stream = socket
+            .connect(SocketAddr::new(syn_ack.dst, syn_ack.dst_port))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stream.write_all(&request).await.unwrap();
+            let len = stream.read_u16().await.unwrap();
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.resize(2 + len as usize, 0);
+            stream.read_exact(&mut frame[2..]).await.unwrap();
+        })
+        .await
+        .expect("framed DNS over the NAT listener");
+    }
+    assert!(frame.len() >= 14);
+    assert_eq!(
+        usize::from(u16::from_be_bytes([frame[0], frame[1]])),
+        frame.len() - 2
+    );
+    assert_eq!(&frame[2..4], &37u16.to_be_bytes());
+    assert_ne!(frame[4] & 0x80, 0);
+    let answer = singbox::dns::Message::decode(&frame[2..]).unwrap();
+    assert_eq!(answer.answers[0].ip(), Some("192.0.2.12".parse().unwrap()));
+    assert_eq!(handle.stats().udp_dns_hijacked, 0);
+    handle.shutdown().await;
 }
