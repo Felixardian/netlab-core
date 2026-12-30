@@ -237,3 +237,22 @@ fn port_ranges_use_decimal_endpoints_without_signs() {
         );
     }
 }
+
+#[test]
+fn logical_domain_strategy_inherits_through_as_is() {
+    let child = json!({"domain":"api.lab.test","domain_match_strategy":"as_is"});
+    let parent = json!({"type":"logical","mode":"and","rules":[child],
+ "domain_match_strategy":"as_is","action":"reject"});
+    let mut t = target("api.lab.test", 443);
+    t.meta.sniffed_domain = Some("sniff.test".into());
+    let e =
+        engine(json!({"route":{"default_domain_match_strategy":"prefer_fqdn","rules":[parent]}}));
+    assert_eq!(
+        e.route_decision(&t).unwrap(),
+        RouteDecision::reject_default()
+    );
+    let bad = json!({"type":"logical","mode":"and","rules":[{"port":1}],"domain_match_strategy":"bogus","action":"reject"});
+    assert!(error(json!({"route":{"rules":[bad]}})).contains("domain_match_strategy"));
+    // A parent's strategy cannot turn an empty leaf into a valid condition.
+    assert!(error(json!({"route":{"rules":[{"type":"logical","mode":"and","rules":[{}],"domain_match_strategy":"fqdn_only","action":"reject"}]}})).contains("missing conditions"));
+}

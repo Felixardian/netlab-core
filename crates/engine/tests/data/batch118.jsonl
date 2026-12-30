@@ -48,3 +48,7 @@
 {"id":"fold-name","rule":{"process_name":"tool","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
 {"id":"fold-path","rule":{"process_path":"/APP/Tool","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":true}
 {"id":"fold-other","rule":{"process_path":"/APP/Other","action":"reject"},"host":"api.lab.test","port":443,"sniff":"","bssid":"","want":false}
+{"id":"strategy-0","rule":{"type":"logical","mode":"and","rules":[{"type":"logical","mode":"or","rules":[{"domain":"api.lab.test"}]}],"domain_match_strategy":"fqdn_only","action":"reject"},"host":"api.lab.test","port":443,"sniff":"sniff.test","bssid":"","want":true}
+{"id":"strategy-1","rule":{"type":"logical","mode":"and","rules":[{"type":"logical","mode":"or","rules":[{"domain":"api.lab.test","domain_match_strategy":"as_is"}]}],"domain_match_strategy":"fqdn_only","action":"reject"},"host":"api.lab.test","port":443,"sniff":"sniff.test","bssid":"","want":true}
+{"id":"strategy-2","rule":{"type":"logical","mode":"and","rules":[{"type":"logical","mode":"or","rules":[{"domain":"sniff.test","domain_match_strategy":"sniffhost_only"}]}],"domain_match_strategy":"fqdn_only","action":"reject"},"host":"api.lab.test","port":443,"sniff":"sniff.test","bssid":"","want":true}
+{"id":"strategy-3","rule":{"type":"logical","mode":"and","rules":[{"type":"logical","mode":"or","rules":[{"domain":"api.lab.test"}]}],"domain_match_strategy":"sniffhost_only","action":"reject"},"host":"api.lab.test","port":443,"sniff":"sniff.test","bssid":"","want":false}

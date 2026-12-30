@@ -123,6 +123,26 @@ fn parse_typed_map(
     Ok(out)
 }
 
+pub(crate) fn parse_domain_match_strategy(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Option<String>, ConfigError> {
+    // option/types.go: explicit as_is is the zero value, like omission.
+    let domain_match_strategy =
+        get_str(obj, "domain_match_strategy").filter(|v| !v.is_empty() && v != "as_is");
+    if let Some(strategy) = &domain_match_strategy {
+        if !matches!(
+            strategy.as_str(),
+            "prefer_fqdn" | "prefer_sniffhost" | "fqdn_only" | "sniffhost_only"
+        ) {
+            return Err(invalid(format!(
+                "{what}: unknown domain_match_strategy: {strategy}"
+            )));
+        }
+    }
+    Ok(domain_match_strategy)
+}
+
 pub(crate) fn parse_conditions(
     obj: &Map<String, Value>,
     what: &str,
@@ -153,19 +173,7 @@ pub(crate) fn parse_conditions(
             unmatchable.join(", ")
         )));
     }
-    // option/types.go: explicit as_is is the zero value, like omission.
-    let domain_match_strategy =
-        get_str(obj, "domain_match_strategy").filter(|v| !v.is_empty() && v != "as_is");
-    if let Some(strategy) = &domain_match_strategy {
-        if !matches!(
-            strategy.as_str(),
-            "as_is" | "prefer_fqdn" | "prefer_sniffhost" | "fqdn_only" | "sniffhost_only"
-        ) {
-            return Err(invalid(format!(
-                "{what}: unknown domain_match_strategy: {strategy}"
-            )));
-        }
-    }
+    let domain_match_strategy = parse_domain_match_strategy(obj, what)?;
     // route/rule/rule_item_domain.go NewDomainItem: empty
     // domain/domain_suffix items are a construction error
     // (an empty suffix would match every host).

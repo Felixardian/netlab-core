@@ -224,7 +224,7 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
             .as_array()
             .ok_or_else(|| invalid("route.rules must be an array"))?;
         for item in rules {
-            route.rules.push(parse_rule(item, false)?);
+            route.rules.push(parse_rule(item, false, None)?);
         }
     }
     if let Some(sets) = obj.get("rule_set").filter(|v| !v.is_null()) {
@@ -496,7 +496,7 @@ fn parse_action(obj: &serde_json::Map<String, Value>) -> Result<RuleAction, Conf
     }
 }
 
-pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
+fn parse_rule(v: &Value, nested: bool, inherited: Option<&str>) -> Result<Rule, ConfigError> {
     let obj = obj_of(v, "route rule")?;
     if nested && ROUTE_ACTION_KEYS.iter().any(|k| obj.contains_key(*k)) {
         return Err(invalid("rule action is not supported in nested rules"));
@@ -546,12 +546,16 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
             if mode != "and" && mode != "or" {
                 return Err(invalid(format!("unknown logical mode: {mode}")));
             }
+            // route/rule/rule_default.go NewLogicalRule: pass the nearest
+            // non-zero strategy down to the leaves, not across siblings.
+            let strategy = parse_domain_match_strategy(obj, "logical route rule")?;
+            let inherited = strategy.as_deref().or(inherited);
             let mut rules = Vec::new();
             match obj.get("rules") {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(items)) => {
                     for item in items {
-                        rules.push(parse_rule(item, true)?);
+                        rules.push(parse_rule(item, true, inherited)?);
                     }
                 }
                 Some(_) => return Err(invalid("logical route rule: rules must be an array")),
@@ -575,7 +579,7 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
             allowed.extend(["type"]);
             allowed.extend_from_slice(ROUTE_ACTION_KEYS);
             check_keys(obj, &allowed, "route rule")?;
-            let conditions = parse_conditions(obj, "route rule")?;
+            let mut conditions = parse_conditions(obj, "route rule")?;
             let action = if nested {
                 RuleAction::default()
             } else {
@@ -585,6 +589,9 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
             // makes a top-level rule valid, but children are match-only.
             if nested && conditions.is_empty() {
                 return Err(invalid("nested route rule: missing conditions"));
+            }
+            if conditions.domain_match_strategy.is_none() {
+                conditions.domain_match_strategy = inherited.map(str::to_owned);
             }
             Ok(Rule::Default {
                 conditions: Box::new(conditions),
