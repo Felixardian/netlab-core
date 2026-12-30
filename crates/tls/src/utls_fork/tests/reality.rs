@@ -73,6 +73,7 @@ fn all_bound_profiles_match_handwritten_fields_and_authenticate() {
             ech.suites.truncate(1);
             ech.payload_lens.truncate(1);
         }
+        pin_signature_grease(&mut shape);
         let a = old(&tls, &shape);
         let b = flight(&tls, &shape);
         compare(&a, &b, &shape);
@@ -129,9 +130,17 @@ fn dispatch_uses_bound_profiles_including_vision_and_keeps_guards() {
                     .any(|s| s == "engine=rustls-netlab-hooks"),
                 fp != "randomized"
             );
+            assert_eq!(
+                r.client_hello_features()
+                    .iter()
+                    .any(|f| f == "engine=rustls-netlab-hooks-generated"),
+                fp == "randomized"
+            );
+            assert!(r.fork_shape().is_some());
             let mut kernel = r.clone();
             kernel.kernel_tx = true;
             assert!(kernel.fork_profile().is_none());
+            assert!(kernel.fork_shape().is_none());
         }
         tls.reality.as_mut().unwrap().short_id = "010203040506070809".into();
         assert!(resolve(&tls, "example.com", &ResolveContext::tcp(false))
@@ -211,7 +220,7 @@ async fn success(fp: &str, curve: &str, fork: bool) {
                 &tls,
                 "example.com",
                 &r,
-                r.fork_profile().unwrap(),
+                &r.fork_shape().unwrap(),
             )
             .await
         } else {
@@ -460,4 +469,25 @@ fn certificate_errors_are_classified_by_type_only() {
     })
     .contains("[class=missing-certificate-verify]"));
     assert!(!classify(Error::General("NoCertificatesPresented".into())).contains("[class="));
+}
+
+#[test]
+fn generated_reality_binds_fresh_hellos_with_or_without_alpn() {
+    let (mut tls, server) = pair("randomized");
+    tls.alpn = vec!["h2".into()];
+    let r = resolved(&tls);
+    assert!(r.fork_profile().is_none());
+    let mut shape = r.fork_shape().unwrap();
+    for alpn in [vec![], vec!["h2".to_owned()]] {
+        shape.default_alpn = alpn;
+        let a = old(&tls, &shape);
+        let b = flight(&tls, &shape);
+        compare(&a, &b, &shape);
+        let parsed = parse_client_hello(&b).unwrap();
+        assert!(authenticate_reality_client(&parsed, &b, &server).is_ok());
+        assert_eq!(
+            parse_hello(&b).ext(16).is_some(),
+            !shape.default_alpn.is_empty()
+        );
+    }
 }

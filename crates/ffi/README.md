@@ -545,10 +545,7 @@ Host CI also type-checks the JNI layer without an NDK via
 Producing the shipped `.so` (cargo-ndk / Gradle externalNativeBuild)
 is client-side integration, not done here.
 
-The optional `boring-utls` TLS backend (BoringSSL uTLS
-shape) is forwarded to this crate (default off; a default
-build does not link BoringSSL), e.g.
-`cargo build -p sing-box-ffi --target aarch64-linux-android --features boring-utls`.
+The TLS backend uses the workspace rustls pin and the built-in TLS 1.3 paths.
 TLS 1.0/1.1 support was removed (user decision): there is no
 `legacy-tls` feature or OpenSSL backend, and an explicit
 `min_version`/`max_version` of 1.0/1.1 errors explicitly

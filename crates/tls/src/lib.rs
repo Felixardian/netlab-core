@@ -5,8 +5,6 @@
 //! Phase 2b: extracted from transport; depends only on
 //! common/runtime, never option.
 
-#[cfg(feature = "boring-utls")]
-pub mod boring_utls;
 pub mod cert_provider;
 pub mod cert_store;
 pub mod client;

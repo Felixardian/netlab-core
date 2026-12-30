@@ -18,8 +18,9 @@ use crate::tls13::{self, ExtSpec, Grease, HelloContext, Shape};
 use crate::tls_dispatch::{NegotiatedTls, ResolvedTlsConfig};
 
 // Explicit per-ID rollout. The official JSON alias table is not extended.
-// Removing a name here restores the old engine before any handshake starts.
+// Keep the catalogue-only IDs separate from configuration aliases.
 const ENABLED: &[&str] = &[
+    "chrome_70",
     "chrome_72",
     "chrome_83",
     "chrome_87",
@@ -30,6 +31,7 @@ const ENABLED: &[&str] = &[
     "chrome_120",
     "chrome_131",
     "chrome_133",
+    "chrome_155",
     "firefox_63",
     "firefox_65",
     "firefox_99",
@@ -43,6 +45,7 @@ const ENABLED: &[&str] = &[
     "edge_106",
     "safari_16_0",
     "safari_26_3",
+    "360_11_0",
     "qq_11_1",
     "chrome_100_psk",
     "chrome_112_psk_shuf",
@@ -125,7 +128,14 @@ fn plan(
         return Err(msg("tls: unsupported catalogue layout"));
     }
     let mut provider = aws_lc_rs::default_provider();
-    provider.cipher_suites.retain(|s| s.tls13().is_some());
+    // The weighted generator may omit one or two TLS 1.3 suites.
+    // WireProfile checks exact provider membership. Never add a missing suite.
+    provider
+        .cipher_suites
+        .retain(|s| s.tls13().is_some() && shape.ciphers.contains(&u16::from(s.suite())));
+    if provider.cipher_suites.is_empty() {
+        return Err(msg("tls: no supported TLS 1.3 suite in profile"));
+    }
     provider.kx_groups = groups
         .iter()
         .copied()
@@ -151,7 +161,11 @@ fn plan(
             .iter()
             .map(|&id| if id == G { grease.cipher } else { id })
             .collect(),
-        signature_schemes: shape.sigalgs.clone(),
+        signature_schemes: shape
+            .sigalgs
+            .iter()
+            .map(|&id| if id == G { grease.sigalg } else { id })
+            .collect(),
         grease_group: grease_group.then_some(grease.group),
         grease_version: grease_version.then_some(grease.version),
         advertise_tls12: versions.contains(&0x0303) && tls.min_version != "1.3",
@@ -176,7 +190,7 @@ fn plan(
             ExtSpec::Type(16) if ctx.alpn.is_empty() => continue,
             ExtSpec::Type(17513 | 17613) if ctx.alps.is_empty() => continue,
             ExtSpec::Type(41) => continue, // fresh config, no ticket
-            ExtSpec::Type(code @ (18 | 28 | 34 | 17513 | 17613 | 65037)) => {
+            ExtSpec::Type(code @ (18 | 28 | 34 | 17513 | 17613 | 30032 | 0xca34 | 65037)) => {
                 let data = tls13::build_extension(code, &ctx)
                     .ok_or_else(|| msg("tls: missing catalogue extension body"))?;
                 profile.extra_extensions.push((code, data));
@@ -258,9 +272,9 @@ pub(crate) async fn connect(
     tls: &TlsOptions,
     server: &str,
     resolved: &ResolvedTlsConfig,
-    profile: &Parrot,
+    shape: &Shape,
 ) -> Result<(BoxStream, NegotiatedTls), CoreError> {
-    let config = config(tls, server, resolved, &tls13::parrot_shape(profile))?;
+    let config = config(tls, server, resolved, shape)?;
     // Verification always uses resolved.verify_name, including when SNI is disabled.
     let name = ServerName::try_from(resolved.sni.as_deref().unwrap_or("127.0.0.1"))
         .map_err(|_| msg("tls: invalid profile SNI"))?

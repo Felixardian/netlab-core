@@ -196,6 +196,22 @@ impl Parrot {
         }
     }
 
+    /// Shared hard limits of both catalogue engines. A legacy suite or version
+    /// on a TLS 1.3 offer is a wire field, not permission to negotiate it.
+    pub fn unsupported_reason(&self) -> Option<&'static str> {
+        if self.max_negotiable_version() < 0x0304 {
+            Some("TLS 1.2-only parrot: profile negotiation requires TLS 1.3")
+        } else if self.extensions.iter().any(|e| {
+            matches!(e,
+                Extension::KeyShare { groups, .. } if groups.contains(&0x6399)
+            )
+        }) {
+            Some("X25519Kyber768Draft00 (0x6399) is unsupported")
+        } else {
+            None
+        }
+    }
+
     /// Highest TLS version this parrot can negotiate:
     /// `tls_vers_max` when set, else the highest offered
     /// version, else TLS 1.2 (no supported_versions).
@@ -324,6 +340,26 @@ pub fn resolve_official(name: &str) -> Option<OfficialTarget> {
 /// three hand-copied lists).
 pub fn is_official_fingerprint_name(name: &str) -> bool {
     resolve_official(name).is_some()
+}
+
+/// Validate an active config name without exposing catalogue IDs as aliases.
+/// Known but unsupported IDs retain an explicit diagnostic even when typed
+/// directly. Unknown names continue to follow the official parser.
+pub fn fingerprint_error(name: &str, enabled: bool) -> Option<String> {
+    let target = resolve_official(name);
+    let id = match target {
+        Some(OfficialTarget::Parrot(id)) if enabled => id,
+        Some(_) => return None,
+        None => name,
+    };
+    if let Some(reason) = parrot(id).and_then(Parrot::unsupported_reason) {
+        return Some(format!(
+            "unsupported uTLS fingerprint: {name} (parrot {id}): {reason}"
+        ));
+    }
+    target
+        .is_none()
+        .then(|| format!("unknown uTLS fingerprint: {name}"))
 }
 
 /// uTLS `Hello*_Auto` aliases (`u_common.go`).

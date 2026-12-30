@@ -5,8 +5,7 @@
 //! (tls_dispatch.rs): config parses != backend has the
 //! capability != handshake succeeds != behavior is compatible,
 //! and each layer is verified separately. The resolver picks
-//! exactly one backend — rustls (plain + ECH), BoringSSL uTLS
-//! (chrome/edge, feature `boring-utls`), or CustomTls13
+//! one policy, rustls (plain + ECH) or CustomTls13
 //! (fork hooks for selected plain and REALITY TCP profiles, hand-written
 //! for plain Vision and the remaining profiles) — and errors
 //! pre-handshake
@@ -233,7 +232,7 @@ mod dispatch_tests {
             backend(&TlsOptions::default(), true).unwrap(),
             TlsBackend::CustomTls13
         );
-        // REALITY: CustomTls13 policy (stock boring cannot do it).
+        // REALITY: CustomTls13 policy.
         let mut tls = utls("chrome");
         tls.reality = Some(common::RealityOptions {
             enabled: true,
@@ -241,7 +240,7 @@ mod dispatch_tests {
             short_id: String::new(),
         });
         assert_eq!(backend(&tls, false).unwrap(), TlsBackend::CustomTls13);
-        // Hand-written-conclusion fingerprints: hand-written.
+        // Fixed fingerprints use the CustomTls13 policy.
         for fingerprint in ["firefox", "safari", "ios"] {
             assert_eq!(
                 backend(&utls(fingerprint), false).unwrap(),
@@ -249,8 +248,7 @@ mod dispatch_tests {
                 "{fingerprint}"
             );
         }
-        // Fields boring Phase0 does not honor keep chrome
-        // hand-written rather than being dropped.
+        // Pins are validated on the same policy.
         let mut tls = utls("chrome");
         tls.certificate_sha256 = vec!["pin".into()];
         assert_eq!(backend(&tls, false).unwrap(), TlsBackend::CustomTls13);
@@ -259,16 +257,7 @@ mod dispatch_tests {
         let mut tls = utls("edge");
         tls.cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()];
         assert!(backend(&tls, false).is_err());
-        // Boring-conclusion fingerprints (chrome family
-        // variants and the empty default all resolve to
-        // chrome_133; edge/qq likewise) without Vision:
-        // boring iff the feature is compiled in,
-        // hand-written catalogue shape otherwise.
-        let expected = if cfg!(feature = "boring-utls") {
-            TlsBackend::BoringUtls
-        } else {
-            TlsBackend::CustomTls13
-        };
+        let expected = TlsBackend::CustomTls13;
         for fingerprint in [
             "chrome",
             "chrome_pq",
@@ -286,12 +275,8 @@ mod dispatch_tests {
         // random: backend follows the process parrot pick.
         let resolved = resolve(&utls("random"), "example.com", &ResolveContext::tcp(false))
             .expect("random resolves");
-        let expected_random =
-            if cfg!(feature = "boring-utls") && resolved.parrot == Some("chrome_133") {
-                TlsBackend::BoringUtls
-            } else {
-                TlsBackend::CustomTls13
-            };
+        let expected_random = TlsBackend::CustomTls13;
+        assert!(resolved.fork_profile().is_some());
         assert_eq!(resolved.backend, expected_random, "random");
     }
 
@@ -521,7 +506,7 @@ mod dispatch_tests {
     fn backend_capabilities_shape() {
         let caps = tls_backend_capabilities();
         let names: Vec<_> = caps.iter().map(|c| c.name).collect();
-        assert_eq!(names, ["rustls", "handwritten-tls13", "boring-utls"]);
+        assert_eq!(names, ["rustls", "handwritten-tls13"]);
         // No backend claims TLS below 1.2.
         assert!(caps.iter().all(|c| c.min_version >= "1.2"));
         assert!(caps.iter().all(|c| c.max_version <= "1.3"));

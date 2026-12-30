@@ -15,7 +15,7 @@
    honor every configured field (version bounds, SNI, ALPN,
    certificates/pins, fingerprint, ECH, verification policy).
    Verified by the Capability Resolver pre-check
-   (`crates/transport/src/tls_dispatch.rs::resolve`): one
+   (`crates/tls/src/tls_dispatch.rs::resolve`): one
    `ResolvedTlsConfig`, one backend, unsupported combinations
    error before any byte is written. No field is silently
    ignored, verification is never bypassed by another field,
@@ -36,15 +36,14 @@
 
 ## Architecture
 
-The three existing engines are unchanged; the dispatch layer
-is the unified entry + validation + backend selection:
+The resolver chooses a policy and determines the engine before I/O.
 
-| Backend | Selected when | Versions |
+| Policy and engine | Selected when | Versions |
 |---|---|---|
-| rustls | plain TLS, ECH | 1.2–1.3 |
-| BoringSSL uTLS | boring-conclusion parrot (chrome family/edge/qq/random-when-chrome, per utls_matrix), feature `boring-utls`, no roots/pins/client-cert/cipher overrides/kernel TLS | 1.2–1.3 (bounded by the parrot's offered versions) |
-| Custom TLS 1.3 (tls13.rs) | REALITY and other uTLS fingerprints (catalogue shapes), Vision alone (legacy shapes), boring-conclusion parrots when BoringSSL is off/ineligible | 1.3 only (hello offers catalogue versions ∩ bounds; a TLS 1.2 negotiation errors explicitly) |
-| (none) | fingerprint whose parrot no backend fully expresses (official `360`/`android`), except for Vision without REALITY | explicit resolver error listing the missing elements; no approximate shape, no silent downgrade |
+| rustls | Standard TLS and ECH without a fingerprint | 1.2–1.3, ECH requires 1.3 |
+| CustomTls13 with rustls hooks | Eligible TCP profiles, including REALITY with Vision. 30 fixed IDs plus the process-wide `randomized` template | 1.3 only. Legacy offer fields do not enable another protocol. |
+| CustomTls13 with handwritten TLS | Verified static uTLS ECH, Vision without REALITY, kTLS, SNI outside rustls DNS syntax and the existing Firefox/Safari HTTP/1.1 dual-version offer | 1.3, plus the narrow dual-version exception in `handwritten_tls12` |
+| (none) | Eight TLS 1.2-only IDs including the `360` and `android` targets, and three 0x6399 IDs | Explicit configuration error. No substitution, including with Vision. |
 | (none) | explicit `min_version`/`max_version` 1.0/1.1 (either bound) | TLS 1.0/1.1 support was removed (user decision): explicit resolver error on every entry (TCP, QUIC/DTLS config, server, ECH/uTLS/REALITY/Vision), minimum TLS 1.2; never silently raised to 1.2, never a downgrade retry |
 
 Version semantics: `min_version` is a floor and `max_version`
@@ -84,18 +83,11 @@ certificate-pin are checked even with `insecure`; bare
 in config. The validator rejects a handshake whose backend
 reports verification was skipped under any other policy.
 
-The former optional OpenSSL legacy backend (`legacy-tls`
-feature, vendored OpenSSL 3) and its tls-contract CI jobs
-(`legacy-tls`, `legacy-boring-both`, `android-legacy-tls`)
-were deleted with it; no build links OpenSSL for TLS. The
-remaining optional backend is `boring-utls` (default off,
-forwarded through engine/box/ffi; a default build does not
-link BoringSSL), gated by the tls-contract `boring-utls`
-job and the `boring-forwarding-default-off` guard (default
-build links neither OpenSSL nor BoringSSL; opting into
-boring-utls pulls BoringSSL through the forwarding chain).
-See docs/parity/diff-external-corners.md X4 for the recorded
-deviation.
+The TLS contract workflow exercises the default implementation and
+rejects OpenSSL and BoringSSL dependencies in the normal dependency
+trees of the CLI and FFI under default and all features. The removed
+optional backends cannot be enabled. See docs/tls-parity.md for the
+current catalogue and historical decisions.
 
 Audit evidence for why this layer exists:
 docs/tls13-version-audit.md. Consistency matrix:

@@ -259,10 +259,11 @@ pub(crate) fn parse_tls(
         // Official enum (option/tls.go) via the uTLS
         // catalogue; names outside it are rejected like
         // common/tls/utls_client.go.
-        if !common::utls_catalog::is_official_fingerprint_name(&fingerprint) {
-            return Err(invalid(format!(
-                "{what} tls: unknown uTLS fingerprint: {fingerprint}"
-            )));
+        if let Some(reason) = common::utls_catalog::fingerprint_error(
+            &fingerprint,
+            out.enabled && get_bool(utls, "enabled"),
+        ) {
+            return Err(invalid(format!("{what} tls: {reason}")));
         }
         out.utls = Some(UtlsOptions {
             enabled: get_bool(utls, "enabled"),
@@ -976,4 +977,58 @@ pub(crate) fn validate_curves(curves: &[String], what: &str) -> Result<(), Confi
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn utls_catalogue_errors_are_explicit_in_json_and_provider_overrides() {
+        let mut denied = 0;
+        for profile in common::utls_catalog::PARROTS {
+            let reason = profile.unsupported_reason();
+            let mut names = vec![profile.name];
+            match profile.name {
+                "android_11_ok_http" => names.push("android"),
+                "360_7_5" => names.push("360"),
+                _ => {}
+            }
+            for fp in names {
+                let tls =
+                    serde_json::json!({"enabled":true,"utls":{"enabled":true,"fingerprint":fp}});
+                let direct = serde_json::json!({"tls":tls});
+                let overrides = serde_json::json!({"override_tls":tls});
+                let direct = parse_tls(direct.as_object().unwrap(), "test")
+                    .err()
+                    .unwrap()
+                    .to_string();
+                let provider = crate::provider::parse_provider_overrides(
+                    overrides.as_object().unwrap(),
+                    "test",
+                )
+                .err()
+                .unwrap()
+                .to_string();
+                for error in [direct, provider] {
+                    assert!(error.contains(fp), "{error}");
+                    assert!(
+                        error.contains(reason.unwrap_or("unknown uTLS fingerprint")),
+                        "{error}"
+                    );
+                }
+                if reason.is_some() {
+                    denied += 1;
+                }
+            }
+        }
+        assert_eq!(denied, 13);
+
+        for fp in ["360", "android"] {
+            for (tls_on, utls_on) in [(false, true), (true, false)] {
+                let direct = serde_json::json!({"tls":{"enabled":tls_on,"utls":{"enabled":utls_on,"fingerprint":fp}}});
+                assert!(parse_tls(direct.as_object().unwrap(), "test").is_ok());
+            }
+        }
+    }
 }

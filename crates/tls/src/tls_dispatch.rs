@@ -16,20 +16,11 @@
 //!    docs/tls-parity.md) records config/backend/ClientHello
 //!    features/negotiated result per combination.
 //!
-//! Backends (existing engines, architecture unchanged):
-//! rustls (default plain TLS + ECH), BoringSSL uTLS
-//! (boring-conclusion parrots per utls_matrix, feature
-//! `boring-utls`), and CustomTls13 (REALITY/Vision/other fingerprints).
-//! Within CustomTls13, fork_profile selects one TLS engine before I/O.
-//! Allowlisted TCP profiles use rustls hooks for plain TLS and REALITY.
-//! Plain Vision, kTLS, actual ECH and other profiles retain tls13. Batch 2
-//! fingerprint wiring: the selected backend must fully
-//! express the resolved catalogue parrot (registered
-//! deviations aside) or resolution errors before any byte
-//! — a none-conclusion parrot (official `360`/`android`)
-//! is an explicit error listing the missing elements,
-//! never an approximate shape. Only Vision without REALITY
-//! retains legacy shapes outside the matrix.
+//! Rustls handles standard TLS and ECH. CustomTls13 resolves one engine
+//! before I/O for fingerprints, REALITY, Vision and kTLS. The hooks support
+//! fresh TCP catalogue and generated profiles. ECH, ordinary Vision, kTLS
+//! and dual-version offers have separate requirements.
+//! An unsupported catalogue entry is a configuration error.
 //! TLS 1.0/1.1 support was removed (user decision): an
 //! explicit `min_version`/`max_version` of 1.0/1.1 (either
 //! bound, below TLS 1.2) is an explicit resolver error on
@@ -152,7 +143,6 @@ impl VersionRange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsBackend {
     Rustls,
-    BoringUtls,
     CustomTls13,
 }
 
@@ -160,13 +150,12 @@ impl TlsBackend {
     pub fn name(self) -> &'static str {
         match self {
             Self::Rustls => "rustls",
-            Self::BoringUtls => "boringssl-utls",
             Self::CustomTls13 => "custom-tls13",
         }
     }
     pub fn supported_versions(self) -> &'static [TlsVersion] {
         match self {
-            Self::Rustls | Self::BoringUtls => &[TlsVersion::V13, TlsVersion::V12],
+            Self::Rustls => &[TlsVersion::V13, TlsVersion::V12],
             Self::CustomTls13 => &[TlsVersion::V13],
         }
     }
@@ -270,25 +259,40 @@ pub struct ResolvedTlsConfig {
 }
 
 impl ResolvedTlsConfig {
-    /// The three backends continue to define capability and policy. Only the
-    /// fresh plain and REALITY TLS 1.3 subset of CustomTls13 uses the fork engine.
-    /// This decision precedes any I/O and is never revisited after failure.
-    pub fn fork_profile(&self) -> Option<&'static common::utls_catalog::Parrot> {
-        if self.backend != TlsBackend::CustomTls13
-            || self.offered_versions != [TlsVersion::V13]
-            || self.reality != (self.verify_policy == VerifyPolicy::RealityAuth)
-            || self.ech
-            || (self.vision_splice && !self.reality)
-            || self.kernel_tx
-            || self.kernel_rx
-            || self
+    fn can_use_hooks(&self) -> bool {
+        self.backend == TlsBackend::CustomTls13
+            && self.offered_versions == [TlsVersion::V13]
+            && self.reality == (self.verify_policy == VerifyPolicy::RealityAuth)
+            && !self.ech
+            && (!self.vision_splice || self.reality)
+            && !self.kernel_tx
+            && !self.kernel_rx
+            && self
                 .sni
                 .as_deref()
-                .is_some_and(|name| rustls::pki_types::DnsName::try_from(name).is_err())
-        {
+                .is_none_or(|name| rustls::pki_types::DnsName::try_from(name).is_ok())
+    }
+
+    /// A fixed catalogue ID only. Generated templates have no parrot.
+    pub fn fork_profile(&self) -> Option<&'static common::utls_catalog::Parrot> {
+        if !self.can_use_hooks() {
             return None;
         }
         crate::utls_fork::selected(self.parrot?)
+    }
+
+    fn fork_generated(&self) -> bool {
+        self.parrot.is_none()
+            && self.fingerprint.as_deref() == Some("randomized")
+            && self.can_use_hooks()
+    }
+
+    /// Select once, before writing. Plan/handshake errors propagate directly.
+    pub(crate) fn fork_shape(&self) -> Option<crate::tls13::Shape> {
+        if self.fork_generated() {
+            return Some(crate::tls13::randomized_shape().clone());
+        }
+        self.fork_profile().map(crate::tls13::parrot_shape)
     }
 
     /// ClientHello feature record for the tls-parity matrix.
@@ -319,6 +323,8 @@ impl ResolvedTlsConfig {
         }
         if self.fork_profile().is_some() {
             features.push("engine=rustls-netlab-hooks".into());
+        } else if self.fork_generated() {
+            features.push("engine=rustls-netlab-hooks-generated".into());
         }
         if let Some(parrot) = self.parrot {
             features.push(format!("parrot={parrot}"));
@@ -470,11 +476,7 @@ pub(crate) fn handwritten_tls12(tls: &TlsOptions, vision: bool) -> bool {
         && matches!(tls.max_version.as_str(), "" | "1.3")
 }
 
-/// Shared trust restrictions for BoringSSL and verified static uTLS ECH.
-/// For ordinary uTLS, a replacement CA pool or valid leaf pins give us
-/// an explicit trust source. Keep store overrides, SBR-only policies,
-/// unsupported key configurations and unrecognised pins on the original
-/// backend. As in common/tls/utls_client.go, uTLS ignores curve_preferences.
+/// Trust and identity restrictions for verified static uTLS ECH.
 fn profile_eligible(tls: &TlsOptions) -> bool {
     // As in verify::effective_roots, an outbound CA replaces the store.
     // Without that override, keep the existing global store restriction.
@@ -608,7 +610,9 @@ pub(crate) fn resolve_for_handshake(
     }
     if let Some(fingerprint) = &fingerprint {
         if !common::utls_catalog::is_official_fingerprint_name(fingerprint) {
-            problems.push(format!("unknown uTLS fingerprint: {fingerprint}"));
+            if let Some(reason) = common::utls_catalog::fingerprint_error(fingerprint, true) {
+                problems.push(reason);
+            }
         }
     }
     // Batch 2: resolve the fingerprint to its catalogue
@@ -623,12 +627,10 @@ pub(crate) fn resolve_for_handshake(
     if let (Some(parrot), Some(crate::utls_matrix::Conclusion::NoneFullyExpressible)) =
         (parrot, parrot_conclusion)
     {
-        if reality || !vision {
-            problems.push(crate::utls_matrix::none_error(
-                parrot,
-                fingerprint.as_deref().unwrap_or_default(),
-            ));
-        }
+        problems.push(crate::utls_matrix::none_error(
+            parrot,
+            fingerprint.as_deref().unwrap_or_default(),
+        ));
     }
     for proto in &tls.alpn {
         if proto.is_empty() || proto.len() > 255 {
@@ -730,29 +732,12 @@ pub(crate) fn resolve_for_handshake(
     let backend = if entry == EntryKind::RustlsConfig {
         TlsBackend::Rustls
     } else if reality || vision || utls || kernel {
-        // Boring first per the capability matrix: any
-        // boring-conclusion parrot (chrome family, edge,
-        // qq, random-when-chrome) when eligible; the
-        // hand-written catalogue shape expresses those
-        // parrots too when BoringSSL is not compiled in or
-        // the config carries fields it cannot honor.
-        let boring_candidate = utls
-            && !ech
-            && !reality
-            && !vision
-            && parrot_conclusion == Some(crate::utls_matrix::Conclusion::Boring)
-            && profile_eligible(tls);
-        if cfg!(feature = "boring-utls") && boring_candidate {
-            TlsBackend::BoringUtls
-        } else {
-            TlsBackend::CustomTls13
-        }
+        TlsBackend::CustomTls13
     } else {
         TlsBackend::Rustls
     };
     // ECH needs independent inner/outer ALPN and the selected profile's
-    // signature list. Use the same verified path for all accepted aliases,
-    // even with boring-utls compiled in. No backend switch on rejection.
+    // signature list. Use the same verified path for all accepted aliases. No backend switch on rejection.
     if ech && utls {
         let name = client_name(tls, server);
         if backend != TlsBackend::CustomTls13
@@ -860,25 +845,9 @@ pub(crate) fn resolve_for_handshake(
             );
         }
     }
-    if backend == TlsBackend::BoringUtls && !profile_eligible(tls) {
-        problems.push(
-            "boringssl-utls backend cannot honor the configured roots/pins/client-cert/cipher fields"
-                .into(),
-        );
-    }
-
     let mut offered = versions.offered(backend.supported_versions());
     if backend == TlsBackend::CustomTls13 && handwritten_tls12(tls, vision) {
         offered.push(TlsVersion::V12);
-    }
-    if backend == TlsBackend::BoringUtls {
-        // The parrot's own offered versions bound the
-        // handshake too (e.g. a TLS 1.2-max parrot could
-        // never negotiate 1.3); entries below TLS 1.2 are
-        // dropped with the removed TLS 1.0/1.1 support.
-        if let Some(parrot_versions) = parrot.and_then(|parrot| parrot.offered_versions()) {
-            offered.retain(|version| parrot_versions.contains(&version.wire()));
-        }
     }
     if ech {
         offered.retain(|version| *version == TlsVersion::V13);
@@ -931,22 +900,11 @@ pub(crate) fn resolve_for_handshake(
         tls.certificate_server_name.clone()
     };
     let sni = client_sni(tls, server);
-    // Validate against the same outer offer that the hand-written encoder
-    // emits. ECH still validates the inner list, and BoringSSL uses the
-    // ordinary profile defaults only when no protocols were configured.
+    // Both TLS 1.3 encoders use this ALPN offer. ECH validates the inner list.
     let alpn = if !ech && backend == TlsBackend::CustomTls13 && (utls || reality || vision) {
         crate::tls13::select_shape(tls, vision)
             .effective_alpn(tls)
             .to_vec()
-    } else if !ech && tls.alpn.is_empty() && backend == TlsBackend::BoringUtls {
-        match parrot.and_then(|parrot| {
-            parrot.extension(|ext| matches!(ext, common::utls_catalog::Extension::Alpn(_)))
-        }) {
-            Some(common::utls_catalog::Extension::Alpn(protocols)) => {
-                protocols.iter().map(|proto| proto.to_string()).collect()
-            }
-            _ => Vec::new(),
-        }
     } else {
         tls.alpn.clone()
     };
@@ -1077,8 +1035,7 @@ mod tests {
         assert!(err.contains("TLS 1.2-only"), "{err}");
         let err = resolve_tcp(&utls("android")).unwrap_err().to_string();
         assert!(err.contains("TLS 1.2-only"), "{err}");
-        // A TLS 1.2-only parrot cannot authenticate REALITY. Vision
-        // without REALITY keeps its previous legacy handling.
+        // Neither REALITY nor a Vision transport can bypass a rejected ID.
         let mut reality = utls("360");
         reality.reality = Some(RealityOptions {
             enabled: true,
@@ -1094,27 +1051,21 @@ mod tests {
                 assert!(error.contains("TLS 1.2-only"), "{fingerprint}: {error}");
             }
         }
-        let resolved = resolve(&utls("android"), "example.com", &ResolveContext::tcp(true))
-            .expect("vision+android legacy path");
+        for fp in ["android", "360"] {
+            let err = resolve(&utls(fp), "example.com", &ResolveContext::tcp(true)).unwrap_err();
+            assert!(err.to_string().contains("TLS 1.2-only"));
+        }
+        let resolved = resolve(&utls("qq"), "example.com", &ResolveContext::tcp(true))
+            .expect("vision with a supported legacy shape");
         assert_eq!(resolved.backend, TlsBackend::CustomTls13);
     }
 
     #[test]
     fn utls_explicit_trust_keeps_backend_and_policy_boundaries() {
         use super::{TlsBackend, VerifyPolicy};
-        let expected = if cfg!(feature = "boring-utls") {
-            TlsBackend::BoringUtls
-        } else {
-            TlsBackend::CustomTls13
-        };
         let pin = "A".repeat(43) + "=";
         for name in ["chrome", "edge", "qq", "firefox", "safari", "ios"] {
-            let eligible = matches!(name, "chrome" | "edge" | "qq");
-            let backend = if eligible {
-                expected
-            } else {
-                TlsBackend::CustomTls13
-            };
+            let backend = TlsBackend::CustomTls13;
             let mut roots = utls(name);
             roots.certificate_path = "ca.pem".into();
             let mut pinned = utls(name);
@@ -1136,16 +1087,10 @@ mod tests {
                     let resolved = resolve_tcp(&tls).unwrap();
                     assert_eq!(resolved.backend, backend, "{name}");
                     assert_eq!(resolved.verify_policy, policy);
-                    assert_eq!(
-                        resolved.offered_versions.contains(&TlsVersion::V12),
-                        backend == TlsBackend::BoringUtls
-                    );
+                    assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
                     let mut only12 = tls.clone();
                     only12.max_version = "1.2".into();
-                    assert_eq!(
-                        resolve_tcp(&only12).is_ok(),
-                        backend == TlsBackend::BoringUtls
-                    );
+                    assert!(resolve_tcp(&only12).is_err());
                     assert_eq!(
                         resolve(&tls, "example.com", &ResolveContext::tcp(true))
                             .unwrap()
@@ -1185,10 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn boring_conclusion_fingerprints_resolve_with_parrot() {
-        // chrome family variants, edge and qq are
-        // boring-conclusion: BoringSSL when compiled in and
-        // eligible, hand-written catalogue shape otherwise.
+    fn fixed_fingerprints_resolve_with_parrot() {
         for (fingerprint, parrot) in [
             ("chrome", "chrome_133"),
             ("chrome_psk", "chrome_133"),
@@ -1202,13 +1144,8 @@ mod tests {
             let resolved = resolve_tcp(&utls(fingerprint))
                 .unwrap_or_else(|err| panic!("{fingerprint}: {err}"));
             assert_eq!(resolved.parrot, Some(parrot), "{fingerprint}");
-            let expected = if cfg!(feature = "boring-utls")
-                && matches!(parrot, "chrome_133" | "edge_85" | "qq_11_1")
-            {
-                TlsBackend::BoringUtls
-            } else {
-                TlsBackend::CustomTls13
-            };
+            let expected = TlsBackend::CustomTls13;
+            assert_eq!(resolved.fork_profile().unwrap().name, parrot);
             assert_eq!(resolved.backend, expected, "{fingerprint}");
             assert_eq!(resolved.alpn, ["h2", "http/1.1"], "{fingerprint}");
         }
@@ -1962,7 +1899,7 @@ mod tests {
         max12.max_version = "1.2".into();
         assert!(resolve_tcp(&max12).is_err());
         // uTLS fingerprint + kernel stays on the hand-written
-        // backend (never boring, which cannot expose secrets).
+        // backend with record-level access.
         let mut utls_kernel = utls("chrome");
         utls_kernel.kernel_tx = true;
         if cfg!(target_os = "linux") {
