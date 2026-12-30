@@ -123,7 +123,7 @@ pub(crate) struct PlatformState {
     pub(crate) system_proxies: Mutex<Vec<platform::system_proxy::SystemProxyGuard>>,
     pub(crate) owner_finder: Mutex<Option<adapter::OwnerFinder>>,
     pub(crate) owner_generation: std::sync::atomic::AtomicU64,
-    pub(crate) owner_cache: Mutex<HashMap<adapter::OwnerCacheKey, adapter::OwnerCacheValue>>,
+    pub(crate) owner_cache: Mutex<HashMap<adapter::OwnerCacheKey, CachedOwner>>,
 }
 
 // Group connection interruption types and the
@@ -164,4 +164,10 @@ impl Drop for Engine {
             }
         }
     }
+}
+
+/// A hit promotes recency without extending the 200 ms ownership lifetime.
+pub(crate) struct CachedOwner {
+    pub(crate) result: adapter::OwnerCacheValue,
+    pub(crate) last_used: std::time::Instant,
 }

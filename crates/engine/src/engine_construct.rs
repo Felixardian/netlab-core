@@ -663,12 +663,13 @@ impl Engine {
                 // hostname would make Android's InetSocketAddress(String, int)
                 // do a blocking system lookup on the engine worker. Keep all
                 // inherited metadata, but skip owner lookup for synthetic tuples.
+                let destination = target.host.parse::<IpAddr>().ok();
                 if (self.platform_host.load(Ordering::Relaxed)
                     || target.meta.preferred_by_dns_context)
                     && (src_port == 0
                         || target.port == 0
                         || !matches!(target.network.as_str(), "tcp" | "udp")
-                        || target.host.parse::<IpAddr>().is_err())
+                        || destination.is_none())
                 {
                     return target;
                 }
@@ -685,15 +686,39 @@ impl Engine {
                             .flat_map(|(_, _, addrs)| addrs.iter().copied()),
                     )
                     .collect();
-                let local_source =
-                    src_ip.is_loopback() || known_addrs.is_empty() || known_addrs.contains(&src_ip);
+                // libbox MyInterfaceAddress also includes the application's
+                // own TUN addresses. A subnet neighbour is not a local socket.
+                let local_source = src_ip.is_loopback()
+                    || known_addrs.is_empty()
+                    || known_addrs.contains(&src_ip)
+                    || self
+                        .options
+                        .inbounds
+                        .iter()
+                        .any(|inbound| match &inbound.kind {
+                            option::InboundKind::Tun(t) => t.address.iter().any(|p| {
+                                p.split_once('/')
+                                    .and_then(|(ip, _)| ip.parse::<IpAddr>().ok())
+                                    == Some(src_ip)
+                            }),
+                            _ => false,
+                        });
                 if local_source {
+                    // AddrPort keys canonicalize numeric spellings. A non-platform
+                    // searcher can query by source alone for a domain destination.
+                    // Never give a name to a socket callback that might resolve it.
+                    let owner_host = destination.map(|ip| ip.to_string()).unwrap_or_default();
+                    let owner_port = if destination.is_some() {
+                        target.port
+                    } else {
+                        0
+                    };
                     let key = (
                         target.network.clone(),
                         src_ip.to_string(),
                         src_port,
-                        target.host.clone(),
-                        target.port,
+                        owner_host.clone(),
+                        owner_port,
                         find_level,
                     );
                     let generation = self.platform.owner_generation.load(Ordering::Acquire);
@@ -702,9 +727,14 @@ impl Engine {
                         .owner_cache
                         .lock()
                         .unwrap()
-                        .get(&key)
-                        .filter(|(at, _)| at.elapsed() <= std::time::Duration::from_millis(200))
-                        .map(|(_, owner)| owner.clone());
+                        .get_mut(&key)
+                        .filter(|entry| {
+                            entry.result.0.elapsed() <= std::time::Duration::from_millis(200)
+                        })
+                        .map(|entry| {
+                            entry.last_used = std::time::Instant::now();
+                            entry.result.1.clone()
+                        });
                     let owner = match cached {
                         Some(owner) => owner,
                         None => {
@@ -714,8 +744,8 @@ impl Engine {
                                     if target.network == "udp" { 17 } else { 6 },
                                     &src_ip.to_string(),
                                     i32::from(src_port),
-                                    &target.host,
-                                    i32::from(target.port),
+                                    &owner_host,
+                                    i32::from(owner_port),
                                 )
                             });
                             let mut cache = self.platform.owner_cache.lock().unwrap();
@@ -723,17 +753,34 @@ impl Engine {
                             // host callback cannot repopulate a newer network.
                             if self.platform.owner_generation.load(Ordering::Acquire) == generation
                             {
-                                cache.retain(|_, (at, _)| {
-                                    at.elapsed() <= std::time::Duration::from_millis(200)
+                                cache.retain(|_, entry| {
+                                    entry.result.0.elapsed()
+                                        <= std::time::Duration::from_millis(200)
                                 });
-                                if cache.len() >= 256 {
-                                    cache.clear();
+                                if cache.len() >= 256 && !cache.contains_key(&key) {
+                                    if let Some(oldest) = cache
+                                        .iter()
+                                        .min_by_key(|(_, entry)| entry.last_used)
+                                        .map(|(key, _)| key.clone())
+                                    {
+                                        cache.remove(&oldest);
+                                    }
                                 }
-                                cache.insert(key, (std::time::Instant::now(), owner.clone()));
+                                let now = std::time::Instant::now();
+                                cache.insert(
+                                    key,
+                                    crate::engine_state::CachedOwner {
+                                        result: (now, owner.clone()),
+                                        last_used: now,
+                                    },
+                                );
                             }
                             owner
                         }
                     };
+                    if self.platform.owner_generation.load(Ordering::Acquire) != generation {
+                        return target;
+                    }
                     if let Some(owner) = owner {
                         if target.meta.process_name.is_none() {
                             target.meta.process_name = owner.process_name();
