@@ -59,13 +59,11 @@ pub async fn naive_quic_dial(
             gecko: None,
             default_alpn: Some("h3"),
             congestion: params.congestion_control,
+            hy2_upload: None,
             brutal_bps: 0,
             detour: params.detour,
             hy2_defaults: false,
             early_data: false,
-            brutal_debug: false,
-            logger: None,
-            log_tag: String::new(),
         };
         let (endpoint, conn, _accepted) =
             connect(engine, cache, &dial, &target.inbound, true).await?;

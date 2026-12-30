@@ -48,13 +48,11 @@ pub(super) async fn tuic_conn(
         gecko: None,
         default_alpn: None,
         congestion: params.congestion_control,
+        hy2_upload: None,
         brutal_bps: 0,
         detour: params.detour,
         hy2_defaults: false,
         early_data: params.zero_rtt_handshake,
-        brutal_debug: false,
-        logger: None,
-        log_tag: String::new(),
     };
     let (endpoint, conn, accepted) = connect(engine, cache, &dial, inbound, false).await?;
     tuic_handshake(&conn, params, uuid, accepted);

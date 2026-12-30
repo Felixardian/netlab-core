@@ -22,7 +22,7 @@
 //! Crate choices (generic ecosystem, no Concord/mihomo code): quinn
 //! (QUIC + rustls), h3/h3-quinn (HTTP/3 auth only), blake2
 //! (salamander). Hysteria2 selects the standard BBR profile when
-//! unspecified, or Brutal for a configured upload rate. TUIC keeps
+//! unspecified, or Brutal at the negotiated upload rate. TUIC keeps
 //! Quinn BBR for congestion_control=bbr. Chrome parrot TLS
 //! fingerprinting is not ported. Detour (QUIC through another
 //! outbound) errors at config time. Request headers are written
@@ -185,11 +185,10 @@ struct DialParams<'a> {
     /// Default ALPN when tls.alpn is empty (h3 / hysteria).
     default_alpn: Option<&'a str>,
     congestion: &'a str,
-    /// Brutal fixed rate in bits/sec; 0 = not brutal.
+    /// Per-dial switch for Hysteria2 clients with an upload hint.
+    hy2_upload: Option<Arc<quic::brutal::DynamicBrutalConfig>>,
+    /// Hysteria v1 fixed rate in bits/sec; 0 = not brutal.
     brutal_bps: u64,
-    brutal_debug: bool,
-    logger: Option<Arc<common::Logger>>,
-    log_tag: String,
     /// Dialer detour tag: QUIC datagrams ride its UDP relay.
     detour: Option<&'a str>,
     hy2_defaults: bool,
@@ -269,13 +268,15 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
     t.datagram_receive_buffer_size(Some(65_536));
     t.datagram_send_buffer_size(65_536);
     t.max_concurrent_uni_streams(quinn::VarInt::from_u64(100).unwrap());
-    if p.brutal_bps > 0 {
+    if let Some(upload) = &p.hy2_upload {
+        t.congestion_controller_factory(upload.clone());
+    } else if p.brutal_bps > 0 {
         // sing-quic hysteria/congestion Brutal (quic::brutal).
         t.congestion_controller_factory(Arc::new(quic::brutal::BrutalConfig {
             bps: p.brutal_bps,
-            debug: p.brutal_debug,
-            logger: p.logger.clone(),
-            log_tag: p.log_tag.clone(),
+            debug: false,
+            logger: None,
+            log_tag: String::new(),
         }));
     } else {
         match p.congestion {
@@ -933,10 +934,8 @@ mod tests {
             gecko: None,
             default_alpn: Some("h3"),
             congestion: "bbr",
+            hy2_upload: None,
             brutal_bps: 0,
-            brutal_debug: false,
-            logger: None,
-            log_tag: String::new(),
             detour: None,
             hy2_defaults: true,
             early_data: true,
@@ -1106,10 +1105,8 @@ mod tests {
             gecko: None,
             default_alpn: Some("h3"),
             congestion: "",
+            hy2_upload: None,
             brutal_bps: 0,
-            brutal_debug: false,
-            logger: None,
-            log_tag: String::new(),
             detour: None,
             hy2_defaults: false,
             early_data: false,
@@ -1149,10 +1146,8 @@ mod tests {
             gecko: None,
             default_alpn: Some("h3"),
             congestion: "",
+            hy2_upload: None,
             brutal_bps: 0,
-            brutal_debug: false,
-            logger: None,
-            log_tag: String::new(),
             detour: None,
             hy2_defaults,
             early_data: false,
