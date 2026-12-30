@@ -256,3 +256,37 @@ fn logical_domain_strategy_inherits_through_as_is() {
     // A parent's strategy cannot turn an empty leaf into a valid condition.
     assert!(error(json!({"route":{"rules":[{"type":"logical","mode":"and","rules":[{}],"domain_match_strategy":"fqdn_only","action":"reject"}]}})).contains("missing conditions"));
 }
+
+#[test]
+fn headless_strategy_affects_source_matching_and_blocks_lossy_binary_output() {
+    let rule = json!({"type":"logical","mode":"and","domain_match_strategy":"fqdn_only",
+ "rules":[{"type":"logical","mode":"or","rules":[{"domain":"api.lab.test"}]},
+ {"domain":"sniff.test","domain_match_strategy":"sniffhost_only"}]});
+    let e = engine(json!({"route":{"rule_set":[{"tag":"s","rules":[rule]}],
+ "rules":[{"rule_set":"s","action":"reject"}]}}));
+    let mut t = target("api.lab.test", 443);
+    t.meta.sniffed_domain = Some("sniff.test".into());
+    assert_eq!(
+        e.route_decision(&t).unwrap(),
+        RouteDecision::reject_default()
+    );
+    t.meta.sniffed_domain = None;
+    assert_eq!(
+        e.route_decision(&t).unwrap(),
+        RouteDecision::Outbound("direct".into())
+    );
+    for item in [
+        rule,
+        json!({"domain":"lab.test","domain_match_strategy":"prefer_fqdn"}),
+    ] {
+        let parsed = option::parse_headless_rule(&item).unwrap();
+        assert!(route::srs::write_srs(&[parsed])
+            .unwrap_err()
+            .to_string()
+            .contains("domain_match_strategy"));
+    }
+    let plain =
+        option::parse_headless_rule(&json!({"domain":"lab.test","domain_match_strategy":"as_is"}))
+            .unwrap();
+    route::srs::write_srs(&[plain]).unwrap();
+}

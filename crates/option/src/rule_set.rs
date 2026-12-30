@@ -367,11 +367,15 @@ pub(crate) fn parse_conditions(
 pub fn parse_headless_rule(v: &Value) -> Result<HeadlessRule, ConfigError> {
     // Also called independently for source rule sets and binary rule
     // conversion. Without a local scope, typed getter errors disappear.
-    let (result, errors) = with_type_error_scope(|| parse_headless_rule_depth(v, 0));
+    let (result, errors) = with_type_error_scope(|| parse_headless_rule_depth(v, 0, None));
     merge_type_errors(result, errors)
 }
 
-fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, ConfigError> {
+fn parse_headless_rule_depth(
+    v: &Value,
+    depth: usize,
+    inherited: Option<&str>,
+) -> Result<HeadlessRule, ConfigError> {
     // P0 recursion guard: unbounded logical nesting in
     // JSON recursed in parse/match/compact until stack
     // overflow. Official SRS reader caps at 100; JSON
@@ -387,19 +391,22 @@ fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, Co
         "logical" => {
             check_keys(
                 obj,
-                &["type", "mode", "rules", "invert"],
+                &["type", "mode", "rules", "invert", "domain_match_strategy"],
                 "logical headless rule",
             )?;
             let mode = get_str(obj, "mode").ok_or_else(|| invalid("logical rule missing mode"))?;
             if mode != "and" && mode != "or" {
                 return Err(invalid(format!("unknown logical mode: {mode}")));
             }
+            // route/rule/rule_headless.go NewLogicalHeadlessRule.
+            let strategy = parse_domain_match_strategy(obj, "logical headless rule")?;
+            let inherited = strategy.as_deref().or(inherited);
             let mut rules = Vec::new();
             match obj.get("rules") {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(items)) => {
                     for item in items {
-                        rules.push(parse_headless_rule_depth(item, depth + 1)?);
+                        rules.push(parse_headless_rule_depth(item, depth + 1, inherited)?);
                     }
                 }
                 // 125: wrong-typed `rules` is a decode error,
@@ -419,9 +426,12 @@ fn parse_headless_rule_depth(v: &Value, depth: usize) -> Result<HeadlessRule, Co
             let mut allowed: Vec<&str> = HEADLESS_CONDITION_KEYS.to_vec();
             allowed.push("type");
             check_keys(obj, &allowed, "headless rule")?;
-            let conditions = parse_conditions(obj, "headless rule")?;
+            let mut conditions = parse_conditions(obj, "headless rule")?;
             if conditions.is_empty() {
                 return Err(invalid("headless rule: missing conditions"));
+            }
+            if conditions.domain_match_strategy.is_none() {
+                conditions.domain_match_strategy = inherited.map(str::to_owned);
             }
             Ok(HeadlessRule::Default(Box::new(conditions)))
         }

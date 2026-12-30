@@ -1432,6 +1432,7 @@ pub const ROUTE_CONDITION_KEYS: &[&str] = &[
 /// Condition keys accepted in headless (rule-set) rules
 /// (option/rule_set.go DefaultHeadlessRule).
 pub const HEADLESS_CONDITION_KEYS: &[&str] = &[
+    "domain_match_strategy",
     "query_type",
     "network",
     "domain",
