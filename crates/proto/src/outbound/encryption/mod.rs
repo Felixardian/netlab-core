@@ -506,6 +506,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch116_decryption_modes_and_rtt() {
+        let (x_priv, x_pub) = x25519_pair();
+        let (m_priv, m_pub) = mlkem_pair();
+        for (private, public) in [(x_priv, x_pub), (m_priv, m_pub)] {
+            for mode in ["native", "xorpub", "random"] {
+                for rtt in ["0rtt", "1rtt"] {
+                    let server = Arc::new(
+                        VlessDecryption::parse(&format!(
+                            "mlkem768x25519plus.{mode}.600s.{private}"
+                        ))
+                        .unwrap()
+                        .unwrap(),
+                    );
+                    let client = Arc::new(
+                        VlessEncryption::parse(&format!(
+                            "mlkem768x25519plus.{mode}.{rtt}.{public}"
+                        ))
+                        .unwrap()
+                        .unwrap(),
+                    );
+                    echo_round(&client, &server, b"first").await;
+                    echo_round(&client, &server, &[0xa5; 257]).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn server_echo_modes_and_rtt() {
         let (x_priv, x_pub) = x25519_pair();
         let (m_seed, m_pub) = mlkem_pair();
