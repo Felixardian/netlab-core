@@ -83,8 +83,7 @@ pub(super) fn mask_addr(addr: IpAddr, bits: u8) -> IpAddr {
 }
 
 pub(super) fn build_route_ranges(options: &TunOptions) -> Result<Vec<Prefix>, CoreError> {
-    use crate::tun_routes::{route_ranges, RouteTarget};
-    Ok(route_ranges(options, RouteTarget::Linux)?
+    Ok(crate::tun_routes::linux_device_ranges(options)?
         .into_iter()
         .map(|(addr, bits)| Prefix { addr, bits })
         .collect())
