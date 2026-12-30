@@ -215,6 +215,7 @@ impl Engine {
             route: route_manager,
             tunnel: tunnel_manager,
             proto_cache: ProtoCacheState {
+                inbound_replay: Default::default(),
                 anytls_clients: Mutex::new(HashMap::new()),
                 mux_clients: Mutex::new(HashMap::new()),
                 v2ray_pools: Mutex::new(HashMap::new()),

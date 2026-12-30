@@ -11,6 +11,9 @@ impl adapter::ProviderMembers for Engine {
 }
 
 impl DialContext for Engine {
+    fn inbound_replay(&self) -> Option<&adapter::InboundReplay> {
+        Some(&self.proto_cache.inbound_replay)
+    }
     fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
         self.options.route.default_domain_resolver.clone()
     }

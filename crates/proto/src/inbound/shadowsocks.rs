@@ -50,7 +50,7 @@ pub async fn handle_shadowsocks_with(
         names.push(String::new());
     }
     let (stream, dst, index) =
-        crate::outbound::protocol::shadowsocks_accept(stream, method, &passwords).await?;
+        accept_request(engine.as_ref(), tag, stream, method, &passwords).await?;
     let auth_user = names.get(index).filter(|n| !n.is_empty()).cloned();
     let stream = match &tracker {
         Some(tracker) => tracker.wrap_tcp(auth_user.as_deref().unwrap_or(""), stream),
@@ -75,7 +75,7 @@ pub async fn handle_shadowsocks_destinations(
 ) -> Result<(), CoreError> {
     let passwords: Vec<String> = destinations.iter().map(|d| d.password.clone()).collect();
     let (stream, dst, index) =
-        crate::outbound::protocol::shadowsocks_accept(stream, method, &passwords).await?;
+        accept_request(engine.as_ref(), tag, stream, method, &passwords).await?;
     let destination = &destinations[index];
     let _ = (tag, source);
     let ips = if let Ok(ip) = destination.server.parse::<std::net::IpAddr>() {
@@ -471,4 +471,39 @@ pub async fn serve_shadowsocks_udp_dynamic(
             }
         });
     }
+}
+
+async fn accept_request(
+    engine: &dyn DialContext,
+    tag: &str,
+    stream: BoxStream,
+    method: &str,
+    passwords: &[String],
+) -> Result<(BoxStream, common::UdpAddr, usize), CoreError> {
+    let (mut stream, complete) = common::stream::pending_handshake(stream);
+    if method.starts_with("2022-blake3-") {
+        use tokio::io::AsyncReadExt;
+        let salt_len = if method == "2022-blake3-aes-128-gcm" {
+            16
+        } else {
+            32
+        };
+        // shadowaead_2022/{service,service_multi}.go reads the fixed
+        // header once and checks the salt before decrypting the body.
+        let mut header = vec![0; salt_len + 27 + if passwords.len() > 1 { 16 } else { 0 }];
+        if stream.read(&mut header).await? != header.len() {
+            return Err(msg("shadowsocks 2022: short header"));
+        }
+        if engine
+            .inbound_replay()
+            .is_some_and(|r| !r.check(tag, &header[..salt_len], std::time::Duration::from_secs(60)))
+        {
+            return Err(msg("shadowsocks 2022: repeated salt"));
+        }
+        stream = common::prefixed_stream(header, stream);
+    }
+    let (stream, dst, index) =
+        crate::outbound::protocol::shadowsocks_accept(stream, method, passwords).await?;
+    complete();
+    Ok((stream, dst, index))
 }

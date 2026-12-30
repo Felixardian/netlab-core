@@ -31,6 +31,11 @@ pub struct ResolvedHttpClient {
 }
 
 pub trait DialContext: Send + Sync {
+    /// One cache per engine. Stateless test dialers have no inbound service.
+    fn inbound_replay(&self) -> Option<&InboundReplay> {
+        None
+    }
+
     /// route.default_domain_resolver as a narrow value
     /// (Phase 1b: replaces options()).
     fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
@@ -533,4 +538,62 @@ pub trait HttpClientContext: Send + Sync {
         tag: &'a str,
         dst: &'a UdpAddr,
     ) -> BoxFuture<'a, Result<crate::outbound::PacketConn, CoreError>>;
+}
+
+// sing/common/replay.SimpleFilter. Keep one time window per listener.
+// Only decoded VMess IDs and SS2022 salts are stored, never credentials.
+#[derive(Default)]
+pub struct InboundReplay(std::sync::Mutex<std::collections::HashMap<String, ReplayWindow>>);
+
+#[derive(Default)]
+struct ReplayWindow {
+    seen: std::collections::HashSet<Vec<u8>>,
+    order: std::collections::VecDeque<(std::time::Instant, Vec<u8>)>,
+}
+
+impl InboundReplay {
+    pub fn check(&self, tag: &str, id: &[u8], ttl: std::time::Duration) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let window = map.entry(tag.to_owned()).or_default();
+        window.insert(id, ttl, std::time::Instant::now())
+    }
+}
+impl ReplayWindow {
+    fn insert(&mut self, id: &[u8], ttl: std::time::Duration, now: std::time::Instant) -> bool {
+        while self
+            .order
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > ttl)
+        {
+            if let Some((_, old)) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        if self.seen.contains(id) {
+            return false;
+        }
+        self.seen.insert(id.to_vec());
+        self.order.push_back((now, id.to_vec()));
+        true
+    }
+}
+#[cfg(test)]
+mod inbound_replay_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn expires_only_after_window_and_isolates_tags() {
+        for seconds in [60, 120] {
+            let t = Instant::now();
+            let ttl = Duration::from_secs(seconds);
+            let mut w = ReplayWindow::default();
+            assert!(w.insert(&[1; 16], ttl, t));
+            assert!(!w.insert(&[1; 16], ttl, t + ttl));
+            assert!(w.insert(&[1; 16], ttl, t + ttl + Duration::from_nanos(1)));
+            let r = InboundReplay::default();
+            assert!(r.check("a", &[2; 16], ttl));
+            assert!(!r.check("a", &[2; 16], ttl));
+            assert!(r.check("b", &[2; 16], ttl));
+        }
+    }
 }
