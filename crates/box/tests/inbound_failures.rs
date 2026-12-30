@@ -193,3 +193,24 @@ async fn socks5_method_and_request_order() {
         [5, 0, 5, 7, 0, 1, 0, 0, 0, 0, 0, 0]
     );
 }
+
+#[tokio::test]
+async fn http_large_headers_and_parser_errors() {
+    let (_engine, addr) = start("").await;
+    let mut input = b"CONNECT 127.0.0.1:7 HTTP/1.1\r\nX: ".to_vec();
+    input.resize(1 << 20, b'x');
+    input.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(
+        exchange(addr, &input, true).await,
+        b"HTTP/1.1 200 Connection established\r\n\r\n"
+    );
+    for header in [
+        "missing-colon",
+        "Host: a\r\nHost: b",
+        "Content-Length: x",
+        "X: bad\x00value",
+    ] {
+        let wire = format!("CONNECT 127.0.0.1:7 HTTP/1.1\r\n{header}\r\n\r\n");
+        assert_eq!(exchange(addr,wire.as_bytes(),false).await,b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBad Request\n");
+    }
+}
