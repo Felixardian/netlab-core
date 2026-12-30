@@ -548,6 +548,16 @@ fn write_rule(out: &mut Vec<u8>, rule: &HeadlessRule) -> Result<(), CoreError> {
             Ok(())
         }
         HeadlessRule::Default(c) => {
+            // common/srs/binary.go writeRule: SRS cannot encode a
+            // non-default strategy (including inherited strategies).
+            if c.domain_match_strategy
+                .as_deref()
+                .is_some_and(|s| !matches!(s, "" | "as_is"))
+            {
+                return Err(msg(
+                    "domain_match_strategy is not supported in binary rule-sets; use source format",
+                ));
+            }
             out.push(0);
             if !c.query_type.is_empty() {
                 write_u16_list(out, ITEM_QUERY_TYPE, &c.query_type);

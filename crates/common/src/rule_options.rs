@@ -1432,6 +1432,7 @@ pub const ROUTE_CONDITION_KEYS: &[&str] = &[
 /// Condition keys accepted in headless (rule-set) rules
 /// (option/rule_set.go DefaultHeadlessRule).
 pub const HEADLESS_CONDITION_KEYS: &[&str] = &[
+    "domain_match_strategy",
     "query_type",
     "network",
     "domain",
@@ -1533,19 +1534,20 @@ pub const UNMATCHABLE_KEYS: &[&str] = &[
     "response_extra",
 ];
 
+// route/rule/rule_item_port_range.go: ParseUint(base 10, 16 bits)
+// does not accept a leading plus. A reversed interval matches no ports.
 pub fn parse_port_range(s: &str) -> Option<(u16, u16)> {
     let (start, end) = s.split_once(':')?;
-    let start: u16 = if start.is_empty() {
-        0
-    } else {
-        start.parse().ok()?
+    let endpoint = |text: &str, default| {
+        if text.is_empty() {
+            Some(default)
+        } else if text.bytes().all(|b| b.is_ascii_digit()) {
+            text.parse::<u16>().ok()
+        } else {
+            None
+        }
     };
-    let end: u16 = if end.is_empty() {
-        65535
-    } else {
-        end.parse().ok()?
-    };
-    (start <= end).then_some((start, end))
+    Some((endpoint(start, 0)?, endpoint(end, u16::MAX)?))
 }
 
 #[derive(Debug, Clone)]

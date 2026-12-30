@@ -289,16 +289,15 @@ impl RouteManager {
                     .as_deref()
                     .or(self.options.route.default_domain_match_strategy.as_deref())
                     .unwrap_or("as_is");
-                let sniffed = meta.sniffed_domain.as_deref().unwrap_or_default();
+                let sniffed = meta.sniffed_domain.as_deref().filter(|s| !s.is_empty());
                 let picked: &str = match strategy {
                     "prefer_fqdn" => {
                         if dest_ip.is_none() {
                             &target.host
                         } else {
-                            sniffed
+                            sniffed.unwrap_or_default()
                         }
                     }
-                    "prefer_sniffhost" => meta.sniffed_domain.as_deref().unwrap_or(&target.host),
                     "fqdn_only" => {
                         if dest_ip.is_none() {
                             &target.host
@@ -306,10 +305,14 @@ impl RouteManager {
                             ""
                         }
                     }
-                    "sniffhost_only" => sniffed,
-                    _ => meta.sniffed_domain.as_deref().unwrap_or(&target.host),
+                    "sniffhost_only" => sniffed.unwrap_or_default(),
+                    _ => sniffed.unwrap_or(&target.host),
                 };
-                if picked.bytes().any(|b| b.is_ascii_uppercase()) {
+                // adapter/inbound.go NormalizeDomainForMatch strips just one root dot.
+                let picked = picked.strip_suffix('.').unwrap_or(picked);
+                if !picked.is_ascii() {
+                    picked.to_lowercase().into()
+                } else if picked.bytes().any(|b| b.is_ascii_uppercase()) {
                     picked.to_ascii_lowercase().into()
                 } else {
                     picked.into()
@@ -473,13 +476,13 @@ impl RouteManager {
             check!(meta
                 .process_name
                 .as_ref()
-                .is_some_and(|p| c.process_name.contains(p)));
+                .is_some_and(|p| process_matches(&c.process_name, p)));
         }
         if !c.process_path.is_empty() {
             check!(meta
                 .process_path
                 .as_ref()
-                .is_some_and(|p| c.process_path.contains(p)));
+                .is_some_and(|p| process_matches(&c.process_path, p)));
         }
         if !c.process_path_regex.is_empty() {
             check!(meta.process_path.as_ref().is_some_and(|p| {
@@ -538,10 +541,10 @@ impl RouteManager {
                 .is_some_and(|s| c.wifi_ssid.contains(s)));
         }
         if !c.wifi_bssid.is_empty() {
-            check!(meta
-                .wifi_bssid
-                .as_ref()
-                .is_some_and(|s| c.wifi_bssid.iter().any(|w| w.eq_ignore_ascii_case(s))));
+            check!(meta.wifi_bssid.as_ref().is_some_and(|s| {
+                let current = wifi_bssid_key(s);
+                c.wifi_bssid.iter().any(|w| wifi_bssid_key(w) == current)
+            }));
         }
         if !c.gateway_mac_address.is_empty() {
             // route/rule/rule_item_gateway_mac_address.go:
@@ -727,6 +730,51 @@ fn port_range_matches(ranges: &[(u16, u16)], list: &[String], c: &Conditions, po
             .filter_map(|r| parse_port_range(r))
             .any(|(start, end)| port >= start && port <= end)
     }
+}
+
+// route/rule/rule_item_process_name.go processMatchKey. Keep path
+// regular expressions and package names case-sensitive on every platform.
+fn process_matches(configured: &[String], value: &str) -> bool {
+    if cfg!(any(target_os = "macos", windows)) {
+        configured.iter().any(|candidate| {
+            if value.is_ascii() && candidate.is_ascii() {
+                value.eq_ignore_ascii_case(candidate)
+            } else {
+                value.to_lowercase() == candidate.to_lowercase()
+            }
+        })
+    } else {
+        configured.iter().any(|candidate| candidate == value)
+    }
+}
+
+// adapter/network.go NormalizeWIFIBSSID and route/network.go UpdateWIFIState.
+// Only six-octet addresses are equivalent. Compare malformed values literally
+// after trimming, without allocating or rewriting exported/SRS data.
+fn wifi_bssid_key(input: &str) -> Result<[u8; 6], &str> {
+    let text = input.trim();
+    let bytes = text.as_bytes();
+    let (width, separator) = match bytes.len() {
+        12 => (12, 0),
+        14 => (4, b'.'),
+        17 if matches!(bytes[2], b':' | b'-') => (2, bytes[2]),
+        _ => return Err(text),
+    };
+    let mut address = [0; 6];
+    let mut digits = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if i % (width + 1) == width {
+            if byte != separator {
+                return Err(text);
+            }
+            continue;
+        }
+        let nibble = (byte as char).to_digit(16).ok_or(text)? as u8;
+        let octet = &mut address[digits / 2];
+        *octet = (*octet << 4) | nibble;
+        digits += 1;
+    }
+    Ok(address)
 }
 
 fn domain_list_matches(c: &Conditions, host: &str) -> bool {
