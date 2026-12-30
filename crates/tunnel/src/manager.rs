@@ -208,7 +208,17 @@ impl TunnelManager {
         ttl: Option<Duration>,
         now_ms: u64,
     ) {
-        self.connections.lock().unwrap().remove(&info.id);
+        // trafficcontrol.Manager.leave: remove once. A delayed close
+        // must not retire a replacement registered under the same ID.
+        let mut active = self.connections.lock().unwrap();
+        if !active
+            .get(&info.id)
+            .is_some_and(|current| Arc::ptr_eq(current, info))
+        {
+            return;
+        }
+        active.remove(&info.id);
+        drop(active);
         info.closed_unix_ms.store(now_ms.max(1), Ordering::Relaxed);
         let mut recent = self.recent_connections.lock().unwrap();
         recent.push_back(info.clone());
@@ -378,15 +388,28 @@ impl TunnelManager {
     /// in-flight observability snapshot) live until that
     /// reference drops.
     pub fn clear_recent_connections(&self) -> (usize, usize) {
+        self.cleanup_recent_connections(None)
+    }
+
+    /// A GC pass honors the observability window. Explicit clear or no
+    /// window releases every closed record, never the lifetime counters.
+    pub fn cleanup_recent_connections(&self, cutoff_ms: Option<u64>) -> (usize, usize) {
         let mut recent = self.recent_connections.lock().unwrap();
-        let count = recent.len();
-        let bytes = recent.capacity() * std::mem::size_of::<Arc<ConnectionInfo>>()
-            + recent
-                .iter()
-                .map(|info| Self::record_estimate(info))
-                .sum::<usize>();
-        recent.clear();
+        let before = recent.len();
+        let capacity = recent.capacity();
+        let mut bytes = 0;
+        recent.retain(|info| {
+            if cutoff_ms.is_some_and(|cutoff| info.closed_unix_ms.load(Ordering::Relaxed) >= cutoff)
+            {
+                true
+            } else {
+                bytes += Self::record_estimate(info);
+                false
+            }
+        });
         recent.shrink_to_fit();
-        (count, bytes)
+        bytes +=
+            capacity.saturating_sub(recent.capacity()) * std::mem::size_of::<Arc<ConnectionInfo>>();
+        (before - recent.len(), bytes)
     }
 }

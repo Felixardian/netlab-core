@@ -9,6 +9,7 @@ name = "tunnel"
 path = "src/lib.rs"
 
 [dependencies]
+hashlink = "0.12"
 common = { path = "../common", package = "sing-box-common" }
 runtime = { path = "../runtime", package = "sing-box-runtime" }
 net = { path = "../net", package = "sing-box-net" }

@@ -5103,6 +5103,7 @@ dependencies = [
 name = "sing-box-tunnel"
 version = "0.1.0"
 dependencies = [
+ "hashlink",
  "libc",
  "serde_json",
  "sing-box-adapter",

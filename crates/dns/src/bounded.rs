@@ -117,14 +117,11 @@ impl DnsBounded {
             return semaphore.clone();
         }
         if map.len() >= DNS_PER_SERVER_MAP_CAP {
-            // Prune idle semaphores (no permit held). A
-            // concurrent clone about to try_acquire can
-            // briefly split one tag across two semaphores;
-            // that needs 256 distinct live tags plus the
-            // race, and the global level still bounds the
-            // total.
-            let limit = self.per_server_limit;
-            map.retain(|_, semaphore| semaphore.available_permits() < limit);
+            // A cloned semaphore may be between lookup and try_acquire.
+            // Its caller must not race a second budget for the same tag.
+            map.retain(|_, sem| {
+                Arc::strong_count(sem) > 1 || sem.available_permits() < self.per_server_limit
+            });
         }
         if map.len() >= DNS_PER_SERVER_MAP_CAP {
             return self.per_server_overflow.clone();
@@ -255,12 +252,7 @@ pub struct DnsBoundedStats {
 /// (unlocked) gates are pruned first; a key that still
 /// does not fit gets an ephemeral gate that is not
 /// inserted (its establishment still runs, bounded by the
-/// exchange gate, it just cannot single-flight against a
-/// concurrent dial for the same key). Pruning an unlocked
-/// gate another caller cloned but has not locked yet can
-/// split single-flight for that key once; the same race
-/// exists on clear/reset and the pooled result is still
-/// correct, only a duplicate dial is possible.
+/// exchange gate, it just cannot single-flight against another overflow dial).
 pub fn gate_for(
     map: &Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     key: &str,
@@ -284,7 +276,7 @@ pub fn gate_for(
 /// must stay so followers keep single-flighting).
 pub fn prune_idle_gates(map: &mut HashMap<String, Arc<tokio::sync::Mutex<()>>>) -> usize {
     let before = map.len();
-    map.retain(|_, gate| gate.try_lock().is_err());
+    map.retain(|_, gate| Arc::strong_count(gate) > 1 || gate.try_lock().is_err());
     before - map.len()
 }
 
@@ -378,6 +370,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch114_pre_acquire_handles_cannot_split_a_live_gate() {
+        let map = Mutex::new(HashMap::new());
+        let held = gate_for(&map, "held");
+        for i in 0..DNS_GATE_MAP_CAP {
+            gate_for(&map, &i.to_string());
+        }
+        assert!(Arc::ptr_eq(&held, &gate_for(&map, "held")));
+        let bounded = DnsBounded::with_limits(3, 1, 1);
+        let pending = bounded.per_server_semaphore("a");
+        for i in 0..DNS_PER_SERVER_MAP_CAP {
+            bounded.per_server_semaphore(&i.to_string());
+        }
+        let _permit = pending.try_acquire_owned().unwrap();
+        assert!(bounded.try_acquire_exchange("a").is_none());
+        assert_eq!(bounded.gate_stats().gate_dropped_per_server, 1);
+    }
 
     #[test]
     fn exchange_gate_two_levels_try_fail_counted() {

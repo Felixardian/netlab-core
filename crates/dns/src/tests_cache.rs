@@ -825,3 +825,46 @@ async fn completed_leader_after_clear_preserves_replacement_flight() {
     .await
     .expect("replacement flight did not finish");
 }
+
+#[test]
+fn batch114_fakeip_recovery_preserves_live_reverse_owner() {
+    let state = DnsState::new();
+    let ip = "198.18.0.2".parse().unwrap();
+    state
+        .fakeip
+        .lock()
+        .unwrap()
+        .insert_leased("live.test", TYPE_A, ip, 0, 9);
+    let snapshot = HashMap::from([
+        ("stale.test#4".to_string(), "198.18.0.2".to_string()),
+        ("wrong.test#6".to_string(), "198.18.0.3".to_string()),
+        ("ok.test#4".to_string(), "198.18.0.4".to_string()),
+    ]);
+    let restored = state.restore_fakeip(snapshot, 4, 0);
+    assert_eq!(state.fakeip_reverse(ip).as_deref(), Some("live.test"));
+    assert_eq!(restored, 1);
+    let f = state.fakeip.lock().unwrap();
+    assert_eq!(
+        (f.by_ip.len(), f.by_domain.len(), f.lease_renewed.len()),
+        (2, 2, 2)
+    );
+    assert!(f.lease_renewed[&("ok.test".into(), TYPE_A)]
+        .renewed
+        .is_none());
+}
+
+#[test]
+fn batch114_fakeip_full_ipv6_last_usable_and_wrap() {
+    let mut state = FakeIpState {
+        next6: u128::MAX - 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        state.allocate("last.test", TYPE_AAAA, 0, 0, 128),
+        IpAddr::V6(Ipv6Addr::from(u128::MAX - 1))
+    );
+    assert_eq!(
+        state.allocate("next.test", TYPE_AAAA, 0, 0, 128),
+        IpAddr::V6(Ipv6Addr::from(2u128))
+    );
+}

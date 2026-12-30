@@ -464,6 +464,7 @@ pub(crate) fn start_oom_killer(
         // First poll after min_interval (timer.go startLocked).
         let mut interval = min_interval;
         let mut previous_state = 0u8;
+        let mut idle_release = IdleRelease::default();
         loop {
             tokio::time::sleep(interval).await;
             let usage = process_rss_bytes().unwrap_or(0);
@@ -479,9 +480,22 @@ pub(crate) fn start_oom_killer(
             let decision = timer.poll(usage, available, Instant::now());
             interval = decision.interval;
             state.pressure.store(decision.state, Ordering::Relaxed);
+            let connections = engine.host().connection_count();
+            let above_resume = if memory_limit > 0 {
+                usage >= timer.limit_thresholds().2
+            } else {
+                available.is_some_and(|v| v <= timer.available_thresholds(usage).2)
+            };
+            if idle_release.due(
+                Instant::now(),
+                connections,
+                above_resume && !decision.triggered,
+            ) {
+                crate::services::spawn_free_os_memory();
+            }
             let recorder = state.recorder.lock().unwrap().clone();
             if let Some(recorder) = &recorder {
-                recorder.sample(usage, available, decision.state, 0);
+                recorder.sample(usage, available, decision.state, connections);
                 if decision.state != previous_state {
                     recorder.event(serde_json::json!({
                         "t": "state",
@@ -551,4 +565,38 @@ pub(crate) fn start_oom_killer(
         }
     });
     Ok(())
+}
+
+// service/oomkiller/timer.go releaseIdleMemory: Rust has no GC cycle
+// counter, so use the connection drop signal and the same one-second gate.
+#[derive(Default)]
+struct IdleRelease {
+    previous: usize,
+    last: Option<Instant>,
+}
+impl IdleRelease {
+    fn due(&mut self, now: Instant, count: usize, eligible: bool) -> bool {
+        let previous = std::mem::replace(&mut self.previous, count);
+        if !eligible
+            || previous.saturating_sub(count) < 16.max(previous / 10)
+            || self
+                .last
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+#[test]
+fn batch114_idle_release_requires_drop_pressure_and_interval() {
+    let t = Instant::now();
+    let mut gate = IdleRelease::default();
+    assert!(!gate.due(t, 1000, true));
+    assert!(!gate.due(t, 901, true));
+    assert!(gate.due(t, 810, true));
+    assert!(!gate.due(t, 700, true));
+    assert!(!gate.due(t + Duration::from_secs(1), 600, false));
+    assert!(gate.due(t + Duration::from_secs(1), 540, true));
 }

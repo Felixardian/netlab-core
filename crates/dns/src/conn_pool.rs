@@ -477,13 +477,88 @@ impl UdpMux {
 pub struct DnsConnPools {
     udp: Mutex<HashMap<String, Arc<UdpMux>>>,
     stream: Mutex<HashMap<String, Arc<StreamMux>>>,
+    probes: Mutex<HashMap<String, ReuseProbe>>,
     gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+struct ReuseProbe {
+    started: Instant,
+    supported: bool,
+    failures: u8,
+}
+
+pub(super) enum ReuseDecision {
+    Pool,
+    Single,
+    Probe(Instant),
+}
+
 impl DnsConnPools {
+    // dns/transport/multiplexer.go: a non-reusable peer gets at most one
+    // independent probe per minute. The timestamp also fences late results.
+    pub(super) fn reuse_decision(&self, key: &str, now: Instant) -> ReuseDecision {
+        let mut probes = self.probes.lock().unwrap();
+        if let Some(entry) = probes.get(key) {
+            if entry.supported {
+                return ReuseDecision::Pool;
+            }
+            if now.saturating_duration_since(entry.started) < Duration::from_secs(60) {
+                return ReuseDecision::Single;
+            }
+        } else if probes.len() >= MUX_POOL_CAP {
+            probes
+                .retain(|_, v| now.saturating_duration_since(v.started) < Duration::from_secs(60));
+            if probes.len() >= MUX_POOL_CAP {
+                return ReuseDecision::Single;
+            }
+        }
+        probes.insert(
+            key.to_owned(),
+            ReuseProbe {
+                started: now,
+                supported: false,
+                failures: 0,
+            },
+        );
+        ReuseDecision::Probe(now)
+    }
+
+    pub(super) fn finish_probe(&self, key: &str, started: Instant, ok: bool) {
+        if let Some(entry) = self
+            .probes
+            .lock()
+            .unwrap()
+            .get_mut(key)
+            .filter(|e| e.started == started)
+        {
+            entry.supported = ok;
+        }
+    }
+
+    pub(super) fn note_reuse(&self, key: &str, ok: bool) {
+        if let Some(e) = self
+            .probes
+            .lock()
+            .unwrap()
+            .get_mut(key)
+            .filter(|e| e.supported)
+        {
+            if ok {
+                e.failures = 0;
+            } else {
+                e.failures += 1;
+                if e.failures >= 3 {
+                    e.supported = false;
+                    e.started = Instant::now();
+                }
+            }
+        }
+    }
+
     pub fn clear(&self) {
         self.udp.lock().unwrap().clear();
         self.stream.lock().unwrap().clear();
+        self.probes.lock().unwrap().clear();
         self.gates.lock().unwrap().clear();
     }
 
@@ -884,4 +959,45 @@ async fn batch73_last_stream_owner_releases_both_halves() {
         peer.write_all(&[0]).await.is_err(),
         "orphan stream reader survived eviction"
     );
+}
+
+#[test]
+fn batch114_probe_reset_cooldown_and_demotion() {
+    let pool = DnsConnPools::default();
+    let now = Instant::now();
+    assert!(matches!(
+        pool.reuse_decision("t", now),
+        ReuseDecision::Probe(_)
+    ));
+    assert!(matches!(
+        pool.reuse_decision("t", now),
+        ReuseDecision::Single
+    ));
+    pool.clear();
+    let next = now + Duration::from_secs(1);
+    assert!(matches!(
+        pool.reuse_decision("t", next),
+        ReuseDecision::Probe(_)
+    ));
+    pool.finish_probe("t", now, true);
+    assert!(matches!(
+        pool.reuse_decision("t", next),
+        ReuseDecision::Single
+    ));
+    pool.finish_probe("t", next, true);
+    for _ in 0..3 {
+        assert!(matches!(
+            pool.reuse_decision("t", next),
+            ReuseDecision::Pool
+        ));
+        pool.note_reuse("t", false);
+    }
+    assert!(matches!(
+        pool.reuse_decision("t", next),
+        ReuseDecision::Single
+    ));
+    assert!(matches!(
+        pool.reuse_decision("t", next + Duration::from_secs(61)),
+        ReuseDecision::Probe(_)
+    ));
 }

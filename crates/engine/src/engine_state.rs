@@ -13,6 +13,7 @@ use super::*;
 /// 3b-3g. Pure move: field types, defaults, error and
 /// concurrency/cancellation semantics unchanged.
 pub struct Engine {
+    pub(crate) trim_gate: Mutex<common::TrimGate>,
     pub(crate) dns: Arc<dns::DnsRouter>,
     pub(crate) group: Arc<group::GroupManager>,
     /// Provider-injected dynamic nodes, built/stored by
