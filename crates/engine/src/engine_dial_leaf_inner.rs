@@ -19,6 +19,14 @@ impl Engine {
         ) {
             return Ok(kind);
         }
+        self.check_named_detour(detour)?;
+        Ok(kind)
+    }
+
+    pub(super) fn check_named_detour(&self, detour: &str) -> Result<(), CoreError> {
+        if !self.is_endpoint(detour) && self.kind_clone(detour).is_none() {
+            return Err(msg(format!("outbound detour not found: {detour}")));
+        }
         if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == detour) {
             if matches!(
                 &outbound.kind,
@@ -42,7 +50,7 @@ impl Engine {
                 }
             }
         }
-        Ok(kind)
+        Ok(())
     }
 
     pub(crate) async fn dial_leaf_inner(
@@ -51,9 +59,6 @@ impl Engine {
         target: &Target,
         depth: usize,
     ) -> Result<BoxStream, CoreError> {
-        if depth > adapter::OUTBOUND_CHAIN_MAX_DEPTH {
-            return Err(msg("detour chain too deep (cycle?)"));
-        }
         let ctx: Arc<dyn DialContext> = self.clone();
         // Groups resolve to a leaf below; restriction applies to leaves.
         if !matches!(
@@ -951,7 +956,13 @@ impl Engine {
                     common::instance_log_tag("outbound", "tor", tag),
                 );
                 let client = cell
-                    .get_or_try_init(|| proto::outbound::tor::start(&tor_backend, tor_log))
+                    .get_or_try_init(|| {
+                        proto::outbound::tor::start_with_detour(
+                            &tor_backend,
+                            tor_log,
+                            params.detour.clone().map(|tag| (tag, Arc::downgrade(&ctx))),
+                        )
+                    })
                     .await?
                     .clone();
                 proto::outbound::tor::dial(&client, target).await

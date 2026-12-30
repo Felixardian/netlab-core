@@ -41,6 +41,25 @@ pub fn is_closed_or_canceled(error: &CoreError) -> bool {
     }
 }
 
+/// sing/common/exceptions/multi.go: collect serial dial failures in attempt
+/// order. Keep the original error if all attempts report the same failure.
+pub fn dial_errors(mut failures: Vec<CoreError>) -> CoreError {
+    let mut seen = std::collections::HashSet::new();
+    failures.retain(|e| seen.insert(e.to_string()));
+    match failures.len() {
+        0 => msg("network: no destination addresses"),
+        1 => failures.remove(0),
+        _ => msg(format!(
+            "({})",
+            failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

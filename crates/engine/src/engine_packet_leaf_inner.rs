@@ -12,9 +12,6 @@ impl Engine {
         inbound: &str,
         depth: usize,
     ) -> Result<PacketConn, CoreError> {
-        if depth > adapter::OUTBOUND_CHAIN_MAX_DEPTH {
-            return Err(msg("detour chain too deep (cycle?)"));
-        }
         // Multiplex UDP (common/mux client ListenPacket):
         // UDP-over-mux stream through the same outbound.
         let multiplex = match self.kind_clone(tag) {

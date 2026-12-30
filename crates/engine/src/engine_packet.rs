@@ -47,10 +47,10 @@ impl Engine {
                         meta.udp_disable_domain_unmapping,
                     ))
                 }
-                Err(error) => failures.push(format!("{ip}: {error}")),
+                Err(error) => failures.push(error),
             }
         }
-        Err(msg(failures.join("; ")))
+        Err(common::error::dial_errors(failures))
     }
 
     /// Open a routed UDP packet connection to `target`
@@ -185,7 +185,7 @@ impl Engine {
                 } else {
                     vec![server]
                 };
-                let mut last = msg("datagram detour: server did not resolve");
+                let mut errors = Vec::new();
                 for host in candidates {
                     let leaf = engine.resolve_group_network(detour, 0, "udp")?;
                     let addr = UdpAddr::new(host, server_port);
@@ -201,20 +201,18 @@ impl Engine {
                     .await
                     {
                         Ok(conn) => return Ok(adapter::DatagramTransport::Packet(conn, addr)),
-                        Err(error) => {
-                            last = msg(format!(
-                                "detour {leaf} -> {}:{server_port}: {error}",
-                                addr.host
-                            ))
-                        }
+                        Err(error) => errors.push(msg(format!(
+                            "detour {leaf} -> {}:{server_port}: {error}",
+                            addr.host
+                        ))),
                     }
                 }
-                return Err(last);
+                return Err(common::error::dial_errors(errors));
             }
             let ips = engine
                 .resolve_dial_host(&server, domain_resolver.as_ref(), &inbound, false)
                 .await?;
-            let mut last_err = msg("server did not resolve");
+            let mut errors = Vec::new();
             for ip in ips {
                 let local: std::net::SocketAddr = if ip.is_ipv6() {
                     "[::]:0".parse().unwrap()
@@ -224,12 +222,12 @@ impl Engine {
                 match net::bind_udp(local).await {
                     Ok(socket) => match socket.connect((ip, server_port)).await {
                         Ok(()) => return Ok(adapter::DatagramTransport::Socket(Arc::new(socket))),
-                        Err(e) => last_err = e.into(),
+                        Err(e) => errors.push(e.into()),
                     },
-                    Err(e) => last_err = e.into(),
+                    Err(e) => errors.push(e.into()),
                 }
             }
-            Err(last_err)
+            Err(common::error::dial_errors(errors))
         })
     }
 
@@ -247,12 +245,12 @@ impl Engine {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<PacketConn, CoreError>> + Send + 'a>,
     > {
-        Box::pin(async move {
-            adapter::with_exchange_dial_guard(
-                &format!("listen_packet {tag}"),
-                Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
-            )
-            .await?
+        let engine = self.clone();
+        let (tag, dst, inbound) = (tag.to_owned(), dst.clone(), inbound.to_owned());
+        super::engine_dial_leaf::chain_hop(tag.clone(), "udp", async move {
+            engine
+                .listen_packet_leaf_scoped(&tag, &dst, &inbound, depth)
+                .await
         })
     }
 
@@ -274,9 +272,12 @@ impl Engine {
         let dialer = self.dialer_for(tag);
         let inner: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<PacketConn, CoreError>> + Send + '_>,
-        > = Box::pin(net::with_dialer_options(
-            dialer,
-            Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
+        > = Box::pin(net::socket::with_interface_history(
+            self.interface_history(tag, &dialer),
+            net::with_dialer_options(
+                dialer,
+                Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
+            ),
         ));
         if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
             let result = tls::tls::with_ech_config_query(ech_query, inner).await;

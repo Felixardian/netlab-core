@@ -318,12 +318,10 @@ pub async fn start_client(
             dial_ike_tcp(&*engine, options.common.detour.as_deref(), &tag, peer).await?;
         (Arc::new(transport), local_addr)
     } else if let Some(detour) = &options.common.detour {
-        let leaf = engine.resolve_group_network(detour, 0, "udp")?;
-        let conn = Box::pin(engine.listen_packet_leaf(
-            &leaf,
+        let conn = Box::pin(engine.listen_packet_detour(
+            detour,
             &common::UdpAddr::new(server_ip.to_string(), server_port),
             &tag,
-            0,
         ))
         .await?;
         (Arc::new(IkeTransport::Detour(conn)), bind)

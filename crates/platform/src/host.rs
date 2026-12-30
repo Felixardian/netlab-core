@@ -947,12 +947,10 @@ fn protect_fd_required(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
                     default_interface().name
                 ));
             }
-            result.map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("egress blocked: host protect failed for fd {fd}: {error}"),
-                )
-            })
+            // route/network.go ProtectFunc returns the platform error
+            // unchanged. JNI false is already PermissionDenied at the FFI
+            // boundary. Never turn an error into permission to connect.
+            result
         }
         None => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

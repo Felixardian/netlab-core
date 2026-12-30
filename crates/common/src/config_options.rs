@@ -1813,7 +1813,7 @@ pub struct ExperimentalOptions {
     pub debug: Option<DebugOptions>,
     pub observability: Option<ObservabilityOptions>,
     pub urltest_unified_delay: bool,
-    /// F-TR1 frozen XFF policy (extension; official has no
+    /// Optional strict XFF policy (extension; official has no
     /// such field and trusts XFF unconditionally).
     pub x_forwarded_for: crate::XForwardedForOptions,
 }

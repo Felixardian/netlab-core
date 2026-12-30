@@ -794,7 +794,7 @@ pub async fn start_endpoint(
                         .get("address")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    if network != "tcp" {
+                    if !matches!(network, "tcp" | "tcp4" | "tcp6") {
                         engine.log_tagged(
                             LogLevel::Warn,
                             &common::instance_log_tag("endpoint", "tailscale", &inbound),
@@ -814,9 +814,14 @@ pub async fn start_endpoint(
                         inbound: inbound.clone(),
                         meta: Default::default(),
                     };
-                    let upstream = engine
-                        .dial_resolved_server(detour.as_deref(), resolver.as_ref(), &target)
-                        .await;
+                    let upstream = dial_control(
+                        &*engine,
+                        network,
+                        detour.as_deref(),
+                        resolver.as_ref(),
+                        &target,
+                    )
+                    .await;
                     match upstream {
                         Ok(upstream) => proxy_stream(stream, upstream).await,
                         Err(error) => {
@@ -1033,4 +1038,40 @@ pub async fn start_endpoint(
         ),
     );
     Ok(endpoint)
+}
+
+/// SystemDial can pass a TCP family constraint. Keep it across resolution
+/// and send every candidate through the configured control-plane dialer.
+pub(super) async fn dial_control(
+    engine: &dyn DialContext,
+    network: &str,
+    detour: Option<&str>,
+    resolver: Option<&common::DomainResolver>,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let ipv6 = match network {
+        "tcp" => return engine.dial_resolved_server(detour, resolver, target).await,
+        "tcp4" => false,
+        "tcp6" => true,
+        _ => return Err(msg("tailscale control dial requires TCP")),
+    };
+    let ips = engine
+        .resolve_server(&target.host, resolver, &target.inbound)
+        .await?;
+    let mut errors = Vec::new();
+    for ip in ips
+        .into_iter()
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| ip.is_ipv6() == ipv6)
+    {
+        let hop = Target {
+            host: ip.to_string(),
+            ..target.clone()
+        };
+        match engine.dial_detour(detour, &hop).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(common::error::dial_errors(errors))
 }

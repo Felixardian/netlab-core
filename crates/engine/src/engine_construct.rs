@@ -215,6 +215,7 @@ impl Engine {
             route: route_manager,
             tunnel: tunnel_manager,
             proto_cache: ProtoCacheState {
+                interface_history: Mutex::new(HashMap::new()),
                 anytls_clients: Mutex::new(HashMap::new()),
                 mux_clients: Mutex::new(HashMap::new()),
                 v2ray_pools: Mutex::new(HashMap::new()),
@@ -344,7 +345,7 @@ impl Engine {
 
     /// adapter/outbound/manager.go Initialize/sortOutbounds: all declared
     /// dependencies participate, including unused groups and unpicked members.
-    /// Only validate here; the runtime's selection and depth limits are separate.
+    /// Only validate here; dynamic selections are checked on the active dial path.
     pub(crate) fn outbound_dependency_error(&self) -> Option<String> {
         let options = &self.options;
         let mut nodes = Vec::with_capacity(options.outbounds.len() + options.endpoints.len());
@@ -862,13 +863,13 @@ impl Engine {
         // the manager's ResolvePath table (platform::resolve_netns);
         // nothing to pre-resolve here.
         let route = &self.options.route;
-        if dialer.network_strategy.is_none() {
+        // common/dialer/default.go inherits the three selectors as a set.
+        if dialer.network_strategy.is_none()
+            && dialer.network_type.is_empty()
+            && dialer.fallback_network_type.is_empty()
+        {
             dialer.network_strategy = route.default_network_strategy.clone();
-        }
-        if dialer.network_type.is_empty() {
             dialer.network_type = route.default_network_type.clone();
-        }
-        if dialer.fallback_network_type.is_empty() {
             dialer.fallback_network_type = route.default_fallback_network_type.clone();
         }
         if dialer.fallback_delay.is_none_or(|d| d.is_zero()) && !dialer.fallback_immediate {
@@ -884,7 +885,43 @@ impl Engine {
             dialer.fallback_immediate = false;
             dialer.fallback_delay = route_override.fallback_delay;
         }
+        if dialer.network_strategy.is_some()
+            || !dialer.network_type.is_empty()
+            || !dialer.fallback_network_type.is_empty()
+        {
+            dialer.own_interfaces = self
+                .options
+                .inbounds
+                .iter()
+                .filter_map(|i| match &i.kind {
+                    option::InboundKind::Tun(t) => t.interface_name.clone(),
+                    _ => None,
+                })
+                .collect();
+        }
         dialer
+    }
+
+    pub(super) fn interface_history(
+        &self,
+        tag: &str,
+        opts: &common::DialerOptions,
+    ) -> Option<Arc<net::socket::InterfaceHistory>> {
+        if opts.network_strategy.is_none()
+            && opts.network_type.is_empty()
+            && opts.fallback_network_type.is_empty()
+        {
+            return None;
+        }
+        Some(
+            self.proto_cache
+                .interface_history
+                .lock()
+                .unwrap()
+                .entry(tag.to_owned())
+                .or_default()
+                .clone(),
+        )
     }
 
     /// DialerOptions.network restriction for a leaf tag (empty =

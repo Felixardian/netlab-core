@@ -293,9 +293,7 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 /// fd-passthrough wrapper: the underlay TCP fd (multiplex
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
-/// F-TR1 client source from an h1 head: only under an
-/// explicit trusted-proxy policy (default: None, the TCP
-/// peer stands; inbound XFF is never trusted verbatim).
+/// common/badhttp.ForwardedSource, with the optional trusted proxy policy.
 pub(crate) fn forwarded_source_from_head(
     head: &str,
     peer: SocketAddr,
@@ -304,6 +302,7 @@ pub(crate) fn forwarded_source_from_head(
     let values: Vec<&str> = head
         .lines()
         .skip(1)
+        .take_while(|line| !line.is_empty())
         .filter_map(|line| {
             let (key, value) = line.split_once(':')?;
             key.trim()
@@ -312,6 +311,15 @@ pub(crate) fn forwarded_source_from_head(
         })
         .collect();
     xff.client_source(peer, &values)
+}
+
+pub(crate) fn forwarded_http_source(
+    headers: &http::HeaderMap,
+    peer: SocketAddr,
+    xff: &common::XForwardedForOptions,
+) -> SocketAddr {
+    let values = common::XForwardedForOptions::http_values(headers);
+    xff.request_source(peer, &values)
 }
 
 pub async fn accept_websocket(

@@ -644,6 +644,15 @@ async fn handle_http(
         rewritten.push_str("\r\n");
         (h, p, rewritten.into_bytes())
     };
+    let source = match super::accept::forwarded_source_from_head(
+        &head,
+        source,
+        &engine.forwarded_policy(),
+    ) {
+        Some(addr) if addr.port() == 0 => SocketAddr::new(addr.ip(), source.port()),
+        Some(addr) => addr,
+        None => source,
+    };
     let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), auth_user);
     set_domain_resolver(&mut target, domain_resolver);
     let mut prefix = leftover;

@@ -651,9 +651,8 @@ pub async fn open_http_h2_stream(
 
 /// Handler for one accepted h2 transport stream (grpc Tun /
 /// http request body) as a duplex proxy stream. Second
-/// argument is the F-TR1 client source override (only under
-/// an explicit trusted-proxy policy; default None = TCP
-/// peer): port 0 means keep the TCP peer port.
+/// argument is the forwarded source (grpc-lite and HTTP). None retains
+/// the TCP peer. A zero port inherits the peer port.
 pub type H2StreamHandler = std::sync::Arc<
     dyn Fn(
             BoxStream,
@@ -803,12 +802,7 @@ pub async fn grpc_serve(
         let send_stream = respond
             .send_response(response, false)
             .map_err(|e| msg(format!("grpc transport server response: {e}")))?;
-        let xff_values: Vec<&str> = request
-            .headers()
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
+        let xff_values = common::XForwardedForOptions::http_values(request.headers());
         let source = xff.client_source(peer, &xff_values);
         let bridged = h2_bridge_trailers(send_stream, request.into_body(), true, true);
         let handler = handler.clone();
@@ -935,12 +929,7 @@ pub async fn http_serve(
         let send_stream = respond
             .send_response(response, false)
             .map_err(|e| msg(format!("http transport server response: {e}")))?;
-        let xff_values: Vec<&str> = request
-            .headers()
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
+        let xff_values = common::XForwardedForOptions::http_values(request.headers());
         let source = xff.client_source(peer, &xff_values);
         let bridged = h2_bridge(send_stream, request.into_body(), false);
         let handler = handler.clone();

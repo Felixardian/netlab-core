@@ -113,6 +113,11 @@ pub(super) async fn naive_h3_request(
         .map(|a| a.to_string())
         .unwrap_or_default();
     let (host, port) = common::split_host_port(&authority, 443);
+    let source = crate::inbound::accept::forwarded_http_source(
+        request.headers(),
+        source,
+        &engine.forwarded_policy(),
+    );
     let target = target_of(tag, host, port, "tcp", Some(source), auth_user);
     let plan = engine.route_plan(&target, 0, false)?;
     if plan.decision.as_ref().is_some_and(|d| d.is_reject()) {

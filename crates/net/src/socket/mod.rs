@@ -5,10 +5,10 @@
 //! inbound listeners face clients and skip protect.
 
 use common::{BindAddress, DialerOptions};
-use platform::{
-    bind_to_interface, format_os_error, interface_for_type, interface_index, protect_fd,
-    protect_fd_for, resolve_netns, resolve_netns_path, set_socket_mark,
-};
+pub use interfaces::{with_interface_history, InterfaceHistory};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use platform::{format_os_error, resolve_netns};
+use platform::{interface_index, protect_fd, protect_fd_for, resolve_netns_path, set_socket_mark};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
@@ -39,12 +39,11 @@ pub(crate) use sys::{
     with_netns,
 };
 mod dial;
+mod interfaces;
 #[allow(unused_imports)]
 use dial::*;
 #[allow(unused_imports)]
-pub(crate) use dial::{
-    connect_mptcp, connect_tcp_network_types, connect_tcp_with, race_connect, HAPPY_EYEBALLS_DELAY,
-};
+pub(crate) use dial::{connect_mptcp, connect_tcp_with, race_connect, HAPPY_EYEBALLS_DELAY};
 pub use dial::{connect_tcp, connect_tcp_any, connect_tcp_resolved, connect_tcp_std};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unused_imports)]
@@ -234,22 +233,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn race_all_failures_aggregate_in_input_order() {
+    async fn race_all_failures_aggregate_in_completion_order() {
         let a: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let b: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
-        // b fails first (a is slow), but the aggregate must
-        // still list a before b, naming both addresses.
+        // b fails first. E.Errors keeps completion order and coalesces
+        // equal diagnostics from both attempts at a.
         let error = race_connect(
             vec![a, b, a],
             Duration::from_millis(30),
             move |addr| async move {
                 if addr == a {
                     tokio::time::sleep(Duration::from_millis(150)).await;
-                    Err::<SocketAddr, _>(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))
+                    Err::<SocketAddr, _>(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{addr}: connect timeout"),
+                    ))
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
-                        "connection refused",
+                        format!("{addr}: connection refused"),
                     ))
                 }
             },
@@ -257,10 +259,13 @@ mod tests {
         .await
         .unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("all 2 addresses failed"), "{message}");
+        assert_eq!(
+            message,
+            format!("({b}: connection refused | {a}: connect timeout)")
+        );
         let a_pos = message.find("192.0.2.1:443").expect(&message);
         let b_pos = message.find("[2001:db8::1]:443").expect(&message);
-        assert!(a_pos < b_pos, "{message}");
+        assert!(b_pos < a_pos, "{message}");
         assert!(message.contains("connect timeout"), "{message}");
         assert!(message.contains("connection refused"), "{message}");
     }

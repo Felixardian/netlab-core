@@ -584,6 +584,10 @@ struct DetourContext {
 }
 
 impl DialContext for DetourContext {
+    fn forwarded_policy(&self) -> common::XForwardedForOptions {
+        self.engine.forwarded_policy()
+    }
+
     fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
         DialContext::default_domain_resolver(&*self.engine)
     }

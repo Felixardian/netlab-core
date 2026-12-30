@@ -52,6 +52,19 @@ tokio::task_local! {
 }
 
 impl DialProgress {
+    /// Unlike scope(), inheriting a continuation does not reset the timer.
+    pub fn inherit<F: std::future::Future>(
+        future: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        let progress = DIAL_PROGRESS.try_with(Clone::clone).ok();
+        async move {
+            match progress {
+                Some(progress) => DIAL_PROGRESS.scope(progress, future).await,
+                None => future.await,
+            }
+        }
+    }
+
     pub async fn scope<F: std::future::Future>(&self, dial: F) -> F::Output {
         *self.0.lock().unwrap() = DialState {
             start: Some(std::time::Instant::now()),
@@ -260,6 +273,8 @@ pub struct DialerOptions {
     /// fragmentation there and disables it (DF) elsewhere
     /// (common/dialer/default.go, common/listener/listener_udp.go).
     pub udp_fragment_default: bool,
+    /// Runtime only, analogous to InterfaceMonitor.MyInterfaces.
+    pub own_interfaces: Vec<String>,
     pub network_strategy: Option<String>,
     pub network_type: Vec<String>,
     pub fallback_network_type: Vec<String>,
@@ -276,6 +291,7 @@ impl DialerOptions {
         // it does not make the dialer non-empty.
         let mut this = self.clone();
         this.udp_fragment_default = false;
+        this.own_interfaces.clear();
         this == DialerOptions::default()
     }
 }

@@ -522,17 +522,17 @@ impl Engine {
         }
         DialStage::Resolve.mark();
         let ips = DialContext::resolve_server(&**self, server, resolver, &target.inbound).await?;
-        let mut last = msg("naive: server did not resolve");
+        let mut errors = Vec::new();
         for ip in ips {
             match self
                 .connect_server(&ip.to_string(), port, detour, None, target, depth)
                 .await
             {
                 Ok(stream) => return Ok(stream),
-                Err(error) => last = error,
+                Err(error) => errors.push(error),
             }
         }
-        Err(last)
+        Err(common::error::dial_errors(errors))
     }
 
     /// Connect to a proxy server: via detour leaf, else resolve the server
@@ -577,17 +577,13 @@ impl Engine {
                     DialStage::Detour.mark();
                     match self.dial_leaf(&leaf, &hop, depth + 1).await {
                         Ok(stream) => return Ok(stream),
-                        Err(e) => errors.push(format!(
+                        Err(e) => errors.push(msg(format!(
                             "detour {leaf} -> {server}:{server_port} ({}): {e}",
                             std::net::SocketAddr::new(ip, server_port)
-                        )),
+                        ))),
                     }
                 }
-                return Err(if errors.is_empty() {
-                    msg(format!("dns: no addresses for {server}"))
-                } else {
-                    msg(errors.join(" | "))
-                });
+                return Err(common::error::dial_errors(errors));
             }
             let leaf = self.resolve_group(detour, 0)?;
             let server_target = Target {

@@ -751,9 +751,8 @@ async fn dial_h3(
     };
     let runtime = quinn::default_runtime().ok_or_else(|| msg("masque-client: no runtime"))?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(detour) = &options.common.detour {
-        let leaf = engine.resolve_group_network(detour, 0, "udp")?;
         let dst = common::UdpAddr::new(ip.to_string(), options.server_port);
-        let conn = Box::pin(engine.listen_packet_leaf(&leaf, &dst, tag, 0)).await?;
+        let conn = Box::pin(engine.listen_packet_detour(detour, &dst, tag)).await?;
         Arc::new(quic::quic::PacketConnSocket::new(conn, bind))
     } else {
         Arc::new(quic::quic::UdpSocketWrapper::new(Arc::new(

@@ -1,16 +1,8 @@
-//! F-TR1 frozen policy (user decision 2026-12-24): inbound
-//! `X-Forwarded-For` is untrusted by default — never used as
-//! the client source, never forwarded verbatim, never
-//! generated. Only an explicitly configured trusted-proxy
-//! CIDR list enables parsing: the direct TCP peer must be
-//! trusted, the chain is walked right-to-left stripping
-//! trusted hops, the first non-trusted address is the
-//! client, and any forwarded value is rebuilt from the
-//! validated chain (forged prefixes dropped). A malformed
-//! chain is discarded whole; the connection is unaffected.
-//! This intentionally deviates from official sing-box,
-//! which trusts XFF unconditionally (badhttp.SourceAddress
-//! / v2raygrpc server).
+//! reF1nd common/badhttp/badhttp.go ForwardedSource takes the first
+//! syntactically valid IP and keeps the transport port. This metadata can be
+//! supplied by an untrusted peer. An explicit trusted-proxy list opts into
+//! the stricter F-TR1 extension. Source selection is separate from forwarding:
+//! ReverseProxy.Rewrite strips incoming forwarding headers by default.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -65,12 +57,45 @@ impl XForwardedForOptions {
         Some((entries, client_idx))
     }
 
+    /// Split before decoding so a malformed entry cannot hide an adjacent
+    /// IP in compatibility mode or disappear from a strict proxy chain.
+    pub fn http_values(headers: &http::HeaderMap) -> Vec<&str> {
+        headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .flat_map(|v| v.as_bytes().split(|b| *b == b','))
+            .map(|entry| std::str::from_utf8(entry).unwrap_or_default())
+            .collect()
+    }
+
     /// Client source override under the policy. Port 0
     /// means the entry carried no port (caller keeps the
     /// peer port, matching prior handler convention).
     pub fn client_source(&self, peer: SocketAddr, values: &[&str]) -> Option<SocketAddr> {
+        if !self.enabled {
+            return values.iter().flat_map(|v| v.split(',')).find_map(|part| {
+                let text = part.trim();
+                let text = text
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(text);
+                text.parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| SocketAddr::new(normalize(ip), peer.port()))
+            });
+        }
         let (entries, idx) = self.validated_chain(peer, values)?;
         Some(entries[idx])
+    }
+
+    /// HTTP handlers always have a transport peer. Missing or invalid
+    /// forwarded addresses leave the peer unchanged.
+    pub fn request_source(&self, peer: SocketAddr, values: &[&str]) -> SocketAddr {
+        match self.client_source(peer, values) {
+            Some(addr) if addr.port() == 0 => SocketAddr::new(addr.ip(), peer.port()),
+            Some(addr) => addr,
+            None => peer,
+        }
     }
 
     /// Rebuilt XFF value for downstream forwarding:
@@ -101,7 +126,7 @@ fn normalize(ip: IpAddr) -> IpAddr {
 /// Anything else (hostnames, `unknown`, empty, zones)
 /// invalidates the whole chain.
 fn parse_entry(part: &str) -> Option<SocketAddr> {
-    if part.is_empty() {
+    if part.is_empty() || part.contains('%') {
         return None;
     }
     if let Ok(ip) = part.parse::<IpAddr>() {
@@ -127,11 +152,11 @@ mod tests {
     }
 
     #[test]
-    fn default_disabled_never_trusts() {
+    fn default_uses_forwarded_ip_but_never_rebuilds() {
         let off = XForwardedForOptions::default();
         assert_eq!(
             off.client_source(peer("10.0.0.2:443"), &["203.0.113.7"]),
-            None
+            Some(peer("203.0.113.7:443"))
         );
         assert_eq!(off.rebuilt(peer("10.0.0.2:443"), &["203.0.113.7"]), None);
         // Enabled but no trusted list: no implicit trust-all.
@@ -232,6 +257,7 @@ mod tests {
             "203.0.113.7,, 10.0.0.1",
             "",
             "example.com, 10.0.0.1",
+            "[fe80::1%5]:443, 10.0.0.1",
             "203.0.113.7:99999, 10.0.0.1",
         ] {
             assert_eq!(p.client_source(peer("10.0.0.2:443"), &[bad]), None, "{bad}");

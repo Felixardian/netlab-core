@@ -281,12 +281,8 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
     Ok(out)
 }
 
-/// F-TR1 frozen XFF policy (extension field; official
-/// sing-box trusts X-Forwarded-For unconditionally and has
-/// no such option). Default disabled: inbound XFF is
-/// stripped, never trusted or generated. Enabling requires
-/// an explicit trusted-proxy CIDR list — no implicit
-/// trust-all.
+/// Optional strict trusted-proxy extension. Otherwise use reF1nd's
+/// ForwardedSource semantics. Reverse proxy forwarding is independent.
 pub(crate) fn parse_x_forwarded_for(
     v: &Value,
 ) -> Result<common::XForwardedForOptions, ConfigError> {

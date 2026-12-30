@@ -31,6 +31,10 @@ pub struct ResolvedHttpClient {
 }
 
 pub trait DialContext: Send + Sync {
+    fn forwarded_policy(&self) -> common::XForwardedForOptions {
+        common::XForwardedForOptions::default()
+    }
+
     /// route.default_domain_resolver as a narrow value
     /// (Phase 1b: replaces options()).
     fn default_domain_resolver(&self) -> Option<common::DomainResolver> {
@@ -142,6 +146,31 @@ pub trait DialContext: Send + Sync {
         })
     }
 
+    /// Validate the reference as named, before resolving a selector. Direct
+    /// members of a named group remain legal (common/dialer/detour.go).
+    fn check_detour(&self, tag: &str) -> Result<(), CoreError> {
+        if self.detour_is_empty_direct(tag) {
+            return Err(common::msg(
+                "detour to an empty direct outbound makes no sense",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Endpoint underlay, including WireGuard initial bind and rebind.
+    fn listen_packet_detour<'a>(
+        &'a self,
+        tag: &'a str,
+        dst: &'a UdpAddr,
+        inbound: &'a str,
+    ) -> BoxFuture<'a, Result<crate::outbound::PacketConn, CoreError>> {
+        Box::pin(async move {
+            self.check_detour(tag)?;
+            let leaf = self.resolve_group_network(tag, 0, "udp")?;
+            self.listen_packet_leaf(&leaf, dst, inbound, 0).await
+        })
+    }
+
     /// common/dialer/resolve.go: serial candidates through the same named
     /// detour. An exhausted or failed lookup must never trigger a direct dial.
     fn dial_resolved_server<'a>(
@@ -157,7 +186,7 @@ pub trait DialContext: Send + Sync {
             let ips = self
                 .resolve_server(&target.host, resolver, &target.inbound)
                 .await?;
-            let mut last = common::msg("server did not resolve");
+            let mut errors = Vec::new();
             for ip in ips {
                 let hop = Target {
                     host: ip.to_string(),
@@ -165,10 +194,10 @@ pub trait DialContext: Send + Sync {
                 };
                 match self.dial_detour(detour, &hop).await {
                     Ok(stream) => return Ok(stream),
-                    Err(error) => last = error,
+                    Err(error) => errors.push(error),
                 }
             }
-            Err(last)
+            Err(common::error::dial_errors(errors))
         })
     }
     fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BoxStream, CoreError>>;

@@ -7,8 +7,8 @@ use super::*;
 /// dialer options (bind/mark/keepalive/timeout/network type).
 pub async fn connect_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> {
     let options = current_dialer_options();
-    if !options.network_type.is_empty() || !options.fallback_network_type.is_empty() {
-        return connect_tcp_network_types(addr, &options).await;
+    if interfaces::enabled(&options) {
+        return connect_tcp_network_types(&[addr], &options).await;
     }
     connect_tcp_with(addr, &options).await
 }
@@ -61,38 +61,53 @@ fn interleave(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 /// domain resolving to several addresses (some blocked/dead)
 /// exhausted a urltest probe's whole budget before reaching a
 /// working address, so reachable nodes tested as dead. Every
-/// attempt still goes through [`connect_tcp`], so each socket
+/// attempt still goes through [`connect_tcp_with`], so each socket
 /// is protected before its SYN and the dialer constraints
 /// (bind address/interface, mark, netns, network-type
 /// strategy, connect timeout) apply per attempt exactly as
-/// for a single-address dial. The current dialer options are
-/// captured and re-applied inside each spawned attempt (the
-/// task-local does not cross `spawn`).
+/// for a single-address dial. Options are passed into each attempt.
 pub async fn connect_tcp_any(addrs: &[SocketAddr]) -> io::Result<tokio::net::TcpStream> {
     match addrs {
         [] => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no addresses to connect to",
+            "network: no destination addresses",
         )),
         [only] => connect_tcp(*only).await,
         _ => {
             let options = current_dialer_options();
-            let delay = fallback_delay(&options);
-            let serial = options.tcp_fast_open;
-            let addresses = if serial {
-                addrs.to_vec()
-            } else {
-                interleave(addrs)
-            };
-            let attempt = move |addr| {
-                let options = options.clone();
-                async move { with_dialer_options(options, connect_tcp(addr)).await }
-            };
-            if serial {
-                return serial_connect(addresses, attempt).await;
+            if interfaces::enabled(&options) {
+                return connect_tcp_network_types(addrs, &options).await;
             }
-            race_connect(addresses, delay, attempt).await
+            connect_addresses(addrs, options, None).await
         }
+    }
+}
+
+async fn connect_addresses(
+    addrs: &[SocketAddr],
+    options: DialerOptions,
+    denied: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> io::Result<tokio::net::TcpStream> {
+    let delay = fallback_delay(&options);
+    let serial = options.tcp_fast_open;
+    let attempt = move |addr| {
+        let opts = options.clone();
+        let denied = denied.clone();
+        async move {
+            let attempt = connect_tcp_with(addr, &opts);
+            match denied {
+                Some(flag) => interfaces::observe_bind(flag, attempt).await,
+                None => attempt.await,
+            }
+        }
+    };
+    if let [only] = addrs {
+        return attempt(*only).await;
+    }
+    if serial {
+        serial_connect(addrs.to_vec(), attempt).await
+    } else {
+        race_connect(interleave(addrs), delay, attempt).await
     }
 }
 
@@ -103,25 +118,24 @@ where
     Fut: std::future::Future<Output = io::Result<T>>,
 {
     let mut errors = Vec::new();
-    for (i, addr) in addrs.into_iter().enumerate() {
+    for addr in addrs {
         match attempt(addr).await {
             Ok(value) => return Ok(value),
-            Err(error) => errors.push((i, addr, error)),
+            Err(error) => errors.push(error),
         }
     }
-    address_errors(errors, 0)
+    address_errors(errors)
 }
 
 /// Generic staggered address race behind [`connect_tcp_any`],
 /// split out so the timing/cancellation semantics are testable
-/// without real sockets. Duplicate addresses are attempted
-/// once, first occurrence wins (input order is preserved).
+/// without real sockets. As in sing/common/network/multi.go, start one
+/// attempt per candidate, even when the resolver repeats an address.
+/// Independent callers must never share a TCP connection.
 /// On success the losing attempts are aborted *and awaited*,
 /// so no socket/future outlives the call; dropping this
-/// future likewise aborts every in-flight attempt (JoinSet
-/// drop). If every attempt fails, the error names each
-/// address and its failure in input order (a single failure
-/// is returned unchanged, preserving its kind/OS error).
+/// future likewise aborts every in-flight attempt. Errors retain completion
+/// order, as received on the Go results channel.
 pub(crate) async fn race_connect<T, F, Fut>(
     addrs: Vec<SocketAddr>,
     delay: Duration,
@@ -132,34 +146,24 @@ where
     F: FnMut(SocketAddr) -> Fut,
     Fut: std::future::Future<Output = io::Result<T>> + Send + 'static,
 {
-    let mut unique: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
-    for addr in &addrs {
-        if !unique.contains(addr) {
-            unique.push(*addr);
-        }
-    }
-    if unique.is_empty() {
+    if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no addresses to connect to",
+            "network: no destination addresses",
         ));
     }
-    let mut set: tokio::task::JoinSet<(usize, SocketAddr, io::Result<T>)> =
-        tokio::task::JoinSet::new();
+    let mut set: tokio::task::JoinSet<io::Result<T>> = tokio::task::JoinSet::new();
     let mut next = 0usize;
     macro_rules! spawn_next {
         () => {{
-            let addr = unique[next];
-            let index = next;
+            let addr = addrs[next];
             next += 1;
-            let fut = attempt(addr);
-            set.spawn(async move { (index, addr, fut.await) });
+            set.spawn(attempt(addr));
         }};
     }
     spawn_next!();
     let mut deadline = tokio::time::Instant::now() + delay;
-    let mut failures: Vec<(usize, SocketAddr, io::Error)> = Vec::new();
-    let mut panicked = 0usize;
+    let mut failures = Vec::new();
     loop {
         if set.is_empty() {
             // Every started attempt failed and none are left
@@ -167,7 +171,7 @@ where
             // spawns the next one below, so this is terminal).
             break;
         }
-        let joined = if next < unique.len() {
+        let joined = if next < addrs.len() {
             tokio::select! {
                 joined = set.join_next() => joined,
                 _ = tokio::time::sleep_until(deadline) => {
@@ -180,7 +184,7 @@ where
             set.join_next().await
         };
         match joined {
-            Some(Ok((_, _, Ok(value)))) => {
+            Some(Ok(Ok(value))) => {
                 // First success wins; cancel the rest and wait
                 // for their futures (and sockets) to drop so
                 // nothing races on in the background.
@@ -188,12 +192,12 @@ where
                 while set.join_next().await.is_some() {}
                 return Ok(value);
             }
-            Some(Ok((index, addr, Err(error)))) => {
-                failures.push((index, addr, error));
+            Some(Ok(Err(error))) => {
+                failures.push(error);
                 // A failed attempt frees its slot at once: do
                 // not make the next address wait out the
                 // stagger behind an already-dead attempt.
-                if next < unique.len() {
+                if next < addrs.len() {
                     spawn_next!();
                     deadline = tokio::time::Instant::now() + delay;
                 }
@@ -202,9 +206,9 @@ where
             // failure of that address only via the aggregate
             // below if nothing else succeeds; it must not
             // wedge the race.
-            Some(Err(_)) => {
-                panicked += 1;
-                if next < unique.len() {
+            Some(Err(e)) => {
+                failures.push(io::Error::other(e));
+                if next < addrs.len() {
                     spawn_next!();
                     deadline = tokio::time::Instant::now() + delay;
                 }
@@ -212,38 +216,31 @@ where
             None => break,
         }
     }
-    failures.sort_by_key(|(index, _, _)| *index);
-    address_errors(failures, panicked)
+    address_errors(failures)
 }
 
-fn address_errors<T>(
-    mut failures: Vec<(usize, SocketAddr, io::Error)>,
-    panicked: usize,
-) -> io::Result<T> {
-    match failures.len() {
-        0 if panicked > 0 => Err(io::Error::other(
-            "connect attempt task failed before completing",
-        )),
+/// sing/common/exceptions/multi.go Errors: first occurrence of each
+/// message wins. A single error keeps its original OS code and kind.
+pub(super) fn address_errors<T>(mut errors: Vec<io::Error>) -> io::Result<T> {
+    let mut seen = std::collections::HashSet::new();
+    errors.retain(|e| seen.insert(e.to_string()));
+    match errors.len() {
         0 => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no addresses to connect to",
+            "network: no destination addresses",
         )),
-        1 => Err(failures.pop().unwrap().2),
-        _ => {
-            let kind = failures[0].2.kind();
-            let detail = failures
-                .iter()
-                .map(|(_, addr, error)| format!("{addr}: {error}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            Err(io::Error::new(
-                kind,
-                format!(
-                    "connect to all {} addresses failed: {detail}",
-                    failures.len()
-                ),
-            ))
-        }
+        1 => Err(errors.remove(0)),
+        _ => Err(io::Error::new(
+            errors[0].kind(),
+            format!(
+                "({})",
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+        )),
     }
 }
 
@@ -338,50 +335,59 @@ pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::n
     })
 }
 
-pub(crate) async fn connect_tcp_network_types(
-    addr: SocketAddr,
+// Race interfaces outside the address race: each selected interface gets
+// its own stagger and preserves the resolver's full address list.
+async fn connect_tcp_network_types(
+    addrs: &[SocketAddr],
     options: &DialerOptions,
 ) -> io::Result<tokio::net::TcpStream> {
-    let strategy = options.network_strategy.as_deref().unwrap_or("default");
-    let primary: Vec<String> = options
-        .network_type
-        .iter()
-        .filter_map(|t| interface_for_type(t))
-        .collect();
-    let fallback: Vec<String> = options
-        .fallback_network_type
-        .iter()
-        .filter_map(|t| interface_for_type(t))
-        .collect();
-    if primary.is_empty() && fallback.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "no host interface of network_type {:?} / fallback {:?} (host must push interfaces)",
-                options.network_type, options.fallback_network_type
-            ),
-        ));
-    }
+    let plan = interfaces::current(options)?;
     let delay = fallback_delay(options);
-    let mut primary = primary;
-    let mut fallback = fallback;
-    // Hybrid starts all selected primary interfaces at once. Only
-    // fallback strategy admits the second list.
-    if strategy != "fallback" {
-        fallback.clear();
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let state = interfaces::history();
+    let fast = state.fast();
+    let mut primary = plan.primary;
+    let mut fallback = plan.fallback;
+    let initial = primary.clone();
+    if fast {
+        primary.append(&mut fallback);
     }
-    let mut seen = std::collections::HashSet::new();
-    primary.retain(|name| seen.insert(name.clone()));
-    fallback.retain(|name| seen.insert(name.clone()));
-    let options = options.clone();
-    race_interfaces(primary, fallback, delay, move |interface| {
+    let denied = Arc::new(AtomicBool::new(false));
+    let result = race_interfaces(primary, fallback, delay, |name| {
         let mut opts = options.clone();
-        opts.bind_interface = Some(interface);
-        opts.network_type.clear();
-        opts.fallback_network_type.clear();
-        async move { connect_tcp_with(addr, &opts).await }
+        opts.bind_interface = (name != plan.default).then(|| name.clone());
+        let mut addrs = addrs.to_vec();
+        let index = interface_index(&name);
+        for addr in &mut addrs {
+            if let SocketAddr::V6(v6) = addr {
+                if v6.scope_id() == 0 && v6.ip().is_unicast_link_local() {
+                    v6.set_scope_id(index);
+                }
+            }
+        }
+        let first = initial.contains(&name);
+        let denied = denied.clone();
+        async move {
+            connect_addresses(&addrs, opts, Some(denied))
+                .await
+                .map(|s| (s, first))
+                .map_err(|e| io::Error::new(e.kind(), format!("dial {name} ({index}): {e}")))
+        }
     })
-    .await
+    .await;
+    match result {
+        Ok((stream, first)) => {
+            state.won(first, fast);
+            Ok(stream)
+        }
+        Err(_) if state.retry_unbound(options, denied.load(Ordering::Acquire)) => {
+            connect_addresses(addrs, options.clone(), None).await
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Each interface owns exactly one in-flight connect. A timer or a primary
@@ -430,21 +436,10 @@ where
             running.spawn(attempt(name));
         }
     }
-    match errors.len() {
-        0 => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no available network interface",
-        )),
-        1 => Err(errors.remove(0)),
-        _ => Err(io::Error::new(
-            errors[0].kind(),
-            errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; "),
-        )),
+    if errors.is_empty() {
+        return Err(interfaces::unavailable());
     }
+    address_errors(errors)
 }
 
 pub(crate) async fn connect_tcp_with(
@@ -847,5 +842,66 @@ mod beta6 {
         .unwrap();
         assert_eq!(result, "b");
         assert_eq!(t.elapsed(), Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod batch112 {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn batch112_duplicate_targets_are_independent() {
+        let addr: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let run = || async {
+            let mut times = vec![];
+            let clock = tokio::time::Instant::now();
+            let result = race_connect(vec![addr, addr], Duration::from_millis(25), |_| {
+                times.push(clock.elapsed().as_millis());
+                let number = times.len();
+                async move {
+                    if number == 1 {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        return Err(io::Error::other("slow"));
+                    }
+                    Ok(number)
+                }
+            })
+            .await;
+            assert_eq!(times, [0, 25]);
+            assert_eq!(result.unwrap(), 2);
+        };
+        tokio::join!(run(), run());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn batch112_failure_order() {
+        let a: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let b: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
+        let start = tokio::time::Instant::now();
+        let mut seen = Vec::new();
+        let e = race_connect(interleave(&[a, a, b]), Duration::from_millis(10), |addr| {
+            seen.push((addr, start.elapsed().as_millis()));
+            async move {
+                if addr == a {
+                    tokio::time::sleep(Duration::from_millis(70)).await;
+                    Err::<(), _>(io::Error::other("slow"))
+                } else {
+                    Err(io::Error::other("fast"))
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(seen, [(a, 0), (b, 10), (a, 10)]);
+        assert_eq!(e.to_string(), "(fast | slow)");
+        let e = serial_connect(vec![a, b, a], |addr| async move {
+            Err::<(), _>(io::Error::other(if addr == a { "slow" } else { "fast" }))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "(slow | fast)");
+        assert_eq!(
+            connect_tcp_any(&[]).await.unwrap_err().to_string(),
+            "network: no destination addresses"
+        );
     }
 }

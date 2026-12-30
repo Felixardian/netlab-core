@@ -140,13 +140,32 @@ mod tests {
 
     #[test]
     fn forwarded_source_semantics() {
-        // F-TR1 frozen policy: default never trusts XFF;
-        // explicit trusted proxies only, forged prefix and
-        // malformed chains discarded.
+        // Default reF1nd source semantics and explicit trusted CIDRs.
         let peer: std::net::SocketAddr = "10.0.0.2:443".parse().unwrap();
         let off = common::XForwardedForOptions::default();
         let head = "GET / HTTP/1.1\r\nX-Forwarded-For: 203.0.113.7, 10.0.0.1\r\n\r\n";
-        assert!(forwarded_source_from_head(head, peer, &off).is_none());
+        assert_eq!(
+            forwarded_source_from_head(head, peer, &off),
+            Some("203.0.113.7:443".parse().unwrap())
+        );
+        let mut headers = http::HeaderMap::new();
+        headers.append("x-forwarded-for", "bad, 192.0.2.3:44".parse().unwrap());
+        headers.append(
+            "x-forwarded-for",
+            "[2001:db8::2], 192.0.2.4".parse().unwrap(),
+        );
+        assert_eq!(
+            super::super::accept::forwarded_http_source(&headers, peer, &off),
+            "[2001:db8::2]:443".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            forwarded_source_from_head(
+                "GET / HTTP/1.1\r\n\r\nX-Forwarded-For: 192.0.2.1",
+                peer,
+                &off
+            ),
+            None
+        );
         let on = common::XForwardedForOptions {
             enabled: true,
             trusted_proxies: vec!["10.0.0.0/8".into()],
@@ -165,6 +184,34 @@ mod tests {
         let bad = "GET / HTTP/1.1\r\nX-Forwarded-For: bogus, 10.0.0.1\r\n\r\n";
         assert!(forwarded_source_from_head(bad, peer, &on).is_none());
         assert!(forwarded_source_from_head("GET / HTTP/1.1\r\n\r\n", peer, &on).is_none());
+    }
+
+    #[test]
+    fn batch112_header_map_keeps_malformed_entries_in_place() {
+        let peer = "10.0.0.2:443".parse().unwrap();
+        let strict = common::XForwardedForOptions {
+            enabled: true,
+            trusted_proxies: vec!["10.0.0.0/8".into()],
+        };
+        let mut headers = http::HeaderMap::new();
+        headers.append("x-forwarded-for", "192.0.2.1".parse().unwrap());
+        headers.append(
+            "x-forwarded-for",
+            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        let read = super::super::accept::forwarded_http_source;
+        assert_eq!(read(&headers, peer, &strict), peer);
+        headers.clear();
+        headers.append(
+            "x-forwarded-for",
+            http::HeaderValue::from_bytes(b"\xff, 192.0.2.4").unwrap(),
+        );
+        headers.append("x-forwarded-for", "198.51.100.9".parse().unwrap());
+        assert_eq!(read(&headers, peer, &strict), peer);
+        assert_eq!(
+            read(&headers, peer, &Default::default()),
+            "192.0.2.4:443".parse().unwrap()
+        );
     }
 
     #[test]

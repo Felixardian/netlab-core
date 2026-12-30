@@ -472,24 +472,23 @@ pub(super) async fn start_client_attempt(
         });
         PacketIo { tx, rx }
     } else if let Some(detour) = &options.common.detour {
-        let leaf = engine.resolve_group_network(detour, 0, "udp")?;
         let ips = engine
             .resolve_server(&server, options.common.domain_resolver.as_ref(), &tag)
             .await?;
-        let mut last = msg("openvpn-client: server did not resolve");
+        let mut failures = Vec::new();
         let mut selected = None;
         for ip in ips {
             let dst = common::UdpAddr::new(ip.to_string(), server_port);
-            match engine.listen_packet_leaf(&leaf, &dst, &tag, 0).await {
+            match engine.listen_packet_detour(detour, &dst, &tag).await {
                 Ok(conn) => {
                     *peer.lock().await = Some(SocketAddr::new(ip, server_port));
                     selected = Some(detour_io(conn, dst));
                     break;
                 }
-                Err(error) => last = error,
+                Err(error) => failures.push(error),
             }
         }
-        selected.ok_or(last)?
+        selected.ok_or_else(|| common::error::dial_errors(failures))?
     } else {
         let resolver = options.common.domain_resolver.as_ref();
         let ips = engine

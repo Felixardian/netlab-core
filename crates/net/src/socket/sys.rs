@@ -41,16 +41,7 @@ pub(crate) fn apply_dialer_options(fd: i32, options: &DialerOptions, tcp: bool) 
         set_socket_mark(fd, options.routing_mark)?;
     }
     if let Some(name) = &options.bind_interface {
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            let _ = name;
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "`bind_interface` is only supported on Linux/Android",
-            ));
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        bind_to_interface(fd, name)?;
+        interfaces::bind_for_dialer(fd, name)?;
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {

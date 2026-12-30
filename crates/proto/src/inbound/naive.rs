@@ -72,6 +72,11 @@ pub(crate) async fn naive_h2_request(
         }
     }
     let (host, port) = common::split_host_port(&authority, 443);
+    let source = crate::inbound::accept::forwarded_http_source(
+        &parts.headers,
+        source,
+        &engine.forwarded_policy(),
+    );
     let target = target_of(tag, host, port, "tcp", Some(source), auth_user);
     // Route first; only then 200 (dial failure -> 502).
     let plan = engine.route_plan(&target, 0, false)?;

@@ -56,12 +56,10 @@ pub(super) async fn establish_dtls(
     let peer = std::net::SocketAddr::new(server_ip, port);
     let transport: Box<dyn crate::dtls::DtlsTransport> =
         if let Some(detour) = &options.common.detour {
-            let leaf = engine.resolve_group_network(detour, 0, "udp")?;
-            let conn = Box::pin(engine.listen_packet_leaf(
-                &leaf,
+            let conn = Box::pin(engine.listen_packet_detour(
+                detour,
                 &common::UdpAddr::new(server_ip.to_string(), port),
                 tag,
-                0,
             ))
             .await?;
             Box::new(crate::dtls::PacketPeer {
