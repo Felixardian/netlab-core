@@ -166,6 +166,33 @@ impl DialContext for Engine {
             engine.dial_entry(target, Some(plan)).await
         })
     }
+    fn check_detour(&self, tag: &str) -> Result<(), CoreError> {
+        self.check_named_detour(tag)
+    }
+    fn listen_packet_detour<'a>(
+        &'a self,
+        tag: &'a str,
+        dst: &'a UdpAddr,
+        inbound: &'a str,
+    ) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
+        self.scoped_box(async move {
+            self.check_named_detour(tag)?;
+            let engine = self.arc_self()?;
+            let peer = Target {
+                host: dst.host.clone(),
+                port: dst.port,
+                network: "udp".into(),
+                inbound: inbound.into(),
+                meta: Default::default(),
+            };
+            // Resolve on every packet association, inside GROUP_CHAIN.
+            net::with_route_destination_ips(
+                Vec::new(),
+                net::with_udp_connect(false, engine.listen_packet_via(tag, &peer)),
+            )
+            .await
+        })
+    }
     fn dial_detour<'a>(
         &'a self,
         detour: Option<&'a str>,
@@ -175,6 +202,7 @@ impl DialContext for Engine {
             let engine = self.arc_self()?;
             match detour {
                 Some(detour) => {
+                    engine.check_named_detour(detour)?;
                     if adapter::GROUP_CHAIN.try_with(|_| ()).is_ok() {
                         let leaf = engine.resolve_group(detour, 0)?;
                         return engine.dial_leaf(&leaf, target, 0).await;

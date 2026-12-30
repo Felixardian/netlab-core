@@ -279,9 +279,52 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn batch112_tailscale_control_family_and_failure() {
+        let mut target = Target {
+            host: "127.0.0.1".into(),
+            port: 9,
+            network: "tcp".into(),
+            inbound: "ts".into(),
+            meta: Default::default(),
+        };
+        for (network, host, expected) in [
+            ("tcp", "127.0.0.1", "synthetic-hop: 127.0.0.1"),
+            ("tcp4", "::ffff:127.0.0.1", "synthetic-hop: 127.0.0.1"),
+            ("tcp6", "::1", "synthetic-hop: ::1"),
+            ("tcp6", "127.0.0.1", "network: no destination addresses"),
+            ("udp", "127.0.0.1", "tailscale control dial requires TCP"),
+        ] {
+            target.host = host.into();
+            let e = node::dial_control(
+                &StubEngine {},
+                network,
+                Some("synthetic-hop"),
+                None,
+                &target,
+            )
+            .await
+            .err()
+            .expect("control dial must not fall through");
+            assert_eq!(e.to_string(), expected);
+        }
+    }
     struct StubEngine {}
 
     impl DialContext for StubEngine {
+        fn dial_detour<'a>(
+            &'a self,
+            detour: Option<&'a str>,
+            target: &'a Target,
+        ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+            if detour == Some("synthetic-hop") {
+                return Box::pin(
+                    async move { Err(msg(format!("synthetic-hop: {}", target.host))) },
+                );
+            }
+            self.dial(target)
+        }
+
         fn resolve_domain<'a>(
             &'a self,
             host: &'a str,

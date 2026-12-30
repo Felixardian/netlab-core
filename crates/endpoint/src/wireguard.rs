@@ -331,7 +331,6 @@ impl TransportBinding {
         let Some(detour) = &self.detour else {
             return Err(msg("missing wireguard detour"));
         };
-        let leaf = shared.engine.resolve_group_network(detour, 0, "udp")?;
         let mut replacements = Vec::with_capacity(shared.peers.len());
         for peer in &shared.peers {
             let addr = peer
@@ -342,7 +341,7 @@ impl TransportBinding {
                 .ok_or_else(|| msg("missing wireguard detour address"))?;
             let conn = net::with_dialer_options(
                 self.dialer.clone(),
-                shared.engine.listen_packet_leaf(&leaf, &addr, &self.tag, 0),
+                shared.engine.listen_packet_detour(detour, &addr, &self.tag),
             )
             .await?;
             replacements.push(Arc::new(conn));
@@ -676,14 +675,13 @@ pub async fn start_endpoint(
     // Transport: detour packet connections, or one UDP socket bound
     // to listen_port (0 = ephemeral).
     let socket = if let Some(detour) = &options.detour {
-        let leaf = engine.resolve_group_network(detour, 0, "udp")?;
         for peer in peers.iter_mut() {
             let Some(addr) = peer.endpoint_addr.clone() else {
                 return Err(msg(format!(
                     "wireguard endpoint {tag}: detour requires peer address"
                 )));
             };
-            let conn = Box::pin(engine.listen_packet_leaf(&leaf, &addr, &tag, 0)).await?;
+            let conn = Box::pin(engine.listen_packet_detour(detour, &addr, &tag)).await?;
             peer.detour_conn = Some(Arc::new(conn));
         }
         None

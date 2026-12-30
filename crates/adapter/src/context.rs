@@ -142,6 +142,31 @@ pub trait DialContext: Send + Sync {
         })
     }
 
+    /// Validate the reference as named, before resolving a selector. Direct
+    /// members of a named group remain legal (common/dialer/detour.go).
+    fn check_detour(&self, tag: &str) -> Result<(), CoreError> {
+        if self.detour_is_empty_direct(tag) {
+            return Err(common::msg(
+                "detour to an empty direct outbound makes no sense",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Endpoint underlay, including WireGuard initial bind and rebind.
+    fn listen_packet_detour<'a>(
+        &'a self,
+        tag: &'a str,
+        dst: &'a UdpAddr,
+        inbound: &'a str,
+    ) -> BoxFuture<'a, Result<crate::outbound::PacketConn, CoreError>> {
+        Box::pin(async move {
+            self.check_detour(tag)?;
+            let leaf = self.resolve_group_network(tag, 0, "udp")?;
+            self.listen_packet_leaf(&leaf, dst, inbound, 0).await
+        })
+    }
+
     /// common/dialer/resolve.go: serial candidates through the same named
     /// detour. An exhausted or failed lookup must never trigger a direct dial.
     fn dial_resolved_server<'a>(

@@ -19,6 +19,14 @@ impl Engine {
         ) {
             return Ok(kind);
         }
+        self.check_named_detour(detour)?;
+        Ok(kind)
+    }
+
+    pub(super) fn check_named_detour(&self, detour: &str) -> Result<(), CoreError> {
+        if !self.is_endpoint(detour) && self.kind_clone(detour).is_none() {
+            return Err(msg(format!("outbound detour not found: {detour}")));
+        }
         if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == detour) {
             if matches!(
                 &outbound.kind,
@@ -42,7 +50,7 @@ impl Engine {
                 }
             }
         }
-        Ok(kind)
+        Ok(())
     }
 
     pub(crate) async fn dial_leaf_inner(
