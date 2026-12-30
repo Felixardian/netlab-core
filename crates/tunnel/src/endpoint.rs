@@ -293,14 +293,15 @@ impl TunnelManager {
         platform: Arc<dyn adapter::TunPlatform>,
     ) -> Result<HashMap<String, crate::tun::TunHandle>, CoreError> {
         let mut handles: HashMap<String, crate::tun::TunHandle> = HashMap::new();
+        let previous_mark = platform::default_mark();
         // Official RegisterAutoRedirectOutputMark: only one
-        // auto-redirect may be configured.
+        // host output mark may be registered.
         let auto_redirect_count = self
             .options
             .inbounds
             .iter()
             .filter(|inbound| {
-                matches!(&inbound.kind, InboundKind::Tun(options) if options.auto_redirect)
+                matches!(&inbound.kind, InboundKind::Tun(options) if options.host_redirect_mark().is_some())
             })
             .count();
         if auto_redirect_count > 1 {
@@ -310,6 +311,12 @@ impl TunnelManager {
         // listener, opening an interface, or consuming a host descriptor.
         for inbound in &self.options.inbounds {
             if let InboundKind::Tun(options) = &inbound.kind {
+                if let Some(error) = options.redirect_conflict(cfg!(target_os = "android")) {
+                    return Err(msg(error));
+                }
+                if options.host_redirect_mark().is_some() && self.options.route.default_mark != 0 {
+                    return Err(msg("route.default_mark conflicts with tun.auto_redirect"));
+                }
                 crate::tun::check_tun_fields(
                     &inbound.tag,
                     options,
@@ -330,15 +337,6 @@ impl TunnelManager {
                         &options.route_address_set,
                         &options.route_exclude_address_set,
                     )?;
-                    if options.auto_redirect
-                        && options.auto_redirect_disable_mark_mode
-                        && (!options.route_address_set.is_empty()
-                            || !options.route_exclude_address_set.is_empty())
-                    {
-                        return Err(msg(
-                            "`auto_redirect` mark mode cannot be disabled with `route_address_set` or `route_exclude_address_set`",
-                        ));
-                    }
                     let mut context = adapter::AutoRedirectContext {
                         route_include: route_include.clone(),
                         route_exclude: route_exclude.clone(),
@@ -351,18 +349,9 @@ impl TunnelManager {
                         // nftables bypasses them (official
                         // AutoRedirectOutputMarkFunc); a conflicting
                         // route.default_mark cannot also apply.
-                        let output_mark = if options.auto_redirect_output_mark != 0 {
-                            options.auto_redirect_output_mark
-                        } else {
-                            0x2024
-                        };
-                        let default_mark = self.options.route.default_mark;
-                        if default_mark != 0 && default_mark != output_mark {
-                            return Err(msg(format!(
-                                "auto_redirect output mark {output_mark:#x} conflicts with route.default_mark {default_mark:#x}"
-                            )));
+                        if let Some(output_mark) = options.host_redirect_mark() {
+                            platform::set_default_mark(output_mark);
                         }
-                        platform::set_default_mark(output_mark);
                         let want_v6 = options.address.iter().any(|a| a.contains(':'));
                         let udp_timeout = options.effective_udp_timeout();
                         let port = self
@@ -394,7 +383,9 @@ impl TunnelManager {
                     let options = if platform.expand_route_sets() && !options.auto_redirect {
                         expanded = (**options).clone();
                         expanded.route_address.extend(route_include.iter().cloned());
-                        expanded.route_exclude_address.extend(route_exclude.iter().cloned());
+                        expanded
+                            .route_exclude_address
+                            .extend(route_exclude.iter().cloned());
                         &expanded
                     } else {
                         options.as_ref()
@@ -437,12 +428,12 @@ impl TunnelManager {
                                     continue;
                                 };
                                 if current != last {
-                                    match platform
-                                        .update_route_address_set(&current.0, &current.1)
+                                    match platform.update_route_address_set(&current.0, &current.1)
                                     {
                                         Ok(()) => last = current,
                                         Err(error) => manager.log_tagged(
-                                            common::LogLevel::Error, "router",
+                                            common::LogLevel::Error,
+                                            "router",
                                             format!("update route address set: {error}"),
                                         ),
                                     }
@@ -474,6 +465,9 @@ impl TunnelManager {
                 let handle = match started {
                     Ok(handle) => handle,
                     Err(error) => {
+                        if auto_redirect_count != 0 {
+                            platform::set_default_mark(previous_mark);
+                        }
                         // Partial start: shut down the TUNs that
                         // did come up (see start_with_platform).
                         for (_, handle) in handles.drain() {
