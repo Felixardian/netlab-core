@@ -459,6 +459,36 @@ const UPLOAD_BATCH_CHUNKS: usize = 64;
 const UPLOAD_SLOTS: usize = 4;
 type UploadBatch = Vec<TcpReadChunk>;
 
+/// One consumer services all bridge readers. Arm before the final
+/// readiness scan, so data published before arming is seen by the
+/// scan, and the first publication after arming leaves a permit.
+/// Control and upload-space notifications remain unconditional.
+#[derive(Default)]
+struct StackWake {
+    armed: AtomicBool,
+    signal: tokio::sync::Notify,
+}
+
+impl StackWake {
+    fn arm(&self) {
+        self.armed.swap(true, Ordering::AcqRel);
+    }
+
+    fn data_ready(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.notify_one();
+        }
+    }
+
+    fn notify_one(&self) {
+        self.signal.notify_one();
+    }
+
+    async fn notified(&self) {
+        self.signal.notified().await;
+    }
+}
+
 /// Only transfer bytes for which the bridge has granted a slot.
 /// A zero-length message is reserved for EOF, after the last byte.
 fn queue_upload(
@@ -975,7 +1005,7 @@ async fn bridge_flow(
     dst: (IpAddr, u16),
     from_stack: mpsc::Receiver<UploadBatch>,
     to_stack: mpsc::Sender<FlowMsg>,
-    wake: Arc<tokio::sync::Notify>,
+    wake: Arc<StackWake>,
     space_wanted: Arc<AtomicBool>,
     hijack_dns: bool,
     verdict: Option<FlowVerdict>,
@@ -1009,7 +1039,7 @@ async fn bridge_pump(
     upstream: common::BoxStream,
     mut from_stack: mpsc::Receiver<UploadBatch>,
     to_stack: mpsc::Sender<FlowMsg>,
-    wake: Arc<tokio::sync::Notify>,
+    wake: Arc<StackWake>,
     space_wanted: Arc<AtomicBool>,
 ) {
     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
@@ -1085,7 +1115,7 @@ async fn bridge_pump(
                 if to_stack.send(FlowMsg::Data(data)).await.is_err() {
                     return;
                 }
-                wake.notify_one();
+                wake.data_ready();
             }
         }
     }
@@ -1455,7 +1485,7 @@ async fn run_stack(
     let mut flow_index: HashMap<FlowKey, usize> = HashMap::new();
     let mut fragments = FragmentCache::with_max_sets(profile_params.reassembly_entries);
     let mut last_sweep = Instant::now();
-    let wake = Arc::new(tokio::sync::Notify::new());
+    let wake = Arc::new(StackWake::default());
     // Shared wake: released capacity causes a fresh scan of all flows.
     let space_wanted = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
@@ -1722,6 +1752,7 @@ async fn run_stack(
         }
         // Arm before rechecking capacity. If a consumer races with
         // this scan, either the slot is visible or Notify has a permit.
+        wake.arm();
         let mut pending = service_deferred || !judged_pending.is_empty();
         for flow in own_flows.values() {
             let Some(conn) = flow.conn else { continue };
@@ -1875,7 +1906,7 @@ async fn handle_packet(
     now_ms: u64,
     flow_index: &mut HashMap<FlowKey, usize>,
     fragments: &mut FragmentCache,
-    wake: &Arc<tokio::sync::Notify>,
+    wake: &Arc<StackWake>,
     space_wanted: &Arc<AtomicBool>,
     host_txs: &[mpsc::Sender<Vec<u8>>],
     stats: &Arc<StatsInner>,
@@ -2130,7 +2161,7 @@ fn execute_outputs(
     own_flows: &mut HashMap<FlowKey, Flow>,
     now_ms: u64,
     flow_index: &mut HashMap<FlowKey, usize>,
-    wake: &Arc<tokio::sync::Notify>,
+    wake: &Arc<StackWake>,
     space_wanted: &Arc<AtomicBool>,
     host_txs: &[mpsc::Sender<Vec<u8>>],
     stats: &Arc<StatsInner>,
@@ -3006,6 +3037,7 @@ mod dns_hijack_tests {
 
 #[cfg(test)]
 mod bridge_pump_tests {
+    use super::StackWake;
     use super::{
         bridge_pump, drain_engine, queue_upload, upload_ready, FlowMsg, StatsInner, TcpEngine,
         TurnBudget, UploadBatch, UPLOAD_SLOTS,
@@ -3032,6 +3064,30 @@ mod bridge_pump_tests {
         assert_eq!(input.begin_batch(&mut batch, 64, 1 << 20).await, 0);
         assert_eq!(batch.concat(), [0, 1, 2, 3, 4, 5]);
         assert!(!input.queued());
+    }
+
+    #[tokio::test]
+    async fn bridge_data_only_signals_an_armed_scan() {
+        let wake = StackWake::default();
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.try_send(1).unwrap();
+        wake.data_ready();
+        wake.arm();
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        assert!(wake.armed.load(Ordering::Acquire));
+        for _ in 0..2 {
+            wake.arm();
+            for n in 2..=3 {
+                tx.try_send(n).unwrap();
+                wake.data_ready();
+            }
+            assert!(!wake.armed.load(Ordering::Acquire));
+            tokio::time::timeout(Duration::from_secs(1), wake.notified())
+                .await
+                .unwrap();
+            assert_eq!(rx.try_recv().unwrap(), 2);
+            assert_eq!(rx.try_recv().unwrap(), 3);
+        }
     }
 
     #[tokio::test]
@@ -3146,7 +3202,7 @@ mod bridge_pump_tests {
             Box::pin(upstream),
             rx,
             to_stack,
-            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(StackWake::default()),
             Arc::new(AtomicBool::new(false)),
         ));
         tx.send(vec![b"first".to_vec().into(), b"second".to_vec().into()])
@@ -3172,7 +3228,7 @@ mod bridge_pump_tests {
         let (upstream, mut peer) = tokio::io::duplex(1024);
         let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
-        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::new(StackWake::default());
         let pump = tokio::spawn(bridge_pump(
             Box::pin(upstream),
             from_stack,
@@ -3209,7 +3265,7 @@ mod bridge_pump_tests {
         // Capacity 1: first upstream chunk fills it, the
         // second blocks the reader task on send.
         let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(1);
-        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::new(StackWake::default());
         let pump = tokio::spawn(bridge_pump(
             Box::pin(upstream),
             from_stack,
@@ -3248,7 +3304,7 @@ mod bridge_pump_tests {
         let (upstream, _peer) = tokio::io::duplex(64 * 1024);
         let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         let (to_stack, _from_bridge) = mpsc::channel::<FlowMsg>(8);
-        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::new(StackWake::default());
         let space_wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let pump = tokio::spawn(bridge_pump(
             Box::pin(upstream),
@@ -3276,7 +3332,7 @@ mod bridge_pump_tests {
         let (upstream, mut peer) = tokio::io::duplex(64 * 1024);
         let (to_bridge, from_stack) = mpsc::channel::<UploadBatch>(UPLOAD_SLOTS);
         let (to_stack, mut from_bridge) = mpsc::channel::<FlowMsg>(8);
-        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::new(StackWake::default());
         let pump = tokio::spawn(bridge_pump(
             Box::pin(upstream),
             from_stack,
